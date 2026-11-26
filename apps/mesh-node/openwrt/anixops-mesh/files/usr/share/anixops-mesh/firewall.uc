@@ -3,87 +3,276 @@
 //
 //   zone anixmesh   every mesh interface (anixmesh-<n>): input REJECT, so
 //                   mesh members reach no service of the router (web
-//                   interface, SSH, DNS); output ACCEPT; forward REJECT
+//                   interface, SSH, DNS); output ACCEPT; forward REJECT, so
+//                   the router forwards nothing between two mesh networks
+//   anixmesh_ping   echo requests from mesh members to the router's mesh
+//                   addresses, for path and latency checks
 //   anixmesh_wan_*  full node only: the listening ports the panel assigned,
-//                   accepted from the wan zone, nothing else
-//   anixmesh_in_*   full node only: mesh to lan, to an approved advertised
-//   anixmesh_out_*  subnet only, and lan to mesh from that subnet only
+//                   accepted from the upstream zone, nothing else
+//   anixmesh_in_*   full node only: mesh to the zone of the interface the
+//   anixmesh_out_*  approved advertised subnet is on, to that subnet only,
+//                   and from that subnet only back to the mesh
 //
-// Only rules named anixmesh_* and the zone anixmesh are ever changed. The
-// configuration ($STATE_DIR/config.json) is the panel's answer as accepted
-// by the program, which validated it; it holds the network keys and is
-// only read here, never copied.
+// Only rules named anixmesh_* and the zone anixmesh are ever changed, and
+// through a UCI save directory of our own, so that changes an operator has
+// staged but not applied in the web interface are never committed here.
+// The configuration ($STATE_DIR/config.json) is the panel's answer as
+// accepted by the program, which validated it; it holds the network keys
+// and is only read here, never copied.
+//
+//   firewall.uc sync    rules from the configuration (creates the zone)
+//   firewall.uc zone    only create the zone (package installation)
+//   firewall.uc clear   remove the rules (the zone stays)
+//   firewall.uc remove  remove the rules and the zone (package removal)
+//
+// Exit code 0 on success, 1 when the rules could not be brought in step;
+// every failure is printed to stderr with its reason.
 
 'use strict';
 
 import { readfile, stat } from 'fs';
 import { cursor } from 'uci';
+import { connect } from 'ubus';
 
 const STATE_DIR = '/etc/anixops-mesh';
+const SAVE_DIR = '/var/run/anixops-mesh/uci';
 const ZONE = 'anixmesh';
 const PREFIX = 'anixmesh_';
 // The mesh module's listening port when the panel gives none.
 const DEFAULT_PORT = 11010;
 
-function valid_cidr(text) {
-	if (type(text) != 'string')
-		return false;
-	const m = match(text, /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\/([0-9]{1,2})$/);
-	if (!m)
-		return false;
-	for (let i = 1; i <= 4; i++)
-		if (+m[i] > 255 || (length(m[i]) > 1 && substr(m[i], 0, 1) == '0'))
-			return false;
-	return +m[5] >= 8 && +m[5] <= 32;
+function fail(reason) {
+	warn(`firewall: ${reason}\n`);
+	return 1;
 }
 
-function desired_rules() {
+// a.b.c.d/n (no leading zeros) → { n, prefix }, or null.
+function parse_cidr(text) {
+	if (type(text) != 'string')
+		return null;
+	const m = match(text, /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\/([0-9]{1,2})$/);
+	if (!m)
+		return null;
+	let n = 0;
+	for (let i = 1; i <= 4; i++) {
+		if (+m[i] > 255 || (length(m[i]) > 1 && substr(m[i], 0, 1) == '0'))
+			return null;
+		n = n * 256 + +m[i];
+	}
+	const prefix = +m[5];
+	if (prefix > 32)
+		return null;
+	return { n, prefix };
+}
+
+function network_of(n, prefix) {
+	const size = 1 << (32 - prefix);
+	return n - (n % size);
+}
+
+// An advertised subnet the rules accept: prefix 8–32.
+function valid_cidr(text) {
+	const parsed = parse_cidr(text);
+	return parsed != null && parsed.prefix >= 8;
+}
+
+// 255.255.255.0 → 24; null when not a netmask.
+function mask_prefix(mask) {
+	const parsed = parse_cidr(`${mask}/32`);
+	if (!parsed)
+		return null;
+	for (let prefix = 0; prefix <= 32; prefix++)
+		if (parsed.n == 4294967296 - (1 << (32 - prefix)))
+			return prefix;
+	return null;
+}
+
+// The router's IPv4 networks as { interface, n, prefix }: from netifd when
+// it answers (the addresses in use, DHCP included), otherwise from the
+// static addresses in /etc/config/network.
+function interface_networks(uci) {
+	const out = [];
+	const bus = connect();
+	const dump = bus?.call('network.interface', 'dump');
+	if (type(dump?.interface) == 'array') {
+		for (let iface in dump.interface) {
+			if (!iface.up || iface.interface == 'loopback')
+				continue;
+			for (let addr in iface['ipv4-address'] ?? []) {
+				const parsed = parse_cidr(`${addr.address}/${addr.mask}`);
+				if (parsed)
+					push(out, { interface: iface.interface, n: parsed.n, prefix: parsed.prefix });
+			}
+		}
+		return { networks: out, upstream: default_route_interfaces(dump.interface) };
+	}
+	uci.load('network');
+	uci.foreach('network', 'interface', function(section) {
+		const name = section['.name'];
+		if (name == 'loopback' || section.proto != 'static')
+			return;
+		let addrs = section.ipaddr;
+		if (type(addrs) != 'array')
+			addrs = addrs == null ? [] : [ addrs ];
+		for (let addr in addrs) {
+			let parsed = parse_cidr(addr);
+			if (!parsed && section.netmask != null) {
+				const prefix = mask_prefix(section.netmask);
+				if (prefix != null)
+					parsed = parse_cidr(`${addr}/${prefix}`);
+			}
+			if (parsed)
+				push(out, { interface: name, n: parsed.n, prefix: parsed.prefix });
+		}
+	});
+	return { networks: out, upstream: null };
+}
+
+// Interfaces holding an IPv4 default route (netifd's view).
+function default_route_interfaces(interfaces) {
+	const out = [];
+	for (let iface in interfaces) {
+		if (!iface.up)
+			continue;
+		for (let route in iface.route ?? [])
+			if (route.target == '0.0.0.0' && +route.mask == 0)
+				push(out, iface.interface);
+	}
+	return out;
+}
+
+// Firewall zone of each network interface.
+function interface_zones(uci) {
+	const zones = {};
+	uci.foreach('firewall', 'zone', function(section) {
+		if (section.name == null || section.name == ZONE)
+			return;
+		let networks = section.network;
+		if (type(networks) != 'array')
+			networks = networks == null ? [] : split(networks, /\s+/);
+		for (let network in networks)
+			if (!zones[network])
+				zones[network] = section.name;
+	});
+	return zones;
+}
+
+// The zone of the interface whose network holds the subnet (the most
+// specific one), or null.
+function subnet_zone(cidr, networks, zones) {
+	const subnet = parse_cidr(cidr);
+	let best = null;
+	for (let net in networks) {
+		if (subnet.prefix < net.prefix || network_of(subnet.n, net.prefix) != network_of(net.n, net.prefix))
+			continue;
+		if (!zones[net.interface])
+			continue;
+		if (best == null || net.prefix > best.prefix)
+			best = net;
+	}
+	return best ? zones[best.interface] : null;
+}
+
+// Zones the listening ports are opened from: those of the interfaces with
+// the default route; without netifd, the zone named wan.
+function upstream_zones(uci, upstream, zones) {
+	const out = [];
+	if (upstream != null) {
+		for (let iface in upstream)
+			if (zones[iface] && index(out, zones[iface]) < 0)
+				push(out, zones[iface]);
+		return out;
+	}
+	let wan = false;
+	uci.foreach('firewall', 'zone', function(section) {
+		if (section.name == 'wan')
+			wan = true;
+	});
+	return wan ? [ 'wan' ] : [];
+}
+
+// The rules the configuration asks for, or null (with the reason printed)
+// when the configuration cannot be read. No configuration yet (not
+// enrolled) asks for none.
+function desired_rules(uci) {
 	const rules = {};
-	const text = readfile(`${STATE_DIR}/config.json`);
-	if (!text)
+	rules[`${PREFIX}ping`] = {
+		name: 'AnixOps-Mesh-ping',
+		src: ZONE,
+		proto: 'icmp',
+		icmp_type: 'echo-request',
+		family: 'ipv4',
+		target: 'ACCEPT'
+	};
+	const path = `${STATE_DIR}/config.json`;
+	if (!stat(path))
 		return rules;
+	const text = readfile(path);
+	if (text == null) {
+		fail(`${path} cannot be read`);
+		return null;
+	}
 	let doc = null;
 	try {
 		doc = json(text);
 	}
 	catch (e) {
-		return rules;
+		fail(`${path} is not valid JSON`);
+		return null;
 	}
 	const networks = doc?.data?.networks;
-	if (type(networks) != 'array')
+	if (type(networks) != 'array') {
+		fail(`${path} has no network list`);
+		return null;
+	}
+	const full = filter(networks, (network) => network?.role == 'full');
+	if (!length(full))
 		return rules;
-	for (let network in networks) {
-		if (network?.role != 'full')
-			continue;
+
+	const found = interface_networks(uci);
+	const zones = interface_zones(uci);
+	const upstream = upstream_zones(uci, found.upstream, zones);
+	for (let network in full) {
 		for (let listen in (type(network.listen) == 'array' ? network.listen : [])) {
 			const proto = listen?.transport;
 			const port = listen?.port ?? DEFAULT_PORT;
 			if ((proto != 'tcp' && proto != 'udp') || type(port) != 'int' || port < 1 || port > 65535)
 				continue;
-			rules[`${PREFIX}wan_${proto}_${port}`] = {
-				name: `AnixOps-Mesh-${proto}-${port}`,
-				src: 'wan',
-				proto,
-				dest_port: `${port}`,
-				target: 'ACCEPT'
-			};
+			if (!length(upstream))
+				warn(`firewall: no upstream zone found; ${proto} port ${port} stays closed\n`);
+			for (let zone in upstream) {
+				const id = zone == 'wan' ? '' : `${replace(lc(zone), /[^a-z0-9_]/g, '_')}_`;
+				rules[`${PREFIX}wan_${id}${proto}_${port}`] = {
+					name: `AnixOps-Mesh-${proto}-${port}`,
+					src: zone,
+					proto,
+					dest_port: `${port}`,
+					target: 'ACCEPT'
+				};
+			}
 		}
 		const advertise = network.subnets?.advertise;
 		for (let cidr in (type(advertise) == 'array' ? advertise : [])) {
 			if (!valid_cidr(cidr))
 				continue;
+			const zone = subnet_zone(cidr, found.networks, zones);
+			if (zone == null) {
+				// Never guessed: an unknown zone leaves the subnet closed.
+				warn(`firewall: ${cidr} is on no interface of a firewall zone; not forwarded\n`);
+				continue;
+			}
 			const id = replace(cidr, /[.\/]/g, '_');
 			rules[`${PREFIX}in_${id}`] = {
 				name: `AnixOps-Mesh-to-${cidr}`,
 				src: ZONE,
-				dest: 'lan',
+				dest: zone,
 				dest_ip: cidr,
 				proto: 'all',
 				target: 'ACCEPT'
 			};
 			rules[`${PREFIX}out_${id}`] = {
 				name: `AnixOps-Mesh-from-${cidr}`,
-				src: 'lan',
+				src: zone,
 				src_ip: cidr,
 				dest: ZONE,
 				proto: 'all',
@@ -105,13 +294,8 @@ function same(section, options) {
 	return true;
 }
 
-function apply(rules, zone) {
-	// No firewall installed: nothing to keep in step.
-	if (!stat('/etc/config/firewall'))
-		return 0;
-	const uci = cursor();
-	if (!uci.load('firewall'))
-		return 1;
+// rules: the anixmesh_* rules to keep, or null to leave them as they are.
+function apply(uci, rules, zone) {
 	let changed = false;
 
 	const existing = {};
@@ -119,13 +303,13 @@ function apply(rules, zone) {
 		if (index(section['.name'], PREFIX) == 0)
 			existing[section['.name']] = section;
 	});
-	for (let name in keys(existing)) {
+	for (let name in (rules == null ? [] : keys(existing))) {
 		if (!rules[name] || !same(existing[name], rules[name])) {
 			uci.delete('firewall', name);
 			changed = true;
 		}
 	}
-	for (let name in keys(rules)) {
+	for (let name in (rules == null ? [] : keys(rules))) {
 		if (existing[name] && same(existing[name], rules[name]))
 			continue;
 		uci.set('firewall', name, 'rule');
@@ -153,21 +337,38 @@ function apply(rules, zone) {
 	if (!changed)
 		return 0;
 	if (!uci.commit('firewall'))
-		return 1;
-	// The firewall may not run (for example while the image is built).
-	system('/etc/init.d/firewall reload >/dev/null 2>&1');
-	print(`firewall rules updated: ${length(keys(rules))} rule(s)\n`);
+		return fail(`/etc/config/firewall cannot be written: ${uci.error()}`);
+	// The firewall does not run while an image is built: the rules apply
+	// when it starts.
+	if (system('/etc/init.d/firewall enabled') == 0 &&
+	    system('/etc/init.d/firewall reload >/dev/null 2>&1') != 0)
+		return fail('the firewall did not reload');
+	if (rules != null)
+		print(`firewall rules updated: ${length(keys(rules))} rule(s)\n`);
+	else
+		print('firewall zone created\n');
 	return 0;
 }
 
-switch (ARGV[0]) {
-case 'sync':
-	exit(apply(desired_rules(), 'ensure'));
-case 'clear':
-	exit(apply({}, 'keep'));
-case 'remove':
-	exit(apply({}, 'remove'));
-default:
-	warn('usage: firewall.uc sync|clear|remove\n');
-	exit(2);
+function main(mode) {
+	if (!stat('/etc/config/firewall'))
+		return fail('/etc/config/firewall is missing (the firewall4 package)');
+	system(`mkdir -p ${SAVE_DIR}`);
+	const uci = cursor(null, SAVE_DIR);
+	if (!uci.load('firewall'))
+		return fail(`/etc/config/firewall cannot be read: ${uci.error()}`);
+	if (mode == 'sync') {
+		const rules = desired_rules(uci);
+		return rules == null ? 1 : apply(uci, rules, 'ensure');
+	}
+	if (mode == 'zone')
+		return apply(uci, null, 'ensure');
+	if (mode == 'clear')
+		return apply(uci, {}, 'keep');
+	if (mode == 'remove')
+		return apply(uci, {}, 'remove');
+	warn('usage: firewall.uc sync|zone|clear|remove\n');
+	return 2;
 }
+
+exit(main(ARGV[0]));

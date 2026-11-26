@@ -83,8 +83,8 @@ step "Install dependencies from the release feeds"
 pm_update
 # kmod-tun's own scripts load the module, which a container cannot do; the
 # dependencies only have to be present so that our packages install.
-pm_install kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-uci || true
-for dep in kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-uci; do
+pm_install kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci || true
+for dep in kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci; do
 	pm_installed "${dep}" || fail "dependency ${dep} not installed"
 done
 end
@@ -117,6 +117,7 @@ for dir in /etc/init.d /usr/libexec/anixops-mesh /usr/share/anixops-mesh; do
 	esac
 done
 grep -q '^anixops-mesh:' /etc/group || fail "group anixops-mesh not created"
+[ "$(uci -q get firewall.anixmesh)" = zone ] || fail "mesh zone must exist from installation on"
 ls /etc/rc.d/S95anixops-mesh > /dev/null 2>&1 || fail "init script not enabled"
 for file in \
 	/www/luci-static/resources/view/anixops-mesh/status.js \
@@ -197,6 +198,22 @@ stub_remove() {
 	chmod 0755 /usr/bin/anixops-mesh
 	rm -rf /tmp/stub
 }
+
+# A container cannot load nftables rules: the firewall's reload renders the
+# ruleset instead, and fails while /tmp/fw-reload-fail exists.
+cat > /etc/init.d/firewall <<'EOF'
+#!/bin/sh
+case "$1" in
+	enabled) exit 0 ;;
+	reload | restart | start)
+		echo "$1" >> /tmp/fw-reloads
+		[ ! -e /tmp/fw-reload-fail ] || exit 1
+		exec fw4 print > /dev/null
+		;;
+esac
+exit 0
+EOF
+chmod 0755 /etc/init.d/firewall
 
 # A stand-in for ubus that records the calls procd would receive.
 mkdir -p /tmp/fakebin
@@ -426,27 +443,61 @@ end
 
 step "Firewall rules"
 mkdir -p /etc/anixops-mesh
+# Without netifd (a container) the interfaces' networks come from their
+# static addresses: lan 192.168.1.1/24 (address and netmask) and a guest
+# network 192.168.3.1/24 (CIDR form) in a zone of its own.
+touch /etc/config/network
+uci set network.lan=interface
+uci set network.lan.proto=static
+uci set network.lan.ipaddr=192.168.1.1
+uci set network.lan.netmask=255.255.255.0
+uci set network.guest=interface
+uci set network.guest.proto=static
+uci set network.guest.ipaddr=192.168.3.1/24
+uci commit network
+uci set firewall.guest=zone
+uci set firewall.guest.name=guest
+uci set firewall.guest.network=guest
+uci set firewall.guest.input=REJECT
+uci set firewall.guest.output=ACCEPT
+uci set firewall.guest.forward=REJECT
+uci commit firewall
 # The panel's answer as the program saves it (docs/deploy/mesh-device.md):
 # a full node with the default listening ports and one approved subnet, and
 # an access network that must add nothing. Invalid values are ignored.
 cat > /etc/anixops-mesh/config.json <<'EOF'
 {"data":{"networks":[
  {"id":"eu","name":"mesh-eu","role":"full","listen":[{"transport":"tcp","port":11010},{"transport":"udp"},{"transport":"sctp","port":1},{"transport":"tcp","port":70000}],
-  "subnets":{"accept":[],"advertise":["192.168.1.0/24","192.168.2.0/24; drop","300.1.1.0/24"]}},
+  "subnets":{"accept":[],"advertise":["192.168.1.0/24","192.168.3.0/25","192.168.9.0/24","192.168.2.0/24; drop","300.1.1.0/24"]}},
  {"id":"us","name":"mesh-us","role":"access","listen":[{"transport":"tcp","port":12000}],"subnets":{"accept":[],"advertise":["10.9.0.0/16"]}}
 ]}}
 EOF
-/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
+# An operator's change staged in the web interface but not applied: never
+# committed by the rules' own changes.
+uci set firewall.operator_probe=include
+uci set firewall.operator_probe.path=/tmp/operator-probe
+/usr/libexec/anixops-mesh/firewall sync 2> /tmp/fw-sync.err || { cat /tmp/fw-sync.err; fail "firewall sync"; }
+cat /tmp/fw-sync.err
 uci show firewall | grep anixmesh
+if grep -q operator_probe /etc/config/firewall; then
+	fail "an operator's staged change was committed"
+fi
+uci changes firewall | grep -q operator_probe || fail "an operator's staged change was lost"
+uci revert firewall
+grep -q '192.168.9.0/24 is on no interface' /tmp/fw-sync.err || fail "a subnet on no known interface must be reported"
 [ "$(uci -q get firewall.anixmesh)" = zone ] || fail "mesh zone"
 [ "$(uci -q get firewall.anixmesh.device)" = anixmesh-+ ] || fail "mesh zone covers every mesh interface"
 [ "$(uci -q get firewall.anixmesh.input)" = REJECT ] || fail "mesh members must not reach the router"
 [ "$(uci -q get firewall.anixmesh.forward)" = REJECT ] || fail "mesh zone forward"
 [ "$(uci -q get firewall.anixmesh.output)" = ACCEPT ] || fail "mesh zone output"
-for rule in anixmesh_wan_tcp_11010 anixmesh_wan_udp_11010 anixmesh_in_192_168_1_0_24 anixmesh_out_192_168_1_0_24; do
+for rule in anixmesh_ping anixmesh_wan_tcp_11010 anixmesh_wan_udp_11010 anixmesh_in_192_168_1_0_24 \
+	anixmesh_out_192_168_1_0_24 anixmesh_in_192_168_3_0_25 anixmesh_out_192_168_3_0_25; do
 	[ "$(uci -q get "firewall.${rule}")" = rule ] || fail "rule ${rule} missing"
 done
-[ "$(uci show firewall | grep -c '^firewall\.anixmesh_[a-z0-9_]*=rule$')" = 4 ] || fail "only the full node's rules, valid values only"
+[ "$(uci show firewall | grep -c '^firewall\.anixmesh_[a-z0-9_]*=rule$')" = 7 ] || fail "only the full node's rules, valid values only"
+[ "$(uci -q get firewall.anixmesh_ping.icmp_type)" = echo-request ] || fail "mesh members may only ping the router"
+[ "$(uci -q get firewall.anixmesh_in_192_168_3_0_25.dest)" = guest ] || fail "a subnet goes to the zone of its interface"
+[ "$(uci -q get firewall.anixmesh_out_192_168_3_0_25.src)" = guest ] || fail "a subnet comes from the zone of its interface"
 [ "$(uci -q get firewall.anixmesh_wan_tcp_11010.src)" = wan ] || fail "listening port open from wan only"
 [ "$(uci -q get firewall.anixmesh_in_192_168_1_0_24.dest)" = lan ] || fail "mesh to lan only"
 [ "$(uci -q get firewall.anixmesh_in_192_168_1_0_24.dest_ip)" = 192.168.1.0/24 ] || fail "mesh to the approved subnet only"
@@ -457,6 +508,7 @@ grep -q 'iifname "anixmesh-\*"' /tmp/fw4.nft || fail "fw4: mesh interfaces not i
 grep 'AnixOps-Mesh-tcp-11010' /tmp/fw4.nft | grep -q 'tcp dport 11010' || fail "fw4: listening port rule"
 grep 'AnixOps-Mesh-to-192.168.1.0/24' /tmp/fw4.nft | grep -q 'ip daddr 192.168.1.0/24' || fail "fw4: forward to the approved subnet"
 sed -n '/chain input_anixmesh/,/}/p' /tmp/fw4.nft | grep -q 'jump reject_from_anixmesh' || fail "fw4: mesh input not rejected"
+grep 'AnixOps-Mesh-ping' /tmp/fw4.nft | grep -q 'echo-request' || fail "fw4: ping rule"
 # No change, no rewrite.
 /usr/libexec/anixops-mesh/firewall sync > /tmp/fw-sync.out || fail "second sync"
 if grep -q updated /tmp/fw-sync.out; then
@@ -465,14 +517,24 @@ fi
 # The node becomes an access node: the rules go, the zone stays.
 sed -i 's/"role":"full"/"role":"access"/' /etc/anixops-mesh/config.json
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
-[ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "access node keeps no rules"
+[ "$(uci show firewall | grep -c '^firewall\.anixmesh_[a-z0-9_]*=rule$')" = 1 ] || fail "access node keeps only the ping rule"
+[ "$(uci -q get firewall.anixmesh_ping)" = rule ] || fail "access node keeps the ping rule"
 [ "$(uci -q get firewall.anixmesh)" = zone ] || fail "zone kept"
+sed -i 's/"role":"access"/"role":"full"/' /etc/anixops-mesh/config.json
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
+# A firewall that does not reload is a failure, not a success.
+sed -i 's/"role":"full"/"role":"access"/' /etc/anixops-mesh/config.json
+touch /tmp/fw-reload-fail
+if /usr/libexec/anixops-mesh/firewall sync; then
+	fail "a failed firewall reload must fail the sync"
+fi
+rm -f /tmp/fw-reload-fail
 sed -i 's/"role":"access"/"role":"full"/' /etc/anixops-mesh/config.json
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 /usr/libexec/anixops-mesh/firewall clear || fail "firewall clear"
 [ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "clear removes the rules"
 # The watcher syncs, and clears when procd stops it.
-/usr/libexec/anixops-mesh/firewall watch &
+ANIXOPS_MESH_FIREWALL_INTERVAL=1 /usr/libexec/anixops-mesh/firewall watch &
 watcher=$!
 tries=0
 until [ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ]; do
@@ -480,6 +542,25 @@ until [ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ]; do
 	[ "${tries}" -lt 20 ] || fail "watcher did not sync"
 	sleep 1
 done
+# Repeated failures close the mesh: an unreadable configuration three times
+# in a row removes the forwarding rules and listening ports and marks it.
+cp /etc/anixops-mesh/config.json /tmp/config.json.good
+echo '{' > /etc/anixops-mesh/config.json
+tries=0
+until [ -e /var/run/anixops-mesh/firewall-failed ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "repeated failures did not close the mesh"
+	sleep 1
+done
+[ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "failing closed removes every rule"
+cp /tmp/config.json.good /etc/anixops-mesh/config.json
+tries=0
+while [ -e /var/run/anixops-mesh/firewall-failed ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "a successful sync did not reopen the mesh"
+	sleep 1
+done
+[ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ] || fail "rules restored after the failure"
 kill -TERM "${watcher}"
 wait "${watcher}" || true
 [ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "stopping the watcher removes the rules"
@@ -493,8 +574,18 @@ end
 step "Reinstall keeps the configuration"
 uci set anixops-mesh.main.control=https://kept.example.com
 uci commit anixops-mesh
+mkdir -p /etc/anixops-mesh
+echo msd_test > /etc/anixops-mesh/token
 pm_reinstall || fail "reinstall failed"
 [ "$(uci -q get anixops-mesh.main.control)" = https://kept.example.com ] || fail "configuration replaced on reinstall"
+# docs/deploy/openwrt.md: opkg's forced reinstall removes the package first
+# (the device identity goes with it); apk fix --reinstall replaces the files
+# only and keeps it.
+case "${format}" in
+	ipk) [ ! -e /etc/anixops-mesh/token ] || fail "opkg --force-reinstall must remove the device identity" ;;
+	apk) [ -s /etc/anixops-mesh/token ] || fail "apk fix --reinstall must keep the device identity" ;;
+esac
+[ "$(uci -q get firewall.anixmesh)" = zone ] || fail "mesh zone after reinstall"
 end
 
 step "Upgrade keeps the device"

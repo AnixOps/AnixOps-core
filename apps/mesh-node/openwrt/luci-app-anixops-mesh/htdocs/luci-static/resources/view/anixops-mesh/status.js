@@ -169,6 +169,10 @@ function renderStatus(data) {
 		facts.push(row(_('Last configuration'), time(device.last_config)));
 		facts.push(row(_('Last report'), time(device.last_report)));
 	}
+	if (data.firewall_failed)
+		nodes.push(E('div', { 'class': 'alert-message warning' }, [
+			_('The firewall rules could not be set up. Mesh forwarding and listening ports are closed until they can; see the system log.')
+		]));
 	nodes.push(E('div', { 'class': 'cbi-section' }, [
 		E('h3', {}, [ _('Device') ]),
 		E('table', { 'class': 'table' }, facts)

@@ -2,38 +2,69 @@
 # Firewall rules of the mesh device (docs/deploy/openwrt.md, 防火墙).
 #
 #   firewall sync    rules from the configuration the panel delivered
+#   firewall zone    create the mesh zone only (package installation)
 #   firewall clear   remove the rules (the zone stays)
 #   firewall remove  remove the rules and the zone (package removal)
 #   firewall watch   sync every 30 s until SIGTERM, then clear
 #
 # The work is done by firewall.uc through the UCI API; the firewall is
-# reloaded only when the rules change.
+# reloaded only when the rules change. Every failure is logged. After
+# FAIL_LIMIT failed syncs in a row the watcher fails closed: it removes the
+# forwarding rules and the listening ports and marks the failure in
+# FAILED, which the web interface shows, until a sync succeeds again.
 
 RULES=/usr/share/anixops-mesh/firewall.uc
+FAILED=/var/run/anixops-mesh/firewall-failed
+FAIL_LIMIT=3
+# Seconds between syncs (tests shorten it).
+INTERVAL="${ANIXOPS_MESH_FIREWALL_INTERVAL:-30}"
+
+log() { # PRIORITY MESSAGE
+	logger -t anixops-mesh -p "daemon.$1" "$2" 2>/dev/null
+	echo "$2" >&2
+}
 
 case "$1" in
-sync | clear | remove)
+sync | zone | clear | remove)
 	exec ucode "${RULES}" "$1"
 	;;
 watch)
 	sleeper=
+	failures=0
 	# shellcheck disable=SC2329 # invoked by the trap below
 	finish() {
 		[ -n "${sleeper}" ] && kill "${sleeper}" 2>/dev/null
-		ucode "${RULES}" clear
+		ucode "${RULES}" clear || log err "firewall rules could not be removed on stop"
+		rm -f "${FAILED}"
 		exit 0
 	}
 	trap finish TERM INT
 	while :; do
-		ucode "${RULES}" sync
-		sleep 30 &
+		if ucode "${RULES}" sync; then
+			if [ -e "${FAILED}" ]; then
+				rm -f "${FAILED}"
+				log notice "firewall rules are in step again; mesh forwarding and listening ports restored"
+			fi
+			failures=0
+		else
+			failures=$((failures + 1))
+			log err "firewall rules could not be brought in step (${failures} time(s) in a row)"
+			if [ "${failures}" -ge "${FAIL_LIMIT}" ] && [ ! -e "${FAILED}" ]; then
+				ucode "${RULES}" clear ||
+					log crit "firewall rules could not be removed either; check /etc/config/firewall"
+				mkdir -p "${FAILED%/*}"
+				: > "${FAILED}"
+				log crit "firewall rules failed ${failures} times in a row; mesh forwarding and listening ports closed"
+			fi
+		fi
+		sleep "${INTERVAL}" &
 		sleeper=$!
 		wait "${sleeper}"
 		sleeper=
 	done
 	;;
 *)
-	echo "usage: $0 sync|clear|remove|watch" >&2
+	echo "usage: $0 sync|zone|clear|remove|watch" >&2
 	exit 2
 	;;
 esac
