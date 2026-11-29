@@ -4,9 +4,14 @@
 # package scripts, procd service definition, the procd wrapper's exit-code
 # handling, the firewall rules through fw4, the rpcd backend through a real
 # ubusd and rpcd, translations through the web interface's own catalog
-# loader, reinstall, upgrade and removal.
+# loader, reinstall, upgrade and removal, and the real program's enrolment,
+# reports, status and subnet request against a test panel.
 #
 #   container-test.sh PKG_DIR FORMAT ARCH
+#
+# The test panel (test-panel.py) runs outside the container; PANEL_URL,
+# PANEL_CA (its certificate authority) and PANEL_LOG (its request log) say
+# where.
 #
 # FORMAT is ipk (opkg) or apk. PKG_DIR holds the packages, i18n-check.uc
 # (generated from the catalog by the workflow) and upgrade/ (the same
@@ -87,26 +92,52 @@ deps_missing() {
 	done
 	return 1
 }
-# The release feeds' mirror answers single downloads from the CI runners
-# with server errors (wget exit 8), at times for most of a run. opkg
-# fetches with the wget it finds on PATH: each of its downloads is tried
-# again there, a few times with a growing pause. apk fetches by itself and
-# has not shown the errors. The lists are also fetched again as a whole
-# until every dependency is in.
+# The release feeds' server answers downloads from some CI runners with
+# server errors (wget exit 8): now and then, and on some runners for every
+# request of a whole run. opkg fetches with the wget it finds on PATH: each
+# of its downloads is tried again there, a few times with a growing pause,
+# and then from the OpenWrt project's own mirrors. opkg checks every list's
+# signature against the release keys and every package's checksum against
+# the list, wherever they came from. apk fetches by itself and has not
+# shown the errors. The lists are also fetched again as a whole until every
+# dependency is in; a dependency still missing fails the test.
 mkdir -p /tmp/feed-bin
 cat > /tmp/feed-bin/wget <<'EOF'
 #!/bin/sh
 real=/bin/uclient-fetch
 [ -x "${real}" ] || real=/usr/bin/wget
-n=1
-while :; do
-	"${real}" "$@" && exit 0
-	code=$?
-	[ "${n}" -lt 6 ] || exit "${code}"
-	echo "download failed (exit ${code}); again in ${n} s" >&2
-	sleep "${n}"
-	n=$((n + 1))
+origin=https://downloads.openwrt.org
+# fetch BASE TRIES ARGS...: the download with the origin replaced by BASE.
+fetch() {
+	base="$1"
+	tries="$2"
+	shift 2
+	first=1
+	for arg in "$@"; do
+		if [ "${first}" = 1 ]; then
+			set --
+			first=0
+		fi
+		case "${arg}" in
+			"${origin}"/*) set -- "$@" "${base}${arg#"${origin}"}" ;;
+			*) set -- "$@" "${arg}" ;;
+		esac
+	done
+	n=1
+	while :; do
+		"${real}" "$@" && return 0
+		code=$?
+		[ "${n}" -lt "${tries}" ] || return "${code}"
+		echo "download from ${base} failed (exit ${code}); again in ${n} s" >&2
+		sleep "${n}"
+		n=$((n + 1))
+	done
+}
+fetch "${origin}" 5 "$@" && exit 0
+for mirror in https://mirror-03.infra.openwrt.org https://ftp.snt.utwente.nl/pub/software/openwrt; do
+	fetch "${mirror}" 2 "$@" && exit 0
 done
+exit 8
 EOF
 chmod 755 /tmp/feed-bin/wget
 attempt=1
@@ -244,7 +275,7 @@ stub_remove() {
 cat > /etc/init.d/firewall <<'EOF'
 #!/bin/sh
 case "$1" in
-	enabled) exit 0 ;;
+	enabled) [ ! -e /tmp/fw-disabled ]; exit ;;
 	reload | restart | start)
 		echo "$1" >> /tmp/fw-reloads
 		[ ! -e /tmp/fw-reload-fail ] || exit 1
@@ -403,7 +434,134 @@ call enroll '{"control":"https://127.0.0.1:1","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = unreachable ] || fail "real build: closed port is unreachable"
 [ -f /etc/anixops-mesh/device.json ] || fail "real build: device.json kept for a retry"
 rm -f /etc/anixops-mesh/device.json
+end
 
+# The program itself, not the stand-in, against a test panel
+# (tests/test-panel.py, started by the workflow): enrolment, configuration,
+# reports, the status socket and a subnet request. The panel's address and
+# certificate authority come from the workflow.
+step "Real program against a test panel"
+[ -n "${PANEL_URL:-}" ] && [ -n "${PANEL_CA:-}" ] && [ -n "${PANEL_LOG:-}" ] ||
+	fail "PANEL_URL, PANEL_CA and PANEL_LOG must be set"
+program=/usr/bin/anixops-mesh
+state=/etc/anixops-mesh
+# A program without these commands cannot be installed as a device.
+capabilities="$("${program}" capabilities)"
+for command in enroll device device-status subnet-request; do
+	echo "${capabilities}" | grep -q "\"${command}\"" || fail "real build: capabilities lack ${command}"
+done
+: > "${PANEL_LOG}"
+# The earlier steps left a token behind; this one starts from nothing and
+# puts it back at the end.
+rm -rf "${state}"
+mkdir "${state}"
+chmod 0700 "${state}"
+credential="$(mktemp)"
+
+# A credential the panel does not know: exit 8, no token.
+printf 'mse_wrong\n' > "${credential}"
+code=0
+"${program}" enroll --control "${PANEL_URL}" --token-file "${credential}" --state-dir "${state}" \
+	--ca-file "${PANEL_CA}" > /tmp/enroll.json 2> /tmp/enroll.err || code=$?
+cat /tmp/enroll.err
+[ "${code}" = 8 ] || fail "enroll with an unknown credential must exit 8 (got ${code})"
+[ ! -e "${state}/token" ] || fail "a refused enrolment must not save a token"
+
+printf 'mse_real-test\n' > "${credential}"
+code=0
+"${program}" enroll --control "${PANEL_URL}" --token-file "${credential}" --state-dir "${state}" \
+	--ca-file "${PANEL_CA}" > /tmp/enroll.json 2> /tmp/enroll.err || code=$?
+cat /tmp/enroll.json /tmp/enroll.err
+[ "${code}" = 0 ] || fail "enroll must exit 0 (got ${code})"
+[ "$(json /tmp/enroll.json '@.ok')" = true ] || fail "enroll result"
+[ "$(json /tmp/enroll.json '@.device_id')" = 7 ] || fail "enroll device id"
+for file in device.json token config.json; do
+	[ -f "${state}/${file}" ] || fail "enroll did not write ${file}"
+done
+for file in device.json token config.json; do
+	# shellcheck disable=SC2012 # BusyBox find has no -printf
+	[ "$(ls -l "${state}/${file}" | cut -c1-10)" = -rw------- ] || fail "${file} must be 0600"
+done
+[ "$(cat "${state}/token")" = msd_real-test-token ] || fail "device token saved"
+[ "$(json "${state}/device.json" '@.device_id')" = 7 ] || fail "device.json device id"
+if grep -q 'mse_real-test' "${state}/device.json" /tmp/enroll.json /tmp/enroll.err; then
+	fail "the credential must not be kept or printed"
+fi
+grep -qF '"path":"/api/v5/mesh/device/enroll","status":201' "${PANEL_LOG}" || fail "panel saw no successful enrolment"
+
+# The service, run directly: the first configuration read comes at once and
+# the first report after 10 seconds (slower under emulation).
+"${program}" device --state-dir "${state}" > /tmp/device.out 2> /tmp/device.err &
+device=$!
+tries=0
+until grep -qF '"path":"/api/v5/mesh/device/report","status":204' "${PANEL_LOG}"; do
+	kill -0 "${device}" 2> /dev/null || { cat /tmp/device.err; fail "device stopped by itself"; }
+	tries=$((tries + 1))
+	[ "${tries}" -lt 90 ] || { cat /tmp/device.err; fail "the panel got no report within 90 s"; }
+	sleep 1
+done
+grep 'device/config?features=' "${PANEL_LOG}" | grep -qF '"status":200' || fail "panel saw no configuration read"
+grep -F 'device/report' "${PANEL_LOG}" | grep -qF '"instance_id":"' || fail "report without an instance id"
+tries=0
+until "${program}" device-status --state-dir "${state}" > /tmp/status.json 2> /dev/null &&
+	[ -n "$(json /tmp/status.json '@.device.last_report')" ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 30 ] || fail "device-status never showed a report"
+	sleep 1
+done
+cat /tmp/status.json
+[ "$(json /tmp/status.json '@.ok')" = true ] || fail "device-status ok"
+[ "$(json /tmp/status.json '@.device.device_id')" = 7 ] || fail "device-status device id"
+[ "$(json /tmp/status.json '@.device.control')" = "${PANEL_URL}" ] || fail "device-status control"
+[ "$(json /tmp/status.json '@.device.control_state')" = ok ] || fail "device-status control state"
+
+# A request is recorded by the panel and answered with 202 (exit 0); one the
+# panel refuses (400 invalid_request) is exit 10 with the panel's code.
+code=0
+"${program}" subnet-request --state-dir "${state}" --cidr 192.168.1.0/24 > /tmp/subnet.json 2> /tmp/subnet.err || code=$?
+cat /tmp/subnet.json /tmp/subnet.err
+[ "${code}" = 0 ] || fail "subnet-request must exit 0 (got ${code})"
+[ "$(json /tmp/subnet.json '@.ok')" = true ] || fail "subnet-request result"
+grep 'device/subnet-request' "${PANEL_LOG}" | grep -qF '"status":202,"body":{"cidrs":["192.168.1.0/24"]}' ||
+	fail "panel did not record the subnet request"
+code=0
+"${program}" subnet-request --state-dir "${state}" --cidr 10.99.0.0/16 > /tmp/subnet.json 2> /tmp/subnet.err || code=$?
+cat /tmp/subnet.err
+[ "${code}" = 10 ] || fail "a refused subnet request must exit 10 (got ${code})"
+grep -q 'invalid_request' /tmp/subnet.err || fail "refusal code missing from the error"
+if grep -v 'device/enroll' "${PANEL_LOG}" | grep -qF '"status":401'; then
+	fail "the device token was refused by the panel"
+fi
+kill -0 "${device}" 2> /dev/null || fail "device stopped while running"
+
+# SIGTERM: stops its networks, removes the status socket and exits 0.
+kill -TERM "${device}"
+tries=0
+while kill -0 "${device}" 2> /dev/null; do
+	tries=$((tries + 1))
+	if [ "${tries}" -ge 30 ]; then
+		kill -KILL "${device}"
+		fail "device did not stop within 30 s of SIGTERM"
+	fi
+	sleep 1
+done
+code=0
+wait "${device}" || code=$?
+[ "${code}" = 0 ] || fail "device must exit 0 after SIGTERM (got ${code})"
+[ ! -e "${state}/status.sock" ] || fail "status socket left behind"
+code=0
+"${program}" device-status --state-dir "${state}" > /dev/null 2>&1 || code=$?
+[ "${code}" = 1 ] || fail "device-status without a service must exit 1 (got ${code})"
+
+# Back to what the following steps expect: a token and nothing else.
+rm -rf "${state}" "${credential}" /tmp/enroll.json /tmp/enroll.err /tmp/device.out /tmp/device.err \
+	/tmp/status.json /tmp/subnet.json /tmp/subnet.err
+mkdir "${state}"
+chmod 0700 "${state}"
+echo msd_test > "${state}/token"
+end
+
+step "rpcd backend with a stand-in program"
 stub_install
 call status
 [ "$(json /tmp/reply.json '@.service.result')" = ok ] || fail "status through device-status"
@@ -572,7 +730,45 @@ touch /tmp/fw-reload-fail
 if /usr/libexec/anixops-mesh/firewall sync; then
 	fail "a failed firewall reload must fail the sync"
 fi
+# Written but not loaded: the next sync reloads although nothing changes,
+# and keeps failing while the reload does.
+[ -e /var/run/anixops-mesh/firewall-reload-pending ] || fail "a failed reload must be remembered"
+if /usr/libexec/anixops-mesh/firewall sync; then
+	fail "an unchanged sync after a failed reload must reload, and fail with it"
+fi
 rm -f /tmp/fw-reload-fail
+reloads="$(wc -l < /tmp/fw-reloads)"
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync after the reload recovers"
+[ "$(wc -l < /tmp/fw-reloads)" -gt "${reloads}" ] || fail "the pending reload was not done"
+[ ! -e /var/run/anixops-mesh/firewall-reload-pending ] || fail "a done reload must clear the mark"
+reloads="$(wc -l < /tmp/fw-reloads)"
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
+[ "$(wc -l < /tmp/fw-reloads)" = "${reloads}" ] || fail "unchanged rules must not reload"
+# A disabled firewall is reported once, and the sync still succeeds.
+touch /tmp/fw-disabled
+/usr/libexec/anixops-mesh/firewall sync 2> /tmp/fw-sync.err || fail "firewall sync while disabled"
+grep -q 'disabled' /tmp/fw-sync.err || fail "a disabled firewall must be reported"
+/usr/libexec/anixops-mesh/firewall sync 2> /tmp/fw-sync.err || fail "firewall sync while disabled"
+if grep -q 'disabled' /tmp/fw-sync.err; then
+	fail "a disabled firewall is reported once"
+fi
+rm -f /tmp/fw-disabled
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
+# Runs never overlap: syncs and clears started together all succeed, leave
+# a readable firewall file and no copies behind.
+pids=
+for mode in sync clear sync clear sync clear; do
+	/usr/libexec/anixops-mesh/firewall "${mode}" > /dev/null &
+	pids="${pids} $!"
+done
+for pid in ${pids}; do
+	wait "${pid}" || fail "overlapping firewall runs must each succeed"
+done
+uci -q show firewall > /dev/null || fail "overlapping runs broke /etc/config/firewall"
+fw4 print > /dev/null 2>&1 || fail "overlapping runs broke the ruleset"
+if ls /etc/.anixops-mesh-firewall.* > /dev/null 2>&1; then
+	fail "a run left its copy of the firewall file behind"
+fi
 sed -i 's/"role":"access"/"role":"full"/' /etc/anixops-mesh/config.json
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 /usr/libexec/anixops-mesh/firewall clear || fail "firewall clear"
