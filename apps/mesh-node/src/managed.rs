@@ -2208,6 +2208,7 @@ fn instance_id(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use mesh_bridge::lock::LOCK_RETRY;
     use outbound_mesh::config::HostGroup;
     use outbound_mesh::driver::Member;
