@@ -261,7 +261,7 @@ fn device_service_windows(state_dir: PathBuf) -> Result<ExitCode, ExitCode> {
     use mesh_node::device_run::{self, EXIT_TOKEN};
 
     fn body(state_dir: &Path) -> u8 {
-        match device_run::device_service(state_dir) {
+        let code = match device_run::device_service(state_dir) {
             Ok(()) => 0,
             Err(exit) => {
                 eprintln!(
@@ -270,7 +270,14 @@ fn device_service_windows(state_dir: PathBuf) -> Result<ExitCode, ExitCode> {
                 );
                 exit.code
             }
+        };
+        // Firewall and translation removals of networks cut off at stop
+        // run on threads of their own: let them finish before the process
+        // ends, but not forever (the next start puts back what is left).
+        if !mesh_node::forward_windows::finish_removals(std::time::Duration::from_secs(10)) {
+            eprintln!("mesh: host changes still being removed at exit");
         }
+        code
     }
     let service_dir = state_dir.clone();
     let code = mesh_node::service_windows::dispatch_with(

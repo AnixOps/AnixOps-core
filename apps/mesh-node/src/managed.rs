@@ -389,6 +389,9 @@ struct Running {
     /// The network's external bridge, when it has one.
     bridge: Option<Bridge>,
     started: Instant,
+    /// Alerts of the host side, raised at start (advertised subnets the
+    /// machine does not carry).
+    host_alerts: Vec<Alert>,
 }
 
 impl ManagedMesh {
@@ -1295,6 +1298,7 @@ async fn launch(
     })?;
 
     let name = device.name().to_owned();
+    let (forwarder, host_alerts, served) = host_side(settings, &name, &listeners).await;
     let (stop, stopped) = oneshot::channel::<()>();
     let (native_keys, keys) = watch::channel(settings.native_keys.clone());
     let (dns, dns_settings) = watch::channel(settings.dns.clone());
@@ -1304,7 +1308,13 @@ async fn launch(
     let (snapshots, snapshot) = watch::channel(Snapshot::default());
     let exit = Arc::new(Mutex::new(None));
     let exit_of_task = Arc::clone(&exit);
-    let settings = settings.clone();
+    // The driver gets the advertised subnets the machine carries; the
+    // instance keeps the requested settings, so that a later apply compares
+    // against what was asked for.
+    let settings = served;
+    let virtual_subnets = settings.virtual_subnets();
+    let held = Arc::new(Mutex::new(forwarder));
+    let held_by_driver = Arc::clone(&held);
     let host = (routes.clone(), tag.to_owned());
     let task = tokio::spawn(async move {
         let until = async {
@@ -1332,6 +1342,13 @@ async fn launch(
                 if let Some(hub) = &hub {
                     hub.publish_region(RegionView::of(&observed, next));
                 }
+                if let Some(forwarder) = lock(&held_by_driver).as_mut() {
+                    let mut sources = virtual_subnets.clone();
+                    sources.extend(next.system_routes.iter().copied());
+                    if let Err(error) = forwarder.set_sources(&sources) {
+                        eprintln!("mesh: host forwarding: {error}");
+                    }
+                }
                 snapshots.send_replace(next.clone());
             },
         ));
@@ -1343,6 +1360,16 @@ async fn launch(
             Err(error) if error.is_panic() => Some("the network stopped unexpectedly".to_owned()),
             Err(error) => Some(error.to_string()),
         };
+        // Undone before the network counts as stopped; when the task is cut
+        // off instead, dropping the guards puts the host back.
+        let forwarder = lock(&held).take();
+        if let Some(forwarder) = forwarder {
+            if let Ok(warnings) = tokio::task::spawn_blocking(move || forwarder.shutdown()).await {
+                for warning in warnings {
+                    eprintln!("mesh: host changes: {warning}");
+                }
+            }
+        }
         if exit.is_some() {
             *lock(&exit_of_task) = exit;
         }
@@ -1360,6 +1387,119 @@ async fn launch(
         task,
         bridge: None,
         started: Instant::now(),
+        host_alerts,
+    })
+}
+
+/// The guard of a network's host changes, held while it runs.
+type HostGuard = Option<Box<dyn serve::HostForwarder>>;
+
+/// Linux: the managed networks change nothing on the host here; the host
+/// router does that (docs/architecture/mesh-module.md, "Linux 主机改动").
+#[cfg(target_os = "linux")]
+async fn host_side(
+    settings: &MeshSettings,
+    _interface: &str,
+    _listeners: &Listeners,
+) -> (HostGuard, Vec<Alert>, MeshSettings) {
+    (None, Vec::new(), settings.clone())
+}
+
+/// macOS and Windows (requirement R10), as for `anixops-mesh run`: puts
+/// back what an earlier run left (once per process), allows inbound traffic
+/// to a listening full node (Windows), switches forwarding on and
+/// translates towards the advertised subnets. Advertised subnets the
+/// machine does not carry are left out of the settings the driver gets and
+/// raise an alert. Runs off the async threads: the system tools it calls
+/// take a while.
+#[cfg(any(target_os = "macos", windows))]
+async fn host_side(
+    settings: &MeshSettings,
+    interface: &str,
+    listeners: &Listeners,
+) -> (HostGuard, Vec<Alert>, MeshSettings) {
+    let mut ports: Vec<u16> = match listeners.local_addrs() {
+        Ok(addresses) => addresses
+            .iter()
+            .map(|(_, address)| address.port())
+            .collect(),
+        Err(error) => {
+            eprintln!("mesh: listen ports: {error}");
+            Vec::new()
+        }
+    };
+    ports.sort_unstable();
+    ports.dedup();
+    let given = settings.clone();
+    let interface = interface.to_owned();
+    let done = tokio::task::spawn_blocking(move || {
+        let mut report = serve::HostReport::default();
+        let recovery = serve::recover_host_once(&mut report);
+        let side = serve::start_host(&given, &recovery, &interface, &ports, &mut report);
+        (side, report)
+    })
+    .await;
+    let (side, report) = match done {
+        Ok(done) => done,
+        // Nothing is held: the guards were dropped with the task.
+        Err(_) => (
+            serve::HostSide {
+                forwarder: None,
+                carried: Vec::new(),
+            },
+            serve::HostReport {
+                forwarding: (
+                    "off",
+                    Some("the host changes stopped unexpectedly".to_owned()),
+                ),
+                ..Default::default()
+            },
+        ),
+    };
+    let network = &settings.network_name;
+    for (kind, detail) in &report.warnings {
+        eprintln!("mesh: {network}: {kind}: {detail}");
+    }
+    let mut served = settings.clone();
+    let mut alerts = Vec::new();
+    if serve::forwards(settings) {
+        let (state, detail) = &report.forwarding;
+        eprintln!(
+            "mesh: {network}: ip_forwarding {state}{}",
+            detail
+                .as_deref()
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default()
+        );
+        let withdrawn = serve::withdraw_uncarried(&mut served, &side.carried);
+        if let Some(alert) = withdrawn_alert(&withdrawn, &report) {
+            alerts.push(alert);
+        }
+    }
+    (side.forwarder, alerts, served)
+}
+
+/// The alert for advertised subnets the machine does not carry: lists them
+/// and, when forwarding is off as a whole, why.
+#[cfg(any(target_os = "macos", windows, test))]
+fn withdrawn_alert(withdrawn: &[IpNet], report: &serve::HostReport) -> Option<Alert> {
+    if withdrawn.is_empty() {
+        return None;
+    }
+    let list = serve::join_subnets(withdrawn);
+    let detail = match &report.forwarding {
+        ("off", Some(reason)) => format!("{list}: {reason}"),
+        _ => format!("{list}: this machine does not carry them"),
+    };
+    Some(Alert {
+        code: if report.lock_held {
+            AlertCode::SubnetRouterLockHeld
+        } else {
+            AlertCode::AdvertiseWithdrawn
+        },
+        address: None,
+        peer: String::new(),
+        detail,
     })
 }
 
@@ -1426,6 +1566,7 @@ fn network_status(instance: &Instance) -> ManagedNetworkStatus {
                     &snapshot,
                     running.started.elapsed(),
                 );
+                status.alerts.extend(running.host_alerts.iter().cloned());
             }
             // The rules stay until the network is stopped or replaced.
             bridge_status(&mut status, running.bridge.as_ref());
@@ -1992,6 +2133,27 @@ mod tests {
     }
 
     #[test]
+    fn subnets_the_machine_does_not_carry_raise_one_alert() {
+        let net = |text: &str| IpNet::parse(text).unwrap();
+        let mut report = serve::HostReport::default();
+        report.forwarding = ("on", None);
+        assert!(withdrawn_alert(&[], &report).is_none());
+        let withdrawn = [net("192.168.1.0/24"), net("fd00:1::/64")];
+        let alert = withdrawn_alert(&withdrawn, &report).unwrap();
+        assert_eq!(alert.code, AlertCode::AdvertiseWithdrawn);
+        assert_eq!(
+            alert.detail,
+            "192.168.1.0/24, fd00:1::/64: this machine does not carry them"
+        );
+        report.forwarding = ("off", Some("pf is off".to_owned()));
+        let alert = withdrawn_alert(&withdrawn[..1], &report).unwrap();
+        assert_eq!(alert.detail, "192.168.1.0/24: pf is off");
+        report.lock_held = true;
+        let alert = withdrawn_alert(&withdrawn[..1], &report).unwrap();
+        assert_eq!(alert.code, AlertCode::SubnetRouterLockHeld);
+    }
+
+    #[test]
     fn without_bridging_the_capability_is_not_listed() {
         let dir = temp_dir("features");
         let mesh = open(&dir).expect("open");
@@ -2087,6 +2249,7 @@ mod tests {
                 task: tokio::spawn(async {}),
                 bridge: None,
                 started: Instant::now(),
+                host_alerts: Vec::new(),
             })),
         });
         mesh.set_subnet_route("mesh-cn".into(), net("192.168.10.0/24"), SubnetRoute::Mesh)

@@ -107,7 +107,7 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 
 Windows 服务没有控制台：由服务管理器启动时，`device` 把标准错误改写到状态目录的 `device.log`（追加；每次启动时超过 1 MiB 的旧日志改名为 `device.log.1`，覆盖更早的一份）。日志内容与其他平台的标准错误相同，不含令牌、凭据与网络密钥。
 
-受管组网在 macOS、Windows 上与 Linux 一样只建立虚拟网卡与路由，不改动主机转发、源地址转换或防火墙；作为完整节点通告局域网网段、或在 Windows 上接受入站连接，需要的主机改动与完整节点 `run` 的做法（`forward_macos.rs`、`forward_windows.rs`）在受管组网中尚未接入，见后续事项。
+受管组网的主机改动（需求 R10）：macOS、Windows 上与完整节点 `run` 用同一套做法（`serve.rs` 的 `start_host`，接 `forward_macos.rs`、`forward_windows.rs`），每个网络启动时各做一次，停止时在网络报告停止之前撤销。进程内第一个网络启动前先放回上次异常退出留下的改动（每个进程只做一次，之后的网络不再做，以免撤掉已在运行的网络的改动）。Windows 上监听端口的完整节点加本网络的入站规则；完整节点通告子网时开转发与源地址转换，规则与限制同 `run`（见 [`mesh-module.md`](../architecture/mesh-module.md) 独立节点一行）。本机不承载的通告网段（转发未开、没有本机接口在该网段上、macOS 上的 IPv6 网段）不通告，网络带告警 `advertise_withdrawn`，`detail` 列出网段与原因；Windows 上主机锁被其他进程（通常是客户端）持有时不做任何主机改动、不通告子网，告警为 `subnet_router_lock_held`。逐条的警告写入标准错误（macOS 为 `/Library/Logs/anixops-mesh-device.log`，Windows 为 `device.log`）。受管网络只在启动时决定通告哪些网段：之后才开转发或接上局域网，需要重启服务。Windows 服务停止时等待仍在进行的防火墙与地址转换撤销（最多 10 秒），剩下的由下次启动或卸载放回。卸载脚本在停止服务后调用 `anixops-mesh restore-host`。Linux 上的受管组网仍不改主机转发，由主机路由器（`mesh-module.md`「Linux 主机改动」）负责。
 
 ## 安装（macOS、Windows）
 
