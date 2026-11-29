@@ -1,0 +1,1 @@
+- 节点程序（内核 0.4，`mesh_regions` 开启时）接受各网络配置中的 `region_request`（面板回送的迁区申请状态，附录 D.7 第 3 条），同时声明 `mesh_region_request_state`；当前区域网络的申请为 `pending` 时 `region_probe.suggestion` 为 `null`（D.9.2）。该字段不属于网络设置，只有它变化时网络不重启；`mesh_regions` 关闭时任一网络带该键（含 `null`）整份返回 400（`regions_disabled`）。

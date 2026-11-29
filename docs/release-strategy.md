@@ -115,28 +115,37 @@ linux-artifact-publish-scope=tag-release-after-all-gates
 `release-policy` 的 “Release version preconditions” 步骤（`.github/scripts/release-version-check.sh`）对手动验证与标签发布都检查：
 
 1. `Cargo.toml` 中 `[workspace.package] version` 等于去掉 `v` 的发布版本（`v0.3.0-rc.1` 对应 `0.3.0-rc.1`），使发布的 `networkcore-linux version`、`anixops-mesh version` 与资产名一致。
-2. `CHANGELOG.md` 含 `## vX.Y.Z[-rc.N] - YYYY-MM-DD` 小节：发布前把 Unreleased 中属于本版本的条目移入该小节。
+2. `CHANGELOG.md` 含 `## vX.Y.Z[-rc.N] - YYYY-MM-DD` 小节：发布前把 `changelog.d/` 中的片段编译进该小节（见下方「更新日志片段」）。该检查本身不变。
 
 两项都在打标签之前通过普通 PR 合入发布所在的分支（`main` 或下方的维护分支）；该提交在这条分支上的 CI 成功后，再对同一提交打标签（门禁 1 读取同一提交在 `main` 或 `release/X.Y` 上成功的 CI）。改动 `Cargo.toml` 的提交在 CI 中总是运行完整矩阵。
+
+### 更新日志片段
+
+PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节，而是新增 `changelog.d/<PR 编号>.<category>.md`（格式与 CI 检查见 [changelog.d/README.md](../changelog.d/README.md)）。
+
+- **编译时机**：在打标签之前、发布准备 PR 中运行 `python3 .github/scripts/changelog_fragments.py compile vX.Y.Z[-rc.N]`（`main` 或 `release/X.Y` 上都一样；在维护分支加 `--branch release/X.Y` 校验版本号）。该 PR 生成 `## vX.Y.Z[-rc.N] - YYYY-MM-DD` 小节并删除已编译的片段，随后才满足上面的发布前置条件 2。CI 把“删除了片段”的 PR 视为发布准备变更，允许其修改 `CHANGELOG.md`，但不允许同时改代码。
+- **挑选到维护分支**：从 `main` 挑选修复到 `release/X.Y` 时，必须同时带上原 PR 的片段文件（同名），它会在补丁版发布准备时编译进补丁版小节；只存在于维护分支的修复在该分支的 PR 里新增片段。
+- **不重复出现**：片段在 `main` 上随原 PR 合入，因此 `main` 上仍留有已在 `release/X.Y` 编译过的同名片段。把版本小节同步回 `main` 的 PR 必须同时用 `changelog_fragments.py prune <文件名...>` 删除 `main` 上这些片段（文件名取自编译提交删除的 `changelog.d/` 文件），这样它们只出现在补丁版小节，不会再进入下一个小版本。
+- 每个 RC 与正式版都按同样方式编译；RC 合并为正式版仍是手工编辑版本小节。
 
 ### 维护分支
 
 - 每个小版本冻结时，从 `main` 的冻结提交创建维护分支 `release/X.Y`（如 `release/0.3`）。该版本的 RC、正式版与补丁版都从这条分支打标签；`main` 继续合入下一个小版本的功能，不因发布而冻结。
 - CI 对 `release/X.Y` 的 push 与 `main` 一样运行；`release-policy` 只接受从 `main` 或与版本号同一 `X.Y` 的 `release/X.Y` 发起的手动验证；`release-ci-gate` 只接受同一提交在 `main` 或 `release/X.Y` 上成功的 CI，其他分支（包括 `release/` 下版本号不符的分支）一律拒绝。
-- 修复先以 PR 合入 `main`（`main` 已不含该问题时除外），再以单独 PR 挑选到 `release/X.Y`，PR 描述引用 `main` 上的原 PR；只存在于维护分支的问题直接对 `release/X.Y` 提 PR。维护分支不接受新功能。
+- 修复先以 PR 合入 `main`（`main` 已不含该问题时除外），再以单独 PR 挑选到 `release/X.Y`（连同原 PR 的 `changelog.d/` 片段文件），PR 描述引用 `main` 上的原 PR；只存在于维护分支的问题直接对 `release/X.Y` 提 PR。维护分支不接受新功能。
 - `release/*` 的分支保护（禁止强推与删除、合并前要求 CI 通过）需要仓库管理员在 GitHub 设置中开启，见 `docs/manual-intervention.md`。
 
 ### 候选版（RC）流程
 
 1. **冻结范围**：发布负责人在 `main` 上选定冻结提交并创建 `release/X.Y`，列出本版本收录的需求、已合并 PR 与审计结论。未完成审计或仍有未修复高危、中危问题的功能不进入候选版：要么先修复并复审，要么在发布说明中明确标为未启用，且默认配置下不可达。
-2. **准备 RC**：对 `release/X.Y` 提 PR，把 workspace 版本改为 `X.Y.Z-rc.N`、新增 CHANGELOG 小节（含“从上一个小版本升级”：配置、命令行、C ABI、管理接口的变化与示例），CI 全绿后合入。
+2. **准备 RC**：对 `release/X.Y` 提 PR，把 workspace 版本改为 `X.Y.Z-rc.N`、编译片段新增 CHANGELOG 小节（含“从上一个小版本升级”：配置、命令行、C ABI、管理接口的变化与示例），CI 全绿后合入。
 3. **验证同一提交**：确认待打标签的提交就是 `release/X.Y` 上 CI 成功的提交；可先以 `workflow_dispatch`（从 `release/X.Y`、输入同一版本号）跑一次发布验证。
    从内核 0.4 起，同一提交的「Mesh end-to-end」工作流（[组网端到端实验床](mesh-e2e.md)）也必须为 `completed` 且 `success`；仍为「待启用」的场景，其功能须在发布说明中标为未启用。
 4. **打 RC 标签**：经负责人同意后推送 `vX.Y.Z-rc.N`，发布工作流产出预发布版本。
 5. **内核验收**：用脱敏的上一个小版本配置（`v0.3.0` 用 `v0.2.0` 配置）验证候选版能加载配置、启动并完成一次实际连接；对有变化的字段给出升级前后示例；用升级前备份验证回退到上一个小版本可用。
 6. **客户端验收**：客户端测试构建固定到 RC 标签的提交 SHA，在受影响平台验证构建、启动、连接与断开；C ABI 有变化时必须包含实际使用该接口的 Apple 客户端；记录客户端提交与内核提交的对应关系。
 7. **阻断问题**：发现阻断问题时，修复按维护分支规则合入 `main` 与 `release/X.Y`，递增 RC 号（`rc.N+1`）重复第 2–6 步；不覆盖已发布的 RC 标签。
-8. **正式版**：最后一个 RC 验收通过且无阻断问题后，对 `release/X.Y` 提 PR 把版本改为 `X.Y.Z`、把 RC 小节合并为正式版小节，合入后经负责人同意对该提交打 `vX.Y.Z` 标签；随后把 CHANGELOG 的版本小节同步回 `main`。正式版与最后一个 RC 之间只允许版本号与发布说明的改动；有代码改动时必须再出一个 RC。
+8. **正式版**：最后一个 RC 验收通过且无阻断问题后，对 `release/X.Y` 提 PR 把版本改为 `X.Y.Z`、把 RC 小节合并为正式版小节，合入后经负责人同意对该提交打 `vX.Y.Z` 标签；随后把 CHANGELOG 的版本小节同步回 `main`，同一个 PR 按「更新日志片段」删除 `main` 上已编译的同名片段。正式版与最后一个 RC 之间只允许版本号与发布说明的改动；有代码改动时必须再出一个 RC。
 
 验收记录（各平台负责人、验证项结果、客户端与内核提交对应关系）写入发布说明或 `docs/manual-intervention.md`。
 
