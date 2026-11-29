@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+### 依赖
+
+- 组网、VLESS 入站与出站、TLS 外观模块改用 x25519-dalek 3（curve25519-dalek 5），不再经自有代码引入受 RUSTSEC-2026-0620 影响的 curve25519-dalek 4；X25519 计算结果不变。WireGuard 依赖的 boringtun 仍使用 x25519-dalek 2，对应的审计忽略项保留。
+
 ### Mesh
 
 - 组网保活：节点收到自己 Ping 的回显（Pong 保持原包头，to 为对端）时不再当作中继包转发，此前保活只在双方 seq 碰巧一致时成立，seq 错开后连接会在约 10 秒后以超时关闭，不中继的节点收不到任何应答；保活延迟随之恢复为真实往返时间。已建立的连接关闭时在 stderr 输出 warning 及原因。
