@@ -81,9 +81,7 @@ async fn next_or_closed(conn: &mut ServerConn, refused: bool) -> Option<Segment>
 fn peer_gone(err: &io::Error) -> bool {
     matches!(
         err.kind(),
-        io::ErrorKind::ConnectionReset
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::UnexpectedEof
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
     )
 }
 
