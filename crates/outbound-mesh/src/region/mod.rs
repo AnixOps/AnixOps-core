@@ -9,11 +9,14 @@
 //!   (D.4, D.5).
 //! - [`suggest`]: re-measurement history and the region change suggestion
 //!   (D.6).
+//! - [`request`]: a network's `region_request`, the state of this node's
+//!   region change request (D.7).
 //! - [`round`] (feature `runtime`): one measurement round over UDP.
 
 pub mod directory;
 pub mod measure;
 pub mod probe;
+pub mod request;
 #[cfg(feature = "runtime")]
 pub mod round;
 pub mod suggest;

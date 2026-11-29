@@ -168,7 +168,7 @@
 
 ### 节点 HTTP 接口的当前实现
 
-成功的 `GET /v1/mesh` 和 `PUT /v1/mesh` 都返回 [`ManagedStatus`](../../crates/outbound-mesh/src/status.rs)。顶层始终序列化 `instance_id`、`networks`、`static_keys`、`backbone` 和 `region_probe`，只有顶层 `alerts` 为空时省略。当前 anixcore 的 `GET /v1/status` 不声明 `mesh_region_requests` 或 `mesh_region_request_state`。这两项是区域迁移规划中的能力名（见[路线 #438](../roadmap-0.5.md)）。`mesh_region_requests` 对应表中规划的 `region_requests` 状态字段和删除路由，当前 HTTP 接口均未提供。`mesh_region_request_state` 对应 `region_request` 配置和撤回流程；能力未声明时，Agent 省略该配置，客户端不显示撤回按钮。管理接口的 `networks[].paths` 始终序列化，关闭自定义路径时为空数组。路径记录里的对端、途经点和不可达点使用虚拟地址。
+成功的 `GET /v1/mesh` 和 `PUT /v1/mesh` 都返回 [`ManagedStatus`](../../crates/outbound-mesh/src/status.rs)。顶层始终序列化 `instance_id`、`networks`、`static_keys`、`backbone` 和 `region_probe`，只有顶层 `alerts` 为空时省略。当前 anixcore 的 `GET /v1/status` 不声明 `mesh_region_requests`：它是区域迁移规划中的能力名（见[路线 #438](../roadmap-0.5.md)），对应表中规划的 `region_requests` 状态字段和删除路由，当前 HTTP 接口均未提供；Agent 节点的迁区申请由网络管理者在面板发起。`mesh_region_request_state` 与 `mesh_region_probe` 同受运维开关 `mesh_regions` 控制、一起列出：此时节点程序接受各网络配置中的 `region_request`（见 [mesh-module.md](mesh-module.md)），只用来在当前区域网络的申请为 `pending` 时让 `region_probe.suggestion` 为 `null`（附录 D.9.2），不改变网络运行，也不出现在应答中；撤回命令属于客户端控制通道。能力未声明时，Agent 省略该配置，客户端不显示撤回按钮。管理接口的 `networks[].paths` 始终序列化，关闭自定义路径时为空数组。路径记录里的对端、途经点和不可达点使用虚拟地址。
 
 网络状态的 `names` 和 `refusedNames` 在各自为空时省略。`networks[].externalBridge` 有三种形态：状态未知时省略，已知没有桥接时为 `null`，桥接生效时为包含摘要、计数和应用时间的对象。
 
@@ -181,7 +181,7 @@ anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供
 | 运维开关 | `features` 中的能力 | 能力缺失时触发拒绝的 `PUT /v1/mesh` 配置 | `error` 字符串前缀 |
 |---|---|---|---|
 | `mesh_backbone` | `mesh_backbone` | 顶层非 `null` 的 `backbone`，允许省略或显式 `null` | `backbone_disabled` |
-| `mesh_regions` | `mesh_region_probe` | 顶层出现 `region`，包括显式 `null` | `regions_disabled` |
+| `mesh_regions` | `mesh_region_probe`、`mesh_region_request_state` | 顶层出现 `region`，或任一网络出现 `region_request`，均包括显式 `null` | `regions_disabled` |
 | `mesh_host_groups` | `mesh_host_groups` | 任一网络的 `host_groups` 非空，允许空列表 | `host_groups_disabled` |
 | `mesh_paths` | `mesh_paths` | 任一网络的 `routing.paths` 非空或 `node.waypoint_relay: true`，允许空列表及 `false` | `paths_disabled` |
 
