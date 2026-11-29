@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Pure-shell contract tests for ci-merge-queue.sh (against a stand-in gh) and for the
+# workflow text that the merge queue flow depends on (AGENT.md「合并队列」).
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+script="${root}/.github/scripts/ci-merge-queue.sh"
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+mkdir -p "${work}/bin"
+
+fail() { echo "::error::merge queue contract failed: $*" >&2; exit 1; }
+
+# Stand-in gh: answers from files named after the request path; a missing file is an API failure.
+cat > "${work}/bin/gh" <<'GH'
+#!/usr/bin/env bash
+set -euo pipefail
+path=""
+for arg in "$@"; do
+  case "${arg}" in repos/*) path="${arg}" ;; esac
+done
+file="${GH_FIXTURES}/$(tr '/' '_' <<< "${path}")"
+[[ -f "${file}" ]] || { echo "gh: ${path}: HTTP 404" >&2; exit 1; }
+cat "${file}"
+GH
+chmod +x "${work}/bin/gh"
+
+fx="${work}/fixtures"
+mkdir -p "${fx}"
+repo=o/r
+sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+run_mode() {
+  local out="${work}/out"
+  : > "${out}"
+  env PATH="${work}/bin:${PATH}" GH_FIXTURES="${fx}" GITHUB_OUTPUT="${out}" REPOSITORY="${repo}" "$@" \
+    bash "${script}" "${MODE}" > /dev/null
+  cat "${out}"
+}
+
+expect() {
+  local want="$1" got="$2" what="$3"
+  [[ "${got}" == "${want}" ]] || fail "${what}: wanted '${want}', got '${got}'"
+}
+
+# defer
+MODE=defer
+pr_env=(EVENT_NAME=pull_request BASE_REF=main PR_NUMBER=7 PR_LABELS='[]')
+rm -f "${fx}"/*
+expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "no rules API answer must not defer"
+echo '[{"type":"pull_request"}]' > "${fx}/repos_o_r_rules_branches_main"
+echo '{"labels":[]}' > "${fx}/repos_o_r_pulls_7"
+expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "no merge_queue rule must not defer"
+echo '[{"type":"pull_request"},{"type":"merge_queue"}]' > "${fx}/repos_o_r_rules_branches_main"
+expect 'macos_defer=true' "$(run_mode "${pr_env[@]}")" "merge_queue rule defers"
+echo '{"labels":[{"name":"ci:apple"}]}' > "${fx}/repos_o_r_pulls_7"
+expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "live ci:apple label must not defer"
+echo '{"labels":[]}' > "${fx}/repos_o_r_pulls_7"
+expect 'macos_defer=false' "$(run_mode EVENT_NAME=pull_request BASE_REF=main PR_NUMBER=7 PR_LABELS='["ci:apple"]')" "payload ci:apple label must not defer"
+expect 'macos_defer=false' "$(run_mode EVENT_NAME=pull_request BASE_REF=release/1.2 PR_NUMBER=7 PR_LABELS='[]')" "only main is deferred"
+expect 'macos_defer=false' "$(run_mode EVENT_NAME=push BASE_REF=main PR_NUMBER=7 PR_LABELS='[]')" "only pull requests are deferred"
+echo 'not json' > "${fx}/repos_o_r_rules_branches_main"
+expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "malformed rules must not defer"
+echo '[{"type":"merge_queue"}]' > "${fx}/repos_o_r_rules_branches_main"
+rm "${fx}/repos_o_r_pulls_7"
+expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "label API failure must not defer"
+
+# verified
+MODE=verified
+rm -f "${fx}"/*
+push_env=(EVENT_NAME=push REF_TYPE=branch REF_NAME=main SHA="${sha}")
+expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "API failure is not verified"
+runs() { # conclusion branch event
+  printf '{"workflow_runs":[{"id":42,"name":"CI","path":".github/workflows/ci.yml","event":"%s","head_sha":"%s","head_branch":"%s","status":"completed","conclusion":"%s","created_at":"2026-01-01T00:00:00Z","run_attempt":1}]}' "$3" "${sha}" "$2" "$1"
+}
+runs_path="repos_o_r_actions_workflows_ci.yml_runs"
+runs success gh-readonly-queue/main/pr-7-abc merge_group > "${fx}/${runs_path}"
+echo '{"total_count":1,"jobs":[{"name":"CI summary","status":"completed","conclusion":"success"}]}' > "${fx}/repos_o_r_actions_runs_42_jobs"
+expect 'verified_run_id=42' "$(run_mode "${push_env[@]}")" "successful merge_group run verifies"
+echo '{"total_count":1,"jobs":[{"name":"CI summary","status":"completed","conclusion":"failure"}]}' > "${fx}/repos_o_r_actions_runs_42_jobs"
+expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "failed CI summary is not verified"
+echo '{"total_count":1,"jobs":[{"name":"Rust build and test","status":"completed","conclusion":"success"}]}' > "${fx}/repos_o_r_actions_runs_42_jobs"
+expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "missing CI summary is not verified"
+echo '{"total_count":1,"jobs":[{"name":"CI summary","status":"completed","conclusion":"success"}]}' > "${fx}/repos_o_r_actions_runs_42_jobs"
+runs failure gh-readonly-queue/main/pr-7-abc merge_group > "${fx}/${runs_path}"
+expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "failed run is not verified"
+runs success feature merge_group > "${fx}/${runs_path}"
+expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "run outside the queue branch is not verified"
+runs success gh-readonly-queue/main/pr-7-abc pull_request > "${fx}/${runs_path}"
+expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "non merge_group run is not verified"
+runs success gh-readonly-queue/main/pr-7-abc merge_group > "${fx}/${runs_path}"
+expect 'verified_run_id=' "$(run_mode EVENT_NAME=push REF_TYPE=tag REF_NAME=v1.0.0 SHA="${sha}")" "tags are never verified"
+expect 'verified_run_id=' "$(run_mode EVENT_NAME=push REF_TYPE=branch REF_NAME=release/1.0 SHA="${sha}")" "release branches are never verified"
+expect 'verified_run_id=' "$(run_mode EVENT_NAME=workflow_dispatch REF_TYPE=branch REF_NAME=main SHA="${sha}")" "manual runs are never verified"
+
+# Workflow text the flow depends on.
+ci="${root}/.github/workflows/ci.yml"
+release="${root}/.github/workflows/release.yml"
+need() { grep -Fq -- "$1" "$2" || fail "missing '$1' in $2"; }
+need 'merge_group:' "${ci}"
+need 'checks_requested' "${ci}"
+need 'ci-merge-queue.sh defer' "${ci}"
+need 'ci-merge-queue.sh verified' "${ci}"
+need 'github.event.merge_group.base_sha' "${ci}"
+need 'github.event.merge_group.head_sha' "${ci}"
+need 'desktop_matrix: ${{ steps.changes.outputs.desktop_matrix }}' "${ci}"
+need 'matrix: ${{ fromJSON(needs.changes.outputs.desktop_matrix) }}' "${ci}"
+need 'actions: read' "${ci}"
+# Every macOS-only job is gated on changes.outputs.macos (JavaScriptCore, iOS libraries).
+jsc_job="$(awk '/^  script-runtime-jsc:/{f=1;next} f&&/^  [a-z]/{exit} f' "${ci}")"
+ios_job="$(awk '/^  ios-runtime-static-libs:/{f=1;next} f&&/^  [a-z]/{exit} f' "${ci}")"
+grep -Fq "needs.changes.outputs.macos == 'true'" <<< "${jsc_job}" || fail "script-runtime-jsc is not gated on changes.outputs.macos"
+grep -Fq "needs.changes.outputs.macos == 'true'" <<< "${ios_job}" || fail "ios-runtime-static-libs is not gated on changes.outputs.macos"
+# No runner label other than a matrix value may name macOS outside these jobs.
+if awk '/^  [a-z-]+:/{job=$1} /runs-on: macos/{print job}' "${ci}" | grep -vxE 'script-runtime-jsc:|ios-runtime-static-libs:'; then
+  fail "a macOS job in ci.yml is not covered by the merge queue deferral"
+fi
+need 'merge_group' "${release}"
+echo "Merge queue contracts passed."

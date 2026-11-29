@@ -9,16 +9,22 @@ on:
     tags:
       - "v*"
   pull_request:
+  # The GitHub merge queue runs the full set (every macOS job included) on the
+  # candidate commit before it reaches main (AGENT.md「合并队列」).
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Superseded pull request runs are cancelled. Runs on main, tags and manual dispatch
-# always finish so every merged commit has a complete result; outside pull requests
-# each commit has its own group, so a merge does not wait for the previous merge's run.
+# Superseded pull request runs are cancelled. Runs on main, tags, manual dispatch and
+# the merge queue always finish so every merged commit has a complete result; outside
+# pull requests each commit has its own group (merge_group runs have their own, so
+# they never queue behind the push run of the same commit), so a merge does not wait
+# for the previous merge's run.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || (github.event_name == 'merge_group' && format('merge-group-{0}', github.sha) || github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -26,6 +32,12 @@ jobs:
     name: Detect changed paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # actions: read finds the merge queue run of a pushed commit; pull-requests: read
+    # reads the PR labels (ci:apple). Neither is used for anything else.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       docs: ${{ steps.changes.outputs.docs }}
       governance: ${{ steps.changes.outputs.governance }}
@@ -43,11 +55,46 @@ jobs:
       changed_file_count: ${{ steps.changes.outputs.changed_file_count }}
       groups: ${{ steps.changes.outputs.groups }}
       validation_matrix: ${{ steps.changes.outputs.validation_matrix }}
+      desktop_matrix: ${{ steps.changes.outputs.desktop_matrix }}
+      macos: ${{ steps.changes.outputs.macos }}
+      macos_deferred: ${{ steps.changes.outputs.macos_deferred }}
+      verified_by_merge_queue: ${{ steps.changes.outputs.verified_by_merge_queue }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      # Pull requests into main defer macOS to the merge queue, but only when the
+      # main ruleset really has a merge_queue rule and the PR has no ci:apple label.
+      # Fails closed: any doubt means macOS runs on the pull request as before.
+      - name: Merge queue active (pull request)
+        id: defer
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: bash .github/scripts/ci-merge-queue.sh defer
+
+      # A push to main whose exact commit the merge queue already verified is not
+      # rebuilt. Never applies to release/* branches, tags or manual runs.
+      - name: Merge queue run for this commit (push to main)
+        id: verified
+        if: github.event_name == 'push' && github.ref_type == 'branch' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/ci-merge-queue.sh verified
 
       - name: Classify changed paths
         id: changes
@@ -55,14 +102,21 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          # merge_group: the queue's candidate against its base (the same fail-closed
+          # classification as a pull request, but a plain two-commit diff).
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before) }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha) }}
+          MACOS_DEFER: ${{ steps.defer.outputs.macos_defer }}
+          VERIFIED_RUN_ID: ${{ steps.verified.outputs.verified_run_id }}
         run: bash .github/scripts/detect-ci-changes.sh
 
       - name: Summarize changed paths
         shell: bash
+        env:
+          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
         run: |
           set -euo pipefail
+          pr_number="$(sed -nE 's#^refs/heads/gh-readonly-queue/.*/pr-([0-9]+)-[0-9a-f]+$#\1#p' <<< "${MERGE_GROUP_HEAD_REF}")"
           {
             echo "### Changed Paths"
             echo
@@ -72,6 +126,14 @@ jobs:
             echo "| Files | ${{ steps.changes.outputs.changed_file_count }} |"
             echo "| Groups | ${{ steps.changes.outputs.groups }} |"
             echo "| Full matrix | ${{ steps.changes.outputs.full_matrix }} |"
+            echo "| macOS jobs | ${{ steps.changes.outputs.macos }} |"
+            echo "| macOS deferred to merge queue | ${{ steps.changes.outputs.macos_deferred }} |"
+            if [[ -n "${pr_number}" ]]; then
+              echo "| Merge queue pull request | #${pr_number} |"
+            fi
+            if [[ -n "${{ steps.changes.outputs.verified_by_merge_queue }}" ]]; then
+              echo "| Verified by merge queue run | [${{ steps.changes.outputs.verified_by_merge_queue }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ steps.changes.outputs.verified_by_merge_queue }}) |"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
   policy-fast:
@@ -260,6 +322,61 @@ jobs:
           grep -qx 'full_matrix=false' "${apple_output}"
           grep -Fqx 'validation_matrix={"include":[{"os":"macos-26","timeout":40}]}' "${apple_output}"
 
+          # Merge queue: a pull request defers macOS only when ci-merge-queue.sh said so,
+          # the merge_group run never defers and always keeps the macOS entries.
+          pr_apple_head="${head_sha}"
+          pr_apple_base="${base_sha}"
+          classify_event() {
+            local event="$1"
+            local output_file="$2"
+            shift 2
+            (
+              cd "${fixture}"
+              env EVENT_NAME="${event}" REF_TYPE=branch \
+                BASE_SHA="${pr_apple_base}" HEAD_SHA="${pr_apple_head}" \
+                GITHUB_OUTPUT="${output_file}" RUNNER_TEMP="${fixture}" "$@" \
+                bash "${classifier}"
+            )
+          }
+          pr_plain_output="${fixture}/pr-plain.output"
+          classify_event pull_request "${pr_plain_output}"
+          grep -qx 'macos=true' "${pr_plain_output}"
+          grep -qx 'macos_deferred=false' "${pr_plain_output}"
+          grep -Fqx 'validation_matrix={"include":[{"os":"macos-26","timeout":40}]}' "${pr_plain_output}"
+          grep -Fq '"label":"macos","targets":"aarch64-apple-darwin x86_64-apple-darwin"' "${pr_plain_output}"
+          pr_deferred_output="${fixture}/pr-deferred.output"
+          classify_event pull_request "${pr_deferred_output}" MACOS_DEFER=true
+          grep -qx 'apple=true' "${pr_deferred_output}"
+          grep -qx 'macos=false' "${pr_deferred_output}"
+          grep -qx 'macos_deferred=true' "${pr_deferred_output}"
+          grep -Fqx 'validation_matrix={"include":[{"os":"ubuntu-latest","timeout":30}]}' "${pr_deferred_output}"
+          grep -Fq '"label":"x86_64-pc-windows-msvc"' "${pr_deferred_output}"
+          if grep -q 'macos-26' "${pr_deferred_output}"; then
+            echo "deferred pull request output still selects macOS" >&2
+            exit 1
+          fi
+          group_deferred_output="${fixture}/group-deferred.output"
+          classify_event merge_group "${group_deferred_output}" MACOS_DEFER=true
+          grep -qx 'macos=true' "${group_deferred_output}"
+          grep -qx 'macos_deferred=false' "${group_deferred_output}"
+          grep -Fqx 'validation_matrix={"include":[{"os":"macos-26","timeout":40}]}' "${group_deferred_output}"
+          push_deferred_output="${fixture}/push-deferred.output"
+          classify_event push "${push_deferred_output}" MACOS_DEFER=true
+          grep -qx 'macos=true' "${push_deferred_output}"
+          grep -qx 'macos_deferred=false' "${push_deferred_output}"
+          push_verified_output="${fixture}/push-verified.output"
+          classify_event push "${push_verified_output}" VERIFIED_RUN_ID=123456
+          grep -qx 'change_source=merge-queue-verified' "${push_verified_output}"
+          grep -qx 'verified_by_merge_queue=123456' "${push_verified_output}"
+          grep -qx 'full_matrix=false' "${push_verified_output}"
+          grep -qx 'groups=none' "${push_verified_output}"
+          grep -qx 'macos=false' "${push_verified_output}"
+          # A verified run id is ignored outside a push to a branch.
+          pr_verified_output="${fixture}/pr-verified.output"
+          classify_event pull_request "${pr_verified_output}" VERIFIED_RUN_ID=123456
+          grep -qx 'verified_by_merge_queue=' "${pr_verified_output}"
+          grep -qx 'macos=true' "${pr_verified_output}"
+
           base_sha="${head_sha}"
           echo unknown > "${fixture}/unknown.file"
           git -C "${fixture}" add unknown.file
@@ -304,6 +421,26 @@ jobs:
           )
           grep -qx 'change_source=tag' "${tag_output}"
           grep -qx 'full_matrix=true' "${tag_output}"
+          grep -qx 'macos=true' "${tag_output}"
+          tag_verified_output="${fixture}/tag-verified.output"
+          (
+            cd "${fixture}"
+            EVENT_NAME=push \
+              REF_TYPE=tag \
+              VERIFIED_RUN_ID=123456 \
+              MACOS_DEFER=true \
+              GITHUB_OUTPUT="${tag_verified_output}" \
+              RUNNER_TEMP="${fixture}" \
+              bash "${classifier}"
+          )
+          grep -qx 'change_source=tag' "${tag_verified_output}"
+          grep -qx 'verified_by_merge_queue=' "${tag_verified_output}"
+          grep -qx 'macos=true' "${tag_verified_output}"
+
+      # The merge queue helper against a stand-in gh, and the workflow text the
+      # merge queue flow depends on (AGENT.md「合并队列」).
+      - name: Merge queue contracts
+        run: bash .github/scripts/test-ci-merge-queue.sh
 
   policy-full:
     name: Repository policy
@@ -674,9 +811,9 @@ jobs:
           done
 
   mesh-node-desktop:
-    name: Mesh node desktop build (${{ matrix.target }})
+    name: Mesh node desktop build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: ${{ matrix.timeout }}
     env:
       CARGO_INCREMENTAL: "0"
     needs:
@@ -684,7 +821,9 @@ jobs:
       - policy-fast
       - detect-projects
     # The release form of anixops-mesh for macOS and Windows, built with the
-    # script the release workflow uses.
+    # script the release workflow uses. One macOS job builds both Apple targets
+    # one after the other; a pull request defers it to the merge queue (the
+    # matrix then holds only the Windows entries, see detect-ci-changes.sh).
     if: >-
       ${{
         needs.detect-projects.outputs.rust == 'true' &&
@@ -699,16 +838,7 @@ jobs:
       }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-26
-            target: aarch64-apple-darwin
-          - os: macos-26
-            target: x86_64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: windows-latest
-            target: aarch64-pc-windows-msvc
+      matrix: ${{ fromJSON(needs.changes.outputs.desktop_matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -722,16 +852,20 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: mesh-node-${{ matrix.target }}
+          key: mesh-node-${{ matrix.label }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Build anixops-mesh
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
         run: |
           set -euo pipefail
-          .github/scripts/build-mesh-node.sh "${TARGET}" ci dist/mesh-node
+          for target in ${TARGETS}; do
+            echo "::group::${target}"
+            .github/scripts/build-mesh-node.sh "${target}" ci dist/mesh-node
+            echo "::endgroup::"
+          done
 
       # The release ships wintun.dll beside the Windows program: the pinned
       # package and the architecture of each DLL are checked here first.
@@ -739,7 +873,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.targets }}
         run: |
           $ErrorActionPreference = "Stop"
           $arch = if ($env:TARGET -like "aarch64-*") { "arm64" } else { "amd64" }
@@ -750,26 +884,26 @@ jobs:
       # stand-in for Control (private CA), report, revoke the token,
       # uninstall (docs/deploy/mesh-device.md).
       - name: Device service smoke test (macOS)
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: runner.os == 'macOS'
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: aarch64-apple-darwin
         run: |
           set -euo pipefail
           .github/scripts/mesh-device-smoke-macos.sh "${PWD}/dist/mesh-node/anixops-mesh-ci-${TARGET}" "${RUNNER_TEMP}/mesh-device"
 
       - name: Device service smoke certificates (Windows)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.targets == 'x86_64-pc-windows-msvc'
         shell: bash
         run: |
           set -euo pipefail
           .github/scripts/mesh-device-certs.sh "${RUNNER_TEMP}/mesh-device/certs"
 
       - name: Device service smoke test (Windows)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.targets == 'x86_64-pc-windows-msvc'
         shell: pwsh
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.targets }}
         run: |
           $ErrorActionPreference = "Stop"
           & .github/scripts/mesh-device-smoke-windows.ps1 `
@@ -849,9 +983,11 @@ jobs:
       - policy-fast
       - detect-projects
     # Same condition as the other Rust jobs: a documentation-only change does
-    # not build the feature matrix or take a macOS runner.
+    # not build the feature matrix or take a macOS runner. A pull request defers
+    # it to the merge queue (changes.outputs.macos); ci-summary reports that.
     if: >-
       ${{
+        needs.changes.outputs.macos == 'true' &&
         needs.detect-projects.outputs.rust == 'true' &&
         (
           needs.changes.outputs.full_matrix == 'true' ||
@@ -1163,6 +1299,7 @@ jobs:
       - detect-projects
     if: >-
       ${{
+        needs.changes.outputs.macos == 'true' &&
         needs.detect-projects.outputs.rust == 'true' &&
         (
           needs.changes.outputs.full_matrix == 'true' ||
@@ -1251,6 +1388,10 @@ jobs:
           CHANGE_RELEASE_SENSITIVE: ${{ needs.changes.outputs.release_sensitive }}
           CHANGE_FULL_MATRIX: ${{ needs.changes.outputs.full_matrix }}
           CHANGE_UNKNOWN: ${{ needs.changes.outputs.unknown }}
+          CHANGE_MACOS: ${{ needs.changes.outputs.macos }}
+          CHANGE_MACOS_DEFERRED: ${{ needs.changes.outputs.macos_deferred }}
+          VERIFIED_BY_MERGE_QUEUE: ${{ needs.changes.outputs.verified_by_merge_queue }}
+          EVENT_NAME: ${{ github.event_name }}
           DETECTED_GO: ${{ needs.detect-projects.outputs.go }}
           DETECTED_RUST: ${{ needs.detect-projects.outputs.rust }}
           RESULT_CHANGES: ${{ needs.changes.result }}
@@ -1304,8 +1445,39 @@ jobs:
 
           ran_jobs=()
           skipped_jobs=()
+          deferred_jobs=()
           failed_jobs=()
           gate_failures=()
+
+          # macOS runners are deferred to the merge queue only on a pull request;
+          # on merge_group, push, tags and manual runs every selected job is required.
+          macos_deferred=false
+          if [[ "${CHANGE_MACOS_DEFERRED}" == true ]]; then
+            if [[ "${EVENT_NAME}" == pull_request && "${CHANGE_MACOS}" != true ]]; then
+              macos_deferred=true
+            else
+              gate_failures+=("macOS jobs were deferred outside a pull request")
+            fi
+          elif [[ "${CHANGE_MACOS}" != true && -z "${VERIFIED_BY_MERGE_QUEUE}" ]]; then
+            gate_failures+=("macOS jobs were disabled without a merge queue deferral")
+          fi
+          if [[ -n "${VERIFIED_BY_MERGE_QUEUE}" && "${EVENT_NAME}" != push ]]; then
+            gate_failures+=("merge queue verification applies only to a push to main")
+          fi
+
+          # JavaScriptCore conformance and the iOS static libraries run only on macOS runners.
+          jsc_required="${rust_required}"
+          ios_runtime_job_required="${ios_runtime_required}"
+          if [[ "${macos_deferred}" == true ]]; then
+            if [[ "${jsc_required}" == true ]]; then deferred_jobs+=("JavaScriptCore script conformance"); fi
+            if [[ "${ios_runtime_job_required}" == true ]]; then deferred_jobs+=("iOS runtime static libraries"); fi
+            if [[ "${workspace_required}" == true || "${go_required}" == true || "${rust_required}" == true ]]; then
+              deferred_jobs+=("macOS entries of Workspace smoke, Go build and test, Rust build and test")
+            fi
+            if [[ "${rust_required}" == true ]]; then deferred_jobs+=("Mesh node desktop build (macos)"); fi
+            jsc_required=false
+            ios_runtime_job_required=false
+          fi
 
           record_job() {
             local name="$1"
@@ -1352,8 +1524,8 @@ jobs:
           record_job "Mesh node static build" "${RESULT_MESH_NODE_STATIC}" "${rust_required}"
           record_job "Mesh node desktop build" "${RESULT_MESH_NODE_DESKTOP}" "${rust_required}"
           record_job "Mesh external bridge (nftables)" "${RESULT_MESH_BRIDGE_NETNS}" "${rust_required}"
-          record_job "JavaScriptCore script conformance" "${RESULT_SCRIPT_RUNTIME_JSC}" "${rust_required}"
-          record_job "iOS runtime static libraries" "${RESULT_IOS_RUNTIME_LIBS}" "${ios_runtime_required}"
+          record_job "JavaScriptCore script conformance" "${RESULT_SCRIPT_RUNTIME_JSC}" "${jsc_required}"
+          record_job "iOS runtime static libraries" "${RESULT_IOS_RUNTIME_LIBS}" "${ios_runtime_job_required}"
 
           join_list() {
             local joined
@@ -1386,6 +1558,8 @@ jobs:
             echo "| Changed groups | ${CHANGE_GROUPS} |"
             echo "| Ran jobs | $(join_list "${ran_jobs[@]}") |"
             echo "| Skipped jobs | $(join_list "${skipped_jobs[@]}") |"
+            echo "| Deferred to merge queue | $(join_list "${deferred_jobs[@]}") |"
+            echo "| Verified by merge queue run | ${VERIFIED_BY_MERGE_QUEUE:-none} |"
             echo "| Failed jobs | $(join_list "${failed_jobs[@]}") |"
             echo "| Next action | ${next_action} |"
             echo
@@ -1420,8 +1594,8 @@ jobs:
             echo "| Mesh node static build | ${rust_required} | ${RESULT_MESH_NODE_STATIC} |"
             echo "| Mesh node desktop build | ${rust_required} | ${RESULT_MESH_NODE_DESKTOP} |"
             echo "| Mesh external bridge (nftables) | ${rust_required} | ${RESULT_MESH_BRIDGE_NETNS} |"
-            echo "| JavaScriptCore script conformance | ${rust_required} | ${RESULT_SCRIPT_RUNTIME_JSC} |"
-            echo "| iOS runtime static libraries | ${ios_runtime_required} | ${RESULT_IOS_RUNTIME_LIBS} |"
+            echo "| JavaScriptCore script conformance | ${jsc_required} | ${RESULT_SCRIPT_RUNTIME_JSC} |"
+            echo "| iOS runtime static libraries | ${ios_runtime_job_required} | ${RESULT_IOS_RUNTIME_LIBS} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "commit-sha=${{ github.sha }}"
@@ -1430,6 +1604,7 @@ jobs:
           echo "changed-groups=${CHANGE_GROUPS}"
           echo "ran-jobs=$(join_list "${ran_jobs[@]}")"
           echo "skipped-jobs=$(join_list "${skipped_jobs[@]}")"
+          echo "deferred-jobs=$(join_list "${deferred_jobs[@]}")"
           echo "failed-jobs=$(join_list "${failed_jobs[@]}")"
           echo "ci-gate-conclusion=${gate_conclusion}"
 

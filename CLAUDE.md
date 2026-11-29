@@ -13,6 +13,15 @@ Claude 或其他 AI 编码助手在本仓库工作时必须遵守：
 - 失败时只读取失败 job/step 日志；只有对应 run `completed` 且 `success` 时才能声称 CI 通过。
 - 用户可见的改动（`crates/`、`apps/`、`third_party/` 下的代码）在 `changelog.d/` 新增一个片段文件 `<PR 编号>.<category>.md`，不得直接编辑 `CHANGELOG.md` 的 Unreleased 小节；格式、检查与发布时编译见 [changelog.d/README.md](changelog.d/README.md)。
 
-CI 根据本次提交的修改范围选择验证任务：纯文档不构建所有平台，Linux 专属修改只运行 Linux 验证，Windows 专属修改只运行 Windows 验证，共享代码或 workflow 变化运行完整矩阵。tag 发布和手动触发始终运行完整验证。
+CI 根据本次提交的修改范围选择验证任务：纯文档不构建所有平台，Linux 专属修改只运行 Linux 验证，Windows 专属修改只运行 Windows 验证，共享代码或 workflow 变化运行完整矩阵。tag 发布和手动触发始终运行完整验证。启用合并队列后，pull request 只跑快速检查，所有 macOS 任务推迟到合并队列（`merge_group`）运行；见下文「合并队列」。
 
 `pending_ci` 只是状态记录，不是停止条件。`queued`/`in_progress` 时不等待、不轮询、不重复读取未变化文件或重复输出状态，继续不依赖该 run 的后续工作；只有明确 `failure` 才暂停新增功能并读取失败 job/step 日志。
+
+## 合并队列
+
+- `main` 使用 GitHub 合并队列。pull request 只跑快速检查，不占用 macOS runner（macOS 任务：workspace-smoke / go-build-test / rust-build-test 的 macOS 项、mesh-node-desktop 的 macOS 项、script-runtime-jsc、ios-runtime-static-libs）；这些任务在合并队列（`merge_group` 事件）里和其余任务一起完整运行，通过后提交才会进入 `main`。
+- 线程在 PR 其余检查全绿后用自动合并（auto-merge）把 PR 放入队列，不再直接合并。
+- 需要提前看 macOS 结果时，给 PR 加 `ci:apple` 标签并重新运行 CI，macOS 任务就在 PR 上运行。
+- 队列里的 PR 失败会被移出队列；修好后重新入队。
+- 队列已验证的提交推送到 `main` 后，push 触发的 CI 不重复构建（`CI summary` 里记录对应的队列 run）；tag、`release/*` 分支和手动触发仍运行完整验证。
+- 合并队列未启用（`main` 规则集没有 `merge_queue` 规则）或查询失败时，CI 与以前完全一致，macOS 任务照常在 PR 上运行。
