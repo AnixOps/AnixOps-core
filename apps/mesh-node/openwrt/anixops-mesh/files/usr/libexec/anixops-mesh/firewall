@@ -54,9 +54,14 @@ rules() {
 	) 9> "${LOCK}"
 }
 
-# claim: this watcher owns the rules from now on.
+# claim: this watcher owns the rules from now on. Under the lock: an old
+# watcher's release reads and removes WATCHER under it too, so it can never
+# remove this claim after clearing.
 claim() {
-	mkdir -p "${WATCHER%/*}" && echo "$$" > "${WATCHER}"
+	(
+		flock 9 || exit 1
+		mkdir -p "${WATCHER%/*}" && echo "$$" > "${WATCHER}"
+	) 9> "${LOCK}"
 }
 
 # release: the rules removed on stop, unless a newer watcher owns them by
