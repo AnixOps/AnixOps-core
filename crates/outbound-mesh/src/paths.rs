@@ -1239,6 +1239,24 @@ impl PathRuntime {
             .find_map(|owner| waypoint::match_path(&self.paths, address, member, Some(*owner)))
     }
 
+    /// The waypoints that traffic to member `destination` is sure to
+    /// cross, in order, while its `to_peer` path is `active` or
+    /// `first_hop_only`: every waypoint, the leading run that is
+    /// encapsulated, or the first-hop neighbour (`mesh-status.md`,
+    /// `members[].path`). `None` when the member has no such path or it is
+    /// in another state, or the destination is the first waypoint itself.
+    pub fn kept_waypoints(&self, destination: u32) -> Option<Vec<u32>> {
+        let entry = self.entries.iter().find(|entry| {
+            matches!(entry.path.target, PathTarget::Peer(_))
+                && entry.destination == Some(destination)
+        })?;
+        match &entry.plan {
+            Plan::Strict(waypoints) | Plan::Prefix { waypoints, .. } => Some(waypoints.clone()),
+            Plan::FirstHop { neighbour, .. } => Some(vec![*neighbour]),
+            Plan::Pending | Plan::Direct | Plan::Fallback { .. } => None,
+        }
+    }
+
     /// The paths for the status (`mesh-status.md`, `paths[]`).
     pub fn status(&self, facts: &dyn Facts, now: Instant) -> Vec<PathStatus> {
         self.entries

@@ -2012,6 +2012,32 @@ impl Node {
         self.path_round(rng, now);
     }
 
+    /// The expected route to member `peer` while its `to_peer` path is
+    /// `active` or `first_hop_only`, first hop first and `peer` last
+    /// (`mesh-status.md`, `members[].path` and `hops`): through each
+    /// waypoint it is sure to cross, with the default route of this node's
+    /// topology between them and from the last one on. `None` without such
+    /// a path, or when a segment has no route in the topology.
+    pub fn custom_route(&self, peer: u32) -> Option<Vec<u32>> {
+        let waypoints = self.paths.kept_waypoints(peer)?;
+        let metric = self.policy_metric();
+        let mut route = Vec::new();
+        let mut from = self.local.id;
+        for &next in waypoints.iter().chain(std::iter::once(&peer)) {
+            if next == from {
+                continue;
+            }
+            let routes = if from == self.local.id {
+                self.compute_routes(metric)
+            } else {
+                routes_from(&self.sync, &self.peer_map, from, metric)
+            };
+            route.extend_from_slice(&routes.get(&next)?.path);
+            from = next;
+        }
+        Some(route)
+    }
+
     /// The custom paths and their states (`mesh-status.md`, `paths[]`).
     pub fn path_status(&self, now: Instant) -> Vec<PathStatus> {
         let facts = facts!(self);
@@ -3243,6 +3269,9 @@ mod tests {
         assert_eq!(status[0].state, "active");
         assert_eq!(status[0].id, "peer:10.144.0.3");
         assert_eq!(status[0].reason, None);
+        // The status shows the route through the waypoint.
+        assert_eq!(net.nodes[0].custom_route(102), Some(vec![103, 102]));
+        assert_eq!(net.nodes[0].custom_route(101), None);
 
         // The first packet may set up the end-to-end session first.
         let warm = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
@@ -3324,8 +3353,10 @@ mod tests {
         for _ in 0..12 {
             net.tick(Duration::from_secs(1));
         }
-        // Never encapsulated: at most the first-hop policy (spec §17.2.3).
-        assert_ne!(net.nodes[0].path_status(net.now)[0].state, "active");
+        // Never encapsulated: at most the first-hop policy (spec §17.2.3),
+        // whose expected route still starts at node 3.
+        assert_eq!(net.nodes[0].path_status(net.now)[0].state, "first_hop_only");
+        assert_eq!(net.nodes[0].custom_route(102), Some(vec![103, 102]));
 
         // A type-40 packet for node 3 is dropped and counted, not relayed.
         let dropped = net.nodes[3].path_counters().dropped;
@@ -3395,6 +3426,7 @@ mod tests {
         );
         let status = net.nodes[0].path_status(net.now);
         assert_eq!(status[0].reason, Some(crate::waypoint::Reason::NoEcho));
+        assert_eq!(net.nodes[0].custom_route(102), None);
         assert_eq!(status[0].unreachable, Some(IpAddr::from([10, 144, 0, 4])));
         // Traffic takes the default route again.
         net.delivered.clear();
