@@ -48,6 +48,10 @@ case "${format}" in
 		next_pkgs="$(ls "${pkg_dir}"/upgrade/anixops-mesh_*_"${arch}".ipk "${pkg_dir}"/upgrade/luci-app-anixops-mesh_*_all.ipk)"
 		pm_update() { PATH="/tmp/feed-bin:${PATH}" opkg update; }
 		pm_install() { PATH="/tmp/feed-bin:${PATH}" opkg install "$@"; }
+		pm_install_feed() { pm_install "$@"; }
+		# Lists are checked against the release keys (usign), packages
+		# against the lists' checksums, wherever they were downloaded from.
+		pm_verifies() { grep -q '^option check_signature' /etc/opkg.conf; }
 		pm_reinstall() { opkg install --force-reinstall "${main_pkg}"; }
 		pm_remove() { opkg remove "$@"; }
 		pm_installed() { opkg status "$1" | grep -q '^Status: .* installed'; }
@@ -60,6 +64,9 @@ case "${format}" in
 		pm_update() { apk update; }
 		# Local packages are not signed by the OpenWrt build key.
 		pm_install() { apk add --allow-untrusted "$@"; }
+		# The feeds' packages are verified against the release keys.
+		pm_install_feed() { apk add "$@"; }
+		pm_verifies() { [ -n "$(ls /etc/apk/keys 2> /dev/null)" ]; }
 		pm_reinstall() { apk fix --reinstall anixops-mesh; }
 		pm_remove() { apk del "$@"; }
 		pm_installed() { apk info -e "$1" > /dev/null; }
@@ -101,6 +108,7 @@ deps_missing() {
 # the list, wherever they came from. apk fetches by itself and has not
 # shown the errors. The lists are also fetched again as a whole until every
 # dependency is in; a dependency still missing fails the test.
+pm_verifies || fail "the package manager must verify the release feeds' signatures"
 mkdir -p /tmp/feed-bin
 cat > /tmp/feed-bin/wget <<'EOF'
 #!/bin/sh
@@ -148,7 +156,7 @@ while :; do
 	# kmod-tun's own scripts load the module, which a container cannot do;
 	# the dependencies only have to be present so that our packages install.
 	# shellcheck disable=SC2086 # one word per package
-	pm_install ${deps} || true
+	pm_install_feed ${deps} || true
 	deps_missing || break
 	[ "${attempt}" -lt 4 ] || break
 	echo "the release feeds did not answer in full; again in $((attempt * 15)) s"
@@ -855,6 +863,32 @@ done
 kill -TERM "${watcher}"
 wait "${watcher}" || true
 [ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "stopping the watcher removes the rules"
+# A restart: the new watcher has synced before the old one stops. The old
+# one's clear must not undo the new one's rules; the new one's still does.
+ANIXOPS_MESH_FIREWALL_INTERVAL=1 /usr/libexec/anixops-mesh/firewall watch &
+old_watcher=$!
+tries=0
+until [ "$(cat /var/run/anixops-mesh/firewall-watcher 2> /dev/null)" = "${old_watcher}" ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "watcher did not claim the rules"
+	sleep 1
+done
+ANIXOPS_MESH_FIREWALL_INTERVAL=1 /usr/libexec/anixops-mesh/firewall watch &
+new_watcher=$!
+tries=0
+until [ "$(cat /var/run/anixops-mesh/firewall-watcher 2> /dev/null)" = "${new_watcher}" ] &&
+	[ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "new watcher did not take over"
+	sleep 1
+done
+kill -TERM "${old_watcher}"
+wait "${old_watcher}" || true
+[ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ] || fail "the old watcher's stop undid the new watcher's rules"
+kill -TERM "${new_watcher}"
+wait "${new_watcher}" || true
+[ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "the current watcher's stop removes the rules"
+[ ! -e /var/run/anixops-mesh/firewall-watcher ] || fail "the current watcher's stop releases the rules"
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 end
 

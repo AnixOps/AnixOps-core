@@ -316,8 +316,9 @@ function same(section, options) {
 
 // The firewall file replaced by CONTENT in one rename, with the mode and
 // owner kept; false (with the reason printed) leaves it as it was. The copy
-// is read back after it reached the disk, so that a full overlay never
-// leaves a cut-off file in its place.
+// is synced to the flash and then read back (from the page cache: this
+// catches a short or cut-off write, as on a full overlay; the sync is what
+// puts it on the flash), so that no cut-off file ever takes its place.
 function replace_firewall(content) {
 	const out = popen(`mktemp ${TEMP}.XXXXXX`, 'r');
 	const temp = trim(out?.read('all') ?? '');
@@ -468,9 +469,10 @@ function main(mode) {
 	if (!stat(FIREWALL))
 		return fail(`${FIREWALL} is missing (the firewall4 package)`);
 	// Runs are serialised by the caller's lock (the firewall script);
-	// copies a stopped run left behind go first.
+	// copies a stopped run left behind go first (also the fixed name the
+	// first releases used).
 	system([ 'mkdir', '-p', RUN_DIR ]);
-	system(`rm -rf ${TEMP}.* ${RUN_DIR}/uci.*`);
+	system(`rm -rf ${TEMP} ${TEMP}.* ${RUN_DIR}/uci.*`);
 	const out = popen(`mktemp -d ${RUN_DIR}/uci.XXXXXX`, 'r');
 	const dir = trim(out?.read('all') ?? '');
 	out?.close();
