@@ -760,10 +760,12 @@ mod tests {
                         format!(r#"{{"table":{{"family":"{family}","name":"{name}","handle":1}}}}"#)
                     })
                     .collect();
-                return Ok(format!(
-                    r#"{{"nftables":[{{"metainfo":{{"json_schema_version":1}}}},{}]}}"#,
-                    tables.join(",")
-                ));
+                // nft lists the metainfo first, then each table.
+                let items: Vec<String> =
+                    std::iter::once(r#"{"metainfo":{"json_schema_version":1}}"#.to_owned())
+                        .chain(tables)
+                        .collect();
+                return Ok(format!(r#"{{"nftables":[{}]}}"#, items.join(",")));
             }
             if let ["-j", "list", "table", "inet", name] = args {
                 let scripts = self.table_scripts.lock().unwrap();
