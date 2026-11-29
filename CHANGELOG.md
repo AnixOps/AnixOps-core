@@ -6,6 +6,7 @@
 
 ### Mesh
 
+- 无 Agent 设备（Linux）：状态目录归非 root 用户时，root 启动的 `device`、`enroll`、`device-status`、`subnet-request`、`region-request` 先切换为该用户再打开状态目录（`setgroups(0)`、`setgid`、`setuid`，`PR_SET_NO_NEW_PRIVS`，切换后自检，任何一步失败即退出），`device` 只保留 `CAP_NET_ADMIN`（bounding 集一并收窄），其余子命令不保留能力；状态目录归 root 或不存在时行为不变；`enroll --token-file` 在切换前读入。`capabilities` 增加 `identity_switch` 与命令 `device-config`。新子命令 `device-config --state-dir DIR` 切换后经目录描述符读取 `config.json`（不跟随链接、只读普通文件、至多 1 MiB，以非阻塞方式打开，命名管道不再使读取挂住），只打印防火墙需要的 `role`、`listen`（`transport`、`port`）与 `subnets.advertise`。状态套接字交给 `anixops-mesh` 组时被系统拒绝（`EPERM`）改为保持进程自己的组、权限 0600。见 `docs/deploy/mesh-device.md`「运行身份」。
 - `external_routes`（#450 审计 M-1、L-1–L-4）：只改标注后旧 profile 的组网出站照常连接；`name` 拒绝空白与控制字符，`cidr` 拒绝默认路由与虚拟网段重叠；暂缓中的网络与桥接放行名单同时改动时也不因标注重建。
 - 外部网络桥接的启动清理（#347/#395 审计低危项）：有活动标记但清理没有完成时（找不到 `nft`、删表失败、删除连接跟踪条目失败、标记读不出），标记保留，并在顶层与每个网络的 `alerts` 中给出新告警 `external_bridge_cleanup_failed`，各网络省略 `externalBridge`；此前只写日志，找不到 `nft` 时还会删除标记。删表后未能删除的连接跟踪名单写入标记，下次启动一并删除。主机锁被占用时重试约 2 秒，避免与开关关闭进程的短暂清理撞上后整个生命周期都处于 `external_bridge_lock_held`。文档补充命名空间前提、持锁与清理失败的处理步骤和 Agent 状态文件的完整路径。
 - 边界节点不再把落在本网络某组地址段内（含相等）的其他区域汇总网段通告进本区，组变化时立即重算；本机承载网段变化（如热更新增组）后汇总网段按剩余名额重新裁剪，字段 5 合计不超过 256 条（本机设置的通告在前）。受管网络停机改为先撤回通告、等节点停止后再拆除外部网络桥接规则，撤回等待期间桥接路由不再被黑洞（规范 §15.7 第 6 条）。

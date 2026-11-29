@@ -7,6 +7,10 @@ does, with no networks:
 
 - POST /api/v5/mesh/device/enroll: 201 for the credential mse_ci-smoke.
 - GET /api/v5/mesh/device/config: 200 {"data":{"networks":[]}}.
+
+While the file DIR/networks.json exists (a JSON list), its networks are
+answered instead of none, by enrolment and by every configuration read; the
+privilege test (mesh-device-privdrop-linux.sh) writes it.
 - POST /api/v5/mesh/device/report: 204.
 
 Config and report need the device token; while the file DIR/revoke exists
@@ -37,6 +41,14 @@ def count(directory, kind):
         value = 0
     with open(path, "w", encoding="ascii") as handle:
         handle.write(str(value + 1))
+
+
+def networks(directory):
+    try:
+        with open(os.path.join(directory, "networks.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return []
 
 
 def handler(directory):
@@ -76,7 +88,7 @@ def handler(directory):
                         "data": {
                             "device_id": DEVICE_ID,
                             "device_token": TOKEN,
-                            "config": {"networks": []},
+                            "config": {"networks": networks(directory)},
                         }
                     },
                 )
@@ -96,7 +108,7 @@ def handler(directory):
                 if not self.authorized():
                     self.answer(401, {"error": {"code": "unauthorized"}})
                     return
-                self.answer(200, {"data": {"networks": []}})
+                self.answer(200, {"data": {"networks": networks(directory)}})
             else:
                 self.answer(404, {"error": {"code": "not_found"}})
 

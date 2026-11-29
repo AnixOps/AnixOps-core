@@ -301,8 +301,10 @@ fn client(file: &DeviceFile) -> Result<Client, Exit> {
         .map_err(|error| Exit::new(EXIT_USAGE, "control", error.to_string()))
 }
 
-/// A credential from a file: at most 4 KiB, trimmed.
-fn read_credential(path: &Path) -> Result<String, Exit> {
+/// A credential from a file: at most 4 KiB. `enroll` reads it before the
+/// process changes identity (a file only root can read, written by the
+/// installer or the web interface), then hands the text over.
+pub fn read_credential(path: &Path) -> Result<String, Exit> {
     use std::io::Read;
     let mut text = String::new();
     std::fs::File::open(path)
@@ -571,7 +573,8 @@ fn measure_regions(client: &Client, credential: &str) -> Result<BTreeMap<String,
 /// Options of `enroll`.
 pub struct EnrollOptions<'a> {
     pub control: &'a str,
-    pub token_file: &'a Path,
+    /// The credential's text, as [`read_credential`] returns it.
+    pub credential: &'a str,
     pub state_dir: &'a Path,
     pub latencies: &'a [String],
     pub ca_file: Option<&'a Path>,
@@ -583,8 +586,7 @@ pub struct EnrollOptions<'a> {
 /// and the first configuration. Returns the device id.
 pub fn enroll(options: &EnrollOptions<'_>) -> Result<Value, Exit> {
     let host = RealHost::default();
-    let credential = read_credential(options.token_file)?;
-    let credential = device::enroll_token(&credential)
+    let credential = device::enroll_token(options.credential)
         .map_err(|rejection| Exit::rejected(EXIT_USAGE, "usage", &rejection))?;
     let control = device::control_url(options.control)
         .map_err(|rejection| Exit::rejected(EXIT_USAGE, "usage", &rejection))?;
@@ -810,6 +812,17 @@ fn request_id(body: &[u8]) -> Option<Value> {
 pub fn device_status(state_dir: &Path) -> Result<Value, Exit> {
     local_status::query(&State::new(state_dir).socket())
         .map_err(|error| Exit::new(EXIT_OTHER, "not_running", error.to_string()))
+}
+
+/// `device-config`: what the OpenWrt firewall needs of `config.json` (see
+/// [`device::firewall_view`]); a device that has no configuration yet gets
+/// an empty network list. The file is read through the checked state
+/// directory, without following a link, only as a regular file and at most
+/// 1 MiB, and checked again as the service checks it.
+pub fn device_config(state_dir: &Path) -> Result<Value, Exit> {
+    let host = RealHost::default();
+    let config = State::new(state_dir).config_kept(&host, true)?;
+    Ok(device::firewall_view(&config))
 }
 
 /// What the service shares with the status socket.

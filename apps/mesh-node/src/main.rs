@@ -27,6 +27,7 @@ const USAGE: &str = "usage:
                         [--latency CODE=MS]... [--ca-file FILE] [--regions]
   anixops-mesh device   --state-dir DIR
   anixops-mesh device-status --state-dir DIR
+  anixops-mesh device-config --state-dir DIR
   anixops-mesh subnet-request --state-dir DIR [--cidr CIDR]...
   anixops-mesh region-request --state-dir DIR --region CODE [--reason TEXT]
   anixops-mesh region-request --state-dir DIR --withdraw
@@ -197,9 +198,24 @@ fn run_node(options: &Options) -> Result<ExitCode, ExitCode> {
     }
 }
 
+/// One JSON line on standard error and the exit code of a failed device
+/// command.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn report_exit(exit: mesh_node::device_run::Exit) -> ExitCode {
+    eprintln!(
+        "{}",
+        serde_json::json!({ "error": exit.kind, "detail": exit.detail })
+    );
+    ExitCode::from(exit.code)
+}
+
 /// The device without the Agent: `enroll`, `device`, `device-status`,
-/// `subnet-request`, `region-request`. Errors are one JSON line on standard error with the
-/// exit code of `docs/deploy/mesh-device.md`.
+/// `device-config`, `subnet-request`, `region-request`. Errors are one JSON
+/// line on standard error with the exit code of `docs/deploy/mesh-device.md`.
+///
+/// On Linux the process first becomes the owner of the state directory when
+/// root starts it on a directory of another user (`mesh_node::privdrop`).
+/// What only root can read is read before that: the credential of `enroll`.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run_device(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
     use mesh_node::device_run::{self, EnrollOptions, Exit};
@@ -212,14 +228,26 @@ fn run_device(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
     if command == "device" {
         return device_service_windows(state_dir);
     }
+    let credential = if command == "enroll" {
+        let (Some(_), Some(token_file)) = (&options.control, &options.token_file) else {
+            return Err(fail("usage", "--control and --token-file are required"));
+        };
+        Some(device_run::read_credential(token_file).map_err(report_exit)?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(device_command) = mesh_node::privdrop::Command::parse(command) {
+        mesh_node::privdrop::enter(device_command, &state_dir).map_err(report_exit)?;
+    }
     let result: Result<Option<serde_json::Value>, Exit> = match command {
         "enroll" => {
-            let (Some(control), Some(token_file)) = (&options.control, &options.token_file) else {
+            let (Some(control), Some(credential)) = (&options.control, &credential) else {
                 return Err(fail("usage", "--control and --token-file are required"));
             };
             device_run::enroll(&EnrollOptions {
                 control,
-                token_file,
+                credential,
                 state_dir: &state_dir,
                 latencies: &options.latencies,
                 ca_file: options.ca_file.as_deref(),
@@ -229,6 +257,7 @@ fn run_device(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
         }
         "device" => device_run::device_service(&state_dir).map(|()| None),
         "device-status" => device_run::device_status(&state_dir).map(Some),
+        "device-config" => device_run::device_config(&state_dir).map(Some),
         "region-request" => device_run::region_request(
             &state_dir,
             options.region.as_deref(),
@@ -244,13 +273,7 @@ fn run_device(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Ok(None) => Ok(ExitCode::SUCCESS),
-        Err(exit) => {
-            eprintln!(
-                "{}",
-                serde_json::json!({ "error": exit.kind, "detail": exit.detail })
-            );
-            Err(ExitCode::from(exit.code))
-        }
+        Err(exit) => Err(report_exit(exit)),
     }
 }
 
@@ -385,15 +408,15 @@ fn run(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
                     "commands": mesh_node::COMMANDS,
                     "detect_platforms": ["linux"],
                     "enroll_options": ["ca-file", "latency", "regions"],
+                    "identity_switch": cfg!(target_os = "linux"),
                 })
             );
             Ok(ExitCode::SUCCESS)
         }
         "run" => run_node(options),
         "restore-host" => restore_host(),
-        "enroll" | "device" | "device-status" | "subnet-request" | "region-request" => {
-            run_device(command, options)
-        }
+        "enroll" | "device" | "device-status" | "device-config" | "subnet-request"
+        | "region-request" => run_device(command, options),
         "detect" => {
             if !platform_supported() {
                 return Err(fail(
