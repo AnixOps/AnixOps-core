@@ -177,8 +177,8 @@ impl RouteTable {
     }
 
     /// Replaces the host group ranges. Peers' subnets that now split one
-    /// stop being routed at the next update of the peer; the border
-    /// prefixes are fitted again.
+    /// stop being routed at once (routing is decided on each lookup); the
+    /// border prefixes are fitted again.
     pub fn set_host_groups(&mut self, ranges: Vec<IpNet>) {
         self.host_groups = ranges;
         self.fit_border();

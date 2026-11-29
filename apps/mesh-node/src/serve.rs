@@ -556,6 +556,18 @@ fn forwards(settings: &MeshSettings) -> bool {
 /// cannot carry its group's range acts as no gateway for it, so that the
 /// standby gateway takes over.
 fn withdraw_uncarried(settings: &mut MeshSettings, carried: &[IpNet]) {
+    // Spec §15.7 rule 3 wants no address translation between a group and
+    // the mesh; these hosts translate what they forward (see
+    // `docs/manual-intervention.md`).
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        if !settings.gateway_groups().is_empty() {
+            warn(
+                "forwarding",
+                "this host translates the source of the traffic it forwards for host groups; run host group gateways on Linux",
+            );
+        }
+    }
     let groups: Vec<IpNet> = settings
         .gateway_groups()
         .into_iter()
