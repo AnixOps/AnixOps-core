@@ -163,6 +163,7 @@
 - 平台（需求 R4）：macOS、iOS、Windows、Linux、Android；首批传输 TCP 和 UDP（R3）。
 - 桌面整机 TUN 模式（把虚拟网段路由进系统）在出站模式稳定后再做。
 - Linux 主机改动（完整节点通告子网，需求 R10；`crates/mesh-bridge` 的 router 模块）：
+  - **状态：规划中（0.4），尚未实现。** 本节是目标设计，`crates/mesh-bridge` 目前没有 router 模块。现状：Linux 的 `run` 不改本机转发、不装规则，只按主机自己的 `net.ipv4.ip_forward` 与 `net.ipv6.conf.all.forwarding` 决定通告哪些网段（#400，见 `docs/deploy/mesh-node.md`），主机锁只由外部网络桥接使用。
   - **规则**：只用 nftables，每个网络一张 `inet` 族的独立表，表名为 `anixops_router_` 加该网络组网网卡名 UTF-8 字节的小写十六进制（规则同规范 §15.12 第 9 条的桥接表）。表内只有两类规则：`forward` 链放行「本网络虚拟网段 → 本机通告的子网」及其回程；`nat` 的 `postrouting` 对同样的流量做源地址转换（masquerade），使局域网主机不需要回程路由。不在其他表或内置链中插入规则，删除整张表即完全清除。
   - **识别规则**：表名以 `anixops_router_` 开头、其后是非空、偶数长度、不超过 30 位小写十六进制的 `inet` 表才是路由表；清理只删除这样的表。桥接表与路由表前缀不同，互不误删。
   - **主机级锁**：与外部网络桥接共用 `/run/anixops-mesh-host.lock`（`flock` 排他锁，不等待）。同一主机上只有持锁的一个进程安装、清理桥接表与路由表；它在启动（清除崩溃残留）与退出时删除本机全部桥接表与路由表，再按当前配置重新安装。取不到锁的进程不安装、不清理，不通告子网，并上报告警 `subnet_router_lock_held`（以及声明桥接时的 `external_bridge_lock_held`），见 `docs/architecture/mesh-status.md`。
