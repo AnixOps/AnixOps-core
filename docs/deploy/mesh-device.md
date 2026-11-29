@@ -8,7 +8,7 @@
 
 | 子命令 | 作用 | 退出码 |
 |---|---|---|
-| `enroll --control URL --token-file FILE --state-dir DIR [--latency CODE=MS]... [--ca-file FILE]` | 以一次性凭据接入，保存设备令牌与首份配置 | 0 成功；2 用法或状态目录错误；8 凭据被拒（401、409）；9 面板不可达或应答无效 |
+| `enroll --control URL --token-file FILE --state-dir DIR [--latency CODE=MS]... [--ca-file FILE] [--regions]` | 以一次性凭据接入，保存设备令牌与首份配置；`--regions` 打开地区测量（见「地区测量」），写入 `device.json` 的 `regions`，每次接入按本次是否带 `--regions` 重写（重新接入时不带即关闭） | 0 成功；2 用法或状态目录错误；8 凭据被拒（401、409）；9 面板不可达或应答无效 |
 | `device --state-dir DIR` | 常驻服务：运行网络、每分钟读取配置、每分钟上报 | 0 收到停止信号；8 令牌失效（需重新接入）；1 其他错误 |
 | `subnet-request --state-dir DIR [--cidr CIDR]...` | 申请通告局域网网段（仅完整节点；至多 16 个内网网段；不带 `--cidr` 为撤回），由管理员在面板批准后经配置下发；面板不提供申请状态查询，LuCI 对比下发的 `subnets.advertise` 自行判断；LuCI 经 rpcd 调用 | 0 已提交（202）；2 用法或状态目录错误（含主机位非零的网段，不做规范化）；8 令牌失效（401）；9 面板不可达或应答无效；10 面板拒绝（400 `invalid_request`，或接入端申请时 409 `mesh_conflict`），标准错误末行 JSON 的 `detail` 带面板返回的 `code` |
 | `device-status --state-dir DIR` | 经本机状态套接字读取快照（JSON），供 LuCI 与排障 | 0；1 服务未运行 |
@@ -32,9 +32,10 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 
 | 文件 | 权限 | 内容 |
 |---|---|---|
-| `device.json` | 0600 | `{"schema_version":1,"control":"https://…","device_id":5,"device_key":"…"}` |
+| `device.json` | 0600 | `{"schema_version":1,"control":"https://…","device_id":5,"device_key":"…"}`；打开地区测量时多一项 `"regions":true`（缺省即关闭） |
 | `token` | 0600 | 设备令牌 `msd_…` |
-| `config.json` | 0600 | 最近一份通过校验的 `networks`（含网络密钥） |
+| `config.json` | 0600 | 最近一份通过校验的 `networks`（含网络密钥）；打开地区测量时还可能带 `region` |
+| `region-probe.json`、`keys/region-probe` | 0600 | 仅打开地区测量时：测量历史与探测应答密钥（由受管组网维护） |
 | `instance_id`、`keys/` | 0600 | 受管组网的实例 ID 与各网络静态密钥（布局同 anixcore） |
 | `status.sock` | 0660，属组 `anixops-mesh`（macOS 为 `admin`） | 本机状态套接字（见下文；Windows 上不是文件，改用命名管道） |
 | `device.log`、`device.log.1` | 继承目录 | 仅 Windows：服务方式运行时的标准错误输出（见「服务管理」） |
@@ -62,11 +63,23 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 - **面板不可达**：超时、连接失败、5xx 时保留现有网络，按 60 秒、120 秒、240 秒直到 10 分钟的间隔退避，成功后恢复 60 秒。连续失联只记录，不停止网络。
 - **限流**：429 按 `Retry-After`（至多 10 分钟）推迟，未给出时按上面的退避。
 
+## 地区测量
+
+默认关闭。`enroll --regions` 打开后，`device.json` 记下 `regions: true`，设备此后：
+
+- `features` 列出 `mesh_region_probe`（接入请求、读取配置的查询与上报都带）；
+- 面板据此在配置的 `data.region`（接入应答为 `data.config.region`）下发地区对象，由内核的地区校验检查，不合规时整份配置不应用并记录 `config_rejected`；通过后交给受管组网，由内核每 6 小时重新测量一轮，历史保存在状态目录的 `region-probe.json`；
+- 上报带顶层 `region_probe`（受管组网状态中的同名字段，原样转交，不改写；没有时不带）。
+
+未打开时，配置中出现 `region` 与其他多余字段一样使整份应答无效。接入时没有 `--latency` 且打开了地区测量，会先用接入凭据（不被消耗）`GET {control}/api/v5/mesh/device/directory` 取面板的地区目录并测一轮（不加随机等待），结果作为接入的 `latencies`：200 应答必须是 `{"data":<目录>}`；404 记录 `directory_unavailable` 后不带时延继续接入；401、409 退出码 8；其他状态码、传输错误或目录无效退出码 9（`kind` 为 `directory` 或 `invalid_directory`）。给出 `--latency` 或未打开时不发此请求。
+
+暂不支持地区申请与撤回：设备不列出 `mesh_region_request_state`，上报也不带 `region_requests`。
+
 ## 配置校验
 
 面板不经此接口下发指令，设备也拒绝任何多余内容（R31）：
 
-- 应答必须是 `{"data":{"networks":[…]}}`；接入应答为 `{"data":{"device_id","device_token","config":{"networks":[…]}}}`。其他顶层字段、`data` 中的其他字段都使整份应答无效。
+- 应答必须是 `{"data":{"networks":[…]}}`（打开地区测量时 `data` 还可带 `region`，必须是对象或 null）；接入应答为 `{"data":{"device_id","device_token","config":{"networks":[…]}}}`。其他顶层字段、`data` 中的其他字段都使整份应答无效。
 - 每个网络只允许 `id`、`name`、`kind`、`native_keys`、`secret`、`secure_mode`、`cipher`、`address`、`role`、`listen`、`peers`、`subnets`、`routing`、`dns`，出现其他字段（包括 Agent 才有的 `host_groups` 与顶层 `takeover`）即整份无效。
 - `id` 为地区代码（2–16 位小写字母、数字或连字符，字母开头，不以连字符结尾），不重复，至多 64 项；`name` 必须等于 `mesh-<id>`；`kind` 必须是 `managed`（设备只加入受管地区网络，不加入旧网络）。
 - 其余字段的取值规则由受管组网的配置校验负责（与 `PUT /v1/mesh` 相同，任一项无效则整份不应用）。

@@ -952,6 +952,11 @@ impl ProbeState {
         self.rounds.len()
     }
 
+    /// Whether a round with this token is still open.
+    pub fn is_open(&self, token: u64) -> bool {
+        self.rounds.iter().any(|round| round.token == token)
+    }
+
     /// Opens a round for a probe sent with this token. A token already
     /// open is ignored. When [`MAX_OPEN_ROUNDS`] are open, the oldest is
     /// closed first and its verdict returned, to be acted on like one
