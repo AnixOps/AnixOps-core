@@ -3,19 +3,29 @@
 //!
 //! The node routes its network's virtual subnet to the advertised subnets
 //! this machine carries through a `mesh_bridge::router` table, under the
-//! host-wide lock it shares with the external bridge. Holding the lock, it
-//! first removes every bridge and router table left on the host (a crash
-//! leaves them), then installs its own; at exit it removes them again. A
-//! node that cannot take the lock changes nothing and advertises nothing
+//! host-wide lock it shares with the external bridge, waiting for it as the
+//! bridge does. Holding the lock, it first cleans up what a crash left: with
+//! the active mark present, [`mesh_bridge::mark::cleanup`] (tables, the
+//! tracked connections the mark lists, and IPv4 forwarding when the mark
+//! says it was off); without it, every bridge and router table. Then it
+//! records whether IPv4 forwarding is off in the mark, before anything
+//! switches it on, and installs its own table.
+//!
+//! At exit it removes the router table and runs the mark cleanup again.
+//! Tracked connections the router could not delete go into the mark first,
+//! so that neither this cleanup nor the next start loses them. A node that
+//! cannot take the lock changes nothing and advertises nothing
 //! ([`LOCK_HELD_ALERT`]).
 
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use mesh_bridge::apply::IPV4_FORWARD;
 use mesh_bridge::lock::{ACTIVE_MARK_PATH, LOCK_PATH};
+use mesh_bridge::mark::MarkContent;
 use mesh_bridge::router::LOCK_HELD_ALERT;
-use mesh_bridge::{BridgeAlert, Forwarding, Host, HostLock, Router, SystemHost};
+use mesh_bridge::{BridgeAlert, FlowLists, Forwarding, Host, HostLock, Router, SystemHost};
 use outbound_mesh::IpNet;
 
 /// The router of one running node and the lock it holds.
@@ -57,7 +67,7 @@ impl LinuxRouter {
         sources: &[IpNet],
         subnets: &[IpNet],
     ) -> Result<(Self, Vec<IpNet>, Vec<BridgeAlert>), Refused> {
-        let lock = match HostLock::acquire() {
+        let lock = match mesh_bridge::lock::acquire_waiting(LOCK_PATH) {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 return Err(Refused::LockHeld)
@@ -80,26 +90,31 @@ impl LinuxRouter {
         let failed = |context: &str, error: io::Error| {
             Refused::Failed(io::Error::new(error.kind(), format!("{context}: {error}")))
         };
-        // As the lock holder, this node removes every table a crashed run
-        // may have left, bridge and router tables alike.
-        cleanup(host.as_ref(), Path::new(ACTIVE_MARK_PATH))
-            .map_err(|error| failed("start-up cleanup", error))?;
+        let mark = Path::new(ACTIVE_MARK_PATH);
+        // As the lock holder, this node removes what a crashed run may have
+        // left, and puts forwarding back when the mark recorded it.
+        let (count, _) =
+            clean_host(host.as_ref(), mark).map_err(|error| failed("start-up cleanup", error))?;
+        if count > 0 {
+            eprintln!("mesh: removed {count} bridge or router table(s)");
+        }
         mesh_bridge::probe(host.as_ref()).map_err(|error| failed("nftables probe", error))?;
-        mark_active(Path::new(ACTIVE_MARK_PATH))
-            .map_err(|error| failed(ACTIVE_MARK_PATH, error))?;
+        mark_active(host.as_ref(), mark).map_err(|error| failed(ACTIVE_MARK_PATH, error))?;
+        // From here the mark is on the host, so `this` cleans up on every
+        // way out, including a router that cannot be built.
+        let mut this = Self {
+            router: None,
+            host: host.clone(),
+            mark,
+            _lock: lock,
+        };
         let forwarding = Forwarding::new(host.clone());
-        let mut router = Router::new(host.clone(), forwarding, interface).map_err(|error| {
+        let mut router = Router::new(host, forwarding, interface).map_err(|error| {
             Refused::Failed(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 error.to_string(),
             ))
         })?;
-        let mut this = Self {
-            router: None,
-            host,
-            mark: Path::new(ACTIVE_MARK_PATH),
-            _lock: lock,
-        };
         match router.apply(sources, subnets) {
             Ok(routed) => {
                 let alerts = router.alerts();
@@ -116,16 +131,28 @@ impl LinuxRouter {
         }
     }
 
-    /// Removes the router table, gives forwarding back, and removes every
-    /// table of ours with the mark. Returns problems as warnings.
+    /// Removes the router table, gives forwarding back, and cleans up with
+    /// the mark: every table of ours, the tracked connections still to be
+    /// deleted, forwarding when the mark recorded it off, then the mark.
+    /// Returns problems as warnings; after one, the mark stays and the next
+    /// start finishes the job.
     pub fn shutdown(&mut self) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(mut router) = self.router.take() {
             if let Err(error) = router.remove() {
                 warnings.push(format!("routing rules: {error}"));
+                // The router keeps these in memory only, and the cleanup
+                // below deletes the mark, so they go into the mark first.
+                if let Err(error) = keep_pending(self.mark, &router.pending()) {
+                    warnings.push(format!("pending connections: {error}"));
+                }
             }
+            // The router, and with it its forwarding guard, goes before the
+            // cleanup. The guard writes 0 when it switched forwarding on;
+            // the cleanup writes it again when the mark says so, which does
+            // no harm.
         }
-        if let Err(error) = cleanup(self.host.as_ref(), self.mark) {
+        if let Err(error) = mesh_bridge::mark::cleanup(self.host.as_ref(), self.mark) {
             warnings.push(format!("cleanup: {error}"));
         }
         warnings
@@ -138,30 +165,64 @@ impl Drop for LinuxRouter {
     }
 }
 
-/// Removes every bridge and router table, then the mark.
-fn cleanup(host: &dyn Host, mark: &Path) -> io::Result<()> {
-    let count = mesh_bridge::cleanup_all(host)?;
-    if count > 0 {
-        eprintln!("mesh: removed {count} bridge or router table(s)");
-    }
-    match std::fs::remove_file(mark) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+/// Cleans up what an earlier run may have left, as the lock holder.
+///
+/// When the mark is there, [`mesh_bridge::mark::cleanup`]: it also deletes
+/// the tracked connections and restores IPv4 forwarding that the mark
+/// records, and a host without `nft` is an error since tables may still be
+/// in the kernel. Without the mark nothing of ours was marked active, so
+/// every bridge and router table is removed as before
+/// ([`mesh_bridge::cleanup_all`]), and a host without `nft` is clean.
+/// Returns how many tables went and whether the mark was there.
+pub(crate) fn clean_host(host: &dyn Host, mark: &Path) -> io::Result<(usize, bool)> {
+    if std::fs::symlink_metadata(mark).is_ok() {
+        mesh_bridge::mark::cleanup(host, mark).map(|count| (count, true))
+    } else {
+        mesh_bridge::cleanup_all(host).map(|count| (count, false))
     }
 }
 
-/// Writes the mark that tells node programs our tables may be on the host.
-fn mark_active(mark: &Path) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(mark)
-        .and_then(|file| file.sync_all())
+/// Writes the mark that tells node programs our tables may be on the host,
+/// and, when IPv4 forwarding is off now, records that in it. This runs
+/// before anything switches forwarding on, so that a crash leaves the
+/// original value on record: without it a later start would take the 1 the
+/// crash left for the original and keep forwarding on forever.
+fn mark_active(host: &dyn Host, mark: &Path) -> io::Result<()> {
+    let forwarding = host
+        .read_sysctl(IPV4_FORWARD)
+        .map_err(|error| io::Error::new(error.kind(), format!("{IPV4_FORWARD}: {error}")))?;
+    if forwarding.trim() == "0" {
+        mesh_bridge::mark::write(
+            mark,
+            &MarkContent {
+                pending: Vec::new(),
+                ipv4_forward_was_off: true,
+            },
+        )
+    } else {
+        mesh_bridge::mark::touch(mark)
+    }
+}
+
+/// Adds `pending` to the mark's tracked connections still to be deleted,
+/// without duplicates; the rest of the mark stays. A missing mark counts as
+/// an empty one. An unreadable mark is left alone, since writing over it
+/// would lose what it records.
+fn keep_pending(mark: &Path, pending: &[FlowLists]) -> io::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut content = match mesh_bridge::mark::read(mark) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => MarkContent::default(),
+        Err(error) => return Err(error),
+    };
+    for lists in pending {
+        if !content.pending.contains(lists) {
+            content.pending.push(lists.clone());
+        }
+    }
+    mesh_bridge::mark::write(mark, &content)
 }
 
 /// The alert of a node that cannot take the lock.

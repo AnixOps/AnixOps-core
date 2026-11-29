@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use outbound_mesh::IpNet;
 
-use crate::apply::{flush, table_lists, BridgeAlert, Forwarding, ForwardingGuard, Host};
+use crate::apply::{flush, table_lists, BridgeAlert, FlowLists, Forwarding, ForwardingGuard, Host};
 use crate::config::{valid_interface, BridgeError, MAX_INTERFACE_BYTES};
 use crate::conntrack;
 use crate::ruleset::{set, split};
@@ -47,8 +47,6 @@ pub const LOCK_HELD_ALERT: &str = "subnet_router_lock_held";
 /// Alert: IPv6 subnets are configured and the host does not forward IPv6;
 /// the detail lists the subnets left out.
 pub const ALERT_IPV6_FORWARDING_OFF: &str = "ipv6_forwarding_off";
-/// Alert: loading the rules failed; the detail says why.
-pub const ALERT_APPLY_FAILED: &str = "subnet_router_apply_failed";
 
 /// The table of one mesh interface: the prefix and the name's bytes in hex.
 pub fn table_name(mesh_interface: &str) -> String {
@@ -124,14 +122,13 @@ pub struct Router {
     mesh_interface: String,
     installed: bool,
     guard: Option<ForwardingGuard>,
-    failure: Option<String>,
     /// IPv6 subnets left out because the host does not forward IPv6.
     ipv6_left_out: Vec<IpNet>,
     /// (sources, subnets) of the rules now installed.
     rules: Option<(Vec<IpNet>, Vec<IpNet>)>,
     /// Tracked connections still to delete, from narrowed or removed rules
     /// whose deletion failed; retried on every change.
-    pending: Vec<(Vec<IpNet>, Vec<IpNet>)>,
+    pending: Vec<FlowLists>,
 }
 
 impl Router {
@@ -150,7 +147,6 @@ impl Router {
             mesh_interface: mesh_interface.to_owned(),
             installed: false,
             guard: None,
-            failure: None,
             ipv6_left_out: Vec::new(),
             rules: None,
             pending: Vec::new(),
@@ -171,7 +167,7 @@ impl Router {
             .partition(|net| net.is_ipv4() || ipv6);
         let wants_v4 = routed.iter().any(IpNet::is_ipv4);
         let new_guard = if wants_v4 && self.guard.is_none() {
-            Some(self.forwarding.hold().map_err(|error| self.failed(error))?)
+            Some(self.forwarding.hold()?)
         } else {
             None
         };
@@ -191,7 +187,7 @@ impl Router {
             // `new_guard` drops here, so forwarding goes back if this
             // attempt turned it on.
             drop(new_guard);
-            return Err(self.failed(error));
+            return Err(error);
         }
         self.installed = true;
         if let Some(guard) = new_guard {
@@ -210,8 +206,7 @@ impl Router {
             ));
         }
         self.rules = Some((sources.to_vec(), routed.clone()));
-        self.flush_pending().map_err(|error| self.failed(error))?;
-        self.failure = None;
+        self.flush_pending()?;
         Ok(routed)
     }
 
@@ -225,18 +220,22 @@ impl Router {
         Ok(())
     }
 
-    fn failed(&mut self, error: io::Error) -> io::Error {
-        self.failure = Some(error.to_string());
-        error
+    /// The tracked connections still to delete: those of rules a `remove`
+    /// or `apply` took away whose deletion failed. They are only in memory,
+    /// so a caller that is about to let the router go and has not got them
+    /// out writes them where a later cleanup finds them (the active mark,
+    /// [`crate::mark`]).
+    pub fn pending(&self) -> Vec<FlowLists> {
+        self.pending.clone()
     }
 
     /// Removes the table, releases forwarding and deletes the tracked
-    /// connections translated through it.
+    /// connections translated through it. What could not be deleted stays
+    /// in [`Router::pending`].
     pub fn remove(&mut self) -> io::Result<()> {
         if self.installed {
             self.host
-                .nft(&["-f", "-"], Some(&render_removal(&self.mesh_interface)))
-                .inspect_err(|error| self.failure = Some(error.to_string()))?;
+                .nft(&["-f", "-"], Some(&render_removal(&self.mesh_interface)))?;
             self.installed = false;
         }
         self.guard = None;
@@ -244,9 +243,7 @@ impl Router {
             self.pending
                 .extend(conntrack::narrowed(&old_sources, &old_subnets, None));
         }
-        self.flush_pending()
-            .inspect_err(|error| self.failure = Some(error.to_string()))?;
-        self.failure = None;
+        self.flush_pending()?;
         self.ipv6_left_out.clear();
         Ok(())
     }
@@ -254,12 +251,6 @@ impl Router {
     /// Alerts for the status API.
     pub fn alerts(&self) -> Vec<BridgeAlert> {
         let mut alerts = Vec::new();
-        if let Some(detail) = &self.failure {
-            alerts.push(BridgeAlert {
-                code: ALERT_APPLY_FAILED,
-                detail: detail.clone(),
-            });
-        }
         if !self.ipv6_left_out.is_empty() {
             let mut nets: Vec<String> = self.ipv6_left_out.iter().map(IpNet::to_string).collect();
             nets.sort();
@@ -392,7 +383,7 @@ mod tests {
             .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")])
             .is_err());
         assert_eq!(host.v4(), "0");
-        assert_eq!(router.alerts()[0].code, ALERT_APPLY_FAILED);
+        assert!(router.alerts().is_empty());
     }
 
     #[test]
@@ -415,6 +406,35 @@ mod tests {
         router.apply(&sources, &[net("192.168.10.0/24")]).unwrap();
         assert_eq!(*host.flows.lock().unwrap(), vec![kept]);
         router.remove().unwrap();
+        assert!(host.flows.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_flush_in_remove_leaves_the_lists_pending() {
+        let host = FakeHost::with_forwarding("0", "0");
+        let mut router = router(&host);
+        router
+            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")])
+            .unwrap();
+        assert!(router.pending().is_empty());
+        host.flows.lock().unwrap().push(test_flow(
+            "10.144.0.5".parse().unwrap(),
+            "192.168.10.9".parse().unwrap(),
+        ));
+        *host.fail_conntrack.lock().unwrap() = true;
+        assert!(router.remove().is_err());
+        // The table is gone, the connection is not, and the lists that
+        // select it are kept for the caller.
+        assert!(host.tables.lock().unwrap().is_empty());
+        assert_eq!(host.flows.lock().unwrap().len(), 1);
+        assert_eq!(
+            router.pending(),
+            vec![(vec![net("10.144.0.0/24")], vec![net("192.168.10.0/24")])]
+        );
+        // A later remove retries them.
+        *host.fail_conntrack.lock().unwrap() = false;
+        router.remove().unwrap();
+        assert!(router.pending().is_empty());
         assert!(host.flows.lock().unwrap().is_empty());
     }
 

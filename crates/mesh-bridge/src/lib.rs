@@ -17,6 +17,9 @@
 //! - [`status`]: `externalBridge` of the status API and its digests.
 //! - [`lock`]: the host-wide lock that keeps a second node program from
 //!   cleaning up the first one's tables.
+//! - [`mark`]: the active mark's content (tracked connections still to be
+//!   deleted, the original IPv4 forwarding value) and the cleanup that
+//!   reads it.
 //! - [`router`]: the nftables table of a full node that advertises subnets
 //!   (requirement R10), under the same lock and cleanup.
 //!
@@ -31,6 +34,7 @@ pub mod apply;
 pub use outbound_mesh::bridge as config;
 pub mod conntrack;
 pub mod lock;
+pub mod mark;
 pub mod router;
 pub mod ruleset;
 pub mod status;

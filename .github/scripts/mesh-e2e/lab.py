@@ -360,6 +360,23 @@ class Machine:
         if holder in self.lock_holders:
             self.lock_holders.remove(holder)
 
+    def nft_tables(self):
+        """The nftables tables of this machine, as (family, name) pairs."""
+        listing = json.loads(self.exec(["nft", "-j", "list", "tables"]).stdout or "{}")
+        return [(item["table"]["family"], item["table"]["name"])
+                for item in listing.get("nftables", []) if "table" in item]
+
+    def run_node_tool(self, args, timeout=30):
+        """Runs `args` as a one-shot node command in this machine, as
+        node_command does for `run`, and raises LabError with the standard
+        error if it exits non-zero."""
+        result = subprocess.run(self.node_command(args), capture_output=True, text=True,
+                                timeout=timeout, check=False)
+        if result.returncode != 0:
+            raise LabError(f"{self.name}: {' '.join(args)} exited {result.returncode}: "
+                           f"{result.stderr.strip()}")
+        return result
+
     def read_sysctl(self, key):
         return self.exec(["sysctl", "-n", key]).stdout.strip()
 

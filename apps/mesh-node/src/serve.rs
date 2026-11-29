@@ -1249,11 +1249,50 @@ pub fn restore_host() -> io::Result<Vec<String>> {
     Ok(warnings)
 }
 
-/// Linux: the node makes no host changes yet, so nothing is left to put
-/// back.
+/// Puts back what a node that died left on the host (`anixops-mesh
+/// restore-host`, run by the uninstallers after the service stops).
+///
+/// A killed subnet router leaves its nftables table, the tracked
+/// connections it translated, and IPv4 forwarding switched on. Under the
+/// host-wide lock this removes the tables and deletes the connections, and
+/// switches forwarding back off when the active mark recorded it off before
+/// the node turned it on. Without a mark nothing records the original
+/// value, so forwarding is left as it is and a warning says so. A running
+/// node program holds the lock: that is a `WouldBlock` error, since
+/// cleaning up under it would remove the running node's tables.
+/// Returns warnings.
 #[cfg(target_os = "linux")]
 pub fn restore_host() -> io::Result<Vec<String>> {
-    Ok(Vec::new())
+    use mesh_bridge::apply::IPV4_FORWARD;
+    use mesh_bridge::lock::{acquire_waiting, ACTIVE_MARK_PATH, LOCK_PATH};
+
+    let _lock = acquire_waiting(LOCK_PATH).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a node program holds the host lock; stop it before restore-host",
+            )
+        } else {
+            error
+        }
+    })?;
+    let host = mesh_bridge::SystemHost;
+    let (count, marked) = crate::forward_linux::clean_host(&host, Path::new(ACTIVE_MARK_PATH))?;
+    let mut warnings = Vec::new();
+    if count > 0 {
+        warnings.push(format!("removed {count} bridge or router table(s)"));
+    }
+    // A table without a mark cannot come from the router, which writes the
+    // mark first; on a host that never ran it, forwarding is the host's own
+    // business, so only a removal makes the unknown value worth a warning.
+    if !marked && count > 0 && sysctl_on(IPV4_FORWARD) {
+        warnings.push(
+            "IPv4 forwarding is on and its original value is unknown (no active mark), \
+             so it is left as it is"
+                .into(),
+        );
+    }
+    Ok(warnings)
 }
 
 /// Resolves on SIGTERM or SIGINT.

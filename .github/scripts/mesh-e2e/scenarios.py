@@ -136,18 +136,52 @@ def e06_subnet(lab):
     _, wg = lab.attach(g, "wan1", 1)
     lab.attach(b, "wan1", 2)
     host = lab.lan(g, h, LAN)
+    # The LAN host has no route back to the mesh, so its replies reach B only
+    # because the gateway translates the source address to its own LAN
+    # address.
+    h.exec(["ip", "route", "del", "default"])
     # The gateway starts with forwarding off: the node switches IPv4
     # forwarding on itself and routes the subnet through its own nftables
     # table (mesh-module.md, Linux host changes).
     g.sysctl("net.ipv4.ip_forward", 0)
     members = ["G", "B"]
-    lab.node(g, "G", mesh_config(lab, "G", NETWORK, va(VA), members=members,
-                                 advertise=[f"{LAN}.0/24"])).start()
+    ng = lab.node(g, "G", mesh_config(lab, "G", NETWORK, va(VA), members=members,
+                                      advertise=[f"{LAN}.0/24"])).start()
     nb = lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), members=members,
                                       peers=[(wg, "tcp")])).start()
     nb.wait_status(lambda s: f"{LAN}.0/24" in s.get("system_routes", []), REACH,
                    f"system route {LAN}.0/24")
     b.reach(host, REACH)
+    # The router table is named after the node's interface (the lab passes
+    # `--interface anixmesh0`): `anixops_router_` and the hex of its bytes.
+    table = "anixops_router_" + ng.interface.encode().hex()
+
+    def router_tables():
+        return [name for _, name in g.nft_tables() if name.startswith("anixops_router_")]
+
+    if table not in router_tables():
+        raise LabError(f"G has no table {table}: {g.nft_tables()}")
+    if g.read_sysctl("net.ipv4.ip_forward") != "1":
+        raise LabError("G did not switch net.ipv4.ip_forward on")
+    # A clean stop removes the table and puts forwarding back.
+    ng.stop()
+    if router_tables():
+        raise LabError(f"G left router tables after a stop: {router_tables()}")
+    if g.read_sysctl("net.ipv4.ip_forward") != "0":
+        raise LabError("G did not put net.ipv4.ip_forward back after a stop")
+    # A crash leaves both behind; restore-host puts them back.
+    ng.start()
+    b.reach(host, REACH)
+    ng.kill()
+    if table not in router_tables():
+        raise LabError(f"G lost table {table} in a crash: {g.nft_tables()}")
+    if g.read_sysctl("net.ipv4.ip_forward") != "1":
+        raise LabError("G lost net.ipv4.ip_forward 1 in a crash")
+    g.run_node_tool([lab.binary, "restore-host"], timeout=30)
+    if router_tables():
+        raise LabError(f"restore-host left router tables: {router_tables()}")
+    if g.read_sysctl("net.ipv4.ip_forward") != "0":
+        raise LabError("restore-host did not put net.ipv4.ip_forward back")
 
 
 def e07_public_subnet(lab):
