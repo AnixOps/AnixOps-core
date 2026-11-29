@@ -176,6 +176,109 @@ class Node:
         return "\n".join(parts)
 
 
+class ManagedNode:
+    """An `anixcore` process driven through `PUT /v1/mesh`, as an Agent does.
+
+    The management API listens on the namespace's own loopback, so every
+    managed node uses the same port without clashing.
+    """
+
+    PORT = 10085
+    TOKEN = "mesh-e2e"
+
+    def __init__(self, lab, machine, name, switches):
+        self.lab = lab
+        self.machine = machine
+        self.name = name
+        self.state = os.path.join(lab.workdir, f"{name}-state")
+        self.path = os.path.join(lab.workdir, f"{name}-anixcore.json")
+        self.stdout_path = os.path.join(lab.workdir, f"{name}.stdout")
+        self.stderr_path = os.path.join(lab.workdir, f"{name}.stderr")
+        config = {"management": {"listen": f"127.0.0.1:{self.PORT}", "token": self.TOKEN},
+                  "mesh_state_dir": self.state}
+        config.update({switch: True for switch in switches})
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump(config, handle)
+        os.chmod(self.path, 0o600)
+        self.process = None
+
+    def start(self, timeout=30):
+        stdout = open(self.stdout_path, "w", encoding="utf-8")
+        stderr = open(self.stderr_path, "w", encoding="utf-8")
+        self.process = subprocess.Popen(
+            ["ip", "netns", "exec", self.machine.ns, self.lab.anixcore, "run", "-c", self.path],
+            stdout=stdout, stderr=stderr, start_new_session=True)
+        stdout.close()
+        stderr.close()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise LabError(f"{self.name}: anixcore exited {self.process.returncode}")
+            if self.call("GET", "/v1/status")["status"] == 200:
+                return self
+            time.sleep(0.5)
+        raise LabError(f"{self.name}: management API not up within {timeout} s")
+
+    def call(self, method, path, body=None):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mgmt.py")
+        args = ["python3", "-I", script, method, path, self.TOKEN, str(self.PORT)]
+        if body is not None:
+            body_path = os.path.join(self.lab.workdir, f"{self.name}-body.json")
+            with open(body_path, "w", encoding="utf-8") as handle:
+                json.dump(body, handle)
+            args.append(body_path)
+        result = self.machine.exec(args, check=False, timeout=40)
+        try:
+            return json.loads(result.stdout.strip().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            return {"status": 0, "body": result.stderr.strip()}
+
+    def put_mesh(self, body):
+        reply = self.call("PUT", "/v1/mesh", body)
+        if reply["status"] != 200:
+            raise LabError(f"{self.name}: PUT /v1/mesh answered {reply}")
+        return reply["body"]
+
+    def mesh(self):
+        reply = self.call("GET", "/v1/mesh")
+        if reply["status"] != 200:
+            raise LabError(f"{self.name}: GET /v1/mesh answered {reply}")
+        return reply["body"]
+
+    def static_key(self, network):
+        for entry in self.mesh().get("static_keys", []):
+            if entry.get("network") == network:
+                return entry["static_key"]
+        raise LabError(f"{self.name}: no static key for network {network}")
+
+    def wait_mesh(self, predicate, timeout, what):
+        deadline = time.monotonic() + timeout
+        status = None
+        while time.monotonic() < deadline:
+            status = self.mesh()
+            if predicate(status):
+                return status
+            time.sleep(1)
+        raise LabError(f"{self.name}: no GET /v1/mesh with {what} within {timeout} s (last: {status})")
+
+    def stop(self):
+        if self.process and self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=5)
+
+    def logs(self):
+        parts = []
+        for path in (self.stdout_path, self.stderr_path):
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    parts.append(f"--- {os.path.basename(path)}\n{handle.read()}")
+        return "\n".join(parts)
+
+
 class Machine:
     """A network namespace standing for one host."""
 
@@ -255,8 +358,9 @@ class Machine:
 class Lab:
     """Builds and tears down one scenario's machines, segments and nodes."""
 
-    def __init__(self, binary, keep=False):
+    def __init__(self, binary, keep=False, anixcore=None):
         self.binary = os.path.abspath(binary)
+        self.anixcore = os.path.abspath(anixcore) if anixcore else None
         self.keep = keep
         # Namespace names are short and unique per run.
         self.prefix = f"me{os.getpid() % 100000}"
@@ -330,13 +434,16 @@ class Lab:
         host.exec(["ip", "route", "add", "default", "via", f"{cidr_base}.1"])
         return f"{cidr_base}.10"
 
-    def link(self, first, second, first_cidr, second_cidr):
-        """A direct veth between two machines; returns (first_link, second_link)."""
+    def link(self, first, second, first_cidr, second_cidr, first_name=None):
+        """A direct veth between two machines; returns (first_link, second_link).
+
+        `first_name` names the link on the first machine (e.g. an external
+        interface a configuration refers to)."""
         outer, inner = self._veth()
         run(["ip", "link", "add", outer, "type", "veth", "peer", "name", inner])
         run(["ip", "link", "set", outer, "netns", first.ns])
         run(["ip", "link", "set", inner, "netns", second.ns])
-        flink, slink = first.next_link(), second.next_link()
+        flink, slink = first_name or first.next_link(), second.next_link()
         first.exec(["ip", "link", "set", outer, "name", flink])
         second.exec(["ip", "link", "set", inner, "name", slink])
         first.exec(["ip", "addr", "add", first_cidr, "dev", flink])
@@ -354,6 +461,13 @@ class Lab:
         if name not in self.keys:
             self.keys[name] = x25519_keypair(self.workdir, name)
         return self.keys[name]
+
+    def managed(self, machine, name, switches=()):
+        if not self.anixcore:
+            raise LabError("this scenario needs --anixcore")
+        node = ManagedNode(self, machine, name, switches)
+        self.nodes.append(node)
+        return node
 
     def node(self, machine, name, config, interface="anixmesh0"):
         node = Node(self, machine, name, config, interface)

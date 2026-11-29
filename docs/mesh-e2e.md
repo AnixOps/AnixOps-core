@@ -5,7 +5,7 @@
 ## 原理
 
 - 每台机器是一个 Linux 网络命名空间；底层网段（代替站点之间的公网）是交换命名空间里的网桥，机器经 veth 接入，可用 netem 加延迟与丢包；网关后面的局域网是网关与局域网主机之间的 veth。
-- 节点就是 CI 构建的 `anixops-mesh run`，每个命名空间一个进程，配置格式见 [组网模块设计](architecture/mesh-module.md)「配置」。实验床只搭线、启动程序，并从外部观察：ping、标准输出的状态行、退出码与 stderr 最后一行 JSON。不模拟任何组网行为。
+- 节点就是 CI 构建的 `anixops-mesh run`；需要受管模式的场景（P09）另用 CI 构建的 `anixcore`，经本命名空间回环上的管理接口 `PUT /v1/mesh` 下发配置（`mgmt.py`），与 Agent 的做法相同。每个命名空间一个进程，配置格式见 [组网模块设计](architecture/mesh-module.md)「配置」。实验床只搭线、启动程序，并从外部观察：ping、标准输出的状态行、退出码与 stderr 最后一行 JSON。不模拟任何组网行为。
 - 底层地址用 198.18.0.0/15（基准测试保留段，不在内网白名单内，节点不会把它当作重叠网段）；区域虚拟网段 10.144.1.0/24；局域网 192.168.10.0/24。
 - 每个场景新建一套命名空间，结束即删除，场景之间互不影响。失败时打印全部节点的标准输出与 stderr。
 - 代码：[`.github/scripts/mesh-e2e/`](../.github/scripts/mesh-e2e/)（`lab.py` 实验床，`scenarios.py` 场景与登记表）。只用 Python 标准库与 `ip`、`ping`、`tc`、`sysctl`、`openssl`。
@@ -13,7 +13,7 @@
 ## 运行位置与触发
 
 - 工作流 [`mesh-e2e.yml`](../.github/workflows/mesh-e2e.yml)，跑在 GitHub 托管的 `ubuntu-24.04` 上。本仓库是公开仓库，按项目规则公开仓库不用自托管 runner（fork 的拉取请求可以在自托管机器上执行任意代码）；托管 runner 对公开仓库不计费，且有免密 sudo，可以创建命名空间。
-- 按改动范围触发：`apps/mesh-node/**`、`crates/outbound-mesh/**`、`crates/engine-outbound/**`、`Cargo.lock`、`Cargo.toml`、实验床脚本、本文与工作流自身。另在 `v*` 标签、手动触发与每日定时运行；定时与手动可设重复轮数（默认定时 3 轮），用来发现偶发失败。
+- 按改动范围触发：`apps/mesh-node/**`、`crates/outbound-mesh/**`、`crates/engine-outbound/**`、`crates/mesh-bridge/**`、`crates/node-runtime/**`、`apps/anixcore/**`、`Cargo.lock`、`Cargo.toml`、实验床脚本、本文与工作流自身。另在 `v*` 标签、手动触发与每日定时运行；定时与手动可设重复轮数（默认定时 3 轮），用来发现偶发失败。
 - 专线骨干（ANX-Line）属于闭源构建，不能进公开仓库的 CI。需要专线的场景（P01–P03 的专线形态）在 anx 私有仓库运行：anx 以 cargo 依赖引用本仓库，复用本目录的实验床，专线二进制取自 anx 自己的构建，跑在 pve 自托管 runner 上（遵守 anx 的 50 GB 缓存上限）。本仓库的 P01–P03 只在开源构建有骨干链路实现（规范 §17.3 的可选开源回落）时验证选路与绕行；没有时这三项只在 anx 运行，并在 RC 清单中按 anx 的结果判定。
 
 ## 场景
@@ -42,7 +42,7 @@
 | P06 | 旧版节点留在旧网，经我方桥接节点访问区域网络 | R1、R30 | 待启用 | 等 P05 与桥接迁移（规范 §15.11）；旧版节点不得加入区域网络 |
 | P07 | 自定义路径：全为我方途经点时严格按路径转发 | R8 | 启用 | A 到 B 指定经 C；以 C 的底层网卡字节数确认流量经 C，A 的状态行 `paths` 为 `active`；对照：A 到 D 不经 C |
 | P08 | 自定义路径途经点不可达时回落默认路由并报告 | R9 | 启用 | 路径生效后强杀途经点：A 仍到达 B，状态行 `paths` 为 `fallback` 且 `unreachable` 为途经点地址 |
-| P09 | 外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃 | R36 | 待启用 | 外部网络桥接只在受管模式（anixcore `PUT /v1/mesh`）生效，`run` 只校验配置；实验床加入受管节点后启用 |
+| P09 | 外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃 | R36 | 启用 | 桥接节点是 anixcore 受管节点（运维开关 `mesh_external_bridge`），经 `PUT /v1/mesh` 下发，先取本机静态公钥再下发含本机的成员清单；`GET /v1/mesh` 的 `externalBridge.allowCount` 为 1；白名单成员到达外部主机（外部主机没有回组网的路由，只能靠桥接的地址转换应答）；白名单外成员 15 秒无应答；外部主机即使有回组网的路由也不能新建连接 |
 | P10 | 内网域名：节点按后缀本机应答成员名字 | R28 | 启用 | 向固定解析地址查询：`名.地区.后缀`、`名.后缀`、裸名、面板下发名、重名返回全部地址、TCP、反向解析；不存在的名字 NXDOMAIN，后缀以外 REFUSED |
 | P11 | OpenWrt 设备（QEMU）安装软件包后入网并通告局域网 | R32、R35 | 待启用 | 等 OpenWrt 镜像接入实验床（QEMU，KVM 不可用时用软件模拟） |
 

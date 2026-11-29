@@ -13,6 +13,9 @@ on:
       - apps/mesh-node/**
       - crates/outbound-mesh/**
       - crates/engine-outbound/**
+      - crates/mesh-bridge/**
+      - crates/node-runtime/**
+      - apps/anixcore/**
       - Cargo.lock
       - Cargo.toml
       - .github/scripts/mesh-e2e/**
@@ -29,6 +32,9 @@ on:
       - apps/mesh-node/**
       - crates/outbound-mesh/**
       - crates/engine-outbound/**
+      - crates/mesh-bridge/**
+      - crates/node-runtime/**
+      - apps/anixcore/**
       - Cargo.lock
       - Cargo.toml
       - .github/scripts/mesh-e2e/**
@@ -81,8 +87,8 @@ jobs:
           key: mesh-e2e
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      - name: Build anixops-mesh
-        run: cargo build --locked --release -p mesh-node --bin anixops-mesh
+      - name: Build anixops-mesh and anixcore
+        run: cargo build --locked --release -p mesh-node --bin anixops-mesh -p anixcore
 
       - name: Run scenarios
         run: |
@@ -90,6 +96,7 @@ jobs:
           mkdir -p results
           sudo python3 .github/scripts/mesh-e2e/scenarios.py \
             --binary target/release/anixops-mesh \
+            --anixcore target/release/anixcore \
             --repeat "${REPEAT}" \
             --only "${ONLY}" \
             --results results/mesh-e2e.json

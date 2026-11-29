@@ -417,6 +417,55 @@ def p10_dns(lab):
     expect("example.com", "A", 5)
 
 
+EXTERNAL = "172.30.0"
+
+
+def p09_external_bridge(lab):
+    br, m, x, e = (lab.machine(n) for n in ("br", "m", "x", "e"))
+    lab.segment("wan1", WAN1)
+    _, wbr = lab.attach(br, "wan1", 1)
+    lab.attach(m, "wan1", 2)
+    lab.attach(x, "wan1", 3)
+    # The external network: only the bridge node has an interface on it,
+    # and the external host has no route to the mesh.
+    lab.link(br, e, f"{EXTERNAL}.1/24", f"{EXTERNAL}.10/24", first_name="ext0")
+    host = f"{EXTERNAL}.10"
+
+    bridge = lab.managed(br, "BR", ["mesh_external_bridge"]).start()
+    network = mesh_config(lab, "BR", NETWORK, va(VA), members=["M", "X"])
+    del network["node"]["private_key"]  # the managed node keeps its own key
+    network["tag"] = f"mesh-{NETWORK}"
+    network["external_bridge"] = {"interface": "ext0", "routes": [f"{EXTERNAL}.0/24"],
+                                  "allow": [f"{VB}/32"]}
+    # First PUT without this node's key: the network waits (native_keys_pending)
+    # and the status gives the key, which is then listed, as the panel does.
+    bridge.put_mesh({"networks": [network]})
+    lab.keys["BR"] = (None, bridge.static_key(NETWORK))
+    members = ["BR", "M", "X"]
+    network["network"]["native_keys"] = [lab.key(member)[1] for member in members]
+    bridge.put_mesh({"networks": [network]})
+
+    lab.node(m, "M", mesh_config(lab, "M", NETWORK, va(VB), members=members,
+                                 peers=[(wbr, "tcp")])).start()
+    lab.node(x, "X", mesh_config(lab, "X", NETWORK, va(VC), members=members,
+                                 peers=[(wbr, "tcp")])).start()
+    bridge.wait_mesh(
+        lambda s: s["networks"] and s["networks"][0].get("running")
+        and (s["networks"][0].get("externalBridge") or {}).get("allowCount") == 1,
+        REACH, "running network with externalBridge allowCount 1")
+    m.reach(VA, REACH)
+    x.reach(VA, REACH)
+    # An allowed member reaches the external host; the answer can only come
+    # back through the bridge's address translation.
+    m.reach(host, REACH)
+    # A member outside the allow list does not.
+    x.unreachable(host, SILENCE)
+    # A new connection from the external network into the mesh is dropped.
+    e.exec(["ip", "route", "add", "10.144.1.0/24", "via", f"{EXTERNAL}.1"])
+    e.unreachable(VB, SILENCE)
+    e.unreachable(VA, 3)
+
+
 # -- helpers -----------------------------------------------------------------
 
 
@@ -457,6 +506,7 @@ ENABLED = {
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
     "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
+    "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
 }
 
 # id: (title, requirements, what it waits for)
@@ -471,16 +521,14 @@ PENDING = {
             "M3 黑盒互通：仓库变量 MESH_PEER_URL、MESH_PEER_SHA256（docs/manual-intervention.md）"),
     "P06": ("旧版节点留在旧网，经我方桥接节点访问区域网络", ["R1", "R30"],
             "P05 与桥接迁移（规范 §15.11）"),
-    "P09": ("外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"],
-            "外部网络桥接只在受管模式（anixcore 的 PUT /v1/mesh）生效，实验床需支持受管节点"),
     "P11": ("OpenWrt 设备（QEMU）安装软件包后入网并通告局域网", ["R32", "R35"],
             "OpenWrt 镜像与 QEMU 接入实验床"),
 }
 
 
-def run_one(binary, sid, keep):
+def run_one(binary, sid, keep, anixcore=None):
     function = ENABLED[sid][0]
-    lab = Lab(binary, keep=keep)
+    lab = Lab(binary, keep=keep, anixcore=anixcore)
     started = time.monotonic()
     failed = True
     try:
@@ -526,6 +574,7 @@ def check_docs(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary")
+    parser.add_argument("--anixcore", help="anixcore binary for scenarios with managed nodes")
     parser.add_argument("--only", default="")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--results")
@@ -556,7 +605,7 @@ def main():
     for round_number in range(1, args.repeat + 1):
         for sid in selected:
             print(f"::group::{sid} round {round_number}: {ENABLED[sid][1]}", flush=True)
-            result = run_one(args.binary, sid, args.keep)
+            result = run_one(args.binary, sid, args.keep, args.anixcore)
             result["round"] = round_number
             print(f"{sid} round {round_number}: {result['result']} ({result['seconds']} s)", flush=True)
             print("::endgroup::", flush=True)
