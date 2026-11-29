@@ -72,7 +72,7 @@ pub struct Rejection {
 }
 
 impl Rejection {
-    fn new(field: impl Into<String>, rule: &'static str) -> Self {
+    pub(crate) fn new(field: impl Into<String>, rule: &'static str) -> Self {
         Self {
             field: field.into(),
             rule,
