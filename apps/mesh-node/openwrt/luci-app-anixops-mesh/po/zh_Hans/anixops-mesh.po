@@ -235,6 +235,9 @@ msgstr "设备令牌已被吊销，请重新接入。"
 msgid "The enrollment credential is invalid."
 msgstr "入网凭据无效。"
 
+msgid "The firewall rules could not be set up. Mesh forwarding and listening ports are closed until they can; see the system log."
+msgstr "防火墙规则无法生效，组网转发与监听端口已关闭，直至规则恢复；详见系统日志。"
+
 msgid "The panel address must be an https address."
 msgstr "面板地址须为 https 地址。"
 

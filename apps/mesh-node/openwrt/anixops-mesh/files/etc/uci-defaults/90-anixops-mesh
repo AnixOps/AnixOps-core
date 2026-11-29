@@ -4,6 +4,10 @@
 # replaced. The device's networks come from the panel, not from UCI
 # (docs/deploy/mesh-device.md).
 
+# The mesh zone exists from installation on, before the service first
+# starts (the service creates it too if this could not).
+/usr/libexec/anixops-mesh/firewall zone || true
+
 if [ -e /etc/config/anixops-mesh ]; then
 	# Earlier packages had a state_dir option; the state now always lives
 	# in /etc/anixops-mesh and the option is ignored, so drop it.
