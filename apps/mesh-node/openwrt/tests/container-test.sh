@@ -212,7 +212,7 @@ mode="$(cat /tmp/stub/mode 2> /dev/null || echo ok)"
 echo "$*" >> /tmp/stub/calls
 case "$1" in
 	capabilities)
-		echo '{"version":"0.0.0","commands":["detect","import","takeover","rollback","run","enroll","device","device-status","subnet-request"]}'
+		echo '{"version":"0.0.0","commands":["detect","import","takeover","rollback","run","enroll","device","device-status","subnet-request"],"enroll_options":["ca-file","latency","regions"]}'
 		;;
 	device)
 		echo "$$" > /tmp/stub/pid
@@ -450,6 +450,8 @@ capabilities="$("${program}" capabilities)"
 for command in enroll device device-status subnet-request; do
 	echo "${capabilities}" | grep -q "\"${command}\"" || fail "real build: capabilities lack ${command}"
 done
+# The web page offers region measurement only when the program lists it.
+echo "${capabilities}" | grep -q '"enroll_options":\[[^]]*"regions"' || fail "real build: enroll_options lack regions"
 : > "${PANEL_LOG}"
 # The earlier steps left a token behind; this one starts from nothing and
 # puts it back at the end.
@@ -598,6 +600,55 @@ echo unreachable > /tmp/stub/mode
 call enroll '{"control":"https://panel.example.com","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = unreachable ] || fail "exit 9 means unreachable"
 ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 && fail "credential files left behind"
+
+# Region measurement: offered by the program, off unless asked for.
+echo ok > /tmp/stub/mode
+call status
+[ "$(json /tmp/reply.json '@.supported.regions')" = true ] || fail "regions supported by the stand-in"
+[ "$(json /tmp/reply.json '@.regions')" = false ] || fail "regions off before enrollment"
+: > /tmp/stub/calls
+enroll_before="$(cat /tmp/stub/token-path)"
+# A non-boolean value is refused before anything is written or run. The
+# ubus layer may already refuse the wrong type, which is as good.
+ubus call luci.anixops-mesh enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":"yes"}' > /tmp/reply.json 2> /dev/null || : > /tmp/reply.json
+[ -z "$(cat /tmp/reply.json)" ] || [ "$(json /tmp/reply.json '@.result')" = invalid_regions ] || fail "non-boolean regions must be refused"
+if grep -q '^enroll' /tmp/stub/calls; then
+	fail "refused regions value must not run the program"
+fi
+[ "$(cat /tmp/stub/token-path)" = "${enroll_before}" ] || fail "refused regions value must not write a credential file"
+call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":true}'
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll with regions"
+grep '^enroll' /tmp/stub/calls | grep -q -- ' --regions' || fail "enroll with regions must pass --regions"
+: > /tmp/stub/calls
+call enroll '{"control":"https://panel.example.com","token":"mse_abc"}'
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll without regions"
+grep '^enroll' /tmp/stub/calls | grep -q -- '--regions' && fail "enroll without regions must not pass --regions"
+: > /tmp/stub/calls
+call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":false}'
+grep '^enroll' /tmp/stub/calls | grep -q -- '--regions' && fail "regions false must not pass --regions"
+# The state shows the setting but never the rest of device.json.
+mkdir -p /etc/anixops-mesh
+printf '{"schema_version":1,"control":"https://x","device_id":1,"device_key":"k-secret","regions":true}\n' > /etc/anixops-mesh/device.json
+chmod 0600 /etc/anixops-mesh/device.json
+call status
+[ "$(json /tmp/reply.json '@.regions')" = true ] || fail "regions on from device.json"
+if grep -q 'k-secret' /tmp/reply.json; then
+	fail "status must not return the device key"
+fi
+rm -f /etc/anixops-mesh/device.json
+# A program that does not list enroll_options cannot measure regions.
+cp /usr/bin/anixops-mesh /tmp/stub/with-options
+sed -i 's/,"enroll_options":\[[^]]*\]//' /usr/bin/anixops-mesh
+call status
+[ "$(json /tmp/reply.json '@.supported.regions')" = false ] || fail "no enroll_options means no regions"
+: > /tmp/stub/calls
+call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":true}'
+[ "$(json /tmp/reply.json '@.result')" = unsupported ] || fail "regions without program support"
+if grep -q '^enroll' /tmp/stub/calls; then
+	fail "unsupported regions must not run the program"
+fi
+cp /tmp/stub/with-options /usr/bin/anixops-mesh
+chmod 0755 /usr/bin/anixops-mesh
 
 echo ok > /tmp/stub/mode
 for bad in '["192.168.1.1/24"]' '["8.8.8.0/24"]' '["192.168.1.0/31"]' '["192.168.01.0/24"]' \
