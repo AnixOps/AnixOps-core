@@ -1551,7 +1551,7 @@ fn group_alert(withheld: &[IpNet], listed: &[IpNet]) -> Option<Alert> {
     let why = if cfg!(target_os = "linux") {
         "this machine does not carry them (no interface on the range, or the host does not forward)"
     } else {
-        "forwarding was set up without them when the network started; they are carried once it starts again"
+        "forwarding was set up without them when the network started; a restart sets it up if this machine carries them"
     };
     Some(Alert {
         code: AlertCode::AdvertiseWithdrawn,
@@ -1736,7 +1736,7 @@ fn withheld_groups(
     interface: &str,
     host_carried: &Option<Vec<IpNet>>,
 ) -> Vec<IpNet> {
-    let withheld = match host_carried {
+    match host_carried {
         // A range the host side did not set up forwarding for is not
         // carried until the network starts again.
         Some(carried) => settings
@@ -1746,8 +1746,7 @@ fn withheld_groups(
             .filter(|cidr| !carried.contains(cidr))
             .collect(),
         None => serve::uncarried_groups(settings, interface),
-    };
-    withheld
+    }
 }
 
 /// A start failure: `busy` when the resource is taken.
@@ -2569,6 +2568,73 @@ mod tests {
         assert!(overrides.has_changed().unwrap());
         assert_eq!(*overrides.borrow_and_update(), [net("192.168.10.0/24")]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_alert_lists_only_ranges_not_listed_at_start() {
+        let a = IpNet::parse("10.127.1.0/24").unwrap();
+        let b = IpNet::parse("10.127.2.0/24").unwrap();
+        assert!(group_alert(&[], &[]).is_none());
+        assert!(group_alert(&[a], &[a]).is_none());
+        let alert = group_alert(&[a, b], &[a]).expect("b is new");
+        assert_eq!(alert.code, AlertCode::AdvertiseWithdrawn);
+        assert!(alert.detail.starts_with(&serve::join_subnets(&[b])));
+        assert!(!alert.detail.contains(&serve::join_subnets(&[a])));
+    }
+
+    #[tokio::test]
+    async fn update_groups_withholds_ranges_the_host_side_did_not_set_up() {
+        let a = IpNet::parse("10.127.1.0/24").unwrap();
+        let b = IpNet::parse("10.127.2.0/24").unwrap();
+        let mut settings = settings();
+        settings.role = outbound_mesh::Role::Full;
+        settings.instance_id = Some("gw-a".into());
+        settings.host_groups = [a, b]
+            .into_iter()
+            .map(|cidr| HostGroup {
+                cidr,
+                gateway: "gw-a".into(),
+                backup_gateway: None,
+            })
+            .collect();
+        let (stop, _stopped) = oneshot::channel();
+        let (native_keys, _keys) = watch::channel(None);
+        let (dns, _dns) = watch::channel(DnsSettings::default());
+        let (paths, _paths) = watch::channel(Vec::new());
+        let (host_groups, mut groups_rx) = watch::channel(HostGroupUpdate::default());
+        let (route_overrides, _overrides) = watch::channel(Vec::new());
+        let (_snapshots, snapshot) = watch::channel(Snapshot::default());
+        let mut running = Running {
+            interface: "anixmesh-0".into(),
+            stop: Some(stop),
+            native_keys,
+            dns,
+            paths,
+            host_groups,
+            route_overrides,
+            snapshot,
+            exit: Arc::new(Mutex::new(None)),
+            task: tokio::spawn(async {}),
+            bridge: None,
+            started: Instant::now(),
+            host_alerts: Vec::new(),
+            host: Arc::new(HostHold::new("office", None)),
+            host_carried: Some(vec![a]),
+            withheld: Vec::new(),
+            withheld_listed: Vec::new(),
+            group_alert: None,
+        };
+        update_groups(&mut running, &settings, false);
+        assert_eq!(running.withheld, vec![b]);
+        let alert = running.group_alert.as_ref().expect("an alert");
+        assert!(alert.detail.contains(&serve::join_subnets(&[b])));
+        assert!(groups_rx.has_changed().unwrap());
+        assert_eq!(groups_rx.borrow_and_update().withheld, vec![b]);
+        // Nothing is sent again when the result is the same.
+        update_groups(&mut running, &settings, false);
+        assert!(!groups_rx.has_changed().unwrap());
+        update_groups(&mut running, &settings, true);
+        assert!(groups_rx.has_changed().unwrap());
     }
 
     #[test]
