@@ -125,6 +125,14 @@ pub fn unspecified_for(target: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Protects a socket the caller made itself (an unprivileged ICMP echo
+/// socket, say) for `target`, as the helpers below do for theirs. A no-op
+/// without a protector and for loopback targets.
+#[cfg(any(windows, unix))]
+pub fn protect_socket(socket: RawSocketHandle, target: SocketAddr) -> io::Result<()> {
+    protect(socket, target)
+}
+
 /// A TCP connection to `target`, protected first.
 pub async fn connect_tcp(target: SocketAddr) -> io::Result<TcpStream> {
     if current().is_none() {

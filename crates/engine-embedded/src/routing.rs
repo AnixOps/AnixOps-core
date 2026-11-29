@@ -90,8 +90,9 @@ use std::time::{Duration, Instant};
 
 use config_core::routing::{
     parse_rule_line, NetworkContext, PolicyGroupKind, PolicyGroupSpec, PolicyTarget, RejectKind,
-    RouteMatch, RouteNetwork, RouteOutcome, RouteQuery, RouteResolution, RoutingEnvironment,
-    RoutingModel, RoutingRule, RoutingSpec, RuleIndex, RuleLine, RuleMatcher, RuleProtocol,
+    RouteMatch, RouteNetwork, RouteOutcome, RouteQuery, RouteResolution, RouteTrace,
+    RoutingEnvironment, RoutingModel, RoutingRule, RoutingSpec, RuleIndex, RuleLine, RuleMatcher,
+    RuleProtocol,
 };
 use config_core::rule_set::RuleSet;
 use engine_outbound::sniff::HttpRequestHead;
@@ -375,6 +376,17 @@ pub trait DomainResolver: Send + Sync {
     fn reset_network(&self) -> crate::dns_cache::DnsReset {
         crate::dns_cache::DnsReset::default()
     }
+
+    /// One query to each configured upstream DNS server for `path_latency`
+    /// ([`crate::path_latency`]), the servers reached as configured when
+    /// `proxied` and directly otherwise. The default has no servers to ask.
+    fn probe_dns<'a>(
+        &'a self,
+        _timeout: std::time::Duration,
+        _proxied: bool,
+    ) -> BoxFuture<'a, Vec<crate::path_latency::DnsHop>> {
+        Box::pin(async { Vec::new() })
+    }
 }
 
 /// The operating system resolver (`getaddrinfo`), first address returned.
@@ -421,6 +433,81 @@ pub struct RouteInfo {
     /// How the flow is rejected, when it is.
     #[serde(skip)]
     pub reject: Option<RejectKind>,
+}
+
+/// What a decision tried, for the connection list's `route_trace` (see
+/// `docs/architecture/connection-details.md`). Collected only while the
+/// `route_trace` switch is on ([`crate::connections::Dispatcher::set_connection_details`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RouteTraceView {
+    /// `rule`, `global` or `direct`, set by the dispatcher.
+    pub mode: &'static str,
+    /// The last rules tried without a match, in order; absent where no rule
+    /// was tried (the global and direct modes, mesh routes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Vec<RuleCheckView>>,
+    /// Every rule tried without a match, `checked` may hold fewer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_total: Option<usize>,
+    /// Rules the domain index passed over without trying; none matches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_by_index: Option<usize>,
+    /// The deciding rule, or FINAL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched: Option<MatchedRuleView>,
+    /// Policy groups passed through, outermost first.
+    pub groups: Vec<GroupStepView>,
+    /// The final outbound, as the connection's `outbound`.
+    pub outbound: String,
+}
+
+/// A rule a decision passed without matching.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RuleCheckView {
+    pub index: usize,
+    /// The rule as `rule_hits` shows it, with `,no-resolve` when it says so.
+    pub rule: String,
+    /// `no_match` or `skipped_no_address`.
+    pub result: &'static str,
+}
+
+/// The rule that decided a flow; `index` is `null` for FINAL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MatchedRuleView {
+    pub index: Option<usize>,
+    pub rule: String,
+}
+
+/// A policy group a decision went through.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GroupStepView {
+    pub group: String,
+    /// `select`, `url-test`, `fallback`, `load-balance`, `round-robin` or `subnet`.
+    pub kind: &'static str,
+    pub picked: String,
+    /// `selected`, `fastest`, `first_healthy`, `balanced`, `subnet` or `unavailable`.
+    pub reason: &'static str,
+}
+
+/// Where a remote address lies, from the loaded `geoip-<cc>` and
+/// `asn-<number>` rule sets only.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RemoteGeo {
+    /// Upper-case country code of the first matching `geoip-<cc>` set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// Number of the first matching `asn-<number>` set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+}
+
+/// What a flow's decision learned besides its [`RouteInfo`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowDetails {
+    /// The destination's address, when the rules resolved the name.
+    pub resolved_ip: Option<IpAddr>,
+    /// The decision's trace; only when asked for.
+    pub trace: Option<RouteTraceView>,
 }
 
 /// What the model sees while routing one connection: the rule sets, the
@@ -1032,7 +1119,7 @@ impl RoutedOutbound {
         resolved: Option<IpAddr>,
         scripts: Option<&BTreeMap<String, bool>>,
     ) -> RouteResolution {
-        self.decide_looked_up(table, query, resolved, false, scripts)
+        self.decide_looked_up(table, query, resolved, false, scripts, None)
     }
 
     /// [`Self::decide`], also saying whether the lookup for the connection
@@ -1044,9 +1131,12 @@ impl RoutedOutbound {
         resolved: Option<IpAddr>,
         resolve_failed: bool,
         scripts: Option<&BTreeMap<String, bool>>,
+        trace: Option<&mut RouteTrace>,
     ) -> RouteResolution {
         self.with_scripts(resolved, resolve_failed, scripts, |environment| {
-            table.model.decide_indexed(&table.index, query, environment)
+            table
+                .model
+                .decide_indexed_traced(&table.index, query, environment, trace)
         })
     }
 
@@ -1195,7 +1285,7 @@ impl RoutedOutbound {
     /// target, through its groups.
     pub fn route_global(&self) -> (RouteInfo, Option<Arc<dyn TcpOutbound>>) {
         let table = self.table();
-        let resolution = self.global_resolution(&table);
+        let resolution = self.global_resolution(&table, None);
         self.note_used(&table, &resolution);
         self.global_route(&table, &resolution)
     }
@@ -1203,18 +1293,41 @@ impl RoutedOutbound {
     /// [`Self::route_global`] for a user flow, which waits for the check of
     /// an `evaluate_before_use` group without a result.
     pub async fn route_global_flow(&self) -> (RouteInfo, Option<Arc<dyn TcpOutbound>>) {
-        let table = self.table();
-        let mut resolution = self.global_resolution(&table);
-        if self.evaluate_before_use(&table, &resolution).await {
-            resolution = self.global_resolution(&table);
-        }
-        self.note_used(&table, &resolution);
-        self.global_route(&table, &resolution)
+        let (route, outbound, _) = self.route_global_flow_detailed(false).await;
+        (route, outbound)
     }
 
-    fn global_resolution(&self, table: &RoutingTable) -> RouteResolution {
+    /// [`Self::route_global_flow`], with the groups passed through as a
+    /// trace when `trace` is set.
+    pub async fn route_global_flow_detailed(
+        &self,
+        trace: bool,
+    ) -> (
+        RouteInfo,
+        Option<Arc<dyn TcpOutbound>>,
+        Option<RouteTraceView>,
+    ) {
+        let table = self.table();
+        let mut collected = trace.then(RouteTrace::default);
+        let mut resolution = self.global_resolution(&table, collected.as_mut());
+        if self.evaluate_before_use(&table, &resolution).await {
+            resolution = self.global_resolution(&table, collected.as_mut());
+        }
+        self.note_used(&table, &resolution);
+        let (route, outbound) = self.global_route(&table, &resolution);
+        let view = collected.map(|trace| global_trace_view(&trace, &route));
+        (route, outbound, view)
+    }
+
+    fn global_resolution(
+        &self,
+        table: &RoutingTable,
+        trace: Option<&mut RouteTrace>,
+    ) -> RouteResolution {
         self.with_environment(None, |environment| {
-            table.model.route_to(&table.global, environment)
+            table
+                .model
+                .route_to_traced(&table.global, environment, trace)
         })
     }
 
@@ -1318,7 +1431,7 @@ impl RoutedOutbound {
     /// IP rule asks for an address before another rule matches. A plain
     /// `REJECT` of a host in a retry storm comes back as `REJECT-DROP`.
     pub async fn route_resolving(&self, target: &TargetAddr) -> RouteOutcome {
-        self.resolve_query(&self.table(), &query(target))
+        self.resolve_query(&self.table(), &query(target), None)
             .await
             .outcome
     }
@@ -1358,8 +1471,28 @@ impl RoutedOutbound {
         http: Option<&HttpRequestHead>,
         source: FlowSource,
     ) -> (RouteInfo, Option<Arc<dyn TcpOutbound>>) {
+        let (route, outbound, _) = self
+            .route_network_flow_detailed(target, sniffed, process, network, http, source, false)
+            .await;
+        (route, outbound)
+    }
+
+    /// [`Self::route_network_flow`], also returning what the decision
+    /// learned: the address the rules resolved the name to and, when `trace`
+    /// is set, the decision's trace (nothing is collected otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn route_network_flow_detailed(
+        &self,
+        target: &TargetAddr,
+        sniffed: Option<&str>,
+        process: Option<&str>,
+        network: RouteNetwork,
+        http: Option<&HttpRequestHead>,
+        source: FlowSource,
+        trace: bool,
+    ) -> (RouteInfo, Option<Arc<dyn TcpOutbound>>, FlowDetails) {
         if let Some((route, node)) = self.mesh_flow(target) {
-            return (route, Some(node));
+            return (route, Some(node), FlowDetails::default());
         }
         let mut query = query(target)
             .with_network(network)
@@ -1374,14 +1507,20 @@ impl RoutedOutbound {
         }
         query.process = process.map(str::to_string);
         let table = self.table();
-        let mut resolution = self.resolve_query(&table, &query).await;
+        let mut collected = trace.then(RouteTrace::default);
+        let mut resolution = self.resolve_query(&table, &query, collected.as_mut()).await;
         if self.evaluate_before_use(&table, &resolution).await {
-            resolution = self.resolve_query(&table, &query).await;
+            resolution = self.resolve_query(&table, &query, collected.as_mut()).await;
         }
         count_hit(&table, &resolution);
         self.note_used(&table, &resolution);
         let outbound = self.outbound_of(&resolution.outcome);
-        (describe(&table, &resolution), outbound)
+        let route = describe(&table, &resolution);
+        let details = FlowDetails {
+            resolved_ip: resolution.resolved_ip,
+            trace: collected.map(|trace| trace_view(&table, &resolution, &trace, &route)),
+        };
+        (route, outbound, details)
     }
 
     /// Remembers the groups a user flow went through, for lazy health
@@ -1652,6 +1791,48 @@ impl RoutedOutbound {
             .clone()
     }
 
+    /// The name the user gave the device at `address` (as stored: trimmed,
+    /// lower case), if any.
+    pub fn device_name(&self, address: IpAddr) -> Option<String> {
+        self.devices
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&address.to_canonical())
+            .cloned()
+    }
+
+    /// Where `ip` lies according to the rule sets the engine has loaded:
+    /// the first `geoip-<cc>` set (by name) and the first `asn-<number>`
+    /// set that hold it. Nothing is looked up online and no database is
+    /// built in, so `None` unless such a set matches.
+    pub fn remote_geo(&self, ip: IpAddr) -> Option<RemoteGeo> {
+        let sets = self.rule_sets.read();
+        let mut geo = RemoteGeo::default();
+        for (name, set) in sets.iter() {
+            if geo.country.is_none() {
+                if let Some(country) = name.strip_prefix("geoip-") {
+                    if !country.is_empty() && set.matches(None, Some(ip)) {
+                        geo.country = Some(country.to_ascii_uppercase());
+                    }
+                }
+            }
+            if geo.asn.is_none() {
+                if let Some(number) = name
+                    .strip_prefix("asn-")
+                    .and_then(|number| number.parse::<u32>().ok())
+                {
+                    if set.matches(None, Some(ip)) {
+                        geo.asn = Some(number);
+                    }
+                }
+            }
+            if geo.country.is_some() && geo.asn.is_some() {
+                break;
+            }
+        }
+        (geo != RemoteGeo::default()).then_some(geo)
+    }
+
     /// Sets the network the device is on, for subnet groups; `None` when
     /// the client does not know. Returns whether it changed. Connections
     /// already open keep their route.
@@ -1686,8 +1867,13 @@ impl RoutedOutbound {
 
     /// Decides a user flow, resolving a domain when an IP rule needs it,
     /// and drops a host's plain `REJECT` while it storms.
-    async fn resolve_query(&self, table: &RoutingTable, query: &RouteQuery) -> RouteResolution {
-        let mut resolution = self.decide_resolving(table, query).await;
+    async fn resolve_query(
+        &self,
+        table: &RoutingTable,
+        query: &RouteQuery,
+        trace: Option<&mut RouteTrace>,
+    ) -> RouteResolution {
+        let mut resolution = self.decide_resolving(table, query, trace).await;
         if resolution.outcome == RouteOutcome::Reject(RejectKind::Reject) {
             let host = query
                 .domain
@@ -1705,13 +1891,24 @@ impl RoutedOutbound {
     /// address and running each `SCRIPT` rule the decision reaches, then
     /// deciding again with the address or the verdict. Every pass adds one
     /// of them, so this ends after at most one pass more than the scripts.
-    async fn decide_resolving(&self, table: &RoutingTable, query: &RouteQuery) -> RouteResolution {
+    async fn decide_resolving(
+        &self,
+        table: &RoutingTable,
+        query: &RouteQuery,
+        mut trace: Option<&mut RouteTrace>,
+    ) -> RouteResolution {
         let mut resolved = None;
         let mut resolve_failed = false;
         let mut verdicts = BTreeMap::new();
         loop {
-            let resolution =
-                self.decide_looked_up(table, query, resolved, resolve_failed, Some(&verdicts));
+            let resolution = self.decide_looked_up(
+                table,
+                query,
+                resolved,
+                resolve_failed,
+                Some(&verdicts),
+                trace.as_deref_mut(),
+            );
             match resolution.matched {
                 // With `dns-failed` the first pass, which has no address yet,
                 // already names FINAL: look the name up first all the same.
@@ -2016,6 +2213,93 @@ fn count_hit(table: &RoutingTable, resolution: &RouteResolution) {
     }
 }
 
+/// A decision's trace as the connection list shows it: rule text formatted
+/// now, from the table the decision used.
+fn trace_view(
+    table: &RoutingTable,
+    resolution: &RouteResolution,
+    trace: &RouteTrace,
+    route: &RouteInfo,
+) -> RouteTraceView {
+    let rule_text = |index: usize| {
+        table
+            .model
+            .rules
+            .get(index)
+            .map(|rule| rule.matcher.to_string())
+            .unwrap_or_default()
+    };
+    // The text `rule_hits` shows, with `,no-resolve` when the rule says so,
+    // for the checked rules and the matched one alike.
+    let trace_rule_text = |index: usize| {
+        let mut text = rule_text(index);
+        if table
+            .model
+            .rules
+            .get(index)
+            .is_some_and(|rule| rule.no_resolve)
+        {
+            text.push_str(",no-resolve");
+        }
+        text
+    };
+    let matched = match resolution.matched {
+        RouteMatch::Rule(index)
+        | RouteMatch::ResolveFailed(index)
+        | RouteMatch::ScriptPending(index) => Some(MatchedRuleView {
+            index: Some(index),
+            rule: trace_rule_text(index),
+        }),
+        RouteMatch::Final | RouteMatch::FinalAfterResolveFailed(_) => Some(MatchedRuleView {
+            index: None,
+            rule: "FINAL".to_string(),
+        }),
+    };
+    RouteTraceView {
+        mode: "rule",
+        checked: Some(
+            trace
+                .checked
+                .iter()
+                .map(|check| RuleCheckView {
+                    index: check.index,
+                    rule: trace_rule_text(check.index),
+                    result: check.result.as_str(),
+                })
+                .collect(),
+        ),
+        checked_total: Some(trace.checked_total),
+        skipped_by_index: Some(trace.skipped_by_index),
+        matched,
+        groups: group_views(trace),
+        outbound: route.outbound.clone(),
+    }
+}
+
+/// The trace of a decision that tried no rule (the global mode): only the
+/// groups it passed through.
+fn global_trace_view(trace: &RouteTrace, route: &RouteInfo) -> RouteTraceView {
+    RouteTraceView {
+        mode: "global",
+        groups: group_views(trace),
+        outbound: route.outbound.clone(),
+        ..RouteTraceView::default()
+    }
+}
+
+fn group_views(trace: &RouteTrace) -> Vec<GroupStepView> {
+    trace
+        .groups
+        .iter()
+        .map(|step| GroupStepView {
+            group: step.group.clone(),
+            kind: step.kind.as_str(),
+            picked: step.picked.clone(),
+            reason: step.reason.as_str(),
+        })
+        .collect()
+}
+
 /// The rule, group path and outbound of a decision, as the connection
 /// list shows them.
 fn describe(table: &RoutingTable, resolution: &RouteResolution) -> RouteInfo {
@@ -2307,7 +2591,7 @@ impl TcpOutbound for RoutedOutbound {
 impl RoutedOutbound {
     async fn outbound_for(&self, target: &TargetAddr) -> io::Result<&Arc<dyn TcpOutbound>> {
         let table = self.table();
-        let resolution = self.resolve_query(&table, &query(target)).await;
+        let resolution = self.resolve_query(&table, &query(target), None).await;
         count_hit(&table, &resolution);
         match resolution.outcome {
             RouteOutcome::Reject(kind) => Err(engine_outbound::reject::rejected(
