@@ -251,13 +251,6 @@ pub fn mesh_host_state_dir() -> PathBuf {
     crate::managed_files::windows_managed_root_directory().join(MESH_HOST_STATE_DIR)
 }
 
-/// Whether a forwarding record of an earlier run is on disk: the cheap test
-/// for whether a process that takes no host changes still has something to
-/// put back. It does not take the host lock.
-pub fn mesh_host_left_over() -> bool {
-    state_path(&mesh_host_state_dir()).exists()
-}
-
 /// The first `MAX_SCRIPT_ERROR` bytes of a script's error output, as text.
 fn script_error(stderr: &[u8]) -> String {
     let cut = &stderr[..stderr.len().min(MAX_SCRIPT_ERROR)];

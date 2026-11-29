@@ -668,32 +668,37 @@ pub(crate) fn recover_host_once(report: &mut HostReport) -> Recovery {
     outcome
 }
 
-/// Whether a node that changes nothing on the host still has leftovers of
-/// an earlier run to put back: a record is on disk and no recovery has run in
-/// this process (after one, the record is this process's own).
+/// Whether an idle recovery (see [`recover_host_idle`]) was already
+/// attempted in this process, whether it went through or failed.
 #[cfg(windows)]
-fn leftover_to_recover(recovered: bool) -> bool {
-    !recovered && platform_windows::mesh_host::mesh_host_left_over()
-}
+static IDLE_RECOVERY_ATTEMPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// What an idle node (nothing to change on the host) does about recovery.
-/// Pure so the decision is tested on every platform.
+/// What an idle node (nothing to change on the host) does about recovery:
+/// once per process, and not when the process already recovered through
+/// [`recover_host_once`]. Pure so the decision is tested on every platform.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn idle_recovery_needed(recovered: bool, leftover_on_disk: bool) -> bool {
-    !recovered && leftover_on_disk
+fn idle_recovery_needed(recovered: bool, attempted: bool) -> bool {
+    !recovered && !attempted
 }
 
 /// Recovery for a node that makes no host change (Windows, only host group
-/// ranges and nothing to allow inbound): if an earlier run left something,
-/// puts it back and lets go of the host lock right after, so the node does
-/// not hold the lock for its lifetime. Another process holding the lock owns
-/// the record: nothing to do. Does not mark the process as recovered: a
-/// network that does change the host still recovers first.
+/// ranges and nothing to allow inbound): runs the full recovery of what
+/// earlier runs left (forwarding record, firewall rules, NAT objects) at
+/// most once per process, whether or not a forwarding record exists, and
+/// lets go of the host lock right after, so the node does not hold the lock
+/// for its lifetime. Another process holding the lock owns the leftovers:
+/// no warning. The attempt is marked whether it succeeds or fails. Does not
+/// mark the process as recovered: a network that does change the host still
+/// recovers first.
 #[cfg(windows)]
 pub(crate) fn recover_host_idle(report: &mut HostReport) -> Recovery {
+    use std::sync::atomic::Ordering;
     // Callers are one at a time, like those of `recover_host_once`.
-    let recovered = recover_host_done();
-    if !idle_recovery_needed(recovered, leftover_to_recover(recovered)) {
+    if !idle_recovery_needed(
+        recover_host_done(),
+        IDLE_RECOVERY_ATTEMPTED.swap(true, Ordering::SeqCst),
+    ) {
         return Recovery::Done;
     }
     match platform_windows::mesh_host::recover_mesh_host_and_release() {
@@ -1769,14 +1774,14 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_node_recovers_only_a_leftover_not_yet_put_back() {
-        // A record on disk of an earlier run, nothing recovered yet.
-        assert!(idle_recovery_needed(false, true));
-        // Nothing on disk: no lock is taken at all.
-        assert!(!idle_recovery_needed(false, false));
+    fn an_idle_node_recovers_once_per_process_unless_already_recovered() {
+        // Nothing recovered, no idle attempt yet: recover (no record needed).
+        assert!(idle_recovery_needed(false, false));
+        // An earlier idle attempt, successful or not: not again.
+        assert!(!idle_recovery_needed(false, true));
         // This process already recovered: the record is its own guards'.
-        assert!(!idle_recovery_needed(true, true));
         assert!(!idle_recovery_needed(true, false));
+        assert!(!idle_recovery_needed(true, true));
     }
 
     #[test]
