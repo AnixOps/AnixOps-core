@@ -11,13 +11,26 @@
 //! It lives in memory only, is returned only to an explicit `connections`
 //! request and is never written to status, logs or errors. Payloads and
 //! outbound settings never reach it.
+//!
+//! Three more kinds of detail are kept per connection under the same rules
+//! (`docs/architecture/connection-details.md`): the process behind it (name,
+//! full path and process id; looked up for every connection only while the
+//! `process` switch of `connection_details` is on, else only for configs
+//! with `PROCESS-NAME` rules), where it came from (this computer or a LAN
+//! share device) and the address the engine knows for the destination with
+//! its country and AS number (`remote_ip`, `remote_geo`: found only in the
+//! rule sets already loaded, never by an online lookup or a built-in
+//! database), and, while the `route_trace` switch is on, which rules the
+//! decision tried and which policy groups it went through. Both switches are
+//! off until a client turns them on and only affect connections opened
+//! afterwards; none of this is written to exports, status, logs or errors.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,10 +50,14 @@ use crate::capture::{self, CaptureStore, Direction};
 use crate::config::DnsVia;
 use crate::direct::{self, DirectOutbound};
 use crate::dns_cache::{DnsCache, DnsPools, DnsReset};
+use crate::dns_policy::DnsPolicy;
 use crate::fake_ip::FakeIpPool;
 use crate::first_payload::ServerFirst;
 use crate::lan_guard::{self, LanPeer};
-use crate::routing::{DomainResolver, FlowSource, RouteInfo, RoutedOutbound};
+use crate::path_latency::PathLatency;
+use crate::routing::{
+    DomainResolver, FlowDetails, FlowSource, RemoteGeo, RouteInfo, RouteTraceView, RoutedOutbound,
+};
 
 /// Closed connections kept for the list, newest first.
 pub const MAX_CLOSED_CONNECTIONS: usize = 128;
@@ -76,6 +93,15 @@ pub enum Mode {
 impl Mode {
     const ALL: [Self; 3] = [Self::Rule, Self::Global, Self::Direct];
 
+    /// The lower-case name, as `mode` and the route trace write it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Global => "global",
+            Self::Direct => "direct",
+        }
+    }
+
     fn from_code(code: u8) -> Self {
         Self::ALL
             .into_iter()
@@ -108,6 +134,51 @@ impl Network {
     }
 }
 
+/// The local process behind a flow, as one lookup found it
+/// ([`crate::process`]) or as a listener labels its clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// The executable's file name, which `PROCESS-NAME` rules match; or the
+    /// label a listener gives its clients (`LAN 192.168.1.23`).
+    pub name: String,
+    /// The executable's full path, when the system let the engine read it.
+    pub path: Option<String>,
+    pub pid: Option<u32>,
+}
+
+impl ProcessInfo {
+    /// A label without a path or process id.
+    pub fn label(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            path: None,
+            pid: None,
+        }
+    }
+}
+
+/// Where a connection came from, as the list shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceSnapshot {
+    /// An app on this computer.
+    Local,
+    /// Another device on the local network, through the LAN share.
+    Lan {
+        address: String,
+        /// The name the user gave the address (`set_devices`), as stored.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
+}
+
+/// The destination address the engine knows, with where it lies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteSnapshot {
+    ip: IpAddr,
+    geo: Option<RemoteGeo>,
+}
+
 /// One connection as the list shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConnectionSnapshot {
@@ -120,6 +191,24 @@ pub struct ConnectionSnapshot {
     /// proxy looked it up for `PROCESS-NAME` rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<String>,
+    /// The process's executable path, from the same lookup as `process`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    /// The process id, from the same lookup as `process`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// This computer or a device using the LAN share. For such a device
+    /// `process` still reads `LAN <address>`.
+    pub source: SourceSnapshot,
+    /// The destination's address, when the engine knows it: an address
+    /// target, or the address resolved for rules or a direct dial. A name
+    /// sent through a proxy without a local lookup has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_ip: Option<String>,
+    /// Where `remote_ip` lies, by the loaded `geoip-<cc>` / `asn-<number>`
+    /// rule sets, worked out once when the address became known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_geo: Option<RemoteGeo>,
     /// The destination as requested, `address:port` or `domain:port`.
     pub destination: String,
     /// Where a `redirects` line sent the connection instead, and that line.
@@ -143,6 +232,10 @@ pub struct ConnectionSnapshot {
     /// have its bytes (see [`crate::capture`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub captured: bool,
+    /// Which rules and groups decided the route; only for connections opened
+    /// while the `route_trace` switch was on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_trace: Option<RouteTraceView>,
 }
 
 /// A rewritten destination: the new one and the `redirects` line that chose it.
@@ -176,10 +269,15 @@ struct Entry {
     network: Network,
     host: Option<String>,
     process: Option<String>,
+    process_path: Option<String>,
+    pid: Option<u32>,
+    source: SourceSnapshot,
     destination: String,
     started_at_ms: u64,
     redirect: Mutex<Option<RedirectSnapshot>>,
     route: Mutex<RouteInfo>,
+    remote: Mutex<Option<RemoteSnapshot>>,
+    route_trace: Mutex<Option<RouteTraceView>>,
     upload: AtomicU64,
     download: AtomicU64,
     connected: AtomicBool,
@@ -195,11 +293,17 @@ struct Entry {
 impl Entry {
     fn snapshot(&self, ended_at_ms: Option<u64>) -> ConnectionSnapshot {
         let route = lock(&self.route).clone();
+        let remote = lock(&self.remote).clone();
         ConnectionSnapshot {
             id: self.id,
             network: self.network,
             host: self.host.clone(),
             process: self.process.clone(),
+            process_path: self.process_path.clone(),
+            pid: self.pid,
+            source: self.source.clone(),
+            remote_ip: remote.as_ref().map(|remote| remote.ip.to_string()),
+            remote_geo: remote.and_then(|remote| remote.geo),
             destination: self.destination.clone(),
             redirect: lock(&self.redirect).clone(),
             rule: route.rule,
@@ -211,6 +315,7 @@ impl Entry {
             download: self.download.load(Ordering::Relaxed),
             error: *lock(&self.error),
             captured: self.captured,
+            route_trace: lock(&self.route_trace).clone(),
         }
     }
 
@@ -308,7 +413,8 @@ impl ConnectionTracker {
         network: Network,
         target: &TargetAddr,
         host: Option<&str>,
-        process: Option<&str>,
+        origin: &FlowOrigin<'_>,
+        source: SourceSnapshot,
     ) -> Arc<ConnectionGuard> {
         let host = match target {
             TargetAddr::Domain(domain, _) => Some(domain.clone()),
@@ -324,11 +430,16 @@ impl ConnectionTracker {
             id,
             network,
             host,
-            process: process.map(str::to_string),
+            process: origin.process.map(str::to_string),
+            process_path: origin.process_path.map(str::to_string),
+            pid: origin.pid,
+            source,
             destination,
             started_at_ms,
             redirect: Mutex::default(),
             route: Mutex::default(),
+            remote: Mutex::default(),
+            route_trace: Mutex::default(),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
             connected: AtomicBool::new(false),
@@ -498,6 +609,21 @@ impl ConnectionGuard {
 
     fn set_redirect(&self, redirect: RedirectSnapshot) {
         *lock(&self.entry.redirect) = Some(redirect);
+    }
+
+    /// Whether the destination address is already recorded as `ip`.
+    fn has_remote(&self, ip: IpAddr) -> bool {
+        lock(&self.entry.remote)
+            .as_ref()
+            .is_some_and(|remote| remote.ip == ip)
+    }
+
+    fn set_remote(&self, ip: IpAddr, geo: Option<RemoteGeo>) {
+        *lock(&self.entry.remote) = Some(RemoteSnapshot { ip, geo });
+    }
+
+    fn set_trace(&self, trace: RouteTraceView) {
+        *lock(&self.entry.route_trace) = Some(trace);
     }
 
     fn fail(&self, error: &'static str) {
@@ -674,6 +800,21 @@ pub struct Dispatcher {
     /// Answers the queries for the mesh networks' intranet names; see
     /// [`Dispatcher::with_mesh_dns`].
     mesh_dns: Option<MeshDns>,
+    /// `process` of `connection_details`: look up the process of every
+    /// connection; see [`Dispatcher::set_connection_details`].
+    detail_process: AtomicBool,
+    /// `route_trace` of `connection_details`: keep a decision trace per
+    /// connection.
+    detail_route_trace: AtomicBool,
+    /// The throttle and last answer of `path_latency`, of this engine only.
+    path_latency: PathLatency,
+    /// The default gateway the client gave with `set_network`, whatever the
+    /// config shape.
+    router: RwLock<Option<IpAddr>>,
+    /// The DNS policy the tunnel forwards queries by, registered when it
+    /// starts, for the `path_latency` probe of configs without a routing
+    /// section.
+    dns_policy: RwLock<Option<Arc<DnsPolicy>>>,
 }
 
 /// Answers a DNS query (UDP message) for an intranet name of a mesh
@@ -710,6 +851,11 @@ impl Dispatcher {
             server_first: Arc::default(),
             tunnel_dns: Mutex::default(),
             mesh_dns: None,
+            detail_process: AtomicBool::new(false),
+            detail_route_trace: AtomicBool::new(false),
+            path_latency: PathLatency::new(),
+            router: RwLock::new(None),
+            dns_policy: RwLock::new(None),
         }
     }
 
@@ -729,6 +875,11 @@ impl Dispatcher {
             server_first: Arc::default(),
             tunnel_dns: Mutex::default(),
             mesh_dns: None,
+            detail_process: AtomicBool::new(false),
+            detail_route_trace: AtomicBool::new(false),
+            path_latency: PathLatency::new(),
+            router: RwLock::new(None),
+            dns_policy: RwLock::new(None),
         }
     }
 
@@ -899,17 +1050,102 @@ impl Dispatcher {
         self.block_quic.store(enabled, Ordering::Relaxed);
     }
 
-    /// The rule-based outbound of a routing config, for its policy groups.
-    /// Whether flows should carry the name of their local process: the
-    /// rule mode with a `PROCESS-NAME` rule.
+    /// Whether flows should carry their local process: the rule mode with a
+    /// `PROCESS-NAME` rule, or the `process` detail switch is on
+    /// ([`Self::set_connection_details`]).
     pub fn wants_process(&self) -> bool {
-        self.mode() == Mode::Rule
-            && self
-                .routed
-                .as_ref()
-                .is_some_and(|routed| routed.uses_process())
+        self.detail_process.load(Ordering::Relaxed)
+            || (self.mode() == Mode::Rule
+                && self
+                    .routed
+                    .as_ref()
+                    .is_some_and(|routed| routed.uses_process()))
     }
 
+    /// The `connection_details` switches: whether every connection gets its
+    /// process looked up, and whether every decision keeps a trace.
+    pub fn connection_details(&self) -> (bool, bool) {
+        (
+            self.detail_process.load(Ordering::Relaxed),
+            self.detail_route_trace.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Sets the `connection_details` switches that are `Some`, for every
+    /// later connection; open ones keep what they have. Both start off and
+    /// last until the engine stops. The process lookup only works where the
+    /// engine can see other processes' sockets (desktop local proxy, and the
+    /// Linux and Windows tunnels).
+    pub fn set_connection_details(&self, process: Option<bool>, route_trace: Option<bool>) {
+        if let Some(process) = process {
+            self.detail_process.store(process, Ordering::Relaxed);
+        }
+        if let Some(route_trace) = route_trace {
+            self.detail_route_trace
+                .store(route_trace, Ordering::Relaxed);
+        }
+    }
+
+    /// Where a flow from `origin` came from, for the list.
+    fn source_of(&self, origin: &FlowOrigin<'_>) -> SourceSnapshot {
+        match (origin.lan_peer, origin.source.address) {
+            (Some(_), Some(address)) => {
+                let address = address.to_canonical();
+                SourceSnapshot::Lan {
+                    device: self
+                        .routed
+                        .as_ref()
+                        .and_then(|routed| routed.device_name(address)),
+                    address: address.to_string(),
+                }
+            }
+            _ => SourceSnapshot::Local,
+        }
+    }
+
+    /// Records `ip` as the destination address of `guard`'s connection and,
+    /// once per address, where it lies by the loaded rule sets.
+    fn note_remote(&self, guard: &ConnectionGuard, ip: IpAddr) {
+        let ip = ip.to_canonical();
+        if guard.has_remote(ip) {
+            return;
+        }
+        let geo = self
+            .routed
+            .as_ref()
+            .and_then(|routed| routed.remote_geo(ip));
+        guard.set_remote(ip, geo);
+    }
+
+    /// The throttle of `path_latency` for this engine.
+    pub fn path_latency(&self) -> &PathLatency {
+        &self.path_latency
+    }
+
+    /// Remembers the default gateway of `set_network` (`None` when unknown).
+    pub fn set_router(&self, router: Option<IpAddr>) {
+        *self.router.write().unwrap_or_else(|e| e.into_inner()) = router;
+    }
+
+    /// The default gateway of the last `set_network`.
+    pub fn router(&self) -> Option<IpAddr> {
+        *self.router.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Registers the DNS policy a tunnel on this dispatcher forwards by.
+    pub fn set_dns_policy(&self, policy: Arc<DnsPolicy>) {
+        *self.dns_policy.write().unwrap_or_else(|e| e.into_inner()) = Some(policy);
+    }
+
+    /// The registered DNS policy, if a tunnel runs on this dispatcher.
+    pub fn dns_policy(&self) -> Option<Arc<DnsPolicy>> {
+        self.dns_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The rule-based outbound of a routing config, for its policy groups.
     pub fn routed_outbound(&self) -> Option<&Arc<RoutedOutbound>> {
         self.routed.as_ref()
     }
@@ -1031,29 +1267,60 @@ impl Dispatcher {
             (Mode::Direct | Mode::Global, Some(routed)) => routed.mesh_flow(target),
             _ => None,
         };
-        let (route, outbound) = if let Some((route, node)) = mesh {
-            (route, Some(node))
+        let trace = self.detail_route_trace.load(Ordering::Relaxed);
+        let (route, outbound, details) = if let Some((route, node)) = mesh {
+            (route, Some(node), FlowDetails::default())
         } else {
             match (mode, &self.routed) {
-                (Mode::Direct, _) => (direct_route(), Some(self.direct.clone())),
-                (Mode::Global, Some(routed)) => routed.route_global_flow().await,
+                (Mode::Direct, _) => (
+                    direct_route(),
+                    Some(self.direct.clone()),
+                    FlowDetails::default(),
+                ),
+                (Mode::Global, Some(routed)) => {
+                    let (route, outbound, trace) = routed.route_global_flow_detailed(trace).await;
+                    (
+                        route,
+                        outbound,
+                        FlowDetails {
+                            resolved_ip: None,
+                            trace,
+                        },
+                    )
+                }
                 (Mode::Rule, Some(routed)) => {
                     routed
-                        .route_network_flow(
+                        .route_network_flow_detailed(
                             target,
                             host,
                             origin.process,
                             network,
                             http,
                             origin.source,
+                            trace,
                         )
                         .await
                 }
-                (_, None) => (single_route(&*self.outbound), Some(self.outbound.clone())),
+                (_, None) => (
+                    single_route(&*self.outbound),
+                    Some(self.outbound.clone()),
+                    FlowDetails::default(),
+                ),
             }
         };
         let reject = route.reject.unwrap_or_default();
         guard.set_route(route.clone());
+        if let Some(ip) = details.resolved_ip {
+            self.note_remote(guard, ip);
+        }
+        if trace {
+            // Mesh, direct-mode and single-outbound flows tried no rule: the
+            // trace has the mode and the outbound only.
+            let mut view = details.trace.unwrap_or_default();
+            view.mode = mode.as_str();
+            view.outbound.clone_from(&route.outbound);
+            guard.set_trace(view);
+        }
         match outbound {
             Some(outbound) => Ok((outbound, route)),
             None => {
@@ -1200,7 +1467,6 @@ impl Dispatcher {
         origin: FlowOrigin<'_>,
         http: Option<&HttpRequestHead>,
     ) -> io::Result<BoxStream> {
-        let process = origin.process;
         // One mode for the whole flow: a `set_mode` meanwhile cannot route
         // it in one mode and resolve its name in another.
         let mode = self.mode();
@@ -1209,7 +1475,10 @@ impl Dispatcher {
             Some(named) => (named, None),
             None => (target, host),
         };
-        let guard = self.tracker.open(Network::Tcp, target, host, process);
+        let source = self.source_of(&origin);
+        let guard = self
+            .tracker
+            .open(Network::Tcp, target, host, &origin, source);
         if guard.entry.captured {
             // HTTPS decryption files its HTTP messages under this connection.
             capture::note_flow(&self.tracker.capture, guard.entry.id);
@@ -1225,6 +1494,9 @@ impl Dispatcher {
             }
             None => (target, host),
         };
+        if let TargetAddr::Ip(address) = target {
+            self.note_remote(&guard, address.ip());
+        }
         let (outbound, route) = self
             .route(mode, target, host, origin, RouteNetwork::Tcp, http, &guard)
             .await?;
@@ -1252,6 +1524,9 @@ impl Dispatcher {
         } else {
             None
         };
+        if let Some(TargetAddr::Ip(address)) = &resolved {
+            self.note_remote(&guard, address.ip());
+        }
         let named = resolved.or_else(|| proxied_name(target, host, &*outbound));
         let dial = named.as_ref().unwrap_or(target);
         let connected = match lan_peer {
@@ -1313,7 +1588,10 @@ impl Dispatcher {
         let mut last_error = None;
         for address in addresses {
             match outbound.connect(&TargetAddr::Ip(address)).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    self.note_remote(guard, address.ip());
+                    return Ok(stream);
+                }
                 Err(error) => last_error = Some(error),
             }
         }
@@ -1334,9 +1612,14 @@ impl Dispatcher {
     /// connection list as rule [`MITM_QUIC_RULE`], error
     /// `quic_mitm_fallback`.
     pub fn refuse_quic_for_decryption(&self, destination: SocketAddr, host: &str) {
-        let guard = self
-            .tracker
-            .open(Network::Udp, &TargetAddr::Ip(destination), Some(host), None);
+        let guard = self.tracker.open(
+            Network::Udp,
+            &TargetAddr::Ip(destination),
+            Some(host),
+            &FlowOrigin::default(),
+            SourceSnapshot::Local,
+        );
+        self.note_remote(&guard, destination.ip());
         guard.set_route(RouteInfo {
             rule: MITM_QUIC_RULE.to_string(),
             chain: vec!["REJECT".to_string()],
@@ -1371,7 +1654,10 @@ impl Dispatcher {
             Some(named) => (named, None),
             None => (target, host),
         };
-        let guard = self.tracker.open(Network::Udp, target, host, None);
+        let source = self.source_of(&origin);
+        let guard = self
+            .tracker
+            .open(Network::Udp, target, host, &origin, source);
         // The port the app asked for: a redirect does not let QUIC through.
         if target.port() == QUIC_PORT && self.block_quic() {
             guard.set_route(block_quic_route());
@@ -1392,6 +1678,9 @@ impl Dispatcher {
             }
             None => (target, host),
         };
+        if let TargetAddr::Ip(address) = target {
+            self.note_remote(&guard, address.ip());
+        }
         // UDP failures do not retest: a node without UDP relay still passes
         // the (TCP) health check, so a retest would only cost a dial.
         let (outbound, _) = self
@@ -1402,6 +1691,9 @@ impl Dispatcher {
         } else {
             None
         };
+        if let Some(TargetAddr::Ip(address)) = &resolved {
+            self.note_remote(&guard, address.ip());
+        }
         let flow = outbound
             .open_udp(resolved.as_ref().unwrap_or(target))
             .await?;
@@ -1447,9 +1739,8 @@ impl Dispatcher {
             host,
             http,
             origin: FlowOrigin {
-                process: None,
                 source,
-                lan_peer: None,
+                ..FlowOrigin::default()
             },
             requested: None,
         }
@@ -1503,10 +1794,26 @@ impl TcpOutbound for Dispatcher {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowOrigin<'a> {
     pub process: Option<&'a str>,
+    /// The process's executable path, for the connection list only.
+    pub process_path: Option<&'a str>,
+    /// The process id, for the connection list only.
+    pub pid: Option<u32>,
     pub source: FlowSource,
     /// Set for a flow of another device through the LAN share: DIRECT may
     /// not take it to this computer itself; see [`crate::lan_guard`].
     pub lan_peer: Option<LanPeer>,
+}
+
+impl<'a> FlowOrigin<'a> {
+    /// This origin with the process of `info` (or none).
+    pub fn with_process(self, info: Option<&'a ProcessInfo>) -> Self {
+        Self {
+            process: info.map(|info| info.name.as_str()),
+            process_path: info.and_then(|info| info.path.as_deref()),
+            pid: info.and_then(|info| info.pid),
+            ..self
+        }
+    }
 }
 
 /// See [`Dispatcher::with_host`] and [`Dispatcher::with_requested_target`].
@@ -1769,6 +2076,8 @@ mod lan_peer_tests {
     fn phone(block_private_networks: bool) -> FlowOrigin<'static> {
         FlowOrigin {
             process: Some("LAN 192.168.1.23"),
+            process_path: None,
+            pid: None,
             source: FlowSource {
                 address: Some("192.168.1.23".parse().unwrap()),
                 in_port: Some(8899),

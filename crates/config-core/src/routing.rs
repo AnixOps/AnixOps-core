@@ -10,7 +10,7 @@
 //! or network work; those inputs come from a [`RoutingEnvironment`].
 
 use control_domain::{DomainError, DomainResult};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -1321,6 +1321,19 @@ impl RoutingModel {
         query: &RouteQuery,
         environment: &dyn RoutingEnvironment,
     ) -> RouteResolution {
+        self.decide_traced(query, environment, None)
+    }
+
+    /// [`RoutingModel::decide`] that also fills `trace` when given one: the
+    /// rules tried and missed, the matched rule and the policy groups passed
+    /// through. Without one nothing is recorded or allocated. A trace that
+    /// already holds an earlier decision is cleared first.
+    pub fn decide_traced(
+        &self,
+        query: &RouteQuery,
+        environment: &dyn RoutingEnvironment,
+        trace: Option<&mut RouteTrace>,
+    ) -> RouteResolution {
         let domain = query.domain.as_deref().map(normalize_query_domain);
         self.decide_over(
             (0..self.rules.len()).map(|index| (index, false)),
@@ -1328,6 +1341,7 @@ impl RoutingModel {
             domain,
             query,
             environment,
+            trace,
         )
     }
 
@@ -1341,8 +1355,22 @@ impl RoutingModel {
         query: &RouteQuery,
         environment: &dyn RoutingEnvironment,
     ) -> RouteResolution {
+        self.decide_indexed_traced(index, query, environment, None)
+    }
+
+    /// [`RoutingModel::decide_indexed`] that also fills `trace` when given
+    /// one, as [`RoutingModel::decide_traced`] does. The rules the index
+    /// passed over are counted in [`RouteTrace::skipped_by_index`], not
+    /// listed.
+    pub fn decide_indexed_traced(
+        &self,
+        index: &RuleIndex,
+        query: &RouteQuery,
+        environment: &dyn RoutingEnvironment,
+        trace: Option<&mut RouteTrace>,
+    ) -> RouteResolution {
         if !index.fits(self) {
-            return self.decide(query, environment);
+            return self.decide_traced(query, environment, trace);
         }
         let domain = query.domain.as_deref().map(normalize_query_domain);
         let first = domain
@@ -1357,6 +1385,7 @@ impl RoutingModel {
             domain,
             query,
             environment,
+            trace,
         )
     }
 
@@ -1370,7 +1399,11 @@ impl RoutingModel {
         domain: Option<String>,
         query: &RouteQuery,
         environment: &dyn RoutingEnvironment,
+        mut trace: Option<&mut RouteTrace>,
     ) -> RouteResolution {
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.clear();
+        }
         let process = query.process.as_deref().map(str::to_lowercase);
         let user_agent = query.user_agent.as_deref().map(str::to_lowercase);
         let url = query.url.as_deref();
@@ -1380,7 +1413,13 @@ impl RoutingModel {
         let balance_key = domain.clone().or_else(|| query.ip.map(|ip| ip.to_string()));
 
         for (index, needs_ip) in candidates {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.visited += 1;
+            }
             if needs_ip && ip.is_none() {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.record(index, RuleCheckResult::SkippedNoAddress);
+                }
                 continue;
             }
             let rule = &self.rules[index];
@@ -1406,12 +1445,16 @@ impl RoutingModel {
                         url,
                     };
                     if rule_matches(&rule.matcher, &input, environment) {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.settle(index + 1);
+                        }
                         return self.resolution(
                             RouteMatch::Rule(index),
                             &rule.target,
                             resolved_ip,
                             balance_key.as_deref(),
                             environment,
+                            trace,
                         );
                     }
                 }
@@ -1419,12 +1462,16 @@ impl RoutingModel {
                 if let Some(domain) = domain.as_deref() {
                     resolved_ip = environment.resolve(domain);
                     if resolved_ip.is_none() && self.final_dns_failed {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.settle(index + 1);
+                        }
                         return self.resolution(
                             RouteMatch::FinalAfterResolveFailed(index),
                             &self.final_target,
                             None,
                             balance_key.as_deref(),
                             environment,
+                            trace,
                         );
                     }
                     // `dns-continue` after a failed lookup (Clash): the
@@ -1432,6 +1479,9 @@ impl RoutingModel {
                     // other rules still do.
                     let continues = self.final_dns_continue && environment.resolve_failed();
                     if resolved_ip.is_none() && !continues {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.settle(index + 1);
+                        }
                         return RouteResolution {
                             matched: RouteMatch::ResolveFailed(index),
                             target: PolicyTarget::Reject(RejectKind::Reject),
@@ -1446,23 +1496,35 @@ impl RoutingModel {
             if let RuleMatcher::Script(name) = &rule.matcher {
                 match environment.script_matches(name) {
                     Some(true) => {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.settle(index + 1);
+                        }
                         return self.resolution(
                             RouteMatch::Rule(index),
                             &rule.target,
                             resolved_ip,
                             balance_key.as_deref(),
                             environment,
-                        )
+                            trace,
+                        );
                     }
-                    Some(false) => continue,
+                    Some(false) => {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.record(index, RuleCheckResult::NoMatch);
+                        }
+                        continue;
+                    }
                     None => {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.settle(index + 1);
+                        }
                         return RouteResolution {
                             matched: RouteMatch::ScriptPending(index),
                             target: PolicyTarget::Reject(RejectKind::Reject),
                             group_path: Vec::new(),
                             outcome: RouteOutcome::Reject(RejectKind::Reject),
                             resolved_ip,
-                        }
+                        };
                     }
                 }
             }
@@ -1480,24 +1542,46 @@ impl RoutingModel {
                 url,
             };
             if rule_matches(&rule.matcher, &input, environment) {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.settle(index + 1);
+                }
                 return self.resolution(
                     RouteMatch::Rule(index),
                     &rule.target,
                     resolved_ip,
                     balance_key.as_deref(),
                     environment,
+                    trace,
                 );
+            }
+            if let Some(trace) = trace.as_deref_mut() {
+                // A `no-resolve` rule that needs an address the connection
+                // does not have was passed over, not tried.
+                let result =
+                    if ip.is_none() && rule.no_resolve && rule.matcher.wants_address(environment) {
+                        RuleCheckResult::SkippedNoAddress
+                    } else {
+                        RuleCheckResult::NoMatch
+                    };
+                trace.record(index, result);
             }
         }
 
         if let Some(index) = matched_after {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.settle(index);
+            }
             return self.resolution(
                 RouteMatch::Rule(index),
                 &self.rules[index].target,
                 resolved_ip,
                 balance_key.as_deref(),
                 environment,
+                trace,
             );
+        }
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.settle(self.rules.len());
         }
         self.resolution(
             RouteMatch::Final,
@@ -1505,6 +1589,7 @@ impl RoutingModel {
             resolved_ip,
             balance_key.as_deref(),
             environment,
+            trace,
         )
     }
 
@@ -1515,7 +1600,22 @@ impl RoutingModel {
         target: &PolicyTarget,
         environment: &dyn RoutingEnvironment,
     ) -> RouteResolution {
-        self.resolution(RouteMatch::Final, target, None, None, environment)
+        self.route_to_traced(target, environment, None)
+    }
+
+    /// [`RoutingModel::route_to`] that records the policy groups passed
+    /// through in `trace` when given one; no rule is tried, so the trace has
+    /// no checked rules.
+    pub fn route_to_traced(
+        &self,
+        target: &PolicyTarget,
+        environment: &dyn RoutingEnvironment,
+        mut trace: Option<&mut RouteTrace>,
+    ) -> RouteResolution {
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.clear();
+        }
+        self.resolution(RouteMatch::Final, target, None, None, environment, trace)
     }
 
     /// The member a group currently picks: the selected or default member of
@@ -1557,6 +1657,7 @@ impl RoutingModel {
         resolved_ip: Option<IpAddr>,
         balance_key: Option<&str>,
         environment: &dyn RoutingEnvironment,
+        mut trace: Option<&mut RouteTrace>,
     ) -> RouteResolution {
         let mut group_path = Vec::new();
         let mut current = target.clone();
@@ -1566,7 +1667,16 @@ impl RoutingModel {
                 break;
             }
             group_path.push(group.id.clone());
-            current = select_group_member(group, balance_key, environment);
+            let (member, reason) = select_group_member_why(group, balance_key, environment);
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.groups.push(GroupStep {
+                    group: group.id.clone(),
+                    kind: group.kind,
+                    picked: member.name().to_string(),
+                    reason,
+                });
+            }
+            current = member;
         }
 
         let outcome = match current {
@@ -1892,6 +2002,126 @@ pub struct RouteResolution {
     pub resolved_ip: Option<IpAddr>,
 }
 
+/// Most rules a [`RouteTrace`] keeps: the last ones tried before the match.
+pub const MAX_TRACED_CHECKS: usize = 16;
+
+/// How a rule that did not decide a connection was passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleCheckResult {
+    /// The rule was tried and does not match.
+    NoMatch,
+    /// The rule needs a destination address, says `no-resolve`, and the
+    /// connection had none, so it was passed over.
+    SkippedNoAddress,
+}
+
+impl RuleCheckResult {
+    /// `no_match` or `skipped_no_address`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMatch => "no_match",
+            Self::SkippedNoAddress => "skipped_no_address",
+        }
+    }
+}
+
+/// One rule a decision passed without matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleCheck {
+    /// Index into [`RoutingModel::rules`].
+    pub index: usize,
+    pub result: RuleCheckResult,
+}
+
+/// Why a policy group picked its member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupReason {
+    /// The member the user selected, or the group's default (first) member.
+    Selected,
+    /// url-test: the member with the lowest measured latency.
+    Fastest,
+    /// fallback: the first member that passed its last check.
+    FirstHealthy,
+    /// load-balance or round-robin: a member of the healthy ones, by
+    /// destination host or in turn.
+    Balanced,
+    /// subnet: the target of the network rule the current network matched.
+    Subnet,
+    /// No member has a check result (all failed or none yet): the group
+    /// falls back to its first member, or to every member for balancing.
+    Unavailable,
+}
+
+impl GroupReason {
+    /// `selected`, `fastest`, `first_healthy`, `balanced`, `subnet` or
+    /// `unavailable`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Selected => "selected",
+            Self::Fastest => "fastest",
+            Self::FirstHealthy => "first_healthy",
+            Self::Balanced => "balanced",
+            Self::Subnet => "subnet",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// One policy group a decision passed through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupStep {
+    pub group: String,
+    pub kind: PolicyGroupKind,
+    /// The member the group picked: a group, a node, `DIRECT` or a REJECT
+    /// policy.
+    pub picked: String,
+    pub reason: GroupReason,
+}
+
+/// What [`RoutingModel::decide_traced`] and its siblings record about one
+/// decision, when asked: nothing is recorded or allocated otherwise. The
+/// rule that matched is in the [`RouteResolution`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteTrace {
+    /// The last [`MAX_TRACED_CHECKS`] rules passed without matching, in
+    /// order.
+    pub checked: VecDeque<RuleCheck>,
+    /// Every rule passed without matching, the ones `checked` dropped
+    /// included.
+    pub checked_total: usize,
+    /// Rules before the decision that the domain index passed over without
+    /// trying: none of them matches.
+    pub skipped_by_index: usize,
+    /// The policy groups passed through, outermost first.
+    pub groups: Vec<GroupStep>,
+    /// Rules offered to the decision so far, tried or passed over.
+    visited: usize,
+}
+
+impl RouteTrace {
+    fn clear(&mut self) {
+        self.checked.clear();
+        self.checked_total = 0;
+        self.skipped_by_index = 0;
+        self.groups.clear();
+        self.visited = 0;
+    }
+
+    fn record(&mut self, index: usize, result: RuleCheckResult) {
+        if self.checked.len() == MAX_TRACED_CHECKS {
+            self.checked.pop_front();
+        }
+        self.checked.push_back(RuleCheck { index, result });
+        self.checked_total += 1;
+    }
+
+    /// The decision ended having covered the rules before `upto`: those it
+    /// was not offered were passed over by the index.
+    fn settle(&mut self, upto: usize) {
+        self.skipped_by_index = upto.saturating_sub(self.visited);
+    }
+}
+
 /// What one connection offers the rules, normalized.
 struct MatchInput<'a> {
     domain: Option<&'a str>,
@@ -2020,19 +2250,31 @@ fn select_group_member(
     balance_key: Option<&str>,
     environment: &dyn RoutingEnvironment,
 ) -> PolicyTarget {
+    select_group_member_why(group, balance_key, environment).0
+}
+
+/// [`select_group_member`] with the reason for the pick.
+fn select_group_member_why(
+    group: &PolicyGroup,
+    balance_key: Option<&str>,
+    environment: &dyn RoutingEnvironment,
+) -> (PolicyTarget, GroupReason) {
     let first = group.members[0].clone();
     match group.kind {
-        PolicyGroupKind::Select => environment
-            .selected_member(&group.id)
-            .and_then(|name| {
-                group
-                    .members
-                    .iter()
-                    .find(|member| member.name() == name)
-                    .cloned()
-            })
-            .or_else(|| group.default.clone())
-            .unwrap_or(first),
+        PolicyGroupKind::Select => (
+            environment
+                .selected_member(&group.id)
+                .and_then(|name| {
+                    group
+                        .members
+                        .iter()
+                        .find(|member| member.name() == name)
+                        .cloned()
+                })
+                .or_else(|| group.default.clone())
+                .unwrap_or(first),
+            GroupReason::Selected,
+        ),
         PolicyGroupKind::UrlTest => {
             let Some((best_latency, best)) = group
                 .members
@@ -2044,7 +2286,7 @@ fn select_group_member(
                 })
                 .min_by_key(|(latency, _)| *latency)
             else {
-                return first;
+                return (first, GroupReason::Unavailable);
             };
             let tolerance = group
                 .health_check
@@ -2055,30 +2297,44 @@ fn select_group_member(
                 let latency = environment.member_latency_ms(&group.id, member)?;
                 Some((latency, member))
             });
-            match current {
+            let picked = match current {
                 Some((latency, member)) if latency <= best_latency.saturating_add(tolerance) => {
                     member.clone()
                 }
                 _ => best.clone(),
+            };
+            (picked, GroupReason::Fastest)
+        }
+        PolicyGroupKind::Subnet => {
+            let by_network = environment
+                .network()
+                .and_then(|network| {
+                    group
+                        .network_rules
+                        .iter()
+                        .find(|rule| rule.when.matches(network))
+                })
+                .map(|rule| rule.target.clone());
+            match by_network {
+                Some(target) => (target, GroupReason::Subnet),
+                // No network rule matches (or the network is unknown): the
+                // default member, as a select group would.
+                None => (
+                    group.default.clone().unwrap_or(first),
+                    GroupReason::Selected,
+                ),
             }
         }
-        PolicyGroupKind::Subnet => environment
-            .network()
-            .and_then(|network| {
-                group
-                    .network_rules
-                    .iter()
-                    .find(|rule| rule.when.matches(network))
-            })
-            .map(|rule| rule.target.clone())
-            .or_else(|| group.default.clone())
-            .unwrap_or(first),
-        PolicyGroupKind::Fallback => group
-            .members
-            .iter()
-            .find(|member| environment.member_latency_ms(&group.id, member).is_some())
-            .cloned()
-            .unwrap_or(first),
+        PolicyGroupKind::Fallback => {
+            match group
+                .members
+                .iter()
+                .find(|member| environment.member_latency_ms(&group.id, member).is_some())
+            {
+                Some(member) => (member.clone(), GroupReason::FirstHealthy),
+                None => (first, GroupReason::Unavailable),
+            }
+        }
         PolicyGroupKind::LoadBalance | PolicyGroupKind::RoundRobin => {
             // Members that passed their last check; every member until the
             // first checks finish or when all of them fail.
@@ -2087,23 +2343,31 @@ fn select_group_member(
                 .iter()
                 .filter(|member| environment.member_latency_ms(&group.id, member).is_some())
                 .collect();
+            let reason = if healthy.is_empty() {
+                GroupReason::Unavailable
+            } else {
+                GroupReason::Balanced
+            };
             let candidates = if healthy.is_empty() {
                 group.members.iter().collect()
             } else {
                 healthy
             };
             let Some(key) = balance_key else {
-                return candidates[0].clone();
+                return (candidates[0].clone(), reason);
             };
             if group.kind == PolicyGroupKind::RoundRobin {
-                return candidates[environment.round_robin(&group.id) % candidates.len()].clone();
+                let member =
+                    candidates[environment.round_robin(&group.id) % candidates.len()].clone();
+                return (member, reason);
             }
             // Rendezvous hashing: a host moves only when its member goes away.
-            candidates
+            let member = candidates
                 .into_iter()
                 .max_by_key(|member| fnv1a(&[key.as_bytes(), b"\0", member.name().as_bytes()]))
                 .cloned()
-                .unwrap_or(first)
+                .unwrap_or(first);
+            (member, reason)
         }
     }
 }
