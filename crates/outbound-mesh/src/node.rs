@@ -3434,7 +3434,9 @@ mod tests {
         }
         let status = net.nodes[0].path_status(net.now);
         assert_eq!(status[0].state, "first_hop_only");
-        assert_eq!(status[0].reason, None);
+        // Node 3 does not encapsulate: the status names it (spec §17.2.7).
+        assert_eq!(status[0].reason, Some(crate::waypoint::Reason::Unsupported));
+        assert_eq!(status[0].unreachable, Some(IpAddr::from([10, 144, 0, 4])));
 
         let warm = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
         send(&mut net, 0, &warm);
