@@ -92,26 +92,52 @@ deps_missing() {
 	done
 	return 1
 }
-# The release feeds' mirror answers single downloads from the CI runners
-# with server errors (wget exit 8), at times for most of a run. opkg
-# fetches with the wget it finds on PATH: each of its downloads is tried
-# again there, a few times with a growing pause. apk fetches by itself and
-# has not shown the errors. The lists are also fetched again as a whole
-# until every dependency is in.
+# The release feeds' server answers downloads from some CI runners with
+# server errors (wget exit 8): now and then, and on some runners for every
+# request of a whole run. opkg fetches with the wget it finds on PATH: each
+# of its downloads is tried again there, a few times with a growing pause,
+# and then from the OpenWrt project's own mirrors. opkg checks every list's
+# signature against the release keys and every package's checksum against
+# the list, wherever they came from. apk fetches by itself and has not
+# shown the errors. The lists are also fetched again as a whole until every
+# dependency is in; a dependency still missing fails the test.
 mkdir -p /tmp/feed-bin
 cat > /tmp/feed-bin/wget <<'EOF'
 #!/bin/sh
 real=/bin/uclient-fetch
 [ -x "${real}" ] || real=/usr/bin/wget
-n=1
-while :; do
-	"${real}" "$@" && exit 0
-	code=$?
-	[ "${n}" -lt 6 ] || exit "${code}"
-	echo "download failed (exit ${code}); again in ${n} s" >&2
-	sleep "${n}"
-	n=$((n + 1))
+origin=https://downloads.openwrt.org
+# fetch BASE TRIES ARGS...: the download with the origin replaced by BASE.
+fetch() {
+	base="$1"
+	tries="$2"
+	shift 2
+	first=1
+	for arg in "$@"; do
+		if [ "${first}" = 1 ]; then
+			set --
+			first=0
+		fi
+		case "${arg}" in
+			"${origin}"/*) set -- "$@" "${base}${arg#"${origin}"}" ;;
+			*) set -- "$@" "${arg}" ;;
+		esac
+	done
+	n=1
+	while :; do
+		"${real}" "$@" && return 0
+		code=$?
+		[ "${n}" -lt "${tries}" ] || return "${code}"
+		echo "download from ${base} failed (exit ${code}); again in ${n} s" >&2
+		sleep "${n}"
+		n=$((n + 1))
+	done
+}
+fetch "${origin}" 5 "$@" && exit 0
+for mirror in https://mirror-03.infra.openwrt.org https://ftp.snt.utwente.nl/pub/software/openwrt; do
+	fetch "${mirror}" 2 "$@" && exit 0
 done
+exit 8
 EOF
 chmod 755 /tmp/feed-bin/wget
 attempt=1
