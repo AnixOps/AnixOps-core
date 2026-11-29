@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use outbound_mesh::region::directory::{Directory, RegionSection};
 use outbound_mesh::status::{valid_tag, ApplyError, ManagedNetwork, MeshControl};
 use outbound_mesh::MeshConfig;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -24,11 +25,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
-use crate::device::{self, Backoff, Network, Rejection, Sections, INTERVAL};
+use crate::device::{self, Backoff, Config, Rejection, Sections, INTERVAL, MAX_LATENCIES};
 use crate::host::{Host, RealHost};
 use crate::https::{Client, Response};
 use crate::local_status;
-use crate::managed::{ManagedMesh, FEATURES};
+use crate::managed::{ManagedMesh, FEATURES, REGION_PROBE_FEATURE};
 
 /// The default state directory, apart from anixcore's so the two never
 /// share an instance ID: `/var/lib/anixops-mesh/device` on Linux,
@@ -65,6 +66,7 @@ const ENROLL: &str = "/api/v5/mesh/device/enroll";
 const CONFIG: &str = "/api/v5/mesh/device/config";
 const REPORT: &str = "/api/v5/mesh/device/report";
 const SUBNET_REQUEST: &str = "/api/v5/mesh/device/subnet-request";
+const DIRECTORY: &str = "/api/v5/mesh/device/directory";
 
 /// Reports on a change come at most this often.
 const CHANGE_INTERVAL: Duration = Duration::from_secs(10);
@@ -109,6 +111,20 @@ pub struct DeviceFile {
     /// Trust only this CA file instead of the built-in public roots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
+    /// Regions on: the measurement and the `region` section (set by
+    /// `enroll --regions`; off when missing).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regions: bool,
+}
+
+/// The features this device lists: the kernel's, plus
+/// `mesh_region_probe` when regions are on.
+pub fn device_features(regions: bool) -> Vec<&'static str> {
+    let mut features = FEATURES.to_vec();
+    if regions {
+        features.push(REGION_PROBE_FEATURE);
+    }
+    features
 }
 
 /// The files of a state directory.
@@ -203,12 +219,16 @@ impl State {
             .and_then(|text| device::device_token(text).ok()))
     }
 
-    /// The accepted networks of `config.json`; none when it is missing.
-    fn networks(&self, host: &dyn Host) -> Result<Vec<Network>, Exit> {
+    /// The accepted configuration of `config.json`; empty when it is
+    /// missing.
+    fn config_kept(&self, host: &dyn Host, accept_region: bool) -> Result<Config, Exit> {
         match self.read(host, &self.config())? {
-            Some(bytes) => device::parse_config(&bytes)
+            Some(bytes) => device::parse_config(&bytes, accept_region)
                 .map_err(|rejection| Exit::rejected(EXIT_USAGE, "state", &rejection)),
-            None => Ok(Vec::new()),
+            None => Ok(Config {
+                networks: Vec::new(),
+                region: None,
+            }),
         }
     }
 }
@@ -343,16 +363,98 @@ pub fn managed_networks(body: &Value) -> Result<Vec<ManagedNetwork>, String> {
     Ok(out)
 }
 
-/// Runs `networks` on `mesh`.
-async fn apply(mesh: &ManagedMesh, networks: &[Network]) -> Result<(), String> {
-    let body = device::kernel_body(networks, Sections::default());
+/// Runs `config` on `mesh`: a `region` the kernel refuses stops everything
+/// before any network is applied; the region is handed over after the
+/// networks, as the management API does.
+async fn apply(mesh: &ManagedMesh, config: &Config) -> Result<(), String> {
+    let body = device::kernel_body(&config.networks, Sections::default());
+    let section = match &config.region {
+        Some(region) => {
+            let tags: Vec<String> = config
+                .networks
+                .iter()
+                .map(|network| format!("{}{}", device::TAG_PREFIX, network.id))
+                .collect();
+            let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+            RegionSection::from_value(region, &tags)
+                .map_err(|invalid| format!("region: {} {}", invalid.field, invalid.rule))?
+        }
+        None => None,
+    };
     let managed = managed_networks(&body)?;
     mesh.apply(managed, None)
         .await
         .map(|_| ())
         .map_err(|error| match error {
             ApplyError::Invalid(message) | ApplyError::Failed(message) => message,
+        })?;
+    MeshControl::set_region(mesh, section).await;
+    Ok(())
+}
+
+/// The latencies Control takes from a measurement: valid region codes and
+/// finite values from 0 to 600000 ms, at most 64 (the lowest when there
+/// are more).
+fn measured_latencies(measured: BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    let mut kept: Vec<(String, f64)> = measured
+        .into_iter()
+        .filter(|(code, ms)| {
+            device::valid_region_code(code)
+                && ms.is_finite()
+                && (0.0..=device::MAX_LATENCY_MS).contains(ms)
         })
+        .collect();
+    if kept.len() > MAX_LATENCIES {
+        kept.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        kept.truncate(MAX_LATENCIES);
+    }
+    kept.into_iter().collect()
+}
+
+/// Measures the regions of the panel's directory once (`enroll --regions`
+/// without `--latency`). The one-time credential only reads here; it is
+/// not consumed.
+fn measure_regions(client: &Client, credential: &str) -> Result<BTreeMap<String, f64>, Exit> {
+    let runtime = runtime()?;
+    let response = runtime
+        .block_on(client.request("GET", DIRECTORY, Some(credential), None))
+        .map_err(|error| Exit::new(EXIT_UNREACHABLE, "directory", error.to_string()))?;
+    match response.status {
+        200 => {}
+        404 => {
+            log("directory_unavailable", json!({ "status": 404 }));
+            return Ok(BTreeMap::new());
+        }
+        401 | 409 => {
+            return Err(Exit::new(
+                EXIT_TOKEN,
+                "credential_refused",
+                format!("Control answered {}", response.status),
+            ))
+        }
+        status => {
+            return Err(Exit::new(
+                EXIT_UNREACHABLE,
+                "directory",
+                format!("Control answered {status}"),
+            ))
+        }
+    }
+    let invalid = |detail: &str| Exit::new(EXIT_UNREACHABLE, "invalid_directory", detail);
+    if response.body.len() > device::MAX_ANSWER {
+        return Err(invalid("answer: larger than 1 MiB"));
+    }
+    let answer: Value =
+        serde_json::from_slice(&response.body).map_err(|_| invalid("answer: is not JSON"))?;
+    let data = match &answer {
+        Value::Object(top) if top.len() == 1 => top.get("data"),
+        _ => None,
+    }
+    .ok_or_else(|| invalid("answer: must be {\"data\": …}"))?;
+    let directory = Directory::from_value(data)
+        .map_err(|error| invalid(&format!("{}: {}", error.field, error.rule)))?;
+    let result = runtime.block_on(outbound_mesh::region::round::measure(&directory));
+    Ok(measured_latencies(result.latencies()))
 }
 
 /// Options of `enroll`.
@@ -362,6 +464,8 @@ pub struct EnrollOptions<'a> {
     pub state_dir: &'a Path,
     pub latencies: &'a [String],
     pub ca_file: Option<&'a Path>,
+    /// Regions on (`--regions`): stored in `device.json`.
+    pub regions: bool,
 }
 
 /// `enroll`: joins with a one-time credential and keeps the device token
@@ -403,10 +507,15 @@ pub fn enroll(options: &EnrollOptions<'_>) -> Result<Value, Exit> {
         device_id: None,
         device_key,
         ca_file,
+        regions: options.regions,
     };
     state.write_device_file(&host, &file)?;
     let client = client(&file)?;
-    let body = device::enroll_request(&credential, &file.device_key, &latencies, FEATURES)
+    if latencies.is_empty() && file.regions {
+        latencies = measure_regions(&client, &credential)?;
+    }
+    let features = device_features(file.regions);
+    let body = device::enroll_request(&credential, &file.device_key, &latencies, &features)
         .map_err(|rejection| Exit::rejected(EXIT_USAGE, "usage", &rejection))?;
     let body = serde_json::to_vec(&body).unwrap_or_default();
     let response = runtime()?
@@ -429,7 +538,7 @@ pub fn enroll(options: &EnrollOptions<'_>) -> Result<Value, Exit> {
             ))
         }
     }
-    let enrolled = device::parse_enrolled(&response.body)
+    let enrolled = device::parse_enrolled(&response.body, file.regions)
         .map_err(|rejection| Exit::rejected(EXIT_UNREACHABLE, "invalid_answer", &rejection))?;
     file.device_id = Some(enrolled.device_id);
     state.write_device_file(&host, &file)?;
@@ -437,12 +546,12 @@ pub fn enroll(options: &EnrollOptions<'_>) -> Result<Value, Exit> {
     state.write(
         &host,
         &state.config(),
-        &device::config_file(&enrolled.networks),
+        &device::config_file(&enrolled.config),
     )?;
     Ok(json!({
         "ok": true,
         "device_id": enrolled.device_id,
-        "networks": enrolled.networks.len(),
+        "networks": enrolled.config.networks.len(),
     }))
 }
 
@@ -571,7 +680,7 @@ pub fn device_service(state_dir: &Path) -> Result<(), Exit> {
     let token = state
         .device_token(&host)?
         .ok_or_else(|| Exit::new(EXIT_TOKEN, "token_missing", "the device has no valid token"))?;
-    let networks = state.networks(&host)?;
+    let config = state.config_kept(&host, file.regions)?;
     let client = client(&file)?;
     match host.try_lock(
         &state.lock(),
@@ -587,7 +696,7 @@ pub fn device_service(state_dir: &Path) -> Result<(), Exit> {
         }
         Err(error) => return Err(Exit::new(EXIT_USAGE, "state", error.to_string())),
     }
-    let result = runtime()?.block_on(serve(&host, &state, file, token, networks, client));
+    let result = runtime()?.block_on(serve(&host, &state, file, token, config, client));
     host.unlock(&state.lock());
     result
 }
@@ -597,20 +706,21 @@ async fn serve(
     state: &State,
     file: DeviceFile,
     token: String,
-    mut networks: Vec<Network>,
+    mut config: Config,
     client: Client,
 ) -> Result<(), Exit> {
     let mesh = Arc::new(
         ManagedMesh::open(&state.dir)
-            .map_err(|error| Exit::new(EXIT_OTHER, "mesh", error.to_string()))?,
+            .map_err(|error| Exit::new(EXIT_OTHER, "mesh", error.to_string()))?
+            .with_regions(file.regions),
     );
     let shared = Arc::new(Mutex::new(Shared {
         control_state: "ok",
-        advertise: device::approved_advertise(&networks),
+        advertise: device::approved_advertise(&config.networks),
         ..Shared::default()
     }));
     // The kept configuration runs even while Control cannot be reached.
-    if let Err(detail) = apply(&mesh, &networks).await {
+    if let Err(detail) = apply(&mesh, &config).await {
         log(
             "config_rejected",
             json!({ "source": "config.json", "detail": detail }),
@@ -657,30 +767,31 @@ async fn serve(
     let mut last_report_at: Option<Instant> = None;
     let mut last_shape = Value::Null;
     let mut check = tokio::time::interval(CHANGE_INTERVAL);
-    let features = FEATURES.join(",");
+    let features = device_features(file.regions);
+    let features_query = features.join(",");
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(next_config) => {
                 let answer = client
-                    .request("GET", &format!("{CONFIG}?features={features}"), Some(&token), None)
+                    .request("GET", &format!("{CONFIG}?features={features_query}"), Some(&token), None)
                     .await;
                 match classify(answer, 200, &mut config_backoff) {
                     Outcome::Done(response) => {
                         let now = now_unix();
-                        let rejected = match device::parse_config(&response.body) {
-                            Ok(fresh) if fresh == networks => false,
+                        let rejected = match device::parse_config(&response.body, file.regions) {
+                            Ok(fresh) if fresh == config => false,
                             Ok(fresh) => match apply(&mesh, &fresh).await {
                                 Ok(()) => {
                                     if let Err(exit) = state.write(host, &state.config(), &device::config_file(&fresh)) {
                                         log("config_not_saved", json!({ "detail": exit.detail }));
                                     }
-                                    networks = fresh;
+                                    config = fresh;
                                     false
                                 }
                                 Err(detail) => {
                                     log("config_rejected", json!({ "detail": detail }));
                                     // Back to what ran before.
-                                    let _ = apply(&mesh, &networks).await;
+                                    let _ = apply(&mesh, &config).await;
                                     true
                                 }
                             },
@@ -692,7 +803,7 @@ async fn serve(
                         let mut shared = lock(&shared);
                         shared.last_config = Some(now);
                         shared.control_state = if rejected { "rejected" } else { "ok" };
-                        shared.advertise = device::approved_advertise(&networks);
+                        shared.advertise = device::approved_advertise(&config.networks);
                         next_config = Instant::now() + INTERVAL + jitter();
                     }
                     Outcome::TokenRefused => return token_refused(host, state, &mesh).await,
@@ -704,7 +815,7 @@ async fn serve(
             }
             _ = tokio::time::sleep_until(next_report) => {
                 let status = serde_json::to_value(mesh.status()).unwrap_or(Value::Null);
-                let report = device::report_body(&status, FEATURES, None);
+                let report = device::report_body(&status, &features, None);
                 let body = serde_json::to_vec(&report).unwrap_or_default();
                 let answer = client.request("POST", REPORT, Some(&token), Some(&body)).await;
                 match classify(answer, 204, &mut report_backoff) {
@@ -725,7 +836,7 @@ async fn serve(
                 // A change goes out early, at most every 10 seconds, while
                 // Control answers.
                 let status = serde_json::to_value(mesh.status()).unwrap_or(Value::Null);
-                let shape = report_shape(&device::report_body(&status, FEATURES, None));
+                let shape = report_shape(&device::report_body(&status, &features, None));
                 let quiet = last_report_at.is_none_or(|at| at.elapsed() >= CHANGE_INTERVAL);
                 if shape != last_shape && quiet && report_backoff.wait() == INTERVAL {
                     next_report = next_report.min(Instant::now());
@@ -889,6 +1000,7 @@ mod tests {
             device_id: Some(5),
             device_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             ca_file: None,
+            regions: false,
         };
         let text = serde_json::to_string(&file).unwrap();
         assert_eq!(
@@ -900,5 +1012,66 @@ mod tests {
             r#"{"schema_version":1,"control":"x","device_key":"k","extra":1}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn regions_add_the_probe_feature() {
+        assert_eq!(device_features(false), FEATURES);
+        let on = device_features(true);
+        assert_eq!(on.len(), FEATURES.len() + 1);
+        assert_eq!(on.last(), Some(&REGION_PROBE_FEATURE));
+        assert_eq!(on[..FEATURES.len()], *FEATURES);
+    }
+
+    #[test]
+    fn the_regions_switch_is_kept_only_when_on() {
+        let mut file = DeviceFile {
+            schema_version: 1,
+            control: "https://panel.example.com".to_owned(),
+            device_id: None,
+            device_key: "k".to_owned(),
+            ca_file: None,
+            regions: true,
+        };
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(text.ends_with(r#""regions":true}"#), "{text}");
+        assert_eq!(serde_json::from_str::<DeviceFile>(&text).unwrap(), file);
+        file.regions = false;
+        assert!(!serde_json::to_string(&file).unwrap().contains("regions"));
+        let old: DeviceFile = serde_json::from_str(
+            r#"{"schema_version":1,"control":"https://panel.example.com","device_key":"k"}"#,
+        )
+        .unwrap();
+        assert!(!old.regions);
+    }
+
+    #[test]
+    fn measured_latencies_keep_valid_entries_and_the_lowest_64() {
+        let map: BTreeMap<String, f64> = [
+            ("cn", 35.0),
+            ("eu", 0.0),
+            ("us", 600_000.0),
+            ("BAD", 1.0),
+            ("x", 1.0),
+            ("nan", f64::NAN),
+            ("inf", f64::INFINITY),
+            ("slow", 600_001.0),
+            ("neg", -1.0),
+        ]
+        .into_iter()
+        .map(|(code, ms)| (code.to_owned(), ms))
+        .collect();
+        let kept = measured_latencies(map);
+        let codes: Vec<_> = kept.keys().map(String::as_str).collect();
+        assert_eq!(codes, ["cn", "eu", "us"]);
+
+        let many: BTreeMap<String, f64> = (0..70)
+            .map(|i| (format!("r{i:02}"), f64::from(100 - i)))
+            .collect();
+        let kept = measured_latencies(many);
+        assert_eq!(kept.len(), MAX_LATENCIES);
+        assert!(kept.values().all(|ms| *ms <= 100.0 - 6.0));
+        assert!(!kept.contains_key("r00"));
+        assert!(kept.contains_key("r69"));
     }
 }
