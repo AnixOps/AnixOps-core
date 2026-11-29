@@ -6,6 +6,7 @@
 
 ### Mesh
 
+- 无 Agent 设备（Linux）：程序新建的状态目录在 `anixops-mesh` 组存在时为 0710、属组 `anixops-mesh`，组员可以使用 `device-status`（此前目录为 0700，只有 root 能穿过目录访问 0660 的 `status.sock`）；目录中的文件仍为 0600，组员不能列出目录。组不存在时仍为 0700，已存在的目录不改动。属组与权限经以 `O_NOFOLLOW` 打开的目录描述符修改。
 - 无 Agent 设备的上报带接管摘要：状态目录下 `takeover/takeover.json` 有未撤销的步骤时，`POST /api/v5/mesh/device/report` 另带 `takeover: {"found","stopped","error"}`，`stopped` 为停止的服务、启动项与进程名（去重排序，至多 64 项，每项至多 256 字节）；记录无法读取时只带固定文本 `takeover record unreadable`，不含路径与错误详情；没有记录或已全部回滚时不带。记录出现或变化也算上报内容的变化，随之提前上报。
 - 无 Agent 设备服务的停止有总时限：关闭运行时最多等 5 秒，主机改动的撤销卡住也不阻塞退出（未撤销的由下次启动放回）；macOS 守护进程定义设 `ExitTimeOut` 60 秒，Windows 停止等待提示改为 60 秒。
 - 无 Agent 设备的受管网络在 macOS、Windows 上接入主机改动（需求 R10，与 `anixops-mesh run` 共用 `start_host`）：Windows 上监听的完整节点加入站规则；完整节点通告子网时开转发与源地址转换，停止时撤销；只有需要主机改动的网络才做；上次异常退出留下的改动在 macOS 上于设备启动时、在 Windows 上于第一个需要主机改动的网络启动前放回，每个进程只成功放回一次；停止网络时最多等 30 秒撤销完成。本机不承载的通告网段不再通告，新增告警 `advertise_withdrawn`；Windows 主机锁被其他进程持有时告警 `subnet_router_lock_held`。设备卸载脚本停止服务后调用 `restore-host`。Linux 受管网络不变。

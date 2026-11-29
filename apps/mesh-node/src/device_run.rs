@@ -161,8 +161,16 @@ impl State {
     }
 
     /// Creates the directory when it is missing: mode 0700, or on Windows
-    /// open to SYSTEM and the administrators only.
+    /// open to SYSTEM and the administrators only. On Linux a directory
+    /// made here is then opened to the socket's group for passing only
+    /// (0710, [`local_status::share_new_dir`]); one that exists is left as
+    /// it is.
     fn prepare(&self, host: &dyn Host) -> Result<(), Exit> {
+        #[cfg(target_os = "linux")]
+        let missing = matches!(
+            std::fs::symlink_metadata(&self.dir),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        );
         #[cfg(windows)]
         let created = {
             let _ = host;
@@ -170,6 +178,14 @@ impl State {
         };
         #[cfg(not(windows))]
         let created = host.create_dir_all(&self.dir, 0o700);
+        #[cfg(target_os = "linux")]
+        let created = created.and_then(|()| {
+            if missing {
+                local_status::share_new_dir(&self.dir)
+            } else {
+                Ok(())
+            }
+        });
         created.map_err(|error| {
             Exit::new(
                 EXIT_USAGE,
