@@ -49,7 +49,7 @@ use mesh_bridge::{
     ApplyError as BridgeApplyError, Bridge, Forwarding, Host as BridgeHost, HostLock, SystemHost,
 };
 use outbound_mesh::bridge::ExternalBridge;
-use outbound_mesh::config::{encode_key, CustomPath, HostGroup, HostGroupUpdate, PathTarget};
+use outbound_mesh::config::{encode_key, CustomPath, HostGroupUpdate, PathTarget};
 use outbound_mesh::dns::DnsSettings;
 use outbound_mesh::driver::{Listeners, Snapshot};
 use outbound_mesh::secure::noise::KeyPair;
@@ -855,6 +855,15 @@ impl Inner {
                             settings,
                             State::Refused(FailureCode::StartRefused, detail),
                         );
+                    }
+                    // The bridge may have switched forwarding on: the
+                    // group ranges withheld at launch are looked at again.
+                    if !settings.gateway_groups().is_empty() {
+                        let withheld = withheld_groups(&settings, &running.interface);
+                        let _ = running.host_groups.send(HostGroupUpdate {
+                            groups: settings.host_groups.clone(),
+                            withheld,
+                        });
                     }
                 }
                 taken.push(running.interface.clone());
@@ -1761,6 +1770,7 @@ fn instance_id(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use outbound_mesh::config::HostGroup;
     use outbound_mesh::driver::Member;
     use outbound_mesh::node::SyncOversize;
     use outbound_mesh::paths::PathStatus;
