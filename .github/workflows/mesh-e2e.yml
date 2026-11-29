@@ -90,6 +90,14 @@ jobs:
       - name: Build anixops-mesh and anixcore
         run: cargo build --locked --release -p mesh-node -p anixcore --bin anixops-mesh --bin anixcore
 
+      - name: Install nftables
+        run: |
+          set -euo pipefail
+          # A Linux full node that advertises subnets routes them through
+          # its own nftables table (mesh_bridge::router).
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables
+
       - name: Run scenarios
         run: |
           set -euo pipefail
