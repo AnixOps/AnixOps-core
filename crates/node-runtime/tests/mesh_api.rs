@@ -563,6 +563,34 @@ async fn a_node_with_the_backbone_off_refuses_the_section_and_keeps_its_networks
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_backbone_section_is_refused_as_disabled_when_off() {
+    let mesh = Arc::new(FakeMesh {
+        no_backbone: true,
+        ..FakeMesh::default()
+    });
+    let api = start_api(Some(mesh.clone())).await;
+
+    // The section is invalid, but the node does not run a backbone: the
+    // answer is the disabled code, not a validation error, and nothing
+    // reaches the mesh.
+    let body = json!({
+        "networks": [network("mesh-cn", "mesh-cn", "10.150.0.5/16")],
+        "backbone": {"id": 0, "region": "", "members": []}
+    });
+    let (status, _, answer) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("backbone_disabled"),
+        "{answer}"
+    );
+    assert!(mesh.backbones.lock().unwrap().is_empty());
+    assert!(mesh.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_with_custom_paths_off_refuses_them_and_keeps_its_networks() {
     // FakeMesh does not list mesh_paths, as a node with the switch off.
     let mesh = Arc::new(FakeMesh::default());
