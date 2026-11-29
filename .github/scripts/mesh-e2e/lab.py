@@ -19,6 +19,7 @@ Must run as root (CI uses sudo). Only the standard library and the `ip`,
 import base64
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -398,16 +399,86 @@ class Machine:
 
     def flood(self, address, count=20, size=1000):
         """Sends `count` pings of `size` bytes quickly; returns answers received."""
+        return self.flood_detail(address, count, size)["answers"]
+
+    def flood_detail(self, address, count=20, size=1000):
+        """Same flood as `flood`, without -q so every packet shows: -D adds
+        timestamps, -O reports requests still unanswered. Returns {"answers",
+        "lost_seqs" (icmp_seq never answered), "rtts_ms", "late" (seqs
+        answered after more than 1 s), "outstanding" (seqs ping reported as
+        unanswered when the next request went out)}."""
         result = self.exec(
             ["ping", *(["-6"] if ":" in address else []),
-             "-n", "-q", "-c", str(count), "-s", str(size), "-i", "0.05", "-W", "1", address],
+             "-n", "-D", "-O", "-c", str(count), "-s", str(size), "-i", "0.05", "-W", "1", address],
             check=False,
             timeout=count + 15,
         )
+        answered, rtts, late, outstanding = set(), [], [], []
+        received = None
         for line in result.stdout.splitlines():
-            if "received" in line:
-                return int(line.split(",")[1].split()[0])
-        return 0
+            seq = re.search(r"icmp_seq=(\d+)", line)
+            if "no answer yet" in line and seq:
+                outstanding.append(int(seq.group(1)))
+            elif seq and " from " in line:
+                answered.add(int(seq.group(1)))
+                rtt = re.search(r"time=([\d.]+)", line)
+                if rtt:
+                    rtts.append(float(rtt.group(1)))
+                    if float(rtt.group(1)) > 1000:
+                        late.append(int(seq.group(1)))
+            elif "received" in line:
+                try:
+                    received = int(line.split(",")[1].split()[0])
+                except (IndexError, ValueError):
+                    pass
+        return {
+            "answers": received if received is not None else len(answered),
+            "lost_seqs": [n for n in range(1, count + 1) if n not in answered],
+            "rtts_ms": rtts,
+            "late": late,
+            "outstanding": outstanding,
+        }
+
+    def net_counters(self):
+        """Kernel counters of this namespace: {"nstat": {name: value} from
+        `nstat -az` ({} with "note" when nstat is missing or fails), "links":
+        {interface: {rx_bytes, tx_bytes, rx_dropped, tx_dropped, rx_errors,
+        tx_errors}} from `ip -s -j link`}."""
+        counters, note = {}, None
+        try:
+            result = self.exec(["nstat", "-az"], check=False)
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    fields = line.split()
+                    if len(fields) >= 2 and not line.startswith("#"):
+                        try:
+                            counters[fields[0]] = int(fields[1])
+                        except ValueError:
+                            pass
+            else:
+                note = f"nstat exited {result.returncode}: {result.stderr.strip()}"
+        except (OSError, LabError) as error:
+            note = f"nstat unavailable: {error}"
+        links = {}
+        try:
+            for entry in json.loads(self.exec(["ip", "-s", "-j", "link"]).stdout):
+                stats = entry.get("stats64") or entry.get("stats") or {}
+                rx, tx = stats.get("rx", {}), stats.get("tx", {})
+                links[entry["ifname"]] = {
+                    "rx_bytes": rx.get("bytes", 0), "tx_bytes": tx.get("bytes", 0),
+                    "rx_dropped": rx.get("dropped", 0), "tx_dropped": tx.get("dropped", 0),
+                    "rx_errors": rx.get("errors", 0), "tx_errors": tx.get("errors", 0),
+                }
+        except (OSError, LabError, ValueError, KeyError) as error:
+            note = (note + "; " if note else "") + f"ip -s -j link failed: {error}"
+        out = {"nstat": counters, "links": links}
+        if note:
+            out["note"] = note
+        return out
+
+    def neigh(self):
+        """`ip -s neigh` text of this namespace."""
+        return self.exec(["ip", "-s", "neigh"], check=False).stdout
 
     def dns(self, server, name, qtype="A", tcp=False):
         """One DNS query from this machine: {"rcode", "answers"} or {"error"}."""

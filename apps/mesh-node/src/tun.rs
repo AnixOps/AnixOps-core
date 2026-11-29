@@ -205,11 +205,11 @@ impl Tun {
             ioctl(&control, libc::SIOCSIFADDR as libc::c_ulong, &mut v6)?;
         }
 
-        Ok(Self {
-            file: AsyncFd::new(File::from(device))?,
-            name,
-            index,
-        })
+        // SAFETY: the `File` is moved into the `AsyncFd`, which owns it for its
+        // whole lifetime, so the raw fd is neither closed nor replaced while
+        // the `AsyncFd` is registered with the reactor.
+        let file = unsafe { AsyncFd::register(File::from(device))? };
+        Ok(Self { file, name, index })
     }
 
     /// The name the kernel gave the interface.
