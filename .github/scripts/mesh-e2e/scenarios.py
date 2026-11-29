@@ -246,6 +246,9 @@ def e12_unencrypted(lab):
 
 GROUP = "172.20.0.0/24"
 VM = "172.20.0.10"
+# The IPv6 host group covers two /64 links, one per gateway's LAN link.
+GROUP6 = "fd10:127::/48"
+VM6 = "fd10:127:0:2::20"
 RESOLVER = "10.144.1.254"
 
 
@@ -289,70 +292,125 @@ def p04_host_group(lab):
     # would.
     vm.sysctl("net.ipv4.conf.all.ignore_routes_with_linkdown", 1)
     vm.sysctl("net.ipv4.conf.default.ignore_routes_with_linkdown", 1)
-    g1_lan, _ = lab.link(g1, vm, "172.20.0.1/28", "172.20.0.10/28")
-    g2_lan, _ = lab.link(g2, vm, "172.20.0.17/28", "172.20.0.20/28")
-    # Phase 1: replies must leave through the gateway that is serving the
-    # group (G2). In a real deployment the group's hosts route via the
-    # gateway that is actually serving, and a host that does not forward
-    # would drop the replies; here G1 does not forward, so G2 is preferred.
+    g1_lan, _ = lab.link(g1, vm, "172.20.0.1/28", "172.20.0.10/28",
+                         first_cidr6="fd10:127:0:1::1/64", second_cidr6="fd10:127:0:1::10/64")
+    g2_lan, _ = lab.link(g2, vm, "172.20.0.17/28", "172.20.0.20/28",
+                         first_cidr6="fd10:127:0:2::17/64", second_cidr6="fd10:127:0:2::20/64")
+    # Phases 1 and 1b: replies must leave through the gateway that is
+    # serving the group (G2). In a real deployment the group's hosts route
+    # via the gateway that is actually serving, and a host that does not
+    # forward would drop the replies; here G1 does not forward in either
+    # phase, so G2 is preferred.
     vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.17", "metric", "10"])
     vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.1", "metric", "20"])
     g2.exec(["ip", "route", "add", f"{VM}/32", "via", "172.20.0.20"])
-    # G1's host starts with forwarding off (phase 1) and is switched on
-    # before phase 2; G2 forwards throughout.
+    # The IPv6 replies have only one way back: through G2, the one gateway
+    # whose host routes IPv6 (G1 never does).
+    vm.exec(["ip", "-6", "route", "add", "fd00:144::/64", "via", "fd10:127:0:2::17"])
+    # G1's host starts with IPv4 forwarding off. The node switches it on
+    # itself (phase 2) unless it cannot take the host lock (phase 1) or
+    # cannot write the setting (phase 1b); G2 forwards throughout.
     g1.sysctl("net.ipv4.ip_forward", 0)
     g2.sysctl("net.ipv4.ip_forward", 1)
+    # IPv6 is only routed when the host already forwards it: G1 never does
+    # (0 is the default of a new namespace, set here so that the scenario
+    # does not depend on it), G2 does.
+    g1.sysctl("net.ipv6.conf.all.forwarding", 0)
+    g2.sysctl("net.ipv6.conf.all.forwarding", 1)
     members = ["A", "G1", "G2", "B", "R"]
-    groups = {"host_groups": [{"cidr": GROUP, "gateway": "gw1", "backup_gateway": "gw2"}]}
+    groups = {"host_groups": [{"cidr": GROUP, "gateway": "gw1", "backup_gateway": "gw2"},
+                              {"cidr": GROUP6, "gateway": "gw1", "backup_gateway": "gw2"}]}
 
     def node(machine, name, address, instance, peers):
         return lab.node(machine, name, mesh_config(
             lab, name, NETWORK, va(address), members=members, peers=peers,
-            node_extra={"instance_id": instance}, top=groups)).start()
+            node_extra={"instance_id": instance}, top=groups,
+            address_v6=f"fd00:144::{v6_hosts[name]}/64")).start()
 
+    v6_hosts = {"A": 1, "G1": 0x11, "G2": 0x12, "B": 2, "R": 0x13}
     na = node(a, "A", VA, "hub", [])
+    # G1's host lock is held by another process before its node starts
+    # (phase 1); a lock held at start is the only way to meet it.
+    holder = g1.hold_host_lock()
     n1 = node(g1, "G1", "10.144.1.11", "gw1", [(wa, "tcp")])
     n2 = node(g2, "G2", "10.144.1.12", "gw2", [(wa, "tcp")])
     nb = node(b, "B", VB, "member-b", [(wa, "tcp")])
 
-    # Phase 1: the gateway's host does not forward (net.ipv4.ip_forward=0).
-    # `anixops-mesh run` reads the setting at start: G1 does not act as
-    # gateway for the group, warns `advertise_withdrawn` (stderr; the status
-    # line has no field for it) and leaves the group to the backup gateway.
+    def wait_warning(node_, kinds, text, timeout, what):
+        """Waits for a warning of one of `kinds` whose detail names `text`."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if any(w.get("warning") in kinds and text in str(w.get("detail", ""))
+                   for w in node_.warnings()):
+                return
+            time.sleep(0.5)
+        raise LabError(f"{node_.name} did not warn {what}: {node_.warnings()}")
+
+    def expect_yielded(why):
+        """G1 does not carry the group and G2 serves it, whatever the reason
+        (`why` names it for the messages). Phases 1 and 1b run the same checks."""
+        # The backup advertises once it has had a neighbour for STANDBY_SETTLE
+        # (3 s, spec 15.7 rule 5); status lines follow the driver's 1 s tick and
+        # this loop polls every 0.5 s, so about 5 s are expected. 10 s leave
+        # room for the first route synchronisation without hiding a missing
+        # takeover (the failover below allows 90 s for a dead gateway).
+        taken = time.monotonic()
+        n2.wait_status(
+            lambda s: GROUP in s.get("standing_in", []) and GROUP in s.get("advertising", []),
+            TAKEOVER, f"G2 standing in for {GROUP} while {why}")
+        print(f"host group takeover ({why}): {time.monotonic() - taken:.1f} s", flush=True)
+        status = n1.last_status()
+        if status is None or any(group in status.get(field, [])
+                                 for group in (GROUP, GROUP6)
+                                 for field in ("advertising", "standing_in")):
+            raise LabError(f"G1 advertises {GROUP} or {GROUP6} although {why}: {status}")
+        wait_warning(n1, ("advertise_withdrawn",), GROUP, TAKEOVER,
+                     f"advertise_withdrawn for {GROUP}")
+        nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
+        b.reach(VM, REACH)
+        answers = []
+        via_g1 = bytes_during(g1, g1_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
+        if via_g1 > 5000:
+            raise LabError(f"traffic to the group went through G1 although {why} "
+                           f"({via_g1} bytes, {answers[-1]}/20 answers)")
+        via_g2 = bytes_during(g2, g2_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
+        if via_g2 < 20 * 1000:
+            raise LabError(f"only {via_g2} bytes reached the group through G2 while {why} "
+                           f"({answers[-1]}/20 answers)")
+
+    # Phase 1: G1's host lock is held by another process. The subnet router
+    # takes that lock before it touches the host, so G1 warns
+    # `subnet_router_lock_held` (stderr; the status line has no field for it),
+    # changes nothing on the host and advertises nothing: it warns
+    # `advertise_withdrawn` for the group and leaves it to the backup gateway.
+    # The lock, not `ip_forward`, is what makes G1 yield: the node switches
+    # forwarding on itself, so a host that merely has it off no longer does.
     for node_ in (n1, n2):
         node_.wait_status(lambda s: bool(s.get("neighbours")), REACH, "a neighbour")
-    # The backup advertises once it has had a neighbour for STANDBY_SETTLE
-    # (3 s, spec 15.7 rule 5); status lines follow the driver's 1 s tick and
-    # this loop polls every 0.5 s, so about 5 s are expected. 10 s leave
-    # room for the first route synchronisation without hiding a missing
-    # takeover (the failover below allows 90 s for a dead gateway).
-    taken = time.monotonic()
-    n2.wait_status(
-        lambda s: GROUP in s.get("standing_in", []) and GROUP in s.get("advertising", []),
-        TAKEOVER, f"G2 standing in for {GROUP} while G1 does not forward")
-    print(f"host group takeover (ip_forward=0): {time.monotonic() - taken:.1f} s", flush=True)
-    status = n1.last_status()
-    if status is None or GROUP in status.get("advertising", []) or GROUP in status.get("standing_in", []):
-        raise LabError(f"G1 advertises {GROUP} although its host does not forward: {status}")
-    if not any(GROUP in w.get("detail", "") for w in n1.warnings()
-               if w.get("warning") == "advertise_withdrawn"):
-        raise LabError(f"G1 did not warn advertise_withdrawn for {GROUP}: {n1.warnings()}")
-    nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
-    b.reach(VM, REACH)
-    answers = []
-    via_g1 = bytes_during(g1, g1_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
-    if via_g1 > 5000:
-        raise LabError(f"traffic to the group went through G1, which does not forward "
-                       f"({via_g1} bytes, {answers[-1]}/20 answers)")
-    via_g2 = bytes_during(g2, g2_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
-    if via_g2 < 20 * 1000:
-        raise LabError(f"only {via_g2} bytes reached the group through G2 while G1 does not forward "
-                       f"({answers[-1]}/20 answers)")
+    expect_yielded("G1's host lock is held")
+    wait_warning(n1, ("subnet_router_lock_held",), "", TAKEOVER, "subnet_router_lock_held")
+    # Staying at 0 shows that the node touched nothing without the lock.
+    if g1.read_sysctl("net.ipv4.ip_forward") != "0":
+        raise LabError("G1 changed net.ipv4.ip_forward without holding the host lock")
 
-    # Phase 2: forwarding on. A running node only warns `forwarding_changed`
-    # (what is advertised follows the setting at start), so G1 restarts; it
-    # then advertises as gateway again and G2 stands down.
-    g1.sysctl("net.ipv4.ip_forward", 1)
+    # Phase 1b: the lock is free but switching forwarding on fails. The node
+    # runs with /proc/sys read-only, so writing ip_forward (read as 0) fails;
+    # the router is dropped as a whole, `ip_forwarding` reads off and G1
+    # again advertises nothing. The lock holder goes first, so that the lock
+    # is not what keeps G1 out.
+    g1.release_host_lock(holder)
+    n1.stop()
+    n1.start(readonly_sysctl=True)
+    n1.wait_status(lambda s: bool(s.get("neighbours")), REACH, "a neighbour")
+    wait_warning(n1, ("advertise_withdrawn",), GROUP, REACH, f"advertise_withdrawn for {GROUP}")
+    expect_yielded("switching forwarding on fails")
+    if g1.read_sysctl("net.ipv4.ip_forward") != "0":
+        raise LabError("G1's ip_forward changed although /proc/sys is read-only")
+
+    # Phase 2: nothing stops G1 any more. It restarts (a running node only
+    # warns `forwarding_changed`; what is advertised follows the host at
+    # start), switches IPv4 forwarding on itself and advertises as gateway
+    # again, and G2 stands down. G1's ip_forward is not set here.
     # G1 forwards again: restore the VM's original preference (G1 first,
     # G2 second) for phase 2, phase 3 and the crash failover.
     vm.exec(["ip", "route", "del", "10.144.1.0/24", "via", "172.20.0.17", "metric", "10"])
@@ -365,6 +423,9 @@ def p04_host_group(lab):
     n2.wait_status(
         lambda s: GROUP not in s.get("standing_in", []) and GROUP not in s.get("advertising", []),
         REACH, f"G2 standing down for {GROUP}")
+    # The node switched forwarding on itself.
+    if g1.read_sysctl("net.ipv4.ip_forward") != "1":
+        raise LabError("G1 advertises the group but did not switch net.ipv4.ip_forward on")
 
     nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
     n1.wait_status(lambda s: GROUP in s.get("advertising", []), REACH, f"G1 advertising {GROUP}")
@@ -382,6 +443,29 @@ def p04_host_group(lab):
         raise LabError(f"traffic to the group went through the standby gateway "
                        f"({via_g2} bytes, {answers[-1]}/20 answers)")
 
+    # The IPv6 group: G1's host does not forward IPv6, so the node leaves
+    # GROUP6 out and says so with `ipv6_forwarding_off` (its detail lists the
+    # ranges left out) while it carries the IPv4 group, and G2, whose host
+    # does, keeps it.
+    wait_warning(n1, ("ipv6_forwarding_off",), GROUP6, TAKEOVER,
+                 f"ipv6_forwarding_off for {GROUP6}")
+    status = n1.last_status()
+    if status is None or GROUP6 in status.get("advertising", []):
+        raise LabError(f"G1 advertises {GROUP6} although its host does not forward IPv6: {status}")
+    n2.wait_status(
+        lambda s: GROUP6 in s.get("standing_in", []) and GROUP6 in s.get("advertising", []),
+        TAKEOVER, f"G2 standing in for {GROUP6}")
+    nb.wait_status(lambda s: GROUP6 in s.get("system_routes", []), REACH, f"route {GROUP6}")
+    b.reach(VM6, REACH)
+    answers = []
+    via_g2 = bytes_during(g2, g2_lan, lambda: answers.append(b.flood(VM6, 20, 1000)))
+    via_g1 = bytes_during(g1, g1_lan, lambda: answers.append(b.flood(VM6, 20, 1000)))
+    if via_g2 < 20 * 1000:
+        raise LabError(f"only {via_g2} bytes reached {GROUP6} through G2 ({answers[0]}/20 answers)")
+    if via_g1 > 5000:
+        raise LabError(f"traffic to {GROUP6} went through G1, which does not forward IPv6 "
+                       f"({via_g1} bytes, {answers[-1]}/20 answers)")
+
     # Phase 3: a member that does not know the group advertises the VM's
     # /32 inside it (a configuration with the group would be refused: a
     # subnet in `subnets.advertise` may not overlap a host group range).
@@ -391,7 +475,7 @@ def p04_host_group(lab):
     host = f"{VM}/32"
     nr = lab.node(r, "R", mesh_config(
         lab, "R", NETWORK, va("10.144.1.13"), members=members, peers=[(wa, "tcp")],
-        advertise=[host])).start()
+        advertise=[host], address_v6=f"fd00:144::{v6_hosts['R']}/64")).start()
     nr.wait_status(lambda s: host in s.get("advertising", []), REACH, f"R advertising {host}")
     # Route synchronisation takes a few seconds; the window then checks
     # that the /32 never becomes a route while the group's own stays.
@@ -634,7 +718,7 @@ ENABLED = {
     "E10": (e10_startup_conflict, "端口或虚拟网卡被占用时拒绝启动并给出冲突原因", ["R12"]),
     "E11": (e11_legacy_mode, "旧网（默认模式）中我方节点互访", ["R2"]),
     "E12": (e12_unencrypted, "未加密网络须显式选择，未选择的节点丢弃明文流量", ["R14"]),
-    "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R21", "R25"]),
+    "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R10", "R21", "R25"]),
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
     "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
