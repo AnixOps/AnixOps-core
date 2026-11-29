@@ -1909,11 +1909,17 @@ async fn host_side(
     let given = settings.clone();
     let interface = interface.to_owned();
     let done = if idle {
-        let report = serve::HostReport {
-            forwarding: ("not_needed", None),
-            ..Default::default()
-        };
-        Ok((serve::HostSide::none(), report))
+        // No host change and no lock for the life of the process, but what
+        // an earlier run left is still put back (the lock only for that).
+        tokio::task::spawn_blocking(move || {
+            let mut report = serve::HostReport {
+                forwarding: ("not_needed", None),
+                ..Default::default()
+            };
+            let _ = serve::recover_host_idle(&mut report);
+            (serve::HostSide::none(), report)
+        })
+        .await
     } else {
         tokio::task::spawn_blocking(move || {
             let mut report = serve::HostReport::default();

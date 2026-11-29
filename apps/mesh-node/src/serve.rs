@@ -487,14 +487,15 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
         let mut report = HostReport::default();
         // A Windows node with only host group ranges and no listen port
         // changes nothing on the host (the ranges are left to another
-        // gateway): it does not recover, so it does not take the host lock.
+        // gateway): it takes no host lock for its lifetime, but still puts
+        // back what an earlier run left, holding the lock only for that.
         let inbound = settings.role == outbound_mesh::Role::Full && !listen_ports.is_empty();
-        let recovery =
-            if cfg!(windows) && forwards(&settings) && !needs_host_changes(&settings, inbound) {
-                Recovery::Done
-            } else {
-                recover_host_once(&mut report)
-            };
+        let idle = cfg!(windows) && forwards(&settings) && !needs_host_changes(&settings, inbound);
+        let recovery = if idle {
+            recover_host_idle(&mut report)
+        } else {
+            recover_host_once(&mut report)
+        };
         let host = start_host(
             &settings,
             &recovery,
@@ -642,6 +643,14 @@ pub(crate) enum Recovery {
     Failed(String),
 }
 
+/// Whether this process has already put back what earlier runs left.
+static RECOVERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+#[cfg(windows)]
+fn recover_host_done() -> bool {
+    *RECOVERED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Puts back what an earlier run left, once per process and before any
 /// host change: a second recovery would undo the changes of the networks
 /// already running (Windows refuses it). Only a recovery that went through
@@ -650,7 +659,6 @@ pub(crate) enum Recovery {
 /// it, so no guard is held. Callers are one at a
 /// time (`run`, or the managed networks under their apply lock).
 pub(crate) fn recover_host_once(report: &mut HostReport) -> Recovery {
-    static RECOVERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
     let mut recovered = RECOVERED.lock().unwrap_or_else(|e| e.into_inner());
     if *recovered {
         return Recovery::Done;
@@ -658,6 +666,50 @@ pub(crate) fn recover_host_once(report: &mut HostReport) -> Recovery {
     let outcome = recover_host(report);
     *recovered = matches!(outcome, Recovery::Done);
     outcome
+}
+
+/// Whether a node that changes nothing on the host still has leftovers of
+/// an earlier run to put back: a record is on disk and no recovery has run in
+/// this process (after one, the record is this process's own).
+#[cfg(windows)]
+fn leftover_to_recover(recovered: bool) -> bool {
+    !recovered && platform_windows::mesh_host::mesh_host_left_over()
+}
+
+/// What an idle node (nothing to change on the host) does about recovery.
+/// Pure so the decision is tested on every platform.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn idle_recovery_needed(recovered: bool, leftover_on_disk: bool) -> bool {
+    !recovered && leftover_on_disk
+}
+
+/// Recovery for a node that makes no host change (Windows, only host group
+/// ranges and nothing to allow inbound): if an earlier run left something,
+/// puts it back and lets go of the host lock right after, so the node does
+/// not hold the lock for its lifetime. Another process holding the lock owns
+/// the record: nothing to do. Does not mark the process as recovered: a
+/// network that does change the host still recovers first.
+#[cfg(windows)]
+pub(crate) fn recover_host_idle(report: &mut HostReport) -> Recovery {
+    // Callers are one at a time, like those of `recover_host_once`.
+    let recovered = recover_host_done();
+    if !idle_recovery_needed(recovered, leftover_to_recover(recovered)) {
+        return Recovery::Done;
+    }
+    match platform_windows::mesh_host::recover_mesh_host_and_release() {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {}
+        Err(error) => report.warn(
+            "host_recovery_failed",
+            &format!("what an earlier run left could not be put back: {error}"),
+        ),
+    }
+    Recovery::Done
+}
+
+#[cfg(not(windows))]
+pub(crate) fn recover_host_idle(_report: &mut HostReport) -> Recovery {
+    Recovery::Done
 }
 
 /// Linux: the node changes nothing on the host yet (see [`start_host`]).
@@ -1714,6 +1766,17 @@ mod tests {
             vec![net("192.168.10.0/24")]
         );
         assert_eq!(unreported(all.clone(), &groups, false), all);
+    }
+
+    #[test]
+    fn an_idle_node_recovers_only_a_leftover_not_yet_put_back() {
+        // A record on disk of an earlier run, nothing recovered yet.
+        assert!(idle_recovery_needed(false, true));
+        // Nothing on disk: no lock is taken at all.
+        assert!(!idle_recovery_needed(false, false));
+        // This process already recovered: the record is its own guards'.
+        assert!(!idle_recovery_needed(true, true));
+        assert!(!idle_recovery_needed(true, false));
     }
 
     #[test]
