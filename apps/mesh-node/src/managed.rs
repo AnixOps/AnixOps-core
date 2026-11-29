@@ -1897,18 +1897,32 @@ async fn host_side(
     if !inbound && !serve::forwards(settings) {
         return (None, HostAlerts::default(), settings.clone());
     }
-    if let Some((alerts, served)) = undoing_side(settings) {
-        return (None, alerts, served);
+    // Windows, only host group ranges and nothing to allow inbound: there is
+    // nothing to change, so the host lock is not taken (the ranges are
+    // withheld below).
+    let idle = !serve::needs_host_changes(settings, inbound);
+    if !idle {
+        if let Some((alerts, served)) = undoing_side(settings) {
+            return (None, alerts, served);
+        }
     }
     let given = settings.clone();
     let interface = interface.to_owned();
-    let done = tokio::task::spawn_blocking(move || {
-        let mut report = serve::HostReport::default();
-        let recovery = serve::recover_host_once(&mut report);
-        let side = serve::start_host(&given, &recovery, &interface, &ports, &mut report);
-        (side, report)
-    })
-    .await;
+    let done = if idle {
+        let report = serve::HostReport {
+            forwarding: ("not_needed", None),
+            ..Default::default()
+        };
+        Ok((serve::HostSide::none(), report))
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let mut report = serve::HostReport::default();
+            let recovery = serve::recover_host_once(&mut report);
+            let side = serve::start_host(&given, &recovery, &interface, &ports, &mut report);
+            (side, report)
+        })
+        .await
+    };
     let (side, report) = match done {
         Ok(done) => done,
         // Nothing is held: the guards were dropped with the task.
@@ -3120,7 +3134,7 @@ mod tests {
     fn the_reason_for_withheld_ranges_names_the_platform() {
         assert!(withheld_why(true, false).contains("no interface on the range"));
         assert!(withheld_why(false, true).contains("without address translation"));
-        assert!(withheld_why(false, true).contains("leaves them to the other gateway"));
+        assert!(withheld_why(false, true).contains("needs a gateway on another platform"));
         assert!(withheld_why(false, false).contains("restarts"));
     }
 

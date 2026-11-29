@@ -485,7 +485,16 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
         listen_ports.dedup();
         let mut settings = settings;
         let mut report = HostReport::default();
-        let recovery = recover_host_once(&mut report);
+        // A Windows node with only host group ranges and no listen port
+        // changes nothing on the host (the ranges are left to another
+        // gateway): it does not recover, so it does not take the host lock.
+        let inbound = settings.role == outbound_mesh::Role::Full && !listen_ports.is_empty();
+        let recovery =
+            if cfg!(windows) && forwards(&settings) && !needs_host_changes(&settings, inbound) {
+                Recovery::Done
+            } else {
+                recover_host_once(&mut report)
+            };
         let host = start_host(
             &settings,
             &recovery,
@@ -499,6 +508,7 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
             .then(|| StopTask(tokio::spawn(watch_linux_forwarding(linux_switches()))));
         if forwards(&settings) {
             let withdrawn = withdraw_uncarried(&mut settings, &host.carried);
+            let withdrawn = unreported(withdrawn, &settings.withheld_groups, cfg!(windows));
             if !withdrawn.is_empty() {
                 warn(
                     "advertise_withdrawn",
@@ -672,7 +682,7 @@ fn recover_host(_report: &mut HostReport) -> Recovery {
 }
 
 impl HostSide {
-    fn none() -> Self {
+    pub(crate) fn none() -> Self {
         Self {
             forwarder: None,
             carried: Vec::new(),
@@ -684,6 +694,34 @@ impl HostSide {
 /// node with subnets to advertise (requirement R10).
 pub(crate) fn forwards(settings: &MeshSettings) -> bool {
     settings.role == outbound_mesh::Role::Full && !settings.carried_subnets().is_empty()
+}
+
+/// Whether this node makes host changes: it allows inbound traffic to a
+/// listening full node (`inbound`) or forwards to advertised subnets. On
+/// Windows the host group ranges do not count: it cannot carry them, so a
+/// node with only those changes nothing and takes no host lock.
+pub(crate) fn needs_host_changes(settings: &MeshSettings, inbound: bool) -> bool {
+    if inbound {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        settings.role == outbound_mesh::Role::Full
+            && !plain_subnets(settings, &settings.carried_subnets()).is_empty()
+    }
+    #[cfg(not(windows))]
+    {
+        forwards(settings)
+    }
+}
+
+/// The withdrawn subnets less the host group ranges `start_host` already
+/// reported with their own reason (Windows): each range is reported once.
+fn unreported(mut withdrawn: Vec<IpNet>, groups: &[IpNet], windows: bool) -> Vec<IpNet> {
+    if windows {
+        withdrawn.retain(|subnet| !groups.contains(subnet));
+    }
+    withdrawn
 }
 
 /// Keeps only the advertised subnets the machine carries, host group
@@ -716,7 +754,7 @@ pub(crate) fn withdraw_uncarried(settings: &mut MeshSettings, carried: &[IpNet])
 /// WinNAT translates by the internal prefix and cannot exempt a
 /// destination, so it cannot carry a range without address translation
 /// (spec §15.7 rule 3).
-pub(crate) const WINDOWS_GROUPS_WITHHELD: &str = "Windows cannot carry host group ranges without address translation; this node leaves them to the other gateway";
+pub(crate) const WINDOWS_GROUPS_WITHHELD: &str = "Windows cannot carry host group ranges without address translation; this node does not advertise them, so the group needs a gateway on another platform";
 
 /// The ranges of the host groups this node is a gateway or standby gateway
 /// of.
@@ -1005,6 +1043,15 @@ pub(crate) fn start_host(
     listen_ports: &[u16],
     report: &mut HostReport,
 ) -> HostSide {
+    // Windows never carries host group ranges: said once, with this reason,
+    // whatever else happens to the host changes.
+    let groups = group_ranges(settings);
+    if !groups.is_empty() {
+        report.warn(
+            "advertise_withdrawn",
+            &format!("{}: {WINDOWS_GROUPS_WITHHELD}", join_subnets(&groups)),
+        );
+    }
     let refused = match recovery {
         Recovery::Done => None,
         Recovery::Busy(detail) => {
@@ -1043,13 +1090,6 @@ pub(crate) fn start_host(
         .into_iter()
         .filter(|subnet| ipv6 || subnet.is_ipv4())
         .collect();
-    let groups = group_ranges(settings);
-    if !groups.is_empty() {
-        report.warn(
-            "advertise_withdrawn",
-            &format!("{}: {WINDOWS_GROUPS_WITHHELD}", join_subnets(&groups)),
-        );
-    }
     if wanted.is_empty() {
         // Only host group ranges: nothing to forward or translate.
         report.forwarding("not_needed", None);
@@ -1664,6 +1704,16 @@ mod tests {
             vec![net("10.127.1.0/24"), net("10.127.2.0/24")]
         );
         assert!(WINDOWS_GROUPS_WITHHELD.starts_with("Windows cannot carry host group ranges"));
+        assert!(WINDOWS_GROUPS_WITHHELD.ends_with("needs a gateway on another platform"));
+        // Windows: the group ranges were reported by `start_host`; the
+        // generic warning lists only the rest. Elsewhere it lists all.
+        let all = vec![net("192.168.10.0/24"), net("10.127.1.0/24")];
+        let groups = vec![net("10.127.1.0/24")];
+        assert_eq!(
+            unreported(all.clone(), &groups, true),
+            vec![net("192.168.10.0/24")]
+        );
+        assert_eq!(unreported(all.clone(), &groups, false), all);
     }
 
     #[test]

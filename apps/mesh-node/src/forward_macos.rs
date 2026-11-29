@@ -25,7 +25,9 @@
 //!   only when it is off, or when it is on through one of our own tokens: a
 //!   pf someone enabled without a token is never touched, since releasing
 //!   the last token would stop it. Rules are replaced as a whole when the
-//!   routed subnets change.
+//!   routed subnets change. With no advertised subnet to translate towards
+//!   (only host group ranges, which are forwarded as they are) pf is not
+//!   touched: no anchor is required, no rule is loaded, no token is taken.
 //! - A failure part-way through [`HostForwarding::start`] is undone under
 //!   the lock the start already holds.
 //!
@@ -113,6 +115,11 @@ pub struct Holder {
     pub boot: String,
     pub sysctls: Vec<String>,
     pub anchor: Option<String>,
+    /// The holder loaded no rules into its anchor (it translates towards
+    /// nothing), so there is nothing to flush. Records of earlier versions
+    /// always loaded rules.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_rules: bool,
     pub token: Option<String>,
 }
 
@@ -502,7 +509,7 @@ fn clean(system: &dyn System, state: &mut State, keep: impl Fn(&Holder) -> bool)
     let mut warnings = Vec::new();
     let dead = state.take_dead(keep);
     for holder in &dead {
-        if let Some(anchor) = &holder.anchor {
+        if let Some(anchor) = holder.anchor.as_ref().filter(|_| !holder.no_rules) {
             if let Err(error) = system.pfctl(&["-a", anchor, "-F", "all"], None) {
                 warnings.push(error.to_string());
             }
@@ -598,8 +605,10 @@ impl HostForwarding {
     /// Switches IPv4 forwarding on and loads the translation rules of
     /// `network` for the IPv4 subnets in `lan` (LAN interface, advertised
     /// subnet; host group ranges are not in it, so they are forwarded
-    /// without translation; an empty `lan` makes no rule), from `sources` (the virtual subnets and the subnets routed
-    /// into the mesh). Returns warnings: dead holders that could not be
+    /// without translation), from `sources` (the virtual subnets and the
+    /// subnets routed into the mesh). An empty `lan` only switches
+    /// forwarding on: pf is not touched, its anchor is not required and no
+    /// token is taken. Returns warnings: dead holders that could not be
     /// cleaned, and an unreadable state file.
     pub fn start(
         system: Box<dyn System>,
@@ -627,20 +636,27 @@ impl HostForwarding {
         }));
         locked.write(&state)?;
 
-        // Checked before anything changes: rules in an anchor the main
-        // ruleset never evaluates would do nothing.
-        let nat = system.pfctl(&["-s", "nat"], None)?;
-        if !evaluates_system_anchors(&nat) {
-            return Err(io::Error::other(
-                "the main pf ruleset has no nat-anchor \"com.apple/*\", so translation rules would not apply",
-            ));
+        // Without translation targets (only host group ranges, which are
+        // forwarded as they are) pf is not touched at all: no anchor is
+        // required, nothing is loaded and no token is taken.
+        let translates = !lan.is_empty();
+        let mut take_token = false;
+        if translates {
+            // Checked before anything changes: rules in an anchor the main
+            // ruleset never evaluates would do nothing.
+            let nat = system.pfctl(&["-s", "nat"], None)?;
+            if !evaluates_system_anchors(&nat) {
+                return Err(io::Error::other(
+                    "the main pf ruleset has no nat-anchor \"com.apple/*\", so translation rules would not apply",
+                ));
+            }
+            let info = system.pfctl(&["-s", "info"], None)?;
+            let enabled = pf_enabled(&info)
+                .ok_or_else(|| io::Error::other("pfctl -s info gave no status"))?;
+            // A token is taken when pf is off, or on through one of our
+            // tokens; a pf enabled without a token is left alone.
+            take_token = !enabled || state.holders.iter().any(|holder| holder.token.is_some());
         }
-        let info = system.pfctl(&["-s", "info"], None)?;
-        let enabled =
-            pf_enabled(&info).ok_or_else(|| io::Error::other("pfctl -s info gave no status"))?;
-        // A token is taken when pf is off, or on through one of our tokens;
-        // a pf enabled without a token is left alone.
-        let take_token = !enabled || state.holders.iter().any(|holder| holder.token.is_some());
 
         // Originals are recorded before the first change, and never from a
         // value we set ourselves.
@@ -654,6 +670,7 @@ impl HostForwarding {
             boot,
             sysctls: vec![FORWARDING_V4.to_owned()],
             anchor: Some(anchor.clone()),
+            no_rules: !translates,
             token: None,
         });
         locked.write(&state)?;
@@ -678,6 +695,9 @@ impl HostForwarding {
     /// The changes, recorded in `state` as they are made.
     fn apply(&self, state: &mut State, take_token: bool) -> io::Result<()> {
         self.system.write_sysctl(FORWARDING_V4, 1)?;
+        if self.lan.is_empty() {
+            return Ok(());
+        }
         self.system
             .pfctl(&["-a", &self.anchor, "-N", "-f", "-"], Some(&self.rules()))?;
         if take_token {
@@ -736,6 +756,10 @@ impl HostForwarding {
             return Ok(());
         }
         self.sources = sources.to_vec();
+        if self.lan.is_empty() {
+            // The translation targets are fixed at start: nothing is loaded.
+            return Ok(());
+        }
         self.system
             .pfctl(&["-a", &self.anchor, "-N", "-f", "-"], Some(&self.rules()))
             .map(|_| ())
@@ -971,6 +995,7 @@ mod tests {
             boot: boot.into(),
             sysctls: vec![FORWARDING_V4.into()],
             anchor: None,
+            no_rules: false,
             token: None,
         };
         assert!(holder(5, "boot-1").alive(&system, "boot-1"));
@@ -993,6 +1018,7 @@ mod tests {
             boot: "boot-1".into(),
             sysctls: vec![FORWARDING_V4.into()],
             anchor: Some(anchor_for("office")),
+            no_rules: false,
             token: Some("12".into()),
         });
         std::fs::write(dir.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
@@ -1128,8 +1154,40 @@ mod tests {
         assert_eq!(fake.sysctl(FORWARDING_V4), Some(1));
         assert_eq!(forwarding.rules(), "");
         assert!(forwarding.lan().is_empty());
+        let mut forwarding = forwarding;
+        // The targets are fixed at start: new sources load nothing.
+        forwarding
+            .set_sources(&[net("10.144.0.0/24"), net("10.200.0.0/24")])
+            .unwrap();
+        let state = read_state(&dir);
+        assert_eq!(state.holders.len(), 1);
+        assert!(state.holders[0].no_rules);
+        assert_eq!(state.holders[0].token, None);
         drop(forwarding);
         assert_eq!(fake.sysctl(FORWARDING_V4), Some(0));
+        // pf was never touched, not even to check the main ruleset, and
+        // no anchor was flushed when the holder left.
+        assert!(fake.calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_translation_targets_a_main_ruleset_without_the_system_anchor_is_fine() {
+        let fake = Fake::new();
+        *fake.nat.lock().unwrap() = "nat on en0 from any to any -> (en0)\n".into();
+        let dir = temp_dir("no-targets-no-anchor");
+        let (forwarding, _) = HostForwarding::start(
+            Box::new(Shared(fake.clone())),
+            &dir,
+            "office",
+            Vec::new(),
+            &[net("10.144.0.0/24")],
+        )
+        .expect("start does not need the nat-anchor");
+        assert_eq!(fake.sysctl(FORWARDING_V4), Some(1));
+        drop(forwarding);
+        assert_eq!(fake.sysctl(FORWARDING_V4), Some(0));
+        assert!(fake.calls.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1160,6 +1218,7 @@ mod tests {
             boot: String::new(),
             sysctls: sysctls.iter().map(|s| s.to_string()).collect(),
             anchor: None,
+            no_rules: false,
             token: None,
         };
         state.holders = vec![
