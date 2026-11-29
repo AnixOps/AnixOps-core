@@ -362,8 +362,12 @@ impl Tun {
             ioctl(&inet6, SIOCAIFADDR_IN6, &mut alias)?;
         }
 
+        // SAFETY: the `OwnedFd` is moved into the `AsyncFd`, which owns it for
+        // its whole lifetime, so the raw fd is neither closed nor replaced
+        // while the `AsyncFd` is registered with the reactor.
+        let socket = unsafe { AsyncFd::register(control)? };
         let device = Self {
-            socket: AsyncFd::new(control)?,
+            socket,
             name,
             index,
         };

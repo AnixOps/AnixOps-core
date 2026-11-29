@@ -9,6 +9,12 @@ event_name="${EVENT_NAME:-}"
 ref_type="${REF_TYPE:-}"
 base_sha="${BASE_SHA:-}"
 head_sha="${HEAD_SHA:-}"
+ref_type_branch=false
+if [[ "${ref_type}" == branch ]]; then ref_type_branch=true; fi
+# Set by ci-merge-queue.sh: defer macOS on a pull request (merge queue active) and
+# the id of a successful merge_group run for this exact commit (push to main).
+macos_defer="${MACOS_DEFER:-false}"
+verified_run_id="${VERIFIED_RUN_ID:-}"
 
 docs=false
 governance=false
@@ -23,6 +29,8 @@ release_sensitive=false
 full_matrix=false
 unknown=false
 change_source=diff
+macos_deferred=false
+verified_by_merge_queue=
 changed_file_count=0
 
 mark() {
@@ -43,7 +51,17 @@ mark_full_validation() {
   full_matrix=true
 }
 
-if [[ "${event_name}" == "workflow_dispatch" ]]; then
+# A push to main whose commit the merge queue verified is classified like any push; only the
+# macOS jobs are dropped (below). Linux and Windows jobs still run so main's caches stay fresh.
+if [[ "${event_name}" == push && "${ref_type_branch}" == true && "${verified_run_id}" =~ ^[0-9]+$ ]]; then
+  verified_by_merge_queue="${verified_run_id}"
+fi
+
+if [[ "${event_name}" == "schedule" ]]; then
+  # Daily cache refresh on main: the full matrix like a manual run; never deferred or verified.
+  change_source=schedule
+  mark_full_validation
+elif [[ "${event_name}" == "workflow_dispatch" ]]; then
   change_source=workflow_dispatch
   mark_full_validation
 elif [[ "${ref_type}" == "tag" ]]; then
@@ -208,7 +226,30 @@ else
   if [[ "${windows}" == true ]]; then run_windows=true; fi
 fi
 
+# macOS runners are scarce: a pull request defers every macOS job to the merge queue
+# (merge_group runs the same classification and always includes macOS). Never defer
+# other events; ci-summary rejects a deferral outside pull_request.
+macos=true
+if [[ -n "${verified_by_merge_queue}" ]]; then
+  macos=false
+  run_macos=false
+elif [[ "${event_name}" == pull_request && "${macos_defer}" == true ]]; then
+  macos=false
+  macos_deferred=true
+  run_macos=false
+fi
+
 validation_matrix="$(matrix_json "${run_ubuntu}" "${run_macos}" "${run_windows}")"
+
+# mesh-node-desktop: one macOS job builds both Apple targets; Windows keeps one job per target.
+desktop_entries=()
+if [[ "${macos}" == true ]]; then
+  desktop_entries+=('{"os":"macos-26","label":"macos","targets":"aarch64-apple-darwin x86_64-apple-darwin","timeout":70}')
+fi
+desktop_entries+=('{"os":"windows-latest","label":"x86_64-pc-windows-msvc","targets":"x86_64-pc-windows-msvc","timeout":40}')
+desktop_entries+=('{"os":"windows-latest","label":"aarch64-pc-windows-msvc","targets":"aarch64-pc-windows-msvc","timeout":40}')
+desktop_joined="$(IFS=,; echo "${desktop_entries[*]}")"
+desktop_matrix="$(printf '{"include":[%s]}' "${desktop_joined}")"
 
 groups=()
 for group in docs governance go rust windows linux ios apple workflow release_sensitive full_matrix unknown; do
@@ -238,9 +279,15 @@ group_list="$(IFS=,; echo "${groups[*]}")"
   echo "changed_file_count=${changed_file_count}"
   echo "groups=${group_list}"
   echo "validation_matrix=${validation_matrix}"
+  echo "desktop_matrix=${desktop_matrix}"
+  echo "macos=${macos}"
+  echo "macos_deferred=${macos_deferred}"
+  echo "verified_by_merge_queue=${verified_by_merge_queue}"
 } >> "${GITHUB_OUTPUT}"
 
 echo "change-source=${change_source}"
 echo "changed-file-count=${changed_file_count}"
 echo "changed-groups=${group_list}"
 echo "validation-matrix=${validation_matrix}"
+echo "desktop-matrix=${desktop_matrix}"
+echo "macos=${macos} macos-deferred=${macos_deferred} verified-by-merge-queue=${verified_by_merge_queue:-none}"

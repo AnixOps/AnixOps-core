@@ -56,6 +56,10 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+# `region::round::measure_accepting`: a round against loopback responders.
+outbound-mesh = { path = "../../crates/outbound-mesh", features = ["test-support"] }
+
 [lib]
 path = "src/lib.rs"
 
