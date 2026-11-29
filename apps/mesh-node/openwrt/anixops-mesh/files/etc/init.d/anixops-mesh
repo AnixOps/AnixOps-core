@@ -36,6 +36,17 @@ start_service() {
 		return 0
 	fi
 
+	# The router's firewall must hold the mesh zone and the rules before
+	# the program opens its interfaces and ports; without fw4 nothing runs.
+	if [ ! -x /sbin/fw4 ] || [ ! -f /etc/config/firewall ]; then
+		logger -t anixops-mesh -p daemon.err "not started: the firewall (fw4) is missing"
+		return 1
+	fi
+	if ! "${FIREWALL}" sync; then
+		logger -t anixops-mesh -p daemon.err "not started: the firewall rules could not be set up"
+		return 1
+	fi
+
 	procd_open_instance device
 	procd_set_param command "${SERVICE}" "${STATE_DIR}"
 	# Restart after every crash, 5 s apart, without a limit: a router must
