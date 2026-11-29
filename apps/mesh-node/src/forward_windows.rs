@@ -160,6 +160,27 @@ impl HostChanges {
 /// How long shutdown waits in all for the host changes to be removed.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(15);
 
+/// Waits up to `limit` for the removals of guards dropped without
+/// [`HostChanges::shutdown`] (networks cut off at exit). Returns whether
+/// they finished; if not, the waiting thread is left to finish them and
+/// the next start puts back what is left.
+pub fn finish_removals(limit: Duration) -> bool {
+    let (done, finished) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("mesh-removals-wait".into())
+        .spawn(move || {
+            mesh_host::finish_mesh_firewall_removals();
+            let _ = done.send(());
+        });
+    match spawned {
+        Ok(_) => finished.recv_timeout(limit).is_ok(),
+        Err(_) => {
+            mesh_host::finish_mesh_firewall_removals();
+            true
+        }
+    }
+}
+
 /// The one advertised IPv4 subnet the translation is limited to (address
 /// and prefix): WinNAT takes one external prefix per object, and some
 /// Windows versions one object per host, so with several IPv4 subnets no
@@ -237,6 +258,7 @@ mod tests {
     fn shutdown_with_nothing_held_returns_at_once() {
         let started = std::time::Instant::now();
         assert!(HostChanges::default().shutdown().is_empty());
+        assert!(finish_removals(SHUTDOWN_WAIT));
         assert!(started.elapsed() < SHUTDOWN_WAIT);
     }
 }
