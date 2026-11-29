@@ -33,6 +33,7 @@ VA, VB, VC, VD, VX = "10.144.1.1", "10.144.1.2", "10.144.1.3", "10.144.1.4", "10
 LAN = "192.168.10"
 
 REACH = 45  # seconds for a first answer after the nodes start
+TAKEOVER = 10  # seconds for a standby gateway to advertise (3 s settle plus ticks)
 SILENCE = 15  # seconds that a must-not-reach address stays silent
 
 
@@ -262,6 +263,12 @@ def p04_host_group(lab):
     g1_wan, _ = lab.attach(g1, "wan1", 2)
     lab.attach(g2, "wan1", 3)
     lab.attach(b, "wan1", 4)
+    # R joins later (phase 3); it carries a /32 inside the group on a link
+    # to a stub machine, so that its own host check keeps it.
+    r, stub = lab.machine("r"), lab.machine("rs")
+    r_wan, _ = lab.attach(r, "wan1", 5)
+    lab.link(r, stub, f"{VM}/32", "172.20.1.1/32")
+    r.sysctl("net.ipv4.ip_forward", 1)
     # The virtual machine host sits behind both gateways (one link each).
     # A link whose peer is gone takes its routes with it, as a dead host's
     # would.
@@ -272,9 +279,11 @@ def p04_host_group(lab):
     vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.1", "metric", "10"])
     vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.17", "metric", "20"])
     g2.exec(["ip", "route", "add", f"{VM}/32", "via", "172.20.0.20"])
-    for gateway in (g1, g2):
-        gateway.sysctl("net.ipv4.ip_forward", 1)
-    members = ["A", "G1", "G2", "B"]
+    # G1's host starts with forwarding off (phase 1) and is switched on
+    # before phase 2; G2 forwards throughout.
+    g1.sysctl("net.ipv4.ip_forward", 0)
+    g2.sysctl("net.ipv4.ip_forward", 1)
+    members = ["A", "G1", "G2", "B", "R"]
     groups = {"host_groups": [{"cidr": GROUP, "gateway": "gw1", "backup_gateway": "gw2"}]}
 
     def node(machine, name, address, instance, peers):
@@ -282,10 +291,52 @@ def p04_host_group(lab):
             lab, name, NETWORK, va(address), members=members, peers=peers,
             node_extra={"instance_id": instance}, top=groups)).start()
 
-    node(a, "A", VA, "hub", [])
+    na = node(a, "A", VA, "hub", [])
     n1 = node(g1, "G1", "10.144.1.11", "gw1", [(wa, "tcp")])
     n2 = node(g2, "G2", "10.144.1.12", "gw2", [(wa, "tcp")])
     nb = node(b, "B", VB, "member-b", [(wa, "tcp")])
+
+    # Phase 1: the gateway's host does not forward (net.ipv4.ip_forward=0).
+    # `anixops-mesh run` reads the setting at start: G1 does not act as
+    # gateway for the group, warns `advertise_withdrawn` (stderr; the status
+    # line has no field for it) and leaves the group to the backup gateway.
+    for node_ in (n1, n2):
+        node_.wait_status(lambda s: bool(s.get("neighbours")), REACH, "a neighbour")
+    # The backup advertises once it has had a neighbour for STANDBY_SETTLE
+    # (3 s, spec 15.7 rule 5); status lines follow the driver's 1 s tick and
+    # this loop polls every 0.5 s, so about 5 s are expected. 10 s leave
+    # room for the first route synchronisation without hiding a missing
+    # takeover (the failover below allows 90 s for a dead gateway).
+    taken = time.monotonic()
+    n2.wait_status(
+        lambda s: GROUP in s.get("standing_in", []) and GROUP in s.get("advertising", []),
+        TAKEOVER, f"G2 standing in for {GROUP} while G1 does not forward")
+    print(f"host group takeover (ip_forward=0): {time.monotonic() - taken:.1f} s", flush=True)
+    status = n1.last_status()
+    if status is None or GROUP in status.get("advertising", []) or GROUP in status.get("standing_in", []):
+        raise LabError(f"G1 advertises {GROUP} although its host does not forward: {status}")
+    if not any(GROUP in w.get("detail", "") for w in n1.warnings()
+               if w.get("warning") == "advertise_withdrawn"):
+        raise LabError(f"G1 did not warn advertise_withdrawn for {GROUP}: {n1.warnings()}")
+    nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
+    b.reach(VM, REACH)
+    via_g1 = bytes_during(g1, g1_lan, lambda: b.flood(VM, 20, 1000))
+    if via_g1 > 5000:
+        raise LabError(f"traffic to the group went through G1, which does not forward ({via_g1} bytes)")
+    via_g2 = bytes_during(g2, g2_lan, lambda: b.flood(VM, 20, 1000))
+    if via_g2 < 20 * 1000:
+        raise LabError(f"only {via_g2} bytes reached the group through G2 while G1 does not forward")
+
+    # Phase 2: forwarding on. A running node only warns `forwarding_changed`
+    # (what is advertised follows the setting at start), so G1 restarts; it
+    # then advertises as gateway again and G2 stands down.
+    g1.sysctl("net.ipv4.ip_forward", 1)
+    n1.stop()
+    n1.start()
+    n1.wait_status(lambda s: GROUP in s.get("advertising", []), REACH, f"G1 advertising {GROUP}")
+    n2.wait_status(
+        lambda s: GROUP not in s.get("standing_in", []) and GROUP not in s.get("advertising", []),
+        REACH, f"G2 standing down for {GROUP}")
 
     nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
     n1.wait_status(lambda s: GROUP in s.get("advertising", []), REACH, f"G1 advertising {GROUP}")
@@ -296,6 +347,39 @@ def p04_host_group(lab):
     via_g2 = bytes_during(g2, g2_lan, lambda: b.flood(VM, 20, 1000))
     if via_g2 > 5000:
         raise LabError(f"traffic to the group went through the standby gateway ({via_g2} bytes)")
+
+    # Phase 3: a member that does not know the group advertises the VM's
+    # /32 inside it (a configuration with the group would be refused: a
+    # subnet in `subnets.advertise` may not overlap a host group range).
+    # Nodes that know the group record the longer prefix as a conflict:
+    # not routed, not installed as a route. `run` prints no `overlaps`
+    # field, so this shows in `system_routes` and in where the bytes go.
+    host = f"{VM}/32"
+    nr = lab.node(r, "R", mesh_config(
+        lab, "R", NETWORK, va("10.144.1.13"), members=members, peers=[(wa, "tcp")],
+        advertise=[host])).start()
+    nr.wait_status(lambda s: host in s.get("advertising", []), REACH, f"R advertising {host}")
+    # Route synchronisation takes a few seconds; the window then checks
+    # that the /32 never becomes a route while the group's own stays.
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        for observer in (na, nb):
+            routes = (observer.last_status() or {}).get("system_routes", [])
+            if host in routes:
+                raise LabError(f"{observer.name} routes {host} advertised inside the group: {routes}")
+        time.sleep(0.5)
+    nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
+    rogue_before = r.link_bytes(r_wan)
+    wan_before = g1.link_bytes(g1_wan)[0]
+    via_g1 = bytes_during(g1, g1_lan, lambda: b.flood(VM, 20, 1000))
+    wan_in = g1.link_bytes(g1_wan)[0] - wan_before
+    rogue_after = r.link_bytes(r_wan)
+    if via_g1 < 20 * 1000 or wan_in < 20 * 1000:
+        raise LabError(f"traffic to {VM} did not go through the gateway "
+                       f"({wan_in} bytes in on its uplink, {via_g1} to the LAN)")
+    rogue = max(rogue_after[0] - rogue_before[0], rogue_after[1] - rogue_before[1])
+    if rogue > 5000:
+        raise LabError(f"traffic to {VM} was captured by the member advertising {host} ({rogue} bytes)")
 
     # The gateway host dies: process, uplink and LAN link all gone.
     started = time.monotonic()
