@@ -287,6 +287,7 @@ case "$1" in
 	reload | restart | start)
 		echo "$1" >> /tmp/fw-reloads
 		[ ! -e /tmp/fw-reload-fail ] || exit 1
+		[ ! -e /tmp/fw-reload-slow ] || sleep 3
 		exec fw4 print > /dev/null
 		;;
 esac
@@ -889,6 +890,35 @@ kill -TERM "${new_watcher}"
 wait "${new_watcher}" || true
 [ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "the current watcher's stop removes the rules"
 [ ! -e /var/run/anixops-mesh/firewall-watcher ] || fail "the current watcher's stop releases the rules"
+# A new watcher that starts while the old one is still clearing: its claim
+# waits for the old one's release, which therefore cannot remove it, and
+# stopping the new one still removes the rules.
+ANIXOPS_MESH_FIREWALL_INTERVAL=1 /usr/libexec/anixops-mesh/firewall watch &
+old_watcher=$!
+tries=0
+until [ "$(cat /var/run/anixops-mesh/firewall-watcher 2> /dev/null)" = "${old_watcher}" ] &&
+	[ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "watcher did not sync"
+	sleep 1
+done
+touch /tmp/fw-reload-slow
+kill -TERM "${old_watcher}"
+sleep 1
+ANIXOPS_MESH_FIREWALL_INTERVAL=1 /usr/libexec/anixops-mesh/firewall watch &
+new_watcher=$!
+wait "${old_watcher}" || true
+rm -f /tmp/fw-reload-slow
+tries=0
+until [ "$(cat /var/run/anixops-mesh/firewall-watcher 2> /dev/null)" = "${new_watcher}" ] &&
+	[ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "the old watcher's release removed the new watcher's claim"
+	sleep 1
+done
+kill -TERM "${new_watcher}"
+wait "${new_watcher}" || true
+[ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "a watcher that started during the old one's release must still remove the rules on stop"
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 end
 
