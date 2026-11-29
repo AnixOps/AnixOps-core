@@ -2,6 +2,12 @@
 
 本文件记录当前无法由本地自动化完成、需要人工处理的事项。
 
+## 0.4 路径与宿主组独立审计
+
+路线 #438 的 R8、R21、R25 在默认启用前仍须通过独立审计。
+#435 L-1 的启动前热更新回归须合入并通过 GitHub Actions 的 `CI summary`，
+覆盖路径状态与宿主组网段通告。`mesh_paths` 与 `mesh_host_groups` 的默认启用须同时满足这两项条件。
+
 ## v0.2.0 Release Acceptance Gate
 
 This is the historical record of the last joint kernel + client release. The client moved to
@@ -518,7 +524,7 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 
 ## 组网区域测量默认关闭（运维）
 
-- 区域归属与迁区测量（实现附录 D.9，内核 0.4）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_regions": true` 才开启；未开启时节点不声明 `mesh_region_probe`，带顶层 `region`（含 `null`）的 `PUT /v1/mesh` 整份返回 400（`regions_disabled`），运行中的网络不变，不启动区域测量与边界探测应答器，`region_probe` 恒为 `null`。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_region_probe` 后下发 `region`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 区域归属与迁区测量（实现附录 D.9，内核 0.4）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_regions": true` 才开启；未开启时节点不声明 `mesh_region_probe` 与 `mesh_region_request_state`，带顶层 `region` 或任一网络带 `region_request`（均含 `null`）的 `PUT /v1/mesh` 整份返回 400（`regions_disabled`），运行中的网络不变，不启动区域测量与边界探测应答器，`region_probe` 恒为 `null`。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_region_probe` 后下发 `region`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## Windows 组网主机锁跨会话互斥（维护者实机确认）
 

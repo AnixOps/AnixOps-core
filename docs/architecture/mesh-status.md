@@ -18,13 +18,15 @@
 | 对象 | 字段 | 自哪个内核版本 |
 |---|---|---|
 | 顶层 | `statusVersion`（固定 1）、`networks`、`network`、`self`、`members`、`subnets`、`refusedAdvertisements`、`tunnel` | 0.3 |
-| 顶层 | `regions`、`links` | 0.4 |
+| 顶层 | `regions`、`links` | 0.4（规划中，内核尚未给出） |
+| `regions[]` | `code`、`name`、`local`、`prefixes`、`borders`、`remoteBorders`、`reachable` | 0.4（规划中，内核尚未给出） |
+| `links[]` | `region`、`borders`、`localBorder`、`remoteBorder`、`latencyMs`、`loss`、`state`、`reason` | 0.4（规划中，内核尚未给出；只在边界节点上非空） |
 | 顶层 | `paths` | 0.5 |
 | `network` | `id`（即配置里的 `network.name`）、`name`、`state`、`security`、`failure`、`joining`、`routingPolicy`、`dnsSuffix`、`dnsEnabled` | 0.3 |
 | `self` | `id`、`name`、`role`、`address`、`addressV6`、`domain`、`relay`、`listen`、`advertised`、`suggestedSubnets`、`ipForwarding` | 0.3 |
 | `self` | `staticKey` | 0.3 |
 | `self` | `addressManaged`、`region`、`regionBasis`、`regionState`、`hostMode` | 0.4 |
-| `self` | `backbone` | 0.4（只在边界节点上给出） |
+| `self` | `backbone` | 0.4（规划中，内核尚未给出；只在边界节点上给出） |
 | `self` | `regionRequest`、`regionSuggestion` | 0.4（`regionRequest` 的 `rejected` 需能力 `mesh_region_request_state`） |
 | `members[]` | `id`、`name`、`role`、`state`、`address`、`domain`、`connection`、`hops`、`transport`、`latencyMs`、`path`、`pathState`、`unreachable`、`subnets`、`duplicateOf` | 0.3 |
 | `members[]` | `region`、`addressManaged`、`vms` | 0.4 |
@@ -33,8 +35,6 @@
 | `members[]` | `implementation` | 0.3 |
 | `subnets[]` | `cidr`、`advertisers[{member,inUse}]`、`latencyMs`、`path`、`state`、`overlaps`、`localOverlap`、`route` | 0.3 |
 | `subnets[]` | `region` | 0.4 |
-| `regions[]` | `code`、`name`、`local`、`prefixes`、`borders`、`remoteBorders`、`reachable` | 0.4 |
-| `links[]` | `region`、`borders`、`localBorder`、`remoteBorder`、`latencyMs`、`loss`、`state`、`reason` | 0.4（只在边界节点上非空） |
 | `subnets[]` | `kind`、`hostGroup` | 0.4 |
 | `subnets[]` | `bridge`、`name`（`kind` 为 `external` 时） | 0.4（能力 `mesh_external_routes`） |
 | `tunnel` | `routes`、`routesVersion`、`dns` | 0.3 |
@@ -76,9 +76,9 @@
 | `subnet.kind`（0.4） | `lan`（成员通告的局域网子网，缺省值）、`host_group`（宿主组地址段）、`external`（外部网络地址，规范 §15.12）、`summary`（边界节点通告的其他地区汇总网段，规范 §15.6 第 3 条）。按下列顺序取第一条成立的：① `cidr` 与本网络配置 `host_groups[].cidr` 完全相同 → `host_group`；② `cidr` 与配置 `external_routes[].cidr` 完全相同 → `external`；③ 当前在用的通告者全部是本区域的边界节点（`role = border`），且 `cidr` 不在本网络虚拟网段内 → `summary`；④ 其余 → `lan`。内核无法把配置中的设备实例 ID 对应到线上成员（成员 `id` 见上），所以 ①② 只按 `cidr` 完全相同判断；本机就是配置中的网关或桥接节点时，以本机实际是否在通告为准。这只是显示分类，不作为身份判断，界面不据此提示冒用。缺省或不认识的取值，客户端按 `lan` 显示（这是「未知枚举按 `other`」的例外） |
 | `subnet.hostGroup`（0.4） | 只在 `kind = host_group` 时给出：`{ "gateway", "backupGateway" }`，为配置中的设备实例 ID，与成员 `id` 不是同一命名空间；界面显示当前网关时用 `advertisers[]` 中在用的成员；没有备用网关时 `backupGateway` 为 `null`。组内设备列表见 `members[].vms` |
 | `subnet.region`（0.4） | `kind = summary` 时为该网段所属的其他地区代码：边界节点上取骨干汇总路由交换（规范 §17.3.3）中通告者所在地区；普通成员上取顶层 `regions[]` 中虚拟子网包含该网段的地区，查不到（例如其他地区的业务网段）时为 `null`。其他 `kind` 为本区域代码或 `null` |
-| `regions[]`（0.4） | 本网络所知的每个地区一项，本地区在前，其余按 `code` 的字节序排列。`code` 为地区代码（实现附录 A.1 的区域 ID 规则）；`name` 为显示名，内核不下发地区显示名，恒为空串，客户端按 `code` 本地化显示；`local` 为布尔，本网络所属地区为 `true`。地区来源：本网络的地区（`self.region`）、区域目录（实现附录 D.2.2 的 `regions[].code`，能力 `mesh_region_probe` 未列出时没有目录）、`subnets[]` 中 `kind = summary` 的网段的 `region`，取并集。`prefixes`：本地区为本网络的虚拟网段；其他地区为目录中的虚拟子网（`regions[].subnet`）与该地区 `kind = summary` 的网段的并集，去重后按地址排序。`borders`：本地区为本网络中 `role = border` 的成员 `id`，其他地区为空数组（区域之间不传递节点信息，规范 §15.6 第 8 条）。`remoteBorders`：只在边界节点上给出该地区的边界节点骨干 ID（十进制字符串，取自骨干状态 `regions[].borders[].id`，实现附录 C.1），本地区与普通成员上为空数组。`reachable`：本地区为 `true`；其他地区在边界节点上为骨干对该地区至少有一条可用路径（没有 `backbone_region_unreachable` 告警），在普通成员上为该地区至少一个 `kind = summary` 的网段 `state = ok`；普通成员上尚未见到该地区任何汇总网段时为 `null`，边界节点上恒为布尔值 |
-| `links[]`（0.4） | 只在本机是边界节点且骨干在运行时非空，普通成员与嵌入式引擎（0.4 不作边界节点）上为空数组。每条骨干链路一项，取自骨干状态 `links[]`（实现附录 C.1），按 `region`、`remoteBorder` 排序。`region` 为对端地区代码；`localBorder` 为本机成员 `id`，`remoteBorder` 为对端骨干 ID（十进制字符串，对端不是本网络成员，没有显示名）；`borders` 为 `[localBorder, remoteBorder]`，保留供 1.1 的读取方使用。`latencyMs` 为 `rtt_ms` 取整，未测到为 `null`；`loss` 为丢包率，0 到 1 的小数（`loss_ppm` / 1000000，保留 4 位小数），未测到为 `null`。`state`：链路 `usable` 为 `ok`；链路不可用但对端地区经中转仍有可用路径（骨干状态 `routes[]` 中该地区有 `via` 不为 `null` 的路径）为 `detour`；否则为 `down`。`reason`：`state = ok` 时为 `null`，否则为 `link_down`（链路未建立）、`insecure`（当前会话不具备前向保密，同时有告警 `backbone_link_insecure`）、`settling`（已建立但未稳定满 10 秒）之一，按此顺序取第一条成立的；以后可能出现其他取值，按 `other` 处理。链路参数、密钥与证书不出现在快照中 |
-| `self.backbone`（0.4） | 只在边界节点上给出，其他节点省略该字段。`{ "state", "linksUp", "linksTotal", "failure" }`：`linksTotal` 为骨干配置中到其他成员的链路数，`linksUp` 为其中 `state = ok` 的条数；`state` 为 `unavailable`（骨干没有运行，`failure` 说明原因）、`down`（运行中但没有任何可用链路，此时本机已撤回汇总网段，规范 §15.6 第 6 条）、`partial`（部分链路不可用，或有其他地区 `reachable = false`）、`ok`，按此顺序取第一条成立的。`failure` 为 `null` 或 `{ "code", "detail" }`，取值同骨干状态的 `failure`（`backbone_kind_unavailable`、`backbone_link_refused`、`backbone_stopped`），`detail` 只含字段路径与固定原因。骨干相关的度量只在边界节点上存在：普通成员不跑骨干，也收不到其他地区的节点信息（规范 §15.6 第 8 条），不给出这些字段 |
+| `regions[]`（0.4，规划中） | 当前内核的快照尚未给出该字段（读取方按缺省处理）；以下为约定的取值。本网络所知的每个地区一项，本地区在前，其余按 `code` 的字节序排列。`code` 为地区代码（实现附录 A.1 的区域 ID 规则）；`name` 为显示名，内核不下发地区显示名，恒为空串，客户端按 `code` 本地化显示；`local` 为布尔，本网络所属地区为 `true`。地区来源：本网络的地区（`self.region`）、区域目录（实现附录 D.2.2 的 `regions[].code`，能力 `mesh_region_probe` 未列出时没有目录）、`subnets[]` 中 `kind = summary` 的网段的 `region`，取并集。`prefixes`：本地区为本网络的虚拟网段；其他地区为目录中的虚拟子网（`regions[].subnet`）与该地区 `kind = summary` 的网段的并集，去重后按地址排序。`borders`：本地区为本网络中 `role = border` 的成员 `id`，其他地区为空数组（区域之间不传递节点信息，规范 §15.6 第 8 条）。`remoteBorders`：只在边界节点上给出该地区的边界节点骨干 ID（十进制字符串，取自骨干状态 `regions[].borders[].id`，实现附录 C.1），本地区与普通成员上为空数组。`reachable`：本地区为 `true`；其他地区在边界节点上为骨干对该地区至少有一条可用路径（没有 `backbone_region_unreachable` 告警），在普通成员上为该地区至少一个 `kind = summary` 的网段 `state = ok`；普通成员上尚未见到该地区任何汇总网段时为 `null`，边界节点上恒为布尔值 |
+| `links[]`（0.4，规划中） | 当前内核的快照尚未给出该字段；以下为约定的取值。只在本机是边界节点且骨干在运行时非空，普通成员与嵌入式引擎（0.4 不作边界节点）上为空数组。每条骨干链路一项，取自骨干状态 `links[]`（实现附录 C.1），按 `region`、`remoteBorder` 排序。`region` 为对端地区代码；`localBorder` 为本机成员 `id`，`remoteBorder` 为对端骨干 ID（十进制字符串，对端不是本网络成员，没有显示名）；`borders` 为 `[localBorder, remoteBorder]`，保留供 1.1 的读取方使用。`latencyMs` 为 `rtt_ms` 取整，未测到为 `null`；`loss` 为丢包率，0 到 1 的小数（`loss_ppm` / 1000000，保留 4 位小数），未测到为 `null`。`state`：链路 `usable` 为 `ok`；链路不可用但对端地区经中转仍有可用路径（骨干状态 `routes[]` 中该地区有 `via` 不为 `null` 的路径）为 `detour`；否则为 `down`。`reason`：`state = ok` 时为 `null`，否则为 `link_down`（链路未建立）、`insecure`（当前会话不具备前向保密，同时有告警 `backbone_link_insecure`）、`settling`（已建立，但尚未有测量结果，或满足可用条件未满 10 秒）之一，按此顺序取第一条成立的；以后可能出现其他取值，按 `other` 处理。链路参数、密钥与证书不出现在快照中 |
+| `self.backbone`（0.4，规划中） | 当前内核的快照尚未给出该字段；以下为约定的取值。只在边界节点上给出，其他节点省略该字段。`{ "state", "linksUp", "linksTotal", "failure" }`：`linksTotal` 为骨干配置中到其他成员的链路数，`linksUp` 为其中 `state = ok` 的条数；`state` 为 `unavailable`（骨干没有运行，`failure` 说明原因）、`down`（运行中但没有任何可用链路，此时本机已撤回汇总网段，规范 §15.6 第 6 条）、`partial`（部分链路不可用，或有其他地区 `reachable = false`）、`ok`，按此顺序取第一条成立的。`failure` 为 `null` 或 `{ "code", "detail" }`，取值同骨干状态的 `failure`（`backbone_kind_unavailable`、`backbone_link_refused`、`backbone_stopped`），`detail` 只含字段路径与固定原因。骨干相关的度量只在边界节点上存在：普通成员不跑骨干，也收不到其他地区的节点信息（规范 §15.6 第 8 条），不给出这些字段 |
 | `subnet.bridge`、`subnet.name`（0.4，能力 `mesh_external_routes`） | 只在 `kind = external` 时给出：`bridge` 为配置中的桥接节点设备实例 ID（与成员 `id` 不是同一命名空间，界面用 `advertisers[]` 显示当前通告者），`name` 为配置中的显示名，未配置时为 `null`。只用于显示，不影响路由与访问控制 |
 | `members[].bridgesExternal`（0.4，能力 `mesh_external_routes`） | 布尔：该成员是本网络某个 `kind = external` 子网的当前在用通告者时为 `true`，否则为 `false`。不与顶层 `externalBridge`（本机桥接配置摘要）混用 |
 | `self.regionRequest`（0.4） | `null`，或 `{ "id", "region", "state", "reason", "rejectReason" }`：本机在该网络最新一次迁区申请（需求 R24，规范 §15.8 第 5 条）。`state` 为 `pending`（已提交、等待网络管理者处理）或 `rejected`（被拒绝，`rejectReason` 为管理者填写的原因，没有填写时为空串；`pending` 时为 `null`）。来源：本机 `mesh_request_region` 记下的申请在被 Agent 取走前直接给出 `pending`；取走之后由面板经 Agent 下发的网络配置 `region_request`（见 `mesh-module.md`）给出，内核未列出 `mesh_region_request_state` 时 Agent 不下发该节，此时申请被取走后为 `null`。申请被批准后迁移开始，面板不再下发该节，字段为 `null`；撤回（`mesh_withdraw_region_request`）后立即为 `null`。界面提示「迁区后虚拟地址将变化」 |
@@ -169,7 +169,7 @@
 
 ### 节点 HTTP 接口的当前实现
 
-成功的 `GET /v1/mesh` 和 `PUT /v1/mesh` 都返回 [`ManagedStatus`](../../crates/outbound-mesh/src/status.rs)。顶层始终序列化 `instance_id`、`networks`、`static_keys`、`backbone` 和 `region_probe`，只有顶层 `alerts` 为空时省略。当前 anixcore 的 `GET /v1/status` 不声明 `mesh_region_requests` 或 `mesh_region_request_state`。这两项是区域迁移规划中的能力名（见[路线 #438](../roadmap-0.5.md)）。`mesh_region_requests` 对应表中规划的 `region_requests` 状态字段和删除路由，当前 HTTP 接口均未提供。`mesh_region_request_state` 对应 `region_request` 配置和撤回流程；能力未声明时，Agent 省略该配置，客户端不显示撤回按钮。管理接口的 `networks[].paths` 始终序列化，关闭自定义路径时为空数组。路径记录里的对端、途经点和不可达点使用虚拟地址。
+成功的 `GET /v1/mesh` 和 `PUT /v1/mesh` 都返回 [`ManagedStatus`](../../crates/outbound-mesh/src/status.rs)。顶层始终序列化 `instance_id`、`networks`、`static_keys`、`backbone` 和 `region_probe`，只有顶层 `alerts` 为空时省略。当前 anixcore 的 `GET /v1/status` 不声明 `mesh_region_requests`：它是区域迁移规划中的能力名（见[路线 #438](../roadmap-0.5.md)），对应表中规划的 `region_requests` 状态字段和删除路由，当前 HTTP 接口均未提供；Agent 节点的迁区申请由网络管理者在面板发起。`mesh_region_request_state` 与 `mesh_region_probe` 同受运维开关 `mesh_regions` 控制、一起列出：此时节点程序接受各网络配置中的 `region_request`（见 [mesh-module.md](mesh-module.md)），只用来在当前区域网络的申请为 `pending` 时让 `region_probe.suggestion` 为 `null`（附录 D.9.2），不改变网络运行，也不出现在应答中；撤回命令属于客户端控制通道。能力未声明时，Agent 省略该配置，客户端不显示撤回按钮。管理接口的 `networks[].paths` 始终序列化，关闭自定义路径时为空数组。路径记录里的对端、途经点和不可达点使用虚拟地址。
 
 网络状态的 `names` 和 `refusedNames` 在各自为空时省略。`networks[].externalBridge` 有三种形态：状态未知时省略，已知没有桥接时为 `null`，桥接生效时为包含摘要、计数和应用时间的对象。
 
@@ -182,7 +182,7 @@ anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供
 | 运维开关 | `features` 中的能力 | 能力缺失时触发拒绝的 `PUT /v1/mesh` 配置 | `error` 字符串前缀 |
 |---|---|---|---|
 | `mesh_backbone` | `mesh_backbone` | 顶层非 `null` 的 `backbone`，允许省略或显式 `null` | `backbone_disabled` |
-| `mesh_regions` | `mesh_region_probe` | 顶层出现 `region`，包括显式 `null` | `regions_disabled` |
+| `mesh_regions` | `mesh_region_probe`、`mesh_region_request_state` | 顶层出现 `region`，或任一网络出现 `region_request`，均包括显式 `null` | `regions_disabled` |
 | `mesh_host_groups` | `mesh_host_groups` | 任一网络的 `host_groups` 非空，允许空列表 | `host_groups_disabled` |
 | `mesh_paths` | `mesh_paths` | 任一网络的 `routing.paths` 非空或 `node.waypoint_relay: true`，允许空列表及 `false` | `paths_disabled` |
 
@@ -199,7 +199,7 @@ anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供
 - 区域归属（规范 §15.8，需求 R20、R24，实现附录 D.9，能力 `mesh_region_probe`）：请求体可带与 `networks` 同级的顶层 `region` 对象 `{ "current", "basis", "directory", "responder" }`（`current` 不为 `null` 时必须有 `tag` 为 `mesh-<current>` 的网络；`responder` 只给边界节点）。内核据目录每 6 小时测量各区域并给出迁区建议，边界节点开探测应答器。应答与 `GET` 的顶层有 `region_probe`（附录 D.9.2：`measured_at`、`next_at`、`regions[{region, rtt_ms}]`、`unreachable`、`rejected`、`suggestion`、`responder`），没有目录也没有应答器时为 `null`。该能力只在 `anixcore` 运维开关 `mesh_regions` 开启（默认关闭）时列出；未列出时请求体带 `region`（含 `null`）整份返回 400（`regions_disabled`），运行中的网络不变，`region_probe` 恒为 `null`，Agent 不下发。设备模式（`anixops-mesh device`）不声明该能力。
 - 内核不持久化这些网络：重启后 Agent 重新发送最后一次 `PUT`。内核只在状态目录（`anixcore` 配置的 `mesh_state_dir`，缺省 `/var/lib/anixcore/mesh`，权限 0700）保存本设备的 `instance_id` 与各网络的静态密钥（`keys/` 下按 `network.name` 的摘要命名，0600；配置带 `node.private_key` 时用它）与子网路由覆盖（`overrides/` 下同样命名，0600）。网络移出列表时密钥保留，再次加入仍用同一密钥，面板已列入的 `native_keys` 不失效。状态目录不可用时内核不列 `mesh`。
 - 实现（Linux，`apps/mesh-node` 的 `managed`）：每个运行中的网络各有一组监听、一块虚拟网卡（`anixmesh-<n>`，取最小未用编号）和一个驱动。`PUT` 中与上次相同的网络不中断；只有 `native_keys` 变化的运行中网络把新清单交给驱动，不重启：清单外对端的直连与中继会话断开、路由信息删除，其余照常；新清单不再含本机公钥时该网络停下并转为暂缓。启动失败的网络在下一次 `PUT` 时重试。端口占用、网卡占用、无权限分别给出 `failure.code` `port_in_use`、`tun_in_use`、`permission_denied`，其余为 `start_refused`，都带 `start_refused` 告警。
-- 自定义路径（`mesh_paths`，实现自内核 0.3 起已在，运维开关默认关闭，见上表）：`routing.paths` 随 `PUT /v1/mesh` 下发，`mesh_set_paths` 即用新列表重发 `PUT`。与上次相比只有 `native_keys` 与 `routing.paths` 变化的运行中网络不重启，新路径列表交给驱动立即生效（规范 §17.2.8）；校验失败按 `PUT` 整体返回 400，旧列表保留。应答中每个网络多一个 `paths[{ "id", "target", "via", "state", "unreachable", "reason" }]`（字段取值同快照的 `paths[]`；`target` 为 `{"peer": 虚拟地址}` 或 `{"subnet": 网段}`，`via`、`unreachable` 也用虚拟地址，Agent 按成员地址换成成员 `id`），`peers[]` 每项多 `path_state`（`auto`、`custom`、`first_hop_only`、`fallback`，规则同 `members[].pathState`）与 `unreachable`（虚拟地址或 `null`）。
+- 自定义路径（`mesh_paths`，实现自内核 0.3 起已在，运维开关默认关闭，见上表）：`routing.paths` 随 `PUT /v1/mesh` 下发，`mesh_set_paths` 即用新列表重发 `PUT`。与上次相比只有 `native_keys` 与 `routing.paths` 变化的运行中网络不重启，新路径列表交给驱动立即生效（规范 §17.2.8）；校验失败按 `PUT` 整体返回 400，旧列表保留。应答中每个网络多一个 `paths[{ "id", "target", "via", "state", "unreachable", "reason" }]`（字段取值同快照的 `paths[]`；`target` 为 `{"peer": 虚拟地址}` 或 `{"subnet": 网段}`，`via`、`unreachable` 也用虚拟地址；Agent 原样转述，由面板按成员地址换成成员 `id`，同上表 `networks[].paths` 一行），`peers[]` 每项多 `path_state`（`auto`、`custom`、`first_hop_only`、`fallback`，规则同 `members[].pathState`）与 `unreachable`（虚拟地址或 `null`）。
 - `peers[]` 每项取该成员的第一个虚拟地址；`latency_ms` 只给直连成员（经中继的成员为 `null`）；`alerts` 中的 `address_conflict` 为声称本机虚拟地址的成员（`peer` 暂为空串）。`foreign_route_overlap` 为与本机上其他组网程序的路由重叠、因而保持 `route = local` 的通告子网（`detail` 为该子网；与本机网卡网段重叠的不报此告警，规范 §15.4）。`address_unmanaged` 待地址分配（0.4）实现。
 - `secret` 不出现在任何应答、错误信息和日志中：错误信息只指出第几项、哪条规则或哪个字段名，不回显取值。
 - 组网控制器未安装时（例如状态目录不可用），`features` 不列 `mesh`，`GET`、`PUT /v1/mesh` 都返回 404。

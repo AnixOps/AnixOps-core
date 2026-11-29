@@ -164,6 +164,7 @@ pub fn snapshot(
             .map(|member| member_value(member, current, &bridging))
             .collect::<Vec<_>>(),
         "subnets": subnets(current, view.settings),
+        "paths": paths(current),
         "refusedAdvertisements": current.rejected_advertisements,
         "names": names,
         "refusedNames": refused_names,
@@ -321,6 +322,45 @@ fn member_id(member: &Member) -> String {
     }
 }
 
+/// The member `id` of the known member with this virtual address, or the
+/// address itself when no member has it now (`mesh-status.md`, `paths[]`).
+fn address_id(current: &Snapshot, address: IpAddr) -> String {
+    known(current)
+        .find(|member| member.addresses.contains(&address))
+        .map_or_else(|| address.to_string(), member_id)
+}
+
+/// `paths[]`: the custom paths in configuration order, members named by
+/// their `id` (`mesh-status.md`, `paths[]`).
+fn paths(current: &Snapshot) -> Vec<Value> {
+    current
+        .paths
+        .iter()
+        .map(|path| {
+            let target = match &path.target {
+                crate::config::PathTarget::Peer(address) => {
+                    json!({ "peer": address_id(current, *address) })
+                }
+                crate::config::PathTarget::Subnet(subnet) => {
+                    json!({ "subnet": subnet.to_string() })
+                }
+            };
+            json!({
+                "id": path.id,
+                "target": target,
+                "via": path
+                    .via
+                    .iter()
+                    .map(|address| address_id(current, *address))
+                    .collect::<Vec<_>>(),
+                "state": path.state,
+                "unreachable": path.unreachable.map(|address| address_id(current, address)),
+                "reason": path.reason.map(crate::waypoint::Reason::as_str),
+            })
+        })
+        .collect()
+}
+
 fn member_value(member: &Member, current: &Snapshot, bridging: &BTreeSet<u32>) -> Value {
     let id_of = |peer: u32| {
         current
@@ -340,8 +380,8 @@ fn member_value(member: &Member, current: &Snapshot, bridging: &BTreeSet<u32>) -
         "hops": member.via.len(),
         "latencyMs": member.latency_ms,
         "path": path,
-        "pathState": "auto",
-        "unreachable": Value::Null,
+        "pathState": member.path_state,
+        "unreachable": member.unreachable.map(|address| address_id(current, address)),
         "subnets": member.subnets.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridgesExternal": bridging.contains(&member.peer_id),
     })
@@ -482,6 +522,7 @@ fn subnets(current: &Snapshot, settings: &MeshSettings) -> Vec<Value> {
 mod tests {
     use super::*;
     use crate::config::MeshConfig;
+    use crate::paths::PathStatus;
 
     fn settings(kind: &str, secure: bool) -> MeshSettings {
         let config: MeshConfig = serde_json::from_value(json!({
@@ -829,6 +870,71 @@ mod tests {
         );
         assert_eq!(advertisers[0]["inUse"], true);
         assert_eq!(advertisers[1]["inUse"], false);
+    }
+
+    #[test]
+    fn custom_paths_name_members_by_id() {
+        let settings = settings("managed", true);
+        let three = member(3, "10.144.0.3", &[], Vec::new());
+        let nine = Member {
+            path_state: "fallback",
+            unreachable: Some("10.144.0.3".parse().unwrap()),
+            ..member(9, "10.144.0.9", &[], vec![3])
+        };
+        let current = Snapshot {
+            neighbours: vec![3],
+            members: vec![three, nine],
+            paths: vec![
+                PathStatus {
+                    id: "peer:10.144.0.9".into(),
+                    target: crate::config::PathTarget::Peer("10.144.0.9".parse().unwrap()),
+                    via: vec!["10.144.0.3".parse().unwrap()],
+                    state: "fallback",
+                    reason: Some(crate::waypoint::Reason::NoEcho),
+                    unreachable: Some("10.144.0.3".parse().unwrap()),
+                },
+                PathStatus {
+                    id: "subnet:192.168.5.0/24".into(),
+                    target: crate::config::PathTarget::Subnet(net("192.168.5.0/24")),
+                    // No member has this address now: shown as it is.
+                    via: vec!["10.144.0.77".parse().unwrap()],
+                    state: "pending",
+                    reason: None,
+                    unreachable: None,
+                },
+            ],
+            ..Snapshot::default()
+        };
+        let view = NetworkView {
+            settings: &settings,
+            joined: Some(Joined {
+                running: true,
+                failure: None,
+                snapshot: &current,
+            }),
+            static_key: None,
+        };
+        let tunnel = Tunnel {
+            routes: &[],
+            routes_version: 0,
+            dns_domains: &[],
+        };
+        let value = snapshot(&view, std::slice::from_ref(&view), &tunnel);
+        let id = |peer: u32| format!("00000000-0000-0000-0000-{peer:012}");
+        assert_eq!(
+            value["paths"],
+            json!([
+                {"id": "peer:10.144.0.9", "target": {"peer": id(9)}, "via": [id(3)],
+                 "state": "fallback", "unreachable": id(3), "reason": "no_echo"},
+                {"id": "subnet:192.168.5.0/24", "target": {"subnet": "192.168.5.0/24"},
+                 "via": ["10.144.0.77"], "state": "pending", "unreachable": null,
+                 "reason": null},
+            ])
+        );
+        assert_eq!(value["members"][0]["pathState"], "auto");
+        assert_eq!(value["members"][0]["unreachable"], Value::Null);
+        assert_eq!(value["members"][1]["pathState"], "fallback");
+        assert_eq!(value["members"][1]["unreachable"], id(3));
     }
 
     #[test]
