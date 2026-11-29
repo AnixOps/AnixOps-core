@@ -6,6 +6,7 @@
 
 ### Mesh
 
+- `external_routes`（#450 审计 M-1、L-1–L-4）：只改标注后旧 profile 的组网出站照常连接；`name` 拒绝空白与控制字符，`cidr` 拒绝默认路由与虚拟网段重叠；暂缓中的网络与桥接放行名单同时改动时也不因标注重建。
 - 外部网络桥接的启动清理（#347/#395 审计低危项）：有活动标记但清理没有完成时（找不到 `nft`、删表失败、删除连接跟踪条目失败、标记读不出），标记保留，并在顶层与每个网络的 `alerts` 中给出新告警 `external_bridge_cleanup_failed`，各网络省略 `externalBridge`；此前只写日志，找不到 `nft` 时还会删除标记。删表后未能删除的连接跟踪名单写入标记，下次启动一并删除。主机锁被占用时重试约 2 秒，避免与开关关闭进程的短暂清理撞上后整个生命周期都处于 `external_bridge_lock_held`。文档补充命名空间前提、持锁与清理失败的处理步骤和 Agent 状态文件的完整路径。
 - 外部网络地址的显示信息（内核 0.4，需求 R36，规范 §15.12）：组网配置接受 `external_routes: [{cidr, bridge, name?}]`（最多 256 项；`cidr` 须为规范文本且不重复，`bridge` 为设备实例 ID，`name` 为 1–64 个字符），不改变路由、通告与访问控制。嵌入式引擎的 `mesh_status` 新增 `subnets[].kind`（`host_group`、`external`、`lan`；`summary` 需成员角色，暂按 `lan` 给出）、`hostGroup`、`bridge`、`name` 与 `members[].bridgesExternal`；只改这一节时网络不重建。anixcore 不声明 `mesh_external_routes`（节点不提供成员快照），收到时照常接受、不重启网络。
 - 嵌入式引擎接入内网域名（0.3.1，用户批准的补丁版例外）：运行配置带 `allow_mesh: true` 的隧道（WireGuard 隧道除外）中，发往 53 端口的 UDP 查询里组网网络的内网域名（后缀、推算的反向区、本地区单标签主机名）由组网模块直接应答，先于 hosts、DNS 规则、Fake-IP 与上游；查不到返回 NXDOMAIN，读不懂的这类查询返回 FORMERR，都不外发。参与应答的是所有运行中且内网域名开启的网络，与 `tunnel.dns.matchDomains` 范围相同。快照 `tunnel.dns` 给出 `{"servers": ["198.18.0.2", "fd00::53"], "matchDomains": [...]}`（客户端须把这两个地址路由进隧道），`network.dnsSuffix`、`network.dnsEnabled` 给出实际取值；`tunnel.routesVersion` 也随 `matchDomains` 变化。多个网络有同一名字时合并全部地址（managed 网络在前，其余按网络加入引擎的顺序，重建后不变）。组网出站的内网域名目标改从同一名单取地址，不再交给系统解析器。只应答 UDP：经 TCP 的 DNS 查询（含 TC 后的重试）仍按规则转发；上游 DNS 服务器的出站选择不经组网分流（已知限制）。

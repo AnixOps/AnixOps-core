@@ -1281,7 +1281,7 @@ fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
     let same = instance.settings == *settings;
     let mut next = settings.clone();
     let update = match &mut instance.state {
-        State::Waiting(_) => same,
+        State::Waiting(_) => same || labels_only(&instance.settings, settings),
         State::Refused(..) => false,
         State::Running(running) if !running_ok(running) => false,
         State::Running(running) => {
@@ -1338,8 +1338,17 @@ fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
     update
 }
 
-/// Whether `new` differs from `old` only in the bridge's allow list: the
-/// same interface and routes, so the advertisement does not move.
+/// Whether a waiting network takes new `external_routes` labels without
+/// being stopped: they only name subnets in the snapshot.
+fn labels_only(old: &MeshSettings, new: &MeshSettings) -> bool {
+    let mut old = old.clone();
+    old.external_routes.clone_from(&new.external_routes);
+    old == *new
+}
+
+/// Whether `new` differs from `old` only in the bridge's allow list (and
+/// the display labels): the same interface and routes, so the advertisement
+/// does not move.
 fn same_but_bridge_allow(old: &MeshSettings, new: &MeshSettings) -> bool {
     match (&old.external_bridge, &new.external_bridge) {
         (Some(before), Some(after))
@@ -1347,6 +1356,7 @@ fn same_but_bridge_allow(old: &MeshSettings, new: &MeshSettings) -> bool {
         {
             let mut old = old.clone();
             old.external_bridge.clone_from(&new.external_bridge);
+            old.external_routes.clone_from(&new.external_routes);
             old == *new
         }
         _ => false,
@@ -1961,6 +1971,13 @@ mod tests {
         let before = bridged(&["10.150.0.2/32"]);
         let after = bridged(&["10.150.0.3/32"]);
         assert!(same_but_bridge_allow(&before, &after));
+        let mut both = after.clone();
+        both.external_routes = vec![outbound_mesh::config::ExternalRoute {
+            cidr: outbound_mesh::IpNet::parse("100.100.0.0/16").unwrap(),
+            bridge: "bridge-1".into(),
+            name: None,
+        }];
+        assert!(same_but_bridge_allow(&before, &both));
         let mut routes = after.clone();
         let mut config = json!({
             "config_version": 1,
@@ -2838,6 +2855,10 @@ mod tests {
         let mut moved = listed.clone();
         moved.mtu -= 10;
         assert!(!same_but_hot(&base, &moved));
+        let mut only_labels = base.clone();
+        only_labels.external_routes = labelled.external_routes.clone();
+        assert!(labels_only(&base, &only_labels));
+        assert!(!labels_only(&base, &moved));
         let mut renamed = grouped.clone();
         renamed.instance_id = Some("other".into());
         assert!(!same_but_hot(&grouped, &renamed));

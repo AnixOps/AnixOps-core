@@ -55,6 +55,15 @@ fn same_settings(running: &MeshSettings, wanted: &MeshSettings) -> bool {
     running == wanted && running.local_addresses() == wanted.local_addresses()
 }
 
+/// [`same_settings`] apart from the `external_routes` labels, which only
+/// name subnets in the snapshot: a running network serves outbounds built
+/// with other labels.
+fn same_but_labels(running: &MeshSettings, wanted: &MeshSettings) -> bool {
+    let mut running = running.clone();
+    running.external_routes.clone_from(&wanted.external_routes);
+    same_settings(&running, wanted)
+}
+
 /// Builds `"type": "mesh"` outbounds.
 pub struct MeshFactory {
     binding: Option<Binding>,
