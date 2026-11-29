@@ -16,12 +16,15 @@
 //!   interfaces that already forward are reported, since Windows forwards
 //!   between all of them.
 //! - Translation: one WinNAT object whose internal prefix is the IPv4
-//!   virtual subnet, so hosts on an advertised subnet answer this machine's
-//!   address on that subnet. WinNAT takes one internal prefix per object and
-//!   some Windows versions only one object at all, so subnets routed into
-//!   the mesh from other nodes and IPv6 are not translated: hosts on the
-//!   advertised subnets need a route back for those. When WinNAT refuses
-//!   the object, forwarding stays on and a warning says so.
+//!   virtual subnet and whose external prefix is the advertised IPv4
+//!   subnet, so hosts on that subnet answer this machine's address on it,
+//!   and nothing leaving through other interfaces is translated. WinNAT
+//!   takes one prefix of each kind per object and some Windows versions
+//!   only one object at all, so the translation is made only when exactly
+//!   one IPv4 subnet is advertised; subnets routed into the mesh from other
+//!   nodes and IPv6 are not translated. Hosts on the advertised subnets need
+//!   a route back otherwise. When no translation is made, forwarding stays
+//!   on and a warning says so.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -92,10 +95,14 @@ impl HostChanges {
         }
         self.forwarding = Some(forwarding);
         if let Some((address, prefix)) = virtual_v4 {
-            match mesh_host::add_mesh_nat(network, address, prefix) {
+            let translated = nat_target(lan).and_then(|external| {
+                mesh_host::add_mesh_nat(network, address, prefix, external)
+                    .map_err(|error| error.to_string())
+            });
+            match translated {
                 Ok(guard) => self.nat = Some(guard),
-                Err(error) => warnings.push(format!(
-                    "address translation is off ({error}); hosts on the advertised subnets \
+                Err(reason) => warnings.push(format!(
+                    "address translation is off ({reason}); hosts on the advertised subnets \
                      need a route back to the virtual subnet"
                 )),
             }
@@ -103,12 +110,34 @@ impl HostChanges {
         Ok(warnings)
     }
 
-    /// Undoes everything now, in the order the fields drop, waiting for the
-    /// removals so that none is left running when the service reports that
-    /// it stopped (a removal still running could delete the rules of the
-    /// next start), including removals of guards dropped before. Returns
-    /// problems as warnings.
-    pub fn shutdown(mut self) -> Vec<String> {
+    /// Undoes everything now, in the order the fields drop, and waits for
+    /// the removals (including those of guards dropped before) so that none
+    /// is left running when the service reports that it stopped. The wait
+    /// is bounded by [`SHUTDOWN_WAIT`] in all: past it, a warning says so
+    /// and what is left is put back by the next start or `restore-host`.
+    /// Returns problems as warnings.
+    pub fn shutdown(self) -> Vec<String> {
+        let (done, finished) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("mesh-host-shutdown".into())
+            .spawn(move || {
+                let _ = done.send(self.undo());
+            });
+        let pending = format!(
+            "host changes still being removed after {} s; the next start or \
+             restore-host puts back what is left",
+            SHUTDOWN_WAIT.as_secs()
+        );
+        match spawned {
+            Ok(_) => finished
+                .recv_timeout(SHUTDOWN_WAIT)
+                .unwrap_or_else(|_| vec![pending]),
+            Err(error) => vec![format!("host changes not removed: {error}")],
+        }
+    }
+
+    /// The removals of [`HostChanges::shutdown`], one after another.
+    fn undo(mut self) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(nat) = self.nat.take() {
             if let Err(error) = nat.remove() {
@@ -122,37 +151,33 @@ impl HostChanges {
             }
         }
         // Guards dropped earlier (a start that failed half way) remove on
-        // threads of their own: wait for those too, but not forever.
-        if !finish_removals(REMOVAL_WAIT) {
-            warnings.push(format!(
-                "earlier firewall or translation removals still running after {} s; \
-                 the next start or restore-host puts back what they leave",
-                REMOVAL_WAIT.as_secs()
-            ));
-        }
+        // threads of their own: wait for those too.
+        mesh_host::finish_mesh_firewall_removals();
         warnings
     }
 }
 
-/// How long shutdown waits for removals of guards dropped earlier.
-const REMOVAL_WAIT: Duration = Duration::from_secs(10);
+/// How long shutdown waits in all for the host changes to be removed.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(15);
 
-/// Waits up to `limit` for the removals of dropped guards. Returns whether
-/// they finished; if not, the waiting thread is left to finish them.
-fn finish_removals(limit: Duration) -> bool {
-    let (done, finished) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("mesh-removals-wait".into())
-        .spawn(move || {
-            mesh_host::finish_mesh_firewall_removals();
-            let _ = done.send(());
-        });
-    match spawned {
-        Ok(_) => finished.recv_timeout(limit).is_ok(),
-        Err(_) => {
-            mesh_host::finish_mesh_firewall_removals();
-            true
-        }
+/// The one advertised IPv4 subnet the translation is limited to (address
+/// and prefix): WinNAT takes one external prefix per object, and some
+/// Windows versions one object per host, so with several IPv4 subnets no
+/// translation is made rather than one that reaches beyond them.
+fn nat_target(lan: &[(String, IpNet)]) -> Result<(Ipv4Addr, u8), String> {
+    let mut subnets: Vec<(Ipv4Addr, u8)> = lan
+        .iter()
+        .filter_map(|(_, subnet)| match subnet.network() {
+            IpAddr::V4(network) => Some((network, subnet.prefix())),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    subnets.sort();
+    subnets.dedup();
+    match subnets.as_slice() {
+        [one] => Ok(*one),
+        [] => Err("no IPv4 subnet is advertised".to_owned()),
+        _ => Err("WinNAT translates toward one advertised IPv4 subnet only".to_owned()),
     }
 }
 
@@ -182,6 +207,26 @@ mod tests {
     }
 
     #[test]
+    fn translation_is_limited_to_the_one_advertised_ipv4_subnet() {
+        let lan = |subnets: &[&str]| -> Vec<(String, IpNet)> {
+            subnets
+                .iter()
+                .map(|subnet| ("Ethernet".to_owned(), net(subnet)))
+                .collect()
+        };
+        assert_eq!(
+            nat_target(&lan(&["192.168.1.0/24", "fd10::/64"])),
+            Ok((Ipv4Addr::new(192, 168, 1, 0), 24))
+        );
+        // The same subnet on two interfaces is still one.
+        let mut twice = lan(&["192.168.1.0/24"]);
+        twice.push(("Wi-Fi".to_owned(), net("192.168.1.0/24")));
+        assert_eq!(nat_target(&twice), Ok((Ipv4Addr::new(192, 168, 1, 0), 24)));
+        assert!(nat_target(&lan(&["192.168.1.0/24", "192.168.2.0/24"])).is_err());
+        assert!(nat_target(&lan(&["fd10::/64"])).is_err());
+    }
+
+    #[test]
     fn nothing_held_puts_nothing_back() {
         let host = HostChanges::default();
         assert!(!host.forwarding());
@@ -189,8 +234,9 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_with_nothing_pending_returns_at_once() {
-        assert!(finish_removals(Duration::from_secs(10)));
+    fn shutdown_with_nothing_held_returns_at_once() {
+        let started = std::time::Instant::now();
         assert!(HostChanges::default().shutdown().is_empty());
+        assert!(started.elapsed() < SHUTDOWN_WAIT);
     }
 }

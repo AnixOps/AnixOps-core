@@ -51,6 +51,8 @@ pub const STATE_FILE: &str = "host-forwarding.json";
 pub const CORRUPT_FILE: &str = "host-forwarding.json.corrupt";
 
 const PFCTL: &str = "/sbin/pfctl";
+/// How long the state file lock is waited for.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const FORWARDING_V4: &str = "net.inet.ip.forwarding";
 /// Switched by earlier versions; restored from old records only.
 const FORWARDING_V6: &str = "net.inet6.ip6.forwarding";
@@ -130,6 +132,11 @@ impl Holder {
 pub struct State {
     pub original: std::collections::BTreeMap<String, i32>,
     pub holders: Vec<Holder>,
+    /// Set when the state file could not be read: holders other than those
+    /// recorded since may still run, so the sysctl is only put back once
+    /// none of our anchors is left loaded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
 }
 
 impl State {
@@ -159,12 +166,16 @@ impl State {
             .collect()
     }
 
-    /// What is assumed when the state file cannot be read: nobody holds
-    /// anything and both forwarding switches go back to the system default.
+    /// What is assumed when the state file cannot be read: the holders are
+    /// unknown, and IPv4 forwarding goes back to the system default (off)
+    /// once none of our anchors is loaded. IPv6 forwarding is never
+    /// switched, so it is not touched.
     fn reset() -> Self {
-        let mut state = Self::default();
+        let mut state = Self {
+            unknown: true,
+            ..Self::default()
+        };
         state.original.insert(FORWARDING_V4.to_owned(), 0);
-        state.original.insert(FORWARDING_V6.to_owned(), 0);
         state
     }
 }
@@ -408,9 +419,26 @@ impl Locked {
             .create(true)
             .truncate(false)
             .open(dir.join(STATE_FILE))?;
-        // SAFETY: plain lock call on an open descriptor.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(io::Error::last_os_error());
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        loop {
+            // SAFETY: plain lock call on an open descriptor.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(error);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "{STATE_FILE} stayed locked by another process for {} s",
+                        LOCK_WAIT.as_secs()
+                    ),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -441,7 +469,7 @@ impl Locked {
                     .and_then(|()| self.file.read_to_end(&mut raw))
                     .and_then(|_| std::fs::write(self.dir.join(CORRUPT_FILE), &raw));
                 warnings.push(format!(
-                    "the forwarding state could not be read ({error}); forwarding goes back to off when the last holder leaves{}",
+                    "the forwarding state could not be read ({error}); IPv4 forwarding goes back to off once no node of ours is left{}",
                     if kept.is_ok() {
                         format!(", the file is kept as {CORRUPT_FILE}")
                     } else {
@@ -467,7 +495,8 @@ impl Locked {
 /// warnings; the caller writes the state back.
 fn clean(system: &dyn System, state: &mut State, keep: impl Fn(&Holder) -> bool) -> Vec<String> {
     let mut warnings = Vec::new();
-    for holder in state.take_dead(keep) {
+    let dead = state.take_dead(keep);
+    for holder in &dead {
         if let Some(anchor) = &holder.anchor {
             if let Err(error) = system.pfctl(&["-a", anchor, "-F", "all"], None) {
                 warnings.push(error.to_string());
@@ -479,12 +508,54 @@ fn clean(system: &dyn System, state: &mut State, keep: impl Fn(&Holder) -> bool)
             }
         }
     }
+    if state.unknown {
+        // Holders lost with the state file are only visible by their
+        // anchors; the live ones recorded since are skipped.
+        let recorded: Vec<&str> = state
+            .holders
+            .iter()
+            .filter_map(|holder| holder.anchor.as_deref())
+            .collect();
+        match system.pfctl(&["-a", "com.apple", "-s", "Anchors"], None) {
+            Ok(listing) if !other_anchors(&listing, &recorded) => state.unknown = false,
+            Ok(_) => {
+                warnings.push(
+                    "forwarding stays on: anchors of other nodes are loaded and their records were lost"
+                        .to_owned(),
+                );
+                return warnings;
+            }
+            Err(error) => {
+                warnings.push(format!("forwarding stays on: anchors unknown ({error})"));
+                return warnings;
+            }
+        }
+    }
     for (name, value) in state.released() {
         if let Err(error) = system.write_sysctl(&name, value) {
             warnings.push(format!("{name}: {error}"));
         }
     }
     warnings
+}
+
+/// Whether `pfctl -a com.apple -s Anchors` lists one of our anchors that is
+/// not in `recorded`.
+fn other_anchors(listing: &str, recorded: &[&str]) -> bool {
+    listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        // Listed with or without the parent's path.
+        .map(|line| {
+            if line.starts_with("com.apple/") {
+                line.to_owned()
+            } else {
+                format!("com.apple/{line}")
+            }
+        })
+        .filter(|anchor| anchor.starts_with(&format!("{ANCHOR_PREFIX}.")))
+        .any(|anchor| !recorded.contains(&anchor.as_str()))
 }
 
 /// Puts back what dead holders left: their rules, tokens and the sysctls
@@ -604,8 +675,14 @@ impl HostForwarding {
         self.system
             .pfctl(&["-a", &self.anchor, "-N", "-f", "-"], Some(&self.rules()))?;
         if take_token {
-            let token = parse_token(&self.system.pfctl(&["-E"], None)?)
-                .ok_or_else(|| io::Error::other("pfctl -E gave no token"))?;
+            let token = parse_token(&self.system.pfctl(&["-E"], None)?).ok_or_else(|| {
+                // pf now holds a reference that cannot be released by
+                // token: say how to find it.
+                io::Error::other(
+                    "pfctl -E gave no token; the pf reference it took stays until restart, \
+                     or until released by hand (pfctl -s References, then pfctl -X TOKEN)",
+                )
+            })?;
             let pid = std::process::id();
             if let Some(holder) = state
                 .holders
@@ -712,6 +789,7 @@ mod tests {
         fail_on: Mutex<Option<&'static str>>,
         pf_info: Mutex<String>,
         nat: Mutex<String>,
+        anchors: Mutex<String>,
     }
 
     impl Fake {
@@ -762,6 +840,7 @@ mod tests {
             Ok(match args {
                 ["-s", "info"] => self.0.pf_info.lock().unwrap().clone(),
                 ["-s", "nat"] => self.0.nat.lock().unwrap().clone(),
+                ["-a", "com.apple", "-s", "Anchors"] => self.0.anchors.lock().unwrap().clone(),
                 ["-E"] => "pf enabled\nToken : 77\n".into(),
                 _ => String::new(),
             })
@@ -938,8 +1017,41 @@ mod tests {
             b"{ not json"
         );
         assert_eq!(fake.sysctl(FORWARDING_V4), Some(0));
-        assert_eq!(fake.sysctl(FORWARDING_V6), Some(0));
+        // IPv6 forwarding is never switched, so it is not written either.
+        assert_eq!(fake.sysctl(FORWARDING_V6), None);
+        assert!(!read_state(&dir).unknown);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_a_lost_state_forwarding_stays_on_while_another_node_is_loaded() {
+        let fake = Fake::new();
+        let dir = temp_dir("corrupt-other");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(STATE_FILE), b"{ not json").unwrap();
+        fake.sysctls.lock().unwrap().insert(FORWARDING_V4.into(), 1);
+        *fake.anchors.lock().unwrap() = format!("  {}\n", anchor_for("lab"));
+        let warnings = recover(&Shared(fake.clone()), &dir).expect("recover");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(fake.sysctl(FORWARDING_V4), Some(1));
+        assert!(read_state(&dir).unknown);
+        // Once that node is gone, the next recovery puts forwarding back.
+        fake.anchors.lock().unwrap().clear();
+        assert!(recover(&Shared(fake.clone()), &dir).unwrap().is_empty());
+        assert_eq!(fake.sysctl(FORWARDING_V4), Some(0));
+        assert!(!read_state(&dir).unknown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn our_anchors_are_found_in_the_listing() {
+        let ours = anchor_for("lab");
+        let listing = format!("  com.apple/250.ApplicationFirewall\n  {ours}\n");
+        assert!(other_anchors(&listing, &[]));
+        assert!(!other_anchors(&listing, &[ours.as_str()]));
+        // Listed without the parent's path.
+        assert!(other_anchors("  anixops-mesh.lab\n", &[]));
+        assert!(!other_anchors("  com.apple/250.ApplicationFirewall\n", &[]));
     }
 
     #[test]

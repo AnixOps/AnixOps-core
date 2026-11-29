@@ -71,8 +71,10 @@ fn status(state: SERVICE_STATUS_CURRENT_STATE, exit_code: u8) -> SERVICE_STATUS 
         dwWin32ExitCode: win32,
         dwServiceSpecificExitCode: specific,
         dwCheckPoint: 0,
+        // Covers the bounded removal of the host changes
+        // (`forward_windows::SHUTDOWN_WAIT`) with some margin.
         dwWaitHint: if state == SERVICE_STOP_PENDING {
-            10_000
+            20_000
         } else {
             0
         },
