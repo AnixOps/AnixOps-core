@@ -39,6 +39,7 @@
 | `subnets[]` | `bridge`、`name`（`kind` 为 `external` 时） | 0.4（能力 `mesh_external_routes`） |
 | `tunnel` | `routes`、`routesVersion`、`dns` | 0.3 |
 | `externalBridge` | `allowDigest`、`allowCount`、`routesDigest`、`appliedAt` | 0.4（能力 `mesh_external_bridge`） |
+| `hostGroups[]` | `cidr`、`role`、`advertising`、`withheld` | 0.4（本机担任网关或备用网关的网络才有） |
 | 顶层 | `names`、`refusedNames` | 0.3（嵌入式引擎 0.3.1 起给出，0.3.0 不给出） |
 | `names[]` | `duplicateNetworks`（可省） | 0.3.1（嵌入式引擎） |
 | 顶层 | `regionRequests` | 0.4 |
@@ -90,6 +91,7 @@
 | `names[]` | `{ "name", "addresses": [地址], "source": "panel" \| "member", "duplicate", "answerable" }`：本网络的内网域名名单（不含后缀），一个名字的每种来源各一条。`duplicate` 为 `true` 时该名对应多个成员或条目，解析返回全部地址，下发来源在前（需求 R28）。嵌入式引擎（0.3.1 起）还标出跨网络的重名：隧道里能查到该条目已应答地址的任一查询名（`名.地区.后缀`；该名在本机地区、或本机地区没有该名时的短名 `名.后缀`；该名在本机地区时的单标签 `名`），只要另一个运行中、内网域名开启的网络也以地址应答（不论后缀与地区），隧道就合并两边的地址，此时 `duplicate` 为 `true`，可省字段 `duplicateNetworks` 列出这些网络的 `id`，按 `id` 的字节序排列（没有时省略）。条目只有部分地址可应答（`answerable` 为 `false`）时，按其已应答的地址同样标注；没有任何地址被应答的条目不标跨网络重名；同名中有 `member` 来源时界面提示可能冒名。`answerable` 为 `false` 时有地址不在可应答的网段内，这些地址不会应答（其余地址照常应答）。`source` 以后可能出现 `backbone`、`gateway`，按 `other` 处理 |
 | `refusedNames[]` | `{ "name", "address", "reason": "not_intranet" \| "invalid_name" }`：配置里跳过的名字条目，原因分别为地址在内网范围外、名字不是规范化后的 `名.地区代码` |
 | `regionRequests[]` | `{ "id", "network", "region", "reason" }`：本机 `mesh_request_region` 记下、尚未被取走的入区申请；每个网络最多一条，新申请替换旧的。0.4 起另有可省的 `withdraw`：为 `true` 时表示撤回该网络的申请（由 `mesh_withdraw_region_request` 记下，此时 `region` 为空串、`reason` 为空串），面板取消该网络待处理的申请 |
+| `hostGroups[]`（0.4） | 本机担任网关或备用网关的宿主组，每项 `cidr`（组地址段）、`role`（`gateway` 或 `backup`）、`advertising`（该网段此刻是否在本机的路由信息中）、`withheld`（本机因主机不承载该网段而让出，见 `advertise_withdrawn`）；本机不担任任何组的网关时整个键省略（为空即省略）。部署层可据 `advertising` 切换虚拟机的下一跳（`docs/manual-intervention.md`「组网宿主组的部署要求」） |
 | `externalBridge` | 三态：**对象**为本机已生效的桥接配置摘要（见下）；**显式 `null`** 表示内核确知本网络当前没有桥接（未配置 `external_bridge`、配置中移除该节、网络停止，或桥接规则已全部撤除），面板以此作为释放桥接相关资源的依据之一；**键缺省**表示状态未知（内核读取防火墙状态失败、配置被拒、网络暂缓等），面板不得据此释放地址占用，也不得视为已应用。Agent 转发规则：内核给出对象或显式 `null` 时原样上报；Agent 已读到内核状态、且内核 `features` 未列出 `mesh_external_bridge` 时，为每个网络（含 `legacy` 与被扣下的网络）上报显式 `null`，只有面板向该网络下发过 `external_bridge` 节时另附告警 `external_bridge_unsupported`（这样的内核不会装桥接规则；Agent 合成的 `null` 以规范 §15.12 第 9 条的规则清理为前提）；网络带告警 `external_bridge_downgrade_residue`、`external_bridge_lock_held` 或 `external_bridge_cleanup_failed` 时（见下文 `features` 一行）Agent 省略该键，不合成 `null`，也不附 `external_bridge_unsupported`；内核列出该能力但省略该键，或 Agent 读取内核状态失败时，上报中省略该键。面板把「缺少该键且同一网络带告警 `external_bridge_unsupported`」按显式 `null` 处理，这是「键缺省即未知」的唯一例外（规范 §15.12 第 8 条）。对象即本机已生效的桥接配置摘要（规范 §15.12 第 4 条）：`allowDigest` 为 `allow` 名单的摘要，`routesDigest` 为 `routes` 的摘要，`allowCount` 为名单条目数，`appliedAt` 为生效时间（RFC 3339，UTC）。摘要算法：把各条目规范化为 CIDR 文本（IPv4 点分十进制，IPv6 按 RFC 5952 小写压缩，单个地址也写出前缀长度），去重后按字节序排序，以换行符 `\n` 连接（末尾无换行），取 SHA-256 的小写十六进制。只在新配置的防火墙规则全部装好后才更新；装失败时保持旧值并告警。Agent 原样上报，面板对自己下发的名单按同样算法计算，相等即视为桥接节点已应用；判断「已应用」时，时间以面板收到该上报的观测时间为准（须晚于名单变更时刻），不比较节点时钟给出的 `appliedAt`，`appliedAt` 只供展示 |
 | `tunnel.dns` | `null`，或 `{ "servers": [地址], "matchDomains": [后缀] }`：内网域名开启时只对这些后缀生效（需求 R28）。`matchDomains` 含后缀和内核推算的反向解析区（规范 §15.9.2 第 1 条），小写、不带前导与末尾的点，去重，按名单顺序（managed 网络在前，其余按网络加入引擎的顺序）；客户端只使用这里给出的域，不自行推算。列出的域一律由隧道应答，不论 profile 有没有该网络的组网出站。`servers` 固定为嵌入式引擎在隧道内自己应答的 DNS 地址 `["198.18.0.2", "fd00::53"]`（IPv4 在前，只有 IP 字面量），从不是成员地址或外部 DNS。隧道应答所有进入隧道的 UDP/53 查询，所以客户端必须把 `servers` 中的两个地址（`198.18.0.2/32`、`fd00::53/128`）路由进隧道；`fd00::/64` 是常见的家用局域网前缀，不加这条主机路由时 IPv6 查询可能发到局域网。没有运行中且内网域名开启的网络时为 `null`；运行时的隧道不应答内网域名时（WireGuard 隧道，或运行配置没有 `allow_mesh`）也为 `null`（嵌入式引擎自 0.3.1 起给出；0.3.0 恒为 `null`） |
 
@@ -128,8 +130,9 @@
 | `advertise_withdrawn` | 告警，不是网络失败：macOS、Windows 上无 Agent 设备的受管完整节点有本机不承载的通告网段（转发未开、没有本机接口在该网段上、macOS 上的 IPv6 网段、该网络上次运行的主机改动仍在撤销），这些网段不通告，其余照常。`detail` 为 `网段, 网段: 原因`。启动时判定，持续到该网络重启 |
 | `ipv6_forwarding_off` | 告警（规划中，0.4，尚未实现；目前 Linux 的 `run` 以 `forwarding` 告警说明主机不转发 IPv6）：Linux 完整节点配置了 IPv6 通告子网，而系统 IPv6 转发未开启。内核不改 IPv6 转发设置，这些 IPv6 子网不通告，IPv4 子网照常；`detail` 列出未通告的网段 |
 | `reverse_zones_truncated` | 告警，不是网络失败：该网络推算出的反向解析区超过 256 个，超出部分不推算、不应答，`detail` 为未推算的区数，`address`、`peer` 为空串（规范 §15.9.2 第 1 条） |
+| `subnets_left_out` | 告警，不是网络失败：边界汇总网段在路由信息字段 5 里放不下，超出部分不通告，`detail` 为 `N advertised prefixes are not sent: route information has no room left for them`，`address`、`peer` 为空串。边界汇总网段的余量是 256 减去本机通告的网段数（`subnets.advertise` 含 `external_bridge.routes`）与本机担任网关或备用网关的全部组的地址段数，备用组即使当前没有接替通告也占位，所以字段 5 不足 256 条时也可能有汇总网段未发送；本机通告的网段与担任网关或备用网关的组合计超过 256 的配置在加载时即被拒，`PUT /v1/mesh` 整份返回 400，`error` 以 `subnets_over_limit: networks[i] (tag): ` 开头 |
 
-新增取值属于兼容变更，读取方遇到未知取值按失败处理。
+新增取值属于兼容变更。表中不是告警的取值（`network.failure.code`）遇到未知取值按失败处理；告警码（上表标明「告警」的取值，以及 `alerts[].code`）遇到未知取值原样显示其码，不当作网络失败。
 
 ## 同一网络内的短名重名（R28 N-7）
 
@@ -186,6 +189,8 @@ anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供
 | `mesh_regions` | `mesh_region_probe`、`mesh_region_request_state` | 顶层出现 `region`，或任一网络出现 `region_request`，均包括显式 `null` | `regions_disabled` |
 | `mesh_host_groups` | `mesh_host_groups` | 任一网络的 `host_groups` 非空，允许空列表 | `host_groups_disabled` |
 | `mesh_paths` | `mesh_paths` | 任一网络的 `routing.paths` 非空或 `node.waypoint_relay: true`，允许空列表及 `false` | `paths_disabled` |
+
+另有一种与开关无关的整份拒绝：某个网络的 `subnets.advertise`（含 `external_bridge.routes`，不含等于组地址段的条目）与本机担任网关或备用网关的组数合计超过 256 时，`error` 以 `subnets_over_limit: networks[i] (tag): ` 开头，整份不应用，现有网络保持原状。
 
 这些拒绝均返回 HTTP 400 和含字符串字段 `error` 的 JSON 对象。整份配置不应用，现有网络保持原状，错误不回显密钥。关闭骨干、区域探测时，状态仍分别给出 `backbone: null`、`region_probe: null`。没有安装组网控制器时，`features` 不列出 `mesh`，这两个接口均返回 404。见 [HTTP 实现](../../crates/node-runtime/src/mesh.rs)和[契约测试](../../crates/node-runtime/tests/mesh_api.rs)。
 

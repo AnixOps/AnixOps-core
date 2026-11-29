@@ -149,6 +149,8 @@ pub struct RouteTable {
     /// prefixes only; `border` is fitted from it again whenever this node's
     /// own subnets or the host groups change.
     border_offered: Vec<IpNet>,
+    /// How many of `border_offered` the last fit left out for lack of room.
+    border_left_out: usize,
     /// The network's host group ranges (spec §15.7): a peer's subnet that
     /// overlaps one without being equal to it is a conflict (spec §15.4),
     /// so that nobody singles out a member of a group (requirement R25).
@@ -167,6 +169,7 @@ impl RouteTable {
             mesh_overrides: Vec::new(),
             border: Vec::new(),
             border_offered: Vec::new(),
+            border_left_out: 0,
             host_groups: settings
                 .host_groups
                 .iter()
@@ -230,7 +233,13 @@ impl RouteTable {
         let left_out = border.len().saturating_sub(room);
         border.truncate(room);
         self.border = border;
+        self.border_left_out = left_out;
         left_out
+    }
+
+    /// How many border prefixes the last fit left out for lack of room.
+    pub fn border_left_out(&self) -> usize {
+        self.border_left_out
     }
 
     /// The prefixes [`set_border`](Self::set_border) kept.
@@ -1322,8 +1331,10 @@ mod tests {
         assert_eq!(table.set_border(&many), 0);
         table.set_advertised(vec![net("192.168.50.0/24"), net("192.168.60.0/24")]);
         assert_eq!(table.border().len(), MAX_SUBNETS_PER_PEER - 2);
+        assert_eq!(table.border_left_out(), 2);
         table.set_advertised(Vec::new());
         assert_eq!(table.border().len(), MAX_SUBNETS_PER_PEER);
+        assert_eq!(table.border_left_out(), 0);
     }
 
     #[test]
