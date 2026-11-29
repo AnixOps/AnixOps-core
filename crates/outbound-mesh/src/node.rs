@@ -4047,6 +4047,77 @@ mod tests {
         assert_eq!(net.delivered, [(2, packet)]);
     }
 
+    /// A `to_subnet` path ends at a subnet proxy (spec §17.2.5, size, rule
+    /// 2): the SYN to a host behind it and the SYN-ACK that host sends back
+    /// through the proxy both have their MSS lowered, at the points where
+    /// they enter and leave the network.
+    fn subnet_path_lowers_the_mss_both_ways(secure: bool) {
+        let addresses = [
+            "10.144.0.1/24",
+            "10.144.0.2/24",
+            "10.144.0.3/24",
+            "10.144.0.4/24",
+        ];
+        let mut all: Vec<MeshSettings> = addresses
+            .iter()
+            .map(|address| settings(address, secure))
+            .collect();
+        all[2].advertise_subnets = vec![IpNet::parse("192.168.40.0/24").unwrap()];
+        let mut net = Net::with(all);
+        net.link(0, 1);
+        net.link(1, 2);
+        net.link(0, 3);
+        net.link(3, 2);
+        net.settle();
+        for _ in 0..6 {
+            net.tick(Duration::from_secs(1));
+        }
+        let rng = SystemRandom::new();
+        let path = CustomPath {
+            target: crate::config::PathTarget::Subnet(IpNet::parse("192.168.40.0/24").unwrap()),
+            via: vec![IpAddr::from([10, 144, 0, 4])],
+        };
+        net.nodes[0].set_paths(vec![path], &rng, net.now);
+        net.settle();
+        warm_up(&mut net);
+        let status = net.nodes[0].path_status(net.now);
+        assert_eq!(status[0].state, "active", "{status:?}");
+
+        let warm = ipv4_packet([10, 144, 0, 1], [192, 168, 40, 9]);
+        send(&mut net, 0, &warm);
+        net.delivered.clear();
+        let through_3 = net.nodes[3].counters().relayed;
+        let syn = tcp_syn([10, 144, 0, 1], [192, 168, 40, 9], 1460, 0x02);
+        send(&mut net, 0, &syn);
+        assert_eq!(net.delivered.len(), 1);
+        assert_eq!(net.delivered[0].0, 2);
+        assert_eq!(mss_of(&net.delivered[0].1), waypoint::max_mss(0, false));
+        assert_eq!(net.nodes[3].counters().relayed, through_3 + 1);
+        // The host behind node 2 answers; node 2 forwards it into the
+        // network by default routing, and node 0 lowers it on arrival.
+        net.delivered.clear();
+        let syn_ack = tcp_syn([192, 168, 40, 9], [10, 144, 0, 1], 1460, 0x12);
+        send(&mut net, 2, &syn_ack);
+        assert_eq!(net.delivered.len(), 1);
+        assert_eq!(net.delivered[0].0, 0);
+        assert_eq!(mss_of(&net.delivered[0].1), waypoint::max_mss(0, false));
+        // A smaller MSS is left alone.
+        net.delivered.clear();
+        let small = tcp_syn([192, 168, 40, 9], [10, 144, 0, 1], 1200, 0x12);
+        send(&mut net, 2, &small);
+        assert_eq!(mss_of(&net.delivered[0].1), 1200);
+    }
+
+    #[test]
+    fn a_subnet_path_lowers_the_mss_both_ways() {
+        subnet_path_lowers_the_mss_both_ways(false);
+    }
+
+    #[test]
+    fn a_subnet_path_lowers_the_mss_both_ways_in_the_secure_mode() {
+        subnet_path_lowers_the_mss_both_ways(true);
+    }
+
     #[test]
     fn system_routes_skip_local_networks_and_follow_the_configured_limit() {
         let advertising = |address: &str, extra: serde_json::Value| {
