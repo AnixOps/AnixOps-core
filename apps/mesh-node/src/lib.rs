@@ -75,7 +75,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `restore-host` puts back host changes a node that died left; the
 /// uninstallers run it.
 ///
-/// `enroll`, `device`, `device-status` and `subnet-request` (the device
+/// `enroll`, `device`, `device-status`, `subnet-request` and `region-request` (the device
 /// without the Agent, `docs/deploy/mesh-device.md`) run the managed mesh,
 /// which is built on Linux, macOS and Windows, so they are listed there.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -97,6 +97,7 @@ pub const COMMANDS: &[&str] = &[
     "device-status",
     "enroll",
     "import",
+    "region-request",
     "restore-host",
     "rollback",
     "subnet-request",

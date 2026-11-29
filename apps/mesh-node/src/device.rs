@@ -17,9 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
+use outbound_mesh::region::request::{RegionRequest, RequestState};
 use serde_json::{json, Map, Value};
 
 /// Fields a network may have in a device answer (contract §4 item 3).
+/// `region_request` is allowed besides these only when regions are on.
 pub const NETWORK_FIELDS: &[&str] = &[
     "id",
     "name",
@@ -412,7 +414,7 @@ pub fn parse_config(body: &[u8], accept_region: bool) -> Result<Config, Rejectio
         config_optional(accept_region),
     )?;
     Ok(Config {
-        networks: networks(&data["networks"], "data.networks")?,
+        networks: networks(&data["networks"], "data.networks", accept_region)?,
         region: region(data, "data")?,
     })
 }
@@ -444,7 +446,7 @@ pub fn parse_enrolled(body: &[u8], accept_region: bool) -> Result<Enrolled, Reje
         config_optional(accept_region),
     )?;
     let config = Config {
-        networks: networks(&config["networks"], "data.config.networks")?,
+        networks: networks(&config["networks"], "data.config.networks", accept_region)?,
         region: region(config, "data.config")?,
     };
     Ok(Enrolled {
@@ -454,12 +456,18 @@ pub fn parse_enrolled(body: &[u8], accept_region: bool) -> Result<Enrolled, Reje
     })
 }
 
-fn networks(value: &Value, path: &str) -> Result<Vec<Network>, Rejection> {
+/// The networks of an answer; with `accept_region` (regions on) each may
+/// carry a `region_request`, checked as the kernel checks it.
+fn networks(value: &Value, path: &str, accept_region: bool) -> Result<Vec<Network>, Rejection> {
     let Value::Array(items) = value else {
         return Err(Rejection::new(path, "must be a list"));
     };
     if items.len() > MAX_NETWORKS {
         return Err(Rejection::new(path, "at most 64 networks"));
+    }
+    let mut optional = NETWORK_FIELDS.to_vec();
+    if accept_region {
+        optional.push("region_request");
     }
     let mut ids = BTreeSet::new();
     let mut out = Vec::with_capacity(items.len());
@@ -469,7 +477,7 @@ fn networks(value: &Value, path: &str) -> Result<Vec<Network>, Rejection> {
             item,
             &at,
             &["id", "name", "kind", "secret", "secure_mode", "address"],
-            NETWORK_FIELDS,
+            &optional,
         )?;
         let id = match fields["id"].as_str() {
             Some(id) if valid_region_code(id) => id.to_owned(),
@@ -512,12 +520,67 @@ fn networks(value: &Value, path: &str) -> Result<Vec<Network>, Rejection> {
                 ));
             }
         }
+        if let Some(request) = fields.get("region_request") {
+            RegionRequest::from_value(request, &format!("{at}.region_request"))
+                .map_err(|invalid| Rejection::new(invalid.field, invalid.rule))?;
+        }
         out.push(Network {
             id,
             fields: fields.clone(),
         });
     }
     Ok(out)
+}
+
+/// Whether the network of the current region `current` (a region code)
+/// carries a pending `region_request`: the same rule the management API
+/// applies, so the region section holds back its suggestion meanwhile.
+pub fn request_pending(config: &Config, current: &str) -> bool {
+    config
+        .networks
+        .iter()
+        .find(|network| network.id == current)
+        .and_then(|network| network.fields.get("region_request"))
+        .and_then(|request| RegionRequest::from_value(request, "region_request").ok())
+        .flatten()
+        .is_some_and(|request| request.state == RequestState::Pending)
+}
+
+/// The longest `--reason` of `region-request`, in characters.
+pub const MAX_REGION_REASON: usize = outbound_mesh::region::request::MAX_REASON_CHARS;
+
+/// The `POST /api/v5/mesh/device/region-change` body for `region-request`:
+/// `Some` to ask for `region` (with an optional `reason`), `None` to
+/// withdraw. The arguments are checked as usage errors.
+pub fn region_request(
+    region: Option<&str>,
+    reason: Option<&str>,
+    withdraw: bool,
+) -> Result<Option<Value>, Rejection> {
+    if withdraw {
+        if region.is_some() || reason.is_some() {
+            return Err(Rejection::new(
+                "withdraw",
+                "cannot be combined with region or reason",
+            ));
+        }
+        return Ok(None);
+    }
+    let Some(region) = region else {
+        return Err(Rejection::new("region", "or withdraw is required"));
+    };
+    if !valid_region_code(region) {
+        return Err(Rejection::new("region", "must be a region code"));
+    }
+    let mut body = Map::new();
+    body.insert("region".to_owned(), json!(region));
+    if let Some(reason) = reason {
+        if reason.chars().count() > MAX_REGION_REASON {
+            return Err(Rejection::new("reason", "at most 500 characters"));
+        }
+        body.insert("reason".to_owned(), json!(reason));
+    }
+    Ok(Some(Value::Object(body)))
 }
 
 /// Optional sections the local kernel takes (its own features).
@@ -610,7 +673,7 @@ fn dns_section(dns: &Value, resolver_address: bool) -> Value {
 /// answer): each network's `tag` becomes its region `id`, its static key is
 /// attached by network name, and the kernel's `features` go on top.
 /// Region requests are not reported: a device asks through its own
-/// endpoint. A network whose tag is not `mesh-<region code>` is left out.
+/// endpoint (`region-request`). A network whose tag is not `mesh-<region code>` is left out.
 /// A non-null `region_probe` of the status (appendix D.9.2) goes on top
 /// verbatim: the panel refuses a malformed suggestion, so it is never
 /// rewritten here.
@@ -1165,6 +1228,84 @@ mod tests {
             assert!(report_body(&status, &[], None)
                 .get("region_probe")
                 .is_none());
+        }
+    }
+
+    fn request(state: &str) -> Value {
+        json!({ "id": "rq-1", "region": "eu", "state": state, "reason": "closer", "reject_reason": null })
+    }
+
+    fn with_request(id: &str, value: Value) -> Value {
+        let mut item = network(id);
+        item["region_request"] = value;
+        item
+    }
+
+    #[test]
+    fn a_region_request_is_accepted_only_with_regions_on() {
+        for value in [request("pending"), request("rejected"), Value::Null] {
+            let body = config(vec![with_request("cn", value)]);
+            assert!(parse_config(&body, true).is_ok());
+            let rejection = parse_config(&body, false).expect_err("refused");
+            assert_eq!(rejection.field, "data.networks[0].region_request");
+        }
+    }
+
+    #[test]
+    fn a_bad_region_request_is_refused() {
+        let body = config(vec![with_request("cn", request("approved"))]);
+        let rejection = parse_config(&body, true).expect_err("refused");
+        assert_eq!(rejection.field, "data.networks[0].region_request.state");
+        let body = config(vec![with_request("cn", json!("pending"))]);
+        assert!(parse_config(&body, true).is_err());
+    }
+
+    #[test]
+    fn a_region_request_is_kept_in_the_file_and_left_out_of_the_kernel_body() {
+        let body = config(vec![with_request("cn", request("pending"))]);
+        let kept = parse_config(&body, true).unwrap();
+        assert_eq!(parse_config(&config_file(&kept), true).unwrap(), kept);
+        let text =
+            serde_json::to_string(&kernel_body(&kept.networks, Sections::default())).expect("json");
+        assert!(!text.contains("region_request"));
+    }
+
+    #[test]
+    fn only_the_current_regions_pending_request_counts() {
+        let body = config(vec![
+            with_request("cn", request("pending")),
+            with_request("eu", request("rejected")),
+            network("us"),
+        ]);
+        let config = parse_config(&body, true).unwrap();
+        assert!(request_pending(&config, "cn"));
+        assert!(!request_pending(&config, "eu"));
+        assert!(!request_pending(&config, "us"));
+        assert!(!request_pending(&config, "ap"));
+    }
+
+    #[test]
+    fn region_request_arguments_are_checked() {
+        assert_eq!(region_request(None, None, true), Ok(None));
+        assert_eq!(
+            region_request(Some("eu"), None, false),
+            Ok(Some(json!({ "region": "eu" })))
+        );
+        assert_eq!(
+            region_request(Some("eu"), Some("closer"), false),
+            Ok(Some(json!({ "region": "eu", "reason": "closer" })))
+        );
+        let long = "a".repeat(501);
+        let fine = "é".repeat(500);
+        assert!(region_request(Some("eu"), Some(&fine), false).is_ok());
+        for (region, reason, withdraw) in [
+            (Some("eu"), None, true),
+            (None, Some("x"), true),
+            (None, None, false),
+            (Some("EU"), None, false),
+            (Some("eu"), Some(long.as_str()), false),
+        ] {
+            assert!(region_request(region, reason, withdraw).is_err());
         }
     }
 }

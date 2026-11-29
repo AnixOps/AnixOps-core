@@ -29,7 +29,7 @@ use crate::device::{self, Backoff, Config, Rejection, Sections, INTERVAL, MAX_LA
 use crate::host::{Host, RealHost};
 use crate::https::{Client, Response};
 use crate::local_status;
-use crate::managed::{ManagedMesh, FEATURES, REGION_PROBE_FEATURE};
+use crate::managed::{ManagedMesh, FEATURES, REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE};
 
 /// The default state directory, apart from anixcore's so the two never
 /// share an instance ID: `/var/lib/anixops-mesh/device` on Linux,
@@ -66,6 +66,7 @@ const ENROLL: &str = "/api/v5/mesh/device/enroll";
 const CONFIG: &str = "/api/v5/mesh/device/config";
 const REPORT: &str = "/api/v5/mesh/device/report";
 const SUBNET_REQUEST: &str = "/api/v5/mesh/device/subnet-request";
+const REGION_CHANGE: &str = "/api/v5/mesh/device/region-change";
 const DIRECTORY: &str = "/api/v5/mesh/device/directory";
 
 /// Reports on a change come at most this often.
@@ -118,11 +119,12 @@ pub struct DeviceFile {
 }
 
 /// The features this device lists: the kernel's, plus
-/// `mesh_region_probe` when regions are on.
+/// `mesh_region_probe` and `mesh_region_request_state` when regions are on.
 pub fn device_features(regions: bool) -> Vec<&'static str> {
     let mut features = FEATURES.to_vec();
     if regions {
         features.push(REGION_PROBE_FEATURE);
+        features.push(REGION_REQUEST_FEATURE);
     }
     features
 }
@@ -223,14 +225,43 @@ impl State {
     /// missing.
     fn config_kept(&self, host: &dyn Host, accept_region: bool) -> Result<Config, Exit> {
         match self.read(host, &self.config())? {
-            Some(bytes) => device::parse_config(&bytes, accept_region)
-                .map_err(|rejection| Exit::rejected(EXIT_USAGE, "state", &rejection)),
+            Some(bytes) => {
+                let bytes = if accept_region {
+                    bytes
+                } else {
+                    strip_regions(bytes)
+                };
+                device::parse_config(&bytes, accept_region)
+                    .map_err(|rejection| Exit::rejected(EXIT_USAGE, "state", &rejection))
+            }
             None => Ok(Config {
                 networks: Vec::new(),
                 region: None,
             }),
         }
     }
+}
+
+/// With regions off, a stored `region` and the networks' `region_request`
+/// are ignored (logged once as `region_ignored`), not a failure.
+fn strip_regions(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
+        return bytes;
+    };
+    let mut stripped = false;
+    if let Some(data) = value.get_mut("data").and_then(Value::as_object_mut) {
+        stripped |= data.remove("region").is_some();
+        if let Some(networks) = data.get_mut("networks").and_then(Value::as_array_mut) {
+            for network in networks.iter_mut().filter_map(Value::as_object_mut) {
+                stripped |= network.remove("region_request").is_some();
+            }
+        }
+    }
+    if !stripped {
+        return bytes;
+    }
+    log("region_ignored", json!({}));
+    serde_json::to_vec(&value).unwrap_or(bytes)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, Exit> {
@@ -363,6 +394,24 @@ pub fn managed_networks(body: &Value) -> Result<Vec<ManagedNetwork>, String> {
     Ok(out)
 }
 
+/// The kernel's check of a `region` object, plus the device's own rule: a
+/// device never runs a probe responder (D.9.3 gives it to border nodes
+/// only), so a `responder` refuses the whole object.
+pub fn device_region_section(
+    value: &Value,
+    tags: &[&str],
+) -> Result<Option<RegionSection>, Rejection> {
+    let section = RegionSection::from_value(value, tags)
+        .map_err(|invalid| Rejection::new(invalid.field, invalid.rule))?;
+    if section.as_ref().is_some_and(|s| s.responder.is_some()) {
+        return Err(Rejection::new(
+            "region.responder",
+            "not accepted on a device",
+        ));
+    }
+    Ok(section)
+}
+
 /// Runs `config` on `mesh`: a `region` the kernel refuses stops everything
 /// before any network is applied; the region is handed over after the
 /// networks, as the management API does.
@@ -376,8 +425,17 @@ async fn apply(mesh: &ManagedMesh, config: &Config) -> Result<(), String> {
                 .map(|network| format!("{}{}", device::TAG_PREFIX, network.id))
                 .collect();
             let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
-            RegionSection::from_value(region, &tags)
-                .map_err(|invalid| format!("region: {} {}", invalid.field, invalid.rule))?
+            let mut section = device_region_section(region, &tags)
+                .map_err(|rejection| format!("region: {rejection}"))?;
+            if let Some(section) = &mut section {
+                // A pending request on the current region holds back the
+                // suggestion, as `PUT /v1/mesh` does.
+                section.request_pending = section
+                    .current
+                    .as_deref()
+                    .is_some_and(|current| device::request_pending(config, current));
+            }
+            section
         }
         None => None,
     };
@@ -411,50 +469,79 @@ fn measured_latencies(measured: BTreeMap<String, f64>) -> BTreeMap<String, f64> 
     kept.into_iter().collect()
 }
 
-/// Measures the regions of the panel's directory once (`enroll --regions`
-/// without `--latency`). The one-time credential only reads here; it is
-/// not consumed.
-fn measure_regions(client: &Client, credential: &str) -> Result<BTreeMap<String, f64>, Exit> {
-    let runtime = runtime()?;
-    let response = runtime
-        .block_on(client.request("GET", DIRECTORY, Some(credential), None))
-        .map_err(|error| Exit::new(EXIT_UNREACHABLE, "directory", error.to_string()))?;
-    match response.status {
+/// Longest time the measurement of an enrolment may take.
+const MEASURE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Why a directory answer gives no directory.
+#[derive(Debug, PartialEq, Eq)]
+enum DirectoryFailure {
+    /// 401 or 409: the credential is refused.
+    Credential(u16),
+    /// Anything else: enrolment goes on without latencies; the `kind` is
+    /// logged.
+    Unavailable(String),
+}
+
+/// The directory in an answer, or why there is none.
+fn directory_outcome(status: u16, body: &[u8]) -> Result<Directory, DirectoryFailure> {
+    let unavailable = |kind: &str| DirectoryFailure::Unavailable(kind.to_owned());
+    match status {
         200 => {}
-        404 => {
-            log("directory_unavailable", json!({ "status": 404 }));
-            return Ok(BTreeMap::new());
-        }
-        401 | 409 => {
-            return Err(Exit::new(
-                EXIT_TOKEN,
-                "credential_refused",
-                format!("Control answered {}", response.status),
-            ))
-        }
-        status => {
-            return Err(Exit::new(
-                EXIT_UNREACHABLE,
-                "directory",
-                format!("Control answered {status}"),
-            ))
-        }
+        401 | 409 => return Err(DirectoryFailure::Credential(status)),
+        status => return Err(DirectoryFailure::Unavailable(status.to_string())),
     }
-    let invalid = |detail: &str| Exit::new(EXIT_UNREACHABLE, "invalid_directory", detail);
-    if response.body.len() > device::MAX_ANSWER {
-        return Err(invalid("answer: larger than 1 MiB"));
+    if body.len() > device::MAX_ANSWER {
+        return Err(unavailable("invalid_directory"));
     }
     let answer: Value =
-        serde_json::from_slice(&response.body).map_err(|_| invalid("answer: is not JSON"))?;
+        serde_json::from_slice(body).map_err(|_| unavailable("invalid_directory"))?;
     let data = match &answer {
         Value::Object(top) if top.len() == 1 => top.get("data"),
         _ => None,
     }
-    .ok_or_else(|| invalid("answer: must be {\"data\": …}"))?;
-    let directory = Directory::from_value(data)
-        .map_err(|error| invalid(&format!("{}: {}", error.field, error.rule)))?;
-    let result = runtime.block_on(outbound_mesh::region::round::measure(&directory));
-    Ok(measured_latencies(result.latencies()))
+    .ok_or_else(|| unavailable("invalid_directory"))?;
+    Directory::from_value(data).map_err(|_| unavailable("invalid_directory"))
+}
+
+/// Measures the regions of the panel's directory once (`enroll --regions`
+/// without `--latency`). The one-time credential only reads here; it is
+/// not consumed. Only a refused credential fails: any other problem
+/// (status, transport, directory, time limit) is logged as
+/// `directory_unavailable` and enrolment goes on without latencies.
+fn measure_regions(client: &Client, credential: &str) -> Result<BTreeMap<String, f64>, Exit> {
+    let runtime = runtime()?;
+    let unavailable = |kind: &str| {
+        log("directory_unavailable", json!({ "kind": kind }));
+        Ok(BTreeMap::new())
+    };
+    let response = match runtime.block_on(client.request("GET", DIRECTORY, Some(credential), None))
+    {
+        Ok(response) => response,
+        Err(_) => return unavailable("transport"),
+    };
+    let directory = match directory_outcome(response.status, &response.body) {
+        Ok(directory) => directory,
+        Err(DirectoryFailure::Credential(status)) => {
+            return Err(Exit::new(
+                EXIT_TOKEN,
+                "credential_refused",
+                format!("Control answered {status}"),
+            ))
+        }
+        Err(DirectoryFailure::Unavailable(kind)) => return unavailable(&kind),
+    };
+    log(
+        "measuring_regions",
+        json!({ "regions": directory.regions.len() }),
+    );
+    let measured = runtime.block_on(tokio::time::timeout(
+        MEASURE_LIMIT,
+        outbound_mesh::region::round::measure(&directory),
+    ));
+    match measured {
+        Ok(result) => Ok(measured_latencies(result.latencies())),
+        Err(_) => unavailable("timeout"),
+    }
 }
 
 /// Options of `enroll`.
@@ -540,6 +627,25 @@ pub fn enroll(options: &EnrollOptions<'_>) -> Result<Value, Exit> {
     }
     let enrolled = device::parse_enrolled(&response.body, file.regions)
         .map_err(|rejection| Exit::rejected(EXIT_UNREACHABLE, "invalid_answer", &rejection))?;
+    let mut enrolled = enrolled;
+    // The credential is consumed now: a region the kernel would refuse is
+    // dropped (the device then runs without it) rather than failing.
+    if let Some(region) = &enrolled.config.region {
+        let tags: Vec<String> = enrolled
+            .config
+            .networks
+            .iter()
+            .map(|network| format!("{}{}", device::TAG_PREFIX, network.id))
+            .collect();
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        if let Err(rejection) = device_region_section(region, &tags) {
+            log(
+                "region_rejected",
+                json!({ "field": rejection.field, "rule": rejection.rule }),
+            );
+            enrolled.config.region = None;
+        }
+    }
     file.device_id = Some(enrolled.device_id);
     state.write_device_file(&host, &file)?;
     state.write(&host, &state.token(), enrolled.device_token.as_bytes())?;
@@ -591,6 +697,89 @@ pub fn subnet_request(state_dir: &Path, cidrs: &[String]) -> Result<Value, Exit>
             format!("Control answered {status}"),
         )),
     }
+}
+
+/// `region-request`: asks Control to move this device to `region`, or
+/// withdraws its request (`withdraw`). Needs regions on.
+pub fn region_request(
+    state_dir: &Path,
+    region: Option<&str>,
+    reason: Option<&str>,
+    withdraw: bool,
+) -> Result<Value, Exit> {
+    let host = RealHost::default();
+    let body = device::region_request(region, reason, withdraw)
+        .map_err(|rejection| Exit::rejected(EXIT_USAGE, "usage", &rejection))?;
+    let state = State::new(state_dir);
+    let file = state
+        .device_file(&host)?
+        .ok_or_else(|| Exit::new(EXIT_TOKEN, "not_enrolled", "the device is not enrolled"))?;
+    let token = state
+        .device_token(&host)?
+        .ok_or_else(|| Exit::new(EXIT_TOKEN, "token_missing", "the device has no valid token"))?;
+    if !file.regions {
+        return Err(Exit::new(
+            EXIT_USAGE,
+            "regions_off",
+            "enroll with --regions first",
+        ));
+    }
+    let client = client(&file)?;
+    let (method, payload, expected) = match &body {
+        Some(body) => (
+            "POST",
+            Some(serde_json::to_vec(body).unwrap_or_default()),
+            201,
+        ),
+        None => ("DELETE", None, 204),
+    };
+    let response = runtime()?
+        .block_on(client.request(method, REGION_CHANGE, Some(&token), payload.as_deref()))
+        .map_err(|error| Exit::new(EXIT_UNREACHABLE, "unreachable", error.to_string()))?;
+    if response.status == expected {
+        let mut answer = json!({ "ok": true });
+        if body.is_some() {
+            if let Some(id) = request_id(&response.body) {
+                answer["id"] = id;
+            }
+        }
+        return Ok(answer);
+    }
+    match response.status {
+        401 => Err(Exit::new(
+            EXIT_TOKEN,
+            "token_refused",
+            "Control answered 401",
+        )),
+        400 | 404 | 409 | 413 if body.is_some() => Err(refused(&response)),
+        404 | 409 if body.is_none() => Err(refused(&response)),
+        status => Err(Exit::new(
+            EXIT_UNREACHABLE,
+            "unexpected_answer",
+            format!("Control answered {status}"),
+        )),
+    }
+}
+
+fn refused(response: &Response) -> Exit {
+    Exit::new(
+        EXIT_REFUSED,
+        "refused",
+        refusal_code(&response.body).unwrap_or_else(|| format!("http_{}", response.status)),
+    )
+}
+
+/// The request id of a created region change: a string or a number at `id`
+/// or `data.id`; anything else gives none.
+fn request_id(body: &[u8]) -> Option<Value> {
+    if body.len() > device::MAX_ANSWER {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let id = value
+        .get("id")
+        .or_else(|| value.get("data").and_then(|data| data.get("id")))?;
+    (id.is_string() || id.is_number()).then(|| id.clone())
 }
 
 /// `device-status`: the service's snapshot through the local socket.
@@ -1018,9 +1207,91 @@ mod tests {
     fn regions_add_the_probe_feature() {
         assert_eq!(device_features(false), FEATURES);
         let on = device_features(true);
-        assert_eq!(on.len(), FEATURES.len() + 1);
-        assert_eq!(on.last(), Some(&REGION_PROBE_FEATURE));
+        assert_eq!(on.len(), FEATURES.len() + 2);
+        assert_eq!(on[FEATURES.len()], REGION_PROBE_FEATURE);
+        assert_eq!(on[FEATURES.len() + 1], REGION_REQUEST_FEATURE);
         assert_eq!(on[..FEATURES.len()], *FEATURES);
+    }
+
+    fn directory_body() -> Vec<u8> {
+        br#"{"data":{"version":1,"regions":[]}}"#.to_vec()
+    }
+
+    #[test]
+    fn directory_answers_map_to_directories_or_degrade() {
+        assert!(directory_outcome(200, &directory_body()).is_ok());
+        let degraded = |status, body: &[u8]| {
+            matches!(
+                directory_outcome(status, body),
+                Err(DirectoryFailure::Unavailable(_))
+            )
+        };
+        assert!(degraded(200, br#"{"data":{"version":9}}"#));
+        assert!(degraded(404, b""));
+        assert!(degraded(500, b""));
+        assert!(degraded(200, b"not json"));
+        assert!(degraded(
+            200,
+            br#"{"data":{"version":1,"regions":[]},"extra":1}"#
+        ));
+        let mut large = directory_body();
+        large.resize(device::MAX_ANSWER + 1, b' ');
+        assert!(degraded(200, &large));
+        for status in [401, 409] {
+            assert!(matches!(
+                directory_outcome(status, b""),
+                Err(DirectoryFailure::Credential(s)) if s == status
+            ));
+        }
+        assert_eq!(
+            directory_outcome(404, b"").err(),
+            Some(DirectoryFailure::Unavailable("404".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_device_refuses_a_responder() {
+        let tags = ["mesh-eu"];
+        let plain = json!({ "current": "eu", "basis": "admin", "responder": null });
+        assert!(device_region_section(&plain, &tags).unwrap().is_some());
+        let absent = json!({ "current": "eu", "basis": "admin" });
+        assert!(device_region_section(&absent, &tags).is_ok());
+        let border = json!({ "current": "eu", "basis": "admin",
+            "responder": { "listen": ["0.0.0.0:11013"] } });
+        let rejection = device_region_section(&border, &tags).unwrap_err();
+        assert_eq!(rejection.field, "region.responder");
+        assert_eq!(rejection.rule, "not accepted on a device");
+        let unknown = json!({ "current": "us", "basis": "admin" });
+        assert_eq!(
+            device_region_section(&unknown, &tags).unwrap_err().field,
+            "region.current"
+        );
+    }
+
+    #[test]
+    fn a_stored_region_is_ignored_with_regions_off() {
+        let stored = serde_json::to_vec(&json!({ "data": {
+            "region": { "current": null, "basis": null },
+            "networks": [{ "id": "cn", "region_request": null, "name": "mesh-cn" }]
+        }}))
+        .unwrap();
+        let stripped: Value = serde_json::from_slice(&strip_regions(stored)).unwrap();
+        assert!(stripped["data"].get("region").is_none());
+        assert!(stripped["data"]["networks"][0]
+            .get("region_request")
+            .is_none());
+        assert_eq!(stripped["data"]["networks"][0]["id"], "cn");
+        let plain = br#"{"data":{"networks":[]}}"#.to_vec();
+        assert_eq!(strip_regions(plain.clone()), plain);
+    }
+
+    #[test]
+    fn a_created_region_change_gives_its_id_when_plain() {
+        assert_eq!(request_id(br#"{"id":"r1"}"#), Some(json!("r1")));
+        assert_eq!(request_id(br#"{"data":{"id":7}}"#), Some(json!(7)));
+        assert_eq!(request_id(br#"{"id":{"a":1}}"#), None);
+        assert_eq!(request_id(b"not json"), None);
+        assert_eq!(request_id(b""), None);
     }
 
     #[test]

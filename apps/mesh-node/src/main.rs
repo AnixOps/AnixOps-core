@@ -28,6 +28,8 @@ const USAGE: &str = "usage:
   anixops-mesh device   --state-dir DIR
   anixops-mesh device-status --state-dir DIR
   anixops-mesh subnet-request --state-dir DIR [--cidr CIDR]...
+  anixops-mesh region-request --state-dir DIR --region CODE [--reason TEXT]
+  anixops-mesh region-request --state-dir DIR --withdraw
   anixops-mesh capabilities
   anixops-mesh version";
 
@@ -61,6 +63,10 @@ struct Options {
     regions: bool,
     /// `subnet-request`: the networks asked for.
     cidrs: Vec<String>,
+    /// `region-request`: the region asked for, the reason, and withdrawing.
+    region: Option<String>,
+    reason: Option<String>,
+    withdraw: bool,
 }
 
 fn fail(kind: &str, detail: &str) -> ExitCode {
@@ -97,6 +103,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
         ca_file: None,
         regions: false,
         cidrs: Vec::new(),
+        region: None,
+        reason: None,
+        withdraw: false,
     };
     let mut index = 0;
     while index < args.len() {
@@ -131,6 +140,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--ca-file" => options.ca_file = Some(PathBuf::from(take(args, &mut index, arg)?)),
             "--regions" => options.regions = true,
             "--cidr" => options.cidrs.push(take(args, &mut index, arg)?),
+            "--region" => options.region = Some(take(args, &mut index, arg)?),
+            "--reason" => options.reason = Some(take(args, &mut index, arg)?),
+            "--withdraw" => options.withdraw = true,
             "--" => {
                 options.manual = Some(args[index..].to_vec());
                 break;
@@ -186,7 +198,7 @@ fn run_node(options: &Options) -> Result<ExitCode, ExitCode> {
 }
 
 /// The device without the Agent: `enroll`, `device`, `device-status`,
-/// `subnet-request`. Errors are one JSON line on standard error with the
+/// `subnet-request`, `region-request`. Errors are one JSON line on standard error with the
 /// exit code of `docs/deploy/mesh-device.md`.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run_device(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
@@ -217,6 +229,13 @@ fn run_device(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
         }
         "device" => device_run::device_service(&state_dir).map(|()| None),
         "device-status" => device_run::device_status(&state_dir).map(Some),
+        "region-request" => device_run::region_request(
+            &state_dir,
+            options.region.as_deref(),
+            options.reason.as_deref(),
+            options.withdraw,
+        )
+        .map(Some),
         _ => device_run::subnet_request(&state_dir, &options.cidrs).map(Some),
     };
     match result {
@@ -364,7 +383,9 @@ fn run(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
         }
         "run" => run_node(options),
         "restore-host" => restore_host(),
-        "enroll" | "device" | "device-status" | "subnet-request" => run_device(command, options),
+        "enroll" | "device" | "device-status" | "subnet-request" | "region-request" => {
+            run_device(command, options)
+        }
         "detect" => {
             if !platform_supported() {
                 return Err(fail(
