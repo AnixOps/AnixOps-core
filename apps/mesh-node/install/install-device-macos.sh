@@ -207,6 +207,8 @@ cat >"$work/daemon.plist" <<EOF
   </dict>
   <key>Umask</key>
   <integer>63</integer>
+  <key>ExitTimeOut</key>
+  <integer>60</integer>
   <key>ThrottleInterval</key>
   <integer>30</integer>
   <key>StandardErrorPath</key>
