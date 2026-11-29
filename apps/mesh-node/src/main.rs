@@ -236,6 +236,9 @@ fn run_device(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
     } else {
         None
     };
+    // `enter` must run before any thread or runtime is started: the
+    // capability calls act on the calling thread only, and it refuses to
+    // switch when another thread exists.
     #[cfg(target_os = "linux")]
     if let Some(device_command) = mesh_node::privdrop::Command::parse(command) {
         mesh_node::privdrop::enter(device_command, &state_dir).map_err(report_exit)?;

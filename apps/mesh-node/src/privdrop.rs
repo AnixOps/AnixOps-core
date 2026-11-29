@@ -284,6 +284,16 @@ fn clear_ambient() -> Result<(), Exit> {
 /// (`device` only); `setgroups(0)`, `setgid`, `setuid`; set the
 /// capabilities to exactly `kept`; no new privileges; check the result.
 fn switch(uid: u32, kept: u64) -> Result<(), Exit> {
+    // The calls below act on the calling thread only: with another thread
+    // alive, it would keep root's bounding set and lack no_new_privs.
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|error| failure("thread check", format!("/proc/self/status: {error}")))?;
+    if thread_count(&status) != Some(1) {
+        return Err(failure(
+            "thread check",
+            "the process is not single-threaded; the identity switch must run first",
+        ));
+    }
     let gid = primary_group(uid).ok_or_else(|| Exit {
         code: EXIT_USAGE,
         kind: "state",
@@ -365,6 +375,14 @@ fn verify(uid: u32, gid: u32, kept: u64) -> Result<(), Exit> {
         return Err(wrong("no_new_privs is not set"));
     }
     Ok(())
+}
+
+/// The `Threads:` value of a `/proc/<pid>/status` text.
+fn thread_count(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|value| value.trim().parse().ok())
 }
 
 /// Called after the command line is read and before the state directory
@@ -466,6 +484,15 @@ mod tests {
         }
         // CAP_NET_BIND_SERVICE (10) is not among them.
         assert_eq!(Command::Device.kept() & (1 << 10), 0);
+    }
+
+    #[test]
+    fn the_thread_count_is_read_from_the_status_text() {
+        assert_eq!(thread_count("Name:\tx\nThreads:\t1\nSigQ:\t0/1\n"), Some(1));
+        assert_eq!(thread_count("Threads:\t12\n"), Some(12));
+        assert_eq!(thread_count("Name:\tx\n"), None);
+        assert_eq!(thread_count("Threads:\tmany\n"), None);
+        assert_eq!(thread_count(""), None);
     }
 
     #[test]
