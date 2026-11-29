@@ -484,9 +484,27 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
         listen_ports.sort_unstable();
         listen_ports.dedup();
         let mut settings = settings;
-        let host = start_host(&settings, device.name(), &listen_ports);
+        let mut report = HostReport::default();
+        let recovery = recover_host_once(&mut report);
+        let host = start_host(
+            &settings,
+            &recovery,
+            device.name(),
+            &listen_ports,
+            &mut report,
+        );
+        report.print();
         if forwards(&settings) {
-            withdraw_uncarried(&mut settings, &host.carried);
+            let withdrawn = withdraw_uncarried(&mut settings, &host.carried);
+            if !withdrawn.is_empty() {
+                warn(
+                    "advertise_withdrawn",
+                    &format!(
+                        "not advertised, this machine does not carry them: {}",
+                        join_subnets(&withdrawn)
+                    ),
+                );
+            }
         }
         // Kept until the node stops, then undone before it reports so.
         let mut forwarding = host.forwarder;
@@ -541,7 +559,7 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
 }
 
 /// The host side of carrying advertised subnets, held while the node runs.
-trait HostForwarder {
+pub(crate) trait HostForwarder: Send {
     /// Replaces the mesh sources translated towards the advertised subnets.
     fn set_sources(&mut self, sources: &[IpNet]) -> io::Result<()>;
 
@@ -561,9 +579,93 @@ impl HostForwarder for crate::forward_macos::HostForwarding {
 
 /// What the host side gave the node: the guard to hold, and the advertised
 /// subnets the machine actually carries. The others are not advertised.
-struct HostSide {
-    forwarder: Option<Box<dyn HostForwarder>>,
-    carried: Vec<IpNet>,
+pub(crate) struct HostSide {
+    pub(crate) forwarder: Option<Box<dyn HostForwarder>>,
+    pub(crate) carried: Vec<IpNet>,
+}
+
+/// What the host side found: `run` prints it, a managed network turns it
+/// into alerts and log lines.
+#[derive(Debug, Default)]
+pub(crate) struct HostReport {
+    /// `ip_forwarding` (`on`, `off` or `not_needed`) and its detail.
+    pub(crate) forwarding: (&'static str, Option<String>),
+    /// Warnings as (kind, detail), in the order they came.
+    pub(crate) warnings: Vec<(&'static str, String)>,
+    /// Another process holds the host changes (Windows): none were made.
+    /// Read by the managed networks of macOS and Windows.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub(crate) lock_held: bool,
+}
+
+impl HostReport {
+    fn forwarding(&mut self, state: &'static str, detail: Option<&str>) {
+        self.forwarding = (state, detail.map(str::to_owned));
+    }
+
+    fn warn(&mut self, kind: &'static str, detail: &str) {
+        self.warnings.push((kind, detail.to_owned()));
+    }
+
+    /// `run`'s output: the warnings on standard error, then the
+    /// `ip_forwarding` line.
+    fn print(&self) {
+        for (kind, detail) in &self.warnings {
+            warn(kind, detail);
+        }
+        forwarding_line(self.forwarding.0, self.forwarding.1.as_deref());
+    }
+}
+
+/// How putting back what an earlier run left went. Only Windows refuses:
+/// macOS reports a failure as a warning and goes on, Linux changes nothing.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum Recovery {
+    Done,
+    /// Another process holds the host changes; the detail says so.
+    Busy(String),
+    /// Recovery failed; no host change may be made.
+    Failed(String),
+}
+
+/// Puts back what an earlier run left, once per process and before any
+/// host change: a second recovery would undo the changes of the networks
+/// already running (Windows refuses it). Only a recovery that went through
+/// is kept; one that was refused (another process held the host lock) or
+/// failed is tried again on the next call: no host change was made after
+/// it, so no guard is held. Callers are one at a
+/// time (`run`, or the managed networks under their apply lock).
+pub(crate) fn recover_host_once(report: &mut HostReport) -> Recovery {
+    static RECOVERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut recovered = RECOVERED.lock().unwrap_or_else(|e| e.into_inner());
+    if *recovered {
+        return Recovery::Done;
+    }
+    let outcome = recover_host(report);
+    *recovered = matches!(outcome, Recovery::Done);
+    outcome
+}
+
+/// Linux: the node changes nothing on the host yet (see [`start_host`]).
+#[cfg(target_os = "linux")]
+fn recover_host(_report: &mut HostReport) -> Recovery {
+    Recovery::Done
+}
+
+/// Windows: `recover_mesh_host`. Busy when another process (normally the
+/// client or another node) holds the host lock.
+#[cfg(windows)]
+fn recover_host(_report: &mut HostReport) -> Recovery {
+    match platform_windows::mesh_host::recover_mesh_host() {
+        Ok(_) => Recovery::Done,
+        Err(error) if error.kind() == io::ErrorKind::ResourceBusy => Recovery::Busy(
+            "another process (normally the client or another node) holds the host lock; what an earlier run left was not cleaned".to_owned(),
+        ),
+        Err(error) => Recovery::Failed(format!(
+            "what an earlier run left could not be put back: {error}"
+        )),
+    }
 }
 
 impl HostSide {
@@ -577,54 +679,56 @@ impl HostSide {
 
 /// Whether this node carries traffic to its advertised subnets: a full
 /// node with subnets to advertise (requirement R10).
-fn forwards(settings: &MeshSettings) -> bool {
+pub(crate) fn forwards(settings: &MeshSettings) -> bool {
     settings.role == outbound_mesh::Role::Full && !settings.carried_subnets().is_empty()
 }
 
 /// Keeps only the advertised subnets the machine carries, host group
-/// ranges included: a subnet it does not carry would draw traffic that is
-/// dropped, or forwarded by the host outside our rules. A gateway that
-/// cannot carry its group's range acts as no gateway for it, so that the
-/// standby gateway takes over.
-fn withdraw_uncarried(settings: &mut MeshSettings, carried: &[IpNet]) {
-    // Spec §15.7 rule 3 wants no address translation between a group and
-    // the mesh; these hosts translate what they forward (see
-    // `docs/manual-intervention.md`).
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        if !settings.gateway_groups().is_empty() {
-            warn(
-                "forwarding",
-                "this host translates the source of the traffic it forwards for host groups; run host group gateways on Linux",
-            );
-        }
-    }
+/// ranges included, and returns the others: a subnet it does not carry
+/// would draw traffic that is dropped, or forwarded by the host outside our
+/// rules. A gateway that cannot carry its group's range acts as no gateway
+/// for it ([`MeshSettings::withheld_groups`]), so that the standby gateway
+/// takes over.
+pub(crate) fn withdraw_uncarried(settings: &mut MeshSettings, carried: &[IpNet]) -> Vec<IpNet> {
     let groups: Vec<IpNet> = settings
         .gateway_groups()
         .into_iter()
         .map(|(group, _)| group.cidr)
         .filter(|cidr| !carried.contains(cidr))
         .collect();
-    let withdrawn: Vec<String> = settings
+    let withdrawn: Vec<IpNet> = settings
         .plain_advertised()
-        .iter()
+        .into_iter()
         .filter(|subnet| !carried.contains(subnet))
-        .chain(&groups)
-        .map(IpNet::to_string)
+        .chain(groups.iter().copied())
         .collect();
-    if !withdrawn.is_empty() {
-        warn(
-            "advertise_withdrawn",
-            &format!(
-                "not advertised, this machine does not carry them: {}",
-                withdrawn.join(", ")
-            ),
-        );
-    }
     settings
         .advertise_subnets
         .retain(|subnet| carried.contains(subnet));
     settings.withheld_groups = groups;
+    withdrawn
+}
+
+/// Spec §15.7 rule 3 wants no address translation between a host group
+/// and the mesh; macOS and Windows translate what they forward (see
+/// `docs/manual-intervention.md`).
+#[cfg(any(target_os = "macos", windows))]
+fn warn_translated_groups(settings: &MeshSettings, report: &mut HostReport) {
+    if !settings.gateway_groups().is_empty() {
+        report.warn(
+            "forwarding",
+            "this host translates the source of the traffic it forwards for host groups; run host group gateways on Linux",
+        );
+    }
+}
+
+/// Subnets as `a, b, c`.
+pub(crate) fn join_subnets(subnets: &[IpNet]) -> String {
+    subnets
+        .iter()
+        .map(IpNet::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The ranges of the host groups this node is a gateway or standby gateway
@@ -733,37 +837,52 @@ fn host_interfaces(interface: &str) -> io::Result<HostInterfaces> {
     Ok(HostInterfaces { lan, others })
 }
 
-/// macOS: puts back what an earlier run left, then switches IPv4
-/// forwarding on and translates mesh traffic to the advertised IPv4 subnets
-/// (`forward_macos`). IPv6 subnets are not advertised: IPv6 forwarding
-/// stays off. A failure is reported and the node runs on without
-/// advertising subnets.
+/// macOS: puts back what an earlier run left (`forward_macos::recover`).
+/// Warnings only: a failure here does not stop the host changes.
 #[cfg(target_os = "macos")]
-fn start_host(settings: &MeshSettings, interface: &str, _listen_ports: &[u16]) -> HostSide {
-    use crate::forward_macos::{self as forward, HostForwarding, MacSystem};
+fn recover_host(report: &mut HostReport) -> Recovery {
+    use crate::forward_macos::{self as forward, MacSystem};
 
-    let dir = Path::new(forward::STATE_DIR);
-    match forward::recover(&MacSystem, dir) {
+    match forward::recover(&MacSystem, Path::new(forward::STATE_DIR)) {
         Ok(warnings) => {
             for warning in warnings {
-                warn("forwarding", &warning);
+                report.warn("forwarding", &warning);
             }
         }
-        Err(error) => warn(
+        Err(error) => report.warn(
             "forwarding",
             &format!("what an earlier run left could not be checked: {error}"),
         ),
     }
+    Recovery::Done
+}
+
+/// macOS: switches IPv4 forwarding on and translates mesh traffic to the
+/// advertised IPv4 subnets (`forward_macos`). IPv6 subnets are not
+/// advertised: IPv6 forwarding stays off. A failure is reported and the
+/// node runs on without advertising subnets.
+#[cfg(target_os = "macos")]
+pub(crate) fn start_host(
+    settings: &MeshSettings,
+    _recovery: &Recovery,
+    interface: &str,
+    _listen_ports: &[u16],
+    report: &mut HostReport,
+) -> HostSide {
+    use crate::forward_macos::{self as forward, HostForwarding, MacSystem};
+
+    let dir = Path::new(forward::STATE_DIR);
     if !forwards(settings) {
-        forwarding_line("not_needed", None);
+        report.forwarding("not_needed", None);
         return HostSide::none();
     }
+    warn_translated_groups(settings, report);
     let (v4, v6): (Vec<IpNet>, Vec<IpNet>) = settings
         .carried_subnets()
         .iter()
         .partition(|subnet| subnet.is_ipv4());
     if !v6.is_empty() {
-        warn(
+        report.warn(
             "ipv6_forwarding_off",
             "IPv6 forwarding stays off, since it stops the system from accepting router advertisements",
         );
@@ -774,23 +893,23 @@ fn start_host(settings: &MeshSettings, interface: &str, _listen_ports: &[u16]) -
     } = match host_interfaces(interface) {
         Ok(found) => found,
         Err(error) => {
-            forwarding_line("off", Some(&error.to_string()));
+            report.forwarding("off", Some(&error.to_string()));
             return HostSide::none();
         }
     };
     let lan = host_routes::lan_interfaces(&interfaces, &v4, interface);
     for warning in host_routes::missing_interfaces(&lan, &v4) {
-        warn("forwarding", &warning);
+        report.warn("forwarding", &warning);
     }
     if lan.is_empty() {
-        forwarding_line(
+        report.forwarding(
             "off",
             Some("no interface of this machine is on the advertised subnets"),
         );
         return HostSide::none();
     }
     if !others.is_empty() {
-        warn(
+        report.warn(
             "forwarding",
             &format!(
                 "forwarding is system-wide on macOS: traffic can also pass between the LAN and {}",
@@ -807,16 +926,16 @@ fn start_host(settings: &MeshSettings, interface: &str, _listen_ports: &[u16]) -
     ) {
         Ok((forwarding, warnings)) => {
             for warning in warnings {
-                warn("forwarding", &warning);
+                report.warn("forwarding", &warning);
             }
-            forwarding_line("on", None);
+            report.forwarding("on", None);
             HostSide {
                 forwarder: Some(Box::new(forwarding)),
                 carried: carried(&lan),
             }
         }
         Err(error) => {
-            forwarding_line("off", Some(&error.to_string()));
+            report.forwarding("off", Some(&error.to_string()));
             HostSide::none()
         }
     }
@@ -835,7 +954,7 @@ impl HostForwarder for crate::forward_windows::HostChanges {
     }
 }
 
-/// Windows: puts back what an earlier run left, allows inbound traffic to a
+/// Windows: after [`recover_host`], allows inbound traffic to a
 /// listening full node, and for a full node with subnets to advertise
 /// switches forwarding on and translates the virtual subnet
 /// (`forward_windows`). One process per host makes these changes: when the
@@ -843,38 +962,46 @@ impl HostForwarder for crate::forward_windows::HostChanges {
 /// them, advertising no subnets. Any other failure is reported and the node
 /// runs on.
 #[cfg(windows)]
-fn start_host(settings: &MeshSettings, interface: &str, listen_ports: &[u16]) -> HostSide {
-    use platform_windows::mesh_host;
-
-    if let Err(error) = mesh_host::recover_mesh_host() {
-        let detail = if error.kind() == io::ErrorKind::ResourceBusy {
-            "another process (normally the client or another node) holds the host lock; what an earlier run left was not cleaned".to_owned()
-        } else {
-            format!("what an earlier run left could not be put back: {error}")
-        };
-        warn("host_changes", &detail);
+pub(crate) fn start_host(
+    settings: &MeshSettings,
+    recovery: &Recovery,
+    interface: &str,
+    listen_ports: &[u16],
+    report: &mut HostReport,
+) -> HostSide {
+    let refused = match recovery {
+        Recovery::Done => None,
+        Recovery::Busy(detail) => {
+            report.lock_held = true;
+            Some(detail.as_str())
+        }
+        Recovery::Failed(detail) => Some(detail.as_str()),
+    };
+    if let Some(detail) = refused {
+        report.warn("host_changes", detail);
         if forwards(settings) {
             // Without recovery, originals recorded now could be values an
             // earlier run set.
-            forwarding_line("off", Some(&detail));
+            report.forwarding("off", Some(detail));
         } else {
-            forwarding_line("not_needed", None);
+            report.forwarding("not_needed", None);
         }
         return HostSide::none();
     }
     let mut host = crate::forward_windows::HostChanges::default();
     if settings.role == outbound_mesh::Role::Full && !listen_ports.is_empty() {
         if let Err(error) = host.allow_inbound(&settings.network_name, listen_ports, interface) {
-            warn("firewall", &error.to_string());
+            report.warn("firewall", &error.to_string());
         }
     }
     if !forwards(settings) {
-        forwarding_line("not_needed", None);
+        report.forwarding("not_needed", None);
         return HostSide {
             forwarder: Some(Box::new(host)),
             carried: Vec::new(),
         };
     }
+    warn_translated_groups(settings, report);
     let ipv6 = settings.address_v6.is_some();
     let wanted: Vec<IpNet> = settings
         .carried_subnets()
@@ -885,7 +1012,7 @@ fn start_host(settings: &MeshSettings, interface: &str, listen_ports: &[u16]) ->
     let lan = match host_interfaces(interface) {
         Ok(found) => host_routes::lan_interfaces(&found.lan, &wanted, interface),
         Err(error) => {
-            forwarding_line("off", Some(&error.to_string()));
+            report.forwarding("off", Some(&error.to_string()));
             return HostSide {
                 forwarder: Some(Box::new(host)),
                 carried: Vec::new(),
@@ -893,10 +1020,10 @@ fn start_host(settings: &MeshSettings, interface: &str, listen_ports: &[u16]) ->
         }
     };
     for warning in host_routes::missing_interfaces(&lan, &wanted) {
-        warn("forwarding", &warning);
+        report.warn("forwarding", &warning);
     }
     if lan.is_empty() {
-        forwarding_line(
+        report.forwarding(
             "off",
             Some("no interface of this machine is on the advertised subnets"),
         );
@@ -915,16 +1042,16 @@ fn start_host(settings: &MeshSettings, interface: &str, listen_ports: &[u16]) ->
     ) {
         Ok(warnings) => {
             for warning in warnings {
-                warn("forwarding", &warning);
+                report.warn("forwarding", &warning);
             }
-            forwarding_line("on", None);
+            report.forwarding("on", None);
             HostSide {
                 forwarder: Some(Box::new(host)),
                 carried,
             }
         }
         Err(error) => {
-            forwarding_line("off", Some(&error.to_string()));
+            report.forwarding("off", Some(&error.to_string()));
             HostSide {
                 forwarder: Some(Box::new(host)),
                 carried: Vec::new(),
@@ -939,15 +1066,21 @@ fn start_host(settings: &MeshSettings, interface: &str, listen_ports: &[u16]) ->
 /// subnet is carried when a LAN interface is on it and its address family
 /// is forwarded; the others are not advertised (requirement R10).
 #[cfg(target_os = "linux")]
-fn start_host(settings: &MeshSettings, interface: &str, _listen_ports: &[u16]) -> HostSide {
+pub(crate) fn start_host(
+    settings: &MeshSettings,
+    _recovery: &Recovery,
+    interface: &str,
+    _listen_ports: &[u16],
+    report: &mut HostReport,
+) -> HostSide {
     if !forwards(settings) {
-        forwarding_line("not_needed", None);
+        report.forwarding("not_needed", None);
         return HostSide::none();
     }
     let interfaces = match host_interfaces(interface) {
         Ok(found) => found,
         Err(error) => {
-            forwarding_line("off", Some(&error.to_string()));
+            report.forwarding("off", Some(&error.to_string()));
             return HostSide::none();
         }
     };
@@ -955,13 +1088,13 @@ fn start_host(settings: &MeshSettings, interface: &str, _listen_ports: &[u16]) -
     let advertised = &settings.carried_subnets();
     let lan = host_routes::lan_interfaces(&interfaces.lan, advertised, interface);
     for warning in host_routes::missing_interfaces(&lan, advertised) {
-        warn("forwarding", &warning);
+        report.warn("forwarding", &warning);
     }
     let ipv4 = sysctl_on("/proc/sys/net/ipv4/ip_forward");
     let ipv6 = sysctl_on("/proc/sys/net/ipv6/conf/all/forwarding");
     let (carried, off) = linux_carried(carried(&lan), ipv4, ipv6);
     for family in &off {
-        warn("forwarding", &format!("the host does not forward {family}"));
+        report.warn("forwarding", &format!("the host does not forward {family}"));
     }
     if carried.is_empty() {
         let detail = if lan.is_empty() {
@@ -969,9 +1102,9 @@ fn start_host(settings: &MeshSettings, interface: &str, _listen_ports: &[u16]) -
         } else {
             format!("the host does not forward {}", off.join(" or "))
         };
-        forwarding_line("off", Some(&detail));
+        report.forwarding("off", Some(&detail));
     } else {
-        forwarding_line("on", Some("the host's own forwarding setting"));
+        report.forwarding("on", Some("the host's own forwarding setting"));
     }
     HostSide {
         forwarder: None,
@@ -1356,9 +1489,18 @@ mod tests {
         assert!(forwards(&settings));
         assert_eq!(settings.carried_subnets().len(), 5);
         // The host carries one LAN and one group range only.
-        withdraw_uncarried(
+        let withdrawn = withdraw_uncarried(
             &mut settings,
             &[net("192.168.10.0/24"), net("10.127.3.0/24")],
+        );
+        // The alert lists the subnets and the group ranges alike.
+        assert_eq!(
+            withdrawn,
+            vec![
+                net("192.168.20.0/24"),
+                net("10.127.1.0/24"),
+                net("10.127.2.0/24")
+            ]
         );
         assert_eq!(settings.advertise_subnets, vec![net("192.168.10.0/24")]);
         assert_eq!(

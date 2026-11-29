@@ -139,7 +139,7 @@ const REMOVAL_WAIT: Duration = Duration::from_secs(10);
 
 /// Waits up to `limit` for the removals of dropped guards. Returns whether
 /// they finished; if not, the waiting thread is left to finish them.
-fn finish_removals(limit: Duration) -> bool {
+pub fn finish_removals(limit: Duration) -> bool {
     let (done, finished) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("mesh-removals-wait".into())

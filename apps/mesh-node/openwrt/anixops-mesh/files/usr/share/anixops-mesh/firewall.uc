@@ -19,6 +19,10 @@
 // of a package to whatever cursor loads it, whatever its save directory, so
 // the committed files are copied under names nothing stages, changed there
 // and written back, and only if the firewall file did not change meanwhile.
+// Left over is the moment between that check and the rename (a few
+// milliseconds, beside the copy's sync): an operator's commit landing
+// exactly then would be lost. Our own runs never overlap: the firewall
+// script holds a lock around each one.
 // The configuration ($STATE_DIR/config.json) is the panel's answer as
 // accepted by the program, which validated it; it holds the network keys
 // and is only read here, never copied.
@@ -33,7 +37,7 @@
 
 'use strict';
 
-import { readfile, writefile, rename, stat, popen } from 'fs';
+import { readfile, writefile, rename, stat, popen, unlink } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
@@ -44,6 +48,14 @@ const NETWORK = '/etc/config/network';
 // The copies' package names: never staged by anything else.
 const FW = 'anixops_mesh_firewall';
 const NET = 'anixops_mesh_network';
+// Present from the moment new rules are written until the firewall has
+// loaded them: a sync that finds nothing to change still reloads then.
+const PENDING = `${RUN_DIR}/firewall-reload-pending`;
+// Present while the firewall is disabled and that has been reported once.
+const DISABLED = `${RUN_DIR}/firewall-disabled`;
+// Each run's copy before it replaces the firewall file: beside /etc/config,
+// not in it, so that no package of that name ever shows.
+const TEMP = '/etc/.anixops-mesh-firewall';
 const ZONE = 'anixmesh';
 const PREFIX = 'anixmesh_';
 // The mesh module's listening port when the panel gives none.
@@ -302,6 +314,62 @@ function same(section, options) {
 	return true;
 }
 
+// The firewall file replaced by CONTENT in one rename, with the mode and
+// owner kept; false (with the reason printed) leaves it as it was. The copy
+// is read back after it reached the disk, so that a full overlay never
+// leaves a cut-off file in its place.
+function replace_firewall(content) {
+	const out = popen(`mktemp ${TEMP}.XXXXXX`, 'r');
+	const temp = trim(out?.read('all') ?? '');
+	out?.close();
+	if (temp == '') {
+		fail(`no temporary file beside ${FIREWALL}`);
+		return false;
+	}
+	let ok = system([ 'cp', '-p', FIREWALL, temp ]) == 0 &&
+		writefile(temp, content) == length(content);
+	if (ok) {
+		system([ 'sync' ]);
+		ok = readfile(temp) == content;
+	}
+	// Set before the rename: a run that stops between the rename and the
+	// reload still leaves the reload to the next one.
+	ok = ok && writefile(PENDING, '') != null && rename(temp, FIREWALL);
+	if (!ok) {
+		unlink(temp);
+		fail(`${FIREWALL} cannot be written (is the overlay full?); left as it was`);
+		return false;
+	}
+	system([ 'sync' ]);
+	return true;
+}
+
+// Loads the firewall file into the firewall. A disabled firewall loads it
+// when it is enabled; that is reported once while it stays disabled.
+function reload() {
+	if (system('/etc/init.d/firewall enabled') != 0) {
+		unlink(PENDING);
+		return 0;
+	}
+	if (system('/etc/init.d/firewall reload >/dev/null 2>&1') != 0)
+		return fail('the firewall did not reload; the next sync tries again');
+	unlink(PENDING);
+	return 0;
+}
+
+// Warns once while the firewall is disabled: no rule, ours or the
+// router's, is in force then.
+function check_enabled() {
+	if (system('/etc/init.d/firewall enabled') == 0) {
+		unlink(DISABLED);
+		return;
+	}
+	if (stat(DISABLED))
+		return;
+	warn('firewall: the firewall (fw4) is disabled; the mesh rules take effect only once it is enabled\n');
+	writefile(DISABLED, '');
+}
+
 // rules: the anixmesh_* rules to keep, or null to leave them as they are.
 // work: { conf, snapshot }: the copies' directory and the firewall file as
 // it was read.
@@ -345,7 +413,7 @@ function apply(uci, work, rules, zone) {
 	}
 
 	if (!changed)
-		return 0;
+		return stat(PENDING) ? reload() : 0;
 	if (!uci.commit(FW))
 		return fail(`the firewall rules cannot be saved: ${uci.error()}`);
 	const updated = readfile(`${work.conf}/${FW}`);
@@ -356,18 +424,10 @@ function apply(uci, work, rules, zone) {
 	// later) brings the rules in step with it.
 	if (readfile(FIREWALL) != work.snapshot)
 		return fail(`${FIREWALL} changed while the rules were updated`);
-	// Beside /etc/config, not in it: no package of that name ever shows.
-	const temp = '/etc/.anixops-mesh-firewall';
-	if (system([ 'cp', '-p', FIREWALL, temp ]) != 0 ||
-	    writefile(temp, updated) == null || !rename(temp, FIREWALL)) {
-		system([ 'rm', '-f', temp ]);
-		return fail(`${FIREWALL} cannot be written`);
-	}
-	// The firewall does not run while an image is built: the rules apply
-	// when it starts.
-	if (system('/etc/init.d/firewall enabled') == 0 &&
-	    system('/etc/init.d/firewall reload >/dev/null 2>&1') != 0)
-		return fail('the firewall did not reload');
+	if (!replace_firewall(updated))
+		return 1;
+	if (reload() != 0)
+		return 1;
 	if (rules != null)
 		print(`firewall rules updated: ${length(keys(rules))} rule(s)\n`);
 	else
@@ -389,6 +449,7 @@ function run(mode, dir) {
 	if (!uci.load(FW))
 		return fail(`${FIREWALL} cannot be read: ${uci.error()}`);
 	if (mode == 'sync') {
+		check_enabled();
 		const rules = desired_rules(uci);
 		return rules == null ? 1 : apply(uci, work, rules, 'ensure');
 	}
@@ -406,8 +467,10 @@ function main(mode) {
 	}
 	if (!stat(FIREWALL))
 		return fail(`${FIREWALL} is missing (the firewall4 package)`);
-	// A directory of this run's own: the watcher and a start can overlap.
+	// Runs are serialised by the caller's lock (the firewall script);
+	// copies a stopped run left behind go first.
 	system([ 'mkdir', '-p', RUN_DIR ]);
+	system(`rm -rf ${TEMP}.* ${RUN_DIR}/uci.*`);
 	const out = popen(`mktemp -d ${RUN_DIR}/uci.XXXXXX`, 'r');
 	const dir = trim(out?.read('all') ?? '');
 	out?.close();
