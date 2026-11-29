@@ -88,11 +88,16 @@ pub fn jitter(max: Duration) -> Duration {
 }
 
 /// The border nodes a round probes, and how many were left out. Invalid
-/// targets (see [`probe_target_ok`]) are dropped; beyond `limit` the rest
+/// targets (those failing `accept`; production passes [`probe_target_ok`])
+/// are dropped; beyond `limit` the rest
 /// are cut deterministically, taking the first border of every region in
 /// directory order, then the second of each, and so on, so every region
 /// keeps a share.
-fn probe_targets(directory: &Directory, limit: usize) -> (Vec<(&str, &Border)>, usize) {
+fn probe_targets(
+    directory: &Directory,
+    limit: usize,
+    accept: fn(&SocketAddr) -> bool,
+) -> (Vec<(&str, &Border)>, usize) {
     let total = directory.borders().count();
     let width = directory
         .regions
@@ -104,7 +109,7 @@ fn probe_targets(directory: &Directory, limit: usize) -> (Vec<(&str, &Border)>, 
     for index in 0..width {
         for region in &directory.regions {
             if let Some(border) = region.borders.get(index) {
-                if targets.len() < limit && probe_target_ok(&border.probe) {
+                if targets.len() < limit && accept(&border.probe) {
                     targets.push((region.code.as_str(), border));
                 }
             }
@@ -119,14 +124,28 @@ fn probe_targets(directory: &Directory, limit: usize) -> (Vec<(&str, &Border)>, 
 /// hand and does not). A region without border nodes is unreachable. At
 /// most [`MAX_PROBE_TARGETS`] border nodes are probed.
 pub async fn measure(directory: &Directory) -> RoundResult {
-    run(directory, MAX_PROBE_TARGETS, None, Timing::SPEC).await
+    run(
+        directory,
+        MAX_PROBE_TARGETS,
+        None,
+        Timing::SPEC,
+        probe_target_ok,
+    )
+    .await
 }
 
 /// Like [`measure`], but stops after `limit`: the border nodes finished by
 /// then give the result (`timed_out` is set) instead of nothing.
 pub async fn measure_within(directory: &Directory, limit: Duration) -> RoundResult {
     let deadline = Instant::now() + limit;
-    run(directory, MAX_PROBE_TARGETS, Some(deadline), Timing::SPEC).await
+    run(
+        directory,
+        MAX_PROBE_TARGETS,
+        Some(deadline),
+        Timing::SPEC,
+        probe_target_ok,
+    )
+    .await
 }
 
 async fn run(
@@ -134,9 +153,10 @@ async fn run(
     max_targets: usize,
     deadline: Option<Instant>,
     timing: Timing,
+    accept: fn(&SocketAddr) -> bool,
 ) -> RoundResult {
     let permits = Arc::new(Semaphore::new(PARALLEL_BORDERS));
-    let (targets, skipped) = probe_targets(directory, max_targets);
+    let (targets, skipped) = probe_targets(directory, max_targets, accept);
     // Dropping the set aborts the probes still running.
     let mut tasks = JoinSet::new();
     for (code, border) in targets {
@@ -307,6 +327,11 @@ mod tests {
         address
     }
 
+    // The test responders listen on loopback, which production rejects.
+    fn loopback_ok(address: &SocketAddr) -> bool {
+        address.ip().is_loopback() && address.port() != 0
+    }
+
     fn public(private: [u8; 32]) -> [u8; 32] {
         PublicKey::from(&StaticSecret::from(private)).to_bytes()
     }
@@ -354,13 +379,26 @@ mod tests {
             ],
             rejected: 0,
         };
-        let result = measure(&directory).await;
+        let result = run(
+            &directory,
+            MAX_PROBE_TARGETS,
+            None,
+            Timing::SPEC,
+            loopback_ok,
+        )
+        .await;
         assert_eq!(result.regions.len(), 1);
         let eu = &result.regions["eu"];
         assert_eq!(eu.border, "near");
         assert!(eu.rtt_ms < 1000.0);
         assert_eq!(result.unreachable, vec!["ap".to_owned(), "na".to_owned()]);
         assert_eq!(result.latencies().len(), 1);
+
+        // Production still rejects loopback targets: near, silent and
+        // impostor are all skipped.
+        let production = measure(&directory).await;
+        assert_eq!(production.skipped, 3);
+        assert!(production.regions.is_empty(), "{production:?}");
     }
 
     fn border_at(name: &str, probe: &str) -> Border {
@@ -395,7 +433,7 @@ mod tests {
             ],
             rejected: 0,
         };
-        let (targets, skipped) = probe_targets(&directory, 4);
+        let (targets, skipped) = probe_targets(&directory, 4, probe_target_ok);
         assert_eq!(skipped, 14);
         let picked: Vec<(&str, &str)> = targets
             .iter()
@@ -407,9 +445,9 @@ mod tests {
             vec![("eu", "b0"), ("ap", "b0"), ("na", "b0"), ("eu", "b1")]
         );
         // Deterministic.
-        let (again, _) = probe_targets(&directory, 4);
+        let (again, _) = probe_targets(&directory, 4, probe_target_ok);
         assert_eq!(again.len(), 4);
-        let (all, none) = probe_targets(&directory, MAX_PROBE_TARGETS);
+        let (all, none) = probe_targets(&directory, MAX_PROBE_TARGETS, probe_target_ok);
         assert_eq!((all.len(), none), (18, 0));
         // A full directory (64 x 16) is cut to the constant.
         let big = Directory {
@@ -419,7 +457,7 @@ mod tests {
                 .collect(),
             rejected: 0,
         };
-        let (targets, skipped) = probe_targets(&big, MAX_PROBE_TARGETS);
+        let (targets, skipped) = probe_targets(&big, MAX_PROBE_TARGETS, probe_target_ok);
         assert_eq!(targets.len(), MAX_PROBE_TARGETS);
         assert_eq!(skipped, 1024 - MAX_PROBE_TARGETS);
     }
@@ -442,7 +480,7 @@ mod tests {
             )],
             rejected: 0,
         };
-        let (targets, skipped) = probe_targets(&directory, MAX_PROBE_TARGETS);
+        let (targets, skipped) = probe_targets(&directory, MAX_PROBE_TARGETS, probe_target_ok);
         assert_eq!(skipped, 5);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].1.name, "ok");
@@ -486,7 +524,7 @@ mod tests {
             rejected: 0,
         };
         let deadline = Some(Instant::now() + Duration::from_secs(1));
-        let result = run(&directory, MAX_PROBE_TARGETS, deadline, timing).await;
+        let result = run(&directory, MAX_PROBE_TARGETS, deadline, timing, loopback_ok).await;
         assert!(result.timed_out);
         assert!(result.regions.contains_key("eu"), "{result:?}");
         assert!(!result.regions.contains_key("ap"), "{result:?}");
@@ -497,7 +535,7 @@ mod tests {
             gap: Duration::from_millis(5),
             answer_timeout: Duration::from_millis(200),
         };
-        let full = run(&directory, MAX_PROBE_TARGETS, None, quick).await;
+        let full = run(&directory, MAX_PROBE_TARGETS, None, quick, loopback_ok).await;
         assert!(!full.timed_out);
         assert!(full.regions.contains_key("eu"));
     }
