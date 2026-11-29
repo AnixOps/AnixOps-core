@@ -130,9 +130,9 @@
 | `advertise_withdrawn` | 告警，不是网络失败：macOS、Windows 上无 Agent 设备的受管完整节点有本机不承载的通告网段（转发未开、没有本机接口在该网段上、macOS 上的 IPv6 网段、该网络上次运行的主机改动仍在撤销），这些网段不通告，其余照常。`detail` 为 `网段, 网段: 原因`。启动时判定，持续到该网络重启 |
 | `ipv6_forwarding_off` | 告警：Linux 完整节点配置了 IPv6 通告子网，而系统 IPv6 转发未开启。内核不改 IPv6 转发设置，这些 IPv6 子网不通告，IPv4 子网照常；`detail` 列出未通告的网段 |
 | `reverse_zones_truncated` | 告警，不是网络失败：该网络推算出的反向解析区超过 256 个，超出部分不推算、不应答，`detail` 为未推算的区数，`address`、`peer` 为空串（规范 §15.9.2 第 1 条） |
-| `subnets_left_out` | 告警，不是网络失败：本机要通告的网段多于路由信息字段 5 的 256 条上限，超出部分（边界汇总网段放不下的，以及合计超出而被截掉的）不通告，`detail` 说明未发送的条数，`address`、`peer` 为空串；`subnets.advertise` 与担任网关的组数合计超过 256 的配置在加载时即被拒，此告警只在边界汇总网段挤占余量时出现 |
+| `subnets_left_out` | 告警，不是网络失败：边界汇总网段在路由信息字段 5 里放不下，超出部分不通告，`detail` 为 `N advertised prefixes are not sent: route information has no room left for them`，`address`、`peer` 为空串。边界汇总网段的余量是 256 减去本机通告的网段数（`subnets.advertise` 含 `external_bridge.routes`）与本机担任网关或备用网关的全部组的地址段数，备用组即使当前没有接替通告也占位，所以字段 5 不足 256 条时也可能有汇总网段未发送；本机通告的网段与担任网关或备用网关的组合计超过 256 的配置在加载时即被拒，`PUT /v1/mesh` 整份返回 400，`error` 以 `subnets_over_limit: networks[i] (tag): ` 开头 |
 
-新增取值属于兼容变更，读取方遇到未知取值按失败处理。
+新增取值属于兼容变更。表中不是告警的取值（`network.failure.code`）遇到未知取值按失败处理；告警码（上表标明「告警」的取值，以及 `alerts[].code`）遇到未知取值原样显示其码，不当作网络失败。
 
 ## 同一网络内的短名重名（R28 N-7）
 
@@ -189,6 +189,8 @@ anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供
 | `mesh_regions` | `mesh_region_probe`、`mesh_region_request_state` | 顶层出现 `region`，或任一网络出现 `region_request`，均包括显式 `null` | `regions_disabled` |
 | `mesh_host_groups` | `mesh_host_groups` | 任一网络的 `host_groups` 非空，允许空列表 | `host_groups_disabled` |
 | `mesh_paths` | `mesh_paths` | 任一网络的 `routing.paths` 非空或 `node.waypoint_relay: true`，允许空列表及 `false` | `paths_disabled` |
+
+另有一种与开关无关的整份拒绝：某个网络的 `subnets.advertise`（含 `external_bridge.routes`，不含等于组地址段的条目）与本机担任网关或备用网关的组数合计超过 256 时，`error` 以 `subnets_over_limit: networks[i] (tag): ` 开头，整份不应用，现有网络保持原状。
 
 这些拒绝均返回 HTTP 400 和含字符串字段 `error` 的 JSON 对象。整份配置不应用，现有网络保持原状，错误不回显密钥。关闭骨干、区域探测时，状态仍分别给出 `backbone: null`、`region_probe: null`。没有安装组网控制器时，`features` 不列出 `mesh`，这两个接口均返回 404。见 [HTTP 实现](../../crates/node-runtime/src/mesh.rs)和[契约测试](../../crates/node-runtime/tests/mesh_api.rs)。
 

@@ -770,7 +770,7 @@ impl MeshSettings {
     pub fn check_advertised_total(&self) -> Result<(), &'static str> {
         if self.plain_advertised().len() + self.gateway_groups().len() > MAX_SUBNETS {
             return Err(
-                "mesh subnets.advertise and the host group ranges this node is a gateway of exceed 256 together",
+                "mesh subnets.advertise (with external_bridge.routes) and the host group ranges this node is a gateway of exceed 256 together",
             );
         }
         Ok(())
@@ -2464,7 +2464,7 @@ mod tests {
         };
         assert_eq!(
             validate(build(250)).err(),
-            Some("mesh subnets.advertise and the host group ranges this node is a gateway of exceed 256 together")
+            Some("mesh subnets.advertise (with external_bridge.routes) and the host group ranges this node is a gateway of exceed 256 together")
         );
         assert!(validate(build(249)).is_ok());
     }

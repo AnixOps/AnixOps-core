@@ -116,6 +116,10 @@ pub const REGION_PROBE_FEATURE: &str = "mesh_region_probe";
 /// API refuses it (`regions_disabled`).
 pub const REGION_REQUEST_FEATURE: &str = "mesh_region_request_state";
 
+/// The refusal of a network whose advertised prefixes (`subnets.advertise`
+/// with `external_bridge.routes`) and host group ranges exceed field 5.
+pub const SUBNETS_OVER_LIMIT: &str = "subnets_over_limit";
+
 /// Listed only when the operator turned custom paths on (`mesh_paths`, off
 /// by default): `routing.paths` is then applied as spec §17.2 asks
 /// (waypoint encapsulation, capability queries, fallback and the `paths`
@@ -1235,8 +1239,11 @@ impl MeshControl for ManagedMesh {
         for (index, network) in networks.iter_mut().enumerate() {
             network.settings.instance_id = Some(self.instance_id.clone());
             if let Err(message) = network.settings.check_advertised_total() {
+                let tag = network.tag.clone();
                 return Box::pin(async move {
-                    Err(ApplyError::Invalid(format!("networks[{index}]: {message}")))
+                    Err(ApplyError::Invalid(format!(
+                        "{SUBNETS_OVER_LIMIT}: networks[{index}] ({tag}): {message}"
+                    )))
                 });
             }
         }
@@ -2188,7 +2195,7 @@ fn fill_running(
             address: None,
             peer: String::new(),
             detail: format!(
-                "{} advertised prefixes are not sent: route information carries at most 256",
+                "{} advertised prefixes are not sent: route information has no room left for them",
                 snapshot.left_out_subnets
             ),
         });
@@ -3387,7 +3394,7 @@ mod tests {
     async fn too_many_advertised_prefixes_refuse_the_whole_apply() {
         let dir = temp_dir("advertised-total");
         let mesh = open(&dir).expect("open").with_host_groups(true);
-        let wanted = |advertised: usize| {
+        let wanted = |tag: &str, advertised: usize| {
             let mut settings = settings();
             settings.advertise_subnets = (0..advertised)
                 .map(|n| outbound_mesh::IpNet::parse(&format!("192.168.{n}.0/24")).unwrap())
@@ -3400,19 +3407,34 @@ mod tests {
                 })
                 .collect();
             ManagedNetwork {
-                tag: "mesh-cn".into(),
+                tag: tag.into(),
                 settings,
             }
         };
-        match mesh.apply(vec![wanted(250)], None).await.unwrap_err() {
+        // 249 + 7 = 256 is the most field 5 holds: taken.
+        let before = mesh
+            .apply(vec![wanted("mesh-cn", 249)], None)
+            .await
+            .unwrap();
+        let running = lock(&mesh.inner.networks).len();
+        assert_eq!(running, 1);
+        // The second network is over the limit: refused as a whole, naming
+        // it, and the running set stays as it was.
+        match mesh
+            .apply(vec![wanted("mesh-cn", 249), wanted("mesh-us", 250)], None)
+            .await
+            .unwrap_err()
+        {
             ApplyError::Invalid(message) => assert!(
-                message.starts_with("networks[0]: mesh subnets.advertise and the host group"),
+                message.starts_with(&format!(
+                    "{SUBNETS_OVER_LIMIT}: networks[1] (mesh-us): mesh subnets.advertise (with external_bridge.routes) and the host group"
+                )),
                 "{message}"
             ),
             ApplyError::Failed(message) => panic!("not invalid: {message}"),
         }
-        assert!(lock(&mesh.inner.networks).is_empty());
-        assert!(mesh.apply(vec![wanted(249)], None).await.is_ok());
+        assert_eq!(mesh.status(), before);
+        assert_eq!(lock(&mesh.inner.networks).len(), running);
         let _ = mesh.apply(Vec::new(), None).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
