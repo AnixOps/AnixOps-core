@@ -1191,6 +1191,12 @@ fn running_ok(running: &Running) -> bool {
 /// without a restart: the native key list, the `dns` section, the custom
 /// paths and the host groups.
 fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
+    // macOS and Windows: the host changes are made at start for the
+    // subnets carried then (gateway groups among them), so a change of
+    // those restarts the network.
+    if cfg!(any(target_os = "macos", windows)) && old.carried_subnets() != new.carried_subnets() {
+        return false;
+    }
     let mut old = old.clone();
     old.native_keys.clone_from(&new.native_keys);
     old.dns.clone_from(&new.dns);
@@ -1303,6 +1309,9 @@ async fn launch(
     })?;
 
     let name = device.name().to_owned();
+    // Ours from now on, so that the host side does not count it as another
+    // program's interface; held until the network ends.
+    let own = crate::host_routes::claim_own_interface(&name);
     let (forwarder, host_alerts, served) = host_side(settings, &name, &listeners).await;
     let (stop, stopped) = oneshot::channel::<()>();
     let (native_keys, keys) = watch::channel(settings.native_keys.clone());
@@ -1318,11 +1327,12 @@ async fn launch(
     // against what was asked for.
     let settings = served;
     let virtual_subnets = settings.virtual_subnets();
-    let held = Arc::new(HostHold::new(forwarder));
+    let held = Arc::new(HostHold::new(&settings.network_name, forwarder));
     let held_by_driver = Arc::clone(&held);
     let held_by_task = Arc::clone(&held);
     let host = (routes.clone(), tag.to_owned());
     let task = tokio::spawn(async move {
+        let _own = own;
         let until = async {
             let _ = stopped.await;
         };
@@ -1393,13 +1403,16 @@ async fn launch(
 
 /// The host changes of one running network, and their undoing once begun.
 struct HostHold {
+    /// The network's name, for the log and [`UNDOING`].
+    network: String,
     guard: Mutex<HostGuard>,
     undoing: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl HostHold {
-    fn new(guard: HostGuard) -> Self {
+    fn new(network: &str, guard: HostGuard) -> Self {
         Self {
+            network: network.to_owned(),
             guard: Mutex::new(guard),
             undoing: Mutex::new(None),
         }
@@ -1407,14 +1420,21 @@ impl HostHold {
 
     /// Starts undoing the changes on a blocking thread, once; the driver
     /// sees no guard from then on. Runs to the end even when the task that
-    /// started it is cut off.
+    /// started it is cut off. Until it has, the network is listed in
+    /// [`UNDOING`] and a new start of it makes no host changes.
     fn begin_shutdown(&self) {
         let Some(guard) = lock(&self.guard).take() else {
             return;
         };
+        let network = self.network.clone();
+        lock(&UNDOING).push(network.clone());
         let undoing = tokio::task::spawn_blocking(move || {
             for warning in guard.shutdown() {
-                eprintln!("mesh: host changes: {warning}");
+                eprintln!("mesh: {network}: host changes: {warning}");
+            }
+            let mut undoing = lock(&UNDOING);
+            if let Some(at) = undoing.iter().position(|name| *name == network) {
+                undoing.swap_remove(at);
             }
         });
         *lock(&self.undoing) = Some(undoing);
@@ -1423,14 +1443,28 @@ impl HostHold {
     /// Undoes the changes and waits until they are undone, so that a
     /// network started next (the same network again, among others) finds
     /// the host as it was: same pf anchor, firewall rule and NAT names.
+    /// Waits [`UNDO_TIMEOUT`] at most, so that a system tool that hangs
+    /// does not stop the device from handling anything else.
     async fn shutdown(&self) {
         self.begin_shutdown();
         let undoing = lock(&self.undoing).take();
         if let Some(undoing) = undoing {
-            let _ = undoing.await;
+            if tokio::time::timeout(UNDO_TIMEOUT, undoing).await.is_err() {
+                eprintln!(
+                    "mesh: {}: host changes still being undone after {} s; the network starts again without host changes until they are",
+                    self.network,
+                    UNDO_TIMEOUT.as_secs()
+                );
+            }
         }
     }
 }
+
+/// How long stopping a network waits for its host changes to be undone.
+const UNDO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Networks whose host changes are still being undone.
+static UNDOING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The guard of a network's host changes, held while it runs.
 type HostGuard = Option<Box<dyn serve::HostForwarder>>;
@@ -1471,6 +1505,25 @@ async fn host_side(
     };
     ports.sort_unstable();
     ports.dedup();
+    // Only a network that needs host changes takes them: on Windows the
+    // first one holds the host lock for the life of the process, which
+    // would keep the client on this machine from making its own.
+    let inbound = cfg!(windows) && settings.role == outbound_mesh::Role::Full && !ports.is_empty();
+    if !inbound && !serve::forwards(settings) {
+        return (None, Vec::new(), settings.clone());
+    }
+    if lock(&UNDOING).contains(&settings.network_name) {
+        let detail = "the host changes of this network's last run are still being undone";
+        eprintln!("mesh: {}: {detail}", settings.network_name);
+        let mut served = settings.clone();
+        let withdrawn = serve::withdraw_uncarried(&mut served, &[]);
+        let report = serve::HostReport {
+            forwarding: ("off", Some(detail.to_owned())),
+            ..Default::default()
+        };
+        let alerts = withdrawn_alert(&withdrawn, &report).into_iter().collect();
+        return (None, alerts, served);
+    }
     let given = settings.clone();
     let interface = interface.to_owned();
     let done = tokio::task::spawn_blocking(move || {
@@ -2176,8 +2229,10 @@ mod tests {
     #[test]
     fn subnets_the_machine_does_not_carry_raise_one_alert() {
         let net = |text: &str| IpNet::parse(text).unwrap();
-        let mut report = serve::HostReport::default();
-        report.forwarding = ("on", None);
+        let mut report = serve::HostReport {
+            forwarding: ("on", None),
+            ..Default::default()
+        };
         assert!(withdrawn_alert(&[], &report).is_none());
         let withdrawn = [net("192.168.1.0/24"), net("fd00:1::/64")];
         let alert = withdrawn_alert(&withdrawn, &report).unwrap();
@@ -2291,7 +2346,7 @@ mod tests {
                 bridge: None,
                 started: Instant::now(),
                 host_alerts: Vec::new(),
-                host: Arc::new(HostHold::new(None)),
+                host: Arc::new(HostHold::new("office", None)),
             })),
         });
         mesh.set_subnet_route("mesh-cn".into(), net("192.168.10.0/24"), SubnetRoute::Mesh)
