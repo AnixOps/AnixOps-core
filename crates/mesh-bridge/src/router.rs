@@ -91,7 +91,9 @@ pub fn render(
     let (nat_v4, nat_v6) = split(translated);
     // Creating the table first makes the delete succeed when it does not
     // exist yet; all three statements are one transaction. The set names
-    // are the bridge's, so `table_lists` reads both kinds.
+    // are the bridge's, so `table_lists` reads the `allow_*` and `routes_*`
+    // kinds; the `nat_*` sets are not read back (crash cleanup reads the
+    // wider `routes_*` and still deletes only source-NAT-flagged entries).
     let mut out = format!("table inet {table}\ndelete table inet {table}\ntable inet {table} {{\n");
     set(&mut out, "allow_v4", true, true, &allow_v4);
     set(&mut out, "allow_v6", false, true, &allow_v6);
