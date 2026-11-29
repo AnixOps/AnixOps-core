@@ -812,6 +812,13 @@ impl Node {
     /// rest of the config.
     pub fn set_host_groups(&mut self, groups: Vec<HostGroup>, now: Instant) {
         self.settings.host_groups = groups;
+        self.routes.set_host_groups(
+            self.settings
+                .host_groups
+                .iter()
+                .map(|group| group.cidr)
+                .collect(),
+        );
         self.routes.set_advertised(self.settings.carried_subnets());
         let backups: Vec<IpNet> = self.backup_ranges();
         self.standing_in.retain(|cidr| backups.contains(cidr));
@@ -932,6 +939,9 @@ impl Node {
                 out.push(*net);
             }
         }
+        // Members take no more from one peer; what this node advertises
+        // from its settings comes first.
+        out.truncate(routes::MAX_SUBNETS_PER_PEER);
         out
     }
 

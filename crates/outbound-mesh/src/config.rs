@@ -1022,10 +1022,11 @@ pub fn validate_paths(
 
 /// Validates `host_groups` (spec §15.7 rule 1): at most
 /// [`MAX_HOST_GROUPS`]; each range an intranet network with its host bits
-/// zero, outside this network's virtual subnets and every summary range
-/// this node knows (its own `subnets.advertise`, which a border node fills
-/// with the other regions' subnets; an entry equal to the range is allowed
-/// and only the gateways advertise it), and not overlapping another group;
+/// zero, outside this network's virtual subnets and the summary ranges in
+/// this node's own `subnets.advertise` (an entry equal to the range is
+/// allowed and only the gateways advertise it; the other regions' prefixes
+/// a border node gets from the backbone are fitted at run time, see
+/// [`crate::routes::RouteTable::set_border`]), and not overlapping another group;
 /// gateways are instance IDs and the standby differs from the gateway.
 fn host_groups(
     groups: &[HostGroupConfig],

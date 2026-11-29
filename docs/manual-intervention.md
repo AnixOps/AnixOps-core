@@ -512,6 +512,12 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 
 - 宿主组（`host_groups`，规范 §15.7，内核 0.4）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_host_groups": true` 才开启；未开启时节点不声明 `mesh_host_groups`，任一网络带非空 `host_groups` 的 `PUT /v1/mesh` 整份返回 400（`host_groups_disabled`），运行中的网络不变，组地址段不通告、不进入 DNS 应答与反向区。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_host_groups` 后下发 `host_groups`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
 
+## 组网宿主组的部署要求（面板与机主）
+
+- 自定义路径按全网宿主组校验（面板，需求 R25）：内核只按本机收到的 `host_groups` 拒绝落在组地址段内的 `to_subnet`。未声明 `mesh_host_groups` 的节点收不到 `host_groups`，它上面的路径不受这条约束，所以面板下发 `routing.paths` 前须按本网络全部宿主组自行校验，不论该节点是否声明 `mesh_host_groups`。
+- 虚拟机的下一跳随通告切换（机主，规范 §15.7 第 5、6 条）：其他节点只认当前通告组地址段的网关为组内源地址的来源。部署了备用网关的组，宿主网桥上虚拟机的默认网关须跟随当前通告者（例如两台网关共用一个随通告迁移的网关地址），否则切换后、以及网关停机撤回后的 3 秒内，虚拟机发出的包会被对端丢弃。
+- macOS 与 Windows 独立节点不宜担任网关（机主，需求 R21）：这两个平台的主机转发对组网来源做源地址转换（macOS pf `nat`、Windows WinNAT），组内虚拟机看到的来源会变成网关的局域网地址，与规范 §15.7 第 3 条「不需要 NAT」不符。网关请部署在 Linux 上；两平台去掉组地址段的地址转换另行实现。
+
 ## 组网区域测量默认关闭（运维）
 
 - 区域归属与迁区测量（实现附录 D.9，内核 0.4）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_regions": true` 才开启；未开启时节点不声明 `mesh_region_probe`，带顶层 `region`（含 `null`）的 `PUT /v1/mesh` 整份返回 400（`regions_disabled`），运行中的网络不变，不启动区域测量与边界探测应答器，`region_probe` 恒为 `null`。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_region_probe` 后下发 `region`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。

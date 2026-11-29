@@ -1232,16 +1232,9 @@ async fn stop(instance: Instance) {
 }
 
 async fn stop_running(mut running: Running) {
-    if let Some(mut bridge) = running.bridge.take() {
-        // On failure the bridge's drop tries once more, and the next
-        // start-up cleanup clears what is left.
-        if let Err(error) = bridge.remove() {
-            eprintln!(
-                "mesh: removing the bridge of {}: {error}",
-                running.interface
-            );
-        }
-    }
+    // The node withdraws its advertisement and keeps forwarding for the
+    // wait that follows (spec §15.7 rule 6), so the bridge, whose routes are
+    // part of that advertisement, goes only once the node has stopped.
     if let Some(stop) = running.stop.take() {
         let _ = stop.send(());
     }
@@ -1253,6 +1246,16 @@ async fn stop_running(mut running: Running) {
         // driver and frees its sockets and routes; wait for that.
         running.task.abort();
         let _ = (&mut running.task).await;
+    }
+    if let Some(mut bridge) = running.bridge.take() {
+        // On failure the bridge's drop tries once more, and the next
+        // start-up cleanup clears what is left.
+        if let Err(error) = bridge.remove() {
+            eprintln!(
+                "mesh: removing the bridge of {}: {error}",
+                running.interface
+            );
+        }
     }
 }
 

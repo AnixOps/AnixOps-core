@@ -145,6 +145,14 @@ pub struct RouteTable {
     /// Other regions' summary prefixes this border node carries to the
     /// backbone; advertised like `advertised` and never accepted from a peer.
     border: Vec<IpNet>,
+    /// What [`set_border`](Self::set_border) was last given, usable
+    /// prefixes only; `border` is fitted from it again whenever this node's
+    /// own subnets or the host groups change.
+    border_offered: Vec<IpNet>,
+    /// The network's host group ranges (spec §15.7): a peer's subnet that
+    /// overlaps one without being equal to it is a conflict (spec §15.4),
+    /// so that nobody singles out a member of a group (requirement R25).
+    host_groups: Vec<IpNet>,
     peers: BTreeMap<PeerId, PeerRoutes>,
 }
 
@@ -158,8 +166,22 @@ impl RouteTable {
             interfaces: Vec::new(),
             mesh_overrides: Vec::new(),
             border: Vec::new(),
+            border_offered: Vec::new(),
+            host_groups: settings
+                .host_groups
+                .iter()
+                .map(|group| group.cidr)
+                .collect(),
             peers: BTreeMap::new(),
         }
+    }
+
+    /// Replaces the host group ranges. Peers' subnets that now split one
+    /// stop being routed at the next update of the peer; the border
+    /// prefixes are fitted again.
+    pub fn set_host_groups(&mut self, ranges: Vec<IpNet>) {
+        self.host_groups = ranges;
+        self.fit_border();
     }
 
     /// Replaces the subnets this node carries ([`MeshSettings::carried_subnets`]):
@@ -168,16 +190,19 @@ impl RouteTable {
     /// update of the peer.
     pub fn set_advertised(&mut self, advertised: Vec<IpNet>) {
         self.advertised = advertised;
+        self.fit_border();
     }
 
     /// Sets the other regions' summary prefixes this border node carries
     /// (empty: none, the backbone is down or this is no border node). Only
     /// intranet prefixes outside this network's virtual subnets are kept,
-    /// and no more than the members accept from one peer together with the
-    /// subnets this node advertises itself ([`MAX_SUBNETS_PER_PEER`]).
-    /// Returns how many usable prefixes were left out by that limit.
+    /// none inside one of this network's host group ranges (the group's
+    /// gateways advertise those, spec §15.7 rule 1), and no more than the
+    /// members accept from one peer together with the subnets this node
+    /// carries itself ([`MAX_SUBNETS_PER_PEER`]). Returns how many usable
+    /// prefixes were left out by that limit.
     pub fn set_border(&mut self, prefixes: &[IpNet]) -> usize {
-        let mut border: Vec<IpNet> = prefixes
+        let mut offered: Vec<IpNet> = prefixes
             .iter()
             .map(IpNet::trunc)
             .filter(|net| {
@@ -185,8 +210,22 @@ impl RouteTable {
                     && !self.virtual_subnets.iter().any(|own| own.overlaps(net))
             })
             .collect();
-        border.sort();
-        border.dedup();
+        offered.sort();
+        offered.dedup();
+        self.border_offered = offered;
+        self.fit_border()
+    }
+
+    /// Fits `border` from `border_offered` to the host groups and the room
+    /// this node's own subnets leave; returns how many were left out by the
+    /// room.
+    fn fit_border(&mut self) -> usize {
+        let mut border: Vec<IpNet> = self
+            .border_offered
+            .iter()
+            .filter(|net| !self.host_groups.iter().any(|range| range.covers(net)))
+            .copied()
+            .collect();
         let room = MAX_SUBNETS_PER_PEER.saturating_sub(self.advertised.len());
         let left_out = border.len().saturating_sub(room);
         border.truncate(room);
@@ -272,7 +311,17 @@ impl RouteTable {
     }
 
     fn routable(&self, subnet: &IpNet) -> bool {
-        !self.overlaps_local(subnet)
+        !self.overlaps_local(subnet) && !self.splits_a_host_group(subnet)
+    }
+
+    /// A subnet inside a host group range and longer than it (spec §15.4,
+    /// §15.7 rule 7): only the group's gateways advertise the range, and
+    /// they advertise it whole, so a longer prefix would take a member's
+    /// traffic, or vouch for its source address, away from the gateway.
+    fn splits_a_host_group(&self, subnet: &IpNet) -> bool {
+        self.host_groups
+            .iter()
+            .any(|range| range.covers(subnet) && range != subnet)
     }
 
     fn overlaps_local(&self, subnet: &IpNet) -> bool {
@@ -650,7 +699,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::config::MeshConfig;
+    use crate::config::{HostGroup, MeshConfig};
     use crate::packet::tests::{ipv4, ipv6};
 
     fn settings(extra: serde_json::Value) -> MeshSettings {
@@ -991,6 +1040,41 @@ mod tests {
     }
 
     #[test]
+    fn nobody_singles_out_a_member_of_a_host_group() {
+        let mut config = settings(json!({}));
+        config.host_groups = vec![HostGroup {
+            cidr: net("10.127.1.0/24"),
+            gateway: "gw-a".into(),
+            backup_gateway: None,
+        }];
+        let mut table = RouteTable::new(&config);
+        table.set_peer(A, &[ip("10.144.144.6")], &[net("10.127.1.0/24")]);
+        let update = table.set_peer(
+            B,
+            &[ip("10.144.144.7")],
+            &[net("10.127.1.20/32"), net("10.127.0.0/16")],
+        );
+        // Kept and shown as a conflict, never routed (spec §15.4, §15.7).
+        assert!(update.refused_subnets.is_empty());
+        assert_eq!(update.local_conflicts, vec![net("10.127.1.20/32")]);
+        assert_eq!(table.local_conflicts(), vec![(B, net("10.127.1.20/32"))]);
+        assert_eq!(table.lookup(ip("10.127.1.20")), Ok(A));
+        assert_eq!(table.lookup(ip("10.127.9.1")), Ok(B));
+        assert!(!table.system_routes().contains(&net("10.127.1.20/32")));
+        let member = ipv4([10, 127, 1, 20], [10, 144, 144, 5], 0);
+        assert_eq!(table.check_incoming(A, &member), Ok(()));
+        assert_eq!(table.check_incoming(B, &member), Err(Denied::Spoofed));
+        // The group goes away: the longer prefix is an ordinary subnet again.
+        table.set_host_groups(Vec::new());
+        table.set_peer(
+            B,
+            &[ip("10.144.144.7")],
+            &[net("10.127.1.20/32"), net("10.127.0.0/16")],
+        );
+        assert_eq!(table.lookup(ip("10.127.1.20")), Ok(B));
+    }
+
+    #[test]
     fn broadcast_addresses_belong_to_nobody() {
         let mut table = RouteTable::new(&settings(json!({})));
         let update = table.set_peer(A, &[ip("10.144.144.255"), ip("10.144.144.0")], &[]);
@@ -1210,6 +1294,36 @@ mod tests {
         assert_eq!(table.set_border(&[]), 0);
         assert_eq!(table.lookup(ip("10.20.1.1")), Ok(B));
         assert_eq!(table.check_incoming(A, &to_region), Err(Denied::NotForUs));
+    }
+
+    #[test]
+    fn border_prefixes_leave_host_groups_to_their_gateways() {
+        let mut table = RouteTable::new(&settings(json!({})));
+        let offered = [
+            net("10.20.0.0/16"),
+            net("10.127.1.0/24"),
+            net("10.127.1.64/26"),
+            net("10.127.0.0/16"),
+        ];
+        assert_eq!(table.set_border(&offered), 0);
+        assert_eq!(table.border().len(), 4);
+        // A group moves into this region: its range and what lies inside
+        // it are no longer carried from the backbone; a wider summary stays.
+        table.set_host_groups(vec![net("10.127.1.0/24")]);
+        assert_eq!(table.border(), &[net("10.20.0.0/16"), net("10.127.0.0/16")]);
+        // The group leaves again: the prefixes come back without a new offer.
+        table.set_host_groups(Vec::new());
+        assert_eq!(table.border().len(), 4);
+
+        // The room follows what this node carries itself.
+        let many: Vec<IpNet> = (0..MAX_SUBNETS_PER_PEER as u32)
+            .map(|i| net(&format!("10.{}.{}.0/24", 30 + i / 256, i % 256)))
+            .collect();
+        assert_eq!(table.set_border(&many), 0);
+        table.set_advertised(vec![net("192.168.50.0/24"), net("192.168.60.0/24")]);
+        assert_eq!(table.border().len(), MAX_SUBNETS_PER_PEER - 2);
+        table.set_advertised(Vec::new());
+        assert_eq!(table.border().len(), MAX_SUBNETS_PER_PEER);
     }
 
     #[test]
