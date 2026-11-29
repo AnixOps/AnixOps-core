@@ -384,6 +384,7 @@ fn run(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
                     "version": mesh_node::VERSION,
                     "commands": mesh_node::COMMANDS,
                     "detect_platforms": ["linux"],
+                    "enroll_options": ["ca-file", "latency", "regions"],
                 })
             );
             Ok(ExitCode::SUCCESS)

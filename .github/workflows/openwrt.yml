@@ -35,8 +35,11 @@ on:
 permissions:
   contents: read
 
+# Called by the release workflow, github.workflow names the caller: a
+# release run is then in a group of its own and is never cancelled by a
+# push to the same branch.
 concurrency:
-  group: openwrt-${{ github.ref }}
+  group: openwrt-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

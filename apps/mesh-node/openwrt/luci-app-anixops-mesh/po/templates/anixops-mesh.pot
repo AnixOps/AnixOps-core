@@ -103,6 +103,9 @@ msgstr ""
 msgid "Listening port in use"
 msgstr ""
 
+msgid "Measure the latency to the regions"
+msgstr ""
+
 msgid "Members"
 msgstr ""
 
@@ -142,6 +145,12 @@ msgstr ""
 msgid "Not supported by the installed program version."
 msgstr ""
 
+msgid "Off"
+msgstr ""
+
+msgid "On"
+msgstr ""
+
 msgid "Only full nodes can advertise subnets."
 msgstr ""
 
@@ -167,6 +176,9 @@ msgid "Peer without encryption refused"
 msgstr ""
 
 msgid "Pending approval"
+msgstr ""
+
+msgid "Region measurement"
 msgstr ""
 
 msgid "Rejected subnet advertisements"
@@ -226,6 +238,9 @@ msgstr ""
 msgid "Subnets"
 msgstr ""
 
+msgid "The device measures its latency to each region of the panel and reports it, so that the panel can place it in the nearest region. Off by default; enrolling again without it turns it off."
+msgstr ""
+
 msgid "The device token has been revoked. Enroll the device again."
 msgstr ""
 
@@ -248,6 +263,9 @@ msgid "The panel rejected one or more subnets."
 msgstr ""
 
 msgid "The panel rejected the enrollment credential. Request a new credential from the administrator."
+msgstr ""
+
+msgid "The region measurement setting is invalid."
 msgstr ""
 
 msgid "The service starts only after the device has been enrolled."

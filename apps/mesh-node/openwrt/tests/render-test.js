@@ -16,6 +16,8 @@ const path = require('path');
 const MARK = '<img src=x onerror=alert(1)>';
 const failures = [];
 let texts = [];
+// The last dialog the view opened (ui.showModal).
+let modal = null;
 
 class Node {
 	constructor(tag, attrs) {
@@ -88,7 +90,7 @@ function stubs(replies) {
 		poll: { add: () => {} },
 		dom: { content: (node, children) => { node.children = []; append(node, children); } },
 		ui: {
-			showModal: () => {},
+			showModal: (title, content) => { modal = new Node('div', {}); append(modal, content); },
 			hideModal: () => {},
 			addNotification: () => {},
 			createHandlerFn: (ctx, fn) => fn
@@ -172,6 +174,36 @@ function check(name, root) {
 	console.log(`${name}: ${seen} marked value(s) rendered as text`);
 }
 
+// Region measurement: the checkbox and the table row appear only when the
+// program supports it, and the value shown comes from a boolean only.
+function regionsCheck(view, name, supported, regions, wantBox, wantRow, wantChecked) {
+	const data = Object.assign({}, status, {
+		regions,
+		supported: Object.assign({}, status.supported, { regions: supported })
+	});
+	modal = null;
+	return view.render([ data, lans ]).then((root) => {
+		let row = null;
+		walk(root, (node) => {
+			if (node instanceof Text && node.text === 'Region measurement')
+				row = node;
+		});
+		if ((row !== null) !== wantRow)
+			failures.push(`${name}: region measurement row ${wantRow ? 'missing' : 'must not be shown'}`);
+		view.enrollDialog(data);
+		let box = null;
+		walk(modal, (node) => {
+			if (node instanceof Node && node.tag === 'input' && node.attrs.type === 'checkbox')
+				box = node;
+		});
+		if ((box !== null) !== wantBox)
+			failures.push(`${name}: region checkbox ${wantBox ? 'missing' : 'must not be shown'}`);
+		if (box !== null && box.checked !== wantChecked)
+			failures.push(`${name}: region checkbox must be ${wantChecked ? 'checked' : 'unchecked'}`);
+		console.log(`${name}: checkbox ${box !== null}, row ${row !== null}`);
+	});
+}
+
 async function main() {
 	const dir = process.argv[2];
 	const statusView = load(path.join(dir, 'status.js'), { status });
@@ -179,6 +211,12 @@ async function main() {
 
 	const settingsView = load(path.join(dir, 'settings.js'), { status, lan_networks: lans });
 	check('settings', await settingsView.render([ status, lans ]));
+
+	await regionsCheck(settingsView, 'regions on', true, true, true, true, true);
+	await regionsCheck(settingsView, 'regions off', true, false, true, true, false);
+	// A value that is not the boolean true counts as off.
+	await regionsCheck(settingsView, 'regions hostile', true, MARK, true, true, false);
+	await regionsCheck(settingsView, 'regions unsupported', false, true, false, false, false);
 
 	for (const failure of failures)
 		console.log(`::error::${failure}`);

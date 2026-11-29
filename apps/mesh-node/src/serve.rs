@@ -494,6 +494,9 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
             &mut report,
         );
         report.print();
+        #[cfg(target_os = "linux")]
+        let _forwarding_watch = forwards(&settings)
+            .then(|| StopTask(tokio::spawn(watch_linux_forwarding(linux_switches()))));
         if forwards(&settings) {
             let withdrawn = withdraw_uncarried(&mut settings, &host.carried);
             if !withdrawn.is_empty() {
@@ -1009,8 +1012,7 @@ pub(crate) fn start_host(
     for warning in host_routes::missing_interfaces(&lan, advertised) {
         report.warn("forwarding", &warning);
     }
-    let ipv4 = sysctl_on("/proc/sys/net/ipv4/ip_forward");
-    let ipv6 = sysctl_on("/proc/sys/net/ipv6/conf/all/forwarding");
+    let (ipv4, ipv6) = linux_switches();
     let (carried, off) = linux_carried(carried(&lan), ipv4, ipv6);
     for family in &off {
         report.warn("forwarding", &format!("the host does not forward {family}"));
@@ -1051,6 +1053,53 @@ fn linux_carried(
         .filter(|subnet| if subnet.is_ipv4() { ipv4 } else { ipv6 })
         .collect();
     (carried, off)
+}
+
+/// The host's IPv4 and IPv6 forwarding switches.
+#[cfg(target_os = "linux")]
+fn linux_switches() -> (bool, bool) {
+    (
+        sysctl_on("/proc/sys/net/ipv4/ip_forward"),
+        sysctl_on("/proc/sys/net/ipv6/conf/all/forwarding"),
+    )
+}
+
+/// Reads the host's forwarding switches every [`LOCAL_NETWORKS_EVERY`]
+/// and warns once for each change from `at_start`: what is advertised was
+/// decided at start, so a change only applies after a restart.
+#[cfg(target_os = "linux")]
+async fn watch_linux_forwarding(at_start: (bool, bool)) {
+    let mut last = at_start;
+    loop {
+        tokio::time::sleep(LOCAL_NETWORKS_EVERY).await;
+        let now = linux_switches();
+        if let Some(detail) = forwarding_change(last, now) {
+            warn("forwarding_changed", &detail);
+        }
+        last = now;
+    }
+}
+
+/// What changed between two readings of the (IPv4, IPv6) forwarding
+/// switches, for a warning; `None` when nothing did.
+#[cfg(any(target_os = "linux", test))]
+fn forwarding_change(before: (bool, bool), now: (bool, bool)) -> Option<String> {
+    let mut changes = Vec::new();
+    for (family, was, is) in [("IPv4", before.0, now.0), ("IPv6", before.1, now.1)] {
+        if was != is {
+            changes.push(format!(
+                "{family} forwarding was switched {}",
+                if is { "on" } else { "off" }
+            ));
+        }
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}; the advertised subnets follow the setting at start, restart the node to apply it",
+        changes.join(", ")
+    ))
 }
 
 /// Whether a forwarding switch under `/proc/sys` reads 1; a missing one
@@ -1414,6 +1463,21 @@ mod tests {
             "peers": [{ "server": "peer.example", "port": 40000 }],
         })
         .to_string()
+    }
+
+    #[test]
+    fn a_change_of_the_forwarding_switches_is_named() {
+        assert_eq!(forwarding_change((true, false), (true, false)), None);
+        let off = forwarding_change((true, false), (false, false)).unwrap();
+        assert!(
+            off.starts_with("IPv4 forwarding was switched off;"),
+            "{off}"
+        );
+        let both = forwarding_change((true, false), (false, true)).unwrap();
+        assert!(
+            both.starts_with("IPv4 forwarding was switched off, IPv6 forwarding was switched on;"),
+            "{both}"
+        );
     }
 
     #[test]

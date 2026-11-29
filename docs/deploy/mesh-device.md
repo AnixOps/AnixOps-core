@@ -22,7 +22,7 @@
 
 | 平台 | 默认状态目录 | 权限 |
 |---|---|---|
-| Linux | `/var/lib/anixops-mesh/device`（OpenWrt 见下文） | 0700，root 所有 |
+| Linux | `/var/lib/anixops-mesh/device`（OpenWrt 见下文） | 程序新建时为 0710，root 所有，属组 `anixops-mesh`（该组存在时；组员只能穿过目录访问状态套接字，不能列出目录，其中文件均为 0600）；组不存在时为 0700，只有 root 能用状态套接字。已存在的目录不改动。改动经不跟随符号链接打开的目录描述符进行 |
 | macOS | `/Library/Application Support/AnixOps/mesh/device` | 安装器建为 0710，root 所有，属组 `admin`（管理员只能穿过目录访问状态套接字，不能列出目录；其中文件均为 0600，读不到内容）；程序自行创建时为 0700，此时只有 root 能用状态套接字 |
 | Windows | `%ProgramData%\AnixOps\Mesh\device` | 只有 SYSTEM 与 Administrators 有访问权，不继承上级目录的权限 |
 

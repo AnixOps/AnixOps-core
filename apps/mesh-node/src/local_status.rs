@@ -21,6 +21,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+#[cfg(target_os = "linux")]
+pub use self::unix::share_new_dir;
 #[cfg(unix)]
 pub use self::unix::{bind, query, serve, Listener, GROUP};
 #[cfg(windows)]
@@ -166,6 +168,50 @@ mod unix {
         }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
         Ok(listener)
+    }
+
+    /// Opens a state directory the program has just made (mode 0700) to
+    /// [`GROUP`] for passing only: mode 0710, owner kept, group [`GROUP`],
+    /// so its members reach `status.sock` but cannot list the directory or
+    /// read its files (all 0600). Without the group the directory stays
+    /// 0700 and only root uses the socket. The directory is changed
+    /// without following a link, and only while it is a directory owned by
+    /// this user.
+    #[cfg(target_os = "linux")]
+    pub fn share_new_dir(dir: &Path) -> io::Result<()> {
+        match group_id(GROUP) {
+            Some(gid) => share_dir(dir, gid),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn share_dir(dir: &Path, gid: libc::gid_t) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Opened without following a link and changed through the open
+        // descriptor, so nothing can be swapped in between.
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir)?;
+        let metadata = handle.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the state directory is not a directory of this user",
+            ));
+        }
+        // SAFETY: a valid open descriptor; -1 keeps the owner.
+        if unsafe { libc::fchown(handle.as_raw_fd(), u32::MAX, gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a valid open descriptor.
+        if unsafe { libc::fchmod(handle.as_raw_fd(), 0o710) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn group_id(name: &str) -> Option<libc::gid_t> {
@@ -369,6 +415,34 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
+
+    /// A new state directory is opened to the group for passing only; a
+    /// link is never followed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_state_directory_is_shared_for_passing_only() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("anixops-mesh-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.join("device");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: getegid has no preconditions.
+        let gid = unsafe { libc::getegid() };
+        super::unix::share_dir(&dir, gid).unwrap();
+        let metadata = std::fs::symlink_metadata(&dir).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o710);
+        assert_eq!(metadata.gid(), gid);
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(super::unix::share_dir(&link, gid).is_err());
+        let file = base.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(super::unix::share_dir(&file, gid).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use super::*;
     use std::path::Path;
 
