@@ -232,6 +232,9 @@ msgstr ""
 msgid "The enrollment credential is invalid."
 msgstr ""
 
+msgid "The firewall rules could not be set up. Mesh forwarding and listening ports are closed until they can; see the system log."
+msgstr ""
+
 msgid "The panel address must be an https address."
 msgstr ""
 

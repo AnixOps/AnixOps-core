@@ -307,7 +307,7 @@ while read -r arch target; do
     "${data}/usr/libexec/anixops-mesh/firewall" "${data}/etc/uci-defaults/90-anixops-mesh"
   # The virtual interface needs the kernel's TUN driver; the firewall rules
   # are kept by a ucode script (ucode comes with fw4).
-  build_both anixops-mesh "${arch}" "${data}" "kmod-tun ucode ucode-mod-fs ucode-mod-uci" \
+  build_both anixops-mesh "${arch}" "${data}" "kmod-tun firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci" \
     "Intranet mesh device: joins the mesh networks a panel assigns to this router." \
     ":anixops-mesh" 0 1
   built=$((built + 1))
