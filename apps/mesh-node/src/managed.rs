@@ -252,6 +252,9 @@ struct Bridging {
     /// Linux: a subnet router's cleanup that then succeeds, as the lock
     /// holder, resets it ([`Bridging::take_routing_lock`]).
     cleanup_failed: Mutex<Option<String>>,
+    /// That reset happened: the host is clean now, but the bridges stay off
+    /// until the process restarts, which a refusal says.
+    cleaned_later: std::sync::atomic::AtomicBool,
     /// [`mesh_bridge::lock::ACTIVE_MARK_PATH`] (another path in tests);
     /// `None`: never written.
     mark: Option<PathBuf>,
@@ -319,6 +322,7 @@ impl Bridging {
             lock: None,
             lock_held: false,
             cleanup_failed: Mutex::new(None),
+            cleaned_later: std::sync::atomic::AtomicBool::new(false),
             mark: None,
             #[cfg(target_os = "linux")]
             routing: Routing::default(),
@@ -475,7 +479,10 @@ impl Bridging {
         // The mark and the tables an earlier run left are gone: what the
         // failed start-up cleanup could not remove, this one did, so the
         // alert goes (bridges stay off until the process restarts).
-        *lock(&self.cleanup_failed) = None;
+        if lock(&self.cleanup_failed).take().is_some() {
+            self.cleaned_later
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         mesh_bridge::probe(self.host.as_ref()).map_err(|error| failed("nftables probe", error))?;
         Ok(Some(held))
     }
@@ -1077,6 +1084,12 @@ impl Inner {
                 "external_bridge_lock_held".to_owned()
             } else if lock(&self.bridging.cleanup_failed).is_some() {
                 "external_bridge_cleanup_failed".to_owned()
+            } else if self
+                .bridging
+                .cleaned_later
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                "external_bridge_unsupported: the start-up cleanup failed and a later one succeeded; restart the node program to bridge".to_owned()
             } else {
                 "external_bridge_unsupported".to_owned()
             });
