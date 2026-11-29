@@ -555,3 +555,13 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 ## 旧版节点程序读不出新版主机标记（运维）
 
 内核 0.4 起，Linux 完整节点（`anixops-mesh run`）在开启 IPv4 转发前，会在主机标记 `/run/anixops-mesh-bridge-active` 中写入字段 `ipv4_forward_was_off`，以便崩溃后的清理或 `restore-host` 把转发恢复为 0。旧版节点程序（包括旧版 `anixcore` 的外部网络桥接）不认识这个字段，会把标记当作读不出：表照常删除，但标记保留，外部网络桥接一直被拒绝启动（`external_bridge_cleanup_failed`）。同一台主机上新旧版本混用，或从新版降级到旧版时，先停止所有节点程序，确认没有进程持有 `/run/anixops-mesh-host.lock`，再执行新版的 `anixops-mesh restore-host`（会按标记恢复转发并删除标记）；没有新版程序时手工删除该标记文件，并按需自行确认 `net.ipv4.ip_forward` 的取值。标记位于 `/run`，重启主机后也会消失。
+
+## 合并队列的一次性设置（机主）
+
+CI 已支持合并队列（`merge_group` 事件；见 `AGENT.md`「合并队列」）。在仓库设置里做一次下列操作后才会生效；在此之前 CI 与以前完全一致（PR 上照常运行 macOS 任务）：
+
+1. Settings → General → Pull Requests：开启 Allow auto-merge。
+2. Settings → Rules → Rulesets：给 `main` 的规则集开启 Require status checks to pass，只需列入 `CI summary`；并开启 Require merge queue，参数：合并方式 Squash，build concurrency 3，min group size 1，max group size 5，wait time 5 分钟，timeout 120 分钟，只合并不失败的 PR（Only merge non-failing pull requests）。
+3. 创建标签 `ci:apple`（给 PR 加上它并重新运行 CI，macOS 任务就在 PR 上运行）。
+
+CI 通过仓库的 `rules/branches/main` 接口检测 `merge_queue` 规则；检测失败按“未启用”处理，不会跳过任何 macOS 验证。
