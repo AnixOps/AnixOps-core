@@ -450,22 +450,27 @@ fn subnet_kind<'a>(settings: &'a MeshSettings, current: &Snapshot, cidr: &IpNet)
     {
         return SubnetKind::External(route);
     }
-    if settings.region_info.is_some()
-        && advertisers(current, cidr)
+    // Rule ③: advertised by a border node, outside this network and inside
+    // another region's directory subnet. Anything else a border node
+    // advertises (for instance as a legacy bridge) is a lan.
+    if let Some(info) = &settings.region_info {
+        if advertisers(current, cidr)
             .first()
             .is_some_and(|member| is_border(settings, member))
-        && !settings
-            .virtual_subnets()
-            .iter()
-            .any(|subnet| subnet.covers(cidr))
-    {
-        return SubnetKind::Summary;
+            && !settings
+                .virtual_subnets()
+                .iter()
+                .any(|subnet| subnet.covers(cidr))
+            && summary_region(info, cidr).is_some_and(|code| code != info.code)
+        {
+            return SubnetKind::Summary;
+        }
     }
     SubnetKind::Lan
 }
 
-/// `subnets[].region` of a `summary` subnet: the directory region whose
-/// subnet contains the cidr, the longest prefix when several do.
+/// The directory region whose subnet contains the cidr, the longest prefix
+/// when several do: `subnets[].region` of a `summary` subnet.
 fn summary_region<'a>(info: &'a RegionInfo, cidr: &IpNet) -> Option<&'a str> {
     info.directory
         .iter()
@@ -1207,11 +1212,19 @@ mod tests {
             neighbours: vec![3],
             members: vec![
                 // The border node advertises the other region's range and
-                // a business subnet of it.
+                // a business subnet of it, plus a legacy range and a business
+                // range of no directory region (it also bridges a legacy
+                // network), and a slice of this network's own subnet.
                 member(
                     3,
                     "10.144.0.3",
-                    &["10.150.0.0/16", "10.150.7.0/24", "192.168.1.0/24"],
+                    &[
+                        "10.150.0.0/16",
+                        "10.150.7.0/24",
+                        "192.168.1.0/24",
+                        "10.144.0.0/16",
+                        "10.144.0.128/25",
+                    ],
                     Vec::new(),
                 ),
                 // Not a border node: the same range from it is a lan.
@@ -1252,11 +1265,19 @@ mod tests {
         let summary = subnet("10.150.0.0/16");
         assert_eq!(summary["kind"], "summary");
         assert_eq!(summary["region"], "ap");
-        // The longest directory prefix names the region; a range of no
-        // listed region is a summary of none.
+        // The longest directory prefix names the region.
+        assert_eq!(subnet("10.150.7.0/24")["kind"], "summary");
         assert_eq!(subnet("10.150.7.0/24")["region"], "ap");
-        assert_eq!(subnet("192.168.1.0/24")["kind"], "summary");
-        assert_eq!(subnet("192.168.1.0/24")["region"], Value::Null);
+        // A border node's ranges outside every other region's directory
+        // subnet are lan, not summary: a business range, a legacy range
+        // that is not in the directory, and a slice of the own region's
+        // subnet (listed in the directory, but under the own code).
+        for cidr in ["192.168.1.0/24", "10.144.0.0/16", "10.144.0.128/25"] {
+            assert_eq!(subnet(cidr)["kind"], "lan", "{cidr}");
+        }
+        // A lan carries this network's own region, never `null` here.
+        assert_eq!(subnet("192.168.1.0/24")["region"], "eu");
+        assert_eq!(subnet("10.144.0.0/16")["region"], "eu");
         let lan = subnet("10.170.0.0/16");
         assert_eq!(lan["kind"], "lan");
         assert_eq!(lan["region"], "eu");
