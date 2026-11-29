@@ -24,6 +24,8 @@ pub mod device;
 pub mod device_log;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod device_run;
+#[cfg(target_os = "linux")]
+pub mod forward_linux;
 #[cfg(target_os = "macos")]
 pub mod forward_macos;
 #[cfg(windows)]

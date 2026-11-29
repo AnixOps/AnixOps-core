@@ -13,7 +13,7 @@ behaviour: the testbed only builds the wires, starts programs and observes
 them from outside (ping, status lines on stdout, exit codes).
 
 Must run as root (CI uses sudo). Only the standard library and the `ip`,
-`ping`, `sysctl` and `openssl` programs are used.
+`ping`, `sysctl`, `unshare`, `flock`, `mount` and `openssl` programs are used.
 """
 
 import base64
@@ -81,17 +81,17 @@ class Node:
         self.stderr_path = os.path.join(lab.workdir, f"{name}.stderr")
         self.process = None
 
-    def start(self):
+    def start(self, readonly_sysctl=False):
         with open(self.path, "w", encoding="utf-8") as handle:
             json.dump(self.config, handle, indent=2)
         os.chmod(self.path, 0o600)
         stdout = open(self.stdout_path, "w", encoding="utf-8")
         stderr = open(self.stderr_path, "w", encoding="utf-8")
         self.process = subprocess.Popen(
-            [
-                "ip", "netns", "exec", self.machine.ns,
-                self.lab.binary, "run", "--config", self.path, "--interface", self.interface,
-            ],
+            self.machine.node_command(
+                [self.lab.binary, "run", "--config", self.path, "--interface", self.interface],
+                readonly_sysctl,
+            ),
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
@@ -219,7 +219,7 @@ class ManagedNode:
         stdout = open(self.stdout_path, "w", encoding="utf-8")
         stderr = open(self.stderr_path, "w", encoding="utf-8")
         self.process = subprocess.Popen(
-            ["ip", "netns", "exec", self.machine.ns, self.lab.anixcore, "run", "-c", self.path],
+            self.machine.node_command([self.lab.anixcore, "run", "-c", self.path]),
             stdout=stdout, stderr=stderr, start_new_session=True)
         stdout.close()
         stderr.close()
@@ -301,11 +301,84 @@ class Machine:
         self.ns = f"{lab.prefix}-{name}"
         self.addresses = {}
         self.links = 0
+        # Lock holders started by hold_host_lock and not yet released; the
+        # lab kills them at teardown.
+        self.lock_holders = []
+        self.run_dir = os.path.join(lab.workdir, f"run-{name}")
+        os.mkdir(self.run_dir, 0o755)
+        # mkdir honours the umask, so set the mode again.
+        os.chmod(self.run_dir, 0o755)
         run(["ip", "netns", "add", self.ns])
         self.exec(["ip", "link", "set", "lo", "up"])
 
     def exec(self, args, check=True, timeout=30):
         return run(["ip", "netns", "exec", self.ns, *args], check=check, timeout=timeout)
+
+    def node_command(self, args, readonly_sysctl=False):
+        """The command that runs `args` as this machine's node process.
+
+        It runs in the machine's network namespace and in a private mount
+        namespace with the machine's own directory bind-mounted on /run. A
+        real host has its own /run, so each machine gets its own host lock
+        and bridge mark, as separate hosts would; without this every
+        namespace would share the lab host's /run and contend for one lock.
+        With `readonly_sysctl` /proc/sys is also remounted read-only, so a
+        scenario can make switching `net.ipv4.ip_forward` on fail.
+        """
+        if readonly_sysctl:
+            script = ('mount --bind "$1" /run && mount --bind /proc/sys /proc/sys '
+                      '&& mount -o remount,bind,ro /proc/sys && shift && exec "$@"')
+        else:
+            script = 'mount --bind "$1" /run && shift && exec "$@"'
+        return ["ip", "netns", "exec", self.ns, "unshare", "--mount", "--propagation", "private",
+                "sh", "-c", script, "sh", self.run_dir, *args]
+
+    def hold_host_lock(self):
+        """Holds this machine's host lock from outside, as another process of
+        the host would, and returns the holder.
+
+        The holder runs on the lab host, not in the namespace: the lock file
+        is the one the node sees as /run/anixops-mesh-host.lock. Returns once
+        the lock is seen held.
+        """
+        path = os.path.join(self.run_dir, "anixops-mesh-host.lock")
+        holder = subprocess.Popen(["flock", "-n", path, "sleep", "3600"], start_new_session=True)
+        self.lock_holders.append(holder)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if holder.poll() is not None:
+                raise LabError(f"{self.name}: the lock holder exited {holder.returncode}")
+            # A second non-blocking flock fails only while the holder has it.
+            if subprocess.run(["flock", "-n", path, "true"]).returncode != 0:
+                return holder
+            time.sleep(0.1)
+        raise LabError(f"{self.name}: the host lock is not held within 5 s")
+
+    def release_host_lock(self, holder):
+        os.killpg(holder.pid, signal.SIGTERM)
+        holder.wait(timeout=5)
+        if holder in self.lock_holders:
+            self.lock_holders.remove(holder)
+
+    def nft_tables(self):
+        """The nftables tables of this machine, as (family, name) pairs."""
+        listing = json.loads(self.exec(["nft", "-j", "list", "tables"]).stdout or "{}")
+        return [(item["table"]["family"], item["table"]["name"])
+                for item in listing.get("nftables", []) if "table" in item]
+
+    def run_node_tool(self, args, timeout=30):
+        """Runs `args` as a one-shot node command in this machine, as
+        node_command does for `run`, and raises LabError with the standard
+        error if it exits non-zero."""
+        result = subprocess.run(self.node_command(args), capture_output=True, text=True,
+                                timeout=timeout, check=False)
+        if result.returncode != 0:
+            raise LabError(f"{self.name}: {' '.join(args)} exited {result.returncode}: "
+                           f"{result.stderr.strip()}")
+        return result
+
+    def read_sysctl(self, key):
+        return self.exec(["sysctl", "-n", key]).stdout.strip()
 
     def sysctl(self, key, value):
         self.exec(["sysctl", "-q", "-w", f"{key}={value}"])
@@ -316,7 +389,8 @@ class Machine:
 
     def ping(self, address, count=1, wait=1):
         result = self.exec(
-            ["ping", "-n", "-q", "-c", str(count), "-W", str(wait), address],
+            ["ping", *(["-6"] if ":" in address else []),
+             "-n", "-q", "-c", str(count), "-W", str(wait), address],
             check=False,
             timeout=count * wait + 10,
         )
@@ -325,7 +399,8 @@ class Machine:
     def flood(self, address, count=20, size=1000):
         """Sends `count` pings of `size` bytes quickly; returns answers received."""
         result = self.exec(
-            ["ping", "-n", "-q", "-c", str(count), "-s", str(size), "-i", "0.05", "-W", "1", address],
+            ["ping", *(["-6"] if ":" in address else []),
+             "-n", "-q", "-c", str(count), "-s", str(size), "-i", "0.05", "-W", "1", address],
             check=False,
             timeout=count + 15,
         )
@@ -447,11 +522,13 @@ class Lab:
         host.exec(["ip", "route", "add", "default", "via", f"{cidr_base}.1"])
         return f"{cidr_base}.10"
 
-    def link(self, first, second, first_cidr, second_cidr, first_name=None):
+    def link(self, first, second, first_cidr, second_cidr, first_name=None,
+             first_cidr6=None, second_cidr6=None):
         """A direct veth between two machines; returns (first_link, second_link).
 
         `first_name` names the link on the first machine (e.g. an external
-        interface a configuration refers to)."""
+        interface a configuration refers to). The optional IPv6 addresses are
+        added without duplicate address detection, so they work at once."""
         outer, inner = self._veth()
         run(["ip", "link", "add", outer, "type", "veth", "peer", "name", inner])
         run(["ip", "link", "set", outer, "netns", first.ns])
@@ -461,6 +538,10 @@ class Lab:
         second.exec(["ip", "link", "set", inner, "name", slink])
         first.exec(["ip", "addr", "add", first_cidr, "dev", flink])
         second.exec(["ip", "addr", "add", second_cidr, "dev", slink])
+        if first_cidr6 is not None:
+            first.exec(["ip", "-6", "addr", "add", first_cidr6, "dev", flink, "nodad"])
+        if second_cidr6 is not None:
+            second.exec(["ip", "-6", "addr", "add", second_cidr6, "dev", slink, "nodad"])
         first.exec(["ip", "link", "set", flink, "up"])
         second.exec(["ip", "link", "set", slink, "up"])
         return flink, slink
@@ -492,6 +573,12 @@ class Lab:
     def close(self, failed):
         for node in self.nodes:
             node.stop()
+        for machine in list(self.machines.values()) + [self.switch]:
+            for holder in machine.lock_holders:
+                if holder.poll() is None:
+                    os.killpg(holder.pid, signal.SIGKILL)
+                    holder.wait(timeout=5)
+            machine.lock_holders.clear()
         if failed:
             for node in self.nodes:
                 print(f"=== {node.name} ({node.machine.name})")
@@ -507,7 +594,7 @@ class Lab:
 def mesh_config(lab, name, network, address, *, kind="managed", secure=None, cipher=None,
                 members=None, listen=True, role="full", peers=(), relay=None,
                 advertise=(), accept=None, secret=None, hostname=None,
-                node_extra=None, top=None):
+                node_extra=None, top=None, address_v6=None):
     """A node configuration in the format of docs/architecture/mesh-module.md.
 
     `members` names the nodes whose static keys go into `native_keys`
@@ -527,6 +614,8 @@ def mesh_config(lab, name, network, address, *, kind="managed", secure=None, cip
     node = {"address": address, "role": role, "hostname": hostname or name}
     if kind == "managed" or secure:
         node["private_key"] = private
+    if address_v6 is not None:
+        node["address_v6"] = address_v6
     if listen and role == "full":
         node["listen"] = [{"transport": "tcp", "port": LISTEN_PORT},
                           {"transport": "udp", "port": LISTEN_PORT}]

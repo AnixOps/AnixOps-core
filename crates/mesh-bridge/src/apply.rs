@@ -136,7 +136,7 @@ impl Host for SystemHost {
 
 /// Deletes the tracked connections from any of `pairs` (sources,
 /// destinations). One dump, then one delete per selected entry.
-fn flush(host: &dyn Host, pairs: &[(Vec<IpNet>, Vec<IpNet>)]) -> io::Result<usize> {
+pub(crate) fn flush(host: &dyn Host, pairs: &[(Vec<IpNet>, Vec<IpNet>)]) -> io::Result<usize> {
     if pairs.iter().all(|(s, d)| s.is_empty() || d.is_empty()) {
         return Ok(0);
     }
@@ -706,7 +706,7 @@ pub fn parse_counters(json: &str) -> io::Result<Counters> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use super::*;
@@ -714,21 +714,21 @@ mod tests {
     use crate::status::digest;
 
     #[derive(Default)]
-    struct FakeHost {
-        sysctl: Mutex<HashMap<String, String>>,
-        scripts: Mutex<Vec<String>>,
-        fail_nft: Mutex<bool>,
+    pub(crate) struct FakeHost {
+        pub(crate) sysctl: Mutex<HashMap<String, String>>,
+        pub(crate) scripts: Mutex<Vec<String>>,
+        pub(crate) fail_nft: Mutex<bool>,
         /// (family, name) of the tables "on the host".
-        tables: Mutex<Vec<(String, String)>>,
+        pub(crate) tables: Mutex<Vec<(String, String)>>,
         /// The last script that created each table, to list its sets.
-        table_scripts: Mutex<HashMap<String, String>>,
+        pub(crate) table_scripts: Mutex<HashMap<String, String>>,
         /// Tracked connections "in the kernel".
-        flows: Mutex<Vec<Flow>>,
-        fail_conntrack: Mutex<bool>,
+        pub(crate) flows: Mutex<Vec<Flow>>,
+        pub(crate) fail_conntrack: Mutex<bool>,
     }
 
     impl FakeHost {
-        fn with_forwarding(v4: &str, v6: &str) -> Arc<Self> {
+        pub(crate) fn with_forwarding(v4: &str, v6: &str) -> Arc<Self> {
             let host = Self::default();
             host.sysctl
                 .lock()
@@ -740,7 +740,7 @@ mod tests {
                 .insert(IPV6_FORWARD.into(), v6.into());
             Arc::new(host)
         }
-        fn v4(&self) -> String {
+        pub(crate) fn v4(&self) -> String {
             self.sysctl.lock().unwrap()[IPV4_FORWARD].clone()
         }
     }
