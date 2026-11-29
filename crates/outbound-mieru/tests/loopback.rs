@@ -65,6 +65,28 @@ impl ServerConn {
     }
 }
 
+/// Reads the next client segment. Once the server has refused the target the
+/// client may already have dropped the stream; on macOS closing a socket with
+/// unread data sends an RST, so the read can fail with ECONNRESET instead of
+/// returning EOF. After the refusal that counts as the client having closed.
+/// Before it (or in any other scenario) a reset is still a test failure.
+async fn next_or_closed(conn: &mut ServerConn, refused: bool) -> Option<Segment> {
+    match conn.next().await {
+        Ok(segment) => segment,
+        Err(err) if refused && peer_gone(&err) => None,
+        Err(err) => panic!("server read failed: {err}"),
+    }
+}
+
+fn peer_gone(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
 /// Echo server: checks the open request, answers with `reply_code`, echoes
 /// data and, after `close_after` echoed bytes, closes the session. Returns
 /// the client segment kinds it saw.
@@ -81,7 +103,8 @@ async fn serve_one(
     let mut session_id = 0;
     let mut echoed = 0;
     let mut opened = false;
-    while let Some(segment) = conn.next().await.unwrap() {
+    let mut refused = false;
+    while let Some(segment) = next_or_closed(&mut conn, refused).await {
         kinds.push(segment.metadata.kind);
         let hint = user_hint(USER.as_bytes(), conn.reader.peer_nonce().unwrap());
         assert_eq!(conn.reader.peer_nonce().unwrap()[20..], hint);
@@ -114,9 +137,12 @@ async fn serve_one(
             .await
             .unwrap();
             if reply_code != 0 {
-                conn.send(session_id, Kind::CloseSessionRequest, &[])
-                    .await
-                    .unwrap();
+                refused = true;
+                // The client may already be gone; a failed close is fine.
+                if let Err(err) = conn.send(session_id, Kind::CloseSessionRequest, &[]).await {
+                    assert!(peer_gone(&err), "server close failed: {err}");
+                    break;
+                }
             }
         }
         if opened && reply_code == 0 && !stream.is_empty() {
