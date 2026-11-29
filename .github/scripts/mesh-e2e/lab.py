@@ -109,6 +109,12 @@ class Node:
                 os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait(timeout=5)
 
+    def kill(self):
+        """Stops the process the hard way, as a crash or power loss would."""
+        if self.process and self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait(timeout=5)
+
     def exit_code(self, timeout):
         """Waits for the process to end on its own and returns its exit code."""
         try:
@@ -199,6 +205,28 @@ class Machine:
             timeout=count * wait + 10,
         )
         return result.returncode == 0
+
+    def flood(self, address, count=20, size=1000):
+        """Sends `count` pings of `size` bytes quickly; returns answers received."""
+        result = self.exec(
+            ["ping", "-n", "-q", "-c", str(count), "-s", str(size), "-i", "0.05", "-W", "1", address],
+            check=False,
+            timeout=count + 15,
+        )
+        for line in result.stdout.splitlines():
+            if "received" in line:
+                return int(line.split(",")[1].split()[0])
+        return 0
+
+    def dns(self, server, name, qtype="A", tcp=False):
+        """One DNS query from this machine: {"rcode", "answers"} or {"error"}."""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dnsq.py")
+        args = ["python3", "-I", script, server, name, qtype] + (["--tcp"] if tcp else [])
+        result = self.exec(args, check=False, timeout=15)
+        try:
+            return json.loads(result.stdout.strip().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            return {"error": result.stderr.strip()}
 
     def reach(self, address, timeout=30):
         """Pings until one answer comes back; fails after `timeout` seconds."""
@@ -302,6 +330,21 @@ class Lab:
         host.exec(["ip", "route", "add", "default", "via", f"{cidr_base}.1"])
         return f"{cidr_base}.10"
 
+    def link(self, first, second, first_cidr, second_cidr):
+        """A direct veth between two machines; returns (first_link, second_link)."""
+        outer, inner = self._veth()
+        run(["ip", "link", "add", outer, "type", "veth", "peer", "name", inner])
+        run(["ip", "link", "set", outer, "netns", first.ns])
+        run(["ip", "link", "set", inner, "netns", second.ns])
+        flink, slink = first.next_link(), second.next_link()
+        first.exec(["ip", "link", "set", outer, "name", flink])
+        second.exec(["ip", "link", "set", inner, "name", slink])
+        first.exec(["ip", "addr", "add", first_cidr, "dev", flink])
+        second.exec(["ip", "addr", "add", second_cidr, "dev", slink])
+        first.exec(["ip", "link", "set", flink, "up"])
+        second.exec(["ip", "link", "set", slink, "up"])
+        return flink, slink
+
     def set_link(self, machine, link, up):
         machine.exec(["ip", "link", "set", link, "up" if up else "down"])
 
@@ -336,12 +379,15 @@ class Lab:
 
 def mesh_config(lab, name, network, address, *, kind="managed", secure=None, cipher=None,
                 members=None, listen=True, role="full", peers=(), relay=None,
-                advertise=(), accept=None, secret=None, hostname=None):
+                advertise=(), accept=None, secret=None, hostname=None,
+                node_extra=None, top=None):
     """A node configuration in the format of docs/architecture/mesh-module.md.
 
     `members` names the nodes whose static keys go into `native_keys`
     (managed networks); the node's own key is always set as `private_key`.
-    `peers` is a list of (address, transport) pairs.
+    `peers` is a list of (address, transport) pairs. `node_extra` adds
+    fields to `node`; `top` adds top-level sections (host_groups, dns,
+    routing).
     """
     private, _ = lab.key(name)
     net = {"name": network, "secret": secret or f"{network}-secret", "kind": kind}
@@ -373,4 +419,8 @@ def mesh_config(lab, name, network, address, *, kind="managed", secure=None, cip
         subnets["accept"] = list(accept)
     if subnets:
         config["subnets"] = subnets
+    if node_extra:
+        config["node"].update(node_extra)
+    if top:
+        config.update(top)
     return config
