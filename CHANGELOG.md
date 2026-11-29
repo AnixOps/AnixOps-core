@@ -33,6 +33,7 @@
 
 - 新增控制命令 `path_latency`（`docs/architecture/connection-details.md` §5）：只在客户端发出请求时探测，不在后台探测、不写日志。对 `set_network` 给出的 `router` 发一次不需要特权的 ICMP Echo（Linux / macOS / iOS / Android 用 `SOCK_DGRAM` ICMP 套接字并经套接字保护离开物理网络，Windows 用 `IcmpSendEcho`；没有 `router` 时 `gateway` 为 `null`），对配置中前 4 个上游 DNS 服务器各发一次根域 `NS` 查询（按服务器平时的路径，不经缓存），返回 `{measured_at_ms, gateway, dns}`；失败用 `error`：`timeout`、`unreachable`、`not_permitted`（Linux 的 `ping_group_range` 不含本进程等）、`unsupported`。`timeout_ms` 默认 1000，超出 100–3000 时取边界值；同一时间只探测一次，距上次探测不到 2 秒的请求返回上次结果。
 - 连接列表（`connections`）新增可省字段（`docs/architecture/connection-details.md` §3、§4），旧字段不变，没有值时省略：`process_path`、`pid`（与 `process` 同一次进程查找得到；`PROCESS-NAME` 仍只匹配文件名）、`source`（`{"kind": "local"}`，或局域网共享设备 `{"kind": "lan", "address", "device"}`，`device` 取自 `set_devices`；`process` 对局域网设备仍写 `LAN <地址>`）、`remote_ip`（引擎已知的目标地址：IP 目标、为规则或直连解析出的地址、Fake-IP 还原后解析出的地址；经代理且未在本地解析的域名没有）、`remote_geo`（`remote_ip` 落在已加载的 `geoip-<cc>` / `asn-<number>` 规则集里的国家与 AS 号，确定地址时算一次；不做在线查询，不新增地址库）、`route_trace`（判定轨迹：试过未命中的规则最多保留最后 16 条与总数、被域名索引越过的规则数、命中的规则、策略组及选择原因、最终出口）。新增控制命令 `connection_details` / `set_connection_details`（`process`、`route_trace` 两个开关，默认都关闭，只影响之后新建的连接，到引擎停止为止有效）：`process` 打开后桌面端对每条连接都查进程，即使配置里没有 `PROCESS-NAME` 规则；`route_trace` 打开后每次规则判定才记录轨迹，关闭时不分配。开关关闭时进程查找与规则判定的行为和性能与之前相同。
+- 路径延迟的网关 ICMP 探测（`path_latency`）只接受来自被探测地址、且回显载荷与本次发送一致的应答：每次探测带独立的随机载荷并用 `recvfrom` 核对来源，修复 macOS 上无特权 ICMP 套接字会收到其他探测应答而给出错误延迟的问题。
 
 ## v0.3.0 - 2026-11-27
 
