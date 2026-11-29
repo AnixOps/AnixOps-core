@@ -33,6 +33,16 @@
 //! does a node program clear the bridge tables, under the host lock, at
 //! start-up (bridges on or off) and when it goes. Off and without the mark,
 //! the node never calls `nft` or touches conntrack.
+//!
+//! On Linux, a network that advertises subnets this machine carries routes
+//! the mesh to them through a `mesh_bridge::router` table (requirement R10,
+//! `docs/architecture/mesh-module.md`, Linux host changes), under the same
+//! host lock and the same active mark as the bridges. The first such network
+//! takes the lock if no bridge holds it yet, cleans up what an earlier
+//! process left and probes nftables ([`Bridging::routers`]); that is tried
+//! once per process, so a process that lost the lock to a `run` node stays
+//! without routing, and withdraws its advertised subnets
+//! (`subnet_router_lock_held`), until it restarts.
 //! The top-level `region` object starts the region measurement and, on
 //! border nodes, the probe responder.
 
@@ -209,7 +219,7 @@ struct Inner {
     /// The operator's switch (`mesh_host_groups`, off by default): off, no
     /// network takes `host_groups`.
     host_groups_enabled: AtomicBool,
-    bridging: Bridging,
+    bridging: Arc<Bridging>,
     /// Held by the task that replaces the networks, not by the request:
     /// a request that times out does not let the next one start while
     /// the first is still at work.
@@ -222,11 +232,18 @@ struct Inner {
     region: Mutex<RegionRuntime>,
 }
 
-/// The host side of external bridges.
+/// The host side of external bridges and, on Linux, of the subnet routers:
+/// both go through the one host, forwarding switch, lock and mark.
 struct Bridging {
     host: Arc<dyn BridgeHost>,
     forwarding: Arc<Forwarding>,
-    /// Held while this process may bridge; `None`: it does not.
+    /// The operator turned bridges on and nftables took the probe: this
+    /// process may bridge ([`Bridging::available`]). Only then is the
+    /// capability listed. Implies `lock`.
+    bridges: bool,
+    /// The host lock, held for the life of the process, when `bridges`;
+    /// `None` otherwise. The routers of Linux take the lock on their own
+    /// terms when this is `None` ([`Bridging::routers`]).
     lock: Option<HostLock>,
     /// Another process holds the host's bridge lock.
     lock_held: bool,
@@ -236,6 +253,53 @@ struct Bridging {
     /// [`mesh_bridge::lock::ACTIVE_MARK_PATH`] (another path in tests);
     /// `None`: never written.
     mark: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    routing: Routing,
+}
+
+/// The host lock of the subnet routers, taken when the first network needs
+/// one.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Routing {
+    /// [`mesh_bridge::lock::LOCK_PATH`] (another path in tests); `None`:
+    /// the routers never change the host.
+    lock_path: Option<String>,
+    state: Mutex<RoutingState>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct RoutingState {
+    /// Held from the first network that needs a router until the process
+    /// ends, unless `Bridging::lock` holds the lock already.
+    lock: Option<HostLock>,
+    /// The one attempt this process makes.
+    outcome: Option<Result<(), RouterRefusal>>,
+}
+
+/// Why this process has no subnet router.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+enum RouterRefusal {
+    /// Another process holds the host lock.
+    LockHeld,
+    /// Something else failed; nothing is left installed.
+    Failed(String),
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for RouterRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LockHeld => write!(
+                f,
+                "another node program holds {}, so no subnet is routed or advertised",
+                mesh_bridge::lock::LOCK_PATH
+            ),
+            Self::Failed(detail) => f.write_str(detail),
+        }
+    }
 }
 
 impl Bridging {
@@ -249,10 +313,13 @@ impl Bridging {
         Self {
             forwarding: Forwarding::new(host.clone()),
             host,
+            bridges: false,
             lock: None,
             lock_held: false,
             cleanup_failed: None,
             mark: None,
+            #[cfg(target_os = "linux")]
+            routing: Routing::default(),
         }
     }
 
@@ -276,13 +343,18 @@ impl Bridging {
     /// failed cleanup raises `external_bridge_cleanup_failed` and keeps the
     /// mark, with the tracked connections still to be deleted in it.
     ///
-    /// The switch decides only the probe and `mesh_external_bridge`: the
-    /// same lock also guards the Linux subnet router's tables (#379), which
-    /// take it on their own terms.
+    /// The switch decides only the probe, the lock held for the life of the
+    /// process and `mesh_external_bridge`: the same lock also guards the
+    /// Linux subnet routers' tables (#379), which take it later, on their
+    /// own terms, when this process does not hold it ([`Bridging::routers`]).
     fn start(enabled: bool, host: Arc<dyn BridgeHost>, lock_path: &str, mark: &Path) -> Self {
         let mut bridging = Self::with_host(host);
         let left = std::fs::symlink_metadata(mark).is_ok();
         bridging.mark = Some(mark.to_owned());
+        #[cfg(target_os = "linux")]
+        {
+            bridging.routing.lock_path = Some(lock_path.to_owned());
+        }
         if !enabled && !left {
             return bridging;
         }
@@ -310,6 +382,7 @@ impl Bridging {
             }
         }
         if !enabled {
+            // The lock goes again: the routers take it when they need it.
             return bridging;
         }
         if let Err(error) = mesh_bridge::probe(bridging.host.as_ref()) {
@@ -317,19 +390,104 @@ impl Bridging {
             return bridging;
         }
         bridging.lock = Some(lock);
+        bridging.bridges = true;
         bridging
     }
 
+    /// This process may bridge: the operator turned bridges on and the lock
+    /// and the probe went through. Not the same as holding the lock, which
+    /// a subnet router may do on its own.
     fn available(&self) -> bool {
-        self.lock.is_some()
+        self.bridges
     }
 
-    /// Writes the mark before a bridge is installed; what it holds stays.
-    fn mark_active(&self) -> io::Result<()> {
+    /// This process holds the host lock, for bridges or for a router.
+    fn holds_lock(&self) -> bool {
+        self.lock.is_some() || self.routing_holds_lock()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn routing_holds_lock(&self) -> bool {
+        lock(&self.routing.state).lock.is_some()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn routing_holds_lock(&self) -> bool {
+        false
+    }
+
+    /// Linux: makes sure this process may install subnet routers, once; the
+    /// first call decides for the life of the process. Holds the lock when
+    /// the bridges do already (they cleaned up and probed at start).
+    /// Otherwise takes it ([`mesh_bridge::lock::acquire_waiting`]), cleans
+    /// up what an earlier process left, as the lock holder (no bridge of
+    /// this process exists, since it did not hold the lock), and probes
+    /// nftables. Blocks: call it off the async threads.
+    ///
+    /// A process that cannot take the lock because a `run` node (or another
+    /// node program) holds it stays without routers, `LockHeld`, until it
+    /// restarts: trying again at every network could take the lock between
+    /// two networks of one apply and clean up under the first one's tables.
+    #[cfg(target_os = "linux")]
+    fn routers(&self) -> Result<(), RouterRefusal> {
+        let mut state = lock(&self.routing.state);
+        if let Some(outcome) = &state.outcome {
+            return outcome.clone();
+        }
+        let outcome = self.take_routing_lock().map(|held| state.lock = held);
+        state.outcome = Some(outcome.clone());
+        outcome
+    }
+
+    /// [`Bridging::routers`] without the cache: the lock to hold, if it is
+    /// a new one.
+    #[cfg(target_os = "linux")]
+    fn take_routing_lock(&self) -> Result<Option<HostLock>, RouterRefusal> {
+        if self.lock.is_some() {
+            return Ok(None);
+        }
+        let (Some(path), Some(mark)) = (self.routing.lock_path.as_deref(), self.mark.as_deref())
+        else {
+            return Err(RouterRefusal::Failed(
+                "the host lock and the active mark are not set up".to_owned(),
+            ));
+        };
+        let held = match mesh_bridge::lock::acquire_waiting(path) {
+            Ok(held) => held,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Err(RouterRefusal::LockHeld)
+            }
+            Err(error) => return Err(RouterRefusal::Failed(format!("{path}: {error}"))),
+        };
+        let failed =
+            |context: &str, error: io::Error| RouterRefusal::Failed(format!("{context}: {error}"));
+        let (count, _) = crate::forward_linux::clean_host(self.host.as_ref(), mark)
+            .map_err(|error| failed("start-up cleanup", error))?;
+        if count > 0 {
+            eprintln!("mesh: removed {count} bridge or router table(s)");
+        }
+        mesh_bridge::probe(self.host.as_ref()).map_err(|error| failed("nftables probe", error))?;
+        Ok(Some(held))
+    }
+
+    /// Merges what a bridge or router is about to need into the mark
+    /// before it is installed: that the tables may be on the host, and
+    /// whether IPv4 forwarding was off while `subnets` have an IPv4 one
+    /// (Linux, [`crate::forward_linux::mark_merge`]). What the mark holds
+    /// stays.
+    fn mark_active(&self, subnets: &[IpNet]) -> io::Result<()> {
         let Some(mark) = &self.mark else {
             return Ok(());
         };
-        mesh_bridge::mark::touch(mark)
+        #[cfg(target_os = "linux")]
+        {
+            crate::forward_linux::mark_merge(self.host.as_ref(), mark, subnets)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = subnets;
+            mesh_bridge::mark::touch(mark)
+        }
     }
 
     /// Removes every bridge table on the host and the tracked connections
@@ -352,9 +510,10 @@ impl Bridging {
 }
 
 impl Drop for Inner {
-    /// At exit the bridges go first (each removes its own table), then the
-    /// cleanup runs once more (spec §15.12 item 9), when a bridge was
-    /// installed.
+    /// At exit the networks go first (each bridge and each router removes
+    /// its own table), then the cleanup runs once more (spec §15.12 item 9),
+    /// when a bridge or router was installed: this process holds the host
+    /// lock and the mark is there.
     fn drop(&mut self) {
         lock(&self.networks).clear();
         let marked = self
@@ -362,7 +521,7 @@ impl Drop for Inner {
             .mark
             .as_ref()
             .is_some_and(|mark| std::fs::symlink_metadata(mark).is_ok());
-        if self.bridging.available() && marked {
+        if self.bridging.holds_lock() && marked {
             if let Err(error) = self.bridging.cleanup() {
                 eprintln!("mesh: bridge cleanup at exit: {error}");
             }
@@ -410,10 +569,10 @@ struct Running {
     host_alerts: Vec<Alert>,
     /// The host changes, undone by `stop_running` after the task ends.
     host: Arc<HostHold>,
-    /// The subnets and group ranges the host side set up forwarding for
-    /// (macOS, Windows); `None` on Linux, where the host is looked at again
-    /// whenever the groups change ([`withheld_groups`]).
-    host_carried: Option<Vec<IpNet>>,
+    /// The subnets and group ranges the host side set up forwarding for. A
+    /// change of what the node carries restarts the network
+    /// ([`same_but_hot`]), so this is what [`withheld_groups`] judges by.
+    host_carried: Vec<IpNet>,
     /// The group ranges the driver has as withheld now.
     withheld: Vec<IpNet>,
     /// Those of them the host side listed in `host_alerts` at start.
@@ -464,7 +623,7 @@ impl ManagedMesh {
                 paths_enabled: AtomicBool::new(false),
                 regions_enabled: AtomicBool::new(false),
                 host_groups_enabled: AtomicBool::new(false),
-                bridging,
+                bridging: Arc::new(bridging),
                 applying: tokio::sync::Mutex::new(()),
                 previous: Mutex::new(None),
                 routes: HostRoutes::default(),
@@ -877,7 +1036,7 @@ impl Inner {
         }
         let overrides = self.route_overrides(&settings.network_name);
         let hub = lock(&self.hubs).get(&tag).cloned();
-        match launch(&settings, key, taken, &self.routes, &tag, hub, overrides).await {
+        match launch(&settings, key, taken, self, &tag, hub, overrides).await {
             Ok(mut running) => {
                 if let Some(section) = &settings.external_bridge {
                     if let Err(detail) = self.bridge_up(&mut running, section, &settings) {
@@ -886,11 +1045,6 @@ impl Inner {
                             settings,
                             State::Refused(FailureCode::StartRefused, detail),
                         );
-                    }
-                    // The bridge may have switched forwarding on: the
-                    // group ranges withheld at launch are looked at again.
-                    if !settings.gateway_groups().is_empty() {
-                        update_groups(&mut running, &settings, false);
                     }
                 }
                 taken.push(running.interface.clone());
@@ -917,12 +1071,14 @@ impl Inner {
                 "external_bridge_unsupported".to_owned()
             });
         }
-        self.bridging.mark_active().map_err(|error| {
-            format!(
-                "{ALERT_APPLY_FAILED}: {}: {error}",
-                mesh_bridge::lock::ACTIVE_MARK_PATH
-            )
-        })?;
+        self.bridging
+            .mark_active(section.routes())
+            .map_err(|error| {
+                format!(
+                    "{ALERT_APPLY_FAILED}: {}: {error}",
+                    mesh_bridge::lock::ACTIVE_MARK_PATH
+                )
+            })?;
         let mut bridge = Bridge::new(
             self.bridging.host.clone(),
             self.bridging.forwarding.clone(),
@@ -1270,14 +1426,15 @@ fn running_ok(running: &Running) -> bool {
 
 /// Whether `new` differs from `old` only in what a running network takes
 /// without a restart: the native key list, the `dns` section, the custom
-/// paths, the host groups, and the `external_routes` labels and
+/// paths, the host groups (as long as the subnets this node carries, the
+/// ranges it is a gateway of among them, stay), and the `external_routes` labels and
 /// `region_info` (display only: a node keeps them with its settings and
 /// nothing reads them).
 fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
-    // macOS and Windows: the host changes are made at start for the
-    // subnets carried then (gateway groups among them), so a change of
-    // those restarts the network.
-    if cfg!(any(target_os = "macos", windows)) && old.carried_subnets() != new.carried_subnets() {
+    // The host changes (the router's table, forwarding) are made at start
+    // for the subnets carried then (gateway groups among them), so a change
+    // of those restarts the network.
+    if old.carried_subnets() != new.carried_subnets() {
         return false;
     }
     let mut old = old.clone();
@@ -1364,7 +1521,7 @@ async fn launch(
     settings: &MeshSettings,
     key: KeyPair,
     taken: &[String],
-    routes: &HostRoutes,
+    inner: &Inner,
     tag: &str,
     hub: Option<Arc<Hub>>,
     overrides: Vec<IpNet>,
@@ -1401,17 +1558,14 @@ async fn launch(
     // Ours from now on, so that the host side does not count it as another
     // program's interface; held until the network ends.
     let own = crate::host_routes::claim_own_interface(&name);
-    let (forwarder, host_alerts, served) = host_side(settings, &name, &listeners).await;
+    let (forwarder, host_alerts, served) =
+        host_side(settings, &name, &listeners, &inner.bridging).await;
     // What the host side left of the advertised subnets and group ranges,
-    // for the group changes to come; Linux looks at the host each time.
-    let host_carried = host_carried(&served);
+    // for the group changes to come.
+    let host_carried = served.carried_subnets();
     let withheld = served.withheld_groups.clone();
-    // macOS and Windows list them in the host side's alert already.
-    let withheld_listed = if host_carried.is_some() {
-        withheld.clone()
-    } else {
-        Vec::new()
-    };
+    // The host side lists them in its alert already.
+    let withheld_listed = withheld.clone();
     let group_alert = group_alert(&withheld, &withheld_listed);
     let (stop, stopped) = oneshot::channel::<()>();
     let (native_keys, keys) = watch::channel(settings.native_keys.clone());
@@ -1433,7 +1587,7 @@ async fn launch(
     let held = Arc::new(HostHold::new(&settings.network_name, forwarder));
     let held_by_driver = Arc::clone(&held);
     let held_by_task = Arc::clone(&held);
-    let host = (routes.clone(), tag.to_owned());
+    let host = (inner.routes.clone(), tag.to_owned());
     let task = tokio::spawn(async move {
         let _own = own;
         let until = async {
@@ -1576,28 +1730,9 @@ static UNDOING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The guard of a network's host changes, held while it runs.
 type HostGuard = Option<Box<dyn serve::HostForwarder>>;
 
-/// Linux: the managed networks are not wired to the subnet router yet (only
-/// `anixops-mesh run` uses it, docs/architecture/mesh-module.md, "Linux
-/// 主机改动"), so they change nothing on the host here.
-/// Only the host group ranges it is a gateway of are checked, read-only:
-/// a range the machine does not carry is withheld ([`withheld_groups`]).
-#[cfg(target_os = "linux")]
-async fn host_side(
-    settings: &MeshSettings,
-    interface: &str,
-    _listeners: &Listeners,
-) -> (HostGuard, Vec<Alert>, MeshSettings) {
-    let mut served = settings.clone();
-    served.withheld_groups = withheld_groups(settings, interface, &None);
-    log_withheld(&served.network_name, &served.withheld_groups);
-    // The alert is the network's own (`Running::group_alert`): it follows
-    // the group changes.
-    (None, Vec::new(), served)
-}
-
 /// The alert for the group ranges this node is a gateway of but does not
-/// carry, less those the host side already listed at start (`listed`,
-/// macOS and Windows, in [`withdrawn_alert`]).
+/// carry, less those the host side already listed at start (`listed`, in
+/// [`withdrawn_alert`]).
 fn group_alert(withheld: &[IpNet], listed: &[IpNet]) -> Option<Alert> {
     let new: Vec<IpNet> = withheld
         .iter()
@@ -1607,11 +1742,7 @@ fn group_alert(withheld: &[IpNet], listed: &[IpNet]) -> Option<Alert> {
     if new.is_empty() {
         return None;
     }
-    let why = if cfg!(target_os = "linux") {
-        "this machine does not carry them (no interface on the range, or the host does not forward)"
-    } else {
-        "forwarding was set up without them when the network started; this node carries them only after the network restarts and the host setup succeeds"
-    };
+    let why = "forwarding was set up without them when the network started; this node carries them only after the network restarts and the host setup succeeds";
     Some(Alert {
         code: AlertCode::AdvertiseWithdrawn,
         address: None,
@@ -1624,7 +1755,7 @@ fn group_alert(withheld: &[IpNet], listed: &[IpNet]) -> Option<Alert> {
 /// this machine does not carry now, and updates the alert. `force`: also
 /// when the withheld ranges did not change (the groups did).
 fn update_groups(running: &mut Running, settings: &MeshSettings, force: bool) {
-    let withheld = withheld_groups(settings, &running.interface, &running.host_carried);
+    let withheld = withheld_groups(settings, &running.host_carried);
     if !force && withheld == running.withheld {
         return;
     }
@@ -1649,28 +1780,18 @@ fn log_withheld(network: &str, withheld: &[IpNet]) {
     }
 }
 
-/// What the host side set up forwarding for: `None` on Linux, where
-/// [`withheld_groups`] looks at the host itself.
-fn host_carried(served: &MeshSettings) -> Option<Vec<IpNet>> {
-    if cfg!(target_os = "linux") {
-        None
-    } else {
-        Some(served.carried_subnets())
-    }
-}
-
-/// macOS and Windows (requirement R10), as for `anixops-mesh run`: puts
-/// back what an earlier run left (once per process), allows inbound traffic
-/// to a listening full node (Windows), switches forwarding on and
-/// translates towards the advertised subnets. Advertised subnets the
-/// machine does not carry are left out of the settings the driver gets and
-/// raise an alert. Runs off the async threads: the system tools it calls
-/// take a while.
-#[cfg(any(target_os = "macos", windows))]
+/// The host side of a network (requirement R10), as for `anixops-mesh
+/// run`: puts back what an earlier run left, allows inbound traffic to a
+/// listening full node (Windows), switches forwarding on and translates
+/// (macOS, Windows) or routes (Linux) towards the advertised subnets.
+/// Advertised subnets the machine does not carry are left out of the
+/// settings the driver gets and raise an alert. Runs off the async threads:
+/// the system tools it calls take a while.
 async fn host_side(
     settings: &MeshSettings,
     interface: &str,
     listeners: &Listeners,
+    bridging: &Arc<Bridging>,
 ) -> (HostGuard, Vec<Alert>, MeshSettings) {
     let mut ports: Vec<u16> = match listeners.local_addrs() {
         Ok(addresses) => addresses
@@ -1686,7 +1807,8 @@ async fn host_side(
     ports.dedup();
     // Only a network that needs host changes takes them: on Windows the
     // first one holds the host lock for the life of the process, which
-    // would keep the client on this machine from making its own.
+    // would keep the client on this machine from making its own; on Linux
+    // the first one takes the host lock for its routers.
     let inbound = cfg!(windows) && settings.role == outbound_mesh::Role::Full && !ports.is_empty();
     if !inbound && !serve::forwards(settings) {
         return (None, Vec::new(), settings.clone());
@@ -1696,10 +1818,10 @@ async fn host_side(
     }
     let given = settings.clone();
     let interface = interface.to_owned();
+    let bridging = Arc::clone(bridging);
     let done = tokio::task::spawn_blocking(move || {
         let mut report = serve::HostReport::default();
-        let recovery = serve::recover_host_once(&mut report);
-        let side = serve::start_host(&given, &recovery, &interface, &ports, &mut report);
+        let side = host_changes(&bridging, &given, &interface, &ports, &mut report);
         (side, report)
     })
     .await;
@@ -1743,10 +1865,153 @@ async fn host_side(
     (side.forwarder, alerts, served)
 }
 
+/// macOS and Windows: puts back what an earlier run left (once per
+/// process) and starts the host changes as `run` does
+/// ([`serve::start_host`]).
+#[cfg(not(target_os = "linux"))]
+fn host_changes(
+    _bridging: &Arc<Bridging>,
+    settings: &MeshSettings,
+    interface: &str,
+    ports: &[u16],
+    report: &mut serve::HostReport,
+) -> serve::HostSide {
+    let recovery = serve::recover_host_once(report);
+    serve::start_host(settings, &recovery, interface, ports, report)
+}
+
+/// Linux: routes the virtual subnets to the advertised subnets a LAN
+/// interface of this machine is on ([`serve::linux_wanted`]), through a
+/// router table under the host lock this process holds
+/// ([`Bridging::routers`]), the same table, mark and forwarding switch
+/// `run` uses. A process that cannot hold the lock, or whose rules fail,
+/// advertises nothing.
+#[cfg(target_os = "linux")]
+fn host_changes(
+    bridging: &Arc<Bridging>,
+    settings: &MeshSettings,
+    interface: &str,
+    _ports: &[u16],
+    report: &mut serve::HostReport,
+) -> serve::HostSide {
+    let Some(wanted) = serve::linux_wanted(settings, interface, report) else {
+        return serve::HostSide {
+            forwarder: None,
+            carried: Vec::new(),
+        };
+    };
+    route_side(bridging, settings, interface, &wanted, report)
+}
+
+/// [`host_changes`] for the subnets a LAN interface is on (`wanted`): the
+/// router and the subnets it carries, or nothing and why in `report`.
+#[cfg(target_os = "linux")]
+fn route_side(
+    bridging: &Arc<Bridging>,
+    settings: &MeshSettings,
+    interface: &str,
+    wanted: &[IpNet],
+    report: &mut serve::HostReport,
+) -> serve::HostSide {
+    match route_subnets(bridging, settings, interface, wanted) {
+        Ok((guard, routed)) => {
+            for alert in guard.router.alerts() {
+                report.warnings.push((alert.code, alert.detail));
+            }
+            report.forwarding = (if routed.is_empty() { "off" } else { "on" }, None);
+            serve::HostSide {
+                forwarder: Some(Box::new(guard)),
+                carried: routed,
+            }
+        }
+        Err(refusal) => {
+            if matches!(refusal, RouterRefusal::LockHeld) {
+                report.lock_held = true;
+            }
+            report.forwarding = ("off", Some(refusal.to_string()));
+            serve::HostSide {
+                forwarder: None,
+                carried: Vec::new(),
+            }
+        }
+    }
+}
+
+/// Installs the router of `interface` for `wanted` and returns it with the
+/// subnets now routed. The mark is merged first, so that a
+/// crash leaves the original forwarding value on record.
+#[cfg(target_os = "linux")]
+fn route_subnets(
+    bridging: &Arc<Bridging>,
+    settings: &MeshSettings,
+    interface: &str,
+    wanted: &[IpNet],
+) -> Result<(RouterGuard, Vec<IpNet>), RouterRefusal> {
+    let failed = |context: &str, error: &dyn std::fmt::Display| {
+        RouterRefusal::Failed(format!("{context}: {error}"))
+    };
+    bridging.routers()?;
+    let Some(mark) = bridging.mark.clone() else {
+        return Err(RouterRefusal::Failed("no active mark".to_owned()));
+    };
+    crate::forward_linux::mark_merge(bridging.host.as_ref(), &mark, wanted)
+        .map_err(|error| failed(mesh_bridge::lock::ACTIVE_MARK_PATH, &error))?;
+    let mut router = mesh_bridge::Router::new(
+        bridging.host.clone(),
+        bridging.forwarding.clone(),
+        interface,
+    )
+    .map_err(|error| failed("router", &error))?;
+    // The router translates the virtual subnets only, as `run` does.
+    let routed = router
+        .apply(&settings.virtual_subnets(), wanted)
+        .map_err(|error| failed("routing rules", &error))?;
+    let guard = RouterGuard {
+        router,
+        mark,
+        _bridging: Arc::clone(bridging),
+    };
+    Ok((guard, routed))
+}
+
+/// The router of one running network. Its tables go with it; the mark and
+/// the lock stay until the process ends ([`Inner::drop`]).
+#[cfg(target_os = "linux")]
+struct RouterGuard {
+    router: mesh_bridge::Router,
+    mark: PathBuf,
+    /// Keeps the host lock until the router is gone, however late.
+    _bridging: Arc<Bridging>,
+}
+
+#[cfg(target_os = "linux")]
+impl serve::HostForwarder for RouterGuard {
+    /// The router translates the virtual subnets only (routes into the
+    /// mesh from other nodes need a route back), so this changes nothing.
+    fn set_sources(&mut self, _sources: &[IpNet]) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Removes the router's table and gives forwarding back when it was the
+    /// last holder. What the router could not delete goes into the mark, so
+    /// that the cleanup at exit, or the next start, finishes it.
+    fn shutdown(mut self: Box<Self>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Err(error) = self.router.remove() {
+            warnings.push(format!("routing rules: {error}"));
+            if let Err(error) =
+                crate::forward_linux::keep_pending(&self.mark, &self.router.pending())
+            {
+                warnings.push(format!("pending connections: {error}"));
+            }
+        }
+        warnings
+    }
+}
+
 /// A network whose host changes of the last run are still being undone
 /// makes none: no guard, every advertised subnet withdrawn (with an alert).
 /// `None` when the network is not being undone.
-#[cfg(any(target_os = "macos", windows))]
 fn undoing_side(settings: &MeshSettings) -> Option<(Vec<Alert>, MeshSettings)> {
     if !lock(&UNDOING).contains(&settings.network_name) {
         return None;
@@ -1765,7 +2030,6 @@ fn undoing_side(settings: &MeshSettings) -> Option<(Vec<Alert>, MeshSettings)> {
 
 /// The alert for advertised subnets the machine does not carry: lists them
 /// and, when forwarding is off as a whole, why.
-#[cfg(any(target_os = "macos", windows, test))]
 fn withdrawn_alert(withdrawn: &[IpNet], report: &serve::HostReport) -> Option<Alert> {
     if withdrawn.is_empty() {
         return None;
@@ -1788,24 +2052,17 @@ fn withdrawn_alert(withdrawn: &[IpNet], report: &serve::HostReport) -> Option<Al
 }
 
 /// The host group ranges this node is a gateway of but the machine does not
-/// carry (requirement R10, spec §15.7, [`serve::uncarried_groups`]): the
-/// node acts as no gateway for them, so that the other gateway takes over.
-fn withheld_groups(
-    settings: &MeshSettings,
-    interface: &str,
-    host_carried: &Option<Vec<IpNet>>,
-) -> Vec<IpNet> {
-    match host_carried {
-        // A range the host side did not set up forwarding for is not
-        // carried until the network starts again.
-        Some(carried) => settings
-            .gateway_groups()
-            .into_iter()
-            .map(|(group, _)| group.cidr)
-            .filter(|cidr| !carried.contains(cidr))
-            .collect(),
-        None => serve::uncarried_groups(settings, interface),
-    }
+/// carry (requirement R10, spec §15.7): the node acts as no gateway for
+/// them, so that the other gateway takes over. A range the host side did
+/// not set up forwarding for (`host_carried`) is not carried until the
+/// network starts again.
+fn withheld_groups(settings: &MeshSettings, host_carried: &[IpNet]) -> Vec<IpNet> {
+    settings
+        .gateway_groups()
+        .into_iter()
+        .map(|(group, _)| group.cidr)
+        .filter(|cidr| !host_carried.contains(cidr))
+        .collect()
 }
 
 /// A start failure: `busy` when the resource is taken.
@@ -2588,6 +2845,136 @@ mod tests {
         remove_beside(&dir);
     }
 
+    #[cfg(target_os = "linux")]
+    fn lan(text: &str) -> IpNet {
+        IpNet::parse(text).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_router_lock_is_taken_and_cleaned_under_once_when_a_network_needs_it() {
+        let dir = temp_dir("router-lock");
+        remove_beside(&dir);
+        let lock_path = dir.with_extension("lock");
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, false, &host);
+        // Bridges off and no mark: nothing is taken until a network needs it.
+        assert_eq!(host.calls(), 0);
+        assert!(!mesh.inner.bridging.holds_lock());
+        let bridging = Arc::clone(&mesh.inner.bridging);
+        bridging.routers().expect("the lock is free");
+        // `nft -j list tables` for the cleanup, then the probe.
+        assert_eq!(host.calls(), 2);
+        assert!(bridging.holds_lock());
+        let second = HostLock::acquire_at(lock_path.to_str().unwrap()).unwrap_err();
+        assert_eq!(second.kind(), io::ErrorKind::WouldBlock);
+        // Once per process: the second network cleans nothing again.
+        bridging.routers().expect("kept");
+        assert_eq!(host.calls(), 2);
+        // The lock does not make the bridges available.
+        assert!(!bridging.available());
+        assert_eq!(mesh.features(), FEATURES);
+        drop(bridging);
+        drop(mesh);
+        // Nothing was marked: no cleanup at exit, and the lock is released.
+        assert_eq!(host.calls(), 2);
+        drop(HostLock::acquire_at(lock_path.to_str().unwrap()).unwrap());
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_routers_share_the_lock_the_bridges_hold() {
+        let dir = temp_dir("router-bridge-lock");
+        remove_beside(&dir);
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, true, &host);
+        assert_eq!(host.calls(), 1);
+        // Cleaned and probed at start already: no second lock, no calls.
+        mesh.inner.bridging.routers().expect("shared");
+        assert_eq!(host.calls(), 1);
+        assert_eq!(mesh.features(), FEATURES_WITH_BRIDGE);
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_held_elsewhere_withdraws_every_advertised_subnet() {
+        let dir = temp_dir("router-held");
+        remove_beside(&dir);
+        let lock_path = dir.with_extension("lock");
+        let other = HostLock::acquire_at(lock_path.to_str().unwrap()).unwrap();
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, false, &host);
+        let settings = gateway(false, &["192.168.10.0/24", "192.168.20.0/24"]);
+        let mut report = serve::HostReport::default();
+        let side = route_side(
+            &mesh.inner.bridging,
+            &settings,
+            "anixmesh-0",
+            &[lan("192.168.10.0/24"), lan("192.168.20.0/24")],
+            &mut report,
+        );
+        assert!(side.forwarder.is_none());
+        assert!(side.carried.is_empty());
+        assert!(report.lock_held);
+        assert_eq!(report.forwarding.0, "off");
+        let mut served = settings.clone();
+        let withdrawn = serve::withdraw_uncarried(&mut served, &side.carried);
+        assert!(served.advertise_subnets.is_empty());
+        let alert = withdrawn_alert(&withdrawn, &report).expect("an alert");
+        assert_eq!(alert.code, AlertCode::SubnetRouterLockHeld);
+        assert!(alert.detail.contains("192.168.10.0/24"));
+        assert!(alert.detail.contains("192.168.20.0/24"));
+        // The host was never touched, and the refusal is kept: a second
+        // network does not wait for the lock again.
+        assert_eq!(host.calls(), 0);
+        let started = Instant::now();
+        assert!(matches!(
+            mesh.inner.bridging.routers(),
+            Err(RouterRefusal::LockHeld)
+        ));
+        assert!(started.elapsed() < LOCK_RETRY);
+        drop(other);
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_router_is_marked_first_and_leaves_the_mark_to_the_cleanup_at_exit() {
+        let dir = temp_dir("router-mark");
+        remove_beside(&dir);
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, false, &host);
+        let settings = gateway(false, &["192.168.10.0/24"]);
+        let mut report = serve::HostReport::default();
+        let side = route_side(
+            &mesh.inner.bridging,
+            &settings,
+            "anixmesh-0",
+            &[lan("192.168.10.0/24")],
+            &mut report,
+        );
+        assert_eq!(side.carried, vec![lan("192.168.10.0/24")]);
+        assert_eq!(report.forwarding.0, "on");
+        assert!(!report.lock_held);
+        // Forwarding read 0: the mark says so before the router switched it
+        // on.
+        let content = mesh_bridge::mark::read(&mark_of(&dir)).unwrap();
+        assert!(content.ipv4_forward_was_off);
+        // A network that stops removes its table only.
+        let guard = side.forwarder.expect("a router");
+        assert!(guard.shutdown().is_empty());
+        assert!(mark_of(&dir).exists());
+        // The process cleans up at exit: the mark goes, forwarding is put
+        // back.
+        drop(mesh);
+        assert!(!mark_of(&dir).exists());
+        remove_beside(&dir);
+    }
+
     #[tokio::test]
     async fn a_held_bridge_lock_is_a_node_alert_and_hides_the_capability() {
         let dir = temp_dir("lock");
@@ -2641,21 +3028,24 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_carried_subnets_is_hot_on_linux_only() {
+    fn a_change_of_carried_subnets_restarts_the_network() {
         let before = gateway(false, &[]);
         let after = gateway(true, &[]);
         assert_ne!(before.carried_subnets(), after.carried_subnets());
-        // The host changes of macOS and Windows are made at start for the
-        // subnets carried then, so a change of those restarts the network.
-        assert_eq!(
-            same_but_hot(&before, &after),
-            !cfg!(any(target_os = "macos", windows))
-        );
-        // Nothing else changed: hot everywhere.
+        // The host changes are made at start for the subnets carried then,
+        // so a change of those restarts the network, on every system.
+        assert!(!same_but_hot(&before, &after));
+        let advertised = gateway(false, &["192.168.10.0/24"]);
+        assert!(!same_but_hot(&before, &advertised));
+        // Nothing else changed: hot.
         assert!(same_but_hot(&after, &after));
+        // Host groups that leave what the node carries alone stay hot.
+        let mut other = after.clone();
+        other.host_groups[0].backup_gateway = Some("gw-b".into());
+        assert_eq!(other.carried_subnets(), after.carried_subnets());
+        assert!(same_but_hot(&after, &other));
     }
 
-    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn a_network_still_being_undone_gets_no_guard_and_advertises_nothing() {
         let mut settings = gateway(false, &["192.168.10.0/24", "192.168.20.0/24"]);
@@ -2797,7 +3187,7 @@ mod tests {
                 started: Instant::now(),
                 host_alerts: Vec::new(),
                 host: Arc::new(HostHold::new("office", None)),
-                host_carried: None,
+                host_carried: Vec::new(),
                 withheld: Vec::new(),
                 withheld_listed: Vec::new(),
                 group_alert: None,
@@ -2859,7 +3249,7 @@ mod tests {
             started: Instant::now(),
             host_alerts: Vec::new(),
             host: Arc::new(HostHold::new("office", None)),
-            host_carried: Some(vec![a]),
+            host_carried: vec![a],
             withheld: Vec::new(),
             withheld_listed: Vec::new(),
             group_alert: None,
