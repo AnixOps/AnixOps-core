@@ -33,7 +33,8 @@ pub mod ruleset;
 pub mod status;
 
 pub use apply::{
-    cleanup_all, probe, ApplyError, Bridge, BridgeAlert, Counters, Forwarding, Host, SystemHost,
+    cleanup_all, cleanup_marked, probe, ApplyError, Bridge, BridgeAlert, CleanupError, Counters,
+    FlowLists, Forwarding, Host, SystemHost,
 };
 pub use config::{BridgeError, ExternalBridge, ExternalBridgeConfig};
 pub use lock::HostLock;

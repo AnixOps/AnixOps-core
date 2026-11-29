@@ -156,6 +156,19 @@ class Node:
         except json.JSONDecodeError:
             return None
 
+    def warnings(self):
+        """The warnings written to stderr so far, as {"warning", "detail"}."""
+        found = []
+        with open(self.stderr_path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict) and "warning" in entry:
+                    found.append(entry)
+        return found
+
     def wait_status(self, predicate, timeout, what):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

@@ -1035,7 +1035,7 @@ impl MeshConfig {
             instance_id: node.instance_id,
             withheld_groups: Vec::new(),
             external_bridge,
-            external_routes: external_routes(&self.external_routes)?,
+            external_routes: Vec::new(),
             region_info: None,
         };
         settings.region_info = region_info(self.region_info.as_ref(), &settings)?;
@@ -1050,6 +1050,8 @@ impl MeshConfig {
             return Err("mesh subnets.advertise overlaps the virtual subnet");
         }
         settings.host_groups = host_groups(&self.host_groups, &settings)?;
+        settings.external_routes =
+            external_routes(&self.external_routes, &settings.virtual_subnets())?;
 
         settings.paths = validate_paths(self.routing.paths, &settings)?;
         Ok(settings)
@@ -1184,9 +1186,15 @@ fn host_groups(
 /// [`MAX_EXTERNAL_ROUTES`] entries; each `cidr` written in canonical form
 /// (host bits zero, a single address as /32 or /128, exactly as the
 /// snapshot writes it back) and listed once; `bridge` an instance ID;
-/// `name`, when given, 1 to [`MAX_EXTERNAL_ROUTE_NAME_CHARS`] characters.
-/// No range rule beyond that: the entries only label the snapshot.
-fn external_routes(routes: &[ExternalRouteConfig]) -> Result<Vec<ExternalRoute>, &'static str> {
+/// `name`, when given, 1 to [`MAX_EXTERNAL_ROUTE_NAME_CHARS`] characters,
+/// not blank and free of control and bidi control characters (the UI shows
+/// it as is). Range rules follow spec §15.12 item 1: no default route and
+/// no overlap with this network's `virtual_subnets`. The entries still only
+/// label the snapshot.
+fn external_routes(
+    routes: &[ExternalRouteConfig],
+    virtual_subnets: &[IpNet],
+) -> Result<Vec<ExternalRoute>, &'static str> {
     if routes.len() > MAX_EXTERNAL_ROUTES {
         return Err("mesh external_routes lists too many routes");
     }
@@ -1195,6 +1203,12 @@ fn external_routes(routes: &[ExternalRouteConfig]) -> Result<Vec<ExternalRoute>,
         let cidr = IpNet::parse(&route.cidr)
             .filter(|cidr| cidr.to_string() == route.cidr)
             .ok_or("mesh external_routes cidr is not a canonical network")?;
+        if cidr.prefix() == 0 {
+            return Err("mesh external_routes cidr is a default route");
+        }
+        if virtual_subnets.iter().any(|own| own.overlaps(&cidr)) {
+            return Err("mesh external_routes cidr overlaps the virtual subnet");
+        }
         if out.iter().any(|other| other.cidr == cidr) {
             return Err("mesh external_routes lists a cidr twice");
         }
@@ -1205,6 +1219,14 @@ fn external_routes(routes: &[ExternalRouteConfig]) -> Result<Vec<ExternalRoute>,
             let chars = name.chars().count();
             if chars == 0 || chars > MAX_EXTERNAL_ROUTE_NAME_CHARS {
                 return Err("mesh external_routes name is not 1 to 64 characters");
+            }
+            // Bidi controls can reorder the text around a label in a UI.
+            if name.trim().is_empty()
+                || name.chars().any(|c| {
+                    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                })
+            {
+                return Err("mesh external_routes name is blank or has control characters");
             }
         }
         out.push(ExternalRoute {
@@ -2137,6 +2159,18 @@ mod tests {
             }
         );
         assert_eq!(settings.external_routes[1].name, None);
+        assert_eq!(
+            validate(routed(json!([route("fd00::1/128")])))
+                .unwrap()
+                .external_routes
+                .len(),
+            1
+        );
+        let null_name = validate(routed(
+            json!([{"cidr": "100.100.0.0/16", "bridge": "b", "name": null}]),
+        ))
+        .unwrap();
+        assert_eq!(null_name.external_routes[0].name, None);
         // Display only: nothing joins the advertisement or the routes.
         assert!(settings.advertise_subnets.is_empty());
         assert!(settings.external_bridge.is_none());
@@ -2154,10 +2188,26 @@ mod tests {
             "fd00:0::/8",
             "100.100.0.0/33",
             "not a network",
+            "::ffff:10.0.0.1/128",
+            "100.100.0.0/16 ",
         ] {
             assert_eq!(
                 validate(routed(json!([route(text)]))).err(),
                 Some("mesh external_routes cidr is not a canonical network"),
+                "{text}"
+            );
+        }
+        for text in ["0.0.0.0/0", "::/0"] {
+            assert_eq!(
+                validate(routed(json!([route(text)]))).err(),
+                Some("mesh external_routes cidr is a default route"),
+                "{text}"
+            );
+        }
+        for text in ["10.144.144.0/24", "10.144.0.0/16"] {
+            assert_eq!(
+                validate(routed(json!([route(text)]))).err(),
+                Some("mesh external_routes cidr overlaps the virtual subnet"),
                 "{text}"
             );
         }
@@ -2189,6 +2239,30 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(
+            validate(named(&"a".repeat(64)))
+                .unwrap()
+                .external_routes
+                .len(),
+            1
+        );
+        let longest = "b".repeat(64);
+        assert_eq!(
+            validate(routed(
+                json!([{"cidr": "100.100.0.0/16", "bridge": longest}])
+            ))
+            .unwrap()
+            .external_routes[0]
+                .bridge,
+            longest
+        );
+        for name in ["   ", "\n", "a\u{0}b", "\u{202E}abc", "x\u{2066}y"] {
+            assert_eq!(
+                validate(named(name)).err(),
+                Some("mesh external_routes name is blank or has control characters"),
+                "{name:?}"
+            );
+        }
         for name in [String::new(), "名".repeat(65)] {
             assert_eq!(
                 validate(named(&name)).err(),

@@ -72,6 +72,9 @@
    - 有标记（无论开关）：先取 `HostLock`，取到后调用 `cleanup_all` 并删除标记，再建立任何组网网卡。这样上一个进程（可能用另一个状态目录）崩溃留下的表，不会按旧名单桥接本进程同名网卡上的流量。取不到锁时不清理、不删标记，并给出 `external_bridge_lock_held`。
    - 开关开启：取锁（有标记时先清理），再调用 `probe`；各步都成功才在 `features` 中列出 `mesh_external_bridge`，锁持有到进程退出。任何一步失败都不列出该能力。
    - 取不到锁（另一进程持有）时，在 `GET /v1/mesh` 顶层 `alerts`（没有网络时也给出）与每个网络的 `alerts` 中给出 `external_bridge_lock_held`（`detail` 为锁文件路径），各网络省略 `externalBridge`（未知）。
+   - 取锁时，锁被占用则每 200 毫秒重试，共 10 次（#395 复核 R1）：开关关闭的进程只在启动清理期间短暂持锁。仍取不到才给出持锁告警，告警到进程退出前不消除（R2）。
+   - 清理走 `cleanup_marked`：与 `cleanup_all` 相同，但找不到 `nft` 时报错而不是当作没有表（表可能仍在内核中，L2）；删表后连接跟踪条目删除失败时，返回尚待删除的来源与目的名单，由节点程序写入标记（`{"pending": [{"sources": [...], "destinations": [...]}]}`），下次清理连同当时读到的表一起处理（L3）。标记读不出时照常删除全部桥接表，但标记保留并报错。
+   - 清理失败时标记保留，在顶层与每个网络的 `alerts` 中给出 `external_bridge_cleanup_failed`（`detail` 为错误），各网络省略 `externalBridge`（L1、R3）。
 5. 网络：网络启动成功后以其组网网卡名、虚拟子网与本机虚拟地址调用 `Bridge::apply`；失败时停止该网络，失败码 `start_refused`，详情为原因码（安装失败为 `external_bridge_apply_failed: <nft 或内核的错误>`，本进程不能桥接时为 `external_bridge_lock_held` 或 `external_bridge_unsupported`）。配置更新只改 `allow` 时网络不重启，就地再次调用 `Bridge::apply`；失败时旧规则与 `externalBridge` 保留并告警 `external_bridge_apply_failed`，下一次 `PUT` 重试。其他改动（含 `routes`、`interface`）照常重启该网络。网络停止或被替换时先调用 `Bridge::remove`，再停网络；丢弃路径由 `Bridge` 的 `Drop` 尽力删除；进程退出时先丢弃全部网络（及其 `Bridge`），持锁且有标记时再调用一次 `cleanup_all` 并删除标记。
 6. 状态：`networks[].externalBridge` 运行中为 `Bridge::status()`（尚未生效为 `null`），没有桥接或启动失败为 `null`，暂缓与锁被占用时省略；桥接的告警 `external_bridge_apply_failed`、`external_bridge_ipv6_forwarding_off` 并入该网络的 `alerts`。
 
