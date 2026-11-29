@@ -508,7 +508,11 @@ grep -q 'iifname "anixmesh-\*"' /tmp/fw4.nft || fail "fw4: mesh interfaces not i
 grep 'AnixOps-Mesh-tcp-11010' /tmp/fw4.nft | grep -q 'tcp dport 11010' || fail "fw4: listening port rule"
 grep 'AnixOps-Mesh-to-192.168.1.0/24' /tmp/fw4.nft | grep -q 'ip daddr 192.168.1.0/24' || fail "fw4: forward to the approved subnet"
 sed -n '/chain input_anixmesh/,/}/p' /tmp/fw4.nft | grep -q 'jump reject_from_anixmesh' || fail "fw4: mesh input not rejected"
-grep 'AnixOps-Mesh-ping' /tmp/fw4.nft | grep -q 'echo-request' || fail "fw4: ping rule"
+# fw4 renders the ICMP type by number (echo request = 8), in the zone's
+# input chain only.
+sed -n '/chain input_anixmesh/,/}/p' /tmp/fw4.nft | grep 'AnixOps-Mesh-ping' |
+	grep -Eq 'meta nfproto ipv4 icmp type (8|echo-request) .*accept' || fail "fw4: ping rule"
+[ "$(grep -c 'AnixOps-Mesh-ping' /tmp/fw4.nft)" = 1 ] || fail "fw4: ping rule outside the mesh input"
 # No change, no rewrite.
 /usr/libexec/anixops-mesh/firewall sync > /tmp/fw-sync.out || fail "second sync"
 if grep -q updated /tmp/fw-sync.out; then
