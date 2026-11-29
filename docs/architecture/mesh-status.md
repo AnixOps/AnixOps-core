@@ -124,7 +124,8 @@
 | `unreachable_peers` | 所有初始对端都连不上 |
 | `external_bridge_lock_held` | 告警，不是网络失败：Linux 节点程序取不到主机级锁 `/run/anixops-mesh-host.lock`（同一主机上另有持锁、声明该能力的进程），因此不声明 `mesh_external_bridge`、不清理桥接表（规范 §15.12 第 9 条）。同时出现在 `GET /v1/mesh` 顶层 `alerts` 与每个网络的 `alerts` 中（没有运行任何网络时只在顶层），进程退出前不消除 |
 | `external_bridge_cleanup_failed` | 告警，不是网络失败：Linux 节点程序启动时有活动标记 `/run/anixops-mesh-bridge-active`、取到了主机级锁，但桥接表或其连接跟踪条目没有清除完（找不到 `nft`、删表或删除连接跟踪条目失败，或标记内容无法读取），`detail` 为错误。标记保留，尚待删除的连接跟踪名单写入标记，下次启动再清理；残留规则可能仍在桥接，所以各网络省略 `externalBridge`，Agent 与面板按 `external_bridge_lock_held` 同样处理（规范 §15.12 第 9 条）。出现位置同 `external_bridge_lock_held`，到下次启动清理成功前不消除 |
-| `subnet_router_lock_held` | 告警，不是网络失败：Linux 节点程序取不到主机级锁 `/run/anixops-mesh-host.lock`，因此不安装子网通告的转发规则、不清理路由表（`docs/architecture/mesh-module.md`「Linux 主机改动」），本机配置的通告子网不发出（不通告无法转发的网段）。出现位置与消除时机同 `external_bridge_lock_held` |
+| `subnet_router_lock_held` | 告警，不是网络失败：Linux 节点程序取不到主机级锁 `/run/anixops-mesh-host.lock`，因此不安装子网通告的转发规则、不清理路由表（`docs/architecture/mesh-module.md`「Linux 主机改动」），本机配置的通告子网不发出（不通告无法转发的网段）。出现位置与消除时机同 `external_bridge_lock_held`。Windows 上无 Agent 设备的受管网络（`docs/deploy/mesh-device.md`）取不到主机锁（客户端或其他节点持有）时同样给出，`detail` 列出未通告的网段与原因，持续到该网络重启 |
+| `advertise_withdrawn` | 告警，不是网络失败：macOS、Windows 上无 Agent 设备的受管完整节点有本机不承载的通告网段（转发未开、没有本机接口在该网段上、macOS 上的 IPv6 网段、该网络上次运行的主机改动仍在撤销），这些网段不通告，其余照常。`detail` 为 `网段, 网段: 原因`。启动时判定，持续到该网络重启 |
 | `ipv6_forwarding_off` | 告警：Linux 完整节点配置了 IPv6 通告子网，而系统 IPv6 转发未开启。内核不改 IPv6 转发设置，这些 IPv6 子网不通告，IPv4 子网照常；`detail` 列出未通告的网段 |
 | `reverse_zones_truncated` | 告警，不是网络失败：该网络推算出的反向解析区超过 256 个，超出部分不推算、不应答，`detail` 为未推算的区数，`address`、`peer` 为空串（规范 §15.9.2 第 1 条） |
 

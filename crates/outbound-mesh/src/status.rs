@@ -426,6 +426,13 @@ pub enum AlertCode {
     /// be left on the host, so the mark stays (spec §15.12 item 9).
     /// `detail` is the error.
     ExternalBridgeCleanupFailed,
+    /// Advertised subnets this machine does not carry (no forwarding, no
+    /// interface on them, or IPv6 on macOS) are not advertised; `detail`
+    /// lists them and says why.
+    AdvertiseWithdrawn,
+    /// Another process holds the host changes, so this one carries none of
+    /// its advertised subnets and advertises none; `detail` lists them.
+    SubnetRouterLockHeld,
 }
 
 /// Why a `PUT /v1/mesh` was not applied.
@@ -748,6 +755,12 @@ mod tests {
             serde_json::to_value(&status).unwrap()["alerts"][0]["code"],
             "external_bridge_cleanup_failed"
         );
+        for (code, text) in [
+            (AlertCode::AdvertiseWithdrawn, "advertise_withdrawn"),
+            (AlertCode::SubnetRouterLockHeld, "subnet_router_lock_held"),
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), text);
+        }
     }
 
     #[test]
