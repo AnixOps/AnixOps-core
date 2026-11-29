@@ -60,9 +60,17 @@ async fn call(api: SocketAddr, method: &str, path: &str, body: Option<Value>) ->
     (status, serde_json::from_str(body).unwrap())
 }
 
+/// A port free on `127.0.0.1` for both TCP and UDP, the two sockets a
+/// shadowsocks relay binds there. Tests give their relays that explicit
+/// `listen`, so the probe and the relay use the same address and protocols.
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// Opens `target` through the source node, sends `first` and reads it back.
@@ -97,7 +105,7 @@ async fn routes_domains_through_the_exit_relay() {
     let (exit, source) = (start_api().await, start_api().await);
     let relay_port = free_port();
 
-    let relay = json!({"id": 7, "protocol": "shadowsocks", "port": relay_port,
+    let relay = json!({"id": 7, "protocol": "shadowsocks", "port": relay_port, "listen": "127.0.0.1",
                        "method": "2022-blake3-aes-128-gcm", "password": RELAY_KEY});
     let (status, body) = call(exit, "PUT", "/v1/egress", Some(json!({"relays": [relay]}))).await;
     assert_eq!(status, 200, "{body}");
@@ -172,7 +180,7 @@ async fn fails_over_to_the_next_relay() {
     let dead = tokio::net::TcpSocket::new_v4().unwrap();
     dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let (dead_port, relay_port) = (dead.local_addr().unwrap().port(), free_port());
-    let relay = json!({"id": 3, "port": relay_port, "method": "2022-blake3-aes-128-gcm", "password": RELAY_KEY});
+    let relay = json!({"id": 3, "port": relay_port, "listen": "127.0.0.1", "method": "2022-blake3-aes-128-gcm", "password": RELAY_KEY});
     let (status, body) = call(exit, "PUT", "/v1/egress", Some(json!({"relays": [relay]}))).await;
     assert_eq!(status, 200, "{body}");
 
@@ -210,8 +218,8 @@ async fn a_relay_on_a_taken_port_fails_alone() {
     let taken: SocketAddr = body["listen"].as_str().unwrap().parse().unwrap();
     let taken_port = taken.port();
     let free = free_port();
-    let relay = |id: u64, port: u16| json!({"id": id, "port": port, "method": "2022-blake3-aes-128-gcm", "password": RELAY_KEY});
-    let body = json!({"relays": [relay(1, taken_port), relay(2, free)]});
+    let relay = |id: u64, port: u16, listen: Option<&str>| json!({"id": id, "port": port, "listen": listen, "method": "2022-blake3-aes-128-gcm", "password": RELAY_KEY});
+    let body = json!({"relays": [relay(1, taken_port, None), relay(2, free, Some("127.0.0.1"))]});
     let (status, body) = call(api, "PUT", "/v1/egress", Some(body)).await;
     assert_eq!(status, 500, "{body}");
     assert!(body["error"].as_str().unwrap().contains("egress relay 1"));

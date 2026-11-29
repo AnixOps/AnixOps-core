@@ -709,6 +709,18 @@ async fn serve(
     mut config: Config,
     client: Client,
 ) -> Result<(), Exit> {
+    // macOS: forwarding and pf rules a run that died left go back at once,
+    // not only when a network that forwards starts (cheap: a file lock).
+    // Windows waits for such a network, since recovering takes the host
+    // lock for the life of the process (docs/deploy/mesh-device.md).
+    #[cfg(target_os = "macos")]
+    {
+        let mut report = crate::serve::HostReport::default();
+        let _ = crate::serve::recover_host_once(&mut report);
+        for (kind, detail) in &report.warnings {
+            eprintln!("mesh: {kind}: {detail}");
+        }
+    }
     let mesh = Arc::new(
         ManagedMesh::open(&state.dir)
             .map_err(|error| Exit::new(EXIT_OTHER, "mesh", error.to_string()))?
