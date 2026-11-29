@@ -8,7 +8,7 @@
 - 节点就是 CI 构建的 `anixops-mesh run`；需要受管模式的场景（P09）另用 CI 构建的 `anixcore`，经本命名空间回环上的管理接口 `PUT /v1/mesh` 下发配置（`mgmt.py`），与 Agent 的做法相同。每个命名空间一个进程，配置格式见 [组网模块设计](architecture/mesh-module.md)「配置」。实验床只搭线、启动程序，并从外部观察：ping、标准输出的状态行、退出码与 stderr 最后一行 JSON。不模拟任何组网行为。
 - 底层地址用 198.18.0.0/15（基准测试保留段，不在内网白名单内，节点不会把它当作重叠网段）；区域虚拟网段 10.144.1.0/24；局域网 192.168.10.0/24。
 - 每个场景新建一套命名空间，结束即删除，场景之间互不影响。失败时打印全部节点的标准输出与 stderr。
-- 代码：[`.github/scripts/mesh-e2e/`](../.github/scripts/mesh-e2e/)（`lab.py` 实验床，`scenarios.py` 场景与登记表）。只用 Python 标准库与 `ip`、`ping`、`tc`、`sysctl`、`openssl`。
+- 代码：[`.github/scripts/mesh-e2e/`](../.github/scripts/mesh-e2e/)（`lab.py` 实验床，`scenarios.py` 场景与登记表）。只用 Python 标准库与 `ip`、`ping`、`tc`、`sysctl`、`nstat`、`openssl`。
 
 ## 运行位置与触发
 
