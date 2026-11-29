@@ -49,7 +49,7 @@ use mesh_bridge::{
     ApplyError as BridgeApplyError, Bridge, Forwarding, Host as BridgeHost, HostLock, SystemHost,
 };
 use outbound_mesh::bridge::ExternalBridge;
-use outbound_mesh::config::{encode_key, CustomPath, HostGroup, PathTarget};
+use outbound_mesh::config::{encode_key, CustomPath, HostGroup, HostGroupUpdate, PathTarget};
 use outbound_mesh::dns::DnsSettings;
 use outbound_mesh::driver::{Listeners, Snapshot};
 use outbound_mesh::secure::noise::KeyPair;
@@ -379,7 +379,7 @@ struct Running {
     native_keys: watch::Sender<Option<Vec<[u8; 32]>>>,
     dns: watch::Sender<DnsSettings>,
     paths: watch::Sender<Vec<CustomPath>>,
-    host_groups: watch::Sender<Vec<HostGroup>>,
+    host_groups: watch::Sender<HostGroupUpdate>,
     /// The subnet route overrides, handed to the running driver.
     route_overrides: watch::Sender<Vec<IpNet>>,
     snapshot: watch::Receiver<Snapshot>,
@@ -1127,7 +1127,11 @@ fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
                     let _ = running.paths.send(settings.paths.clone());
                 }
                 if instance.settings.host_groups != settings.host_groups {
-                    let _ = running.host_groups.send(settings.host_groups.clone());
+                    let withheld = withheld_groups(settings, &running.interface);
+                    let _ = running.host_groups.send(HostGroupUpdate {
+                        groups: settings.host_groups.clone(),
+                        withheld,
+                    });
                 }
                 true
             } else if same_but_bridge_allow(&instance.settings, settings) {
@@ -1298,16 +1302,20 @@ async fn launch(
     })?;
 
     let name = device.name().to_owned();
+    let mut settings = settings.clone();
+    settings.withheld_groups = withheld_groups(&settings, &name);
     let (stop, stopped) = oneshot::channel::<()>();
     let (native_keys, keys) = watch::channel(settings.native_keys.clone());
     let (dns, dns_settings) = watch::channel(settings.dns.clone());
     let (paths, path_list) = watch::channel(settings.paths.clone());
-    let (host_groups, groups) = watch::channel(settings.host_groups.clone());
+    let (host_groups, groups) = watch::channel(HostGroupUpdate {
+        groups: settings.host_groups.clone(),
+        withheld: settings.withheld_groups.clone(),
+    });
     let (route_overrides, overrides) = watch::channel(overrides);
     let (snapshots, snapshot) = watch::channel(Snapshot::default());
     let exit = Arc::new(Mutex::new(None));
     let exit_of_task = Arc::clone(&exit);
-    let settings = settings.clone();
     let host = (routes.clone(), tag.to_owned());
     let task = tokio::spawn(async move {
         let until = async {
@@ -1364,6 +1372,23 @@ async fn launch(
         bridge: None,
         started: Instant::now(),
     })
+}
+
+/// The host group ranges this node is a gateway of but the machine does not
+/// carry (requirement R10, spec §15.7, [`serve::uncarried_groups`]): the
+/// node acts as no gateway for them, so that the other gateway takes over.
+/// Reported on the standard error, like the other host-side problems.
+fn withheld_groups(settings: &MeshSettings, interface: &str) -> Vec<IpNet> {
+    let withheld = serve::uncarried_groups(settings, interface);
+    if !withheld.is_empty() {
+        let list: Vec<String> = withheld.iter().map(IpNet::to_string).collect();
+        eprintln!(
+            "mesh: {}: advertise_withdrawn: not a gateway for {}, this machine does not carry them (no interface on the range, or the host does not forward)",
+            settings.network_name,
+            list.join(", ")
+        );
+    }
+    withheld
 }
 
 /// A start failure: `busy` when the resource is taken.
@@ -2070,7 +2095,7 @@ mod tests {
         let (native_keys, _keys) = watch::channel(None);
         let (dns, _dns) = watch::channel(DnsSettings::default());
         let (paths, _paths) = watch::channel(Vec::new());
-        let (host_groups, _groups) = watch::channel(Vec::new());
+        let (host_groups, _groups) = watch::channel(HostGroupUpdate::default());
         let (route_overrides, mut overrides) = watch::channel(Vec::new());
         let (_snapshots, snapshot) = watch::channel(Snapshot::default());
         lock(&mesh.inner.networks).push(Instance {

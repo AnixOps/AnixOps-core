@@ -118,6 +118,14 @@ pub struct HostGroup {
     pub backup_gateway: Option<String>,
 }
 
+/// New host groups for a running node, with the ranges among them this
+/// machine cannot carry ([`MeshSettings::withheld_groups`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostGroupUpdate {
+    pub groups: Vec<HostGroup>,
+    pub withheld: Vec<IpNet>,
+}
+
 /// What this node is for a host group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GatewayRole {

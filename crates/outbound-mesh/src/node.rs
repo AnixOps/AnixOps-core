@@ -809,9 +809,12 @@ impl Node {
     /// panel adds, changes or removes a group, or moves it with its gateway
     /// to another region. What this node carries and advertises follows at
     /// once; the custom paths were checked against the new groups with the
-    /// rest of the config.
-    pub fn set_host_groups(&mut self, groups: Vec<HostGroup>, now: Instant) {
+    /// rest of the config. `withheld` replaces
+    /// [`MeshSettings::withheld_groups`]: the ranges this machine cannot
+    /// carry, for which it acts as no gateway.
+    pub fn set_host_groups(&mut self, groups: Vec<HostGroup>, withheld: Vec<IpNet>, now: Instant) {
         self.settings.host_groups = groups;
+        self.settings.withheld_groups = withheld;
         self.routes.set_host_groups(
             self.settings
                 .host_groups
@@ -3100,7 +3103,7 @@ mod tests {
         assert_eq!(net.nodes[1].standing_in(), &[group()]);
         // Nothing to stand in for without the group.
         let now = net.now;
-        net.nodes[1].set_host_groups(Vec::new(), now);
+        net.nodes[1].set_host_groups(Vec::new(), Vec::new(), now);
         assert!(net.nodes[1].standing_in().is_empty());
         assert!(net.nodes[1].advertising().is_empty());
         assert!(!net.nodes[1].settings().carried_subnets().contains(&group()));
@@ -3112,14 +3115,14 @@ mod tests {
         // The group moves away (its gateway changed region): node 1 stops
         // advertising the range at once.
         let now = net.now;
-        net.nodes[1].set_host_groups(Vec::new(), now);
+        net.nodes[1].set_host_groups(Vec::new(), Vec::new(), now);
         assert!(net.nodes[1].advertising().is_empty());
         net.tick(Duration::from_secs(1));
         assert!(advertised_by(&net, 0, 101).is_empty());
         // And comes back.
         let now = net.now;
         let groups = net.nodes[0].settings().host_groups.clone();
-        net.nodes[1].set_host_groups(groups, now);
+        net.nodes[1].set_host_groups(groups, Vec::new(), now);
         assert_eq!(net.nodes[1].advertising(), &[group()]);
         net.tick(Duration::from_secs(1));
         assert_eq!(advertised_by(&net, 0, 101), vec![GROUP.to_owned()]);
