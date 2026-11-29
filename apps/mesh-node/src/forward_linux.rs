@@ -99,7 +99,8 @@ impl LinuxRouter {
             eprintln!("mesh: removed {count} bridge or router table(s)");
         }
         mesh_bridge::probe(host.as_ref()).map_err(|error| failed("nftables probe", error))?;
-        mark_active(host.as_ref(), mark).map_err(|error| failed(ACTIVE_MARK_PATH, error))?;
+        mark_active(host.as_ref(), mark, subnets)
+            .map_err(|error| failed(ACTIVE_MARK_PATH, error))?;
         // From here the mark is on the host, so `this` cleans up on every
         // way out, including a router that cannot be built.
         let mut this = Self {
@@ -183,15 +184,16 @@ pub(crate) fn clean_host(host: &dyn Host, mark: &Path) -> io::Result<(usize, boo
 }
 
 /// Writes the mark that tells node programs our tables may be on the host,
-/// and, when IPv4 forwarding is off now, records that in it. This runs
-/// before anything switches forwarding on, so that a crash leaves the
-/// original value on record: without it a later start would take the 1 the
-/// crash left for the original and keep forwarding on forever.
-fn mark_active(host: &dyn Host, mark: &Path) -> io::Result<()> {
+/// and records in it that IPv4 forwarding was off when the router is about
+/// to switch it on ([`records_forwarding`]). This runs before anything
+/// switches forwarding on, so that a crash leaves the original value on
+/// record: without it a later start would take the 1 the crash left for the
+/// original and keep forwarding on forever.
+fn mark_active(host: &dyn Host, mark: &Path, subnets: &[IpNet]) -> io::Result<()> {
     let forwarding = host
         .read_sysctl(IPV4_FORWARD)
         .map_err(|error| io::Error::new(error.kind(), format!("{IPV4_FORWARD}: {error}")))?;
-    if forwarding.trim() == "0" {
+    if records_forwarding(subnets, &forwarding) {
         mesh_bridge::mark::write(
             mark,
             &MarkContent {
@@ -202,6 +204,16 @@ fn mark_active(host: &dyn Host, mark: &Path) -> io::Result<()> {
     } else {
         mesh_bridge::mark::touch(mark)
     }
+}
+
+/// Whether the mark records that IPv4 forwarding was off: only when it is
+/// off (`forwarding`, the sysctl's text) and the router will switch it on,
+/// which it does exactly when it routes an IPv4 subnet (`Router::apply`
+/// routes every IPv4 subnet it is given). A node that routes IPv6 only never
+/// touches IPv4 forwarding, so its cleanup must not write 0 over a value an
+/// operator set while it ran (#491 recheck, M-N1).
+fn records_forwarding(subnets: &[IpNet], forwarding: &str) -> bool {
+    forwarding.trim() == "0" && subnets.iter().any(IpNet::is_ipv4)
 }
 
 /// Adds `pending` to the mark's tracked connections still to be deleted,
@@ -230,5 +242,29 @@ pub fn lock_held_alert() -> BridgeAlert {
     BridgeAlert {
         code: LOCK_HELD_ALERT,
         detail: LOCK_PATH.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(text: &str) -> IpNet {
+        IpNet::parse(text).unwrap()
+    }
+
+    #[test]
+    fn forwarding_is_recorded_only_when_the_router_switches_it_on() {
+        let v4 = [net("192.168.1.0/24")];
+        let v6 = [net("fd10::/64")];
+        let both = [net("192.168.1.0/24"), net("fd10::/64")];
+        assert!(records_forwarding(&v4, "0\n"));
+        assert!(records_forwarding(&both, "0"));
+        // IPv6 only: IPv4 forwarding is never switched on, so nothing is
+        // recorded and the cleanup leaves it alone.
+        assert!(!records_forwarding(&v6, "0\n"));
+        assert!(!records_forwarding(&[], "0"));
+        // Already on: the router does not switch it, nothing to put back.
+        assert!(!records_forwarding(&v4, "1\n"));
     }
 }
