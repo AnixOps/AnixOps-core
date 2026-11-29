@@ -137,21 +137,29 @@ impl PolicyResolver {
         query: &[u8],
         proxied: bool,
     ) -> io::Result<Vec<u8>> {
-        // Routing that rejects a proxied server gives no outbound for it.
-        // Without `proxied` (the direct mode) every server is asked
-        // directly, as the tunnel does in that mode.
-        let outbound_for = |index: usize| -> Option<Arc<dyn TcpOutbound>> {
-            let server = &self.policy.servers()[index];
-            match (server.via, server.upstream.target()) {
-                (DnsVia::Proxy, Some(address)) if proxied => {
-                    routed.dns_outbound_as(address, server.upstream.rule_protocol())
-                }
-                _ => Some(routed.direct().clone()),
-            }
-        };
+        let outbound_for = |index: usize| self.server_outbound(routed, index, proxied);
         crate::dns_client::resolve(&self.policy, target, query, &outbound_for, &self.pools)
             .await
             .map_err(|failure| io::Error::other(failure.as_str()))
+    }
+
+    /// The outbound to ask server `index` through. Routing that rejects a
+    /// proxied server gives no outbound for it. Without `proxied` (the
+    /// direct mode) every server is asked directly, as the tunnel does in
+    /// that mode.
+    fn server_outbound(
+        &self,
+        routed: &RoutedOutbound,
+        index: usize,
+        proxied: bool,
+    ) -> Option<Arc<dyn TcpOutbound>> {
+        let server = &self.policy.servers()[index];
+        match (server.via, server.upstream.target()) {
+            (DnsVia::Proxy, Some(address)) if proxied => {
+                routed.dns_outbound_as(address, server.upstream.rule_protocol())
+            }
+            _ => Some(routed.direct().clone()),
+        }
     }
 
     fn cached(&self, key: &CacheKey) -> Option<(IpAddr, Instant)> {
@@ -185,6 +193,20 @@ impl DomainResolver for PolicyResolver {
 
     fn resolve_direct<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, io::Result<IpAddr>> {
         Box::pin(self.lookup(domain, false))
+    }
+
+    fn probe_dns<'a>(
+        &'a self,
+        timeout: Duration,
+        proxied: bool,
+    ) -> BoxFuture<'a, Vec<crate::path_latency::DnsHop>> {
+        Box::pin(async move {
+            let Some(routed) = self.routed.get().and_then(Weak::upgrade) else {
+                return Vec::new();
+            };
+            let outbound_for = |index: usize| self.server_outbound(&routed, index, proxied);
+            crate::path_latency::probe_dns(&self.policy, &outbound_for, timeout).await
+        })
     }
 
     fn reset_network(&self) -> DnsReset {
