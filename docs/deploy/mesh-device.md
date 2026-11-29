@@ -11,6 +11,7 @@
 | `enroll --control URL --token-file FILE --state-dir DIR [--latency CODE=MS]... [--ca-file FILE] [--regions]` | 以一次性凭据接入，保存设备令牌与首份配置；`--regions` 打开地区测量（见「地区测量」），写入 `device.json` 的 `regions`，每次接入按本次是否带 `--regions` 重写（重新接入时不带即关闭） | 0 成功；2 用法或状态目录错误；8 凭据被拒（401、409）；9 面板不可达或应答无效 |
 | `device --state-dir DIR` | 常驻服务：运行网络、每分钟读取配置、每分钟上报 | 0 收到停止信号；8 令牌失效（需重新接入）；1 其他错误 |
 | `subnet-request --state-dir DIR [--cidr CIDR]...` | 申请通告局域网网段（仅完整节点；至多 16 个内网网段；不带 `--cidr` 为撤回），由管理员在面板批准后经配置下发；面板不提供申请状态查询，LuCI 对比下发的 `subnets.advertise` 自行判断；LuCI 经 rpcd 调用 | 0 已提交（202）；2 用法或状态目录错误（含主机位非零的网段，不做规范化）；8 令牌失效（401）；9 面板不可达或应答无效；10 面板拒绝（400 `invalid_request`，或接入端申请时 409 `mesh_conflict`），标准错误末行 JSON 的 `detail` 带面板返回的 `code` |
+| `region-request --state-dir DIR --region CODE [--reason TEXT]`<br>`region-request --state-dir DIR --withdraw` | 申请把设备迁到另一地区（`POST /api/v5/mesh/device/region-change`，请求体 `{"region","reason"}`，`--reason` 省略时不带，至多 500 个字符）或撤回申请（`DELETE` 同一路径；没有可撤回的申请时面板同样返回 204）；仅 `enroll --regions` 之后可用；申请状态见配置中各网络的 `region_request`；打印 `{"ok":true}`，申请成功时附面板返回的 `id`（应答体异常不影响成功） | 0 已提交（201）或已撤回（204）；2 用法错误（`--withdraw` 与 `--region`、`--reason` 并用，`--region` 与 `--withdraw` 都没有，地区代码无效，原因超长）或状态目录错误，或未打开地区测量（`regions_off`，需先带 `--regions` 重新接入）；8 未接入、令牌缺失或失效（401）；9 面板不可达或应答无效；10 面板拒绝（400 `invalid_request`、404 `not_found` 地区不存在、409 `mesh_conflict` 已有待处理申请、413；撤回时 404、409 同样按拒绝处理），标准错误末行 JSON 的 `detail` 带面板返回的 `code`，没有时为 `http_<状态码>` |
 | `device-status --state-dir DIR` | 经本机状态套接字读取快照（JSON），供 LuCI 与排障 | 0；1 服务未运行 |
 
 `capabilities` 的命令列表包含 `enroll`、`device`、`device-status` 时，安装器才走无 Agent 路径。受管组网在 Linux（含 OpenWrt）、macOS、Windows 上编译，这四个命令（含 `subnet-request`）在这三个平台的构建中都列出，行为与退出码在三个平台上相同；平台之间只有状态目录、本机状态接口与服务管理不同（见下文）。`--state-dir` 省略时为默认状态目录。实现见 `apps/mesh-node/src/device_run.rs`（传输 `https.rs`，本机状态接口 `local_status.rs`，Windows 访问控制 `win_security.rs`）。
@@ -70,20 +71,22 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 
 默认关闭。`enroll --regions` 打开后，`device.json` 记下 `regions: true`，设备此后：
 
-- `features` 列出 `mesh_region_probe`（接入请求、读取配置的查询与上报都带）；
+- `features` 列出 `mesh_region_probe` 与 `mesh_region_request_state`（接入请求、读取配置的查询与上报都带）；
 - 面板据此在配置的 `data.region`（接入应答为 `data.config.region`）下发地区对象，由内核的地区校验检查，不合规时整份配置不应用并记录 `config_rejected`；通过后交给受管组网，由内核每 6 小时重新测量一轮，历史保存在状态目录的 `region-probe.json`；
 - 上报带顶层 `region_probe`（受管组网状态中的同名字段，原样转交，不改写；没有时不带）。
 
-未打开时，配置中出现 `region` 与其他多余字段一样使整份应答无效。接入时没有 `--latency` 且打开了地区测量，会先用接入凭据（不被消耗）`GET {control}/api/v5/mesh/device/directory` 取面板的地区目录并测一轮（不加随机等待），结果作为接入的 `latencies`：200 应答必须是 `{"data":<目录>}`；404 记录 `directory_unavailable` 后不带时延继续接入；401、409 退出码 8；其他状态码、传输错误或目录无效退出码 9（`kind` 为 `directory` 或 `invalid_directory`）。给出 `--latency` 或未打开时不发此请求。
+未打开时，配置中出现 `region` 与其他多余字段一样使整份应答无效。接入时没有 `--latency` 且打开了地区测量，会先用接入凭据（不被消耗）`GET {control}/api/v5/mesh/device/directory` 取面板的地区目录并测一轮（不加随机等待）；开始测量前向标准错误输出一行 `measuring_regions`（带地区数），测量总时限 60 秒，结果作为接入的 `latencies`：200 应答必须是 `{"data":<目录>}`。只有 401、409 使接入失败（退出码 8）；其他情况（404、其他状态码、传输错误、应答超限或非 JSON、目录无效、测量超时）都记录 `directory_unavailable`（`kind` 为状态码、`transport`、`invalid_directory` 或 `timeout`），不带时延继续接入。给出 `--latency` 或未打开时不发此请求。
 
-暂不支持地区申请与撤回：设备不列出 `mesh_region_request_state`，上报也不带 `region_requests`。
+接入应答中的 `region` 在保存前按配置校验的同一规则检查；不合规时丢弃 `region`（记录 `region_rejected`，只写字段名与规则）仍完成接入，此时凭据已被消耗，不能失败。关闭地区测量后，`config.json` 中遗留的 `region` 与网络的 `region_request` 被忽略（记录一次 `region_ignored`），不使服务退出。回退到不支持 `--regions` 的旧版本前，须先不带 `--regions` 重新接入：旧版本拒绝带 `regions` 的 `device.json`。
+
+地区申请：设备列出 `mesh_region_request_state` 后，面板在配置的每个网络下发 `region_request`（null 或 `{id, region, state, reason, reject_reason}`，`state` 为 `pending` 或 `rejected`），按内核的 `region_request` 校验，原样保存在 `config.json`，不交给内核的网络配置。当前地区所在网络有 `pending` 的申请时，地区对象的 `request_pending` 置位，不再给出迁区建议。设备经 `region-request` 子命令申请与撤回（见「子命令」），上报不带 `region_requests`。
 
 ## 配置校验
 
 面板不经此接口下发指令，设备也拒绝任何多余内容（R31）：
 
 - 应答必须是 `{"data":{"networks":[…]}}`（打开地区测量时 `data` 还可带 `region`，必须是对象或 null）；接入应答为 `{"data":{"device_id","device_token","config":{"networks":[…]}}}`。其他顶层字段、`data` 中的其他字段都使整份应答无效。
-- 每个网络只允许 `id`、`name`、`kind`、`native_keys`、`secret`、`secure_mode`、`cipher`、`address`、`role`、`listen`、`peers`、`subnets`、`routing`、`dns`，出现其他字段（包括 Agent 才有的 `host_groups` 与顶层 `takeover`）即整份无效。
+- 每个网络只允许 `id`、`name`、`kind`、`native_keys`、`secret`、`secure_mode`、`cipher`、`address`、`role`、`listen`、`peers`、`subnets`、`routing`、`dns`；打开地区测量时还可带 `region_request`（必须是 null 或合规的申请状态，否则整份无效），未打开时它与其他多余字段一样使整份无效。`region.responder` 只能缺省或为 null：设备不运行探测应答器（只有边界节点才有），带 `responder` 的 `region` 整份配置被拒绝（`region.responder: not accepted on a device`，记录 `config_rejected`，不应用任何网络）。出现其他字段（包括 Agent 才有的 `host_groups` 与顶层 `takeover`）即整份无效。
 - `id` 为地区代码（2–16 位小写字母、数字或连字符，字母开头，不以连字符结尾），不重复，至多 64 项；`name` 必须等于 `mesh-<id>`；`kind` 必须是 `managed`（设备只加入受管地区网络，不加入旧网络）。
 - 其余字段的取值规则由受管组网的配置校验负责（与 `PUT /v1/mesh` 相同，任一项无效则整份不应用）。
 - 应答体上限 1 MiB；状态码不是 200（接入为 201）时不解析应答体。
