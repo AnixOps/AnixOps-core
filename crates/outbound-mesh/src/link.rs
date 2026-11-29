@@ -30,7 +30,7 @@ use crate::legacy::cipher::LegacyCipher;
 use crate::legacy::handshake::{self as legacy, HandshakeMessage, DIGEST_LEN};
 use crate::secure::handshake::{Auth, Client, HandshakeError, Local, Server};
 use crate::secure::noise::LEN;
-use crate::secure::session::{Namespace, SessionError, SessionKey, Sessions};
+use crate::secure::session::{Namespace, OpenFailure, SessionError, SessionKey, Sessions};
 use crate::secure::traffic::TrafficError;
 use crate::wire::header::{flags, packet_type, NodeHeader, HEADER_LEN};
 
@@ -488,14 +488,38 @@ pub fn open_either(
     now: Instant,
 ) -> Result<Inbound, Dropped> {
     if let (Some(direct), Crypto::Secure { .. }) = (direct, &*crypto) {
-        if let Ok(inbound) = open_counted(crypto, neighbour, packet, now, false) {
+        let (key, failure) = match open_deferred(crypto, neighbour, packet, now) {
+            Ok(inbound) => return Ok(inbound),
+            Err(Failed::Dropped(dropped)) => return Err(dropped),
+            Err(Failed::Session(key, failure)) => (key, failure),
+        };
+        if let Ok(inbound) = open_deferred(crypto, direct, packet, now) {
             return Ok(inbound);
         }
-        if let Ok(inbound) = open_counted(crypto, direct, packet, now, false) {
-            return Ok(inbound);
-        }
+        // Both failed: the arrival path's failure is counted as it was
+        // found, without decrypting the packet a third time (review of
+        // #376, I12).
+        let Crypto::Secure { sessions, .. } = crypto else {
+            unreachable!("matched above");
+        };
+        return Err(session_dropped(sessions.settle(&key, failure, now)));
     }
     open_counted(crypto, neighbour, packet, now, true)
+}
+
+/// Why [`open_deferred`] failed.
+enum Failed {
+    /// Dropped for a reason that does not depend on the session tried
+    /// (header, type, length, decompression) or already counted.
+    Dropped(Dropped),
+    /// The session with this key refused the packet; not counted yet.
+    Session(SessionKey, OpenFailure),
+}
+
+impl From<Dropped> for Failed {
+    fn from(dropped: Dropped) -> Self {
+        Failed::Dropped(dropped)
+    }
 }
 
 fn open_counted(
@@ -505,9 +529,33 @@ fn open_counted(
     now: Instant,
     count: bool,
 ) -> Result<Inbound, Dropped> {
+    match open_deferred(crypto, neighbour, packet, now) {
+        Ok(inbound) => Ok(inbound),
+        Err(Failed::Dropped(dropped)) => Err(dropped),
+        Err(Failed::Session(key, failure)) => {
+            let Crypto::Secure { sessions, .. } = crypto else {
+                unreachable!("only a secure session defers");
+            };
+            Err(session_dropped(if count {
+                sessions.settle(&key, failure, now)
+            } else {
+                failure.error()
+            }))
+        }
+    }
+}
+
+/// Checks, decrypts and decompresses; a session failure is returned
+/// uncounted.
+fn open_deferred(
+    crypto: &mut Crypto<'_>,
+    neighbour: u32,
+    packet: &[u8],
+    now: Instant,
+) -> Result<Inbound, Failed> {
     let mut header = NodeHeader::decode(packet).ok_or(Dropped::Truncated)?;
     if header.has(flags::EXIT_NODE) {
-        return Err(Dropped::ExitNode);
+        return Err(Dropped::ExitNode.into());
     }
     match header.packet_type {
         packet_type::DATA
@@ -521,11 +569,11 @@ fn open_counted(
         packet_type::HANDSHAKE
         | packet_type::SECURE_MSG1
         | packet_type::SECURE_MSG2
-        | packet_type::SECURE_MSG3 => return Err(Dropped::HandshakeAfterUp),
-        _ => return Err(Dropped::Unsupported),
+        | packet_type::SECURE_MSG3 => return Err(Dropped::HandshakeAfterUp.into()),
+        _ => return Err(Dropped::Unsupported.into()),
     }
     if header.len > MAX_PAYLOAD_LEN {
-        return Err(Dropped::Malformed);
+        return Err(Dropped::Malformed.into());
     }
     let mut payload = packet[HEADER_LEN..].to_vec();
     let encrypted = header.has(flags::ENCRYPTED);
@@ -533,24 +581,24 @@ fn open_counted(
         encrypted && matches!(crypto, Crypto::Secure { .. }) && header.from != neighbour;
     let unencrypted_network = matches!(crypto, Crypto::Default(None));
     if !encrypted && needs_encryption(header.packet_type) && !unencrypted_network {
-        return Err(Dropped::Unencrypted);
+        return Err(Dropped::Unencrypted.into());
     }
     // A network without encryption carries no type 40 at all: it could
     // only go in the clear (spec §17.2.1 rule 6; review of #376, M1).
     if unencrypted_network && header.packet_type == packet_type::WAYPOINT {
-        return Err(Dropped::Unencrypted);
+        return Err(Dropped::Unencrypted.into());
     }
     if encrypted {
         match crypto {
             Crypto::Default(Some(cipher)) => {
                 cipher.open(&mut payload).map_err(|_| Dropped::Decrypt)?;
             }
-            Crypto::Default(None) => return Err(Dropped::Decrypt),
+            Crypto::Default(None) => return Err(Dropped::Decrypt.into()),
             Crypto::Secure { sessions, network } => {
                 let key = session_key(network, neighbour, header.from);
                 sessions
-                    .open_counting(&key, &mut payload, now, count)
-                    .map_err(session_dropped)?;
+                    .open_deferred(&key, &mut payload, now)
+                    .map_err(move |failure| Failed::Session(key, failure))?;
             }
         }
         header.flags &= !flags::ENCRYPTED;
@@ -560,7 +608,7 @@ fn open_counted(
         header.flags &= !flags::COMPRESSED;
     }
     if payload.len() != header.len as usize {
-        return Err(Dropped::Malformed);
+        return Err(Dropped::Malformed.into());
     }
     Ok(Inbound {
         header,

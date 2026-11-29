@@ -135,6 +135,27 @@ impl Drop for Agreement {
     }
 }
 
+/// A decryption failure of [`Sessions::open_deferred`], not yet counted
+/// against the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFailure {
+    /// No session with the peer.
+    NoSession,
+    /// The session refused the packet; `counts` tells whether the failure
+    /// counts towards the session's limit.
+    Traffic { error: TrafficError, counts: bool },
+}
+
+impl OpenFailure {
+    /// The error to report when the failure is not counted.
+    pub fn error(self) -> SessionError {
+        match self {
+            OpenFailure::NoSession => SessionError::NoSession,
+            OpenFailure::Traffic { error, .. } => error.into(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionError {
     /// The system random source failed.
@@ -992,6 +1013,43 @@ impl Sessions {
         now: Instant,
         count: bool,
     ) -> Result<(), SessionError> {
+        match self.open_deferred(key, payload, now) {
+            Ok(()) => Ok(()),
+            Err(failure) if count => Err(self.settle(key, failure, now)),
+            Err(failure) => Err(failure.error()),
+        }
+    }
+
+    /// Counts a failure that [`open_deferred`](Self::open_deferred)
+    /// returned for `key`, as [`open`](Self::open) would have, and returns
+    /// the error to report. Counting it this way spares a second
+    /// decryption of the same packet (review of #376, I12).
+    pub fn settle(&mut self, key: &SessionKey, failure: OpenFailure, now: Instant) -> SessionError {
+        let OpenFailure::Traffic { error, counts } = failure else {
+            return SessionError::NoSession;
+        };
+        if !counts || self.in_grace(key, now) {
+            return error.into();
+        }
+        let Some(session) = self.map.get_mut(key) else {
+            return error.into();
+        };
+        let error = session.receiver.count_failure(error);
+        if error == TrafficError::SessionEnded {
+            self.retire(key);
+        }
+        error.into()
+    }
+
+    /// [`open`](Self::open) without counting a failure: it is returned
+    /// for [`settle`](Self::settle) or to be dropped. A session that has
+    /// ended is dropped here already.
+    pub fn open_deferred(
+        &mut self,
+        key: &SessionKey,
+        payload: &mut Vec<u8>,
+        now: Instant,
+    ) -> Result<(), OpenFailure> {
         self.drop_expired_pending(key, now);
         let original = (self.pending_len(key) > 0).then(|| payload.clone());
         let current = self.map.get_mut(key).map(|session| {
@@ -1042,20 +1100,13 @@ impl Sessions {
                 return Ok(());
             }
         }
-        let grace = self.in_grace(key, now);
         let Some(Err((error, counts))) = current else {
-            return Err(SessionError::NoSession);
-        };
-        let session = self.map.get_mut(key).expect("opened above");
-        let error = if count && counts && !grace {
-            session.receiver.count_failure(error)
-        } else {
-            error
+            return Err(OpenFailure::NoSession);
         };
         if error == TrafficError::SessionEnded {
             self.retire(key);
         }
-        Err(error.into())
+        Err(OpenFailure::Traffic { error, counts })
     }
 
     /// Encrypts a packet for `key`'s peer in place. A session that ends is
@@ -2013,6 +2064,57 @@ mod tests {
         let mut packet = b"first".to_vec();
         sender.seal(&mut packet, now).unwrap();
         packet
+    }
+
+    #[test]
+    fn a_deferred_failure_counts_only_when_settled() {
+        // Review of #376, I12: a failure kept from `open_deferred` is
+        // counted by `settle` exactly as `open` counts it.
+        let now = Instant::now();
+        let mut sessions = Sessions::new();
+        let direct = key(Namespace::Direct);
+        sessions
+            .install(
+                direct.clone(),
+                &agreement(Action::Create, 1, 1, 0),
+                LOCAL_ID,
+                c(AES, AES),
+                PEER,
+                Side::Client,
+                now,
+            )
+            .unwrap();
+        for _ in 0..MAX_FAILURES * 2 {
+            let mut garbage = from_peer(9, 0, now);
+            let failure = sessions
+                .open_deferred(&direct, &mut garbage, now)
+                .unwrap_err();
+            assert!(matches!(failure, OpenFailure::Traffic { counts: true, .. }));
+        }
+        assert!(sessions.get(&direct).is_some(), "nothing was counted");
+        for n in 1..=MAX_FAILURES {
+            let mut garbage = from_peer(9, 0, now);
+            let failure = sessions
+                .open_deferred(&direct, &mut garbage, now)
+                .unwrap_err();
+            let error = sessions.settle(&direct, failure, now);
+            if n < MAX_FAILURES {
+                assert_ne!(error, SessionError::from(TrafficError::SessionEnded));
+                assert!(sessions.get(&direct).is_some());
+            } else {
+                assert_eq!(error, SessionError::from(TrafficError::SessionEnded));
+            }
+        }
+        assert!(sessions.get(&direct).is_none(), "ended like `open` ends it");
+        let mut garbage = from_peer(9, 0, now);
+        assert_eq!(
+            sessions.open_deferred(&direct, &mut garbage, now),
+            Err(OpenFailure::NoSession)
+        );
+        assert_eq!(
+            sessions.settle(&direct, OpenFailure::NoSession, now),
+            SessionError::NoSession
+        );
     }
 
     #[test]

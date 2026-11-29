@@ -3421,6 +3421,146 @@ mod tests {
         assert_eq!(status[0].unreachable, Some(IpAddr::from([10, 144, 0, 4])));
     }
 
+    /// First-hop policy (b) end to end (review of #376, L4): node 3
+    /// relays but does not encapsulate, so node 0's packets for node 2 are
+    /// plain Data forced onto the connection with node 3, which routes them
+    /// on by itself (spec §17.2.3).
+    fn first_hop_policy_end_to_end(secure: bool) {
+        let mut net = square_with_node_3_off(secure);
+        assert_eq!(net.nodes[0].paths()[&102].next_hop, 101);
+        path_through_node_3(&mut net);
+        for _ in 0..3 {
+            net.tick(Duration::from_secs(1));
+        }
+        let status = net.nodes[0].path_status(net.now);
+        assert_eq!(status[0].state, "first_hop_only");
+        assert_eq!(status[0].reason, None);
+
+        let warm = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
+        send(&mut net, 0, &warm);
+        net.delivered.clear();
+        let through_1 = net.nodes[1].counters().relayed;
+        let through_3 = net.nodes[3].counters().relayed;
+        let dropped = net.nodes[3].path_counters().dropped;
+        let packet = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
+        send(&mut net, 0, &packet);
+        assert_eq!(net.delivered, vec![(2, packet)]);
+        assert_eq!(net.nodes[1].counters().relayed, through_1);
+        assert_eq!(net.nodes[3].counters().relayed, through_3 + 1);
+        // No type 40 was sent to the node that does not take it.
+        assert_eq!(net.nodes[3].path_counters().dropped, dropped);
+    }
+
+    #[test]
+    fn the_first_hop_policy_carries_data_through_a_relaying_neighbour() {
+        first_hop_policy_end_to_end(false);
+    }
+
+    #[test]
+    fn the_first_hop_policy_carries_data_in_the_secure_mode() {
+        first_hop_policy_end_to_end(true);
+    }
+
+    /// A path error end to end (review of #376, L4): the last waypoint
+    /// reports the destination unreachable while node 0 still reaches it,
+    /// so node 0 falls back for 30 seconds and names the destination (spec
+    /// §17.2.5 rules 6 and 7, §17.2.7). The same error from a node that is
+    /// not on the path is refused.
+    fn path_error_end_to_end(secure: bool) {
+        let mut net = square(secure);
+        path_through_node_3(&mut net);
+        warm_up(&mut net);
+        assert_eq!(net.nodes[0].path_status(net.now)[0].state, "active");
+        let error = waypoint::encode_error(&waypoint::PathError {
+            code: waypoint::ErrorCode::DestinationUnreachable,
+            origin: 100,
+            destination: 102,
+            failed: 102,
+        });
+
+        let refused = net.nodes[0].path_counters().refused_errors;
+        let now = net.now;
+        assert!(net.nodes[1].originate(100, packet_type::WAYPOINT, &error, now));
+        net.settle();
+        assert_eq!(net.nodes[0].path_counters().refused_errors, refused + 1);
+        assert_eq!(net.nodes[0].path_status(net.now)[0].state, "active");
+
+        assert!(net.nodes[3].originate(100, packet_type::WAYPOINT, &error, now));
+        net.settle();
+        let status = net.nodes[0].path_status(net.now);
+        assert_eq!(status[0].state, "fallback");
+        assert_eq!(status[0].reason, Some(crate::waypoint::Reason::Unreachable));
+        assert_eq!(status[0].unreachable, Some(IpAddr::from([10, 144, 0, 3])));
+        // Default routing meanwhile: through node 1.
+        let packet = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
+        net.delivered.clear();
+        let through_1 = net.nodes[1].counters().relayed;
+        send(&mut net, 0, &packet);
+        assert_eq!(net.delivered, vec![(2, packet)]);
+        assert_eq!(net.nodes[1].counters().relayed, through_1 + 1);
+        for second in 1..30 {
+            net.tick(Duration::from_secs(1));
+            assert_eq!(
+                net.nodes[0].path_status(net.now)[0].state,
+                "fallback",
+                "second {second}"
+            );
+        }
+        // The hold is the wait: back once it ends.
+        net.tick(Duration::from_secs(1));
+        assert_eq!(net.nodes[0].path_status(net.now)[0].state, "active");
+    }
+
+    #[test]
+    fn a_path_error_from_the_last_waypoint_holds_the_path_back() {
+        path_error_end_to_end(false);
+    }
+
+    #[test]
+    fn a_path_error_holds_the_path_back_in_the_secure_mode() {
+        path_error_end_to_end(true);
+    }
+
+    /// In a managed network a peer off the native key list never gets a
+    /// connection, so its type-40 packets are not even read (review of
+    /// #376, L4; spec §8.3.1, §17.2.5).
+    #[test]
+    fn type_40_from_a_peer_off_the_native_key_list_is_not_read() {
+        let mut net = Net::new(&["10.144.0.1/24", "10.144.0.2/24"], true);
+        unlist(&mut net, 0, 1);
+        net.link(1, 0);
+        net.settle();
+        assert!(net.nodes[0].neighbours().is_empty());
+        assert_eq!(net.nodes[0].last_not_native(), Some(101));
+        let (&(_, conn), _) = net
+            .wires
+            .iter()
+            .find(|((i, _), _)| *i == 0)
+            .expect("node 0's end of the wire");
+        let counters = net.nodes[0].path_counters();
+        let transit = waypoint::encode_transit(
+            101,
+            100,
+            &[],
+            waypoint::Body::Data(&ipv4_packet([10, 144, 0, 2], [10, 144, 0, 1])),
+        );
+        let mut packet = NodeHeader::new(101, 100, packet_type::WAYPOINT, transit.len() as u32)
+            .encode()
+            .to_vec();
+        packet.extend_from_slice(&transit);
+        let rng = SystemRandom::new();
+        net.delivered.clear();
+        net.nodes[0].receive(conn, &packet, &rng, net.now);
+        net.settle();
+        assert!(net.delivered.is_empty());
+        assert_eq!(net.nodes[0].path_counters(), counters);
+        assert!(net.nodes[0].neighbours().is_empty());
+        assert_eq!(
+            net.nodes[0].paths.capability(101),
+            crate::waypoint::Capability::Pending
+        );
+    }
+
     #[test]
     fn a_border_node_carries_other_regions_both_ways() {
         let mut net = three_in_a_row(false);
@@ -3826,6 +3966,59 @@ mod tests {
         send(&mut net, 0, &packet);
         assert_eq!(net.delivered, vec![(2, packet)]);
         assert_eq!(net.nodes[2].counters().dropped, dropped);
+    }
+
+    /// The other direction of the case above (review of #376, I11): node 0
+    /// drops its direct connection with node 2 and goes back through node
+    /// 1 with the relay session, while node 2 still has node 0 as a direct
+    /// neighbour. The arrival path's session opens the packets at once, so
+    /// nothing fails and no session is discarded.
+    #[test]
+    fn relayed_packets_survive_a_direct_connection_going_down_on_one_side() {
+        let mut net = three_in_a_row(true);
+        let packet = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
+        send(&mut net, 0, &packet);
+        net.link(0, 2);
+        net.settle();
+        net.tick(Duration::from_secs(1));
+        assert!(net.nodes[0].neighbours().contains(&102));
+        assert!(net.nodes[2].neighbours().contains(&100));
+        net.delivered.clear();
+        send(&mut net, 0, &packet);
+        assert_eq!(net.delivered, vec![(2, packet.clone())]);
+
+        // Only node 0 notices: its end of the direct wire goes away.
+        let (&from, _) = net
+            .wires
+            .iter()
+            .find(|((i, _), (j, _))| *i == 0 && *j == 2)
+            .expect("the direct wire");
+        net.wires.remove(&from);
+        let now = net.now;
+        net.nodes[0].disconnected(from.1, now);
+        net.settle();
+        net.tick(Duration::from_secs(1));
+        assert!(!net.nodes[0].neighbours().contains(&102));
+        assert!(net.nodes[2].neighbours().contains(&100));
+        assert_eq!(net.nodes[0].paths()[&102].next_hop, 101);
+
+        let dropped = net.nodes[2].counters().dropped;
+        let through_1 = net.nodes[1].counters().relayed;
+        net.delivered.clear();
+        for _ in 0..12 {
+            send(&mut net, 0, &packet);
+        }
+        assert_eq!(net.delivered.len(), 12);
+        assert!(net.delivered.iter().all(|(i, p)| *i == 2 && *p == packet));
+        assert!(net.nodes[1].counters().relayed >= through_1 + 12);
+        assert_eq!(net.nodes[2].counters().dropped, dropped);
+        // Node 2's direct session with node 0 is still there.
+        let direct = SessionKey {
+            namespace: Namespace::Direct,
+            network: net.nodes[2].settings.network_name.clone(),
+            peer_id: 100,
+        };
+        assert!(net.nodes[2].sessions.get(&direct).is_some());
     }
 
     #[test]
