@@ -73,6 +73,8 @@ struct Measured {
     next_at: Option<u64>,
     rejected: usize,
     border: bool,
+    /// The current region's network has a pending `region_request`.
+    request_pending: bool,
 }
 
 struct ResponderRun {
@@ -136,6 +138,7 @@ impl RegionRuntime {
         {
             let mut measured = lock(&self.measured);
             measured.border = border;
+            measured.request_pending = section.request_pending;
             if measured.history.region.as_deref() != section.current.as_deref()
                 || measured.history.version == 0
             {
@@ -257,9 +260,9 @@ impl RegionRuntime {
                 })
                 .collect();
         }
-        // TODO(#384): hide the suggestion while the network's
-        // `region_request` is pending once the kernel reads that field.
-        if !measured.border {
+        // Border nodes get none; nor does a node whose request is pending
+        // (D.9.2): its owner already asked.
+        if !measured.border && !measured.request_pending {
             status.suggestion = measured
                 .history
                 .suggestion(false)
@@ -545,6 +548,7 @@ mod tests {
             basis: Some(Basis::Admin),
             directory: None,
             responder: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+            request_pending: false,
         };
         runtime.set(Some(section.clone()));
         let status = runtime.status().expect("status");
@@ -642,6 +646,7 @@ mod tests {
             basis: Some(Basis::Latency),
             directory: Some(directory),
             responder: None,
+            request_pending: false,
         };
         runtime.set(Some(section.clone()));
         let status = runtime.status().unwrap();
@@ -649,6 +654,17 @@ mod tests {
         assert_eq!(suggestion.region, "ap");
         assert_eq!(suggestion.current_median_ms, 200);
         assert!(status.next_at.is_some());
+        // A pending request holds the suggestion back (D.9.2) and keeps the
+        // rounds; a rejected one or none gives it again.
+        runtime.set(Some(RegionSection {
+            request_pending: true,
+            ..section.clone()
+        }));
+        let status = runtime.status().unwrap();
+        assert!(status.suggestion.is_none());
+        assert_eq!(status.regions.len(), 2);
+        runtime.set(Some(section.clone()));
+        assert!(runtime.status().unwrap().suggestion.is_some());
         // Moved to ap: the rounds are dropped, on disk too.
         let mut moved = section;
         moved.current = Some("ap".into());
