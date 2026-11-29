@@ -299,14 +299,21 @@ pub fn approved_advertise(networks: &[Network]) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// `config.json`: the accepted networks written as a config answer, so
-/// that [`parse_config`] reads them back with the same checks.
-pub fn config_file(networks: &[Network]) -> Vec<u8> {
-    let list: Vec<Value> = networks
+/// `config.json`: the accepted configuration written as a config answer, so
+/// that [`parse_config`] (with the region accepted) reads it back with the
+/// same checks. `region` is written only when there is one.
+pub fn config_file(config: &Config) -> Vec<u8> {
+    let list: Vec<Value> = config
+        .networks
         .iter()
         .map(|network| Value::Object(network.fields.clone()))
         .collect();
-    serde_json::to_vec(&json!({ "data": { "networks": list } })).unwrap_or_default()
+    let mut data = Map::new();
+    data.insert("networks".to_owned(), Value::Array(list));
+    if let Some(region) = &config.region {
+        data.insert("region".to_owned(), region.clone());
+    }
+    serde_json::to_vec(&json!({ "data": data })).unwrap_or_default()
 }
 
 /// One network of a device answer, checked against the fixed field set.
@@ -323,12 +330,21 @@ impl Network {
     }
 }
 
+/// The accepted configuration of a device answer: its networks and, when
+/// regions are on, the `region` object (appendix D.9.1). The region is kept
+/// as given; the kernel's `RegionSection` checks it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub networks: Vec<Network>,
+    pub region: Option<Value>,
+}
+
 /// An accepted enrolment answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Enrolled {
     pub device_id: u64,
     pub device_token: String,
-    pub networks: Vec<Network>,
+    pub config: Config,
 }
 
 fn parse_json(body: &[u8]) -> Result<Value, Rejection> {
@@ -362,17 +378,49 @@ fn object<'a>(
     Ok(map)
 }
 
-/// `GET /api/v5/mesh/device/config`: `{"data":{"networks":[…]}}`.
-pub fn parse_config(body: &[u8]) -> Result<Vec<Network>, Rejection> {
+/// The optional keys next to `networks`: `region` only when regions are on.
+fn config_optional(accept_region: bool) -> &'static [&'static str] {
+    if accept_region {
+        &["region"]
+    } else {
+        &[]
+    }
+}
+
+/// The `region` value: an object, or null (none).
+fn region(map: &Map<String, Value>, path: &str) -> Result<Option<Value>, Rejection> {
+    match map.get("region") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value @ Value::Object(_)) => Ok(Some(value.clone())),
+        Some(_) => Err(Rejection::new(
+            format!("{path}.region"),
+            "must be an object or null",
+        )),
+    }
+}
+
+/// `GET /api/v5/mesh/device/config`: `{"data":{"networks":[…]}}`, plus
+/// `"region"` when `accept_region` (regions on); otherwise a `region` is an
+/// unknown field and the answer is refused as a whole.
+pub fn parse_config(body: &[u8], accept_region: bool) -> Result<Config, Rejection> {
     let answer = parse_json(body)?;
     let top = object(&answer, "answer", &["data"], &[])?;
-    let data = object(&top["data"], "data", &["networks"], &[])?;
-    networks(&data["networks"], "data.networks")
+    let data = object(
+        &top["data"],
+        "data",
+        &["networks"],
+        config_optional(accept_region),
+    )?;
+    Ok(Config {
+        networks: networks(&data["networks"], "data.networks")?,
+        region: region(data, "data")?,
+    })
 }
 
 /// `POST /api/v5/mesh/device/enroll` (201):
-/// `{"data":{"device_id","device_token","config":{"networks":[…]}}}`.
-pub fn parse_enrolled(body: &[u8]) -> Result<Enrolled, Rejection> {
+/// `{"data":{"device_id","device_token","config":{"networks":[…]}}}`; the
+/// config takes `region` as in [`parse_config`].
+pub fn parse_enrolled(body: &[u8], accept_region: bool) -> Result<Enrolled, Rejection> {
     let answer = parse_json(body)?;
     let top = object(&answer, "answer", &["data"], &[])?;
     let data = object(
@@ -389,12 +437,20 @@ pub fn parse_enrolled(body: &[u8]) -> Result<Enrolled, Rejection> {
         .as_str()
         .ok_or_else(|| Rejection::new("data.device_token", "must be a string"))
         .and_then(device_token)?;
-    let config = object(&data["config"], "data.config", &["networks"], &[])?;
-    let networks = networks(&config["networks"], "data.config.networks")?;
+    let config = object(
+        &data["config"],
+        "data.config",
+        &["networks"],
+        config_optional(accept_region),
+    )?;
+    let config = Config {
+        networks: networks(&config["networks"], "data.config.networks")?,
+        region: region(config, "data.config")?,
+    };
     Ok(Enrolled {
         device_id,
         device_token,
-        networks,
+        config,
     })
 }
 
@@ -555,6 +611,9 @@ fn dns_section(dns: &Value, resolver_address: bool) -> Value {
 /// attached by network name, and the kernel's `features` go on top.
 /// Region requests are not reported: a device asks through its own
 /// endpoint. A network whose tag is not `mesh-<region code>` is left out.
+/// A non-null `region_probe` of the status (appendix D.9.2) goes on top
+/// verbatim: the panel refuses a malformed suggestion, so it is never
+/// rewritten here.
 pub fn report_body(status: &Value, features: &[&str], takeover: Option<&Value>) -> Value {
     let mut keys = BTreeMap::new();
     if let Some(list) = status.get("static_keys").and_then(Value::as_array) {
@@ -603,6 +662,9 @@ pub fn report_body(status: &Value, features: &[&str], takeover: Option<&Value>) 
     }
     body.insert("networks".to_owned(), Value::Array(networks));
     body.insert("features".to_owned(), json!(features));
+    if let Some(probe) = status.get("region_probe").filter(|probe| !probe.is_null()) {
+        body.insert("region_probe".to_owned(), probe.clone());
+    }
     if let Some(takeover) = takeover {
         body.insert("takeover".to_owned(), takeover.clone());
     }
@@ -673,32 +735,40 @@ mod tests {
 
     #[test]
     fn a_config_with_the_fixed_fields_is_accepted() {
-        let networks = parse_config(&config(vec![network("cn"), network("eu")])).expect("valid");
+        let networks = parse_config(&config(vec![network("cn"), network("eu")]), false)
+            .expect("valid")
+            .networks;
         let ids: Vec<_> = networks.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, ["cn", "eu"]);
-        assert!(parse_config(&config(vec![])).expect("empty").is_empty());
+        assert!(parse_config(&config(vec![]), false)
+            .expect("empty")
+            .networks
+            .is_empty());
     }
 
     #[test]
     fn any_other_field_refuses_the_whole_answer() {
         let mut extra = network("cn");
         extra["host_groups"] = json!([]);
-        let rejection = parse_config(&config(vec![extra])).expect_err("refused");
+        let rejection = parse_config(&config(vec![extra]), false).expect_err("refused");
         assert_eq!(rejection.field, "data.networks[0].host_groups");
 
         let mut command = network("cn");
         command["exec"] = json!("rm -rf /");
-        assert!(parse_config(&config(vec![command])).is_err());
+        assert!(parse_config(&config(vec![command]), false).is_err());
 
         let top = serde_json::to_vec(&json!({ "data": { "networks": [] }, "takeover": {} }))
             .expect("json");
         assert_eq!(
-            parse_config(&top).expect_err("refused").field,
+            parse_config(&top, false).expect_err("refused").field,
             "answer.takeover"
         );
         let data =
             serde_json::to_vec(&json!({ "data": { "networks": [], "run": true } })).expect("json");
-        assert_eq!(parse_config(&data).expect_err("refused").field, "data.run");
+        assert_eq!(
+            parse_config(&data, false).expect_err("refused").field,
+            "data.run"
+        );
     }
 
     #[test]
@@ -708,12 +778,12 @@ mod tests {
         let mut unknown = network("cn");
         unknown["s3cret-value"] = json!(1);
         for item in [wrong, network("CN")] {
-            let rejection = parse_config(&config(vec![item])).expect_err("refused");
+            let rejection = parse_config(&config(vec![item]), false).expect_err("refused");
             assert!(!rejection.to_string().contains("s3cret-value"));
             assert!(!rejection.to_string().contains("42"));
         }
         // A field name is shown; the secret itself is never a key Control sends.
-        assert!(parse_config(&config(vec![unknown])).is_err());
+        assert!(parse_config(&config(vec![unknown]), false).is_err());
     }
 
     #[test]
@@ -734,25 +804,26 @@ mod tests {
             (network("-cn"), "data.networks[0].id"),
         ] {
             assert_eq!(
-                parse_config(&config(vec![item]))
+                parse_config(&config(vec![item]), false)
                     .expect_err("refused")
                     .field,
                 field
             );
         }
-        let twice = parse_config(&config(vec![network("cn"), network("cn")])).expect_err("refused");
+        let twice =
+            parse_config(&config(vec![network("cn"), network("cn")]), false).expect_err("refused");
         assert_eq!(twice.field, "data.networks[1].id");
         let many: Vec<Value> = (0..65).map(|i| network(&format!("r{i}"))).collect();
-        assert!(parse_config(&config(many)).is_err());
+        assert!(parse_config(&config(many), false).is_err());
     }
 
     #[test]
     fn answers_that_are_too_large_or_not_json_are_refused() {
-        assert!(parse_config(b"not json").is_err());
+        assert!(parse_config(b"not json", false).is_err());
         let mut large = config(vec![network("cn")]);
         large.resize(MAX_ANSWER + 1, b' ');
         assert_eq!(
-            parse_config(&large).expect_err("refused").rule,
+            parse_config(&large, false).expect_err("refused").rule,
             "larger than 1 MiB"
         );
     }
@@ -765,10 +836,10 @@ mod tests {
             "config": { "networks": [network("cn")] }
         }}))
         .expect("json");
-        let enrolled = parse_enrolled(&body).expect("valid");
+        let enrolled = parse_enrolled(&body, false).expect("valid");
         assert_eq!(enrolled.device_id, 5);
         assert_eq!(enrolled.device_token, "msd_abc");
-        assert_eq!(enrolled.networks.len(), 1);
+        assert_eq!(enrolled.config.networks.len(), 1);
 
         for data in [
             json!({ "device_id": 0, "device_token": "msd_abc", "config": { "networks": [] } }),
@@ -777,13 +848,15 @@ mod tests {
             json!({ "device_id": 5, "device_token": "msd_abc", "config": { "networks": [] }, "x": 1 }),
         ] {
             let body = serde_json::to_vec(&json!({ "data": data })).expect("json");
-            assert!(parse_enrolled(&body).is_err());
+            assert!(parse_enrolled(&body, false).is_err());
         }
     }
 
     #[test]
     fn the_kernel_body_is_the_agents_layered_form() {
-        let networks = parse_config(&config(vec![network("cn")])).expect("valid");
+        let networks = parse_config(&config(vec![network("cn")]), false)
+            .expect("valid")
+            .networks;
         let body = kernel_body(
             &networks,
             Sections {
@@ -973,7 +1046,9 @@ mod tests {
         cn["subnets"]["advertise"] = json!(["192.168.2.0/24", "192.168.1.0/24"]);
         let mut eu = network("eu");
         eu["subnets"]["advertise"] = json!(["192.168.1.0/24"]);
-        let networks = parse_config(&config(vec![cn, eu])).expect("valid");
+        let networks = parse_config(&config(vec![cn, eu]), false)
+            .expect("valid")
+            .networks;
         assert_eq!(
             approved_advertise(&networks),
             ["192.168.1.0/24", "192.168.2.0/24"]
@@ -997,8 +1072,99 @@ mod tests {
 
     #[test]
     fn the_config_file_reads_back_as_written() {
-        let networks = parse_config(&config(vec![network("cn"), network("eu")])).unwrap();
-        assert_eq!(parse_config(&config_file(&networks)).unwrap(), networks);
-        assert_eq!(parse_config(&config_file(&[])).unwrap(), Vec::new());
+        let config_of = |networks| Config {
+            networks,
+            region: None,
+        };
+        let networks = parse_config(&config(vec![network("cn"), network("eu")]), false)
+            .unwrap()
+            .networks;
+        let kept = config_of(networks);
+        assert_eq!(parse_config(&config_file(&kept), false).unwrap(), kept);
+        let empty = config_of(Vec::new());
+        assert_eq!(parse_config(&config_file(&empty), false).unwrap(), empty);
+        assert!(!String::from_utf8(config_file(&empty))
+            .unwrap()
+            .contains("region"));
+
+        let with_region = Config {
+            region: Some(json!({ "current": "cn", "directory": null })),
+            ..kept
+        };
+        let text = config_file(&with_region);
+        assert_eq!(parse_config(&text, true).unwrap(), with_region);
+        assert!(parse_config(&text, false).is_err());
+    }
+
+    fn config_with_region(region: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({ "data": { "networks": [network("cn")], "region": region } }))
+            .expect("json")
+    }
+
+    #[test]
+    fn a_region_is_accepted_only_when_regions_are_on() {
+        let region = json!({ "current": "cn" });
+        let body = config_with_region(region.clone());
+        assert_eq!(
+            parse_config(&body, false).expect_err("refused").field,
+            "data.region"
+        );
+        assert_eq!(
+            parse_config(&body, true).expect("valid").region,
+            Some(region)
+        );
+        assert_eq!(
+            parse_config(&config_with_region(Value::Null), true)
+                .expect("null")
+                .region,
+            None
+        );
+        assert_eq!(
+            parse_config(&config(vec![network("cn")]), true)
+                .expect("absent")
+                .region,
+            None
+        );
+        for bad in [json!("cn"), json!(5), json!([]), json!(true)] {
+            let rejection = parse_config(&config_with_region(bad), true).expect_err("refused");
+            assert_eq!(rejection.field, "data.region");
+            assert_eq!(rejection.rule, "must be an object or null");
+        }
+
+        let enrolled = |region: Value| {
+            serde_json::to_vec(&json!({ "data": {
+                "device_id": 5,
+                "device_token": "msd_abc",
+                "config": { "networks": [], "region": region }
+            }}))
+            .expect("json")
+        };
+        let body = enrolled(json!({ "current": null }));
+        assert!(parse_enrolled(&body, false).is_err());
+        assert_eq!(
+            parse_enrolled(&body, true).expect("valid").config.region,
+            Some(json!({ "current": null }))
+        );
+        assert_eq!(
+            parse_enrolled(&enrolled(json!(1)), true)
+                .expect_err("refused")
+                .field,
+            "data.config.region"
+        );
+    }
+
+    #[test]
+    fn the_report_carries_the_region_probe_verbatim() {
+        let probe = json!({ "suggestion": { "to": "eu", "odd": [1, 2] }, "x": null });
+        let status = json!({ "networks": [], "region_probe": probe });
+        assert_eq!(report_body(&status, &[], None)["region_probe"], probe);
+        for status in [
+            json!({ "networks": [], "region_probe": null }),
+            json!({ "networks": [] }),
+        ] {
+            assert!(report_body(&status, &[], None)
+                .get("region_probe")
+                .is_none());
+        }
     }
 }

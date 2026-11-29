@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use outbound_mesh::config::{encode_key, CustomPath, HostGroup, NetworkKind};
+use outbound_mesh::config::{encode_key, CustomPath, HostGroup, NetworkKind, PathTarget};
 use outbound_mesh::dns::DnsSettings;
 use outbound_mesh::driver::{self, Channels, Listeners, Snapshot};
 use outbound_mesh::secure::noise::{KeyPair, LEN};
+use outbound_mesh::waypoint::Reason;
 use outbound_mesh::{IpNet, MeshConfig, MeshSettings};
 use ring::rand::SystemRandom;
 #[cfg(unix)]
@@ -318,6 +319,36 @@ fn status_line(snapshot: &Snapshot, interface: &str) -> String {
             .system_routes
             .iter()
             .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        // What this node advertises now, host group ranges included, and
+        // the ranges it carries as standby gateway (spec §15.7).
+        "advertising": snapshot
+            .advertising
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        "standing_in": snapshot
+            .standing_in
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        // Custom path states, as in GET /v1/mesh (mesh-status.md).
+        "paths": snapshot
+            .paths
+            .iter()
+            .map(|path| {
+                serde_json::json!({
+                    "id": path.id,
+                    "to": match path.target {
+                        PathTarget::Peer(address) => address.to_string(),
+                        PathTarget::Subnet(net) => net.to_string(),
+                    },
+                    "via": path.via.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "state": path.state,
+                    "reason": path.reason.map(Reason::as_str),
+                    "unreachable": path.unreachable.map(|address| address.to_string()),
+                })
+            })
             .collect::<Vec<_>>(),
         "local_networks_read": snapshot.local_networks_read,
         "foreign_overlaps": snapshot
@@ -1370,6 +1401,18 @@ mod tests {
         assert_eq!(line["static_key"], serde_json::Value::Null);
         assert_eq!(line["local_networks_read"], false);
         assert_eq!(line["foreign_overlaps"], serde_json::json!([]));
+        assert_eq!(line["advertising"], serde_json::json!([]));
+        assert_eq!(line["standing_in"], serde_json::json!([]));
+        assert_eq!(line["paths"], serde_json::json!([]));
+        let carried = Snapshot {
+            advertising: vec![IpNet::parse("172.20.0.0/24").unwrap()],
+            standing_in: vec![IpNet::parse("172.20.0.0/24").unwrap()],
+            ..Snapshot::default()
+        };
+        let line: serde_json::Value =
+            serde_json::from_str(&status_line(&carried, "anixmesh0")).expect("json");
+        assert_eq!(line["advertising"], serde_json::json!(["172.20.0.0/24"]));
+        assert_eq!(line["standing_in"], serde_json::json!(["172.20.0.0/24"]));
         let read = Snapshot {
             local_networks_read: true,
             foreign_overlaps: vec![IpNet::parse("100.64.0.0/10").unwrap()],

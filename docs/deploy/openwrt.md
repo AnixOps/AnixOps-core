@@ -6,7 +6,7 @@ OpenWrt 路由器以无 Agent 设备接入组网：软件包只含独立组网�
 
 | 软件包 | 架构 | 内容 | 依赖 |
 |---|---|---|---|
-| `anixops-mesh` | 每个 OpenWrt 架构一份，见 [`arches.txt`](../../apps/mesh-node/openwrt/arches.txt) | `/usr/bin/anixops-mesh`（musl 静态构建）、`/etc/init.d/anixops-mesh`、`/usr/libexec/anixops-mesh/service`、`/usr/libexec/anixops-mesh/firewall`、`/usr/share/anixops-mesh/firewall.uc`、`/etc/uci-defaults/90-anixops-mesh`、`/lib/upgrade/keep.d/anixops-mesh` | `kmod-tun`、`ucode`、`ucode-mod-fs`、`ucode-mod-uci`（后三者随 fw4 已在系统中） |
+| `anixops-mesh` | 每个 OpenWrt 架构一份，见 [`arches.txt`](../../apps/mesh-node/openwrt/arches.txt) | `/usr/bin/anixops-mesh`（musl 静态构建）、`/etc/init.d/anixops-mesh`、`/usr/libexec/anixops-mesh/service`、`/usr/libexec/anixops-mesh/firewall`、`/usr/share/anixops-mesh/firewall.uc`、`/etc/uci-defaults/90-anixops-mesh`、`/lib/upgrade/keep.d/anixops-mesh` | `kmod-tun`、`firewall4`、`ucode`、`ucode-mod-fs`、`ucode-mod-ubus`、`ucode-mod-uci`（除 `kmod-tun` 外，默认固件均已带有） |
 | `luci-app-anixops-mesh` | `all` | 两个页面（状态、设置）、菜单、权限、rpcd 后端、简体中文翻译 | `luci-base`、`rpcd-mod-ucode`、`anixops-mesh` |
 
 每个软件包提供 ipk（opkg，OpenWrt 23.05、24.10）与 apk（OpenWrt 25.12 起）两种格式，由 [`.github/scripts/package-openwrt.sh`](../../.github/scripts/package-openwrt.sh) 生成：ipk 由脚本直接写出（归档内容按名称排序、属主 root、时间取提交时间，文件与目录权限由脚本设定、不取构建机的 umask，可重复构建），apk 由 apk-tools 3 的 `apk mkpkg` 写出（文件时间同样取提交时间，可重复构建）（与 OpenWrt 构建系统在主机上使用的工具相同；设备上的 apk 不含 mkpkg），架构无关的包按 apk 的约定标记为 `noarch`，并在 25.12 设备上实际安装验证。安装与卸载脚本与 OpenWrt 自身构建系统生成的模板相同，由设备的 `/lib/functions.sh` 处理用户组、开机自启与 `uci-defaults`。
@@ -47,7 +47,8 @@ apk add --allow-untrusted ./anixops-mesh_<版本>_<架构>.apk ./luci-app-anixop
 ### 升级与卸载
 
 - 升级（opkg 安装更高版本的 ipk、`apk add` 更高版本的 apk）保留 UCI 配置、状态目录（设备身份）与防火墙区域；sysupgrade 同样保留状态目录（`/lib/upgrade/keep.d/anixops-mesh`）。CI 以同一构建打出 99.0.0 版本，测试从当前版本升级。
-- 卸载时先停止服务，再删除防火墙规则与 `anixmesh` 区域，并删除整个状态目录 `/etc/anixops-mesh`（设备令牌、设备密钥、各网络密钥），避免转让或返修的路由器上留下有效凭据；UCI 配置 `/etc/config/anixops-mesh` 按 OpenWrt 惯例保留。opkg 的 `--force-reinstall` 等同卸载后重新安装，同样删除设备身份，之后需要重新接入。
+- 卸载时先停止服务，再删除防火墙规则与 `anixmesh` 区域，并删除整个状态目录 `/etc/anixops-mesh`（设备令牌、设备密钥、各网络密钥），避免转让或返修的路由器上留下有效凭据；UCI 配置 `/etc/config/anixops-mesh` 按 OpenWrt 惯例保留。
+- 重装：opkg 的 `--force-reinstall` 等同卸载后重新安装，同样删除设备身份，之后需要重新接入；apk 的 `apk fix --reinstall` 只替换文件，不执行卸载脚本，保留设备身份与防火墙区域。两者都保留 UCI 配置，CI 分别检查。
 - 卸载不通知面板：面板上的设备仍然存在，管理员应在面板吊销该设备（吊销同时把它的公钥移出 `native_keys`）。
 
 ## UCI 配置
@@ -82,22 +83,29 @@ config device 'main'
 
 ## 防火墙
 
-OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域中的虚拟网卡也无法与局域网互通。软件包维护以下规则，均写在 `/etc/config/firewall` 中（fw4 的标准配置），只改动名为 `anixmesh` 的区域与名称以 `anixmesh_` 开头的规则：
+OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域中的虚拟网卡也无法与局域网互通。软件包依赖 `firewall4`；没有 fw4 或 `/etc/config/firewall` 时服务不启动并记录原因。软件包维护以下规则，均写在 `/etc/config/firewall` 中（fw4 的标准配置），只改动名为 `anixmesh` 的区域与名称以 `anixmesh_` 开头的规则：
 
 | 规则 | 内容 | 何时存在 |
 |---|---|---|
-| 区域 `anixmesh` | 设备 `anixmesh-+`（全部组网虚拟网卡，编号在启动时分配）；`input` REJECT（组网成员不能访问路由器自身的网页后台、SSH、DNS 等服务）；`output` ACCEPT；`forward` REJECT | 服务首次运行时创建，此后保留（管理员修改的选项不被覆盖），卸载时删除 |
-| `anixmesh_wan_<协议>_<端口>` | 从 `wan` 区域接受面板下发的监听端口（`network.listen`，未给出端口时为 11010），只此端口与协议 | 本机在某个网络中是完整节点时 |
-| `anixmesh_in_<网段>` | 从 `anixmesh` 转发到 `lan`，目的地址限于该网段 | 完整节点，且该网段是面板已批准下发的通告网段（`subnets.advertise`） |
-| `anixmesh_out_<网段>` | 从 `lan` 转发到 `anixmesh`，源地址限于该网段 | 同上 |
+| 区域 `anixmesh` | 设备 `anixmesh-+`（全部组网虚拟网卡，编号在启动时分配）；`input` REJECT（组网成员不能访问路由器自身的网页后台、SSH、DNS 等服务）；`output` ACCEPT；`forward` REJECT（同一区域内也不转发：路由器不在两个组网网络之间转发流量，网络之间互相隔离） | 安装时创建（安装时未能创建的，服务启动前创建），此后保留（管理员修改的选项不被覆盖），卸载时删除 |
+| `anixmesh_ping` | 接受组网成员发往路由器组网地址的 ping（IPv4 echo-request），用于路径与延迟排查；其他服务仍不可访问 | 服务运行时 |
+| `anixmesh_wan_<协议>_<端口>` | 从上游区域接受面板下发的监听端口（`network.listen`，未给出端口时为 11010），只此端口与协议。上游区域为持有 IPv4 默认路由的接口所在的区域（取自 netifd）；netifd 不可用时为名为 `wan` 的区域；都找不到时不开放并记录告警。上游区域不是 `wan` 时规则名中加区域名 | 本机在某个网络中是完整节点时 |
+| `anixmesh_in_<网段>` | 从 `anixmesh` 转发到该网段所在接口的区域，目的地址限于该网段 | 完整节点，且该网段是面板已批准下发的通告网段（`subnets.advertise`） |
+| `anixmesh_out_<网段>` | 从该网段所在接口的区域转发到 `anixmesh`，源地址限于该网段 | 同上 |
 
-规则由 `/usr/libexec/anixops-mesh/firewall`（`firewall.uc`，经 UCI 接口修改）按状态目录中的 `config.json` 生成：这是程序校验通过后保存的面板应答，含网络密钥，只以 root 读取，不复制到其他位置。procd 实例 `firewall` 每 30 秒同步一次（面板配置每分钟读取一次），只有规则变化时才提交并重新加载防火墙；服务停止时删除全部 `anixmesh_*` 规则（区域保留），不留开放的端口。接入端（`role` 为 `access`）不新增任何规则，组网流量全部由程序主动外连。
+网段所在的区域按路由器自己的接口确定：取包含该网段、前缀最长的 IPv4 接口网络（netifd 的当前地址，含 DHCP；netifd 不可用时取 `/etc/config/network` 中的静态地址），再取该接口所属的防火墙区域。确定不了时（网段不在任何接口上，或接口不属于任何区域）不猜测、不开放，记录告警。
+
+组网成员访问路由器组网地址上的其他服务（包括 DNS）一律拒绝。内网域名的固定解析地址（`dns.resolver_address`）由程序在虚拟网卡上直接应答，不经过路由器的入站规则，因此不受影响。
+
+规则由 `/usr/libexec/anixops-mesh/firewall`（`firewall.uc`，经 UCI 接口修改）按状态目录中的 `config.json`（格式见 [`mesh-device.md`](mesh-device.md)）生成：这是程序校验通过后保存的面板应答，含网络密钥，只以 root 读取，不复制到其他位置。管理员在网页后台暂存而尚未应用的防火墙修改（`/tmp/.uci`）不会被一并提交：libuci 加载配置时总会合并这些暂存修改，与游标的暂存目录无关，所以每次同步把已提交的 `/etc/config/firewall` 与 `/etc/config/network` 复制到本次运行独有的目录（`/var/run/anixops-mesh/uci.XXXXXX`），以无人暂存的包名修改，再整体写回，写回前确认防火墙文件在此期间未被修改；若已被修改则本次同步失败，下一次同步按新内容重做。服务启动时先同步一次，失败则不启动程序；之后 procd 实例 `firewall` 每 30 秒同步一次（面板配置每分钟读取一次），只有规则变化时才提交并重新加载防火墙；服务停止时删除全部 `anixmesh_*` 规则（区域保留），不留开放的端口。接入端（`role` 为 `access`）只有 `anixmesh_ping`，组网流量全部由程序主动外连。
+
+同步失败（`config.json` 无法读取或解析、`/etc/config/firewall` 无法读写、防火墙重新加载失败）每次都记入系统日志。连续 3 次失败时按失败即关闭处理：删除全部 `anixmesh_*` 规则（转发与监听端口随之关闭），系统日志记录严重级别告警，状态页显示「防火墙规则无法生效」提示；之后一次同步成功即恢复规则并消除提示。
 
 ## 网页插件
 
 菜单「服务 → 内网组网」，两个页面：
 
-- **状态**：每 5 秒刷新。设备的接入状态、面板地址、服务状态、面板连接状态、最近读取配置与最近上报时间；每个网络的运行状态与失败原因、虚拟地址、前向保密、告警、重叠网段，以及成员列表（虚拟地址、网段、路径、跳数、延迟、前向保密）。字段与 `GET /v1/mesh` 应答一致，见 [`mesh-status.md`](../architecture/mesh-status.md)。未知的失败码与告警码显示为「未知故障：代码」「未知告警：代码」。
+- **状态**：每 5 秒刷新。设备的接入状态、面板地址、服务状态、面板连接状态、最近读取配置与最近上报时间；每个网络的运行状态与失败原因、虚拟地址、前向保密、告警、重叠网段，以及成员列表（虚拟地址、网段、路径、跳数、延迟、前向保密）。字段与 `GET /v1/mesh` 应答一致，见 [`mesh-status.md`](../architecture/mesh-status.md)。未知的失败码与告警码显示为「未知故障：代码」「未知告警：代码」。防火墙规则连续同步失败而关闭时，页面顶部显示提示（见「防火墙」）。
 - 页面中来自页面以外的值（UCI、状态快照、接口名与网段）一律以文本节点插入：LuCI 的 `E()` 把数组中的字符串转为文本节点，单独的字符串子节点则写入 `innerHTML`。CI 以每个字段都含 HTML 标记的数据渲染两个页面，检查没有任何标记写入 `innerHTML`。
 - **设置**：启用服务开关；接入设备（填写面板地址与一次性入网凭据）；通告的局域网网段申请。
 
@@ -136,7 +144,7 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 | 软件包文件与网页插件 | 脚本 `sh -n` 与 shellcheck；JSON 有效；页面按网页界面的方式（函数体）解析；页面渲染测试（外部值只以文本节点插入）；权限文件与 rpcd 后端方法一一对应（读写分开）；翻译完整；目录文件的散列与 luci-base 的 C 实现逐条一致 |
 | 静态程序 | x86_64、aarch64、ARMv7 与 ARMv6（各含硬件浮点与软件浮点）musl 静态构建（与发布同一脚本），其他架构的程序在用户态模拟下运行 `capabilities`，在任务摘要中报告程序与压缩后大小 |
 | 打包 | 生成全部 ipk 与 apk，第二次打包的 ipk 与 apk 必须逐字节相同；检查归档内容属主为 root、只安装到 `/etc`、`/lib`、`/usr`、`/www`；以预发布版本再打包一次，检查 ipk 版本写法与 apk 接受其版本；以 99.0.0 再打包一次供升级测试 |
-| 安装测试 | 在 OpenWrt 23.05、24.10（opkg）与 25.12（apk）的官方根文件系统镜像中安装（x86_64；aarch64 与 ARMv7 `arm_cortex-a15_neon-vfpv4` 在用户态模拟下运行），检查文件、属主与目录权限、默认配置、用户组、开机自启、procd 服务定义（关闭或未接入时不启动实例，UCI 无法改变状态目录）、包装脚本对退出码 8、其他退出码、SIGTERM 与不响应 SIGTERM 的程序（30 秒内强制结束）的处理、防火墙规则（经 fw4 生成规则集，核对区域、监听端口、转发网段，接入端无规则，停止时删除）、经真实 ubusd 与 rpcd 调用后端的全部方法（含输入校验、凭据文件的权限与删除、命令行中不出现凭据、UCI 中的非法值不返回给页面）、经网页界面自身的目录加载器核对全部翻译、重装保留配置、升级保留配置与设备身份、卸载后不留程序、自启、防火墙规则与设备身份 |
+| 安装测试 | 在 OpenWrt 23.05、24.10（opkg）与 25.12（apk）的官方根文件系统镜像中安装（x86_64；aarch64 与 ARMv7 `arm_cortex-a15_neon-vfpv4` 在用户态模拟下运行），检查文件、属主与目录权限、默认配置、用户组、开机自启、procd 服务定义（关闭或未接入时不启动实例，UCI 无法改变状态目录）、包装脚本对退出码 8、其他退出码、SIGTERM 与不响应 SIGTERM 的程序（30 秒内强制结束）的处理、防火墙规则（安装即创建区域；经 fw4 生成规则集，核对区域、ping、监听端口、转发网段按接口所在区域确定、无法确定的网段不开放，接入端只有 ping 规则，暂存的管理员修改不被提交，重新加载失败即同步失败，连续失败时关闭并在恢复后重开，停止时删除）、经真实 ubusd 与 rpcd 调用后端的全部方法（含输入校验、凭据文件的权限与删除、命令行中不出现凭据、UCI 中的非法值不返回给页面）、经网页界面自身的目录加载器核对全部翻译、重装保留配置（opkg 强制重装删除设备身份，apk 重装保留）、升级保留配置与设备身份、卸载后不留程序、自启、防火墙规则与设备身份 |
 
 ## 尚未完成
 

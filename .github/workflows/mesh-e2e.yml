@@ -5,7 +5,7 @@ name: Mesh end-to-end
 # here. Required to be green before a kernel 0.4 / 0.5 release candidate.
 # GitHub-hosted only: this repository is public, and public repositories do
 # not use self-hosted runners. Scenarios that need the closed backbone link
-# run in the private anx repository.
+# run in the closed build, which reuses this testbed.
 
 on:
   pull_request:
@@ -13,6 +13,9 @@ on:
       - apps/mesh-node/**
       - crates/outbound-mesh/**
       - crates/engine-outbound/**
+      - crates/mesh-bridge/**
+      - crates/node-runtime/**
+      - apps/anixcore/**
       - Cargo.lock
       - Cargo.toml
       - .github/scripts/mesh-e2e/**
@@ -29,6 +32,9 @@ on:
       - apps/mesh-node/**
       - crates/outbound-mesh/**
       - crates/engine-outbound/**
+      - crates/mesh-bridge/**
+      - crates/node-runtime/**
+      - apps/anixcore/**
       - Cargo.lock
       - Cargo.toml
       - .github/scripts/mesh-e2e/**
@@ -81,8 +87,8 @@ jobs:
           key: mesh-e2e
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      - name: Build anixops-mesh
-        run: cargo build --locked --release -p mesh-node --bin anixops-mesh
+      - name: Build anixops-mesh and anixcore
+        run: cargo build --locked --release -p mesh-node -p anixcore --bin anixops-mesh --bin anixcore
 
       - name: Run scenarios
         run: |
@@ -90,6 +96,7 @@ jobs:
           mkdir -p results
           sudo python3 .github/scripts/mesh-e2e/scenarios.py \
             --binary target/release/anixops-mesh \
+            --anixcore target/release/anixcore \
             --repeat "${REPEAT}" \
             --only "${ONLY}" \
             --results results/mesh-e2e.json

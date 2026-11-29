@@ -109,6 +109,12 @@ pub const HOST_GROUPS_DISABLED: &str = "host_groups_disabled";
 /// handed over anyway is dropped and no `region_probe` is given.
 pub const REGION_PROBE_FEATURE: &str = "mesh_region_probe";
 
+/// Listed with [`REGION_PROBE_FEATURE`], under the same switch: a network's
+/// `region_request` (appendix D.7 item 3) is then taken, and a pending one
+/// holds back the region change suggestion (D.9.2). Off, the management
+/// API refuses it (`regions_disabled`).
+pub const REGION_REQUEST_FEATURE: &str = "mesh_region_request_state";
+
 /// Listed only when the operator turned custom paths on (`mesh_paths`, off
 /// by default): `routing.paths` is then applied as spec §17.2 asks
 /// (waypoint encapsulation, capability queries, fallback and the `paths`
@@ -975,6 +981,7 @@ impl MeshControl for ManagedMesh {
         }
         if self.regions_enabled() {
             features.push(REGION_PROBE_FEATURE);
+            features.push(REGION_REQUEST_FEATURE);
         }
         if self.paths_enabled() {
             features.push(PATHS_FEATURE);
@@ -1100,7 +1107,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Whether `instance` can go on under `settings` without a restart: the
 /// same settings, or, while it runs, the same but for the native key
 /// list, the `dns` section, the custom paths and the host groups, which
-/// are handed to the running driver. A network that failed to start is
+/// are handed to the running driver, and the `external_routes` labels,
+/// which only the settings keep. A network that failed to start is
 /// tried again. `false` means the instance is to be stopped.
 fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
     let same = instance.settings == *settings;
@@ -1184,10 +1192,12 @@ fn running_ok(running: &Running) -> bool {
 
 /// Whether `new` differs from `old` only in what a running network takes
 /// without a restart: the native key list, the `dns` section, the custom
-/// paths and the host groups.
+/// paths, the host groups and the `external_routes` labels (display only:
+/// a node keeps them with its settings and nothing reads them).
 fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
     let mut old = old.clone();
     old.native_keys.clone_from(&new.native_keys);
+    old.external_routes.clone_from(&new.external_routes);
     old.dns.clone_from(&new.dns);
     old.paths.clone_from(&new.paths);
     old.host_groups.clone_from(&new.host_groups);
@@ -2357,6 +2367,7 @@ mod tests {
         ] {
             assert!(!list.contains(&PATHS_FEATURE), "{list:?}");
             assert!(!list.contains(&REGION_PROBE_FEATURE), "{list:?}");
+            assert!(!list.contains(&REGION_REQUEST_FEATURE), "{list:?}");
             assert!(!list.contains(&HOST_GROUPS_FEATURE), "{list:?}");
         }
     }
@@ -2472,6 +2483,7 @@ mod tests {
         let dir = temp_dir("regions-off");
         let mesh = open(&dir).expect("open");
         assert!(!mesh.features().contains(&REGION_PROBE_FEATURE));
+        assert!(!mesh.features().contains(&REGION_REQUEST_FEATURE));
         mesh.set_region(Some(section())).await;
         assert!(lock(&mesh.inner.region).status().is_none());
         assert_eq!(mesh.status().region_probe, None);
@@ -2480,6 +2492,7 @@ mod tests {
         let dir = temp_dir("regions-on");
         let mesh = open(&dir).expect("open").with_regions(true);
         assert!(mesh.features().contains(&REGION_PROBE_FEATURE));
+        assert!(mesh.features().contains(&REGION_REQUEST_FEATURE));
         mesh.set_region(Some(section())).await;
         assert!(mesh.status().region_probe.is_some());
         mesh.set_region(None).await;
@@ -2509,6 +2522,13 @@ mod tests {
             via: vec!["10.150.0.3".parse().unwrap()],
         }];
         assert!(same_but_hot(&base, &routed));
+        let mut labelled = listed.clone();
+        labelled.external_routes = vec![outbound_mesh::config::ExternalRoute {
+            cidr: outbound_mesh::IpNet::parse("100.100.0.0/16").unwrap(),
+            bridge: "bridge-1".into(),
+            name: None,
+        }];
+        assert!(same_but_hot(&base, &labelled));
         let mut moved = listed.clone();
         moved.mtu -= 10;
         assert!(!same_but_hot(&base, &moved));
