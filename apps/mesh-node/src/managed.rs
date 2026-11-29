@@ -50,15 +50,15 @@ use mesh_bridge::{
     SystemHost,
 };
 use outbound_mesh::bridge::ExternalBridge;
-use outbound_mesh::config::{encode_key, CustomPath, HostGroupUpdate, PathTarget};
+use outbound_mesh::config::{encode_key, CustomPath, GatewayRole, HostGroupUpdate, PathTarget};
 use outbound_mesh::dns::DnsSettings;
 use outbound_mesh::driver::{Listeners, Snapshot};
 use outbound_mesh::secure::noise::KeyPair;
 use outbound_mesh::status::{
-    Alert, AlertCode, ApplyError, BoxFuture, ExternalBridgeStatus, FailureCode, ManagedBackbone,
-    ManagedNetwork, ManagedNetworkStatus, ManagedPath, ManagedPathTarget, ManagedPeer,
-    ManagedStatus, MeshControl, NetworkFailure, NetworkStaticKey, OverrideError, SubnetRoute,
-    MAX_ROUTE_OVERRIDES,
+    Alert, AlertCode, ApplyError, BoxFuture, ExternalBridgeStatus, FailureCode, HostGroupState,
+    ManagedBackbone, ManagedNetwork, ManagedNetworkStatus, ManagedPath, ManagedPathTarget,
+    ManagedPeer, ManagedStatus, MeshControl, NetworkFailure, NetworkStaticKey, OverrideError,
+    SubnetRoute, MAX_ROUTE_OVERRIDES,
 };
 use outbound_mesh::waypoint::Reason;
 use outbound_mesh::{IpNet, MeshSettings};
@@ -115,6 +115,10 @@ pub const REGION_PROBE_FEATURE: &str = "mesh_region_probe";
 /// holds back the region change suggestion (D.9.2). Off, the management
 /// API refuses it (`regions_disabled`).
 pub const REGION_REQUEST_FEATURE: &str = "mesh_region_request_state";
+
+/// The refusal of a network whose advertised prefixes (`subnets.advertise`
+/// with `external_bridge.routes`) and host group ranges exceed field 5.
+pub const SUBNETS_OVER_LIMIT: &str = "subnets_over_limit";
 
 /// Listed only when the operator turned custom paths on (`mesh_paths`, off
 /// by default): `routing.paths` is then applied as spec §17.2 asks
@@ -1207,7 +1211,7 @@ impl MeshControl for ManagedMesh {
     /// caller, holds the turn, so replacements never overlap.
     fn apply(
         &self,
-        networks: Vec<ManagedNetwork>,
+        mut networks: Vec<ManagedNetwork>,
         backbone: Option<ManagedBackbone>,
     ) -> BoxFuture<'_, Result<ManagedStatus, ApplyError>> {
         if backbone.is_some() && !self.backbone_enabled() {
@@ -1227,6 +1231,20 @@ impl MeshControl for ManagedMesh {
                 .find_map(|network| waypoint_field(&network.settings))
             {
                 return Box::pin(async move { Err(paths_disabled(field)) });
+            }
+        }
+        // Field 5 of route information holds `subnets.advertise` and the
+        // group ranges this node is a gateway of together: refused as a
+        // whole, before anything starts or changes.
+        for (index, network) in networks.iter_mut().enumerate() {
+            network.settings.instance_id = Some(self.instance_id().to_owned());
+            if let Err(message) = network.settings.check_advertised_total() {
+                let tag = network.tag.clone();
+                return Box::pin(async move {
+                    Err(ApplyError::Invalid(format!(
+                        "{SUBNETS_OVER_LIMIT}: networks[{index}] ({tag}): {message}"
+                    )))
+                });
             }
         }
         let inner = Arc::clone(&self.inner);
@@ -1738,7 +1756,7 @@ fn group_alert(withheld: &[IpNet], listed: &[IpNet]) -> Option<Alert> {
     let why = if cfg!(target_os = "linux") {
         "this machine does not carry them (no interface on the range, or the host does not forward)"
     } else {
-        "forwarding was set up without them when the network started; a restart sets it up if this machine carries them"
+        "forwarding was set up without them when the network started; this node carries them only after the network restarts and the host setup succeeds"
     };
     Some(Alert {
         code: AlertCode::AdvertiseWithdrawn,
@@ -1998,6 +2016,7 @@ fn network_status(instance: &Instance) -> ManagedNetworkStatus {
                     &instance.settings,
                     &snapshot,
                     running.started.elapsed(),
+                    &running.withheld,
                 );
                 status.alerts.extend(running.host_alerts.iter().cloned());
                 status.alerts.extend(running.group_alert.iter().cloned());
@@ -2044,6 +2063,7 @@ fn fill_running(
     settings: &MeshSettings,
     snapshot: &Snapshot,
     up: Duration,
+    withheld: &[IpNet],
 ) {
     status.running = true;
     status.address = Some(settings.address);
@@ -2152,6 +2172,32 @@ fn fill_running(
             address: None,
             peer: String::new(),
             detail: left_out.to_string(),
+        });
+    }
+    // The groups this node serves: `settings` is the instance's, whose
+    // `withheld_groups` is empty, so every group shows.
+    status.host_groups = settings
+        .gateway_groups()
+        .into_iter()
+        .map(|(group, role)| HostGroupState {
+            cidr: group.cidr,
+            role: match role {
+                GatewayRole::Gateway => "gateway",
+                GatewayRole::Backup => "backup",
+            },
+            advertising: snapshot.advertising.contains(&group.cidr),
+            withheld: withheld.contains(&group.cidr),
+        })
+        .collect();
+    if snapshot.left_out_subnets > 0 {
+        status.alerts.push(Alert {
+            code: AlertCode::SubnetsLeftOut,
+            address: None,
+            peer: String::new(),
+            detail: format!(
+                "{} advertised prefixes are not sent: route information has no room left for them",
+                snapshot.left_out_subnets
+            ),
         });
     }
     for peer in &snapshot.refused_key_changes {
@@ -2926,7 +2972,6 @@ mod tests {
         let a = IpNet::parse("10.127.1.0/24").unwrap();
         let b = IpNet::parse("10.127.2.0/24").unwrap();
         let mut settings = settings();
-        settings.role = outbound_mesh::Role::Full;
         settings.instance_id = Some("gw-a".into());
         settings.host_groups = [a, b]
             .into_iter()
@@ -2974,6 +3019,14 @@ mod tests {
         assert!(!groups_rx.has_changed().unwrap());
         update_groups(&mut running, &settings, true);
         assert!(groups_rx.has_changed().unwrap());
+        let alert = running.group_alert.as_ref().expect("b is still not listed");
+        assert_eq!(alert.code, AlertCode::AdvertiseWithdrawn);
+        assert!(alert.detail.contains(&serve::join_subnets(&[b])));
+        // Ranges the host side listed at start are withheld, but not alerted.
+        running.withheld_listed = vec![b];
+        update_groups(&mut running, &settings, true);
+        assert_eq!(running.withheld, vec![b]);
+        assert!(running.group_alert.is_none());
     }
 
     #[test]
@@ -3338,6 +3391,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn too_many_advertised_prefixes_refuse_the_whole_apply() {
+        let dir = temp_dir("advertised-total");
+        let mesh = open(&dir).expect("open").with_host_groups(true);
+        let wanted = |tag: &str, advertised: usize| {
+            let mut settings = settings();
+            settings.advertise_subnets = (0..advertised)
+                .map(|n| outbound_mesh::IpNet::parse(&format!("192.168.{n}.0/24")).unwrap())
+                .collect();
+            settings.host_groups = (0..7)
+                .map(|n| HostGroup {
+                    cidr: outbound_mesh::IpNet::parse(&format!("10.127.{n}.0/24")).unwrap(),
+                    gateway: mesh.instance_id().to_owned(),
+                    backup_gateway: None,
+                })
+                .collect();
+            ManagedNetwork {
+                tag: tag.into(),
+                settings,
+            }
+        };
+        // 249 + 7 = 256 is the most field 5 holds: taken.
+        let before = mesh
+            .apply(vec![wanted("mesh-cn", 249)], None)
+            .await
+            .unwrap();
+        let running = lock(&mesh.inner.networks).len();
+        assert_eq!(running, 1);
+        // The second network is over the limit: refused as a whole, naming
+        // it, and the running set stays as it was.
+        match mesh
+            .apply(vec![wanted("mesh-cn", 249), wanted("mesh-us", 250)], None)
+            .await
+            .unwrap_err()
+        {
+            ApplyError::Invalid(message) => assert!(
+                message.starts_with(&format!(
+                    "{SUBNETS_OVER_LIMIT}: networks[1] (mesh-us): mesh subnets.advertise (with external_bridge.routes) and the host group"
+                )),
+                "{message}"
+            ),
+            ApplyError::Failed(message) => panic!("not invalid: {message}"),
+        }
+        assert_eq!(mesh.status(), before);
+        assert_eq!(lock(&mesh.inner.networks).len(), running);
+        let _ = mesh.apply(Vec::new(), None).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_groups_and_the_left_out_alert_are_in_the_status() {
+        let net = |text: &str| IpNet::parse(text).unwrap();
+        let mut base = gateway(false, &[]);
+        base.host_groups = vec![
+            HostGroup {
+                cidr: net("10.127.1.0/24"),
+                gateway: "gw-a".into(),
+                backup_gateway: None,
+            },
+            HostGroup {
+                cidr: net("10.127.2.0/24"),
+                gateway: "gw-b".into(),
+                backup_gateway: Some("gw-a".into()),
+            },
+            HostGroup {
+                cidr: net("10.127.3.0/24"),
+                gateway: "gw-b".into(),
+                backup_gateway: None,
+            },
+        ];
+        let snapshot = Snapshot {
+            advertising: vec![net("10.127.1.0/24")],
+            left_out_subnets: 3,
+            ..Snapshot::default()
+        };
+        let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+        fill_running(
+            &mut status,
+            &base,
+            &snapshot,
+            Duration::ZERO,
+            &[net("10.127.2.0/24")],
+        );
+        assert_eq!(
+            status.host_groups,
+            vec![
+                HostGroupState {
+                    cidr: net("10.127.1.0/24"),
+                    role: "gateway",
+                    advertising: true,
+                    withheld: false,
+                },
+                HostGroupState {
+                    cidr: net("10.127.2.0/24"),
+                    role: "backup",
+                    advertising: false,
+                    withheld: true,
+                },
+            ]
+        );
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["hostGroups"][1]["cidr"], "10.127.2.0/24");
+        assert_eq!(json["hostGroups"][1]["role"], "backup");
+        let alert = status
+            .alerts
+            .iter()
+            .find(|alert| alert.code == AlertCode::SubnetsLeftOut)
+            .expect("alert");
+        assert!(alert
+            .detail
+            .starts_with("3 advertised prefixes are not sent"));
+        // Nothing left out and no group: neither shows.
+        let mut plain = ManagedNetworkStatus::stopped("mesh-cn", "");
+        fill_running(
+            &mut plain,
+            &settings(),
+            &Snapshot::default(),
+            Duration::ZERO,
+            &[],
+        );
+        assert!(plain.alerts.is_empty());
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("hostGroups")
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn regions_are_off_unless_the_operator_turns_them_on() {
         let section = || {
             let value = json!({
@@ -3443,7 +3623,7 @@ mod tests {
             }
         };
         let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
-        fill_running(&mut status, &base, &build(true), Duration::ZERO);
+        fill_running(&mut status, &base, &build(true), Duration::ZERO, &[]);
         assert_eq!(status.names.len(), 1);
         assert_eq!(status.names[0].name, "web.cn");
         assert_eq!(status.names[0].source, NameSource::Panel);
@@ -3454,7 +3634,7 @@ mod tests {
         assert_eq!(json["refusedNames"][0]["reason"], "not_intranet");
 
         let mut off = ManagedNetworkStatus::stopped("mesh-cn", "");
-        fill_running(&mut off, &base, &build(false), Duration::ZERO);
+        fill_running(&mut off, &base, &build(false), Duration::ZERO, &[]);
         assert!(off.names.is_empty() && off.refused_names.is_empty());
         let json = serde_json::to_value(&off).unwrap();
         assert!(json.get("names").is_none() && json.get("refusedNames").is_none());
@@ -3518,7 +3698,7 @@ mod tests {
             ..Snapshot::default()
         };
         let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
-        fill_running(&mut status, &base, &snapshot, Duration::ZERO);
+        fill_running(&mut status, &base, &snapshot, Duration::ZERO, &[]);
         assert!(status.running);
         assert_eq!(status.address, Some(base.address));
         assert_eq!(status.peers.len(), 2);
@@ -3569,7 +3749,7 @@ mod tests {
         };
         both.counters.cut_graphs = 2;
         let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
-        fill_running(&mut status, &base, &both, Duration::ZERO);
+        fill_running(&mut status, &base, &both, Duration::ZERO, &[]);
         assert_eq!(status.alerts.len(), 3);
         assert!(status
             .alerts
@@ -3583,7 +3763,7 @@ mod tests {
         let mut full = Snapshot::default();
         full.counters.refused_at_capacity = 3;
         let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
-        fill_running(&mut status, &base, &full, Duration::ZERO);
+        fill_running(&mut status, &base, &full, Duration::ZERO, &[]);
         assert_eq!(status.alerts.len(), 1);
         assert_eq!(status.alerts[0].code, AlertCode::SyncOversize);
         assert!(status.alerts[0].detail.starts_with("capacity:"));
@@ -3599,7 +3779,7 @@ mod tests {
         };
         let failure = |up, snapshot: &Snapshot| {
             let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
-            fill_running(&mut status, &base, snapshot, up);
+            fill_running(&mut status, &base, snapshot, up, &[]);
             status.failure.map(|failure| failure.code)
         };
         // Just started: not yet unreachable.

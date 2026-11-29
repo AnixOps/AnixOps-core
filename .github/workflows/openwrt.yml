@@ -215,13 +215,23 @@ jobs:
           # OpenWrt's writable overlay compresses with zlib or LZMA; gzip -9
           # approximates what the program takes on flash.
           compressed="$(gzip -9c "${binary}" | wc -c)"
+          # Routers with 16 MiB of flash keep about 8-10 MiB for packages;
+          # the program may take at most 5 MiB of it (about 4 MiB today).
+          # Raising the cap is a decision, not a fix for a failing build.
+          limit=$((5 * 1024 * 1024))
           {
             echo "### anixops-mesh (${{ matrix.target }})"
             echo "| Size | Bytes |"
             echo "| --- | --- |"
             echo "| Program | ${size} |"
             echo "| Compressed (gzip -9) | ${compressed} |"
+            echo "| Limit (compressed) | ${limit} |"
           } >> "${GITHUB_STEP_SUMMARY}"
+          echo "program ${size} bytes, compressed ${compressed} bytes, limit ${limit}"
+          if [ "${compressed}" -gt "${limit}" ]; then
+            echo "::error::the program takes ${compressed} bytes compressed, over the ${limit}-byte limit for routers with 16 MiB of flash"
+            exit 1
+          fi
 
       - name: Upload build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

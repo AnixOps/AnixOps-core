@@ -6,6 +6,7 @@
 
 ### Mesh
 
+- 组网保活：节点收到自己 Ping 的回显（Pong 保持原包头，to 为对端）时不再当作中继包转发，此前保活只在双方 seq 碰巧一致时成立，seq 错开后连接会在约 10 秒后以超时关闭，不中继的节点收不到任何应答；保活延迟随之恢复为真实往返时间。已建立的连接关闭时在 stderr 输出 warning 及原因。
 - `external_routes`（#450 审计 M-1、L-1–L-4）：只改标注后旧 profile 的组网出站照常连接；`name` 拒绝空白与控制字符，`cidr` 拒绝默认路由与虚拟网段重叠；暂缓中的网络与桥接放行名单同时改动时也不因标注重建。
 - 外部网络桥接的启动清理（#347/#395 审计低危项）：有活动标记但清理没有完成时（找不到 `nft`、删表失败、删除连接跟踪条目失败、标记读不出），标记保留，并在顶层与每个网络的 `alerts` 中给出新告警 `external_bridge_cleanup_failed`，各网络省略 `externalBridge`；此前只写日志，找不到 `nft` 时还会删除标记。删表后未能删除的连接跟踪名单写入标记，下次启动一并删除。主机锁被占用时重试约 2 秒，避免与开关关闭进程的短暂清理撞上后整个生命周期都处于 `external_bridge_lock_held`。文档补充命名空间前提、持锁与清理失败的处理步骤和 Agent 状态文件的完整路径。
 - 边界节点不再把落在本网络某组地址段内（含相等）的其他区域汇总网段通告进本区，组变化时立即重算；本机承载网段变化（如热更新增组）后汇总网段按剩余名额重新裁剪，字段 5 合计不超过 256 条（本机设置的通告在前）。受管网络停机改为先撤回通告、等节点停止后再拆除外部网络桥接规则，撤回等待期间桥接路由不再被黑洞（规范 §15.7 第 6 条）。
@@ -28,6 +29,7 @@
 - 节点程序（内核 0.4，`mesh_regions` 开启时）接受各网络配置中的 `region_request`（面板回送的迁区申请状态，附录 D.7 第 3 条），同时声明 `mesh_region_request_state`；当前区域网络的申请为 `pending` 时 `region_probe.suggestion` 为 `null`（D.9.2）。该字段不属于网络设置，只有它变化时网络不重启；`mesh_regions` 关闭时任一网络带该键（含 `null`）整份返回 400（`regions_disabled`）。
 - 嵌入式引擎的 `mesh_status` 快照据组网配置新增的 `region_info`（内核 0.4，能力 `mesh_region_info`，规范 §15.6 第 8 条）给出 `self.region`、边界成员的 `members[].role = border`、`subnets[].kind = summary` 与 `subnets[].region`（其他 `kind` 为本区域代码或 `null`）、顶层 `regions[]`（本地区在前，其余按代码字节序；`name` 恒为空串）与恒为空数组的 `links`；不给出 `self.backbone`。配置 `region_info: null | {code, directory[{code, subnet}] (≤256), border_addresses[] (≤64)}` 逐项校验（地区代码、规范化 CIDR、本地区网段须等于本网络虚拟网段、边界地址须在虚拟网段内且不重复），`kind = legacy` 的网络带非 `null` 值被拒；只显示，不改变路由、通告与访问控制，只改动这一节时运行中的网络不重建。控制命令 `capabilities` 新增 `capabilities.mesh_features`（`mesh` 为 `true` 时为 `["mesh_region_info"]`，否则为空数组），客户端只在列出 `mesh_region_info` 时注入 `region_info`。
 - 嵌入式引擎的 `subnets[].kind = summary` 判定增加条件：`cidr` 须被 `region_info.directory` 中其他地区的虚拟子网覆盖，否则按 `lan` 给出。边界节点同时担任旧网桥接时通告的旧网网段和业务网段不再被标成 `summary`（`region` 为 `null`）。规则见 `docs/architecture/mesh-status.md`（#468 审计 L-1）。
+- 宿主组网关不再静默超出路由信息字段 5 的上限（需求 R21，审计低危）：`subnets.advertise`（不含组地址段）与本机担任网关或备用网关的组数合计超过 256 时，配置被拒（独立节点）或整份 `PUT /v1/mesh` 返回 400（受管）；边界汇总网段放不下或合计被截断时，状态给出告警 `subnets_left_out`；`GET /v1/mesh` 的每个网络新增 `hostGroups[]`（`cidr`、`role`、`advertising`、`withheld`），部署层可据此跟随通告切换虚拟机的下一跳。受管拒绝的 `error` 以 `subnets_over_limit: networks[i] (tag): ` 开头；`external_bridge.routes` 与 `subnets.advertise` 一并计入上限。升级须知：原先 `subnets.advertise`、`external_bridge.routes` 与本机担任网关的组合计超过 256、靠截断仍能运行的配置，升级后会被整份拒绝（独立节点不再启动，受管 `PUT /v1/mesh` 返回 400，没有网络运行）；升级前请逐个网络核对这三项合计不超过 256。
 
 ### 引擎
 
