@@ -40,6 +40,7 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 | `status.sock` | 0660，属组 `anixops-mesh`（macOS 为 `admin`） | 本机状态套接字（见下文；Windows 上不是文件，改用命名管道） |
 | `device.log`、`device.log.1` | 继承目录 | 仅 Windows：服务方式运行时的标准错误输出（见「服务管理」） |
 | `device.lock` | 0600 | `device` 运行期间持有的排他锁，防止同一状态目录上同时运行两个服务（由系统在进程退出时释放） |
+| `takeover/` | 0700 目录 | 接管记录，执行 `takeover --state-dir <状态目录>/takeover` 时写入；设备安装脚本目前不做接管 |
 
 `device_key`：首次接入时由系统随机数生成 32 字节，标准 base64 编码（44 个字符），此后一直沿用；重新接入同一设备必须使用同一值（面板以之核对）。删除状态目录即放弃该设备身份，需要管理员为新设备签发凭据。
 
@@ -58,7 +59,7 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 启动时没有 `token`（从未接入或令牌已失效）即以退出码 8 结束，不建网络、不写任何文件。否则先应用 `config.json`（面板暂时不可达时网络照常运行），再进入循环：
 
 - **读取配置**：每 60 秒（加 0–5 秒随机偏移）`GET {control}/api/v5/mesh/device/config?features=…`。通过校验的配置与当前不同时调用 `apply` 并写入 `config.json`（内容不变时不写，减少闪存写入）；`networks` 为空表示地区已停用，停止全部网络。校验不通过时保留现有配置，记录 `config_rejected`（只写字段名与规则，不写取值），下次照常读取。
-- **上报**：每 60 秒，以及受管组网状态变化时（至多每 10 秒一次），`POST {control}/api/v5/mesh/device/report`。请求体为 `{"instance_id","networks":[…],"features":[…]}`：`networks` 每项取受管组网状态中的一项，把 `tag` 换回地区代码作为 `id`，并按网络名附上 `static_key`（字段与 Agent 的 `mesh.status` 相同，见 agent-contract §3）。接管记录存在时另带 `takeover: {"found","stopped","error"}`。只认 204，应答体一律忽略。
+- **上报**：每 60 秒，以及受管组网状态变化时（至多每 10 秒一次），`POST {control}/api/v5/mesh/device/report`。请求体为 `{"instance_id","networks":[…],"features":[…]}`：`networks` 每项取受管组网状态中的一项，把 `tag` 换回地区代码作为 `id`，并按网络名附上 `static_key`（字段与 Agent 的 `mesh.status` 相同，见 agent-contract §3）。状态目录下 `takeover/takeover.json` 有未撤销的步骤时另带 `takeover: {"found","stopped","error"}`：`found` 为 true，`stopped` 为停止的服务、启动项与进程（`process <pid>`）名，去重排序，至多 64 项；记录无法读取时 `stopped` 为空、`error` 为 `takeover record unreadable`；没有记录或已全部回滚时不带。只认 204，应答体一律忽略。
 - **令牌失效**：读取配置或上报返回 401 时，停止全部网络、删除 `token`，以退出码 8 结束。服务单元把 8 设为不重启（systemd `RestartPreventExitStatus=8`，procd 由 init 脚本判断），等待管理员签发新凭据重新接入。面板吊销设备时已把它的公钥移出 `native_keys`，网络本来也会被其他成员拒绝。
 - **面板不可达**：超时、连接失败、5xx 时保留现有网络，按 60 秒、120 秒、240 秒直到 10 分钟的间隔退避，成功后恢复 60 秒。连续失联只记录，不停止网络。
 - **限流**：429 按 `Retry-After`（至多 10 分钟）推迟，未给出时按上面的退避。
