@@ -275,6 +275,25 @@ pub struct ManagedNetworkStatus {
     /// the bridge in force.
     #[serde(rename = "externalBridge", skip_serializing_if = "Option::is_none")]
     pub external_bridge: Option<Option<ExternalBridgeStatus>>,
+    /// The host groups this node is the gateway or the standby gateway of
+    /// (`hostGroups[]` of `docs/architecture/mesh-status.md`); left out
+    /// while empty.
+    #[serde(rename = "hostGroups", skip_serializing_if = "Vec::is_empty")]
+    pub host_groups: Vec<HostGroupState>,
+}
+
+/// One host group this node serves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HostGroupState {
+    #[serde(serialize_with = "display_one")]
+    pub cidr: IpNet,
+    /// `gateway` or `backup`.
+    pub role: &'static str,
+    /// Whether the range is in this node's route information now.
+    pub advertising: bool,
+    /// Whether this node does not carry the range (the host cannot), so it
+    /// leaves the range to the others.
+    pub withheld: bool,
 }
 
 /// The bridge in force in one network: digests of the lists whose rules
@@ -307,6 +326,7 @@ impl ManagedNetworkStatus {
             refused_names: Vec::new(),
             paths: Vec::new(),
             external_bridge: None,
+            host_groups: Vec::new(),
         }
     }
 }
@@ -428,6 +448,9 @@ pub enum AlertCode {
     /// Another process holds the host changes, so this one carries none of
     /// its advertised subnets and advertises none; `detail` lists them.
     SubnetRouterLockHeld,
+    /// Some prefixes this node would advertise do not fit in route
+    /// information (at most 256 entries); `detail` says how many.
+    SubnetsLeftOut,
 }
 
 /// Why a `PUT /v1/mesh` was not applied.
@@ -553,6 +576,10 @@ fn optional_address<S: Serializer>(address: &Option<IpAddr>, s: S) -> Result<S::
     }
 }
 
+fn display_one<S: Serializer, T: fmt::Display>(item: &T, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(item)
+}
+
 fn display_all<S: Serializer, T: fmt::Display>(items: &[T], s: S) -> Result<S::Ok, S::Error> {
     s.collect_seq(items.iter().map(ToString::to_string))
 }
@@ -650,6 +677,7 @@ mod tests {
                     },
                 ],
                 external_bridge: None,
+                host_groups: Vec::new(),
             }],
             static_keys: vec![NetworkStaticKey {
                 network: "office".into(),
@@ -748,6 +776,7 @@ mod tests {
         for (code, text) in [
             (AlertCode::AdvertiseWithdrawn, "advertise_withdrawn"),
             (AlertCode::SubnetRouterLockHeld, "subnet_router_lock_held"),
+            (AlertCode::SubnetsLeftOut, "subnets_left_out"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), text);
         }

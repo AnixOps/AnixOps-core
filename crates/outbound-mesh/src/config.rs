@@ -764,6 +764,18 @@ impl MeshSettings {
             .collect()
     }
 
+    /// `subnets.advertise` (without group ranges) and the ranges of the
+    /// groups this node is a gateway of share route information field 5,
+    /// which holds at most [`MAX_SUBNETS`] entries together.
+    pub fn check_advertised_total(&self) -> Result<(), &'static str> {
+        if self.plain_advertised().len() + self.gateway_groups().len() > MAX_SUBNETS {
+            return Err(
+                "mesh subnets.advertise and the host group ranges this node is a gateway of exceed 256 together",
+            );
+        }
+        Ok(())
+    }
+
     /// The subnets this node carries traffic for: its own advertised
     /// subnets and the ranges of the host groups it is a gateway or standby
     /// gateway of, whether or not it advertises them at the moment. The
@@ -1050,6 +1062,8 @@ impl MeshConfig {
             return Err("mesh subnets.advertise overlaps the virtual subnet");
         }
         settings.host_groups = host_groups(&self.host_groups, &settings)?;
+
+        settings.check_advertised_total()?;
 
         settings.paths = validate_paths(self.routing.paths, &settings)?;
         Ok(settings)
@@ -2358,6 +2372,27 @@ mod tests {
         ))
         .is_err());
         assert!(parse(managed(json!({"code": "eu", "directory": []}))).is_err());
+    }
+
+    #[test]
+    fn advertised_total_with_gateway_groups_is_capped() {
+        let build = |advertised: usize| {
+            let groups: Vec<Value> = (0..7)
+                .map(|n| json!({"cidr": format!("10.127.{n}.0/24"), "gateway": "gw-a"}))
+                .collect();
+            let mut config = grouped(json!(groups));
+            config["node"]["instance_id"] = json!("gw-a");
+            let advertise: Vec<String> = (0..advertised)
+                .map(|n| format!("192.168.{n}.0/24"))
+                .collect();
+            config["subnets"] = json!({ "advertise": advertise });
+            config
+        };
+        assert_eq!(
+            validate(build(250)).err(),
+            Some("mesh subnets.advertise and the host group ranges this node is a gateway of exceed 256 together")
+        );
+        assert!(validate(build(249)).is_ok());
     }
 
     #[test]

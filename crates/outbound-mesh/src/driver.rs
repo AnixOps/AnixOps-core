@@ -166,6 +166,9 @@ pub struct Snapshot {
     /// The other regions' summary prefixes this border node carries
     /// ([`Border`]); empty on other nodes.
     pub border: Vec<IpNet>,
+    /// Prefixes this node would advertise that route information does not
+    /// carry (limit of 256 entries); see [`Node::left_out_subnets`].
+    pub left_out_subnets: usize,
     /// Routable subnets not installed because [`Snapshot::system_routes`]
     /// is full.
     pub system_routes_truncated: usize,
@@ -680,6 +683,7 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
         standing_in: node.standing_in().to_vec(),
         withdrawing: node.is_withdrawn(),
         border: node.route_table().border().to_vec(),
+        left_out_subnets: node.left_out_subnets(),
         instance: node.own_info().inst_id.to_string(),
     }
 }
