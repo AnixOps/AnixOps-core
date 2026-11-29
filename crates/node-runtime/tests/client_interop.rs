@@ -1469,12 +1469,39 @@ impl Running {
     }
 }
 
+/// A port free on `127.0.0.1` for both TCP and UDP: the SOCKS listener a client
+/// binds there (some clients also serve SOCKS UDP on the same port).
+///
+/// The port is handed out before the code under test binds it, so nothing may
+/// be able to take it in between. Asking the OS for port 0 and dropping the
+/// socket does not give that: the OS hands out ports from its dynamic range,
+/// and the other tests in this binary run concurrently and draw from the same
+/// range with every outbound connection and `port: 0` bind, so one of them
+/// can land on the port just released (Windows: `os error 10048`). So
+/// candidates come from 20000..=32767, below every platform's default dynamic
+/// range (Linux 32768-60999, Windows and macOS 49152-65535), where no
+/// ephemeral bind or connect ever lands. A process-wide counter walks that
+/// range, so no two tests in this process get the same port, and its start is
+/// offset by the process id so parallel CI jobs on one host mostly differ.
+/// Each candidate must bind on both TCP and UDP; one that fails (in use, or in
+/// a Windows excluded range, 10013) just moves on to the next.
 fn free_port() -> u16 {
-    StdTcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const FIRST: u16 = 20000;
+    const LAST: u16 = 32767;
+    const SPAN: u16 = LAST - FIRST + 1;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() % 6000) as u16 * 2;
+    for _ in 0..SPAN {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = FIRST + ((start as u32 + step as u32) % SPAN as u32) as u16;
+        let tcp = StdTcpListener::bind(("127.0.0.1", port));
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", port));
+        if tcp.is_ok() && udp.is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port in {FIRST}..={LAST}");
 }
 
 fn spawn(binary: &Path, args: &[&str], config: &Path, log: PathBuf) -> std::io::Result<Running> {
