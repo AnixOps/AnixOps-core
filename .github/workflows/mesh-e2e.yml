@@ -88,7 +88,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Build anixops-mesh and anixcore
-        run: cargo build --locked --release -p mesh-node --bin anixops-mesh -p anixcore
+        run: cargo build --locked --release -p mesh-node -p anixcore --bin anixops-mesh --bin anixcore
 
       - name: Run scenarios
         run: |
