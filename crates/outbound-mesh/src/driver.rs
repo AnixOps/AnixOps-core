@@ -715,7 +715,13 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
                 .peer(PeerId(peer))
                 .map(|view| (view.addresses.to_vec(), view.subnets.to_vec()))
                 .unwrap_or_default();
-            let via = match route.path.split_last() {
+            // A member with an `active` or `first_hop_only` custom path
+            // shows the route it is expected to take (`mesh-status.md`,
+            // `members[].path`).
+            let path = node
+                .custom_route(peer)
+                .unwrap_or_else(|| route.path.clone());
+            let via = match path.split_last() {
                 Some((_, relays)) => relays.to_vec(),
                 None => Vec::new(),
             };
@@ -736,7 +742,7 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
                 addresses,
                 subnets,
                 via,
-                hops: route.hops,
+                hops: path.len() as u32,
                 fewest_hops: fewest.get(&peer).copied().unwrap_or(route.hops),
                 latency_ms,
                 path_state,
