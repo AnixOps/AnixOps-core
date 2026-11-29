@@ -342,7 +342,13 @@ class Machine:
         the lock is seen held.
         """
         path = os.path.join(self.run_dir, "anixops-mesh-host.lock")
-        holder = subprocess.Popen(["flock", "-n", path, "sleep", "3600"], start_new_session=True)
+        # The holder waits for the lock (-w) instead of giving up at once
+        # (-n): the probe below briefly takes the same lock with -n, and a
+        # non-blocking holder that tried during that instant exited 1
+        # ("the lock holder exited 1") although nobody else held the lock.
+        # A real holder elsewhere still makes it exit 1 after the wait, which
+        # the loop reports.
+        holder = subprocess.Popen(["flock", "-w", "5", path, "sleep", "3600"], start_new_session=True)
         self.lock_holders.append(holder)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
