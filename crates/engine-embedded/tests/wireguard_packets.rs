@@ -280,7 +280,7 @@ fn a_wireguard_tunnel_answers_the_capabilities() {
     let runtime = EmbeddedRuntime::from_json(&config(port, None)).unwrap();
     assert_eq!(
         control(&runtime, r#"{"cmd":"capabilities"}"#),
-        serde_json::json!({"capabilities": {"mesh": false}})
+        serde_json::json!({"capabilities": {"mesh": false, "mesh_features": []}})
     );
     let refused = control(&runtime, r#"{"cmd":"mesh_status"}"#);
     assert_eq!(refused["error"]["code"], "unsupported");
@@ -292,7 +292,7 @@ fn a_wireguard_tunnel_answers_the_capabilities() {
     runtime.start(sink).unwrap();
     assert_eq!(
         control(&runtime, r#"{"cmd":"capabilities"}"#),
-        serde_json::json!({"capabilities": {"mesh": cfg!(feature = "mesh")}})
+        serde_json::json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info"] } else { vec![] }}})
     );
     if !cfg!(feature = "mesh") {
         let refused = control(&runtime, r#"{"cmd":"mesh_status"}"#);

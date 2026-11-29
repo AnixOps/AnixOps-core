@@ -417,7 +417,7 @@ fn the_local_proxy_says_it_runs_no_mesh_networks() {
     };
     assert_eq!(
         ask(r#"{"cmd":"capabilities"}"#),
-        serde_json::json!({"capabilities": {"mesh": false}})
+        serde_json::json!({"capabilities": {"mesh": false, "mesh_features": []}})
     );
     let refused = ask(r#"{"cmd":"mesh_status"}"#);
     assert_eq!(refused["ok"], false);

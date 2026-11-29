@@ -615,12 +615,19 @@ impl Drop for EmbeddedRuntime {
     }
 }
 
+/// Mesh config sections this engine accepts that a client must not inject
+/// unless they are listed (spec §15.6 rule 8 for `region_info`). The names
+/// match the `GET /v1/status` features.
+pub const MESH_CONFIG_FEATURES: &[&str] = &["mesh_region_info"];
+
 /// `{"cmd": "capabilities"}`: what this runtime runs,
-/// `{"capabilities": {"mesh": bool}}` (`mesh-status.md`). `mesh` says
-/// whether this runtime answers `mesh_*` commands: the VPN runtime does when
-/// the engine is built with the `mesh` feature and its config sets
-/// `allow_mesh`, the desktop local proxy never does. When it does not, every `mesh_*` command answers
-/// `unsupported` here. `None` for any other request.
+/// `{"capabilities": {"mesh": bool, "mesh_features": [..]}}`
+/// (`mesh-status.md`). `mesh` says whether this runtime answers `mesh_*`
+/// commands: the VPN runtime does when the engine is built with the `mesh`
+/// feature and its config sets `allow_mesh`, the desktop local proxy never
+/// does. When it does not, every `mesh_*` command answers `unsupported` here.
+/// `mesh_features` is [`MESH_CONFIG_FEATURES`] when `mesh` is true and empty
+/// otherwise. `None` for any other request.
 ///
 /// `capabilities` is answered up to [`control::MAX_REQUEST_LEN`] bytes, like
 /// the other short commands; a `mesh_*` command up to
@@ -638,7 +645,8 @@ pub(crate) fn feature_control(request: &[u8], mesh: bool) -> Option<Result<Vec<u
         if request.len() > control::MAX_REQUEST_LEN {
             return None;
         }
-        serde_json::json!({"capabilities": {"mesh": mesh}})
+        let mesh_features: &[&str] = if mesh { MESH_CONFIG_FEATURES } else { &[] };
+        serde_json::json!({"capabilities": {"mesh": mesh, "mesh_features": mesh_features}})
     } else if !mesh && name.starts_with("mesh_") {
         serde_json::json!({
             "ok": false,
@@ -668,9 +676,14 @@ mod feature_control_tests {
     #[test]
     fn the_capabilities_say_whether_mesh_networks_are_answered() {
         for mesh in [true, false] {
+            let features: Vec<&str> = if mesh {
+                vec!["mesh_region_info"]
+            } else {
+                vec![]
+            };
             assert_eq!(
                 ask(r#"{"cmd":"capabilities"}"#, mesh),
-                Some(json!({"capabilities": {"mesh": mesh}}))
+                Some(json!({"capabilities": {"mesh": mesh, "mesh_features": features}}))
             );
             assert_eq!(
                 ask(r#"{"cmd":"traffic","note":"capabilities"}"#, mesh),
@@ -679,6 +692,20 @@ mod feature_control_tests {
             assert_eq!(ask(r#"["capabilities"]"#, mesh), None);
             assert_eq!(ask(r#"{"cmd":"traffic"}"#, mesh), None);
         }
+        let on = ask(r#"{"cmd":"capabilities"}"#, true).unwrap();
+        assert_eq!(
+            on["capabilities"]["mesh_features"],
+            json!(["mesh_region_info"])
+        );
+        assert_eq!(
+            on["capabilities"]["mesh_features"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let off = ask(r#"{"cmd":"capabilities"}"#, false).unwrap();
+        assert_eq!(off["capabilities"]["mesh_features"], json!([]));
         // The mesh binding answers it.
         assert_eq!(ask(r#"{"cmd":"mesh_status"}"#, true), None);
         let refused = ask(r#"{"cmd":"mesh_status"}"#, false).unwrap();
@@ -705,12 +732,12 @@ mod feature_control_tests {
         );
         assert_eq!(
             ask(&deep, false),
-            Some(json!({"capabilities": {"mesh": false}}))
+            Some(json!({"capabilities": {"mesh": false, "mesh_features": []}}))
         );
         let shallow = r#"{"x":[[{"cmd":"mesh_status"}]],"cmd":"capabilities"}"#;
         assert_eq!(
             ask(shallow, false),
-            Some(json!({"capabilities": {"mesh": false}}))
+            Some(json!({"capabilities": {"mesh": false, "mesh_features": []}}))
         );
         // `capabilities` is a short command.
         let padded = |cmd: &str, length: usize| {
