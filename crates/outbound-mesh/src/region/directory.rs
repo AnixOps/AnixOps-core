@@ -34,7 +34,7 @@ pub struct Invalid {
 }
 
 impl Invalid {
-    fn new(field: impl Into<String>, rule: &'static str) -> Self {
+    pub(crate) fn new(field: impl Into<String>, rule: &'static str) -> Self {
         Self {
             field: field.into(),
             rule,
@@ -298,6 +298,10 @@ pub struct RegionSection {
     pub directory: Option<Directory>,
     /// The probe responder's UDP addresses (D.9.3); `None` without one.
     pub responder: Option<Vec<SocketAddr>>,
+    /// Not part of the object: whether the network of the current region
+    /// carries a pending `region_request` (D.7 item 3). The management API
+    /// sets it; while it is set no suggestion is given (D.9.2).
+    pub request_pending: bool,
 }
 
 #[derive(Deserialize)]
@@ -397,6 +401,7 @@ impl RegionSection {
             basis,
             directory,
             responder,
+            request_pending: false,
         }))
     }
 }

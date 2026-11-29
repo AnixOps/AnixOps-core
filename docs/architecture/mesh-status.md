@@ -168,7 +168,7 @@
 
 ### 节点 HTTP 接口的当前实现
 
-成功的 `GET /v1/mesh` 和 `PUT /v1/mesh` 都返回 [`ManagedStatus`](../../crates/outbound-mesh/src/status.rs)。顶层始终序列化 `instance_id`、`networks`、`static_keys`、`backbone` 和 `region_probe`，只有顶层 `alerts` 为空时省略。当前 anixcore 的 `GET /v1/status` 不声明 `mesh_region_requests` 或 `mesh_region_request_state`。这两项是区域迁移规划中的能力名（见[路线 #438](../roadmap-0.5.md)）。`mesh_region_requests` 对应表中规划的 `region_requests` 状态字段和删除路由，当前 HTTP 接口均未提供。`mesh_region_request_state` 对应 `region_request` 配置和撤回流程；能力未声明时，Agent 省略该配置，客户端不显示撤回按钮。管理接口的 `networks[].paths` 始终序列化，关闭自定义路径时为空数组。路径记录里的对端、途经点和不可达点使用虚拟地址。
+成功的 `GET /v1/mesh` 和 `PUT /v1/mesh` 都返回 [`ManagedStatus`](../../crates/outbound-mesh/src/status.rs)。顶层始终序列化 `instance_id`、`networks`、`static_keys`、`backbone` 和 `region_probe`，只有顶层 `alerts` 为空时省略。当前 anixcore 的 `GET /v1/status` 不声明 `mesh_region_requests`：它是区域迁移规划中的能力名（见[路线 #438](../roadmap-0.5.md)），对应表中规划的 `region_requests` 状态字段和删除路由，当前 HTTP 接口均未提供；Agent 节点的迁区申请由网络管理者在面板发起。`mesh_region_request_state` 与 `mesh_region_probe` 同受运维开关 `mesh_regions` 控制、一起列出：此时节点程序接受各网络配置中的 `region_request`（见 [mesh-module.md](mesh-module.md)），只用来在当前区域网络的申请为 `pending` 时让 `region_probe.suggestion` 为 `null`（附录 D.9.2），不改变网络运行，也不出现在应答中；撤回命令属于客户端控制通道。能力未声明时，Agent 省略该配置，客户端不显示撤回按钮。管理接口的 `networks[].paths` 始终序列化，关闭自定义路径时为空数组。路径记录里的对端、途经点和不可达点使用虚拟地址。
 
 网络状态的 `names` 和 `refusedNames` 在各自为空时省略。`networks[].externalBridge` 有三种形态：状态未知时省略，已知没有桥接时为 `null`，桥接生效时为包含摘要、计数和应用时间的对象。
 
@@ -181,7 +181,7 @@ anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供
 | 运维开关 | `features` 中的能力 | 能力缺失时触发拒绝的 `PUT /v1/mesh` 配置 | `error` 字符串前缀 |
 |---|---|---|---|
 | `mesh_backbone` | `mesh_backbone` | 顶层非 `null` 的 `backbone`，允许省略或显式 `null` | `backbone_disabled` |
-| `mesh_regions` | `mesh_region_probe` | 顶层出现 `region`，包括显式 `null` | `regions_disabled` |
+| `mesh_regions` | `mesh_region_probe`、`mesh_region_request_state` | 顶层出现 `region`，或任一网络出现 `region_request`，均包括显式 `null` | `regions_disabled` |
 | `mesh_host_groups` | `mesh_host_groups` | 任一网络的 `host_groups` 非空，允许空列表 | `host_groups_disabled` |
 | `mesh_paths` | `mesh_paths` | 任一网络的 `routing.paths` 非空或 `node.waypoint_relay: true`，允许空列表及 `false` | `paths_disabled` |
 
@@ -198,7 +198,7 @@ anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供
 - 区域归属（规范 §15.8，需求 R20、R24，实现附录 D.9，能力 `mesh_region_probe`）：请求体可带与 `networks` 同级的顶层 `region` 对象 `{ "current", "basis", "directory", "responder" }`（`current` 不为 `null` 时必须有 `tag` 为 `mesh-<current>` 的网络；`responder` 只给边界节点）。内核据目录每 6 小时测量各区域并给出迁区建议，边界节点开探测应答器。应答与 `GET` 的顶层有 `region_probe`（附录 D.9.2：`measured_at`、`next_at`、`regions[{region, rtt_ms}]`、`unreachable`、`rejected`、`suggestion`、`responder`），没有目录也没有应答器时为 `null`。该能力只在 `anixcore` 运维开关 `mesh_regions` 开启（默认关闭）时列出；未列出时请求体带 `region`（含 `null`）整份返回 400（`regions_disabled`），运行中的网络不变，`region_probe` 恒为 `null`，Agent 不下发。设备模式（`anixops-mesh device`）不声明该能力。
 - 内核不持久化这些网络：重启后 Agent 重新发送最后一次 `PUT`。内核只在状态目录（`anixcore` 配置的 `mesh_state_dir`，缺省 `/var/lib/anixcore/mesh`，权限 0700）保存本设备的 `instance_id` 与各网络的静态密钥（`keys/` 下按 `network.name` 的摘要命名，0600；配置带 `node.private_key` 时用它）与子网路由覆盖（`overrides/` 下同样命名，0600）。网络移出列表时密钥保留，再次加入仍用同一密钥，面板已列入的 `native_keys` 不失效。状态目录不可用时内核不列 `mesh`。
 - 实现（Linux，`apps/mesh-node` 的 `managed`）：每个运行中的网络各有一组监听、一块虚拟网卡（`anixmesh-<n>`，取最小未用编号）和一个驱动。`PUT` 中与上次相同的网络不中断；只有 `native_keys` 变化的运行中网络把新清单交给驱动，不重启：清单外对端的直连与中继会话断开、路由信息删除，其余照常；新清单不再含本机公钥时该网络停下并转为暂缓。启动失败的网络在下一次 `PUT` 时重试。端口占用、网卡占用、无权限分别给出 `failure.code` `port_in_use`、`tun_in_use`、`permission_denied`，其余为 `start_refused`，都带 `start_refused` 告警。
-- 自定义路径（`mesh_paths`，实现自内核 0.3 起已在，运维开关默认关闭，见上表）：`routing.paths` 随 `PUT /v1/mesh` 下发，`mesh_set_paths` 即用新列表重发 `PUT`。与上次相比只有 `native_keys` 与 `routing.paths` 变化的运行中网络不重启，新路径列表交给驱动立即生效（规范 §17.2.8）；校验失败按 `PUT` 整体返回 400，旧列表保留。应答中每个网络多一个 `paths[{ "id", "target", "via", "state", "unreachable", "reason" }]`（字段取值同快照的 `paths[]`；`target` 为 `{"peer": 虚拟地址}` 或 `{"subnet": 网段}`，`via`、`unreachable` 也用虚拟地址，Agent 按成员地址换成成员 `id`），`peers[]` 每项多 `path_state`（`auto`、`custom`、`first_hop_only`、`fallback`，规则同 `members[].pathState`）与 `unreachable`（虚拟地址或 `null`）。
+- 自定义路径（`mesh_paths`，实现自内核 0.3 起已在，运维开关默认关闭，见上表）：`routing.paths` 随 `PUT /v1/mesh` 下发，`mesh_set_paths` 即用新列表重发 `PUT`。与上次相比只有 `native_keys` 与 `routing.paths` 变化的运行中网络不重启，新路径列表交给驱动立即生效（规范 §17.2.8）；校验失败按 `PUT` 整体返回 400，旧列表保留。应答中每个网络多一个 `paths[{ "id", "target", "via", "state", "unreachable", "reason" }]`（字段取值同快照的 `paths[]`；`target` 为 `{"peer": 虚拟地址}` 或 `{"subnet": 网段}`，`via`、`unreachable` 也用虚拟地址；Agent 原样转述，由面板按成员地址换成成员 `id`，同上表 `networks[].paths` 一行），`peers[]` 每项多 `path_state`（`auto`、`custom`、`first_hop_only`、`fallback`，规则同 `members[].pathState`）与 `unreachable`（虚拟地址或 `null`）。
 - `peers[]` 每项取该成员的第一个虚拟地址；`latency_ms` 只给直连成员（经中继的成员为 `null`）；`alerts` 中的 `address_conflict` 为声称本机虚拟地址的成员（`peer` 暂为空串）。`foreign_route_overlap` 为与本机上其他组网程序的路由重叠、因而保持 `route = local` 的通告子网（`detail` 为该子网；与本机网卡网段重叠的不报此告警，规范 §15.4）。`address_unmanaged` 待地址分配（0.4）实现。
 - `secret` 不出现在任何应答、错误信息和日志中：错误信息只指出第几项、哪条规则或哪个字段名，不回显取值。
 - 组网控制器未安装时（例如状态目录不可用），`features` 不列 `mesh`，`GET`、`PUT /v1/mesh` 都返回 404。
