@@ -97,7 +97,7 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 
 组网成员访问路由器组网地址上的其他服务（包括 DNS）一律拒绝。内网域名的固定解析地址（`dns.resolver_address`）由程序在虚拟网卡上直接应答，不经过路由器的入站规则，因此不受影响。
 
-规则由 `/usr/libexec/anixops-mesh/firewall`（`firewall.uc`，经 UCI 接口修改）按状态目录中的 `config.json`（格式见 [`mesh-device.md`](mesh-device.md)）生成：这是程序校验通过后保存的面板应答，含网络密钥，只以 root 读取，不复制到其他位置。修改经独立的 UCI 暂存目录（`/var/run/anixops-mesh/uci`）提交，管理员在网页后台暂存而尚未应用的防火墙修改不会被一并提交。服务启动时先同步一次，失败则不启动程序；之后 procd 实例 `firewall` 每 30 秒同步一次（面板配置每分钟读取一次），只有规则变化时才提交并重新加载防火墙；服务停止时删除全部 `anixmesh_*` 规则（区域保留），不留开放的端口。接入端（`role` 为 `access`）只有 `anixmesh_ping`，组网流量全部由程序主动外连。
+规则由 `/usr/libexec/anixops-mesh/firewall`（`firewall.uc`，经 UCI 接口修改）按状态目录中的 `config.json`（格式见 [`mesh-device.md`](mesh-device.md)）生成：这是程序校验通过后保存的面板应答，含网络密钥，只以 root 读取，不复制到其他位置。管理员在网页后台暂存而尚未应用的防火墙修改（`/tmp/.uci`）不会被一并提交：libuci 加载配置时总会合并这些暂存修改，与游标的暂存目录无关，所以每次同步把已提交的 `/etc/config/firewall` 与 `/etc/config/network` 复制到本次运行独有的目录（`/var/run/anixops-mesh/uci.XXXXXX`），以无人暂存的包名修改，再整体写回，写回前确认防火墙文件在此期间未被修改；若已被修改则本次同步失败，下一次同步按新内容重做。服务启动时先同步一次，失败则不启动程序；之后 procd 实例 `firewall` 每 30 秒同步一次（面板配置每分钟读取一次），只有规则变化时才提交并重新加载防火墙；服务停止时删除全部 `anixmesh_*` 规则（区域保留），不留开放的端口。接入端（`role` 为 `access`）只有 `anixmesh_ping`，组网流量全部由程序主动外连。
 
 同步失败（`config.json` 无法读取或解析、`/etc/config/firewall` 无法读写、防火墙重新加载失败）每次都记入系统日志。连续 3 次失败时按失败即关闭处理：删除全部 `anixmesh_*` 规则（转发与监听端口随之关闭），系统日志记录严重级别告警，状态页显示「防火墙规则无法生效」提示；之后一次同步成功即恢复规则并消除提示。
 

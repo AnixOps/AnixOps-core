@@ -13,9 +13,12 @@
 //   anixmesh_out_*  approved advertised subnet is on, to that subnet only,
 //                   and from that subnet only back to the mesh
 //
-// Only rules named anixmesh_* and the zone anixmesh are ever changed, and
-// through a UCI save directory of our own, so that changes an operator has
-// staged but not applied in the web interface are never committed here.
+// Only rules named anixmesh_* and the zone anixmesh are ever changed.
+// Changes an operator has staged but not applied in the web interface
+// (/tmp/.uci) are never committed here: libuci applies every staged change
+// of a package to whatever cursor loads it, whatever its save directory, so
+// the committed files are copied under names nothing stages, changed there
+// and written back, and only if the firewall file did not change meanwhile.
 // The configuration ($STATE_DIR/config.json) is the panel's answer as
 // accepted by the program, which validated it; it holds the network keys
 // and is only read here, never copied.
@@ -30,12 +33,17 @@
 
 'use strict';
 
-import { readfile, stat } from 'fs';
+import { readfile, writefile, rename, stat, popen } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
 const STATE_DIR = '/etc/anixops-mesh';
-const SAVE_DIR = '/var/run/anixops-mesh/uci';
+const RUN_DIR = '/var/run/anixops-mesh';
+const FIREWALL = '/etc/config/firewall';
+const NETWORK = '/etc/config/network';
+// The copies' package names: never staged by anything else.
+const FW = 'anixops_mesh_firewall';
+const NET = 'anixops_mesh_network';
 const ZONE = 'anixmesh';
 const PREFIX = 'anixmesh_';
 // The mesh module's listening port when the panel gives none.
@@ -106,8 +114,8 @@ function interface_networks(uci) {
 		}
 		return { networks: out, upstream: default_route_interfaces(dump.interface) };
 	}
-	uci.load('network');
-	uci.foreach('network', 'interface', function(section) {
+	uci.load(NET);
+	uci.foreach(NET, 'interface', function(section) {
 		const name = section['.name'];
 		if (name == 'loopback' || section.proto != 'static')
 			return;
@@ -144,7 +152,7 @@ function default_route_interfaces(interfaces) {
 // Firewall zone of each network interface.
 function interface_zones(uci) {
 	const zones = {};
-	uci.foreach('firewall', 'zone', function(section) {
+	uci.foreach(FW, 'zone', function(section) {
 		if (section.name == null || section.name == ZONE)
 			return;
 		let networks = section.network;
@@ -184,7 +192,7 @@ function upstream_zones(uci, upstream, zones) {
 		return out;
 	}
 	let wan = false;
-	uci.foreach('firewall', 'zone', function(section) {
+	uci.foreach(FW, 'zone', function(section) {
 		if (section.name == 'wan')
 			wan = true;
 	});
@@ -295,49 +303,66 @@ function same(section, options) {
 }
 
 // rules: the anixmesh_* rules to keep, or null to leave them as they are.
-function apply(uci, rules, zone) {
+// work: { conf, snapshot }: the copies' directory and the firewall file as
+// it was read.
+function apply(uci, work, rules, zone) {
 	let changed = false;
 
 	const existing = {};
-	uci.foreach('firewall', 'rule', function(section) {
+	uci.foreach(FW, 'rule', function(section) {
 		if (index(section['.name'], PREFIX) == 0)
 			existing[section['.name']] = section;
 	});
 	for (let name in (rules == null ? [] : keys(existing))) {
 		if (!rules[name] || !same(existing[name], rules[name])) {
-			uci.delete('firewall', name);
+			uci.delete(FW, name);
 			changed = true;
 		}
 	}
 	for (let name in (rules == null ? [] : keys(rules))) {
 		if (existing[name] && same(existing[name], rules[name]))
 			continue;
-		uci.set('firewall', name, 'rule');
+		uci.set(FW, name, 'rule');
 		for (let key in keys(rules[name]))
-			uci.set('firewall', name, key, rules[name][key]);
+			uci.set(FW, name, key, rules[name][key]);
 		changed = true;
 	}
 
-	const have_zone = uci.get('firewall', ZONE) != null;
+	const have_zone = uci.get(FW, ZONE) != null;
 	if (zone == 'ensure' && !have_zone) {
 		// Created once; options an operator changes later are kept.
-		uci.set('firewall', ZONE, 'zone');
-		uci.set('firewall', ZONE, 'name', ZONE);
-		uci.set('firewall', ZONE, 'device', [ 'anixmesh-+' ]);
-		uci.set('firewall', ZONE, 'input', 'REJECT');
-		uci.set('firewall', ZONE, 'output', 'ACCEPT');
-		uci.set('firewall', ZONE, 'forward', 'REJECT');
+		uci.set(FW, ZONE, 'zone');
+		uci.set(FW, ZONE, 'name', ZONE);
+		uci.set(FW, ZONE, 'device', [ 'anixmesh-+' ]);
+		uci.set(FW, ZONE, 'input', 'REJECT');
+		uci.set(FW, ZONE, 'output', 'ACCEPT');
+		uci.set(FW, ZONE, 'forward', 'REJECT');
 		changed = true;
 	}
 	else if (zone == 'remove' && have_zone) {
-		uci.delete('firewall', ZONE);
+		uci.delete(FW, ZONE);
 		changed = true;
 	}
 
 	if (!changed)
 		return 0;
-	if (!uci.commit('firewall'))
-		return fail(`/etc/config/firewall cannot be written: ${uci.error()}`);
+	if (!uci.commit(FW))
+		return fail(`the firewall rules cannot be saved: ${uci.error()}`);
+	const updated = readfile(`${work.conf}/${FW}`);
+	if (updated == null)
+		return fail('the firewall rules cannot be saved');
+	// Written back only over the file that was read: an operator's commit
+	// in between is kept, and the next run (at most the watcher's interval
+	// later) brings the rules in step with it.
+	if (readfile(FIREWALL) != work.snapshot)
+		return fail(`${FIREWALL} changed while the rules were updated`);
+	// Beside /etc/config, not in it: no package of that name ever shows.
+	const temp = '/etc/.anixops-mesh-firewall';
+	if (system([ 'cp', '-p', FIREWALL, temp ]) != 0 ||
+	    writefile(temp, updated) == null || !rename(temp, FIREWALL)) {
+		system([ 'rm', '-f', temp ]);
+		return fail(`${FIREWALL} cannot be written`);
+	}
 	// The firewall does not run while an image is built: the rules apply
 	// when it starts.
 	if (system('/etc/init.d/firewall enabled') == 0 &&
@@ -350,25 +375,47 @@ function apply(uci, rules, zone) {
 	return 0;
 }
 
-function main(mode) {
-	if (!stat('/etc/config/firewall'))
-		return fail('/etc/config/firewall is missing (the firewall4 package)');
-	system(`mkdir -p ${SAVE_DIR}`);
-	const uci = cursor(null, SAVE_DIR);
-	if (!uci.load('firewall'))
-		return fail(`/etc/config/firewall cannot be read: ${uci.error()}`);
+function run(mode, dir) {
+	const snapshot = readfile(FIREWALL);
+	if (snapshot == null)
+		return fail(`${FIREWALL} cannot be read`);
+	if (writefile(`${dir}/conf/${FW}`, snapshot) == null)
+		return fail(`${dir}/conf cannot be written`);
+	const network = readfile(NETWORK);
+	if (network != null && writefile(`${dir}/conf/${NET}`, network) == null)
+		return fail(`${dir}/conf cannot be written`);
+	const work = { conf: `${dir}/conf`, snapshot: snapshot };
+	const uci = cursor(work.conf, `${dir}/delta`);
+	if (!uci.load(FW))
+		return fail(`${FIREWALL} cannot be read: ${uci.error()}`);
 	if (mode == 'sync') {
 		const rules = desired_rules(uci);
-		return rules == null ? 1 : apply(uci, rules, 'ensure');
+		return rules == null ? 1 : apply(uci, work, rules, 'ensure');
 	}
 	if (mode == 'zone')
-		return apply(uci, null, 'ensure');
+		return apply(uci, work, null, 'ensure');
 	if (mode == 'clear')
-		return apply(uci, {}, 'keep');
-	if (mode == 'remove')
-		return apply(uci, {}, 'remove');
-	warn('usage: firewall.uc sync|zone|clear|remove\n');
-	return 2;
+		return apply(uci, work, {}, 'keep');
+	return apply(uci, work, {}, 'remove');
+}
+
+function main(mode) {
+	if (index([ 'sync', 'zone', 'clear', 'remove' ], mode) < 0) {
+		warn('usage: firewall.uc sync|zone|clear|remove\n');
+		return 2;
+	}
+	if (!stat(FIREWALL))
+		return fail(`${FIREWALL} is missing (the firewall4 package)`);
+	// A directory of this run's own: the watcher and a start can overlap.
+	system([ 'mkdir', '-p', RUN_DIR ]);
+	const out = popen(`mktemp -d ${RUN_DIR}/uci.XXXXXX`, 'r');
+	const dir = trim(out?.read('all') ?? '');
+	out?.close();
+	if (dir == '' || system([ 'mkdir', `${dir}/conf`, `${dir}/delta` ]) != 0)
+		return fail(`no working directory under ${RUN_DIR}`);
+	const code = run(mode, dir);
+	system([ 'rm', '-rf', dir ]);
+	return code;
 }
 
 exit(main(ARGV[0]));
