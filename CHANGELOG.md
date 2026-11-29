@@ -27,6 +27,7 @@
 - 嵌入式引擎的 `mesh_status` 快照给出名字视图 `names[]`、`refusedNames[]`（需求 R28，字段同节点管理 API）；隧道会把某个名字与其他运行中网络的地址合并应答时（全名、短名或单标签查询，不论后缀与地区），`duplicate` 为 `true`，新增可省字段 `duplicateNetworks` 按 id 字节序列出这些网络。
 - 节点程序（内核 0.4，`mesh_regions` 开启时）接受各网络配置中的 `region_request`（面板回送的迁区申请状态，附录 D.7 第 3 条），同时声明 `mesh_region_request_state`；当前区域网络的申请为 `pending` 时 `region_probe.suggestion` 为 `null`（D.9.2）。该字段不属于网络设置，只有它变化时网络不重启；`mesh_regions` 关闭时任一网络带该键（含 `null`）整份返回 400（`regions_disabled`）。
 - 嵌入式引擎的 `mesh_status` 快照据组网配置新增的 `region_info`（内核 0.4，能力 `mesh_region_info`，规范 §15.6 第 8 条）给出 `self.region`、边界成员的 `members[].role = border`、`subnets[].kind = summary` 与 `subnets[].region`（其他 `kind` 为本区域代码或 `null`）、顶层 `regions[]`（本地区在前，其余按代码字节序；`name` 恒为空串）与恒为空数组的 `links`；不给出 `self.backbone`。配置 `region_info: null | {code, directory[{code, subnet}] (≤256), border_addresses[] (≤64)}` 逐项校验（地区代码、规范化 CIDR、本地区网段须等于本网络虚拟网段、边界地址须在虚拟网段内且不重复），`kind = legacy` 的网络带非 `null` 值被拒；只显示，不改变路由、通告与访问控制，只改动这一节时运行中的网络不重建。控制命令 `capabilities` 新增 `capabilities.mesh_features`（`mesh` 为 `true` 时为 `["mesh_region_info"]`，否则为空数组），客户端只在列出 `mesh_region_info` 时注入 `region_info`。
+- 嵌入式引擎的 `subnets[].kind = summary` 判定增加条件：`cidr` 须被 `region_info.directory` 中其他地区的虚拟子网覆盖，否则按 `lan` 给出。边界节点同时担任旧网桥接时通告的旧网网段和业务网段不再被标成 `summary`（`region` 为 `null`）。规则见 `docs/architecture/mesh-status.md`（#468 审计 L-1）。
 
 ### 引擎
 
