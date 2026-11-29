@@ -1346,6 +1346,7 @@ mod tests {
                     vec![3],
                 ),
             ],
+            overlaps: vec![net("192.168.10.0/24")],
             ..Snapshot::default()
         };
         let view = NetworkView {
@@ -1377,6 +1378,10 @@ mod tests {
         assert_eq!(external["bridge"], "bridge-3");
         assert_eq!(external["name"], "外部网络");
         assert!(external.get("hostGroup").is_none());
+        // Labels do not route: local networks were not read, so the range
+        // stays local and its overlap with this machine is still reported.
+        assert_eq!(external["route"], "local");
+        assert_eq!(external["overlaps"], true);
         let group = subnet("10.30.0.0/16");
         assert_eq!(group["kind"], "host_group");
         assert_eq!(
