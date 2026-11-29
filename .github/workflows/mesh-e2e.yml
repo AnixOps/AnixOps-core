@@ -5,7 +5,7 @@ name: Mesh end-to-end
 # here. Required to be green before a kernel 0.4 / 0.5 release candidate.
 # GitHub-hosted only: this repository is public, and public repositories do
 # not use self-hosted runners. Scenarios that need the closed backbone link
-# run in the private anx repository.
+# run in the closed build, which reuses this testbed.
 
 on:
   pull_request:
