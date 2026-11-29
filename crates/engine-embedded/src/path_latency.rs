@@ -1074,7 +1074,14 @@ mod tests {
         };
         let upstream = Upstream::Tcp(TargetAddr::Ip(([127, 0, 0, 1], port).into()));
         let direct = direct();
-        let result = ask(&upstream, direct.as_ref(), Duration::from_millis(500)).await;
+        // Windows answers a refused connect only after retrying the SYN for
+        // about two seconds, so the probe's longest timeout is used here.
+        let result = ask(
+            &upstream,
+            direct.as_ref(),
+            Duration::from_millis(MAX_TIMEOUT_MS as u64),
+        )
+        .await;
         assert_eq!(result, Err(ProbeError::Unreachable));
     }
 
