@@ -435,8 +435,13 @@ mod unsupported {
         }
     }
 
-    pub fn add_mesh_nat(network: &str, address: Ipv4Addr, prefix: u8) -> io::Result<NatGuard> {
-        let _ = (network, address, prefix);
+    pub fn add_mesh_nat(
+        network: &str,
+        address: Ipv4Addr,
+        prefix: u8,
+        external: (Ipv4Addr, u8),
+    ) -> io::Result<NatGuard> {
+        let _ = (network, address, prefix, external);
         Err(unsupported())
     }
 
@@ -1129,7 +1134,7 @@ Get-NetFirewallRule -PolicyStore PersistentStore -Group $env:ANIX_MESH_GROUP -Er
         "$ErrorActionPreference = 'Stop'\n",
         nat_pattern!(),
         "Get-NetNat -ErrorAction SilentlyContinue | Where-Object { $_.Name -cmatch $pattern } | Remove-NetNat -Confirm:$false\n",
-        "New-NetNat -Name $env:ANIX_MESH_NAT -InternalIPInterfaceAddressPrefix $env:ANIX_MESH_NAT_PREFIX | Out-Null\n",
+        "New-NetNat -Name $env:ANIX_MESH_NAT -InternalIPInterfaceAddressPrefix $env:ANIX_MESH_NAT_PREFIX -ExternalIPInterfaceAddressPrefix $env:ANIX_MESH_NAT_EXTERNAL | Out-Null\n",
     );
 
     const NAT_REMOVE_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
@@ -1217,12 +1222,19 @@ Get-NetNat -ErrorAction SilentlyContinue |
 
     /// Translates the sources of `network`'s IPv4 virtual subnet (the subnet
     /// holding `address`) to the address of the interface they leave
-    /// through. An object of the same name left from an earlier run is
-    /// replaced. One guard per network at a time. Fails where WinNAT is
-    /// missing or takes no further object (some Windows versions allow one
-    /// per host).
-    pub fn add_mesh_nat(network: &str, address: Ipv4Addr, prefix: u8) -> io::Result<NatGuard> {
+    /// through, only on interfaces with an address in `external` (the
+    /// advertised subnet, address and prefix). An object of the same name
+    /// left from an earlier run is replaced. One guard per network at a
+    /// time. Fails where WinNAT is missing or takes no further object (some
+    /// Windows versions allow one per host).
+    pub fn add_mesh_nat(
+        network: &str,
+        address: Ipv4Addr,
+        prefix: u8,
+        external: (Ipv4Addr, u8),
+    ) -> io::Result<NatGuard> {
         let internal = nat_prefix(address, prefix)?;
+        let external = nat_prefix(external.0, external.1)?;
         let instance = {
             let mut slot = host()?;
             let host = slot.as_mut().expect("host state was just taken");
@@ -1246,6 +1258,7 @@ Get-NetNat -ErrorAction SilentlyContinue |
                 ("ANIX_MESH_NAT", guard.name.clone()),
                 ("ANIX_MESH_NAT_STEM", nat_stem(network)),
                 ("ANIX_MESH_NAT_PREFIX", internal),
+                ("ANIX_MESH_NAT_EXTERNAL", external),
             ],
             NAT_FAILURE,
         );
@@ -1565,9 +1578,14 @@ mod tests {
             io::ErrorKind::Unsupported
         );
         assert_eq!(
-            add_mesh_nat("n", Ipv4Addr::new(10, 0, 0, 1), 24)
-                .unwrap_err()
-                .kind(),
+            add_mesh_nat(
+                "n",
+                Ipv4Addr::new(10, 0, 0, 1),
+                24,
+                (Ipv4Addr::new(192, 168, 1, 0), 24)
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::Unsupported
         );
         assert!(last_firewall_error().is_none());
