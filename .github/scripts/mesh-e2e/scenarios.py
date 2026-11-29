@@ -34,6 +34,7 @@ LAN = "192.168.10"
 
 REACH = 45  # seconds for a first answer after the nodes start
 TAKEOVER = 10  # seconds for a standby gateway to advertise (3 s settle plus ticks)
+CONVERGE = 15  # seconds for B to drop a withdrawn route (route sync via the hub takes about 1 s)
 SILENCE = 15  # seconds that a must-not-reach address stays silent
 
 
@@ -256,6 +257,21 @@ def bytes_during(machine, link, action, direction=1):
     return machine.link_bytes(link)[direction] - before
 
 
+def wait_traffic_leaves(machine, link, probe, deadline):
+    """Probe until fewer than 1000 bytes cross `link` of `machine` during one
+    probe, i.e. the sender no longer uses that path. Returns the seconds taken.
+    The bound hides nothing: a route that stays stale still times out."""
+    start = time.monotonic()
+    last = None
+    while time.monotonic() - start < deadline:
+        last = bytes_during(machine, link, probe)
+        if last < 1000:
+            return time.monotonic() - start
+        time.sleep(0.5)
+    raise LabError(f"B still sends to the group via the standby gateway after {deadline} s "
+                   f"({last} bytes in the last probe)")
+
+
 def p04_host_group(lab):
     a, g1, g2, b, vm = (lab.machine(n) for n in ("a", "g1", "g2", "b", "vm"))
     lab.segment("wan1", WAN1)
@@ -354,6 +370,10 @@ def p04_host_group(lab):
     status = n2.last_status()
     if status is None or GROUP in status.get("standing_in", []) or GROUP in status.get("advertising", []):
         raise LabError(f"the standby gateway advertises while the gateway is online: {status}")
+    # G2's withdrawal reaches B through route sync via the hub, about a second
+    # after G2 itself stands down; while both advertise B may still pick G2.
+    waited = wait_traffic_leaves(g2, g2_lan, lambda: b.flood(VM, 5, 1000), CONVERGE)
+    print(f"host group standby route dropped by B: {waited:.1f} s", flush=True)
     via_g2 = bytes_during(g2, g2_lan, lambda: b.flood(VM, 20, 1000))
     if via_g2 > 5000:
         raise LabError(f"traffic to the group went through the standby gateway ({via_g2} bytes)")
