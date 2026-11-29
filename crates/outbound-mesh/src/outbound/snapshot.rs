@@ -2,15 +2,19 @@
 //! «快照»): one network's view for the clients of the embedded engine,
 //! built from the network's settings and its driver's [`Snapshot`].
 //!
-//! Only kernel 0.3 fields are given. A field this kernel cannot fill yet is
-//! left out rather than guessed, as the snapshot contract allows.
+//! The kernel 0.3 fields are given, and of 0.4 `subnets[].kind` with
+//! `hostGroup`, `bridge` and `name`, and `members[].bridgesExternal`. A
+//! field this kernel cannot fill yet is left out rather than guessed, as
+//! the snapshot contract allows.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use serde_json::{json, Map, Value};
 
-use crate::config::{encode_key, Cipher, MeshSettings, NetworkKind, Role, SecurityMode};
+use crate::config::{
+    encode_key, Cipher, ExternalRoute, HostGroup, MeshSettings, NetworkKind, Role, SecurityMode,
+};
 use crate::dns::Names;
 use crate::driver::{Member, Snapshot};
 use crate::net::IpNet;
@@ -143,6 +147,7 @@ pub fn snapshot(
         .as_ref()
         .map_or(&empty, |joined| joined.snapshot);
     let (names, refused_names) = names(view, networks);
+    let bridging = bridging_members(current, view.settings);
     json!({
         "statusVersion": STATUS_VERSION,
         "networks": networks
@@ -156,9 +161,9 @@ pub fn snapshot(
         "network": network(view),
         "self": own(view),
         "members": known(current)
-            .map(|member| member_value(member, current))
+            .map(|member| member_value(member, current, &bridging))
             .collect::<Vec<_>>(),
-        "subnets": subnets(current),
+        "subnets": subnets(current, view.settings),
         "paths": paths(current),
         "refusedAdvertisements": current.rejected_advertisements,
         "names": names,
@@ -356,7 +361,7 @@ fn paths(current: &Snapshot) -> Vec<Value> {
         .collect()
 }
 
-fn member_value(member: &Member, current: &Snapshot) -> Value {
+fn member_value(member: &Member, current: &Snapshot, bridging: &BTreeSet<u32>) -> Value {
     let id_of = |peer: u32| {
         current
             .members
@@ -378,32 +383,91 @@ fn member_value(member: &Member, current: &Snapshot) -> Value {
         "pathState": member.path_state,
         "unreachable": member.unreachable.map(|address| address_id(current, address)),
         "subnets": member.subnets.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "bridgesExternal": bridging.contains(&member.peer_id),
     })
 }
 
-/// Every subnet a member advertises, with its advertisers. The one in use
-/// is the one the driver sends to (spec §15.2, `RouteTable::lookup_by`):
-/// among the peers advertising the same subnet, the fewest hops away
-/// whatever the path policy (`Member::fewest_hops`), then
-/// the smallest node ID. `route` is `mesh` only for a subnet the driver
-/// routes into the mesh now, the ones `tunnel.routes` lists; every other
-/// subnet stays on this machine's own networks.
-fn subnets(current: &Snapshot) -> Vec<Value> {
+/// `subnets[].kind` (`mesh-status.md`, «取值»): the first that holds of
+/// ① the cidr equals a configured `host_groups[].cidr`, ② it equals a
+/// configured `external_routes[].cidr`, ④ otherwise `lan`. Rule ③
+/// (`summary`, every advertiser in use a border node of this region) needs
+/// the members' roles, which this engine does not learn yet; such a subnet
+/// is given as `lan`, which is how a client shows a missing kind too. Only
+/// the cidr is compared: the configured instance IDs cannot be matched to
+/// members on the wire, so this is a display label, never an identity.
+enum SubnetKind<'a> {
+    HostGroup(&'a HostGroup),
+    External(&'a ExternalRoute),
+    Lan,
+}
+
+fn subnet_kind<'a>(settings: &'a MeshSettings, cidr: &IpNet) -> SubnetKind<'a> {
+    if let Some(group) = settings
+        .host_groups
+        .iter()
+        .find(|group| group.cidr == *cidr)
+    {
+        return SubnetKind::HostGroup(group);
+    }
+    if let Some(route) = settings
+        .external_routes
+        .iter()
+        .find(|route| route.cidr == *cidr)
+    {
+        return SubnetKind::External(route);
+    }
+    SubnetKind::Lan
+}
+
+/// Every subnet's advertisers, the one in use first (spec §15.2,
+/// `RouteTable::lookup_by`): the fewest hops away whatever the path policy
+/// (`Member::fewest_hops`), then the smallest node ID.
+fn advertisers<'a>(current: &'a Snapshot, cidr: &IpNet) -> Vec<&'a Member> {
+    let mut advertisers: Vec<&Member> = known(current)
+        .filter(|member| member.subnets.contains(cidr))
+        .collect();
+    advertisers.sort_by_key(|member| (member.fewest_hops, member.peer_id));
+    advertisers
+}
+
+/// The subnets the members advertise, each once, in order.
+fn advertised(current: &Snapshot) -> Vec<IpNet> {
     let mut cidrs: Vec<IpNet> = known(current)
         .flat_map(|member| member.subnets.iter().copied())
         .collect();
     cidrs.sort();
     cidrs.dedup();
     cidrs
+}
+
+/// Node IDs of the members that are the advertiser in use of a subnet of
+/// kind `external` (`members[].bridgesExternal`).
+fn bridging_members(current: &Snapshot, settings: &MeshSettings) -> BTreeSet<u32> {
+    advertised(current)
+        .iter()
+        .filter(|cidr| matches!(subnet_kind(settings, cidr), SubnetKind::External(_)))
+        .filter_map(|cidr| {
+            advertisers(current, cidr)
+                .first()
+                .map(|member| member.peer_id)
+        })
+        .collect()
+}
+
+/// Every subnet a member advertises, with its advertisers. The one in use
+/// is the one the driver sends to ([`advertisers`]). `route` is `mesh`
+/// only for a subnet the driver routes into the mesh now, the ones
+/// `tunnel.routes` lists; every other subnet stays on this machine's own
+/// networks. `kind` and its fields come from the settings
+/// ([`subnet_kind`]) and change nothing else.
+fn subnets(current: &Snapshot, settings: &MeshSettings) -> Vec<Value> {
+    advertised(current)
         .into_iter()
         .map(|cidr| {
-            let mut advertisers: Vec<&Member> = known(current)
-                .filter(|member| member.subnets.contains(&cidr))
-                .collect();
-            advertisers.sort_by_key(|member| (member.fewest_hops, member.peer_id));
+            let advertisers = advertisers(current, &cidr);
             let routed = current.local_networks_read && current.system_routes.contains(&cidr);
             let overlaps = current.overlaps.contains(&cidr);
-            json!({
+            let mut value = json!({
                 "cidr": cidr.to_string(),
                 "advertisers": advertisers
                     .iter()
@@ -433,7 +497,23 @@ fn subnets(current: &Snapshot) -> Vec<Value> {
                 "overlaps": overlaps,
                 "localOverlap": overlaps && !current.foreign_overlaps.contains(&cidr),
                 "route": if routed { "mesh" } else { "local" },
-            })
+            });
+            match subnet_kind(settings, &cidr) {
+                SubnetKind::HostGroup(group) => {
+                    value["kind"] = json!("host_group");
+                    value["hostGroup"] = json!({
+                        "gateway": group.gateway,
+                        "backupGateway": group.backup_gateway,
+                    });
+                }
+                SubnetKind::External(route) => {
+                    value["kind"] = json!("external");
+                    value["bridge"] = json!(route.bridge);
+                    value["name"] = json!(route.name);
+                }
+                SubnetKind::Lan => value["kind"] = json!("lan"),
+            }
+            value
         })
         .collect()
 }
@@ -976,6 +1056,119 @@ mod tests {
             json!(["10.144.0.0/24", "192.168.10.0/24"])
         );
         assert_eq!(value["tunnel"]["routesVersion"], 4);
+    }
+
+    #[test]
+    fn subnet_kinds_follow_the_configured_host_groups_then_external_routes() {
+        let mut settings = settings("legacy", false);
+        settings.host_groups = vec![HostGroup {
+            cidr: net("10.30.0.0/16"),
+            gateway: "gw-a".into(),
+            backup_gateway: None,
+        }];
+        settings.external_routes = vec![
+            ExternalRoute {
+                cidr: net("192.168.10.0/24"),
+                bridge: "bridge-3".into(),
+                name: Some("外部网络".into()),
+            },
+            // The host group comes first (rule ①).
+            ExternalRoute {
+                cidr: net("10.30.0.0/16"),
+                bridge: "bridge-x".into(),
+                name: None,
+            },
+            // Configured but advertised by nobody: not listed.
+            ExternalRoute {
+                cidr: net("100.100.0.0/16"),
+                bridge: "bridge-y".into(),
+                name: None,
+            },
+        ];
+        let current = Snapshot {
+            neighbours: vec![3],
+            members: vec![
+                member(
+                    3,
+                    "10.144.0.3",
+                    &["192.168.10.0/24", "10.30.0.0/16"],
+                    Vec::new(),
+                ),
+                // Also advertises the external range, but is not in use.
+                member(
+                    9,
+                    "10.144.0.9",
+                    &["192.168.10.0/24", "192.168.1.0/24"],
+                    vec![3],
+                ),
+            ],
+            ..Snapshot::default()
+        };
+        let view = NetworkView {
+            settings: &settings,
+            joined: Some(Joined {
+                running: true,
+                failure: None,
+                snapshot: &current,
+            }),
+            static_key: None,
+        };
+        let tunnel = Tunnel {
+            routes: &[],
+            routes_version: 1,
+            dns_domains: &[],
+        };
+        let value = snapshot(&view, std::slice::from_ref(&view), &tunnel);
+        let subnet = |cidr: &str| {
+            value["subnets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["cidr"] == cidr)
+                .unwrap()
+                .clone()
+        };
+        let external = subnet("192.168.10.0/24");
+        assert_eq!(external["kind"], "external");
+        assert_eq!(external["bridge"], "bridge-3");
+        assert_eq!(external["name"], "外部网络");
+        assert!(external.get("hostGroup").is_none());
+        let group = subnet("10.30.0.0/16");
+        assert_eq!(group["kind"], "host_group");
+        assert_eq!(
+            group["hostGroup"],
+            json!({"gateway": "gw-a", "backupGateway": null})
+        );
+        assert!(group.get("bridge").is_none());
+        let lan = subnet("192.168.1.0/24");
+        assert_eq!(lan["kind"], "lan");
+        assert!(lan.get("bridge").is_none() && lan.get("name").is_none());
+        assert!(!value["subnets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["cidr"] == "100.100.0.0/16"));
+        // Only the advertiser in use of an external subnet bridges it.
+        assert_eq!(value["members"][0]["bridgesExternal"], true);
+        assert_eq!(value["members"][1]["bridgesExternal"], false);
+
+        // Without the sections every subnet is `lan` and nobody bridges.
+        let plain = self::settings("legacy", false);
+        let view = NetworkView {
+            settings: &plain,
+            ..view
+        };
+        let value = snapshot(&view, std::slice::from_ref(&view), &tunnel);
+        assert!(value["subnets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["kind"] == "lan" && s.get("bridge").is_none()));
+        assert!(value["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["bridgesExternal"] == false));
     }
 
     #[test]
