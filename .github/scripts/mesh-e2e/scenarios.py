@@ -272,6 +272,80 @@ def wait_traffic_leaves(machine, link, probe, deadline):
                    f"({last} bytes in the last probe)")
 
 
+class FloodTrace:
+    """One strict P04 flood with per-packet results and kernel counters
+    snapshotted before and after on every machine given. Diagnostics only:
+    the checks stay with the caller, who calls `fail(message)` when one trips;
+    that prints the counter deltas and raises LabError with the packet-level
+    summary."""
+
+    def __init__(self, label, sender, machines, nodes):
+        self.label, self.sender = label, sender
+        self.machines = machines  # {name: Machine}
+        self.nodes = nodes        # {name: node} for the last status lines
+        self.detail = None
+        self.before = self.after = None
+
+    def run(self, address=None, count=20, size=1000):
+        self.before = {n: m.net_counters() for n, m in self.machines.items()}
+        self.detail = self.sender.flood_detail(address or VM, count, size)
+        self.after = {n: m.net_counters() for n, m in self.machines.items()}
+        return self.detail["answers"]
+
+    def byte_deltas(self):
+        """{machine: {interface: (rx, tx)}} for interfaces that moved bytes."""
+        out = {}
+        for name in self.machines:
+            moved = {}
+            for link in self.after[name]["links"]:
+                rx = (self.after[name]["links"][link]["rx_bytes"]
+                      - self.before[name]["links"].get(link, {}).get("rx_bytes", 0))
+                tx = (self.after[name]["links"][link]["tx_bytes"]
+                      - self.before[name]["links"].get(link, {}).get("tx_bytes", 0))
+                if rx or tx:
+                    moved[link] = (rx, tx)
+            out[name] = moved
+        return out
+
+    def summary(self):
+        d = self.detail
+        rtts = d["rtts_ms"]
+        rtt = f"{min(rtts):.2f}/{max(rtts):.2f} ms" if rtts else "none"
+        moved = {n: {k: f"rx {v[0]} tx {v[1]}" for k, v in links.items()}
+                 for n, links in self.byte_deltas().items()}
+        return (f"[{self.label}] answers {d['answers']}, lost_seqs {d['lost_seqs']}, "
+                f"outstanding {d['outstanding']}, late {d['late']}, rtt min/max {rtt}, "
+                f"byte deltas {moved}")
+
+    def dump(self):
+        print(f"--- flood diagnostics [{self.label}] ---", flush=True)
+        for name, machine in self.machines.items():
+            note = self.after[name].get("note")
+            if note:
+                print(f"{name}: {note}", flush=True)
+            changed = {k: v - self.before[name]["nstat"].get(k, 0)
+                       for k, v in self.after[name]["nstat"].items()
+                       if v != self.before[name]["nstat"].get(k, 0)}
+            print(f"{name} nstat deltas: {changed}", flush=True)
+            drops = {}
+            for link, now in self.after[name]["links"].items():
+                was = self.before[name]["links"].get(link, {})
+                delta = {k: now[k] - was.get(k, 0) for k in
+                         ("rx_dropped", "tx_dropped", "rx_errors", "tx_errors")
+                         if now[k] != was.get(k, 0)}
+                if delta:
+                    drops[link] = delta
+            print(f"{name} interface drop/error deltas: {drops}", flush=True)
+            print(f"{name} ip -s neigh:\n{machine.neigh()}", flush=True)
+        for name, node in self.nodes.items():
+            for line in node.statuses()[-3:]:
+                print(f"{name} status: {json.dumps(line)}", flush=True)
+
+    def fail(self, message):
+        self.dump()
+        raise LabError(f"{message}; {self.summary()}")
+
+
 def p04_host_group(lab):
     a, g1, g2, b, vm = (lab.machine(n) for n in ("a", "g1", "g2", "b", "vm"))
     lab.segment("wan1", WAN1)
@@ -341,14 +415,16 @@ def p04_host_group(lab):
     nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
     b.reach(VM, REACH)
     answers = []
-    via_g1 = bytes_during(g1, g1_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
+    tr = FloodTrace("phase 1 via_g1", b, {"B": b, "A": a, "G1": g1, "G2": g2}, {"B": nb, "A": na, "G1": n1, "G2": n2})
+    via_g1 = bytes_during(g1, g1_lan, lambda: answers.append(tr.run()))
     if via_g1 > 5000:
-        raise LabError(f"traffic to the group went through G1, which does not forward "
-                       f"({via_g1} bytes, {answers[-1]}/20 answers)")
-    via_g2 = bytes_during(g2, g2_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
+        tr.fail(f"traffic to the group went through G1, which does not forward "
+                f"({via_g1} bytes, {answers[-1]}/20 answers)")
+    tr = FloodTrace("phase 1 via_g2", b, {"B": b, "A": a, "G1": g1, "G2": g2}, {"B": nb, "A": na, "G1": n1, "G2": n2})
+    via_g2 = bytes_during(g2, g2_lan, lambda: answers.append(tr.run()))
     if via_g2 < 20 * 1000:
-        raise LabError(f"only {via_g2} bytes reached the group through G2 while G1 does not forward "
-                       f"({answers[-1]}/20 answers)")
+        tr.fail(f"only {via_g2} bytes reached the group through G2 while G1 does not forward "
+                f"({answers[-1]}/20 answers)")
 
     # Phase 2: forwarding on. A running node only warns `forwarding_changed`
     # (what is advertised follows the setting at start), so G1 restarts; it
@@ -378,10 +454,11 @@ def p04_host_group(lab):
     waited = wait_traffic_leaves(g2, g2_lan, lambda: b.flood(VM, 5, 1000), CONVERGE)
     print(f"host group standby route dropped by B: {waited:.1f} s", flush=True)
     answers = []
-    via_g2 = bytes_during(g2, g2_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
+    tr = FloodTrace("phase 2 standby", b, {"B": b, "A": a, "G1": g1, "G2": g2}, {"B": nb, "A": na, "G1": n1, "G2": n2})
+    via_g2 = bytes_during(g2, g2_lan, lambda: answers.append(tr.run()))
     if via_g2 > 5000:
-        raise LabError(f"traffic to the group went through the standby gateway "
-                       f"({via_g2} bytes, {answers[-1]}/20 answers)")
+        tr.fail(f"traffic to the group went through the standby gateway "
+                f"({via_g2} bytes, {answers[-1]}/20 answers)")
 
     # Phase 3: a member that does not know the group advertises the VM's
     # /32 inside it (a configuration with the group would be refused: a
@@ -412,23 +489,25 @@ def p04_host_group(lab):
     rogue_before = r.link_bytes(r_wan)
     wan_before = g1.link_bytes(g1_wan)[0]
     lan_before = g1.link_bytes(g1_lan)[1]
-    answers = b.flood(VM, 20, 1000)
+    tr = FloodTrace("phase 3 rogue", b, {"B": b, "A": a, "G1": g1, "R": r},
+                    {"B": nb, "A": na, "G1": n1, "R": nr})
+    answers = tr.run()
     lan_after = g1.link_bytes(g1_lan)[1]
     wan_in = g1.link_bytes(g1_wan)[0] - wan_before
     rogue_after = r.link_bytes(r_wan)
     via_g1 = lan_after - lan_before
     rogue = max(rogue_after[0] - rogue_before[0], rogue_after[1] - rogue_before[1])
     if rogue > 5000:
-        raise LabError(f"traffic to {VM} was captured by the member advertising {host} "
-                       f"({rogue} bytes on its uplink; {answers}/20 answers, "
-                       f"G1 wan in {wan_in}, LAN {via_g1})")
+        tr.fail(f"traffic to {VM} was captured by the member advertising {host} "
+                f"({rogue} bytes on its uplink; {answers}/20 answers, "
+                f"G1 wan in {wan_in}, LAN {via_g1})")
     if answers != 20:
-        raise LabError(f"phase 3: only {answers}/20 answers (G1 wan in {wan_in}, "
-                       f"LAN {via_g1}, R {rogue})")
+        tr.fail(f"phase 3: only {answers}/20 answers (G1 wan in {wan_in}, "
+                f"LAN {via_g1}, R {rogue})")
     if via_g1 < 20 * 1000 or wan_in < 20 * 1000:
-        raise LabError(f"traffic to {VM} did not go through the gateway "
-                       f"({wan_in} bytes in on its uplink, {via_g1} to the LAN; "
-                       f"{answers}/20 answers, R {rogue} bytes)")
+        tr.fail(f"traffic to {VM} did not go through the gateway "
+                f"({wan_in} bytes in on its uplink, {via_g1} to the LAN; "
+                f"{answers}/20 answers, R {rogue} bytes)")
 
     # The gateway host dies: process, uplink and LAN link all gone.
     started = time.monotonic()
@@ -438,9 +517,11 @@ def p04_host_group(lab):
     n2.wait_status(lambda s: GROUP in s.get("standing_in", []), 90, f"G2 standing in for {GROUP}")
     b.reach(VM, 90)
     print(f"host group failover: {time.monotonic() - started:.1f} s", flush=True)
-    via_g2 = bytes_during(g2, g2_lan, lambda: b.flood(VM, 20, 1000))
+    tr = FloodTrace("post-failover via_g2", b, {"B": b, "A": a, "G2": g2, "R": r},
+                    {"B": nb, "A": na, "G2": n2, "R": nr})
+    via_g2 = bytes_during(g2, g2_lan, tr.run)
     if via_g2 < 20 * 1000:
-        raise LabError(f"after failover only {via_g2} bytes reached the group through G2")
+        tr.fail(f"after failover only {via_g2} bytes reached the group through G2")
 
 
 def path_topology(lab):
