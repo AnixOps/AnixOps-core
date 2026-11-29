@@ -106,6 +106,9 @@ msgstr "最近一份配置未通过校验"
 msgid "Listening port in use"
 msgstr "监听端口已被占用"
 
+msgid "Measure the latency to the regions"
+msgstr "测量到各地区的时延"
+
 msgid "Members"
 msgstr "成员"
 
@@ -145,6 +148,12 @@ msgstr "当前安装的程序版本不支持"
 msgid "Not supported by the installed program version."
 msgstr "当前安装的程序版本不支持此功能。"
 
+msgid "Off"
+msgstr "已关闭"
+
+msgid "On"
+msgstr "已开启"
+
 msgid "Only full nodes can advertise subnets."
 msgstr "仅完整节点可通告网段。"
 
@@ -171,6 +180,9 @@ msgstr "已拒绝未加密的对端"
 
 msgid "Pending approval"
 msgstr "待管理员批准"
+
+msgid "Region measurement"
+msgstr "地区测量"
 
 msgid "Rejected subnet advertisements"
 msgstr "被拒绝的网段通告"
@@ -229,6 +241,9 @@ msgstr "网段"
 msgid "Subnets"
 msgstr "网段"
 
+msgid "The device measures its latency to each region of the panel and reports it, so that the panel can place it in the nearest region. Off by default; enrolling again without it turns it off."
+msgstr "设备测量到面板各地区的时延并上报，面板据此将设备分配到最近的地区。默认关闭；重新接入时不勾选即关闭。"
+
 msgid "The device token has been revoked. Enroll the device again."
 msgstr "设备令牌已被吊销，请重新接入。"
 
@@ -252,6 +267,9 @@ msgstr "面板拒绝了其中的部分网段。"
 
 msgid "The panel rejected the enrollment credential. Request a new credential from the administrator."
 msgstr "面板拒绝了该入网凭据，请向管理员申请新的凭据。"
+
+msgid "The region measurement setting is invalid."
+msgstr "地区测量设置无效。"
 
 msgid "The service starts only after the device has been enrolled."
 msgstr "设备接入后服务方可启动。"

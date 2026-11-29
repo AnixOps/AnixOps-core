@@ -5,7 +5,7 @@
 
 'use strict';
 
-import { popen, writefile, unlink, stat } from 'fs';
+import { popen, readfile, writefile, unlink, stat } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
@@ -55,27 +55,45 @@ function error_kind(output) {
 // this script loaded): the status page polls every 5 seconds.
 let capability_cache = null;
 
-function capabilities() {
-	const info = stat(PROGRAM);
-	const key = info ? `${info.inode}:${info.size}:${info.mtime}` : null;
-	if (key == null)
-		return [];
-	if (capability_cache?.key == key)
-		return capability_cache.commands;
+// Reads `capabilities` once per program file (KEY) into the cache.
+function read_capabilities(key) {
 	const result = run(`${PROGRAM} capabilities`);
 	let commands = [];
+	let options = [];
 	if (result.code == 0) {
 		try {
 			const parsed = json(result.output);
 			if (type(parsed?.commands) == 'array')
 				commands = filter(parsed.commands, (c) => type(c) == 'string');
+			if (type(parsed?.enroll_options) == 'array')
+				options = filter(parsed.enroll_options, (c) => type(c) == 'string');
 		}
 		catch (e) {
 			commands = [];
+			options = [];
 		}
 	}
-	capability_cache = { key, commands };
-	return commands;
+	capability_cache = { key, commands, enroll_options: options };
+}
+
+function capabilities() {
+	const info = stat(PROGRAM);
+	const key = info ? `${info.inode}:${info.size}:${info.mtime}` : null;
+	if (key == null) {
+		capability_cache = null;
+		return [];
+	}
+	if (capability_cache?.key == key)
+		return capability_cache.commands;
+	read_capabilities(key);
+	return capability_cache.commands;
+}
+
+// Options `enroll` accepts besides the required ones; an older program
+// does not list them, so an absent key means none.
+function enroll_options() {
+	capabilities();
+	return capability_cache?.enroll_options ?? [];
 }
 
 // Panel address as the program takes it (docs/deploy/mesh-device.md):
@@ -168,6 +186,18 @@ function token_present(state_dir) {
 	return info != null && info.type == 'file' && info.size > 0;
 }
 
+// Whether region measurement is on. Only this one key of device.json is
+// read: the file also holds the device key, which must not leave here.
+function regions_enabled(state_dir) {
+	try {
+		const parsed = json(readfile(`${state_dir}/device.json`));
+		return type(parsed) == 'object' && parsed.regions === true;
+	}
+	catch (e) {
+		return false;
+	}
+}
+
 const methods = {
 	status: {
 		call: function() {
@@ -177,6 +207,7 @@ const methods = {
 				enabled: conf.enabled,
 				control: conf.control,
 				enrolled: token_present(STATE_DIR),
+				regions: regions_enabled(STATE_DIR),
 				// Set by the firewall watcher after repeated failed syncs:
 				// mesh forwarding and listening ports are closed.
 				firewall_failed: stat('/var/run/anixops-mesh/firewall-failed') != null,
@@ -185,7 +216,8 @@ const methods = {
 					device: index(commands, 'device') >= 0,
 					enroll: index(commands, 'enroll') >= 0,
 					device_status: index(commands, 'device-status') >= 0,
-					subnet_request: index(commands, 'subnet-request') >= 0
+					subnet_request: index(commands, 'subnet-request') >= 0,
+					regions: index(enroll_options(), 'regions') >= 0
 				}
 			};
 			if (!result.supported.device_status) {
@@ -238,7 +270,7 @@ const methods = {
 	},
 
 	enroll: {
-		args: { control: 'control', token: 'token' },
+		args: { control: 'control', token: 'token', regions: false },
 		call: function(req) {
 			const control = req.args?.control;
 			const token = trim(req.args?.token ?? '');
@@ -246,7 +278,12 @@ const methods = {
 				return { result: 'invalid_control' };
 			if (!valid_token(token))
 				return { result: 'invalid_token' };
+			const regions = req.args?.regions;
+			if (regions != null && type(regions) != 'bool')
+				return { result: 'invalid_regions' };
 			if (index(capabilities(), 'enroll') < 0)
+				return { result: 'unsupported' };
+			if (regions === true && index(enroll_options(), 'regions') < 0)
 				return { result: 'unsupported' };
 
 			// The credential goes to a 0600 file in /tmp (memory, never the
@@ -262,7 +299,7 @@ const methods = {
 				return { result: 'error' };
 			}
 			run(`umask 077 && mkdir -p ${quote(STATE_DIR)}`);
-			out = run(`${PROGRAM} enroll --control ${quote(control)} --token-file ${quote(path)} --state-dir ${quote(STATE_DIR)}`);
+			out = run(`${PROGRAM} enroll --control ${quote(control)} --token-file ${quote(path)} --state-dir ${quote(STATE_DIR)}${regions === true ? ' --regions' : ''}`);
 			unlink(path);
 
 			if (out.code == 8)
