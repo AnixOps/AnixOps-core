@@ -86,6 +86,39 @@ pub struct MeshConfig {
     /// Host groups of the network (spec §15.7, requirements R21, R25, R26).
     #[serde(default)]
     pub host_groups: Vec<HostGroupConfig>,
+    /// Display information for external network addresses (requirement
+    /// R36, spec §15.12, `mesh-module.md`): only labels `subnets[]` of the
+    /// snapshot, never routes, advertisements or access control.
+    #[serde(default)]
+    pub external_routes: Vec<ExternalRouteConfig>,
+}
+
+/// Most `external_routes` entries one network may list.
+pub const MAX_EXTERNAL_ROUTES: usize = 256;
+/// Longest display name of an external route, in characters.
+pub const MAX_EXTERNAL_ROUTE_NAME_CHARS: usize = 64;
+
+/// One `external_routes` entry as the config lists it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalRouteConfig {
+    /// The address range, in canonical CIDR text.
+    pub cidr: String,
+    /// Instance ID of the bridge node.
+    pub bridge: String,
+    /// Display name; absent: none.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// A validated `external_routes` entry: display only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalRoute {
+    /// The address range, host bits zero.
+    pub cidr: IpNet,
+    /// Instance ID of the bridge node, as configured; not a member `id`.
+    pub bridge: String,
+    pub name: Option<String>,
 }
 
 /// Most host groups one network may list.
@@ -535,6 +568,9 @@ pub struct MeshSettings {
     /// The checked `external_bridge` section; its routes are also in
     /// `advertise_subnets`.
     pub external_bridge: Option<ExternalBridge>,
+    /// The `external_routes` section: display only (snapshot
+    /// `subnets[].kind = external`).
+    pub external_routes: Vec<ExternalRoute>,
 }
 
 /// Field by field, except that the node's own addresses compare as written:
@@ -570,6 +606,7 @@ impl PartialEq for MeshSettings {
             host_groups,
             instance_id,
             withheld_groups,
+            external_routes,
         } = self;
         let exact = |net: &IpNet| (net.address(), net.prefix());
         *network_name == other.network_name
@@ -598,6 +635,7 @@ impl PartialEq for MeshSettings {
             && *host_groups == other.host_groups
             && *instance_id == other.instance_id
             && *withheld_groups == other.withheld_groups
+            && *external_routes == other.external_routes
     }
 }
 
@@ -945,6 +983,7 @@ impl MeshConfig {
             instance_id: node.instance_id,
             withheld_groups: Vec::new(),
             external_bridge,
+            external_routes: external_routes(&self.external_routes)?,
         };
         if let Some(bridge) = &settings.external_bridge {
             // The mesh interface is named at start; [`ExternalBridge`] is
@@ -1082,6 +1121,42 @@ fn host_groups(
             cidr,
             gateway: group.gateway.clone(),
             backup_gateway: group.backup_gateway.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Validates `external_routes` (`mesh-module.md`): at most
+/// [`MAX_EXTERNAL_ROUTES`] entries; each `cidr` written in canonical form
+/// (host bits zero, a single address as /32 or /128, exactly as the
+/// snapshot writes it back) and listed once; `bridge` an instance ID;
+/// `name`, when given, 1 to [`MAX_EXTERNAL_ROUTE_NAME_CHARS`] characters.
+/// No range rule beyond that: the entries only label the snapshot.
+fn external_routes(routes: &[ExternalRouteConfig]) -> Result<Vec<ExternalRoute>, &'static str> {
+    if routes.len() > MAX_EXTERNAL_ROUTES {
+        return Err("mesh external_routes lists too many routes");
+    }
+    let mut out: Vec<ExternalRoute> = Vec::with_capacity(routes.len());
+    for route in routes {
+        let cidr = IpNet::parse(&route.cidr)
+            .filter(|cidr| cidr.to_string() == route.cidr)
+            .ok_or("mesh external_routes cidr is not a canonical network")?;
+        if out.iter().any(|other| other.cidr == cidr) {
+            return Err("mesh external_routes lists a cidr twice");
+        }
+        if !valid_instance_id(&route.bridge) {
+            return Err("mesh external_routes bridge is not an instance ID");
+        }
+        if let Some(name) = &route.name {
+            let chars = name.chars().count();
+            if chars == 0 || chars > MAX_EXTERNAL_ROUTE_NAME_CHARS {
+                return Err("mesh external_routes name is not 1 to 64 characters");
+            }
+        }
+        out.push(ExternalRoute {
+            cidr,
+            bridge: route.bridge.clone(),
+            name: route.name.clone(),
         });
     }
     Ok(out)
@@ -1915,6 +1990,104 @@ mod tests {
             json!([{"cidr": "10.127.1.0/24", "gateway": "gw-a", "vms": []}])
         ))
         .is_err());
+    }
+
+    #[test]
+    fn external_routes_are_display_entries_checked_as_documented() {
+        let route = |cidr: &str| json!({"cidr": cidr, "bridge": "bridge-1"});
+        let routed = |routes: Value| with("external_routes", routes);
+        assert!(validate(base()).unwrap().external_routes.is_empty());
+        let settings = validate(routed(json!([
+            {"cidr": "100.100.0.0/16", "bridge": "bridge-1", "name": "外部网络"},
+            route("100.100.0.5/32"),
+            route("fd7a:115c:a1e0::/48"),
+            route("203.0.113.0/24"),
+        ])))
+        .unwrap();
+        assert_eq!(
+            settings.external_routes[0],
+            ExternalRoute {
+                cidr: IpNet::parse("100.100.0.0/16").unwrap(),
+                bridge: "bridge-1".into(),
+                name: Some("外部网络".into()),
+            }
+        );
+        assert_eq!(settings.external_routes[1].name, None);
+        // Display only: nothing joins the advertisement or the routes.
+        assert!(settings.advertise_subnets.is_empty());
+        assert!(settings.external_bridge.is_none());
+        // Any role takes the section: every member may receive it.
+        let mut full = routed(json!([route("100.100.0.0/16")]));
+        full["node"]["role"] = json!("full");
+        assert_eq!(validate(full).unwrap().external_routes.len(), 1);
+
+        for text in [
+            "100.100.0.5",
+            "100.100.0.1/16",
+            " 100.100.0.0/16",
+            "[fd00::1]/128",
+            "FD00::/8",
+            "fd00:0::/8",
+            "100.100.0.0/33",
+            "not a network",
+        ] {
+            assert_eq!(
+                validate(routed(json!([route(text)]))).err(),
+                Some("mesh external_routes cidr is not a canonical network"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            validate(routed(json!([
+                route("100.100.0.0/16"),
+                route("100.100.0.0/16")
+            ])))
+            .err(),
+            Some("mesh external_routes lists a cidr twice")
+        );
+        let long = "b".repeat(65);
+        for bridge in ["", "-bridge", "bridge_1", long.as_str()] {
+            assert_eq!(
+                validate(routed(
+                    json!([{"cidr": "100.100.0.0/16", "bridge": bridge}])
+                ))
+                .err(),
+                Some("mesh external_routes bridge is not an instance ID"),
+                "{bridge}"
+            );
+        }
+        let named =
+            |name: &str| routed(json!([{"cidr": "100.100.0.0/16", "bridge": "b", "name": name}]));
+        assert_eq!(
+            validate(named(&"名".repeat(64)))
+                .unwrap()
+                .external_routes
+                .len(),
+            1
+        );
+        for name in [String::new(), "名".repeat(65)] {
+            assert_eq!(
+                validate(named(&name)).err(),
+                Some("mesh external_routes name is not 1 to 64 characters")
+            );
+        }
+        assert!(parse(routed(
+            json!([{"cidr": "100.100.0.0/16", "bridge": "b", "via": "x"}])
+        ))
+        .is_err());
+        let most: Vec<Value> = (0..MAX_EXTERNAL_ROUTES)
+            .map(|index| route(&format!("100.100.{}.{}/32", index / 256, index % 256)))
+            .collect();
+        assert_eq!(
+            validate(routed(json!(most))).unwrap().external_routes.len(),
+            MAX_EXTERNAL_ROUTES
+        );
+        let mut too_many = most;
+        too_many.push(route("100.101.0.0/16"));
+        assert_eq!(
+            validate(routed(json!(too_many))).err(),
+            Some("mesh external_routes lists too many routes")
+        );
     }
 
     #[test]
