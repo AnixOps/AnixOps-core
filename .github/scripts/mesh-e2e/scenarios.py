@@ -276,8 +276,12 @@ def p04_host_group(lab):
     vm.sysctl("net.ipv4.conf.default.ignore_routes_with_linkdown", 1)
     g1_lan, _ = lab.link(g1, vm, "172.20.0.1/28", "172.20.0.10/28")
     g2_lan, _ = lab.link(g2, vm, "172.20.0.17/28", "172.20.0.20/28")
-    vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.1", "metric", "10"])
-    vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.17", "metric", "20"])
+    # Phase 1: replies must leave through the gateway that is serving the
+    # group (G2). In a real deployment the group's hosts route via the
+    # gateway that is actually serving, and a host that does not forward
+    # would drop the replies; here G1 does not forward, so G2 is preferred.
+    vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.17", "metric", "10"])
+    vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.1", "metric", "20"])
     g2.exec(["ip", "route", "add", f"{VM}/32", "via", "172.20.0.20"])
     # G1's host starts with forwarding off (phase 1) and is switched on
     # before phase 2; G2 forwards throughout.
@@ -331,6 +335,12 @@ def p04_host_group(lab):
     # (what is advertised follows the setting at start), so G1 restarts; it
     # then advertises as gateway again and G2 stands down.
     g1.sysctl("net.ipv4.ip_forward", 1)
+    # G1 forwards again: restore the VM's original preference (G1 first,
+    # G2 second) for phase 2, phase 3 and the crash failover.
+    vm.exec(["ip", "route", "del", "10.144.1.0/24", "via", "172.20.0.17", "metric", "10"])
+    vm.exec(["ip", "route", "del", "10.144.1.0/24", "via", "172.20.0.1", "metric", "20"])
+    vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.1", "metric", "10"])
+    vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.17", "metric", "20"])
     n1.stop()
     n1.start()
     n1.wait_status(lambda s: GROUP in s.get("advertising", []), REACH, f"G1 advertising {GROUP}")
