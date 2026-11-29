@@ -28,6 +28,9 @@ on:
       - .github/scripts/openwrt-i18n.py
       - .github/workflows/openwrt.yml
   workflow_dispatch:
+  # The release workflow runs these checks before it packages (a release
+  # is only made from packages that passed the installation tests).
+  workflow_call:
 
 permissions:
   contents: read
@@ -81,6 +84,7 @@ jobs:
             shellcheck --shell=sh --exclude=SC3043 "${script}"
           done
           shellcheck --shell=bash .github/scripts/package-openwrt.sh
+          python3 -m py_compile "${root}/tests/test-panel.py"
 
       - name: JSON files
         shell: bash
@@ -315,7 +319,8 @@ jobs:
   install:
     name: Install on OpenWrt ${{ matrix.release }} (${{ matrix.arch }}, ${{ matrix.format }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The emulated ARM jobs are several times slower than the native ones.
+    timeout-minutes: 45
     needs: package
     strategy:
       fail-fast: false
@@ -349,6 +354,42 @@ jobs:
           cat "/proc/sys/fs/binfmt_misc/${EMULATOR}"
           grep -q '^flags:.*F' "/proc/sys/fs/binfmt_misc/${EMULATOR}"
 
+      # The test panel the real program talks to (tests/test-panel.py): a
+      # throwaway certificate authority and a server certificate for
+      # 127.0.0.1, made here so that nothing secret or long-lived exists.
+      # The keys stay on the runner; the container gets the authority's
+      # certificate (read-only) and the request log directory.
+      - name: Start the test panel
+        shell: bash
+        run: |
+          set -euo pipefail
+          tls="${RUNNER_TEMP}/panel-tls"
+          mkdir -p "${tls}" "${RUNNER_TEMP}/panel"
+          cd "${tls}"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout ca.key -out ca.pem -days 2 -subj "/CN=test panel authority" \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign"
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout server.key -out server.csr -subj "/CN=127.0.0.1"
+          printf '%s\n' "subjectAltName=IP:127.0.0.1" "basicConstraints=critical,CA:FALSE" \
+            "keyUsage=critical,digitalSignature" "extendedKeyUsage=serverAuth" > server.ext
+          openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+            -out server.pem -days 2 -extfile server.ext
+          nohup python3 "${GITHUB_WORKSPACE}/apps/mesh-node/openwrt/tests/test-panel.py" \
+            --port 8443 --cert server.pem --key server.key \
+            --log "${RUNNER_TEMP}/panel/requests.log" > "${RUNNER_TEMP}/panel.out" 2>&1 &
+          echo "$!" > "${RUNNER_TEMP}/panel.pid"
+          tries=0
+          until curl --noproxy '*' -s -o /dev/null --cacert ca.pem https://127.0.0.1:8443/; do
+            tries=$((tries + 1))
+            if [ "${tries}" -ge 20 ]; then
+              cat "${RUNNER_TEMP}/panel.out"
+              echo "::error::the test panel did not start"
+              exit 1
+            fi
+            sleep 1
+          done
+
       - name: Install and test in the OpenWrt root file system
         shell: bash
         env:
@@ -357,7 +398,24 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          docker run --rm \
+          # The host network lets the container reach the panel at 127.0.0.1.
+          docker run --rm --network host \
             -v "${PWD}/dist/openwrt:/pkgs:ro" \
             -v "${PWD}/apps/mesh-node/openwrt/tests:/tests:ro" \
+            -v "${RUNNER_TEMP}/panel-tls/ca.pem:/panel-ca.pem:ro" \
+            -v "${RUNNER_TEMP}/panel:/panel" \
+            -e PANEL_URL=https://127.0.0.1:8443 \
+            -e PANEL_CA=/panel-ca.pem \
+            -e PANEL_LOG=/panel/requests.log \
             "${IMAGE}" /bin/sh /tests/container-test.sh /pkgs "${FORMAT}" "${ARCH}"
+
+      - name: Test panel log
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          # The panel's own output and what it recorded, then stop it.
+          cat "${RUNNER_TEMP}/panel.out" 2> /dev/null || true
+          cat "${RUNNER_TEMP}/panel/requests.log" 2> /dev/null || true
+          if [ -s "${RUNNER_TEMP}/panel.pid" ]; then
+            kill "$(cat "${RUNNER_TEMP}/panel.pid")" 2> /dev/null || true
+          fi

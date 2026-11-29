@@ -4,9 +4,14 @@
 # package scripts, procd service definition, the procd wrapper's exit-code
 # handling, the firewall rules through fw4, the rpcd backend through a real
 # ubusd and rpcd, translations through the web interface's own catalog
-# loader, reinstall, upgrade and removal.
+# loader, reinstall, upgrade and removal, and the real program's enrolment,
+# reports, status and subnet request against a test panel.
 #
 #   container-test.sh PKG_DIR FORMAT ARCH
+#
+# The test panel (test-panel.py) runs outside the container; PANEL_URL,
+# PANEL_CA (its certificate authority) and PANEL_LOG (its request log) say
+# where.
 #
 # FORMAT is ipk (opkg) or apk. PKG_DIR holds the packages, i18n-check.uc
 # (generated from the catalog by the workflow) and upgrade/ (the same
@@ -403,7 +408,134 @@ call enroll '{"control":"https://127.0.0.1:1","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = unreachable ] || fail "real build: closed port is unreachable"
 [ -f /etc/anixops-mesh/device.json ] || fail "real build: device.json kept for a retry"
 rm -f /etc/anixops-mesh/device.json
+end
 
+# The program itself, not the stand-in, against a test panel
+# (tests/test-panel.py, started by the workflow): enrolment, configuration,
+# reports, the status socket and a subnet request. The panel's address and
+# certificate authority come from the workflow.
+step "Real program against a test panel"
+[ -n "${PANEL_URL:-}" ] && [ -n "${PANEL_CA:-}" ] && [ -n "${PANEL_LOG:-}" ] ||
+	fail "PANEL_URL, PANEL_CA and PANEL_LOG must be set"
+program=/usr/bin/anixops-mesh
+state=/etc/anixops-mesh
+# A program without these commands cannot be installed as a device.
+capabilities="$("${program}" capabilities)"
+for command in enroll device device-status subnet-request; do
+	echo "${capabilities}" | grep -q "\"${command}\"" || fail "real build: capabilities lack ${command}"
+done
+: > "${PANEL_LOG}"
+# The earlier steps left a token behind; this one starts from nothing and
+# puts it back at the end.
+rm -rf "${state}"
+mkdir "${state}"
+chmod 0700 "${state}"
+credential="$(mktemp)"
+
+# A credential the panel does not know: exit 8, no token.
+printf 'mse_wrong\n' > "${credential}"
+code=0
+"${program}" enroll --control "${PANEL_URL}" --token-file "${credential}" --state-dir "${state}" \
+	--ca-file "${PANEL_CA}" > /tmp/enroll.json 2> /tmp/enroll.err || code=$?
+cat /tmp/enroll.err
+[ "${code}" = 8 ] || fail "enroll with an unknown credential must exit 8 (got ${code})"
+[ ! -e "${state}/token" ] || fail "a refused enrolment must not save a token"
+
+printf 'mse_real-test\n' > "${credential}"
+code=0
+"${program}" enroll --control "${PANEL_URL}" --token-file "${credential}" --state-dir "${state}" \
+	--ca-file "${PANEL_CA}" > /tmp/enroll.json 2> /tmp/enroll.err || code=$?
+cat /tmp/enroll.json /tmp/enroll.err
+[ "${code}" = 0 ] || fail "enroll must exit 0 (got ${code})"
+[ "$(json /tmp/enroll.json '@.ok')" = true ] || fail "enroll result"
+[ "$(json /tmp/enroll.json '@.device_id')" = 7 ] || fail "enroll device id"
+for file in device.json token config.json; do
+	[ -f "${state}/${file}" ] || fail "enroll did not write ${file}"
+done
+for file in device.json token config.json; do
+	# shellcheck disable=SC2012 # BusyBox find has no -printf
+	[ "$(ls -l "${state}/${file}" | cut -c1-10)" = -rw------- ] || fail "${file} must be 0600"
+done
+[ "$(cat "${state}/token")" = msd_real-test-token ] || fail "device token saved"
+[ "$(json "${state}/device.json" '@.device_id')" = 7 ] || fail "device.json device id"
+if grep -q 'mse_real-test' "${state}/device.json" /tmp/enroll.json /tmp/enroll.err; then
+	fail "the credential must not be kept or printed"
+fi
+grep -qF '"path":"/api/v5/mesh/device/enroll","status":201' "${PANEL_LOG}" || fail "panel saw no successful enrolment"
+
+# The service, run directly: the first configuration read comes at once and
+# the first report after 10 seconds (slower under emulation).
+"${program}" device --state-dir "${state}" > /tmp/device.out 2> /tmp/device.err &
+device=$!
+tries=0
+until grep -qF '"path":"/api/v5/mesh/device/report","status":204' "${PANEL_LOG}"; do
+	kill -0 "${device}" 2> /dev/null || { cat /tmp/device.err; fail "device stopped by itself"; }
+	tries=$((tries + 1))
+	[ "${tries}" -lt 90 ] || { cat /tmp/device.err; fail "the panel got no report within 90 s"; }
+	sleep 1
+done
+grep 'device/config?features=' "${PANEL_LOG}" | grep -qF '"status":200' || fail "panel saw no configuration read"
+grep -F 'device/report' "${PANEL_LOG}" | grep -qF '"instance_id":"' || fail "report without an instance id"
+tries=0
+until "${program}" device-status --state-dir "${state}" > /tmp/status.json 2> /dev/null &&
+	[ -n "$(json /tmp/status.json '@.device.last_report')" ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 30 ] || fail "device-status never showed a report"
+	sleep 1
+done
+cat /tmp/status.json
+[ "$(json /tmp/status.json '@.ok')" = true ] || fail "device-status ok"
+[ "$(json /tmp/status.json '@.device.device_id')" = 7 ] || fail "device-status device id"
+[ "$(json /tmp/status.json '@.device.control')" = "${PANEL_URL}" ] || fail "device-status control"
+[ "$(json /tmp/status.json '@.device.control_state')" = ok ] || fail "device-status control state"
+
+# A request is recorded by the panel and answered with 202 (exit 0); one the
+# panel refuses (400 invalid_request) is exit 10 with the panel's code.
+code=0
+"${program}" subnet-request --state-dir "${state}" --cidr 192.168.1.0/24 > /tmp/subnet.json 2> /tmp/subnet.err || code=$?
+cat /tmp/subnet.json /tmp/subnet.err
+[ "${code}" = 0 ] || fail "subnet-request must exit 0 (got ${code})"
+[ "$(json /tmp/subnet.json '@.ok')" = true ] || fail "subnet-request result"
+grep 'device/subnet-request' "${PANEL_LOG}" | grep -qF '"status":202,"body":{"cidrs":["192.168.1.0/24"]}' ||
+	fail "panel did not record the subnet request"
+code=0
+"${program}" subnet-request --state-dir "${state}" --cidr 10.99.0.0/16 > /tmp/subnet.json 2> /tmp/subnet.err || code=$?
+cat /tmp/subnet.err
+[ "${code}" = 10 ] || fail "a refused subnet request must exit 10 (got ${code})"
+grep -q 'invalid_request' /tmp/subnet.err || fail "refusal code missing from the error"
+if grep -v 'device/enroll' "${PANEL_LOG}" | grep -qF '"status":401'; then
+	fail "the device token was refused by the panel"
+fi
+kill -0 "${device}" 2> /dev/null || fail "device stopped while running"
+
+# SIGTERM: stops its networks, removes the status socket and exits 0.
+kill -TERM "${device}"
+tries=0
+while kill -0 "${device}" 2> /dev/null; do
+	tries=$((tries + 1))
+	if [ "${tries}" -ge 30 ]; then
+		kill -KILL "${device}"
+		fail "device did not stop within 30 s of SIGTERM"
+	fi
+	sleep 1
+done
+code=0
+wait "${device}" || code=$?
+[ "${code}" = 0 ] || fail "device must exit 0 after SIGTERM (got ${code})"
+[ ! -e "${state}/status.sock" ] || fail "status socket left behind"
+code=0
+"${program}" device-status --state-dir "${state}" > /dev/null 2>&1 || code=$?
+[ "${code}" = 1 ] || fail "device-status without a service must exit 1 (got ${code})"
+
+# Back to what the following steps expect: a token and nothing else.
+rm -rf "${state}" "${credential}" /tmp/enroll.json /tmp/enroll.err /tmp/device.out /tmp/device.err \
+	/tmp/status.json /tmp/subnet.json /tmp/subnet.err
+mkdir "${state}"
+chmod 0700 "${state}"
+echo msd_test > "${state}/token"
+end
+
+step "rpcd backend with a stand-in program"
 stub_install
 call status
 [ "$(json /tmp/reply.json '@.service.result')" = ok ] || fail "status through device-status"
