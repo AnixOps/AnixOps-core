@@ -1237,7 +1237,7 @@ impl MeshControl for ManagedMesh {
         // group ranges this node is a gateway of together: refused as a
         // whole, before anything starts or changes.
         for (index, network) in networks.iter_mut().enumerate() {
-            network.settings.instance_id = Some(self.instance_id.clone());
+            network.settings.instance_id = Some(self.instance_id().to_owned());
             if let Err(message) = network.settings.check_advertised_total() {
                 let tag = network.tag.clone();
                 return Box::pin(async move {
