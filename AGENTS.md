@@ -17,5 +17,6 @@
 - 已指定当前切片或优先级时不得再次要求范围决策；只有真实权限、安全、许可、用户改动冲突或无法从仓库规范推导的互斥选择才允许暂停。
 - 每个功能切片应以实现、入口、关键合同测试、错误/脱敏处理和必要文档组成一个可独立回滚的纵向提交，避免机械拆分微提交。
 - 推送后只做非阻塞 CI 查询；运行中的 CI 只记录 run ID/URL，不等待或循环轮询，明确失败时才根据失败日志优先修复。
+- 用户可见的改动（`crates/`、`apps/`、`third_party/` 下的代码）在 `changelog.d/` 新增一个片段文件 `<PR 编号>.<category>.md`，不得直接编辑 `CHANGELOG.md` 的 Unreleased 小节；格式、检查与发布时编译见 [changelog.d/README.md](changelog.d/README.md)。
 
 开始任何任务前，请先阅读 [AGENT.md](AGENT.md) 和 [docs/ci-cd-policy.md](docs/ci-cd-policy.md)。

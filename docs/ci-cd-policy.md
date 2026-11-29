@@ -195,6 +195,7 @@ Action 固定：所有工作流、可复用工作流和复合 Action 引用的�
   placeholder release 必须从 `main` 或与版本同一 `MAJOR.MINOR` 的维护分支 `release/MAJOR.MINOR` 发起，tag release 版本必须与 tag 名一致；
   “Release version preconditions” 要求 `Cargo.toml` 的 workspace 版本等于发布版本、`CHANGELOG.md` 有该版本小节
   （`.github/scripts/release-version-check.sh`，自测在 `policy-fast` 中运行）。
+- 更新日志片段：PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节；代码改动的 PR 必须新增 `changelog.d/` 片段，`policy-fast` 的 “Changelog fragments” 步骤检查（基线含 `release/X.Y`），片段编译在发布准备 PR 中完成，见 [changelog.d/README.md](../changelog.d/README.md) 与 `docs/release-strategy.md`。
 - CI 对 `main` 与 `release/MAJOR.MINOR` 的 push 都运行；`release-ci-gate` 使用 `actions: read` 读取 `main` 或该维护分支上同 commit 的成功 CI，校验 `CI summary` job，并输出 CI
   run/source 字段及 release CI gate activation/execution/API implementation 字段。
 
