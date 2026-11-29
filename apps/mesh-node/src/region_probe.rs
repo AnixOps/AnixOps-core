@@ -603,10 +603,15 @@ mod tests {
             }],
             rejected: 0,
         };
-        let result = round::measure(&directory).await;
+        // The responder listens on loopback, which a production round skips.
+        let result =
+            round::measure_accepting(&directory, |address| address.ip().is_loopback()).await;
         assert!(result.regions.contains_key("eu"), "{result:?}");
         let counters = runtime.status().unwrap().responder.unwrap().counters;
         assert_eq!(counters.answered, 10);
+        let production = round::measure(&directory).await;
+        assert_eq!(production.skipped, 1);
+        assert!(production.regions.is_empty());
 
         runtime.set(None);
         assert!(runtime.status().is_none());
