@@ -46,7 +46,8 @@ use std::time::{Duration, Instant};
 
 use mesh_bridge::apply::{ALERT_APPLY_FAILED, ALERT_IPV6_FORWARDING_OFF};
 use mesh_bridge::{
-    ApplyError as BridgeApplyError, Bridge, Forwarding, Host as BridgeHost, HostLock, SystemHost,
+    ApplyError as BridgeApplyError, Bridge, FlowLists, Forwarding, Host as BridgeHost, HostLock,
+    SystemHost,
 };
 use outbound_mesh::bridge::ExternalBridge;
 use outbound_mesh::config::{encode_key, CustomPath, HostGroup, PathTarget};
@@ -220,9 +221,109 @@ struct Bridging {
     lock: Option<HostLock>,
     /// Another process holds the host's bridge lock.
     lock_held: bool,
+    /// The start-up cleanup under the mark failed; the error. Bridge rules
+    /// may be left, so the mark stays (`external_bridge_cleanup_failed`).
+    cleanup_failed: Option<String>,
     /// [`mesh_bridge::lock::ACTIVE_MARK_PATH`] (another path in tests);
     /// `None`: never written.
     mark: Option<PathBuf>,
+}
+
+/// How often the host lock is tried at start-up, and how long apart: a
+/// node program with bridges off holds it only for its start-up cleanup,
+/// so a second program starting at the same moment waits that long rather
+/// than run its whole life without the lock (recheck of #395, R1).
+const LOCK_ATTEMPTS: u32 = 10;
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Largest active mark read back: it holds the lists of tracked
+/// connections still to be deleted.
+const MAX_MARK_BYTES: u64 = 4 << 20;
+
+/// The active mark's content: empty, or the tracked connections a cleanup
+/// could not delete yet (recheck of #395, L3).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkContent {
+    pending: Vec<PendingLists>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingLists {
+    sources: Vec<String>,
+    destinations: Vec<String>,
+}
+
+/// Opens the mark without following a link, as [`Bridging::mark_active`]
+/// writes it.
+fn open_mark(mark: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(mark)
+}
+
+/// The tracked connections the mark lists; none for an empty mark.
+fn read_pending(mark: &Path) -> io::Result<Vec<FlowLists>> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    open_mark(mark, std::fs::OpenOptions::new().read(true))?
+        .take(MAX_MARK_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_MARK_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the mark is too long",
+        ));
+    }
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let content: MarkContent = serde_json::from_str(&text)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let parse = |texts: &[String]| -> io::Result<Vec<IpNet>> {
+        texts
+            .iter()
+            .map(|text| {
+                IpNet::parse(text).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("not a network: {text}"))
+                })
+            })
+            .collect()
+    };
+    content
+        .pending
+        .iter()
+        .map(|lists| Ok((parse(&lists.sources)?, parse(&lists.destinations)?)))
+        .collect()
+}
+
+/// Replaces the mark's content with `pending`; the mark stays.
+fn write_pending(mark: &Path, pending: &[FlowLists]) -> io::Result<()> {
+    use std::io::Write as _;
+    let texts = |nets: &[IpNet]| -> Vec<String> { nets.iter().map(ToString::to_string).collect() };
+    let content = MarkContent {
+        pending: pending
+            .iter()
+            .map(|(sources, destinations)| PendingLists {
+                sources: texts(sources),
+                destinations: texts(destinations),
+            })
+            .collect(),
+    };
+    let text = serde_json::to_vec(&content).map_err(io::Error::other)?;
+    let mut file = open_mark(
+        mark,
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true),
+    )?;
+    file.write_all(&text)?;
+    file.sync_all()
 }
 
 impl Bridging {
@@ -238,6 +339,7 @@ impl Bridging {
             host,
             lock: None,
             lock_held: false,
+            cleanup_failed: None,
             mark: None,
         }
     }
@@ -257,6 +359,10 @@ impl Bridging {
     /// capability nor deletes the first one's tables; then the cleanup, when
     /// the mark is there; then the nftables probe.
     ///
+    /// The lock is tried [`LOCK_ATTEMPTS`] times, [`LOCK_RETRY`] apart. A
+    /// failed cleanup raises `external_bridge_cleanup_failed` and keeps the
+    /// mark, with the tracked connections still to be deleted in it.
+    ///
     /// The switch decides only the probe and `mesh_external_bridge`: the
     /// same lock also guards the Linux subnet router's tables (#379), which
     /// take it on their own terms.
@@ -267,7 +373,19 @@ impl Bridging {
         if !enabled && !left {
             return bridging;
         }
-        let lock = match HostLock::acquire_at(lock_path) {
+        let mut attempt = 1;
+        let acquired = loop {
+            match HostLock::acquire_at(lock_path) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && attempt < LOCK_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(LOCK_RETRY);
+                }
+                result => break result,
+            }
+        };
+        let lock = match acquired {
             Ok(lock) => lock,
             Err(error) => {
                 bridging.lock_held = error.kind() == io::ErrorKind::WouldBlock;
@@ -285,6 +403,7 @@ impl Bridging {
         if left {
             if let Err(error) = bridging.cleanup() {
                 eprintln!("mesh: external bridge unavailable: start-up cleanup: {error}");
+                bridging.cleanup_failed = Some(error.to_string());
                 return bridging;
             }
         }
@@ -303,26 +422,60 @@ impl Bridging {
         self.lock.is_some()
     }
 
-    /// Writes the mark before a bridge is installed.
+    /// Writes the mark before a bridge is installed; what it holds stays.
     fn mark_active(&self) -> io::Result<()> {
         let Some(mark) = &self.mark else {
             return Ok(());
         };
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        options.open(mark).and_then(|file| file.sync_all())
+        open_mark(
+            mark,
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false),
+        )
+        .and_then(|file| file.sync_all())
     }
 
-    /// Removes every bridge table on the host, then the mark.
+    /// Removes every bridge table on the host and the tracked connections
+    /// the mark lists, then the mark. When something is left, the mark
+    /// stays, with the connections still to be deleted written into it.
+    /// An unreadable mark does not keep the tables: they go, and the mark
+    /// stays with the error, since its connections are not known.
     fn cleanup(&self) -> io::Result<()> {
-        let count = mesh_bridge::cleanup_all(self.host.as_ref())?;
+        let (pending, unreadable) = match &self.mark {
+            Some(mark) => match read_pending(mark) {
+                Ok(pending) => (pending, None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
+                Err(error) => (Vec::new(), Some(error)),
+            },
+            None => (Vec::new(), None),
+        };
+        let count = match mesh_bridge::cleanup_marked(self.host.as_ref(), &pending) {
+            Ok(count) => count,
+            Err(failure) => {
+                if let Some(mark) = self.mark.as_ref().filter(|_| unreadable.is_none()) {
+                    if let Err(error) = write_pending(mark, &failure.pending) {
+                        return Err(io::Error::new(
+                            failure.error.kind(),
+                            format!(
+                                "{}; and the mark could not keep the rest: {error}",
+                                failure.error
+                            ),
+                        ));
+                    }
+                }
+                return Err(failure.error);
+            }
+        };
         if count > 0 {
             eprintln!("mesh: removed {count} bridge table(s)");
+        }
+        if let Some(error) = unreadable {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("bridge tables removed, but the active mark could not be read: {error}"),
+            ));
         }
         if let Some(mark) = &self.mark {
             match std::fs::remove_file(mark) {
@@ -875,6 +1028,8 @@ impl Inner {
         if !self.bridging.available() {
             return Err(if self.bridging.lock_held {
                 "external_bridge_lock_held".to_owned()
+            } else if self.bridging.cleanup_failed.is_some() {
+                "external_bridge_cleanup_failed".to_owned()
             } else {
                 "external_bridge_unsupported".to_owned()
             });
@@ -904,6 +1059,11 @@ impl Inner {
 
     fn describe(&self, networks: &[Instance]) -> ManagedStatus {
         let lock_held = self.bridging.lock_held;
+        let cleanup_failed = self
+            .bridging
+            .cleanup_failed
+            .as_deref()
+            .map(cleanup_failed_alert);
         ManagedStatus {
             instance_id: self.instance_id.clone(),
             networks: networks
@@ -914,6 +1074,11 @@ impl Inner {
                         // Unknown here: another process may bridge for it.
                         status.external_bridge = None;
                         status.alerts.push(lock_held_alert());
+                    }
+                    if let Some(alert) = &cleanup_failed {
+                        // Unknown too: left rules may still bridge.
+                        status.external_bridge = None;
+                        status.alerts.push(alert.clone());
                     }
                     status
                 })
@@ -929,17 +1094,26 @@ impl Inner {
                 })
                 .collect(),
             backbone: lock(&self.backbone).as_ref().map(BorderInstance::status),
-            alerts: if lock_held {
-                vec![lock_held_alert()]
-            } else {
-                Vec::new()
-            },
+            alerts: lock_held
+                .then(lock_held_alert)
+                .into_iter()
+                .chain(cleanup_failed)
+                .collect(),
             region_probe: if self.regions_enabled.load(Ordering::SeqCst) {
                 lock(&self.region).status()
             } else {
                 None
             },
         }
+    }
+}
+
+fn cleanup_failed_alert(error: &str) -> Alert {
+    Alert {
+        code: AlertCode::ExternalBridgeCleanupFailed,
+        address: None,
+        peer: String::new(),
+        detail: error.to_owned(),
     }
 }
 
@@ -1935,6 +2109,148 @@ mod tests {
         drop(mesh);
         assert_eq!(host.calls(), 0);
         drop(other);
+        remove_beside(&dir);
+    }
+
+    /// A host with one left bridge table (until it is deleted) whose
+    /// tracked connections may fail to go.
+    #[derive(Default)]
+    struct LeftTableHost {
+        deleted: std::sync::atomic::AtomicBool,
+        fail_conntrack: std::sync::atomic::AtomicBool,
+        conntrack_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BridgeHost for LeftTableHost {
+        fn nft(&self, args: &[&str], stdin: Option<&str>) -> io::Result<String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if args == ["-j", "list", "tables"] {
+                return Ok(if self.deleted.load(SeqCst) {
+                    r#"{"nftables": []}"#.to_owned()
+                } else {
+                    r#"{"nftables": [{"table": {"family": "inet", "name": "anixops_bridge_6130", "handle": 1}}]}"#.to_owned()
+                });
+            }
+            if args == ["-j", "list", "table", "inet", "anixops_bridge_6130"] {
+                return Ok(r#"{"nftables": [{"set": {"name": "allow_v4", "elem": ["10.150.0.2"]}}, {"set": {"name": "routes_v4", "elem": ["100.64.0.5"]}}]}"#.to_owned());
+            }
+            if stdin.is_some_and(|script| script.contains("delete table inet anixops_bridge_6130"))
+            {
+                self.deleted.store(true, SeqCst);
+            }
+            Ok(String::new())
+        }
+        fn read_sysctl(&self, _path: &str) -> io::Result<String> {
+            Ok("0".to_owned())
+        }
+        fn write_sysctl(&self, _path: &str, _value: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn conntrack_flows(&self) -> io::Result<Vec<mesh_bridge::conntrack::Flow>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.conntrack_reads.fetch_add(1, SeqCst);
+            if self.fail_conntrack.load(SeqCst) {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok(Vec::new())
+        }
+        fn conntrack_delete(&self, _flows: &[&mesh_bridge::conntrack::Flow]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn open_left(dir: &Path, host: &Arc<LeftTableHost>) -> ManagedMesh {
+        let host: Arc<dyn BridgeHost> = host.clone();
+        let lock_path = dir.with_extension("lock");
+        let mark = mark_of(dir);
+        ManagedMesh::open_with(dir, move |_| {
+            Bridging::start(false, host, lock_path.to_str().unwrap(), &mark)
+        })
+        .expect("open")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_cleanup_is_an_alert_and_the_mark_keeps_what_is_left() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = temp_dir("bridge-cleanup-failed");
+        remove_beside(&dir);
+        std::fs::write(mark_of(&dir), "").unwrap();
+        let host = Arc::new(LeftTableHost::default());
+        host.fail_conntrack.store(true, SeqCst);
+        let mesh = open_left(&dir, &host);
+        // The table went; its connections did not, so the mark stays and
+        // lists them.
+        assert!(host.deleted.load(SeqCst));
+        assert!(mark_of(&dir).exists());
+        assert_eq!(
+            read_pending(&mark_of(&dir)).unwrap(),
+            vec![(
+                vec![IpNet::parse("10.150.0.2/32").unwrap()],
+                vec![IpNet::parse("100.64.0.5/32").unwrap()],
+            )]
+        );
+        let status = mesh.status();
+        assert_eq!(status.alerts.len(), 1);
+        assert_eq!(
+            status.alerts[0].code,
+            AlertCode::ExternalBridgeCleanupFailed
+        );
+        assert!(status.alerts[0].detail.starts_with("conntrack:"));
+        assert_eq!(mesh.features(), FEATURES);
+        drop(mesh);
+
+        // The next start deletes them although no table is left, then
+        // removes the mark.
+        host.fail_conntrack.store(false, SeqCst);
+        let reads = host.conntrack_reads.load(SeqCst);
+        let mesh = open_left(&dir, &host);
+        assert_eq!(host.conntrack_reads.load(SeqCst), reads + 1);
+        assert!(!mark_of(&dir).exists());
+        assert!(mesh.status().alerts.is_empty());
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_mark_still_clears_the_tables_and_stays() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = temp_dir("bridge-mark-garbled");
+        remove_beside(&dir);
+        std::fs::write(mark_of(&dir), "not the mark").unwrap();
+        let host = Arc::new(LeftTableHost::default());
+        let mesh = open_left(&dir, &host);
+        assert!(host.deleted.load(SeqCst));
+        assert_eq!(std::fs::read(mark_of(&dir)).unwrap(), b"not the mark");
+        let status = mesh.status();
+        assert_eq!(
+            status.alerts[0].code,
+            AlertCode::ExternalBridgeCleanupFailed
+        );
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_held_for_a_moment_is_waited_for() {
+        let dir = temp_dir("bridge-wait");
+        remove_beside(&dir);
+        std::fs::write(mark_of(&dir), "").unwrap();
+        let lock_path = dir.with_extension("lock");
+        let other = HostLock::acquire_at(lock_path.to_str().unwrap()).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(LOCK_RETRY * 2);
+            drop(other);
+        });
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, false, &host);
+        release.join().unwrap();
+        assert_eq!(host.calls(), 1);
+        assert!(!mark_of(&dir).exists());
+        assert!(mesh.status().alerts.is_empty());
+        drop(mesh);
         remove_beside(&dir);
     }
 

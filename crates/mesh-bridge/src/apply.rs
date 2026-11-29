@@ -463,6 +463,20 @@ pub fn probe(host: &dyn Host) -> io::Result<()> {
         .map(|_| ())
 }
 
+/// The source and destination lists of a removed bridge table: its tracked
+/// connections that went through it are still to be deleted.
+pub type FlowLists = (Vec<IpNet>, Vec<IpNet>);
+
+/// A [`cleanup_marked`] that did not finish.
+#[derive(Debug)]
+pub struct CleanupError {
+    pub error: io::Error,
+    /// The tracked connections still to be deleted: what was handed in,
+    /// plus the lists of the tables this call removed. The caller keeps
+    /// them for the next attempt (recheck of #395, L3).
+    pub pending: Vec<FlowLists>,
+}
+
 /// Removes every bridge table this program may have left on the host
 /// (spec §15.12 item 9): at start-up, before anything is installed again,
 /// to clear what a crashed run left; and at exit, after the bridges are
@@ -474,42 +488,85 @@ pub fn probe(host: &dyn Host) -> io::Result<()> {
 /// does not change forwarding, because it cannot tell whether the host had
 /// it on before (see `docs/architecture/mesh-bridge.md`).
 pub fn cleanup_all(host: &dyn Host) -> io::Result<usize> {
+    cleanup(host, &[], true).map_err(|failure| failure.error)
+}
+
+/// [`cleanup_all`] for the host-wide active mark: done only when nothing
+/// may be left. A host without `nft` is an error here, since tables may
+/// still be in the kernel (recheck of #395, L2); `pending` are the tracked
+/// connections an earlier attempt could not delete, deleted with those of
+/// the tables removed now. On failure the connections still to be deleted
+/// come back in [`CleanupError::pending`].
+pub fn cleanup_marked(host: &dyn Host, pending: &[FlowLists]) -> Result<usize, CleanupError> {
+    cleanup(host, pending, false)
+}
+
+fn cleanup(
+    host: &dyn Host,
+    pending: &[FlowLists],
+    no_nft_is_clean: bool,
+) -> Result<usize, CleanupError> {
+    let failed = |error: io::Error, pending: Vec<FlowLists>| CleanupError { error, pending };
     let json = match host.nft(&["-j", "list", "tables"], None) {
         Ok(json) => json,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && no_nft_is_clean => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(failed(
+                io::Error::new(
+                    error.kind(),
+                    format!("nft not found, bridge tables may be left: {error}"),
+                ),
+                pending.to_vec(),
+            ))
+        }
+        Err(error) => return Err(failed(error, pending.to_vec())),
     };
-    let tables = parse_tables(&json)?;
+    let tables = parse_tables(&json).map_err(|error| failed(error, pending.to_vec()))?;
     let refs = tables.iter().map(|(f, n)| (f.as_str(), n.as_str()));
-    let Some(script) = ruleset::render_cleanup(refs) else {
-        return Ok(0);
-    };
+    let script = ruleset::render_cleanup(refs);
+    let mut lists: Vec<FlowLists> = pending.to_vec();
     // The lists of each table, read before it goes, say which tracked
     // connections were set up through it (recheck #356 X3). A table whose
     // lists cannot be read still goes; the error is reported afterwards
     // rather than guessing a wider set of connections to cut.
-    let mut pairs = Vec::new();
     let mut unread = None;
-    for line in script.lines() {
-        let name = line.trim_start_matches("delete table inet ");
-        match host
-            .nft(&["-j", "list", "table", "inet", name], None)
-            .and_then(|json| table_lists(&json))
-        {
-            Ok(lists) => pairs.push(lists),
-            Err(error) => unread = Some(error),
+    let mut count = 0;
+    if let Some(script) = &script {
+        for line in script.lines() {
+            let name = line.trim_start_matches("delete table inet ");
+            match host
+                .nft(&["-j", "list", "table", "inet", name], None)
+                .and_then(|json| table_lists(&json))
+            {
+                Ok(table) => {
+                    if !lists.contains(&table) {
+                        lists.push(table);
+                    }
+                }
+                Err(error) => unread = Some(error),
+            }
         }
+        count = script.lines().count();
+        // The tables are still there when this fails: their lists are
+        // read again next time.
+        host.nft(&["-f", "-"], Some(script))
+            .map_err(|error| failed(error, pending.to_vec()))?;
     }
-    let count = script.lines().count();
-    host.nft(&["-f", "-"], Some(&script))?;
-    flush(host, &pairs)
-        .map_err(|error| io::Error::new(error.kind(), format!("conntrack: {error}")))?;
+    flush(host, &lists).map_err(|error| {
+        failed(
+            io::Error::new(error.kind(), format!("conntrack: {error}")),
+            lists.clone(),
+        )
+    })?;
     if let Some(error) = unread {
-        return Err(io::Error::new(
-            error.kind(),
-            format!(
-                "rules removed, but their lists could not be read to clear tracked connections: {error}"
+        return Err(failed(
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "rules removed, but their lists could not be read to clear tracked connections: {error}"
+                ),
             ),
+            Vec::new(),
         ));
     }
     Ok(count)
@@ -987,6 +1044,77 @@ mod tests {
         ]);
         assert_eq!(cleanup_all(host.as_ref()).unwrap(), 1);
         assert_eq!(flows(&host), [pair("10.150.0.4", "100.64.0.5")]);
+    }
+
+    #[test]
+    fn a_marked_cleanup_keeps_what_it_could_not_finish() {
+        let (host, forwarding) = setup("1", "1");
+        let mut crashed = Bridge::new(host.clone(), forwarding, "anixmesh-0").unwrap();
+        crashed
+            .apply(
+                &checked(&["100.64.0.5"], &["10.150.0.2/32"]),
+                &subnet(),
+                &[],
+            )
+            .unwrap();
+        std::mem::forget(crashed);
+        host.flows
+            .lock()
+            .unwrap()
+            .push(flow("10.150.0.2", "100.64.0.5"));
+
+        // The table goes, its connections cannot be cut: they come back.
+        *host.fail_conntrack.lock().unwrap() = true;
+        let failure = cleanup_marked(host.as_ref(), &[]).unwrap_err();
+        assert!(failure.error.to_string().starts_with("conntrack:"));
+        assert!(tables(&host).is_empty());
+        assert_eq!(failure.pending.len(), 1);
+        assert_eq!(flows(&host).len(), 1);
+        // No table left, yet the next attempt with what came back cuts
+        // them (cleanup_all would have found nothing to do).
+        *host.fail_conntrack.lock().unwrap() = false;
+        assert_eq!(cleanup_all(host.as_ref()).unwrap(), 0);
+        assert_eq!(flows(&host).len(), 1);
+        assert_eq!(cleanup_marked(host.as_ref(), &failure.pending).unwrap(), 0);
+        assert!(flows(&host).is_empty());
+
+        // nft failing keeps the handed-in lists too.
+        *host.fail_nft.lock().unwrap() = true;
+        let again = cleanup_marked(host.as_ref(), &failure.pending).unwrap_err();
+        assert_eq!(again.pending, failure.pending);
+    }
+
+    #[test]
+    fn a_marked_cleanup_without_nft_is_not_done() {
+        struct NoNft;
+        impl Host for NoNft {
+            fn nft(&self, _: &[&str], _: Option<&str>) -> io::Result<String> {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "nft is not installed",
+                ))
+            }
+            fn read_sysctl(&self, _: &str) -> io::Result<String> {
+                Ok("0".into())
+            }
+            fn write_sysctl(&self, _: &str, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+            fn conntrack_flows(&self) -> io::Result<Vec<Flow>> {
+                Ok(Vec::new())
+            }
+            fn conntrack_delete(&self, _: &[&Flow]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let lists = vec![(
+            vec![IpNet::parse("10.150.0.2/32").unwrap()],
+            vec![IpNet::parse("100.64.0.5/32").unwrap()],
+        )];
+        let failure = cleanup_marked(&NoNft, &lists).unwrap_err();
+        assert_eq!(failure.error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(failure.pending, lists);
+        assert_eq!(cleanup_all(&NoNft).unwrap(), 0);
     }
 
     #[test]
