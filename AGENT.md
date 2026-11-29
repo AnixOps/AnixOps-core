@@ -12,6 +12,10 @@
 
 禁止用本地测试结果替代 GitHub Actions 结果。
 
+更新日志：
+
+- 用户可见的改动（`crates/`、`apps/`、`third_party/` 下的代码）在 `changelog.d/` 新增一个片段文件 `<PR 编号>.<category>.md`，不得直接编辑 `CHANGELOG.md` 的 Unreleased 小节；格式、检查与发布时编译见 [changelog.d/README.md](changelog.d/README.md)。
+
 本机只负责代码和文档编写；测试、构建、编译、打包和发布验证必须在 GitHub Actions 中运行。
 
 ## 持续执行与停止条件
