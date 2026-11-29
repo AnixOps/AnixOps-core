@@ -1480,7 +1480,10 @@ impl Running {
 /// can land on the port just released (Windows: `os error 10048`). So
 /// candidates come from 20000..=32767, below every platform's default dynamic
 /// range (Linux 32768-60999, Windows and macOS 49152-65535), where no
-/// ephemeral bind or connect ever lands. A process-wide counter walks that
+/// ephemeral bind or connect lands with default settings. On Linux the first
+/// call reads `/proc/sys/net/ipv4/ip_local_port_range` and panics if a runner
+/// has widened it to overlap that range (unreadable: no check; other OSes:
+/// none). A process-wide counter walks that
 /// range, so no two tests in this process get the same port, and its start is
 /// offset by the process id so parallel CI jobs on one host mostly differ.
 /// Each candidate must bind on both TCP and UDP; one that fails (in use, or in
@@ -1490,6 +1493,30 @@ fn free_port() -> u16 {
     const FIRST: u16 = 20000;
     const LAST: u16 = 32767;
     const SPAN: u16 = LAST - FIRST + 1;
+    // The scheme assumes 20000..=32767 is outside the OS dynamic range. On
+    // Linux that range is a sysctl a runner may have widened: check it once
+    // per process and fail loudly instead of colliding at random later.
+    #[cfg(target_os = "linux")]
+    {
+        static CHECKED: std::sync::Once = std::sync::Once::new();
+        CHECKED.call_once(|| {
+            const FILE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+            let Ok(text) = std::fs::read_to_string(FILE) else {
+                return;
+            };
+            let mut numbers = text.split_whitespace().map(str::parse::<u32>);
+            if let (Some(Ok(low)), Some(Ok(high))) = (numbers.next(), numbers.next()) {
+                if low <= LAST as u32 && high >= FIRST as u32 {
+                    panic!(
+                        "{FILE} is {low} {high}, which overlaps the test port range \
+                         {FIRST}..={LAST}: the test ports would collide with ephemeral \
+                         ports. Fix the runner's sysctl (net.ipv4.ip_local_port_range) \
+                         or move the test port range"
+                    );
+                }
+            }
+        });
+    }
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let start = (std::process::id() % 6000) as u16 * 2;
     for _ in 0..SPAN {
