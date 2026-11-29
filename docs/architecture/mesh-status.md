@@ -18,7 +18,7 @@
 | 对象 | 字段 | 自哪个内核版本 |
 |---|---|---|
 | 顶层 | `statusVersion`（固定 1）、`networks`、`network`、`self`、`members`、`subnets`、`refusedAdvertisements`、`tunnel` | 0.3 |
-| 顶层 | `regions`、`links` | 0.4 |
+| 顶层 | `regions`、`links` | 0.4（规划中，内核尚未给出） |
 | `regions[]` | `code`、`name`、`local`、`prefixes`、`borders`、`remoteBorders`、`reachable` | 0.4（规划中，内核尚未给出） |
 | `links[]` | `region`、`borders`、`localBorder`、`remoteBorder`、`latencyMs`、`loss`、`state`、`reason` | 0.4（规划中，内核尚未给出；只在边界节点上非空） |
 | 顶层 | `paths` | 0.5 |
