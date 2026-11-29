@@ -150,6 +150,7 @@ fn network_status(network: &ManagedNetwork) -> ManagedNetworkStatus {
         refused_names: Vec::new(),
         paths: Vec::new(),
         external_bridge: None,
+        host_groups: Vec::new(),
     }
 }
 
