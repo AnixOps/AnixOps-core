@@ -166,7 +166,9 @@
 
 网络状态的 `names` 和 `refusedNames` 在各自为空时省略。`networks[].externalBridge` 有三种形态：状态未知时省略，已知没有桥接时为 `null`，桥接生效时为包含摘要、计数和应用时间的对象。
 
-当前 anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`。该能力名对应规划中的 `external_routes` 配置与外部路由快照字段。能力未声明时，Agent 省略该配置节且不告警，客户端把这些网段显示为 `lan`。
+`external_routes` 配置自内核 0.4 起由组网配置解析接受（嵌入式引擎与节点程序共用），校验见 [`mesh-module.md`](mesh-module.md)。嵌入式引擎的 `mesh_status` 据此给出 `subnets[].kind`、`kind = host_group` 时的 `hostGroup`、`kind = external` 时的 `bridge` 与 `name`，以及 `members[].bridgesExternal`；只改动 `external_routes` 时网络不重建。规则 ③（`summary`）需要成员角色，当前内核尚不能从线上得知，这类网段暂按 `lan` 给出，与缺省时客户端的显示相同。
+
+anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供成员快照，这一节对节点没有用处，Agent 据此不下发。若仍收到，节点照常接受并随设置保存，不重启网络，也不改变路由、通告与访问控制。能力未声明时，Agent 省略该配置节且不告警，客户端把这些网段显示为 `lan`。
 
 安装组网控制器后，`GET /v1/status` 的 `features` 会声明 `mesh`、`mesh_dns`、`mesh_resolver_address` 和 `mesh_native_keys`。以下 anixcore 运维开关缺省均为 `false`。关闭时省略对应能力名，Agent 据实际声明决定下发内容。
 
