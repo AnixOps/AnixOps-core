@@ -46,6 +46,11 @@ rules() {
 			exit 1
 		}
 		ucode "${RULES}" "$1" 9>&-
+		# Not the subshell's last command: the shell would run that one in
+		# place of the subshell (exec), and with the descriptor closed the
+		# lock would go with it.
+		code=$?
+		exit "${code}"
 	) 9> "${LOCK}"
 }
 
@@ -62,6 +67,7 @@ release() {
 		[ "$(cat "${WATCHER}" 2> /dev/null)" = "$$" ] || exit 0
 		ucode "${RULES}" clear 9>&- || exit 1
 		rm -f "${WATCHER}"
+		exit 0
 	) 9> "${LOCK}"
 }
 
