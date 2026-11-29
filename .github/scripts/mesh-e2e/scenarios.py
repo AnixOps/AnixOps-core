@@ -340,12 +340,15 @@ def p04_host_group(lab):
         raise LabError(f"G1 did not warn advertise_withdrawn for {GROUP}: {n1.warnings()}")
     nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
     b.reach(VM, REACH)
-    via_g1 = bytes_during(g1, g1_lan, lambda: b.flood(VM, 20, 1000))
+    answers = []
+    via_g1 = bytes_during(g1, g1_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
     if via_g1 > 5000:
-        raise LabError(f"traffic to the group went through G1, which does not forward ({via_g1} bytes)")
-    via_g2 = bytes_during(g2, g2_lan, lambda: b.flood(VM, 20, 1000))
+        raise LabError(f"traffic to the group went through G1, which does not forward "
+                       f"({via_g1} bytes, {answers[-1]}/20 answers)")
+    via_g2 = bytes_during(g2, g2_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
     if via_g2 < 20 * 1000:
-        raise LabError(f"only {via_g2} bytes reached the group through G2 while G1 does not forward")
+        raise LabError(f"only {via_g2} bytes reached the group through G2 while G1 does not forward "
+                       f"({answers[-1]}/20 answers)")
 
     # Phase 2: forwarding on. A running node only warns `forwarding_changed`
     # (what is advertised follows the setting at start), so G1 restarts; it
@@ -374,9 +377,11 @@ def p04_host_group(lab):
     # after G2 itself stands down; while both advertise B may still pick G2.
     waited = wait_traffic_leaves(g2, g2_lan, lambda: b.flood(VM, 5, 1000), CONVERGE)
     print(f"host group standby route dropped by B: {waited:.1f} s", flush=True)
-    via_g2 = bytes_during(g2, g2_lan, lambda: b.flood(VM, 20, 1000))
+    answers = []
+    via_g2 = bytes_during(g2, g2_lan, lambda: answers.append(b.flood(VM, 20, 1000)))
     if via_g2 > 5000:
-        raise LabError(f"traffic to the group went through the standby gateway ({via_g2} bytes)")
+        raise LabError(f"traffic to the group went through the standby gateway "
+                       f"({via_g2} bytes, {answers[-1]}/20 answers)")
 
     # Phase 3: a member that does not know the group advertises the VM's
     # /32 inside it (a configuration with the group would be refused: a
@@ -399,17 +404,31 @@ def p04_host_group(lab):
                 raise LabError(f"{observer.name} routes {host} advertised inside the group: {routes}")
         time.sleep(0.5)
     nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
+    # Warm up like phases 1 and 2: R joining and the idle window above leave
+    # the path cold, and the first pings of a cold path may be lost.
+    b.reach(VM, REACH)
+    # One flood feeds all three counters, so a loss and a capture can be told
+    # apart: G1's uplink in, G1's LAN out, and R's uplink in both directions.
     rogue_before = r.link_bytes(r_wan)
     wan_before = g1.link_bytes(g1_wan)[0]
-    via_g1 = bytes_during(g1, g1_lan, lambda: b.flood(VM, 20, 1000))
+    lan_before = g1.link_bytes(g1_lan)[1]
+    answers = b.flood(VM, 20, 1000)
+    lan_after = g1.link_bytes(g1_lan)[1]
     wan_in = g1.link_bytes(g1_wan)[0] - wan_before
     rogue_after = r.link_bytes(r_wan)
-    if via_g1 < 20 * 1000 or wan_in < 20 * 1000:
-        raise LabError(f"traffic to {VM} did not go through the gateway "
-                       f"({wan_in} bytes in on its uplink, {via_g1} to the LAN)")
+    via_g1 = lan_after - lan_before
     rogue = max(rogue_after[0] - rogue_before[0], rogue_after[1] - rogue_before[1])
     if rogue > 5000:
-        raise LabError(f"traffic to {VM} was captured by the member advertising {host} ({rogue} bytes)")
+        raise LabError(f"traffic to {VM} was captured by the member advertising {host} "
+                       f"({rogue} bytes on its uplink; {answers}/20 answers, "
+                       f"G1 wan in {wan_in}, LAN {via_g1})")
+    if answers != 20:
+        raise LabError(f"phase 3: only {answers}/20 answers (G1 wan in {wan_in}, "
+                       f"LAN {via_g1}, R {rogue})")
+    if via_g1 < 20 * 1000 or wan_in < 20 * 1000:
+        raise LabError(f"traffic to {VM} did not go through the gateway "
+                       f"({wan_in} bytes in on its uplink, {via_g1} to the LAN; "
+                       f"{answers}/20 answers, R {rogue} bytes)")
 
     # The gateway host dies: process, uplink and LAN link all gone.
     started = time.monotonic()
