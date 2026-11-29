@@ -1749,7 +1749,7 @@ fn group_alert(withheld: &[IpNet], listed: &[IpNet]) -> Option<Alert> {
     let why = if cfg!(target_os = "linux") {
         "this machine does not carry them (no interface on the range, or the host does not forward)"
     } else {
-        "forwarding was set up without them when the network started; a restart sets it up if this machine carries them"
+        "forwarding was set up without them when the network started; this node carries them only after the network restarts and the host setup succeeds"
     };
     Some(Alert {
         code: AlertCode::AdvertiseWithdrawn,
@@ -2965,7 +2965,6 @@ mod tests {
         let a = IpNet::parse("10.127.1.0/24").unwrap();
         let b = IpNet::parse("10.127.2.0/24").unwrap();
         let mut settings = settings();
-        settings.role = outbound_mesh::Role::Full;
         settings.instance_id = Some("gw-a".into());
         settings.host_groups = [a, b]
             .into_iter()
@@ -3013,6 +3012,14 @@ mod tests {
         assert!(!groups_rx.has_changed().unwrap());
         update_groups(&mut running, &settings, true);
         assert!(groups_rx.has_changed().unwrap());
+        let alert = running.group_alert.as_ref().expect("b is still not listed");
+        assert_eq!(alert.code, AlertCode::AdvertiseWithdrawn);
+        assert!(alert.detail.contains(&serve::join_subnets(&[b])));
+        // Ranges the host side listed at start are withheld, but not alerted.
+        running.withheld_listed = vec![b];
+        update_groups(&mut running, &settings, true);
+        assert_eq!(running.withheld, vec![b]);
+        assert!(running.group_alert.is_none());
     }
 
     #[test]
