@@ -551,3 +551,7 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 2. 运行 `sudo pfctl -X <令牌>` 释放它。
 
 如果 pf 原本就是开着的，或者还有其他程序持有令牌，不要释放别人的令牌。
+
+## 旧版节点程序读不出新版主机标记（运维）
+
+内核 0.4 起，Linux 完整节点（`anixops-mesh run`）在开启 IPv4 转发前，会在主机标记 `/run/anixops-mesh-bridge-active` 中写入字段 `ipv4_forward_was_off`，以便崩溃后的清理或 `restore-host` 把转发恢复为 0。旧版节点程序（包括旧版 `anixcore` 的外部网络桥接）不认识这个字段，会把标记当作读不出：表照常删除，但标记保留，外部网络桥接一直被拒绝启动（`external_bridge_cleanup_failed`）。同一台主机上新旧版本混用，或从新版降级到旧版时，先停止所有节点程序，确认没有进程持有 `/run/anixops-mesh-host.lock`，再执行新版的 `anixops-mesh restore-host`（会按标记恢复转发并删除标记）；没有新版程序时手工删除该标记文件，并按需自行确认 `net.ipv4.ip_forward` 的取值。标记位于 `/run`，重启主机后也会消失。

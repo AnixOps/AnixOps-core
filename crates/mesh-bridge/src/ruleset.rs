@@ -66,7 +66,7 @@ fn without_covered(nets: &[IpNet]) -> Vec<IpNet> {
     kept
 }
 
-fn set(out: &mut String, name: &str, v4: bool, interval: bool, elements: &[String]) {
+pub(crate) fn set(out: &mut String, name: &str, v4: bool, interval: bool, elements: &[String]) {
     let kind = if v4 { "ipv4_addr" } else { "ipv6_addr" };
     let _ = write!(out, "\tset {name} {{\n\t\ttype {kind}\n");
     if interval {
@@ -78,7 +78,7 @@ fn set(out: &mut String, name: &str, v4: bool, interval: bool, elements: &[Strin
     out.push_str("\t}\n");
 }
 
-fn split(nets: &[IpNet]) -> (Vec<String>, Vec<String>) {
+pub(crate) fn split(nets: &[IpNet]) -> (Vec<String>, Vec<String>) {
     let nets = without_covered(nets);
     let v4 = nets
         .iter()
@@ -214,11 +214,14 @@ pub fn is_own_table(name: &str) -> bool {
 }
 
 /// The script that removes every table in `tables` (family, name) that is
-/// ours, in one transaction; `None` when none is.
+/// ours, bridge tables and subnet router tables
+/// ([`crate::router::is_router_table`]) alike, in one transaction; `None`
+/// when none is. The holder of the host lock removes both kinds
+/// (`docs/architecture/mesh-module.md`, Linux host changes).
 pub fn render_cleanup<'a>(tables: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<String> {
     let mut out = String::new();
     for (family, name) in tables {
-        if family == "inet" && is_own_table(name) {
+        if family == "inet" && (is_own_table(name) || crate::router::is_router_table(name)) {
             let _ = writeln!(out, "delete table inet {name}");
         }
     }
