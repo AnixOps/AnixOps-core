@@ -245,9 +245,9 @@ pub fn cleanup(host: &dyn Host, mark: &Path) -> io::Result<usize> {
         };
         return Err(match write(mark, &rest) {
             Ok(()) => io::Error::other(message),
-            Err(error) => {
-                io::Error::other(format!("{message}; and the mark could not keep the rest: {error}"))
-            }
+            Err(error) => io::Error::other(format!(
+                "{message}; and the mark could not keep the rest: {error}"
+            )),
         });
     }
     match std::fs::remove_file(mark) {
