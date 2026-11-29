@@ -415,20 +415,47 @@ fn redact(text: &str) -> String {
 ))]
 mod echo {
     use std::io;
-    use std::net::{IpAddr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::{elapsed_ms, ProbeError};
 
-    const PAYLOAD: &[u8; 16] = b"networkcore-ping";
+    /// The fixed head of every payload; the rest is a per-call nonce.
+    const PREFIX: &[u8; 8] = b"nc-ping\0";
+    const PAYLOAD_LEN: usize = PREFIX.len() + 8;
     const SEQUENCE: u16 = 1;
     const ECHO_REQUEST: u8 = 8;
     const ECHO_REQUEST_V6: u8 = 128;
     const ECHO_REPLY: u8 = 0;
     const ECHO_REPLY_V6: u8 = 129;
 
+    /// A payload no other probe of this process, or of an earlier run, sends:
+    /// the fixed prefix and a nonce from a process-wide counter mixed with
+    /// the process id and the clock.
+    fn next_payload() -> [u8; PAYLOAD_LEN] {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        // splitmix64 finaliser: the counter alone would be guessable.
+        let mut mixed = count
+            .wrapping_add(u64::from(std::process::id()) << 32)
+            .wrapping_add(nanos)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^= mixed >> 31;
+        let mut payload = [0u8; PAYLOAD_LEN];
+        payload[..PREFIX.len()].copy_from_slice(PREFIX);
+        payload[PREFIX.len()..].copy_from_slice(&mixed.to_be_bytes());
+        payload
+    }
+
     pub fn ping(address: IpAddr, timeout: Duration) -> Result<u32, ProbeError> {
+        let payload = next_payload();
         let (family, protocol) = match address {
             IpAddr::V4(_) => (libc::AF_INET, libc::IPPROTO_ICMP),
             IpAddr::V6(_) => (libc::AF_INET6, libc::IPPROTO_ICMPV6),
@@ -448,7 +475,7 @@ mod echo {
             .map_err(|_| ProbeError::Unreachable)?;
 
         let started = Instant::now();
-        send(fd, address)?;
+        send(fd, address, &payload)?;
         let deadline = started + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -473,13 +500,19 @@ mod echo {
                 continue;
             }
             let mut buffer = [0u8; 1500];
-            // SAFETY: `buffer` is writable for its length for the call.
+            // SAFETY: an all-zero `sockaddr_storage` is valid.
+            let mut source: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut source_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            // SAFETY: `buffer`, `source` and `source_len` are writable for
+            // their lengths for the call.
             let received = unsafe {
-                libc::recv(
+                libc::recvfrom(
                     fd,
                     buffer.as_mut_ptr().cast(),
                     buffer.len(),
                     libc::MSG_DONTWAIT,
+                    (&mut source as *mut libc::sockaddr_storage).cast(),
+                    &mut source_len,
                 )
             };
             if received < 0 {
@@ -490,14 +523,60 @@ mod echo {
                     _ => return Err(os_error(false)),
                 }
             }
-            if is_reply(&buffer[..received as usize], address.is_ipv4()) {
+            let from = source_ip(&source);
+            if accepts(
+                from,
+                address,
+                &buffer[..received as usize],
+                &payload,
+                address.is_ipv4(),
+            ) {
                 return Ok(elapsed_ms(started));
             }
         }
     }
 
-    fn send(fd: libc::c_int, address: IpAddr) -> Result<(), ProbeError> {
-        let mut packet = [0u8; 8 + PAYLOAD.len()];
+    /// The address a datagram came from, if it is an IP one.
+    fn source_ip(storage: &libc::sockaddr_storage) -> Option<IpAddr> {
+        match libc::c_int::from(storage.ss_family) {
+            libc::AF_INET => {
+                // SAFETY: the family says the kernel wrote a `sockaddr_in`,
+                // which fits and is aligned within a `sockaddr_storage`.
+                let v4 = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
+                Some(IpAddr::V4(Ipv4Addr::from(v4.sin_addr.s_addr.to_ne_bytes())))
+            }
+            libc::AF_INET6 => {
+                // SAFETY: as above, for a `sockaddr_in6`.
+                let v6 = unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
+                Some(IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.s6_addr)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a datagram is the answer to this probe: it came from the
+    /// probed address and echoes this call's own payload.
+    ///
+    /// Both checks are needed. macOS delivers echo replies to every
+    /// unprivileged ICMP datagram socket of the host rather than only the
+    /// one whose identifier they carry, as Linux does, so a probe must not
+    /// take another probe's (or another program's) reply for its own.
+    fn accepts(
+        source: Option<IpAddr>,
+        expected: IpAddr,
+        packet: &[u8],
+        payload: &[u8],
+        v4: bool,
+    ) -> bool {
+        source == Some(expected) && is_reply(packet, v4, payload)
+    }
+
+    fn send(
+        fd: libc::c_int,
+        address: IpAddr,
+        payload: &[u8; PAYLOAD_LEN],
+    ) -> Result<(), ProbeError> {
+        let mut packet = [0u8; 8 + PAYLOAD_LEN];
         packet[0] = if address.is_ipv4() {
             ECHO_REQUEST
         } else {
@@ -506,7 +585,7 @@ mod echo {
         // The kernel sets the identifier of a ping socket; the checksum of
         // ICMPv6 is the kernel's too.
         packet[6..8].copy_from_slice(&SEQUENCE.to_be_bytes());
-        packet[8..].copy_from_slice(PAYLOAD);
+        packet[8..].copy_from_slice(payload);
         if address.is_ipv4() {
             let sum = checksum(&packet);
             packet[2..4].copy_from_slice(&sum.to_be_bytes());
@@ -559,9 +638,11 @@ mod echo {
         }
     }
 
-    /// Whether `data` is the echo reply to ours. macOS and iOS hand over the
-    /// IPv4 header with it; Linux does not.
-    fn is_reply(data: &[u8], v4: bool) -> bool {
+    /// Whether `data` is an echo reply carrying exactly `payload`. macOS and
+    /// iOS hand over the IPv4 header with it; Linux does not. The payload is
+    /// compared after the 8-byte ICMP header, so a reply to another probe
+    /// (same sequence, other nonce) is refused.
+    fn is_reply(data: &[u8], v4: bool, payload: &[u8]) -> bool {
         let icmp = if v4 && data.first().is_some_and(|first| first >> 4 == 4) {
             let header = usize::from(data[0] & 0x0f) * 4;
             match data.get(header..) {
@@ -572,7 +653,10 @@ mod echo {
             data
         };
         let reply = if v4 { ECHO_REPLY } else { ECHO_REPLY_V6 };
-        icmp.len() >= 8 && icmp[0] == reply && icmp[6..8] == SEQUENCE.to_be_bytes()
+        icmp.len() >= 8 + payload.len()
+            && icmp[0] == reply
+            && icmp[6..8] == SEQUENCE.to_be_bytes()
+            && icmp[8..8 + payload.len()] == *payload
     }
 
     fn checksum(data: &[u8]) -> u16 {
@@ -613,29 +697,76 @@ mod echo {
 
         #[test]
         fn checksum_of_a_request_verifies() {
-            let mut packet = [0u8; 8 + PAYLOAD.len()];
+            let payload = next_payload();
+            let mut packet = [0u8; 8 + PAYLOAD_LEN];
             packet[0] = ECHO_REQUEST;
             packet[6..8].copy_from_slice(&SEQUENCE.to_be_bytes());
-            packet[8..].copy_from_slice(PAYLOAD);
+            packet[8..].copy_from_slice(&payload);
             let sum = checksum(&packet);
             packet[2..4].copy_from_slice(&sum.to_be_bytes());
             assert_eq!(checksum(&packet), 0);
         }
 
+        fn reply_with(kind: u8, payload: &[u8]) -> Vec<u8> {
+            let mut reply = vec![kind, 0, 0, 0, 0, 0, 0, 1];
+            reply.extend_from_slice(payload);
+            reply
+        }
+
+        #[test]
+        fn payloads_differ_between_calls_and_share_the_prefix() {
+            let (a, b) = (next_payload(), next_payload());
+            assert_ne!(a, b);
+            assert_eq!(&a[..PREFIX.len()], PREFIX);
+            assert_eq!(&b[..PREFIX.len()], PREFIX);
+        }
+
         #[test]
         fn replies_are_told_with_or_without_the_ip_header() {
-            let mut reply = vec![ECHO_REPLY, 0, 0, 0, 0, 0, 0, 1, 1, 2];
-            assert!(is_reply(&reply, true));
+            let payload = next_payload();
+            let reply = reply_with(ECHO_REPLY, &payload);
+            assert!(is_reply(&reply, true, &payload));
             let mut with_header = vec![
                 0x45, 0, 0, 30, 0, 0, 0, 0, 64, 1, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
             ];
-            with_header.append(&mut reply);
-            assert!(is_reply(&with_header, true));
+            with_header.extend_from_slice(&reply);
+            assert!(is_reply(&with_header, true, &payload));
             // Another sequence number, a request, a short datagram.
-            assert!(!is_reply(&[ECHO_REPLY, 0, 0, 0, 0, 0, 0, 9], true));
-            assert!(!is_reply(&[ECHO_REQUEST, 0, 0, 0, 0, 0, 0, 1], true));
-            assert!(!is_reply(&[ECHO_REPLY], true));
-            assert!(is_reply(&[ECHO_REPLY_V6, 0, 0, 0, 0, 0, 0, 1], false));
+            let mut other_sequence = reply.clone();
+            other_sequence[7] = 9;
+            assert!(!is_reply(&other_sequence, true, &payload));
+            assert!(!is_reply(
+                &reply_with(ECHO_REQUEST, &payload),
+                true,
+                &payload
+            ));
+            assert!(!is_reply(&[ECHO_REPLY], true, &payload));
+            assert!(!is_reply(&reply[..reply.len() - 1], true, &payload));
+            assert!(is_reply(
+                &reply_with(ECHO_REPLY_V6, &payload),
+                false,
+                &payload
+            ));
+        }
+
+        #[test]
+        fn another_probes_reply_or_another_source_is_refused() {
+            let ours = next_payload();
+            let theirs = next_payload();
+            let target = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+            let stranger = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+            let right = reply_with(ECHO_REPLY, &ours);
+            assert!(accepts(Some(target), target, &right, &ours, true));
+            // The same sequence and type, but the nonce of another probe.
+            let wrong_nonce = reply_with(ECHO_REPLY, &theirs);
+            assert!(!accepts(Some(target), target, &wrong_nonce, &ours, true));
+            // The right payload from an address that was not probed.
+            assert!(!accepts(Some(stranger), target, &right, &ours, true));
+            assert!(!accepts(None, target, &right, &ours, true));
+            let target6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+            let right6 = reply_with(ECHO_REPLY_V6, &ours);
+            assert!(accepts(Some(target6), target6, &right6, &ours, false));
+            assert!(!accepts(Some(target), target6, &right6, &ours, false));
         }
     }
 }
