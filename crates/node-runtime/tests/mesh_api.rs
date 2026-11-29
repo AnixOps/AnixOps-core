@@ -42,6 +42,8 @@ struct FakeMesh {
     reports_probe: bool,
     /// Every `set_region` call: whether it carried a region object.
     regions_set: Mutex<Vec<bool>>,
+    /// Every `set_region` call with an object: its `request_pending`.
+    pending_set: Mutex<Vec<bool>>,
 }
 
 impl MeshControl for FakeMesh {
@@ -53,6 +55,7 @@ impl MeshControl for FakeMesh {
         };
         if self.regions {
             features.push("mesh_region_probe");
+            features.push("mesh_region_request_state");
         }
         if self.host_groups {
             features.push("mesh_host_groups");
@@ -73,6 +76,12 @@ impl MeshControl for FakeMesh {
         region: Option<outbound_mesh::region::directory::RegionSection>,
     ) -> BoxFuture<'_, ()> {
         self.regions_set.lock().unwrap().push(region.is_some());
+        if let Some(region) = &region {
+            self.pending_set
+                .lock()
+                .unwrap()
+                .push(region.request_pending);
+        }
         Box::pin(async {})
     }
 
@@ -524,6 +533,118 @@ async fn a_node_with_regions_on_takes_the_object_and_gives_its_region_probe() {
     assert!(after["region_probe"].is_object(), "{after}");
 }
 
+fn requesting(tag: &str, name: &str, address: &str, request: Value) -> Value {
+    let mut network = network(tag, name, address);
+    network["region_request"] = request;
+    network
+}
+
+fn request(state: &str) -> Value {
+    json!({ "id": "7", "region": "eu", "state": state, "reason": "PRIVATE-REASON", "reject_reason": "" })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_with_regions_off_refuses_a_region_request_and_keeps_its_networks() {
+    let mesh = Arc::new(FakeMesh::default());
+    let api = start_api(Some(mesh.clone())).await;
+    let (_, _, status) = call(api, "GET", "/v1/status", None).await;
+    assert!(!features(&status).contains(&"mesh_region_request_state".to_owned()));
+    let body = json!({"networks": [network("mesh-cn", "mesh-cn", "10.150.0.5/16")]});
+    let (status, _, before) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+    assert_eq!(status, 200, "{before}");
+    // With a request, and with `null`: refused as a whole.
+    for value in [request("pending"), Value::Null] {
+        let body = json!({"networks": [
+            network("mesh-cn", "mesh-cn", "10.150.0.5/16"),
+            requesting("mesh-eu", "mesh-eu", "10.151.0.5/16", value)
+        ]});
+        let (status, raw, answer) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("regions_disabled: networks[1].region_request"),
+            "{answer}"
+        );
+        assert!(!raw.contains(SECRET), "{raw}");
+        assert!(!raw.contains("PRIVATE-REASON"), "{raw}");
+    }
+    assert_eq!(mesh.applied.lock().unwrap().len(), 1);
+    let (_, _, after) = call(api, "GET", "/v1/mesh", None).await;
+    assert_eq!(after, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_request_of_the_current_region_holds_the_suggestion_back() {
+    let mesh = Arc::new(FakeMesh {
+        regions: true,
+        ..FakeMesh::default()
+    });
+    let api = start_api(Some(mesh.clone())).await;
+    let (_, _, status) = call(api, "GET", "/v1/status", None).await;
+    assert!(features(&status).contains(&"mesh_region_request_state".to_owned()));
+    let region = json!({ "current": "cn", "basis": "latency", "directory": null });
+    let cases = [
+        // The current region's network: pending holds it back.
+        (
+            requesting("mesh-cn", "mesh-cn", "10.150.0.5/16", request("pending")),
+            true,
+        ),
+        (
+            requesting("mesh-cn", "mesh-cn", "10.150.0.5/16", request("rejected")),
+            false,
+        ),
+        (
+            requesting("mesh-cn", "mesh-cn", "10.150.0.5/16", Value::Null),
+            false,
+        ),
+        (network("mesh-cn", "mesh-cn", "10.150.0.5/16"), false),
+    ];
+    for (current, _) in &cases {
+        let body = json!({"networks": [current], "region": region});
+        let (status, raw, answer) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+        assert_eq!(status, 200, "{answer}");
+        assert!(!raw.contains("PRIVATE-REASON"), "{raw}");
+    }
+    // Another region's network: not the current one.
+    let body = json!({"networks": [
+        network("mesh-cn", "mesh-cn", "10.150.0.5/16"),
+        requesting("mesh-eu", "mesh-eu", "10.151.0.5/16", request("pending"))
+    ], "region": region});
+    let (status, _, answer) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+    assert_eq!(status, 200, "{answer}");
+    let mut expected: Vec<bool> = cases.iter().map(|(_, pending)| *pending).collect();
+    expected.push(false);
+    assert_eq!(*mesh.pending_set.lock().unwrap(), expected);
+    // A request never reaches the network's configuration.
+    assert_eq!(mesh.applied.lock().unwrap().len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_region_request_names_its_field_only() {
+    let mesh = Arc::new(FakeMesh {
+        regions: true,
+        ..FakeMesh::default()
+    });
+    let api = start_api(Some(mesh.clone())).await;
+    let mut bad = request("approved");
+    bad["reason"] = json!("PRIVATE-REASON");
+    let body = json!({"networks": [requesting("mesh-cn", "mesh-cn", "10.150.0.5/16", bad)]});
+    let (status, raw, answer) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("networks[0].region_request.state"),
+        "{answer}"
+    );
+    assert!(!raw.contains("PRIVATE-REASON"), "{raw}");
+    assert!(!raw.contains(SECRET), "{raw}");
+    assert!(mesh.applied.lock().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_with_the_backbone_off_refuses_the_section_and_keeps_its_networks() {
     let mesh = Arc::new(FakeMesh {
@@ -560,6 +681,34 @@ async fn a_node_with_the_backbone_off_refuses_the_section_and_keeps_its_networks
     let (status, _, after) = call(api, "GET", "/v1/mesh", None).await;
     assert_eq!(status, 200);
     assert_eq!(after, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_backbone_section_is_refused_as_disabled_when_off() {
+    let mesh = Arc::new(FakeMesh {
+        no_backbone: true,
+        ..FakeMesh::default()
+    });
+    let api = start_api(Some(mesh.clone())).await;
+
+    // The section is invalid, but the node does not run a backbone: the
+    // answer is the disabled code, not a validation error, and nothing
+    // reaches the mesh.
+    let body = json!({
+        "networks": [network("mesh-cn", "mesh-cn", "10.150.0.5/16")],
+        "backbone": {"id": 0, "region": "", "members": []}
+    });
+    let (status, _, answer) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("backbone_disabled"),
+        "{answer}"
+    );
+    assert!(mesh.backbones.lock().unwrap().is_empty());
+    assert!(mesh.applied.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
