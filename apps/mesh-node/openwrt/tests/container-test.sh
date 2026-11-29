@@ -249,7 +249,7 @@ stub_remove() {
 cat > /etc/init.d/firewall <<'EOF'
 #!/bin/sh
 case "$1" in
-	enabled) exit 0 ;;
+	enabled) [ ! -e /tmp/fw-disabled ]; exit ;;
 	reload | restart | start)
 		echo "$1" >> /tmp/fw-reloads
 		[ ! -e /tmp/fw-reload-fail ] || exit 1
@@ -704,7 +704,45 @@ touch /tmp/fw-reload-fail
 if /usr/libexec/anixops-mesh/firewall sync; then
 	fail "a failed firewall reload must fail the sync"
 fi
+# Written but not loaded: the next sync reloads although nothing changes,
+# and keeps failing while the reload does.
+[ -e /var/run/anixops-mesh/firewall-reload-pending ] || fail "a failed reload must be remembered"
+if /usr/libexec/anixops-mesh/firewall sync; then
+	fail "an unchanged sync after a failed reload must reload, and fail with it"
+fi
 rm -f /tmp/fw-reload-fail
+reloads="$(wc -l < /tmp/fw-reloads)"
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync after the reload recovers"
+[ "$(wc -l < /tmp/fw-reloads)" -gt "${reloads}" ] || fail "the pending reload was not done"
+[ ! -e /var/run/anixops-mesh/firewall-reload-pending ] || fail "a done reload must clear the mark"
+reloads="$(wc -l < /tmp/fw-reloads)"
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
+[ "$(wc -l < /tmp/fw-reloads)" = "${reloads}" ] || fail "unchanged rules must not reload"
+# A disabled firewall is reported once, and the sync still succeeds.
+touch /tmp/fw-disabled
+/usr/libexec/anixops-mesh/firewall sync 2> /tmp/fw-sync.err || fail "firewall sync while disabled"
+grep -q 'disabled' /tmp/fw-sync.err || fail "a disabled firewall must be reported"
+/usr/libexec/anixops-mesh/firewall sync 2> /tmp/fw-sync.err || fail "firewall sync while disabled"
+if grep -q 'disabled' /tmp/fw-sync.err; then
+	fail "a disabled firewall is reported once"
+fi
+rm -f /tmp/fw-disabled
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
+# Runs never overlap: syncs and clears started together all succeed, leave
+# a readable firewall file and no copies behind.
+pids=
+for mode in sync clear sync clear sync clear; do
+	/usr/libexec/anixops-mesh/firewall "${mode}" > /dev/null &
+	pids="${pids} $!"
+done
+for pid in ${pids}; do
+	wait "${pid}" || fail "overlapping firewall runs must each succeed"
+done
+uci -q show firewall > /dev/null || fail "overlapping runs broke /etc/config/firewall"
+fw4 print > /dev/null 2>&1 || fail "overlapping runs broke the ruleset"
+if ls /etc/.anixops-mesh-firewall.* > /dev/null 2>&1; then
+	fail "a run left its copy of the firewall file behind"
+fi
 sed -i 's/"role":"access"/"role":"full"/' /etc/anixops-mesh/config.json
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 /usr/libexec/anixops-mesh/firewall clear || fail "firewall clear"
