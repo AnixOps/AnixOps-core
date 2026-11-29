@@ -51,6 +51,15 @@ pub async fn stop_requested() {
     let _ = stop.wait_for(|stopped| *stopped).await;
 }
 
+/// The wait hint of a stop, in milliseconds. The device service stops in at
+/// most 53 s: 3 s withdrawing advertisements, 5 s `STOP_TIMEOUT`, 30 s
+/// `UNDO_TIMEOUT` of host changes, 5 s runtime shutdown and 10 s of
+/// `finish_removals`. The hint is the time until the next status report:
+/// stopping reports once, so it has to cover all of that. 60 s leaves a
+/// margin; the `run` service stops long before that and a longer hint
+/// changes nothing for it.
+const STOP_WAIT_HINT: u32 = 60_000;
+
 /// The status to report for `state`; a stopped service carries the exit
 /// code as a service-specific error when it is not zero.
 fn status(state: SERVICE_STATUS_CURRENT_STATE, exit_code: u8) -> SERVICE_STATUS {
@@ -71,10 +80,8 @@ fn status(state: SERVICE_STATUS_CURRENT_STATE, exit_code: u8) -> SERVICE_STATUS 
         dwWin32ExitCode: win32,
         dwServiceSpecificExitCode: specific,
         dwCheckPoint: 0,
-        // Covers the bounded removal of the host changes
-        // (`forward_windows::SHUTDOWN_WAIT`) with some margin.
         dwWaitHint: if state == SERVICE_STOP_PENDING {
-            20_000
+            STOP_WAIT_HINT
         } else {
             0
         },

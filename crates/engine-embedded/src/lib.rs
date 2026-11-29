@@ -78,6 +78,7 @@ pub mod metrics;
 #[cfg(feature = "mitm")]
 pub mod mitm;
 pub mod nodes;
+pub mod path_latency;
 pub mod pro;
 #[cfg(feature = "local-proxy")]
 pub mod process;
