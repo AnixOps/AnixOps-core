@@ -1198,6 +1198,24 @@ pub(crate) mod windows {
     const PARAMETERS_LEN: usize = 0x3F8;
     /// Larger environments are not read.
     const MAX_ENVIRONMENT: usize = 1 << 20;
+    /// Reads of the environment tried before giving up: the process may
+    /// move it while we read (setting a variable can reallocate the block
+    /// and free the old one).
+    const ENVIRONMENT_ATTEMPTS: usize = 5;
+
+    /// The `NAME=value` entries of an environment block.
+    fn environment_entries(bytes: &[u8]) -> Option<Environ> {
+        let text = utf16(&bytes[..bytes.len() & !1])?;
+        Some(
+            text.split('\0')
+                .take_while(|entry| !entry.is_empty())
+                // Entries such as `=C:=C:\x` keep per-drive directories.
+                .filter(|entry| !entry.starts_with('='))
+                .filter_map(|entry| entry.split_once('='))
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        )
+    }
 
     /// The working directory and environment from the process parameters.
     #[cfg(target_pointer_width = "64")]
@@ -1221,7 +1239,7 @@ pub(crate) mod windows {
         let info = unsafe { info.assume_init() };
         let peb = read_memory(process, info.peb as usize, PEB_PROCESS_PARAMETERS + 8)?;
         let parameters = word(&peb, PEB_PROCESS_PARAMETERS)?;
-        let block = read_memory(process, parameters, PARAMETERS_LEN)?;
+        let mut block = read_memory(process, parameters, PARAMETERS_LEN)?;
         let cwd_len = u16::from_ne_bytes(
             block
                 .get(PARAMETERS_CURRENT_DIRECTORY..PARAMETERS_CURRENT_DIRECTORY + 2)?
@@ -1232,21 +1250,28 @@ pub(crate) mod windows {
         let cwd = read_memory(process, cwd_buffer, cwd_len)
             .and_then(|bytes| utf16(&bytes))
             .map(|path| trim_directory(&path));
-        let environment = word(&block, PARAMETERS_ENVIRONMENT)?;
-        let size = word(&block, PARAMETERS_ENVIRONMENT_SIZE)?;
-        let environ = if size == 0 || size > MAX_ENVIRONMENT {
-            Vec::new()
-        } else {
-            let bytes = read_memory(process, environment, size)?;
-            let text = utf16(&bytes[..bytes.len() & !1])?;
-            text.split('\0')
-                .take_while(|entry| !entry.is_empty())
-                // Entries such as `=C:=C:\x` keep per-drive directories.
-                .filter(|entry| !entry.starts_with('='))
-                .filter_map(|entry| entry.split_once('='))
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect()
-        };
+        let mut environ = Vec::new();
+        for _ in 0..ENVIRONMENT_ATTEMPTS {
+            let environment = word(&block, PARAMETERS_ENVIRONMENT)?;
+            let size = word(&block, PARAMETERS_ENVIRONMENT_SIZE)?;
+            if size == 0 || size > MAX_ENVIRONMENT {
+                break;
+            }
+            let bytes = read_memory(process, environment, size);
+            // Read again: the block counts only if it did not move meanwhile.
+            let Some(again) = read_memory(process, parameters, PARAMETERS_LEN) else {
+                break;
+            };
+            let moved = word(&again, PARAMETERS_ENVIRONMENT) != Some(environment)
+                || word(&again, PARAMETERS_ENVIRONMENT_SIZE) != Some(size);
+            if !moved {
+                if let Some(entries) = bytes.as_deref().and_then(environment_entries) {
+                    environ = entries;
+                    break;
+                }
+            }
+            block = again;
+        }
         Some((cwd, environ))
     }
 
@@ -1474,6 +1499,26 @@ pub(crate) mod windows {
             return Err(io::Error::last_os_error());
         }
         Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::environment_entries;
+
+        #[test]
+        fn an_environment_block_is_split_into_entries() {
+            let mut bytes: Vec<u8> = "=C:=C:\\x\0A=1\0B=x=y\0\0junk"
+                .encode_utf16()
+                .flat_map(u16::to_ne_bytes)
+                .collect();
+            bytes.push(0x41);
+            let expected = vec![
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "x=y".to_string()),
+            ];
+            assert_eq!(environment_entries(&bytes), Some(expected));
+            assert_eq!(environment_entries(&[0x00, 0xD8]), None);
+        }
     }
 }
 
