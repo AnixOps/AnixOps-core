@@ -252,6 +252,11 @@ const MAX_MARK_BYTES: u64 = 4 << 20;
 #[serde(deny_unknown_fields)]
 struct MarkContent {
     pending: Vec<PendingLists>,
+    /// Tables were removed without their lists being read: tracked
+    /// connections set up through them may remain. The error text; the
+    /// mark is kept until an operator removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lost: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -272,8 +277,9 @@ fn open_mark(mark: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std:
     options.open(mark)
 }
 
-/// The tracked connections the mark lists; none for an empty mark.
-fn read_pending(mark: &Path) -> io::Result<Vec<FlowLists>> {
+/// The tracked connections the mark lists, and the error text of tables
+/// removed unread; nothing for an empty mark.
+fn read_pending(mark: &Path) -> io::Result<(Vec<FlowLists>, Option<String>)> {
     use std::io::Read as _;
     let mut text = String::new();
     open_mark(mark, std::fs::OpenOptions::new().read(true))?
@@ -286,7 +292,7 @@ fn read_pending(mark: &Path) -> io::Result<Vec<FlowLists>> {
         ));
     }
     if text.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let content: MarkContent = serde_json::from_str(&text)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -300,15 +306,16 @@ fn read_pending(mark: &Path) -> io::Result<Vec<FlowLists>> {
             })
             .collect()
     };
-    content
+    let pending = content
         .pending
         .iter()
         .map(|lists| Ok((parse(&lists.sources)?, parse(&lists.destinations)?)))
-        .collect()
+        .collect::<io::Result<Vec<FlowLists>>>()?;
+    Ok((pending, content.lost))
 }
 
-/// Replaces the mark's content with `pending`; the mark stays.
-fn write_pending(mark: &Path, pending: &[FlowLists]) -> io::Result<()> {
+/// Replaces the mark's content with `pending` and `lost`; the mark stays.
+fn write_pending(mark: &Path, pending: &[FlowLists], lost: Option<&str>) -> io::Result<()> {
     use std::io::Write as _;
     let texts = |nets: &[IpNet]| -> Vec<String> { nets.iter().map(ToString::to_string).collect() };
     let content = MarkContent {
@@ -319,6 +326,7 @@ fn write_pending(mark: &Path, pending: &[FlowLists]) -> io::Result<()> {
                 destinations: texts(destinations),
             })
             .collect(),
+        lost: lost.map(str::to_owned),
     };
     let text = serde_json::to_vec(&content).map_err(io::Error::other)?;
     let mut file = open_mark(
@@ -446,22 +454,26 @@ impl Bridging {
     /// Removes every bridge table on the host and the tracked connections
     /// the mark lists, then the mark. When something is left, the mark
     /// stays, with the connections still to be deleted written into it.
+    /// When tables were removed without their lists being read (now or in
+    /// an earlier run, recorded as `lost`), the mark stays and the error
+    /// persists until an operator removes it by hand.
     /// An unreadable mark does not keep the tables: they go, and the mark
     /// stays with the error, since its connections are not known.
     fn cleanup(&self) -> io::Result<()> {
-        let (pending, unreadable) = match &self.mark {
+        let (pending, earlier_lost, unreadable) = match &self.mark {
             Some(mark) => match read_pending(mark) {
-                Ok(pending) => (pending, None),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
-                Err(error) => (Vec::new(), Some(error)),
+                Ok((pending, lost)) => (pending, lost, None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None, None),
+                Err(error) => (Vec::new(), None, Some(error)),
             },
-            None => (Vec::new(), None),
+            None => (Vec::new(), None, None),
         };
         let count = match mesh_bridge::cleanup_marked(self.host.as_ref(), &pending) {
             Ok(count) => count,
             Err(failure) => {
                 if let Some(mark) = self.mark.as_ref().filter(|_| unreadable.is_none()) {
-                    if let Err(error) = write_pending(mark, &failure.pending) {
+                    let lost = failure.lost.as_deref().or(earlier_lost.as_deref());
+                    if let Err(error) = write_pending(mark, &failure.pending, lost) {
                         return Err(io::Error::new(
                             failure.error.kind(),
                             format!(
@@ -482,6 +494,20 @@ impl Bridging {
                 error.kind(),
                 format!("bridge tables removed, but the active mark could not be read: {error}"),
             ));
+        }
+        if let (Some(mark), Some(lost)) = (&self.mark, &earlier_lost) {
+            // What was pending is done; only the unread tables remain, so
+            // the mark keeps just that.
+            let message = format!(
+                "bridge tables were removed without reading their lists; tracked connections set up through them may remain until the mark {} is removed by hand (docs/manual-intervention.md): {lost}",
+                mark.display()
+            );
+            return Err(match write_pending(mark, &[], Some(lost)) {
+                Ok(()) => io::Error::other(message),
+                Err(error) => io::Error::other(format!(
+                    "{message}; and the mark could not keep the rest: {error}"
+                )),
+            });
         }
         if let Some(mark) = &self.mark {
             match std::fs::remove_file(mark) {
@@ -2526,6 +2552,8 @@ mod tests {
         deleted: std::sync::atomic::AtomicBool,
         fail_conntrack: std::sync::atomic::AtomicBool,
         conntrack_reads: std::sync::atomic::AtomicUsize,
+        /// Listing the table fails.
+        fail_list: std::sync::atomic::AtomicBool,
     }
 
     #[cfg(target_os = "linux")]
@@ -2540,6 +2568,9 @@ mod tests {
                 });
             }
             if args == ["-j", "list", "table", "inet", "anixops_bridge_6130"] {
+                if self.fail_list.load(SeqCst) {
+                    return Err(io::Error::other("nft exited with 1: list failed"));
+                }
                 return Ok(r#"{"nftables": [{"set": {"name": "allow_v4", "elem": ["10.150.0.2"]}}, {"set": {"name": "routes_v4", "elem": ["100.64.0.5"]}}]}"#.to_owned());
             }
             if stdin.is_some_and(|script| script.contains("delete table inet anixops_bridge_6130"))
@@ -2593,7 +2624,7 @@ mod tests {
         assert!(host.deleted.load(SeqCst));
         assert!(mark_of(&dir).exists());
         assert_eq!(
-            read_pending(&mark_of(&dir)).unwrap(),
+            read_pending(&mark_of(&dir)).unwrap().0,
             vec![(
                 vec![IpNet::parse("10.150.0.2/32").unwrap()],
                 vec![IpNet::parse("100.64.0.5/32").unwrap()],
@@ -2618,6 +2649,73 @@ mod tests {
         assert!(!mark_of(&dir).exists());
         assert!(mesh.status().alerts.is_empty());
         drop(mesh);
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unread_table_lists_keep_the_mark_until_it_is_removed_by_hand() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = temp_dir("bridge-lists-lost");
+        remove_beside(&dir);
+        std::fs::write(mark_of(&dir), "").unwrap();
+        let host = Arc::new(LeftTableHost::default());
+        host.fail_list.store(true, SeqCst);
+        // a: the table goes, the mark stays with `lost`, the alert is up.
+        let mesh = open_left(&dir, &host);
+        assert!(host.deleted.load(SeqCst));
+        assert!(mark_of(&dir).exists());
+        let (pending, lost) = read_pending(&mark_of(&dir)).unwrap();
+        assert!(pending.is_empty());
+        assert!(lost.as_deref().is_some_and(|l| l.contains("list failed")));
+        let status = mesh.status();
+        assert_eq!(
+            status.alerts[0].code,
+            AlertCode::ExternalBridgeCleanupFailed
+        );
+        drop(mesh);
+
+        // b: no table is left, yet the cleanup still errs and keeps `lost`.
+        host.fail_list.store(false, SeqCst);
+        let mesh = open_left(&dir, &host);
+        assert!(mark_of(&dir).exists());
+        let (pending, again) = read_pending(&mark_of(&dir)).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(again, lost);
+        let status = mesh.status();
+        assert_eq!(
+            status.alerts[0].code,
+            AlertCode::ExternalBridgeCleanupFailed
+        );
+        assert!(status.alerts[0].detail.contains("removed by hand"));
+        drop(mesh);
+
+        // c: once the operator removes the mark, the cleanup succeeds.
+        std::fs::remove_file(mark_of(&dir)).unwrap();
+        let mesh = open_left(&dir, &host);
+        assert!(!mark_of(&dir).exists());
+        assert!(mesh.status().alerts.is_empty());
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mark_from_an_older_version_without_lost_still_parses() {
+        let dir = temp_dir("bridge-mark-older");
+        remove_beside(&dir);
+        std::fs::write(
+            mark_of(&dir),
+            r#"{"pending":[{"sources":["10.150.0.2/32"],"destinations":["100.64.0.5/32"]}]}"#,
+        )
+        .unwrap();
+        let (pending, lost) = read_pending(&mark_of(&dir)).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(lost, None);
+        write_pending(&mark_of(&dir), &pending, None).unwrap();
+        assert!(!std::fs::read_to_string(mark_of(&dir))
+            .unwrap()
+            .contains("lost"));
         remove_beside(&dir);
     }
 

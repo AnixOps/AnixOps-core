@@ -59,7 +59,7 @@
 - **规则清理（规范 §15.12 第 9 条）**：`cleanup_all` 列出本机全部 nftables 表，删除 `inet` 族中名称为 `anixops_bridge_` 加偶数位小写十六进制（至多 30 位）的表，即本模块的标记，全部在一个事务中完成；其他表（包括名称相近但不符合该格式的表、其他族中同名的表）一律不动。没有安装 `nft` 的主机视为没有残留。节点程序在主机级标记 `/run/anixops-mesh-bridge-active` 存在时（即本机装过桥接）于启动时、建立任何组网网卡之前持锁调用一次，清除上一次运行（含崩溃）残留的规则；退出时先丢弃各 `Bridge`，有标记时再调用一次。没有标记时不调用，本机从未桥接时节点不碰 nftables 与连接跟踪（见「接入」第 3、4 条）。崩溃后 IPv4 转发保持桥接打开时的状态：清理无法判断主机原先是否打开，所以不改转发，见 `docs/manual-intervention.md`。
 - `Bridge::counters` 读取两个丢弃计数（`source_denied`、`inbound_denied`），供状态与诊断使用。
 - **能力探测（#357 复核 Y1）**：`probe` 在一个事务中建立并随即删除测试表 `anixops_bridge_probe`（不符合标记格式，清理不会动它），表中含 `inet` 族源地址转换（`masquerade`）、`ct state` 与区间集合。内核不支持（如 5.2 之前没有 `inet` 族 NAT）或没有 `nft` 时失败，此时不声明能力。
-- **主机锁（#357 复核 Y2）**：`HostLock::acquire` 对 `/run/anixops-mesh-host.lock` 加 `flock`（不等待），进程结束时由内核释放，崩溃不留死锁。取不到锁说明同一主机上另有节点程序在运行桥接：不声明能力、不做启动清理，并告警 `external_bridge_lock_held`，避免第二个进程悄悄删掉第一个进程的表。
+- **主机锁（#357 复核 Y2）**：`HostLock::acquire` 对 `/run/anixops-mesh-host.lock` 加 `flock`，被占用时按第 4 条重试约 2 秒，进程结束时由内核释放，崩溃不留死锁。取不到锁说明同一主机上另有节点程序在运行桥接：不声明能力、不做启动清理，并告警 `external_bridge_lock_held`，避免第二个进程悄悄删掉第一个进程的表。
 - `nft` 只从固定路径查找（`/usr/sbin/nft`、`/sbin/nft`、`/usr/bin/nft`），以空环境运行，不经 `PATH`。
 
 ## 接入（`outbound-mesh`、`apps/mesh-node`）
@@ -74,7 +74,7 @@
    - 取不到锁（另一进程持有）时，在 `GET /v1/mesh` 顶层 `alerts`（没有网络时也给出）与每个网络的 `alerts` 中给出 `external_bridge_lock_held`（`detail` 为锁文件路径），各网络省略 `externalBridge`（未知）。
    - 取锁时，锁被占用则每 200 毫秒重试，共 10 次（#395 复核 R1）：开关关闭的进程只在启动清理期间短暂持锁。仍取不到才给出持锁告警，告警到进程退出前不消除（R2）。
    - 清理走 `cleanup_marked`：与 `cleanup_all` 相同，但找不到 `nft` 时报错而不是当作没有表（表可能仍在内核中，L2）；删表后连接跟踪条目删除失败时，返回尚待删除的来源与目的名单，由节点程序写入标记（`{"pending": [{"sources": [...], "destinations": [...]}]}`），下次清理连同当时读到的表一起处理（L3）。标记读不出时照常删除全部桥接表，但标记保留并报错。
-   - 清理失败时标记保留，在顶层与每个网络的 `alerts` 中给出 `external_bridge_cleanup_failed`（`detail` 为错误），各网络省略 `externalBridge`（L1、R3）。
+   - 清理失败时标记保留，在顶层与每个网络的 `alerts` 中给出 `external_bridge_cleanup_failed`（`detail` 为错误），各网络省略 `externalBridge`（L1、R3）。桥接表的名单读不出时（`CleanupError::lost`），表照常删除，标记写入 `lost`（错误说明）并保留：之后的启动清理即使成功也不删除标记、告警不消除，直到运维清除残留连接并手工删除标记（#460 复审 L-B）。
 5. 网络：网络启动成功后以其组网网卡名、虚拟子网与本机虚拟地址调用 `Bridge::apply`；失败时停止该网络，失败码 `start_refused`，详情为原因码（安装失败为 `external_bridge_apply_failed: <nft 或内核的错误>`，本进程不能桥接时为 `external_bridge_lock_held` 或 `external_bridge_unsupported`）。配置更新只改 `allow` 时网络不重启，就地再次调用 `Bridge::apply`；失败时旧规则与 `externalBridge` 保留并告警 `external_bridge_apply_failed`，下一次 `PUT` 重试。其他改动（含 `routes`、`interface`）照常重启该网络。网络停止或被替换时先调用 `Bridge::remove`，再停网络；丢弃路径由 `Bridge` 的 `Drop` 尽力删除；进程退出时先丢弃全部网络（及其 `Bridge`），持锁且有标记时再调用一次 `cleanup_all` 并删除标记。
 6. 状态：`networks[].externalBridge` 运行中为 `Bridge::status()`（尚未生效为 `null`），没有桥接或启动失败为 `null`，暂缓与锁被占用时省略；桥接的告警 `external_bridge_apply_failed`、`external_bridge_ipv6_forwarding_off` 并入该网络的 `alerts`。
 

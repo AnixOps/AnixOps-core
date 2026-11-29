@@ -507,6 +507,7 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 - 桥接节点需要安装 nftables（`nft` 位于 `/usr/sbin`、`/sbin` 或 `/usr/bin`），内核版本需支持 `inet` 表的源地址转换（Linux 5.2 及以上）。缺少时应用失败，告警 `external_bridge_apply_failed`。
 - 状态中出现 `external_bridge_lock_held`：同一主机上另有节点程序持有 `/run/anixops-mesh-host.lock`。内核启动时会等约 2 秒，之后不再重试，告警保留到进程退出。用 `fuser -v /run/anixops-mesh-host.lock`（或 `lsof`）找出持锁进程；它是多余的实例时停掉它，然后重启本节点程序。同一主机只应有一个承担桥接的节点程序。
 - 状态中出现 `external_bridge_cleanup_failed`：启动时有活动标记，但清理没有完成，`detail` 为原因（找不到 `nft`、删表失败、删除连接跟踪条目失败，或标记内容无法读取）。按原因修复（安装 nftables 与 conntrack 工具、确认以 root 运行）后重启节点程序，清理成功后告警消除、标记删除。标记内容无法读取时，内核已删除全部 `anixops_bridge_` 表，但不知道哪些连接还要删除：运维按上文删除经桥接的连接跟踪条目（或重启主机），确认后删除 `/run/anixops-mesh-bridge-active` 并重启节点程序。告警期间面板不释放该网络的地址保留。
+  - 标记含 `"lost"`（`detail` 说明桥接表的名单读不出）：内核已删除桥接表，但不知道要删除哪些连接跟踪条目，此后启动清理即使成功也不删除标记，告警持续，桥接保持拒绝，直到运维手工删除标记。步骤：先 `cat /run/anixops-mesh-bridge-active` 读出标记；再按外部网络的网段与虚拟子网列出连接跟踪条目，`conntrack -L -s <外部网段 CIDR>` 与 `conntrack -L -d <外部网段 CIDR>`；用 `conntrack -D -s <来源> -d <目的>` 删除（该主机可以接受时也可 `conntrack -F` 清空全部）；然后 `rm /run/anixops-mesh-bridge-active` 并重启节点程序。也可以直接重启主机，它同时清空连接跟踪与 `/run` 下的标记。
 - 活动标记在 `/run`（挂载命名空间），桥接表在网络命名空间：在容器或独立网络命名空间中运行节点程序时，同一网络命名空间里的所有节点程序必须看到同一个 `/run`，各命名空间之间也不要共享 `/run`，否则一个命名空间的标记会让另一个命名空间的进程去清理（或漏掉清理）（#395 审计 R6）。
 - 开发构建：#347 至 #395 之间（未发布）的节点程序崩溃时不写标记，留下的 `anixops_bridge_` 表不会被新内核自动清除，需按上文手工删除（#395 审计 L4）。正式发布的内核 0.3.0 起都写标记。
 
