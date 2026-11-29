@@ -116,4 +116,13 @@ if awk '/^  [a-z-]+:/{job=$1} /runs-on: macos/{print job}' "${ci}" | grep -vxE '
   fail "a macOS job in ci.yml is not covered by the merge queue deferral"
 fi
 need 'merge_group' "${release}"
+# Scheduled runs only refresh caches; the release gate never accepts them.
+need 'cron: "47 2 * * *"' "${ci}"
+if grep -n 'schedule' "${release}" | grep -v '^\s*[0-9]*:\s*#'; then
+  fail "release.yml must not accept scheduled CI runs"
+fi
+# Every cache save that main's push run does must also be done by the scheduled run.
+if grep -n 'save-if:' "${ci}" | grep "refs/heads/main" | grep -v "github.event_name == 'schedule'"; then
+  fail "a cache save-if in ci.yml does not allow the scheduled run"
+fi
 echo "Merge queue contracts passed."

@@ -14,6 +14,10 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
+  # Daily full run on main (never deferred or verified by the merge queue) so the macOS
+  # caches, which a verified push no longer refreshes, stay warm for the merge queue.
+  schedule:
+    - cron: "47 2 * * *"
 
 permissions:
   contents: read
@@ -366,11 +370,36 @@ jobs:
           grep -qx 'macos_deferred=false' "${push_deferred_output}"
           push_verified_output="${fixture}/push-verified.output"
           classify_event push "${push_verified_output}" VERIFIED_RUN_ID=123456
-          grep -qx 'change_source=merge-queue-verified' "${push_verified_output}"
+          # Classified like any push (Linux and Windows jobs still refresh main's caches); only macOS goes.
+          grep -qx 'change_source=diff' "${push_verified_output}"
           grep -qx 'verified_by_merge_queue=123456' "${push_verified_output}"
-          grep -qx 'full_matrix=false' "${push_verified_output}"
-          grep -qx 'groups=none' "${push_verified_output}"
+          grep -qx 'apple=true' "${push_verified_output}"
           grep -qx 'macos=false' "${push_verified_output}"
+          grep -qx 'macos_deferred=false' "${push_verified_output}"
+          grep -Fqx 'validation_matrix={"include":[{"os":"ubuntu-latest","timeout":30}]}' "${push_verified_output}"
+          if grep -q 'macos-26' "${push_verified_output}"; then
+            echo "verified push output still selects macOS" >&2
+            exit 1
+          fi
+          # A shared Rust change verified by the queue still builds Linux and Windows on main.
+          shared_verified_output="${fixture}/shared-verified.output"
+          (
+            cd "${fixture}"
+            EVENT_NAME=push REF_TYPE=branch VERIFIED_RUN_ID=123456 \
+              BASE_SHA="$(git rev-parse HEAD~7)" HEAD_SHA="$(git rev-parse HEAD)" \
+              GITHUB_OUTPUT="${shared_verified_output}" RUNNER_TEMP="${fixture}" \
+              bash "${classifier}"
+          )
+          grep -qx 'full_matrix=true' "${shared_verified_output}"
+          grep -Fqx 'validation_matrix={"include":[{"os":"ubuntu-latest","timeout":30},{"os":"windows-latest","timeout":45}]}' "${shared_verified_output}"
+          # Scheduled cache refresh: the full matrix, never deferred or verified.
+          schedule_output="${fixture}/schedule.output"
+          classify_event schedule "${schedule_output}" MACOS_DEFER=true VERIFIED_RUN_ID=123456
+          grep -qx 'change_source=schedule' "${schedule_output}"
+          grep -qx 'full_matrix=true' "${schedule_output}"
+          grep -qx 'macos=true' "${schedule_output}"
+          grep -qx 'macos_deferred=false' "${schedule_output}"
+          grep -qx 'verified_by_merge_queue=' "${schedule_output}"
           # A verified run id is ignored outside a push to a branch.
           pr_verified_output="${fixture}/pr-verified.output"
           classify_event pull_request "${pr_verified_output}" VERIFIED_RUN_ID=123456
@@ -654,7 +683,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ runner.os == 'Windows' && 'windows-gnu' || '' }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
       - name: Setup Node script runtime
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -712,7 +741,7 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
       # Every protocol (and the desktop local proxy) is a cargo feature of
       # engine-embedded. Each one must build, lint and pass the tests alone and
@@ -771,7 +800,7 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
       - name: Check installer scripts
         shell: bash
@@ -853,7 +882,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: mesh-node-${{ matrix.label }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
       - name: Build anixops-mesh
         shell: bash
@@ -1014,7 +1043,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: script-runtime-jsc
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
       # The iOS script binding must pass the same $-API conformance fixtures as
       # QuickJS (only the heap-limit fixture may be skipped), and its watchdog
@@ -1118,7 +1147,7 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
       - name: Build interop tests
         shell: bash
@@ -1326,7 +1355,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ios-runtime
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
       # The AnixOps/anixops-net iOS and macOS apps link these static libraries through
       # the C headers below; the kernel only guarantees that they build for the iPhone.
@@ -1468,13 +1497,21 @@ jobs:
           # JavaScriptCore conformance and the iOS static libraries run only on macOS runners.
           jsc_required="${rust_required}"
           ios_runtime_job_required="${ios_runtime_required}"
+          macos_note="deferred to merge queue"
+          macos_skipped=false
           if [[ "${macos_deferred}" == true ]]; then
-            if [[ "${jsc_required}" == true ]]; then deferred_jobs+=("JavaScriptCore script conformance"); fi
-            if [[ "${ios_runtime_job_required}" == true ]]; then deferred_jobs+=("iOS runtime static libraries"); fi
+            macos_skipped=true
+          elif [[ -n "${VERIFIED_BY_MERGE_QUEUE}" && "${EVENT_NAME}" == push && "${CHANGE_MACOS}" != true ]]; then
+            macos_skipped=true
+            macos_note="verified in merge queue run ${VERIFIED_BY_MERGE_QUEUE}"
+          fi
+          if [[ "${macos_skipped}" == true ]]; then
+            if [[ "${jsc_required}" == true ]]; then deferred_jobs+=("JavaScriptCore script conformance (${macos_note})"); fi
+            if [[ "${ios_runtime_job_required}" == true ]]; then deferred_jobs+=("iOS runtime static libraries (${macos_note})"); fi
             if [[ "${workspace_required}" == true || "${go_required}" == true || "${rust_required}" == true ]]; then
-              deferred_jobs+=("macOS entries of Workspace smoke, Go build and test, Rust build and test")
+              deferred_jobs+=("macOS entries of Workspace smoke, Go build and test, Rust build and test (${macos_note})")
             fi
-            if [[ "${rust_required}" == true ]]; then deferred_jobs+=("Mesh node desktop build (macos)"); fi
+            if [[ "${rust_required}" == true ]]; then deferred_jobs+=("Mesh node desktop build (macos) (${macos_note})"); fi
             jsc_required=false
             ios_runtime_job_required=false
           fi
@@ -1558,7 +1595,7 @@ jobs:
             echo "| Changed groups | ${CHANGE_GROUPS} |"
             echo "| Ran jobs | $(join_list "${ran_jobs[@]}") |"
             echo "| Skipped jobs | $(join_list "${skipped_jobs[@]}") |"
-            echo "| Deferred to merge queue | $(join_list "${deferred_jobs[@]}") |"
+            echo "| macOS jobs not run here (deferred or verified in merge queue) | $(join_list "${deferred_jobs[@]}") |"
             echo "| Verified by merge queue run | ${VERIFIED_BY_MERGE_QUEUE:-none} |"
             echo "| Failed jobs | $(join_list "${failed_jobs[@]}") |"
             echo "| Next action | ${next_action} |"

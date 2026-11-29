@@ -51,11 +51,16 @@ mark_full_validation() {
   full_matrix=true
 }
 
+# A push to main whose commit the merge queue verified is classified like any push; only the
+# macOS jobs are dropped (below). Linux and Windows jobs still run so main's caches stay fresh.
 if [[ "${event_name}" == push && "${ref_type_branch}" == true && "${verified_run_id}" =~ ^[0-9]+$ ]]; then
-  # The merge queue already ran this exact commit through the full CI; nothing is rebuilt.
-  # Only the cheap policy jobs run again (their needs do not depend on a group flag).
-  change_source=merge-queue-verified
   verified_by_merge_queue="${verified_run_id}"
+fi
+
+if [[ "${event_name}" == "schedule" ]]; then
+  # Daily cache refresh on main: the full matrix like a manual run; never deferred or verified.
+  change_source=schedule
+  mark_full_validation
 elif [[ "${event_name}" == "workflow_dispatch" ]]; then
   change_source=workflow_dispatch
   mark_full_validation
@@ -225,8 +230,9 @@ fi
 # (merge_group runs the same classification and always includes macOS). Never defer
 # other events; ci-summary rejects a deferral outside pull_request.
 macos=true
-if [[ "${change_source}" == merge-queue-verified ]]; then
+if [[ -n "${verified_by_merge_queue}" ]]; then
   macos=false
+  run_macos=false
 elif [[ "${event_name}" == pull_request && "${macos_defer}" == true ]]; then
   macos=false
   macos_deferred=true
