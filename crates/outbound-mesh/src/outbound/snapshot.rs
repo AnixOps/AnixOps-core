@@ -3,17 +3,22 @@
 //! built from the network's settings and its driver's [`Snapshot`].
 //!
 //! The kernel 0.3 fields are given, and of 0.4 `subnets[].kind` with
-//! `hostGroup`, `bridge` and `name`, and `members[].bridgesExternal`. A
-//! field this kernel cannot fill yet is left out rather than guessed, as
-//! the snapshot contract allows.
+//! `hostGroup`, `bridge` and `name`, `members[].bridgesExternal`, and from
+//! the configured `region_info` (spec §15.6 rule 8) `self.region`,
+//! `members[].role = border`, `subnets[].kind = summary` with
+//! `subnets[].region`, and the top-level `regions` (`links` is always
+//! empty: this engine is never a border node, and `self.backbone` is not
+//! given). A field this kernel cannot fill yet is left out rather than
+//! guessed, as the snapshot contract allows.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use serde_json::{json, Map, Value};
 
 use crate::config::{
-    encode_key, Cipher, ExternalRoute, HostGroup, MeshSettings, NetworkKind, Role, SecurityMode,
+    encode_key, Cipher, ExternalRoute, HostGroup, MeshSettings, NetworkKind, RegionInfo, Role,
+    SecurityMode,
 };
 use crate::dns::Names;
 use crate::driver::{Member, Snapshot};
@@ -161,9 +166,11 @@ pub fn snapshot(
         "network": network(view),
         "self": own(view),
         "members": known(current)
-            .map(|member| member_value(member, current, &bridging))
+            .map(|member| member_value(member, current, view.settings, &bridging))
             .collect::<Vec<_>>(),
         "subnets": subnets(current, view.settings),
+        "regions": regions(current, view.settings),
+        "links": [],
         "paths": paths(current),
         "refusedAdvertisements": current.rejected_advertisements,
         "names": names,
@@ -287,6 +294,9 @@ fn own(view: &NetworkView<'_>) -> Value {
         json!(settings.address_v6.map(|net| net.address().to_string())),
     );
     own.insert("relay".into(), json!(settings.relay));
+    if let Some(info) = &settings.region_info {
+        own.insert("region".into(), json!(info.code));
+    }
     own.insert(
         "advertised".into(),
         json!(settings
@@ -361,7 +371,12 @@ fn paths(current: &Snapshot) -> Vec<Value> {
         .collect()
 }
 
-fn member_value(member: &Member, current: &Snapshot, bridging: &BTreeSet<u32>) -> Value {
+fn member_value(
+    member: &Member,
+    current: &Snapshot,
+    settings: &MeshSettings,
+    bridging: &BTreeSet<u32>,
+) -> Value {
     let id_of = |peer: u32| {
         current
             .members
@@ -371,7 +386,7 @@ fn member_value(member: &Member, current: &Snapshot, bridging: &BTreeSet<u32>) -
     };
     let mut path: Vec<String> = member.via.iter().map(|peer| id_of(*peer)).collect();
     path.push(member_id(member));
-    json!({
+    let mut value = json!({
         "id": member_id(member),
         "name": member.hostname,
         "state": "online",
@@ -384,24 +399,43 @@ fn member_value(member: &Member, current: &Snapshot, bridging: &BTreeSet<u32>) -
         "unreachable": member.unreachable.map(|address| address_id(current, address)),
         "subnets": member.subnets.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridgesExternal": bridging.contains(&member.peer_id),
+    });
+    // `role` is only given for a border node, which only the configured
+    // `region_info` can tell (no flag on the wire).
+    if is_border(settings, member) {
+        value["role"] = json!("border");
+    }
+    value
+}
+
+/// Whether the member is a border node of this region: one of its virtual
+/// addresses is listed in `region_info.border_addresses`.
+fn is_border(settings: &MeshSettings, member: &Member) -> bool {
+    settings.region_info.as_ref().is_some_and(|info| {
+        member.addresses.iter().any(|address| match address {
+            IpAddr::V4(address) => info.border_addresses.contains(address),
+            IpAddr::V6(_) => false,
+        })
     })
 }
 
 /// `subnets[].kind` (`mesh-status.md`, «取值»): the first that holds of
 /// ① the cidr equals a configured `host_groups[].cidr`, ② it equals a
-/// configured `external_routes[].cidr`, ④ otherwise `lan`. Rule ③
-/// (`summary`, every advertiser in use a border node of this region) needs
-/// the members' roles, which this engine does not learn yet; such a subnet
-/// is given as `lan`, which is how a client shows a missing kind too. Only
-/// the cidr is compared: the configured instance IDs cannot be matched to
+/// configured `external_routes[].cidr`, ③ `summary` when `region_info` is
+/// configured, the advertiser in use is a border node of this region
+/// ([`is_border`]) and the cidr is outside this network's virtual subnets,
+/// ④ otherwise `lan` (which is also how a client shows a missing kind).
+/// Without `region_info` no member is known as a border node, so ③ never
+/// holds. Only the cidr is compared: the configured instance IDs cannot be matched to
 /// members on the wire, so this is a display label, never an identity.
 enum SubnetKind<'a> {
     HostGroup(&'a HostGroup),
     External(&'a ExternalRoute),
+    Summary,
     Lan,
 }
 
-fn subnet_kind<'a>(settings: &'a MeshSettings, cidr: &IpNet) -> SubnetKind<'a> {
+fn subnet_kind<'a>(settings: &'a MeshSettings, current: &Snapshot, cidr: &IpNet) -> SubnetKind<'a> {
     if let Some(group) = settings
         .host_groups
         .iter()
@@ -416,7 +450,82 @@ fn subnet_kind<'a>(settings: &'a MeshSettings, cidr: &IpNet) -> SubnetKind<'a> {
     {
         return SubnetKind::External(route);
     }
+    if settings.region_info.is_some()
+        && advertisers(current, cidr)
+            .first()
+            .is_some_and(|member| is_border(settings, member))
+        && !settings
+            .virtual_subnets()
+            .iter()
+            .any(|subnet| subnet.covers(cidr))
+    {
+        return SubnetKind::Summary;
+    }
     SubnetKind::Lan
+}
+
+/// `subnets[].region` of a `summary` subnet: the directory region whose
+/// subnet contains the cidr, the longest prefix when several do.
+fn summary_region<'a>(info: &'a RegionInfo, cidr: &IpNet) -> Option<&'a str> {
+    info.directory
+        .iter()
+        .filter(|entry| entry.subnet.covers(cidr))
+        .max_by_key(|entry| entry.subnet.prefix())
+        .map(|entry| entry.code.as_str())
+}
+
+/// The top-level `regions`: this region first, then every other one the
+/// directory or a summary subnet names, by code bytewise. Empty without
+/// `region_info`.
+fn regions(current: &Snapshot, settings: &MeshSettings) -> Vec<Value> {
+    let Some(info) = &settings.region_info else {
+        return Vec::new();
+    };
+    let mut prefixes: BTreeMap<&str, BTreeSet<IpNet>> = BTreeMap::new();
+    let mut summarised: BTreeSet<&str> = BTreeSet::new();
+    for entry in &info.directory {
+        if entry.code != info.code {
+            prefixes
+                .entry(&entry.code)
+                .or_default()
+                .insert(entry.subnet);
+        }
+    }
+    for cidr in advertised(current) {
+        if !matches!(subnet_kind(settings, current, &cidr), SubnetKind::Summary) {
+            continue;
+        }
+        if let Some(code) = summary_region(info, &cidr).filter(|code| *code != info.code) {
+            prefixes.entry(code).or_default().insert(cidr);
+            summarised.insert(code);
+        }
+    }
+    let mut borders: Vec<String> = known(current)
+        .filter(|member| is_border(settings, member))
+        .map(member_id)
+        .collect();
+    borders.sort();
+    let mut out = vec![json!({
+        "code": info.code,
+        "name": "",
+        "local": true,
+        "prefixes": [settings.address.trunc().to_string()],
+        "borders": borders,
+        "remoteBorders": [],
+        "reachable": true,
+    })];
+    out.extend(prefixes.into_iter().map(|(code, nets)| {
+        json!({
+            "code": code,
+            "name": "",
+            "local": false,
+            "prefixes": nets.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "borders": [],
+            "remoteBorders": [],
+            "reachable": if summarised.contains(code) { json!(true) } else { Value::Null },
+        })
+    }));
+    out
 }
 
 /// Every subnet's advertisers, the one in use first (spec §15.2,
@@ -445,7 +554,12 @@ fn advertised(current: &Snapshot) -> Vec<IpNet> {
 fn bridging_members(current: &Snapshot, settings: &MeshSettings) -> BTreeSet<u32> {
     advertised(current)
         .iter()
-        .filter(|cidr| matches!(subnet_kind(settings, cidr), SubnetKind::External(_)))
+        .filter(|cidr| {
+            matches!(
+                subnet_kind(settings, current, cidr),
+                SubnetKind::External(_)
+            )
+        })
         .filter_map(|cidr| {
             advertisers(current, cidr)
                 .first()
@@ -498,7 +612,8 @@ fn subnets(current: &Snapshot, settings: &MeshSettings) -> Vec<Value> {
                 "localOverlap": overlaps && !current.foreign_overlaps.contains(&cidr),
                 "route": if routed { "mesh" } else { "local" },
             });
-            match subnet_kind(settings, &cidr) {
+            value["region"] = json!(settings.region_info.as_ref().map(|info| info.code.clone()));
+            match subnet_kind(settings, current, &cidr) {
                 SubnetKind::HostGroup(group) => {
                     value["kind"] = json!("host_group");
                     value["hostGroup"] = json!({
@@ -510,6 +625,13 @@ fn subnets(current: &Snapshot, settings: &MeshSettings) -> Vec<Value> {
                     value["kind"] = json!("external");
                     value["bridge"] = json!(route.bridge);
                     value["name"] = json!(route.name);
+                }
+                SubnetKind::Summary => {
+                    value["kind"] = json!("summary");
+                    value["region"] = json!(settings
+                        .region_info
+                        .as_ref()
+                        .and_then(|info| summary_region(info, &cidr)));
                 }
                 SubnetKind::Lan => value["kind"] = json!("lan"),
             }
@@ -1056,6 +1178,128 @@ mod tests {
             json!(["10.144.0.0/24", "192.168.10.0/24"])
         );
         assert_eq!(value["tunnel"]["routesVersion"], 4);
+    }
+
+    #[test]
+    fn region_info_gives_border_roles_summary_subnets_and_regions() {
+        use crate::config::{RegionEntry, RegionInfo};
+
+        let mut settings = settings("legacy", false);
+        settings.region_info = Some(RegionInfo {
+            code: "eu".into(),
+            directory: vec![
+                RegionEntry {
+                    code: "eu".into(),
+                    subnet: net("10.144.0.0/24"),
+                },
+                RegionEntry {
+                    code: "ap".into(),
+                    subnet: net("10.150.0.0/16"),
+                },
+                RegionEntry {
+                    code: "am".into(),
+                    subnet: net("10.160.0.0/16"),
+                },
+            ],
+            border_addresses: vec!["10.144.0.3".parse().unwrap()],
+        });
+        let current = Snapshot {
+            neighbours: vec![3],
+            members: vec![
+                // The border node advertises the other region's range and
+                // a business subnet of it.
+                member(
+                    3,
+                    "10.144.0.3",
+                    &["10.150.0.0/16", "10.150.7.0/24", "192.168.1.0/24"],
+                    Vec::new(),
+                ),
+                // Not a border node: the same range from it is a lan.
+                member(9, "10.144.0.9", &["10.170.0.0/16"], vec![3]),
+            ],
+            ..Snapshot::default()
+        };
+        let tunnel = Tunnel {
+            routes: &[],
+            routes_version: 1,
+            dns_domains: &[],
+        };
+        let build = |settings: &MeshSettings| {
+            let view = NetworkView {
+                settings,
+                joined: Some(Joined {
+                    running: true,
+                    failure: None,
+                    snapshot: &current,
+                }),
+                static_key: None,
+            };
+            snapshot(&view, std::slice::from_ref(&view), &tunnel)
+        };
+        let value = build(&settings);
+        assert_eq!(value["self"]["region"], "eu");
+        assert_eq!(value["members"][0]["role"], "border");
+        assert!(value["members"][1].get("role").is_none());
+        let subnet = |cidr: &str| {
+            value["subnets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["cidr"] == cidr)
+                .unwrap()
+                .clone()
+        };
+        let summary = subnet("10.150.0.0/16");
+        assert_eq!(summary["kind"], "summary");
+        assert_eq!(summary["region"], "ap");
+        // The longest directory prefix names the region; a range of no
+        // listed region is a summary of none.
+        assert_eq!(subnet("10.150.7.0/24")["region"], "ap");
+        assert_eq!(subnet("192.168.1.0/24")["kind"], "summary");
+        assert_eq!(subnet("192.168.1.0/24")["region"], Value::Null);
+        let lan = subnet("10.170.0.0/16");
+        assert_eq!(lan["kind"], "lan");
+        assert_eq!(lan["region"], "eu");
+        assert_eq!(value["links"], json!([]));
+        assert!(value["self"].get("backbone").is_none());
+        let id3 = format!("00000000-0000-0000-0000-{:012}", 3);
+        assert_eq!(
+            value["regions"],
+            json!([
+                {
+                    "code": "eu", "name": "", "local": true,
+                    "prefixes": ["10.144.0.0/24"], "borders": [id3],
+                    "remoteBorders": [], "reachable": true,
+                },
+                {
+                    "code": "am", "name": "", "local": false,
+                    "prefixes": ["10.160.0.0/16"], "borders": [],
+                    "remoteBorders": [], "reachable": null,
+                },
+                {
+                    "code": "ap", "name": "", "local": false,
+                    "prefixes": ["10.150.0.0/16", "10.150.7.0/24"], "borders": [],
+                    "remoteBorders": [], "reachable": true,
+                },
+            ])
+        );
+
+        // Without `region_info` nothing is known of regions or borders.
+        let plain = self::settings("legacy", false);
+        let value = build(&plain);
+        assert!(value["self"].get("region").is_none());
+        assert!(value["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("role").is_none()));
+        assert!(value["subnets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["kind"] == "lan" && s["region"] == Value::Null));
+        assert_eq!(value["regions"], json!([]));
+        assert_eq!(value["links"], json!([]));
     }
 
     #[test]

@@ -147,7 +147,7 @@ fn a_runtime_without_mesh_answers_no_mesh_command() {
         let runtime = runtime(&routing(json!({"a": {"type": "direct"}}), allow));
         assert_eq!(
             ask(&runtime, json!({"cmd": "capabilities"})),
-            json!({"capabilities": {"mesh": false}})
+            json!({"capabilities": {"mesh": false, "mesh_features": []}})
         );
         let mut network = mesh();
         network.as_object_mut().unwrap().remove("type");
@@ -169,6 +169,6 @@ fn a_runtime_allowed_mesh_says_whether_it_runs_them() {
     let runtime = runtime(&routing(json!({"a": {"type": "direct"}}), Some(true)));
     assert_eq!(
         ask(&runtime, json!({"cmd": "capabilities"})),
-        json!({"capabilities": {"mesh": cfg!(feature = "mesh")}})
+        json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info"] } else { vec![] }}})
     );
 }

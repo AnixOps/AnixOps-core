@@ -28,7 +28,7 @@
 //! Nested objects reject unknown fields so an importer mistake fails loudly.
 
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -91,6 +91,53 @@ pub struct MeshConfig {
     /// snapshot, never routes, advertisements or access control.
     #[serde(default)]
     pub external_routes: Vec<ExternalRouteConfig>,
+    /// Region display information (spec §15.6 rule 8, `mesh-module.md`):
+    /// only labels the snapshot, never routes, advertisements or access
+    /// control. `null` and absent both mean none.
+    #[serde(default)]
+    pub region_info: Option<RegionInfoConfig>,
+}
+
+/// Most `region_info.directory` entries.
+pub const MAX_REGION_DIRECTORY: usize = 256;
+/// Most `region_info.border_addresses`.
+pub const MAX_BORDER_ADDRESSES: usize = 64;
+
+/// The `region_info` section as the config lists it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionInfoConfig {
+    /// Region code of this network.
+    pub code: String,
+    /// Every region of the deployment, this one included.
+    pub directory: Vec<RegionEntryConfig>,
+    /// Virtual addresses of this region's border nodes.
+    pub border_addresses: Vec<String>,
+}
+
+/// One `region_info.directory` entry as the config lists it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionEntryConfig {
+    pub code: String,
+    /// The region's virtual subnet, in canonical CIDR text.
+    pub subnet: String,
+}
+
+/// A validated `region_info` section: display only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionInfo {
+    pub code: String,
+    pub directory: Vec<RegionEntry>,
+    pub border_addresses: Vec<Ipv4Addr>,
+}
+
+/// A validated `region_info.directory` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionEntry {
+    pub code: String,
+    /// The region's virtual subnet, host bits zero.
+    pub subnet: IpNet,
 }
 
 /// Most `external_routes` entries one network may list.
@@ -149,6 +196,14 @@ pub struct HostGroup {
     pub cidr: IpNet,
     pub gateway: String,
     pub backup_gateway: Option<String>,
+}
+
+/// New host groups for a running node, with the ranges among them this
+/// machine cannot carry ([`MeshSettings::withheld_groups`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostGroupUpdate {
+    pub groups: Vec<HostGroup>,
+    pub withheld: Vec<IpNet>,
 }
 
 /// What this node is for a host group.
@@ -550,12 +605,22 @@ pub struct MeshSettings {
     /// network (not part of the config); it tells which host groups this
     /// node is a gateway of. `None`: none.
     pub instance_id: Option<String>,
+    /// Ranges of host groups this node is a gateway of but cannot carry
+    /// (the host does not forward, or no interface of it is on the range),
+    /// set by the node program that runs the network (not part of the
+    /// config). The node acts as no gateway for them: it neither
+    /// advertises nor stands in for them, so their traffic is not drawn
+    /// to a host that drops it (requirement R10).
+    pub withheld_groups: Vec<IpNet>,
     /// The checked `external_bridge` section; its routes are also in
     /// `advertise_subnets`.
     pub external_bridge: Option<ExternalBridge>,
     /// The `external_routes` section: display only (snapshot
     /// `subnets[].kind = external`).
     pub external_routes: Vec<ExternalRoute>,
+    /// The `region_info` section: display only (snapshot `regions[]`,
+    /// `role = border`, `subnets[].kind = summary`).
+    pub region_info: Option<RegionInfo>,
 }
 
 /// Field by field, except that the node's own addresses compare as written:
@@ -590,7 +655,9 @@ impl PartialEq for MeshSettings {
             external_bridge,
             host_groups,
             instance_id,
+            withheld_groups,
             external_routes,
+            region_info,
         } = self;
         let exact = |net: &IpNet| (net.address(), net.prefix());
         *network_name == other.network_name
@@ -618,7 +685,9 @@ impl PartialEq for MeshSettings {
             && *external_bridge == other.external_bridge
             && *host_groups == other.host_groups
             && *instance_id == other.instance_id
+            && *withheld_groups == other.withheld_groups
             && *external_routes == other.external_routes
+            && *region_info == other.region_info
     }
 }
 
@@ -672,6 +741,7 @@ impl MeshSettings {
         }
         self.host_groups
             .iter()
+            .filter(|group| !self.withheld_groups.contains(&group.cidr))
             .filter_map(|group| {
                 if group.gateway == id {
                     Some((group, GatewayRole::Gateway))
@@ -963,9 +1033,12 @@ impl MeshConfig {
             dns,
             host_groups: Vec::new(),
             instance_id: node.instance_id,
+            withheld_groups: Vec::new(),
             external_bridge,
             external_routes: Vec::new(),
+            region_info: None,
         };
+        settings.region_info = region_info(self.region_info.as_ref(), &settings)?;
         if let Some(bridge) = &settings.external_bridge {
             // The mesh interface is named at start; [`ExternalBridge`] is
             // checked against it again then.
@@ -1052,10 +1125,11 @@ pub fn validate_paths(
 
 /// Validates `host_groups` (spec §15.7 rule 1): at most
 /// [`MAX_HOST_GROUPS`]; each range an intranet network with its host bits
-/// zero, outside this network's virtual subnets and every summary range
-/// this node knows (its own `subnets.advertise`, which a border node fills
-/// with the other regions' subnets; an entry equal to the range is allowed
-/// and only the gateways advertise it), and not overlapping another group;
+/// zero, outside this network's virtual subnets and the summary ranges in
+/// this node's own `subnets.advertise` (an entry equal to the range is
+/// allowed and only the gateways advertise it; the other regions' prefixes
+/// a border node gets from the backbone are fitted at run time, see
+/// [`crate::routes::RouteTable::set_border`]), and not overlapping another group;
 /// gateways are instance IDs and the standby differs from the gateway.
 fn host_groups(
     groups: &[HostGroupConfig],
@@ -1162,6 +1236,76 @@ fn external_routes(
         });
     }
     Ok(out)
+}
+
+/// Validates `region_info` (`mesh-module.md`): region codes follow the
+/// region ID rule; `directory` lists at most [`MAX_REGION_DIRECTORY`]
+/// regions once each, subnets in canonical CIDR form, and the entry of
+/// this region, when present, names this network's virtual subnet;
+/// `border_addresses` are at most [`MAX_BORDER_ADDRESSES`] distinct IPv4
+/// addresses inside the virtual subnet. Legacy networks take none.
+fn region_info(
+    info: Option<&RegionInfoConfig>,
+    settings: &MeshSettings,
+) -> Result<Option<RegionInfo>, &'static str> {
+    use crate::backbone::region::RegionId;
+    let Some(info) = info else {
+        return Ok(None);
+    };
+    if settings.kind == NetworkKind::Legacy {
+        return Err("mesh region_info needs a managed network");
+    }
+    if RegionId::parse(&info.code).is_none() {
+        return Err("mesh region_info code is not a region ID");
+    }
+    if info.directory.len() > MAX_REGION_DIRECTORY {
+        return Err("mesh region_info directory lists too many regions");
+    }
+    let mut directory: Vec<RegionEntry> = Vec::with_capacity(info.directory.len());
+    for entry in &info.directory {
+        if RegionId::parse(&entry.code).is_none() {
+            return Err("mesh region_info directory code is not a region ID");
+        }
+        if directory.iter().any(|other| other.code == entry.code) {
+            return Err("mesh region_info directory lists a code twice");
+        }
+        let subnet = IpNet::parse(&entry.subnet)
+            .filter(|subnet| subnet.to_string() == entry.subnet)
+            .ok_or("mesh region_info directory subnet is not a canonical network")?;
+        if entry.code == info.code {
+            let own = settings.address.trunc();
+            if (subnet.address(), subnet.prefix()) != (own.address(), own.prefix()) {
+                return Err(
+                    "mesh region_info directory subnet of this region is not the virtual subnet",
+                );
+            }
+        }
+        directory.push(RegionEntry {
+            code: entry.code.clone(),
+            subnet,
+        });
+    }
+    if info.border_addresses.len() > MAX_BORDER_ADDRESSES {
+        return Err("mesh region_info lists too many border addresses");
+    }
+    let mut border_addresses: Vec<Ipv4Addr> = Vec::with_capacity(info.border_addresses.len());
+    for text in &info.border_addresses {
+        let address: Ipv4Addr = text
+            .parse()
+            .map_err(|_| "mesh region_info border address is not an IPv4 address")?;
+        if border_addresses.contains(&address) {
+            return Err("mesh region_info lists a border address twice");
+        }
+        if !settings.address.trunc().contains(IpAddr::V4(address)) {
+            return Err("mesh region_info border address is outside the virtual subnet");
+        }
+        border_addresses.push(address);
+    }
+    Ok(Some(RegionInfo {
+        code: info.code.clone(),
+        directory,
+        border_addresses,
+    }))
 }
 
 impl std::hash::Hash for PathTarget {
@@ -2145,6 +2289,152 @@ mod tests {
     }
 
     #[test]
+    fn region_info_is_a_display_section_checked_as_documented() {
+        let managed = |info: Value| {
+            let mut config = with("network.kind", json!("managed"));
+            config["node"]["role"] = json!("full");
+            config["region_info"] = info;
+            config
+        };
+        let info = |code: &str, directory: Value, borders: Value| json!({"code": code, "directory": directory, "border_addresses": borders});
+        let own = json!({"code": "eu", "subnet": "10.144.144.0/24"});
+        let other = json!({"code": "ap", "subnet": "10.150.0.0/16"});
+        // Absent and null both mean none.
+        assert!(validate(base()).unwrap().region_info.is_none());
+        assert!(validate(managed(Value::Null))
+            .unwrap()
+            .region_info
+            .is_none());
+        let settings = validate(managed(info(
+            "eu",
+            json!([own, other]),
+            json!(["10.144.144.1", "10.144.144.2"]),
+        )))
+        .unwrap();
+        assert_eq!(
+            settings.region_info,
+            Some(RegionInfo {
+                code: "eu".into(),
+                directory: vec![
+                    RegionEntry {
+                        code: "eu".into(),
+                        subnet: IpNet::parse("10.144.144.0/24").unwrap()
+                    },
+                    RegionEntry {
+                        code: "ap".into(),
+                        subnet: IpNet::parse("10.150.0.0/16").unwrap()
+                    },
+                ],
+                border_addresses: vec![
+                    "10.144.144.1".parse().unwrap(),
+                    "10.144.144.2".parse().unwrap()
+                ],
+            })
+        );
+        // Empty lists and an absent own entry are accepted.
+        assert!(validate(managed(info("eu", json!([]), json!([]))))
+            .unwrap()
+            .region_info
+            .is_some());
+        assert!(validate(managed(info("eu", json!([other]), json!([]))))
+            .unwrap()
+            .region_info
+            .is_some());
+
+        let rejected = |value: Value, error: &str| {
+            assert_eq!(validate(value).err(), Some(error), "{error}");
+        };
+        for code in ["", "e", "EU", "1a", "eu-", "a".repeat(17).as_str()] {
+            rejected(
+                managed(info(code, json!([]), json!([]))),
+                "mesh region_info code is not a region ID",
+            );
+        }
+        rejected(
+            managed(info(
+                "eu",
+                json!([{"code": "A", "subnet": "10.150.0.0/16"}]),
+                json!([]),
+            )),
+            "mesh region_info directory code is not a region ID",
+        );
+        rejected(
+            managed(info("eu", json!([other, other]), json!([]))),
+            "mesh region_info directory lists a code twice",
+        );
+        let most: Vec<Value> = (0..MAX_REGION_DIRECTORY)
+            .map(|n| json!({"code": format!("r{n}"), "subnet": format!("10.{}.0.0/16", n % 256)}))
+            .collect();
+        assert!(validate(managed(info("eu", json!(most), json!([])))).is_ok());
+        let mut too_many = most;
+        too_many.push(json!({"code": "zz", "subnet": "10.1.0.0/16"}));
+        rejected(
+            managed(info("eu", json!(too_many), json!([]))),
+            "mesh region_info directory lists too many regions",
+        );
+        for subnet in ["10.150.0.1/16", "10.150.0.0", "nope", " 10.150.0.0/16"] {
+            rejected(
+                managed(info(
+                    "eu",
+                    json!([{"code": "ap", "subnet": subnet}]),
+                    json!([]),
+                )),
+                "mesh region_info directory subnet is not a canonical network",
+            );
+        }
+        rejected(
+            managed(info(
+                "eu",
+                json!([{"code": "eu", "subnet": "10.144.0.0/16"}]),
+                json!([]),
+            )),
+            "mesh region_info directory subnet of this region is not the virtual subnet",
+        );
+        let borders =
+            |n: usize| -> Vec<String> { (1..=n).map(|i| format!("10.144.144.{i}")).collect() };
+        assert!(validate(managed(info(
+            "eu",
+            json!([]),
+            json!(borders(MAX_BORDER_ADDRESSES))
+        )))
+        .is_ok());
+        rejected(
+            managed(info(
+                "eu",
+                json!([]),
+                json!(borders(MAX_BORDER_ADDRESSES + 1)),
+            )),
+            "mesh region_info lists too many border addresses",
+        );
+        rejected(
+            managed(info(
+                "eu",
+                json!([]),
+                json!(["10.144.144.1", "10.144.144.1"]),
+            )),
+            "mesh region_info lists a border address twice",
+        );
+        rejected(
+            managed(info("eu", json!([]), json!(["10.144.145.1"]))),
+            "mesh region_info border address is outside the virtual subnet",
+        );
+        rejected(
+            managed(info("eu", json!([]), json!(["fd00::1"]))),
+            "mesh region_info border address is not an IPv4 address",
+        );
+        // A legacy network takes none.
+        let mut legacy = base();
+        legacy["region_info"] = info("eu", json!([]), json!([]));
+        rejected(legacy, "mesh region_info needs a managed network");
+        // Unknown fields and missing fields are refused like everywhere else.
+        assert!(parse(managed(
+            json!({"code": "eu", "directory": [], "border_addresses": [], "x": 1})
+        ))
+        .is_err());
+        assert!(parse(managed(json!({"code": "eu", "directory": []}))).is_err());
+    }
+
+    #[test]
     fn host_groups_stay_clear_of_known_summary_ranges() {
         // A border node advertises the other regions' subnets; a group
         // range inside one of them is refused.
@@ -2168,6 +2458,10 @@ mod tests {
         assert_eq!(settings.carried_subnets(), vec![lan, range]);
         settings.instance_id = Some("gw-a".into());
         assert_eq!(settings.gateway_groups()[0].1, GatewayRole::Gateway);
+        // A range the host cannot carry: no gateway role for it.
+        settings.withheld_groups = vec![range];
+        assert!(settings.gateway_groups().is_empty());
+        assert_eq!(settings.carried_subnets(), vec![lan]);
     }
 
     #[test]

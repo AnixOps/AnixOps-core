@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use outbound_mesh::config::{encode_key, CustomPath, HostGroup, NetworkKind, PathTarget};
+use outbound_mesh::config::{encode_key, CustomPath, HostGroupUpdate, NetworkKind, PathTarget};
 use outbound_mesh::dns::DnsSettings;
 use outbound_mesh::driver::{self, Channels, Listeners, Snapshot};
 use outbound_mesh::secure::noise::{KeyPair, LEN};
@@ -517,7 +517,7 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
         let (_keep, native_keys) = watch::channel(None);
         let (_keep_dns, dns) = watch::channel(settings.dns.clone());
         let (_keep_paths, paths) = watch::channel(Vec::new());
-        let (_keep_groups, host_groups) = watch::channel(Vec::new());
+        let (_keep_groups, host_groups) = watch::channel(HostGroupUpdate::default());
         // Subnet route overrides belong to the managed networks
         // (`PUT /v1/mesh/subnet_route`); a standalone node has none.
         let (_keep_overrides, route_overrides) = watch::channel(Vec::new());
@@ -686,20 +686,43 @@ pub(crate) fn forwards(settings: &MeshSettings) -> bool {
     settings.role == outbound_mesh::Role::Full && !settings.carried_subnets().is_empty()
 }
 
-/// Keeps only the advertised subnets the machine carries, and returns the
-/// others. A subnet it does not carry would draw traffic that is dropped,
-/// or forwarded by the host outside our rules.
+/// Keeps only the advertised subnets the machine carries, host group
+/// ranges included, and returns the others: a subnet it does not carry
+/// would draw traffic that is dropped, or forwarded by the host outside our
+/// rules. A gateway that cannot carry its group's range acts as no gateway
+/// for it ([`MeshSettings::withheld_groups`]), so that the standby gateway
+/// takes over.
 pub(crate) fn withdraw_uncarried(settings: &mut MeshSettings, carried: &[IpNet]) -> Vec<IpNet> {
+    let groups: Vec<IpNet> = settings
+        .gateway_groups()
+        .into_iter()
+        .map(|(group, _)| group.cidr)
+        .filter(|cidr| !carried.contains(cidr))
+        .collect();
     let withdrawn: Vec<IpNet> = settings
-        .advertise_subnets
-        .iter()
+        .plain_advertised()
+        .into_iter()
         .filter(|subnet| !carried.contains(subnet))
-        .copied()
+        .chain(groups.iter().copied())
         .collect();
     settings
         .advertise_subnets
         .retain(|subnet| carried.contains(subnet));
+    settings.withheld_groups = groups;
     withdrawn
+}
+
+/// Spec §15.7 rule 3 wants no address translation between a host group
+/// and the mesh; macOS and Windows translate what they forward (see
+/// `docs/manual-intervention.md`).
+#[cfg(any(target_os = "macos", windows))]
+fn warn_translated_groups(settings: &MeshSettings, report: &mut HostReport) {
+    if !settings.gateway_groups().is_empty() {
+        report.warn(
+            "forwarding",
+            "this host translates the source of the traffic it forwards for host groups; run host group gateways on Linux",
+        );
+    }
 }
 
 /// Subnets as `a, b, c`.
@@ -709,6 +732,61 @@ pub(crate) fn join_subnets(subnets: &[IpNet]) -> String {
         .map(IpNet::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The ranges of the host groups this node is a gateway or standby gateway
+/// of that the machine does not carry (requirement R10, spec §15.7): no
+/// LAN interface is on the range, or the host does not forward its address
+/// family. A managed network makes them its
+/// [`MeshSettings::withheld_groups`], as `run` does in
+/// [`withdraw_uncarried`], so that the other gateway takes over. Like
+/// `run`, it reads the host's forwarding setting when it starts and when
+/// its groups change; it does not change it.
+#[cfg(target_os = "linux")]
+pub(crate) fn uncarried_groups(settings: &MeshSettings, interface: &str) -> Vec<IpNet> {
+    let groups: Vec<IpNet> = settings
+        .gateway_groups()
+        .into_iter()
+        .map(|(group, _)| group.cidr)
+        .collect();
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let Ok(interfaces) = host_interfaces(interface) else {
+        return groups;
+    };
+    uncarried_of(
+        groups,
+        &interfaces.lan,
+        interface,
+        sysctl_on("/proc/sys/net/ipv4/ip_forward"),
+        sysctl_on("/proc/sys/net/ipv6/conf/all/forwarding"),
+    )
+}
+
+/// Other systems: not used at run time; their managed networks judge by
+/// what the host side set up at start (`managed::withheld_groups`).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn uncarried_groups(_settings: &MeshSettings, _interface: &str) -> Vec<IpNet> {
+    Vec::new()
+}
+
+/// The `groups` that no interface of `lan` is on or whose family the host
+/// does not forward.
+#[cfg(any(target_os = "linux", test))]
+fn uncarried_of(
+    groups: Vec<IpNet>,
+    lan: &[(String, IpNet)],
+    interface: &str,
+    ipv4: bool,
+    ipv6: bool,
+) -> Vec<IpNet> {
+    let on = host_routes::lan_interfaces(lan, &groups, interface);
+    let (carried, _) = linux_carried(carried(&on), ipv4, ipv6);
+    groups
+        .into_iter()
+        .filter(|group| !carried.contains(group))
+        .collect()
 }
 
 /// One line saying whether the host forwards for the advertised subnets
@@ -801,6 +879,7 @@ pub(crate) fn start_host(
         report.forwarding("not_needed", None);
         return HostSide::none();
     }
+    warn_translated_groups(settings, report);
     let (v4, v6): (Vec<IpNet>, Vec<IpNet>) = settings
         .carried_subnets()
         .iter()
@@ -925,6 +1004,7 @@ pub(crate) fn start_host(
             carried: Vec::new(),
         };
     }
+    warn_translated_groups(settings, report);
     let ipv6 = settings.address_v6.is_some();
     let wanted: Vec<IpNet> = settings
         .carried_subnets()
@@ -1007,7 +1087,8 @@ pub(crate) fn start_host(
             return HostSide::none();
         }
     };
-    let advertised = &settings.advertise_subnets;
+    // Its own subnets and the ranges of the host groups it is a gateway of.
+    let advertised = &settings.carried_subnets();
     let lan = host_routes::lan_interfaces(&interfaces.lan, advertised, interface);
     for warning in host_routes::missing_interfaces(&lan, advertised) {
         report.warn("forwarding", &warning);
@@ -1201,8 +1282,9 @@ pub(crate) struct Updates {
     pub dns: watch::Receiver<DnsSettings>,
     /// A new list of custom paths (spec §17.2.8).
     pub paths: watch::Receiver<Vec<CustomPath>>,
-    /// New host groups (spec §15.7).
-    pub host_groups: watch::Receiver<Vec<HostGroup>>,
+    /// New host groups and the ranges among them this machine does not
+    /// carry (spec §15.7, [`uncarried_groups`]).
+    pub host_groups: watch::Receiver<HostGroupUpdate>,
     /// New subnet route overrides (spec §15.4, `PUT /v1/mesh/subnet_route`).
     pub route_overrides: watch::Receiver<Vec<IpNet>>,
 }
@@ -1435,6 +1517,88 @@ pub(crate) async fn serve_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gateway_that_cannot_carry_its_group_range_stops_being_its_gateway() {
+        let net = |text: &str| IpNet::parse(text).unwrap();
+        let text = serde_json::json!({
+            "config_version": 1,
+            "network": { "name": "office", "secret": "s3cret", "kind": "legacy" },
+            "node": { "address": "10.144.144.5/24", "role": "full", "instance_id": "gw-a" },
+            "peers": [{ "server": "peer.example", "port": 40000 }],
+            "subnets": { "advertise": ["192.168.10.0/24", "192.168.20.0/24"] },
+            "host_groups": [
+                { "cidr": "10.127.1.0/24", "gateway": "gw-a" },
+                { "cidr": "10.127.2.0/24", "gateway": "gw-b", "backup_gateway": "gw-a" },
+                { "cidr": "10.127.3.0/24", "gateway": "gw-a" },
+            ],
+        })
+        .to_string();
+        let mut settings = settings_from_json(&text).expect("valid");
+        assert!(forwards(&settings));
+        assert_eq!(settings.carried_subnets().len(), 5);
+        // The host carries one LAN and one group range only.
+        let withdrawn = withdraw_uncarried(
+            &mut settings,
+            &[net("192.168.10.0/24"), net("10.127.3.0/24")],
+        );
+        // The alert lists the subnets and the group ranges alike.
+        assert_eq!(
+            withdrawn,
+            vec![
+                net("192.168.20.0/24"),
+                net("10.127.1.0/24"),
+                net("10.127.2.0/24")
+            ]
+        );
+        assert_eq!(settings.advertise_subnets, vec![net("192.168.10.0/24")]);
+        assert_eq!(
+            settings.withheld_groups,
+            vec![net("10.127.1.0/24"), net("10.127.2.0/24")]
+        );
+        let roles: Vec<IpNet> = settings
+            .gateway_groups()
+            .into_iter()
+            .map(|(group, _)| group.cidr)
+            .collect();
+        assert_eq!(roles, vec![net("10.127.3.0/24")]);
+        assert_eq!(
+            settings.carried_subnets(),
+            vec![net("192.168.10.0/24"), net("10.127.3.0/24")]
+        );
+        // The groups stay known (custom paths and names are checked
+        // against them).
+        assert_eq!(settings.host_groups.len(), 3);
+    }
+
+    #[test]
+    fn a_managed_gateway_withholds_the_group_ranges_the_host_does_not_carry() {
+        let net = |text: &str| IpNet::parse(text).unwrap();
+        let groups = vec![
+            net("10.127.1.0/24"),
+            net("10.127.2.0/24"),
+            net("fd00:127::/64"),
+        ];
+        let lan = vec![
+            ("br0".to_owned(), net("10.127.1.1/24")),
+            ("br1".to_owned(), net("fd00:127::1/64")),
+            ("anixmesh0".to_owned(), net("10.127.2.1/24")),
+        ];
+        // No interface on 10.127.2.0/24 but our own; IPv6 not forwarded.
+        assert_eq!(
+            uncarried_of(groups.clone(), &lan, "anixmesh0", true, false),
+            vec![net("10.127.2.0/24"), net("fd00:127::/64")]
+        );
+        // ip_forward=0: no group is carried.
+        assert_eq!(
+            uncarried_of(groups.clone(), &lan, "anixmesh0", false, true),
+            vec![net("10.127.1.0/24"), net("10.127.2.0/24")]
+        );
+        assert_eq!(
+            uncarried_of(groups, &lan, "anixmesh0", true, true),
+            vec![net("10.127.2.0/24")]
+        );
+    }
 
     #[test]
     fn linux_carries_only_the_families_the_host_forwards() {

@@ -55,12 +55,14 @@ fn same_settings(running: &MeshSettings, wanted: &MeshSettings) -> bool {
     running == wanted && running.local_addresses() == wanted.local_addresses()
 }
 
-/// [`same_settings`] apart from the `external_routes` labels, which only
-/// name subnets in the snapshot: a running network serves outbounds built
+/// [`same_settings`] apart from the `external_routes` labels and
+/// `region_info`, which only name subnets, members and regions in the
+/// snapshot: a running network serves outbounds built
 /// with other labels.
 fn same_but_labels(running: &MeshSettings, wanted: &MeshSettings) -> bool {
     let mut running = running.clone();
     running.external_routes.clone_from(&wanted.external_routes);
+    running.region_info.clone_from(&wanted.region_info);
     same_settings(&running, wanted)
 }
 

@@ -50,7 +50,7 @@ use mesh_bridge::{
     SystemHost,
 };
 use outbound_mesh::bridge::ExternalBridge;
-use outbound_mesh::config::{encode_key, CustomPath, HostGroup, PathTarget};
+use outbound_mesh::config::{encode_key, CustomPath, HostGroupUpdate, PathTarget};
 use outbound_mesh::dns::DnsSettings;
 use outbound_mesh::driver::{Listeners, Snapshot};
 use outbound_mesh::secure::noise::KeyPair;
@@ -538,7 +538,7 @@ struct Running {
     native_keys: watch::Sender<Option<Vec<[u8; 32]>>>,
     dns: watch::Sender<DnsSettings>,
     paths: watch::Sender<Vec<CustomPath>>,
-    host_groups: watch::Sender<Vec<HostGroup>>,
+    host_groups: watch::Sender<HostGroupUpdate>,
     /// The subnet route overrides, handed to the running driver.
     route_overrides: watch::Sender<Vec<IpNet>>,
     snapshot: watch::Receiver<Snapshot>,
@@ -553,6 +553,16 @@ struct Running {
     host_alerts: Vec<Alert>,
     /// The host changes, undone by `stop_running` after the task ends.
     host: Arc<HostHold>,
+    /// The subnets and group ranges the host side set up forwarding for
+    /// (macOS, Windows); `None` on Linux, where the host is looked at again
+    /// whenever the groups change ([`withheld_groups`]).
+    host_carried: Option<Vec<IpNet>>,
+    /// The group ranges the driver has as withheld now.
+    withheld: Vec<IpNet>,
+    /// Those of them the host side listed in `host_alerts` at start.
+    withheld_listed: Vec<IpNet>,
+    /// The alert for the other withheld ranges ([`update_groups`]).
+    group_alert: Option<Alert>,
 }
 
 impl ManagedMesh {
@@ -1020,6 +1030,11 @@ impl Inner {
                             State::Refused(FailureCode::StartRefused, detail),
                         );
                     }
+                    // The bridge may have switched forwarding on: the
+                    // group ranges withheld at launch are looked at again.
+                    if !settings.gateway_groups().is_empty() {
+                        update_groups(&mut running, &settings, false);
+                    }
                 }
                 taken.push(running.interface.clone());
                 instance(settings, State::Running(Box::new(running)))
@@ -1314,7 +1329,7 @@ fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
                     let _ = running.paths.send(settings.paths.clone());
                 }
                 if instance.settings.host_groups != settings.host_groups {
-                    let _ = running.host_groups.send(settings.host_groups.clone());
+                    update_groups(running, settings, true);
                 }
                 true
             } else if same_but_bridge_allow(&instance.settings, settings) {
@@ -1350,11 +1365,13 @@ fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
     update
 }
 
-/// Whether a waiting network takes new `external_routes` labels without
-/// being stopped: they only name subnets in the snapshot.
+/// Whether a waiting network takes new `external_routes` labels and
+/// `region_info` without being stopped: they only name subnets and
+/// regions in the snapshot.
 fn labels_only(old: &MeshSettings, new: &MeshSettings) -> bool {
     let mut old = old.clone();
     old.external_routes.clone_from(&new.external_routes);
+    old.region_info.clone_from(&new.region_info);
     old == *new
 }
 
@@ -1369,6 +1386,7 @@ fn same_but_bridge_allow(old: &MeshSettings, new: &MeshSettings) -> bool {
             let mut old = old.clone();
             old.external_bridge.clone_from(&new.external_bridge);
             old.external_routes.clone_from(&new.external_routes);
+            old.region_info.clone_from(&new.region_info);
             old == *new
         }
         _ => false,
@@ -1381,8 +1399,9 @@ fn running_ok(running: &Running) -> bool {
 
 /// Whether `new` differs from `old` only in what a running network takes
 /// without a restart: the native key list, the `dns` section, the custom
-/// paths, the host groups and the `external_routes` labels (display only:
-/// a node keeps them with its settings and nothing reads them).
+/// paths, the host groups, and the `external_routes` labels and
+/// `region_info` (display only: a node keeps them with its settings and
+/// nothing reads them).
 fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
     // macOS and Windows: the host changes are made at start for the
     // subnets carried then (gateway groups among them), so a change of
@@ -1393,6 +1412,7 @@ fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
     let mut old = old.clone();
     old.native_keys.clone_from(&new.native_keys);
     old.external_routes.clone_from(&new.external_routes);
+    old.region_info.clone_from(&new.region_info);
     old.dns.clone_from(&new.dns);
     old.paths.clone_from(&new.paths);
     old.host_groups.clone_from(&new.host_groups);
@@ -1437,16 +1457,9 @@ async fn stop(instance: Instance) {
 }
 
 async fn stop_running(mut running: Running) {
-    if let Some(mut bridge) = running.bridge.take() {
-        // On failure the bridge's drop tries once more, and the next
-        // start-up cleanup clears what is left.
-        if let Err(error) = bridge.remove() {
-            eprintln!(
-                "mesh: removing the bridge of {}: {error}",
-                running.interface
-            );
-        }
-    }
+    // The node withdraws its advertisement and keeps forwarding for the
+    // wait that follows (spec §15.7 rule 6), so the bridge, whose routes are
+    // part of that advertisement, goes only once the node has stopped.
     if let Some(stop) = running.stop.take() {
         let _ = stop.send(());
     }
@@ -1459,8 +1472,19 @@ async fn stop_running(mut running: Running) {
         running.task.abort();
         let _ = (&mut running.task).await;
     }
-    // After the task, however it ended: the host is back before the
-    // network counts as stopped and anything starts in its place.
+    if let Some(mut bridge) = running.bridge.take() {
+        // On failure the bridge's drop tries once more, and the next
+        // start-up cleanup clears what is left.
+        if let Err(error) = bridge.remove() {
+            eprintln!(
+                "mesh: removing the bridge of {}: {error}",
+                running.interface
+            );
+        }
+    }
+    // After the task and the bridge, however the task ended: the host is
+    // back before the network counts as stopped and anything starts in its
+    // place.
     running.host.shutdown().await;
 }
 
@@ -1507,11 +1531,25 @@ async fn launch(
     // program's interface; held until the network ends.
     let own = crate::host_routes::claim_own_interface(&name);
     let (forwarder, host_alerts, served) = host_side(settings, &name, &listeners).await;
+    // What the host side left of the advertised subnets and group ranges,
+    // for the group changes to come; Linux looks at the host each time.
+    let host_carried = host_carried(&served);
+    let withheld = served.withheld_groups.clone();
+    // macOS and Windows list them in the host side's alert already.
+    let withheld_listed = if host_carried.is_some() {
+        withheld.clone()
+    } else {
+        Vec::new()
+    };
+    let group_alert = group_alert(&withheld, &withheld_listed);
     let (stop, stopped) = oneshot::channel::<()>();
     let (native_keys, keys) = watch::channel(settings.native_keys.clone());
     let (dns, dns_settings) = watch::channel(settings.dns.clone());
     let (paths, path_list) = watch::channel(settings.paths.clone());
-    let (host_groups, groups) = watch::channel(settings.host_groups.clone());
+    let (host_groups, groups) = watch::channel(HostGroupUpdate {
+        groups: served.host_groups.clone(),
+        withheld: served.withheld_groups.clone(),
+    });
     let (route_overrides, overrides) = watch::channel(overrides);
     let (snapshots, snapshot) = watch::channel(Snapshot::default());
     let exit = Arc::new(Mutex::new(None));
@@ -1592,6 +1630,10 @@ async fn launch(
         started: Instant::now(),
         host_alerts,
         host: held,
+        host_carried,
+        withheld,
+        withheld_listed,
+        group_alert,
     })
 }
 
@@ -1665,13 +1707,84 @@ type HostGuard = Option<Box<dyn serve::HostForwarder>>;
 
 /// Linux: the managed networks change nothing on the host here; the host
 /// router does that (docs/architecture/mesh-module.md, "Linux 主机改动").
+/// Only the host group ranges it is a gateway of are checked, read-only:
+/// a range the machine does not carry is withheld ([`withheld_groups`]).
 #[cfg(target_os = "linux")]
 async fn host_side(
     settings: &MeshSettings,
-    _interface: &str,
+    interface: &str,
     _listeners: &Listeners,
 ) -> (HostGuard, Vec<Alert>, MeshSettings) {
-    (None, Vec::new(), settings.clone())
+    let mut served = settings.clone();
+    served.withheld_groups = withheld_groups(settings, interface, &None);
+    log_withheld(&served.network_name, &served.withheld_groups);
+    // The alert is the network's own (`Running::group_alert`): it follows
+    // the group changes.
+    (None, Vec::new(), served)
+}
+
+/// The alert for the group ranges this node is a gateway of but does not
+/// carry, less those the host side already listed at start (`listed`,
+/// macOS and Windows, in [`withdrawn_alert`]).
+fn group_alert(withheld: &[IpNet], listed: &[IpNet]) -> Option<Alert> {
+    let new: Vec<IpNet> = withheld
+        .iter()
+        .filter(|cidr| !listed.contains(cidr))
+        .copied()
+        .collect();
+    if new.is_empty() {
+        return None;
+    }
+    let why = if cfg!(target_os = "linux") {
+        "this machine does not carry them (no interface on the range, or the host does not forward)"
+    } else {
+        "forwarding was set up without them when the network started; they are carried once it starts again"
+    };
+    Some(Alert {
+        code: AlertCode::AdvertiseWithdrawn,
+        address: None,
+        peer: String::new(),
+        detail: format!("{}: {why}", serve::join_subnets(&new)),
+    })
+}
+
+/// Hands the instance's host groups to the running driver with the ranges
+/// this machine does not carry now, and updates the alert. `force`: also
+/// when the withheld ranges did not change (the groups did).
+fn update_groups(running: &mut Running, settings: &MeshSettings, force: bool) {
+    let withheld = withheld_groups(settings, &running.interface, &running.host_carried);
+    if !force && withheld == running.withheld {
+        return;
+    }
+    if withheld != running.withheld {
+        log_withheld(&settings.network_name, &withheld);
+    }
+    running.group_alert = group_alert(&withheld, &running.withheld_listed);
+    running.withheld.clone_from(&withheld);
+    let _ = running.host_groups.send(HostGroupUpdate {
+        groups: settings.host_groups.clone(),
+        withheld,
+    });
+}
+
+/// Logs the withheld group ranges, if any, on the standard error.
+fn log_withheld(network: &str, withheld: &[IpNet]) {
+    if !withheld.is_empty() {
+        eprintln!(
+            "mesh: {network}: advertise_withdrawn: not a gateway for {}, this machine does not carry them",
+            serve::join_subnets(withheld)
+        );
+    }
+}
+
+/// What the host side set up forwarding for: `None` on Linux, where
+/// [`withheld_groups`] looks at the host itself.
+fn host_carried(served: &MeshSettings) -> Option<Vec<IpNet>> {
+    if cfg!(target_os = "linux") {
+        None
+    } else {
+        Some(served.carried_subnets())
+    }
 }
 
 /// macOS and Windows (requirement R10), as for `anixops-mesh run`: puts
@@ -1802,6 +1915,28 @@ fn withdrawn_alert(withdrawn: &[IpNet], report: &serve::HostReport) -> Option<Al
     })
 }
 
+/// The host group ranges this node is a gateway of but the machine does not
+/// carry (requirement R10, spec §15.7, [`serve::uncarried_groups`]): the
+/// node acts as no gateway for them, so that the other gateway takes over.
+fn withheld_groups(
+    settings: &MeshSettings,
+    interface: &str,
+    host_carried: &Option<Vec<IpNet>>,
+) -> Vec<IpNet> {
+    let withheld = match host_carried {
+        // A range the host side did not set up forwarding for is not
+        // carried until the network starts again.
+        Some(carried) => settings
+            .gateway_groups()
+            .into_iter()
+            .map(|(group, _)| group.cidr)
+            .filter(|cidr| !carried.contains(cidr))
+            .collect(),
+        None => serve::uncarried_groups(settings, interface),
+    };
+    withheld
+}
+
 /// A start failure: `busy` when the resource is taken.
 fn refusal(what: &str, error: &io::Error, busy: FailureCode) -> (FailureCode, String) {
     let code = match error.kind() {
@@ -1866,6 +2001,7 @@ fn network_status(instance: &Instance) -> ManagedNetworkStatus {
                     running.started.elapsed(),
                 );
                 status.alerts.extend(running.host_alerts.iter().cloned());
+                status.alerts.extend(running.group_alert.iter().cloned());
             }
             // The rules stay until the network is stopped or replaced.
             bridge_status(&mut status, running.bridge.as_ref());
@@ -2173,6 +2309,7 @@ fn instance_id(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use outbound_mesh::config::HostGroup;
     use outbound_mesh::driver::Member;
     use outbound_mesh::node::SyncOversize;
     use outbound_mesh::paths::PathStatus;
@@ -2737,7 +2874,7 @@ mod tests {
         let (native_keys, _keys) = watch::channel(None);
         let (dns, _dns) = watch::channel(DnsSettings::default());
         let (paths, _paths) = watch::channel(Vec::new());
-        let (host_groups, _groups) = watch::channel(Vec::new());
+        let (host_groups, _groups) = watch::channel(HostGroupUpdate::default());
         let (route_overrides, mut overrides) = watch::channel(Vec::new());
         let (_snapshots, snapshot) = watch::channel(Snapshot::default());
         lock(&mesh.inner.networks).push(Instance {
@@ -2759,6 +2896,10 @@ mod tests {
                 started: Instant::now(),
                 host_alerts: Vec::new(),
                 host: Arc::new(HostHold::new("office", None)),
+                host_carried: None,
+                withheld: Vec::new(),
+                withheld_listed: Vec::new(),
+                group_alert: None,
             })),
         });
         mesh.set_subnet_route("mesh-cn".into(), net("192.168.10.0/24"), SubnetRoute::Mesh)

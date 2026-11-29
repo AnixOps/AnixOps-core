@@ -8,6 +8,9 @@
 
 - `external_routes`（#450 审计 M-1、L-1–L-4）：只改标注后旧 profile 的组网出站照常连接；`name` 拒绝空白与控制字符，`cidr` 拒绝默认路由与虚拟网段重叠；暂缓中的网络与桥接放行名单同时改动时也不因标注重建。
 - 外部网络桥接的启动清理（#347/#395 审计低危项）：有活动标记但清理没有完成时（找不到 `nft`、删表失败、删除连接跟踪条目失败、标记读不出），标记保留，并在顶层与每个网络的 `alerts` 中给出新告警 `external_bridge_cleanup_failed`，各网络省略 `externalBridge`；此前只写日志，找不到 `nft` 时还会删除标记。删表后未能删除的连接跟踪名单写入标记，下次启动一并删除。主机锁被占用时重试约 2 秒，避免与开关关闭进程的短暂清理撞上后整个生命周期都处于 `external_bridge_lock_held`。文档补充命名空间前提、持锁与清理失败的处理步骤和 Agent 状态文件的完整路径。
+- 边界节点不再把落在本网络某组地址段内（含相等）的其他区域汇总网段通告进本区，组变化时立即重算；本机承载网段变化（如热更新增组）后汇总网段按剩余名额重新裁剪，字段 5 合计不超过 256 条（本机设置的通告在前）。受管网络停机改为先撤回通告、等节点停止后再拆除外部网络桥接规则，撤回等待期间桥接路由不再被黑洞（规范 §15.7 第 6 条）。
+- 宿主组的组地址段不再能被拆开（需求 R25）：其他节点通告的、落在某组地址段内且前缀更长的网段（如组内单台虚拟机的 /32）记为冲突，列入 `overlaps`，不选路、不装系统路由，也不用于入站来源检查，以免任意成员截走或冒用组内单台虚拟机的流量。规范 §15.7 第 5、6 条改为与实现一致：备用网关只在网关不在线时通告；虚拟机发出的包须经当前通告者转出，部署层须让虚拟机的下一跳随通告切换。
+- 宿主组网关只通告本机承载的组地址段（需求 R10、R21），独立节点（`anixops-mesh run`）与受管网络（`anixcore`）相同：组地址段找不到承载它的本机接口、或该地址族不转发时，本节点不再充当该组的网关或备用网关（不通告、不代为通告、不接收该段流量），并告警 `advertise_withdrawn`（受管网络写在标准错误），由另一台网关接管。主机的转发设置在网络启动和组变化时读取，内核不修改它。此前 Linux 网关在 `ip_forward=0` 时仍通告组地址段，流量被丢弃，并压住备用网关。
 - 无 Agent 设备支持地区申请与撤回：打开地区测量（`enroll --regions`）时额外列出 `mesh_region_request_state`；配置中的网络可带 `region_request`（按内核校验，未打开时仍为多余字段使整份无效），保存在 `config.json` 但不交给内核网络配置；当前地区所在网络有待处理申请时地区对象的 `request_pending` 置位，不再给出迁区建议。新增子命令 `region-request --region CODE [--reason TEXT]` 与 `--withdraw`（`POST`/`DELETE /api/v5/mesh/device/region-change`），未打开地区测量时退出码 2（`regions_off`），其余退出码与 `subnet-request` 一致，面板拒绝（400、404、409、413）为 10。设备拒绝带 `responder` 的 `region`（整份配置不应用）；接入时除 401、409 外的目录问题（含 60 秒测量超时）记录 `directory_unavailable` 后不带时延继续，开始测量前输出 `measuring_regions`；接入应答中不合规的 `region` 丢弃并记录 `region_rejected`；关闭地区测量后遗留的 `region` 与 `region_request` 被忽略（`region_ignored`）。
 - 无 Agent 设备（Linux）：程序新建的状态目录在 `anixops-mesh` 组存在时为 0710、属组 `anixops-mesh`，组员可以使用 `device-status`（此前目录为 0700，只有 root 能穿过目录访问 0660 的 `status.sock`）；目录中的文件仍为 0600，组员不能列出目录。组不存在时仍为 0700，已存在的目录不改动。属组与权限经以 `O_NOFOLLOW` 打开的目录描述符修改。
 - 无 Agent 设备的上报带接管摘要：状态目录下 `takeover/takeover.json` 有未撤销的步骤时，`POST /api/v5/mesh/device/report` 另带 `takeover: {"found","stopped","error"}`，`stopped` 为停止的服务、启动项与进程名（去重排序，至多 64 项，每项至多 256 字节）；记录无法读取时只带固定文本 `takeover record unreadable`，不含路径与错误详情；没有记录或已全部回滚时不带。记录出现或变化也算上报内容的变化，随之提前上报。
@@ -22,6 +25,7 @@
 - 组网驱动启动前发出的 `native_keys`、`paths`、`host_groups` 热更新不再被丢弃：此前独立节点在启动窗口内（扫描网卡期间，最长约 10 秒）收到的这些更新会被丢掉，面板在节点启动后几秒内从 `native_keys` 撤下的密钥会一直被接纳，直到网络重启。
 - 嵌入式引擎的 `mesh_status` 快照给出名字视图 `names[]`、`refusedNames[]`（需求 R28，字段同节点管理 API）；隧道会把某个名字与其他运行中网络的地址合并应答时（全名、短名或单标签查询，不论后缀与地区），`duplicate` 为 `true`，新增可省字段 `duplicateNetworks` 按 id 字节序列出这些网络。
 - 节点程序（内核 0.4，`mesh_regions` 开启时）接受各网络配置中的 `region_request`（面板回送的迁区申请状态，附录 D.7 第 3 条），同时声明 `mesh_region_request_state`；当前区域网络的申请为 `pending` 时 `region_probe.suggestion` 为 `null`（D.9.2）。该字段不属于网络设置，只有它变化时网络不重启；`mesh_regions` 关闭时任一网络带该键（含 `null`）整份返回 400（`regions_disabled`）。
+- 嵌入式引擎的 `mesh_status` 快照据组网配置新增的 `region_info`（内核 0.4，能力 `mesh_region_info`，规范 §15.6 第 8 条）给出 `self.region`、边界成员的 `members[].role = border`、`subnets[].kind = summary` 与 `subnets[].region`（其他 `kind` 为本区域代码或 `null`）、顶层 `regions[]`（本地区在前，其余按代码字节序；`name` 恒为空串）与恒为空数组的 `links`；不给出 `self.backbone`。配置 `region_info: null | {code, directory[{code, subnet}] (≤256), border_addresses[] (≤64)}` 逐项校验（地区代码、规范化 CIDR、本地区网段须等于本网络虚拟网段、边界地址须在虚拟网段内且不重复），`kind = legacy` 的网络带非 `null` 值被拒；只显示，不改变路由、通告与访问控制，只改动这一节时运行中的网络不重建。控制命令 `capabilities` 新增 `capabilities.mesh_features`（`mesh` 为 `true` 时为 `["mesh_region_info"]`，否则为空数组），客户端只在列出 `mesh_region_info` 时注入 `region_info`。
 
 ### 引擎
 
