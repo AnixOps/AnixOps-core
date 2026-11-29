@@ -6,6 +6,7 @@
 
 ### Mesh
 
+- 无 Agent 设备的受管网络在 macOS、Windows 上接入主机改动（需求 R10，与 `anixops-mesh run` 共用 `start_host`）：Windows 上监听的完整节点加入站规则；完整节点通告子网时开转发与源地址转换，停止时撤销；只有需要主机改动的网络才做；上次异常退出留下的改动在 macOS 上于设备启动时、在 Windows 上于第一个需要主机改动的网络启动前放回，每个进程只成功放回一次；停止网络时最多等 30 秒撤销完成。本机不承载的通告网段不再通告，新增告警 `advertise_withdrawn`；Windows 主机锁被其他进程持有时告警 `subnet_router_lock_held`。设备卸载脚本停止服务后调用 `restore-host`。Linux 受管网络不变。
 - 组网端到端启用宿主组（P04）、自定义路径与回落（P07、P08）、内网域名（P10）四个场景；`anixops-mesh run` 状态行新增 `advertising`、`standing_in` 与 `paths`（取值同 `GET /v1/mesh`），独立节点也能看到宿主组接管与路径回落（R9 要求报告不可达的途经点）。
 - 无 Agent 设备支持地区测量（默认关闭）：`enroll --regions` 在 `device.json` 记下 `regions`，设备列出 `mesh_region_probe`，接受配置（与接入应答）中的 `region` 并交给受管组网（先按内核的地区校验检查，不合规则整份不应用），每 6 小时测量一轮并在上报中带 `region_probe`；未打开时 `region` 仍使整份应答无效。接入时没有 `--latency` 且打开地区测量，用接入凭据读取 `GET /api/v5/mesh/device/directory` 并测一轮作为接入时延（404 则不带时延继续）。地区申请与撤回暂不支持。
 - 外部网络地址的显示信息（内核 0.4，需求 R36，规范 §15.12）：组网配置接受 `external_routes: [{cidr, bridge, name?}]`（最多 256 项；`cidr` 须为规范文本且不重复，`bridge` 为设备实例 ID，`name` 为 1–64 个字符），不改变路由、通告与访问控制。嵌入式引擎的 `mesh_status` 新增 `subnets[].kind`（`host_group`、`external`、`lan`；`summary` 需成员角色，暂按 `lan` 给出）、`hostGroup`、`bridge`、`name` 与 `members[].bridgesExternal`；只改这一节时网络不重建。anixcore 不声明 `mesh_external_routes`（节点不提供成员快照），收到时照常接受、不重启网络。

@@ -99,8 +99,22 @@ function Stop-Ours {
     }
 }
 
+# Puts back the forwarding, firewall rules and address translation a device
+# that died left. The stopped service may hold the host lock for a moment
+# while its process exits, so a refusal is retried.
+function Restore-Host {
+    if (-not (Test-Path -LiteralPath $Bin)) { return }
+    for ($try = 0; $try -lt 5; $try++) {
+        & $Bin restore-host | Out-Null
+        if ($LASTEXITCODE -eq 0) { return }
+        Start-Sleep -Seconds 2
+    }
+    Say "warning: host changes could not be restored; run '$Bin restore-host' as administrator"
+}
+
 if ($Uninstall) {
     Stop-Ours
+    Restore-Host
     if (Test-Path -LiteralPath $ProgramDir) { Remove-Item -Recurse -Force -LiteralPath $ProgramDir }
     if ($Purge) {
         if (Test-Path -LiteralPath $State) { Remove-Item -Recurse -Force -LiteralPath $State }
