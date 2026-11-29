@@ -397,7 +397,32 @@ fn restore_host() -> Result<ExitCode, ExitCode> {
     ))
 }
 
+/// `--region`, `--reason` and `--withdraw` belong to `region-request`
+/// only; any other command refuses them rather than ignore them (a
+/// mistyped `enroll --region eu` would otherwise enrol without measuring).
+fn check_region_flags(command: &str, options: &Options) -> Result<(), String> {
+    if command == "region-request" {
+        return Ok(());
+    }
+    let given: Vec<&str> = [
+        ("--region", options.region.is_some()),
+        ("--reason", options.reason.is_some()),
+        ("--withdraw", options.withdraw),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if given.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} only for region-request, not {command}",
+        given.join(", ")
+    ))
+}
+
 fn run(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
+    check_region_flags(command, options).map_err(|detail| fail("usage", &detail))?;
     let host = RealHost::default();
     match command {
         "version" => {
@@ -548,5 +573,53 @@ fn main() -> ExitCode {
     };
     match run(command, &options) {
         Ok(code) | Err(code) => code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn region_flags_are_refused_outside_region_request() {
+        for (command, flags) in [
+            ("enroll", &["--region", "eu"][..]),
+            ("enroll", &["--reason", "closer"]),
+            ("device-status", &["--withdraw"]),
+            (
+                "subnet-request",
+                &["--cidr", "10.0.0.0/24", "--region", "eu"],
+            ),
+            ("detect", &["--withdraw"]),
+        ] {
+            let options = parse(&args(flags)).unwrap();
+            let error = check_region_flags(command, &options).unwrap_err();
+            assert!(error.contains(command), "{error}");
+        }
+        let options = parse(&args(&["--region", "eu", "--withdraw"])).unwrap();
+        let error = check_region_flags("enroll", &options).unwrap_err();
+        assert!(error.starts_with("--region, --withdraw"), "{error}");
+    }
+
+    #[test]
+    fn region_request_still_takes_its_flags() {
+        for flags in [
+            &["--region", "eu", "--reason", "closer"][..],
+            &["--withdraw"],
+            &["--region", "eu"],
+        ] {
+            let options = parse(&args(flags)).unwrap();
+            assert!(check_region_flags("region-request", &options).is_ok());
+        }
+    }
+
+    #[test]
+    fn other_commands_without_region_flags_pass() {
+        let options = parse(&args(&["--regions", "--control", "https://x"])).unwrap();
+        assert!(check_region_flags("enroll", &options).is_ok());
     }
 }

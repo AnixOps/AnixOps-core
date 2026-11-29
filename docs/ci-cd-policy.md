@@ -156,7 +156,9 @@ sing-box 的 `naive` 出站要从二进制同目录加载 release 包里的 `lib
 许可说明：上游示例文件（如 XTLS/Xray-examples、各客户端文档里的配置）只在 `source` 里放链接，不得把其内容复制进
 本仓库；客户端配置一律按各客户端公开的配置项自行编写。参考客户端二进制只在 CI 中下载运行，不随产物分发。
 
-CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 run。`main`、tag 与手动触发的 run 不会被取消，保证每个合并提交都有完整的验证结果。
+CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 run。`main`、tag、手动触发和合并队列（`merge_group`）的 run 不会被取消，保证每个合并提交都有完整的验证结果。
+
+启用合并队列后：pull request 上 `changes` 作业输出 `macos=false`、`macos_deferred=true`，去掉 `validation_matrix` 与 `mesh-node-desktop` 里的 macOS 项并跳过 `script-runtime-jsc`、`ios-runtime-static-libs`，`CI summary` 把它们记为“deferred to merge queue”；`merge_group` 运行与 PR 相同的分类（`base_sha..head_sha`），所有选中的任务都必须通过。检测队列（`rules/branches/main` 中存在 `merge_queue` 规则）失败、规则不存在或 PR 带 `ci:apple` 标签时不推迟。推送到 `main` 的提交若已有同一 SHA 且 `CI summary` 成功的 `merge_group` run，则照常分类并运行 Linux 和 Windows 任务（它们在 `main` 上保存构建缓存），只去掉 macOS 任务（`verified_by_merge_queue`，`CI summary` 记为 verified in merge queue run N）；tag、`release/*` 和手动触发不适用。`schedule`（每天 02:47 UTC，仅默认分支）运行与手动触发相同的完整矩阵并允许保存缓存，用来刷新 macOS 缓存。发布门禁（`release-ci-gate`）同样接受该 `merge_group` run，但不接受 `schedule` 的 run。
 
 ### CI 缓存策略
 

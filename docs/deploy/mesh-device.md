@@ -15,7 +15,7 @@
 | `device-status --state-dir DIR` | 经本机状态套接字读取快照（JSON），供 LuCI 与排障 | 0；1 服务未运行 |
 | `device-config --state-dir DIR` | 读取状态目录中的 `config.json`，只把 OpenWrt 防火墙需要的字段打印为一行 JSON（见「状态目录」与「运行身份」）；没有 `config.json` 时为空的网络列表；经已打开的目录描述符读取，不跟随符号链接，只接受普通文件，至多 1 MiB | 0；2 状态目录错误（目录或文件不合要求、不是合法配置、超过 1 MiB） |
 
-`capabilities` 的命令列表包含 `enroll`、`device`、`device-status` 时，安装器才走无 Agent 路径。`capabilities` 另有布尔值 `identity_switch`：Linux 构建为 `true`（含「运行身份」一节的身份切换），其他平台为 `false`。受管组网在 Linux（含 OpenWrt）、macOS、Windows 上编译，这些命令（含 `subnet-request`、`device-config`）在这三个平台的构建中都列出，行为与退出码在三个平台上相同；平台之间只有状态目录、本机状态接口与服务管理不同（见下文）。`--state-dir` 省略时为默认状态目录。实现见 `apps/mesh-node/src/device_run.rs`（传输 `https.rs`，本机状态接口 `local_status.rs`，Windows 访问控制 `win_security.rs`）。
+`capabilities` 的命令列表包含 `enroll`、`device`、`device-status` 时，安装器才走无 Agent 路径。`capabilities` 另有布尔值 `identity_switch`：Linux 构建为 `true`（含「运行身份」一节的身份切换），其他平台为 `false`。受管组网在 Linux（含 OpenWrt）、macOS、Windows 上编译，这六个命令（`enroll`、`device`、`device-status`、`device-config`、`subnet-request`、`region-request`）在这三个平台的构建中都列出，行为与退出码在三个平台上相同；平台之间只有状态目录、本机状态接口与服务管理不同（见下文）。`--state-dir` 省略时为默认状态目录。`--region`、`--reason`、`--withdraw` 只属于 `region-request`；其他子命令带这些参数时以退出码 2（`usage`）拒绝，而不是忽略（例如误写的 `enroll --region eu` 不会在没有打开地区测量的情况下接入成功）。实现见 `apps/mesh-node/src/device_run.rs`（传输 `https.rs`，本机状态接口 `local_status.rs`，Windows 访问控制 `win_security.rs`）。
 
 凭据从文件读取（安装器写入 0600 临时文件，用后删除），不从命令行参数读取，避免出现在进程列表与 shell 历史中。
 
@@ -127,7 +127,7 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 - 面板据此在配置的 `data.region`（接入应答为 `data.config.region`）下发地区对象，由内核的地区校验检查，不合规时整份配置不应用并记录 `config_rejected`；通过后交给受管组网，由内核每 6 小时重新测量一轮，历史保存在状态目录的 `region-probe.json`；
 - 上报带顶层 `region_probe`（受管组网状态中的同名字段，原样转交，不改写；没有时不带）。
 
-未打开时，配置中出现 `region` 与其他多余字段一样使整份应答无效。接入时没有 `--latency` 且打开了地区测量，会先用接入凭据（不被消耗）`GET {control}/api/v5/mesh/device/directory` 取面板的地区目录并测一轮（不加随机等待）；开始测量前向标准错误输出一行 `measuring_regions`（带地区数），测量总时限 60 秒，结果作为接入的 `latencies`：200 应答必须是 `{"data":<目录>}`。只有 401、409 使接入失败（退出码 8）；其他情况（404、其他状态码、传输错误、应答超限或非 JSON、目录无效、测量超时）都记录 `directory_unavailable`（`kind` 为状态码、`transport`、`invalid_directory` 或 `timeout`），不带时延继续接入。给出 `--latency` 或未打开时不发此请求。
+未打开时，配置中出现 `region` 与其他多余字段一样使整份应答无效。接入时没有 `--latency` 且打开了地区测量，会先用接入凭据（不被消耗）`GET {control}/api/v5/mesh/device/directory` 取面板的地区目录并测一轮（不加随机等待）；开始测量前向标准错误输出一行 `measuring_regions`（带地区数），测量总时限 60 秒，到时已测完的边界节点照常计入结果（记录 `measure_partial`，带 `timed_out`、`skipped`、`measured`），未测完的地区不给时延；一轮至多探测 384 个边界节点（按地区轮流各取一个、再取下一个，次序固定，其余记入 `skipped`），广播、组播、未指定地址的目标不探测；结果作为接入的 `latencies`：200 应答必须是 `{"data":<目录>}`。只有 401、409 使接入失败（退出码 8）；其他情况（404、其他状态码、传输错误、应答超限或非 JSON、目录无效）都记录 `directory_unavailable`（`kind` 为状态码、`transport`、`invalid_directory` 或 `timeout`（请求本身超时）），不带时延继续接入。给出 `--latency` 或未打开时不发此请求。
 
 接入应答中的 `region` 在保存前按配置校验的同一规则检查；不合规时丢弃 `region`（记录 `region_rejected`，只写字段名与规则）仍完成接入，此时凭据已被消耗，不能失败。关闭地区测量后，`config.json` 中遗留的 `region` 与网络的 `region_request` 被忽略（记录一次 `region_ignored`），不使服务退出。回退到不支持 `--regions` 的旧版本前，须先不带 `--regions` 重新接入：旧版本拒绝带 `regions` 的 `device.json`。
 

@@ -18,6 +18,17 @@
 
 本机只负责代码和文档编写；测试、构建、编译、打包和发布验证必须在 GitHub Actions 中运行。
 
+## 合并队列
+
+- `main` 使用 GitHub 合并队列。pull request 只跑快速检查，不占用 macOS runner（macOS 任务：workspace-smoke / go-build-test / rust-build-test 的 macOS 项、mesh-node-desktop 的 macOS 项、script-runtime-jsc、ios-runtime-static-libs）；这些任务在合并队列（`merge_group` 事件）里和其余任务一起完整运行，通过后提交才会进入 `main`。
+- 线程在 PR 其余检查全绿后用自动合并（auto-merge）把 PR 放入队列，不再直接合并。
+- 需要提前看 macOS 结果时，给 PR 加 `ci:apple` 标签并重新运行 CI，macOS 任务就在 PR 上运行。
+- 队列里的 PR 失败会被移出队列；修好后重新入队。
+- 队列已验证的提交推送到 `main` 后，push 触发的 CI 照常运行 Linux 和 Windows 任务（它们写 `main` 的构建缓存，供所有 PR 恢复），只跳过 macOS 任务（`CI summary` 里记为“verified in merge queue run N”）；tag、`release/*` 分支和手动触发仍运行完整验证。
+- 因此 macOS 缓存不再由 push 刷新：CI 每天 02:47 UTC 在 `main` 上以 `schedule` 运行一次完整矩阵（含 macOS，不推迟、不引用队列）刷新所有缓存；发布门禁不接受 `schedule` 的 run。
+- 加 `ci:apple` 标签后需再推送或重新运行 CI 才会生效（标签是运行时实时读取的）。
+- 合并队列未启用（`main` 规则集没有 `merge_queue` 规则）或查询失败时，CI 与以前完全一致，macOS 任务照常在 PR 上运行。
+
 ## 持续执行与停止条件
 
 代理必须持续工作到当前功能切片完成，不能把进度说明当作任务结果。

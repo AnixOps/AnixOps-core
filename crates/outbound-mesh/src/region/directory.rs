@@ -117,10 +117,18 @@ pub fn valid_name(name: &str) -> bool {
 /// private ones are allowed (D.2.2).
 pub fn probe_address(text: &str) -> Option<SocketAddr> {
     let address: SocketAddr = text.parse().ok()?;
+    probe_target_ok(&address).then_some(address)
+}
+
+/// Whether `address` may be probed: not port 0, and not loopback,
+/// link-local, multicast, broadcast, unspecified or IPv4-mapped. Also
+/// applied when a round picks its targets, since [`Border`] fields are
+/// public and can be built without [`probe_address`].
+pub fn probe_target_ok(address: &SocketAddr) -> bool {
     if address.port() == 0 {
-        return None;
+        return false;
     }
-    let ok = match address.ip() {
+    match address.ip() {
         IpAddr::V4(v4) => {
             !(v4.is_loopback()
                 || v4.is_link_local()
@@ -136,8 +144,7 @@ pub fn probe_address(text: &str) -> Option<SocketAddr> {
                     || v6.is_unspecified()
                     || (v6.segments()[0] & 0xffc0) == 0xfe80)
         }
-    };
-    ok.then_some(address)
+    }
 }
 
 /// A responder key: standard base64 with padding, 44 characters, 32 bytes,
@@ -473,6 +480,25 @@ mod tests {
             assert_eq!(d.rejected, 1, "{bad}");
             assert_eq!(d.regions[0].borders.len(), 2, "{bad}");
         }
+    }
+
+    #[test]
+    fn broadcast_multicast_and_unspecified_targets_are_not_probe_targets() {
+        for text in [
+            "255.255.255.255:11013",
+            "224.0.0.1:11013",
+            "239.1.2.3:11013",
+            "0.0.0.0:11013",
+            "0.1.2.3:11013",
+            "[ff02::1]:11013",
+            "[::]:11013",
+        ] {
+            assert!(probe_address(text).is_none(), "{text}");
+            let address: SocketAddr = text.parse().unwrap();
+            assert!(!probe_target_ok(&address), "{text}");
+        }
+        let ok: SocketAddr = "198.51.100.7:11013".parse().unwrap();
+        assert!(probe_target_ok(&ok));
     }
 
     #[test]

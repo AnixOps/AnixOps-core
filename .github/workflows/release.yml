@@ -178,6 +178,9 @@ jobs:
 
           # The CI run may come from main or from this version's maintenance branch
           # release/MAJOR.MINOR (docs/release-strategy.md「维护分支」); no other branch counts.
+          # A commit that reached main through the merge queue also counts by its merge_group
+          # run (branch gh-readonly-queue/main/...), which ran every job before the merge; the
+          # push run of main may then have skipped the jobs the queue already ran.
           [[ "${RELEASE_VERSION}" =~ ^v([0-9]+)\.([0-9]+)\. ]]
           maintenance_branch="release/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
 
@@ -197,18 +200,20 @@ jobs:
               .workflow_runs[]
               | select(.name == "CI")
               | select(.path == ".github/workflows/ci.yml")
-              | select(.head_branch == "main" or .head_branch == $maintenance)
+              | select(
+                  ((.head_branch == "main" or .head_branch == $maintenance) and (.event == "push" or .event == "workflow_dispatch"))
+                  or (.event == "merge_group" and (.head_branch | startswith("gh-readonly-queue/main/")))
+                )
               | select(.head_sha == $sha)
               | select(.status == "completed")
               | select(.conclusion == "success")
-              | select(.event == "push" or .event == "workflow_dispatch")
               | select(.repository.full_name == $repo)
             ]
             | sort_by(.created_at, .run_attempt)
             | last // empty
           ' <<< "${runs_json}")"
           if [ -z "${ci_run_json}" ]; then
-            echo "::error::No successful completed CI run on main or ${maintenance_branch} was found for ${RELEASE_REPOSITORY}@${RELEASE_SHA}."
+            echo "::error::No successful completed CI run on main, its merge queue or ${maintenance_branch} was found for ${RELEASE_REPOSITORY}@${RELEASE_SHA}."
             exit 1
           fi
 

@@ -438,33 +438,38 @@ pub fn device_region_section(
     Ok(section)
 }
 
+/// The `region` of `config` after the kernel's and the device's checks, or
+/// why it is refused. Pure: nothing is applied or touched, and [`apply`]
+/// calls it before it hands any network to the mesh.
+fn checked_region(config: &Config) -> Result<Option<RegionSection>, String> {
+    let Some(region) = &config.region else {
+        return Ok(None);
+    };
+    let tags: Vec<String> = config
+        .networks
+        .iter()
+        .map(|network| format!("{}{}", device::TAG_PREFIX, network.id))
+        .collect();
+    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let mut section =
+        device_region_section(region, &tags).map_err(|rejection| format!("region: {rejection}"))?;
+    if let Some(section) = &mut section {
+        // A pending request on the current region holds back the
+        // suggestion, as `PUT /v1/mesh` does.
+        section.request_pending = section
+            .current
+            .as_deref()
+            .is_some_and(|current| device::request_pending(config, current));
+    }
+    Ok(section)
+}
+
 /// Runs `config` on `mesh`: a `region` the kernel refuses stops everything
 /// before any network is applied; the region is handed over after the
 /// networks, as the management API does.
 async fn apply(mesh: &ManagedMesh, config: &Config) -> Result<(), String> {
     let body = device::kernel_body(&config.networks, Sections::default());
-    let section = match &config.region {
-        Some(region) => {
-            let tags: Vec<String> = config
-                .networks
-                .iter()
-                .map(|network| format!("{}{}", device::TAG_PREFIX, network.id))
-                .collect();
-            let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
-            let mut section = device_region_section(region, &tags)
-                .map_err(|rejection| format!("region: {rejection}"))?;
-            if let Some(section) = &mut section {
-                // A pending request on the current region holds back the
-                // suggestion, as `PUT /v1/mesh` does.
-                section.request_pending = section
-                    .current
-                    .as_deref()
-                    .is_some_and(|current| device::request_pending(config, current));
-            }
-            section
-        }
-        None => None,
-    };
+    let section = checked_region(config)?;
     let managed = managed_networks(&body)?;
     mesh.apply(managed, None)
         .await
@@ -495,7 +500,9 @@ fn measured_latencies(measured: BTreeMap<String, f64>) -> BTreeMap<String, f64> 
     kept.into_iter().collect()
 }
 
-/// Longest time the measurement of an enrolment may take.
+/// Longest time the measurement of an enrolment may take; at its end the
+/// regions measured so far are kept (`round::MAX_PROBE_TARGETS` is sized
+/// to fit it).
 const MEASURE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Why a directory answer gives no directory.
@@ -529,10 +536,29 @@ fn directory_outcome(status: u16, body: &[u8]) -> Result<Directory, DirectoryFai
     Directory::from_value(data).map_err(|_| unavailable("invalid_directory"))
 }
 
+/// The directory in an answer to the directory request, or why there is
+/// none; a failed request is `transport`, or `timeout` when it ran out of
+/// time.
+fn directory_result(answer: io::Result<Response>) -> Result<Directory, DirectoryFailure> {
+    match answer {
+        Ok(response) => directory_outcome(response.status, &response.body),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            Err(DirectoryFailure::Unavailable("timeout".to_owned()))
+        }
+        Err(_) => Err(DirectoryFailure::Unavailable("transport".to_owned())),
+    }
+}
+
+/// Whether `enroll` asks for the directory and measures: only with regions
+/// on and no `--latency` given. Otherwise no directory request is made.
+fn wants_measurement(regions: bool, latencies_given: bool) -> bool {
+    regions && !latencies_given
+}
+
 /// Measures the regions of the panel's directory once (`enroll --regions`
 /// without `--latency`). The one-time credential only reads here; it is
 /// not consumed. Only a refused credential fails: any other problem
-/// (status, transport, directory, time limit) is logged as
+/// (status, transport, time-out, directory) is logged as
 /// `directory_unavailable` and enrolment goes on without latencies.
 fn measure_regions(client: &Client, credential: &str) -> Result<BTreeMap<String, f64>, Exit> {
     let runtime = runtime()?;
@@ -540,12 +566,8 @@ fn measure_regions(client: &Client, credential: &str) -> Result<BTreeMap<String,
         log("directory_unavailable", json!({ "kind": kind }));
         Ok(BTreeMap::new())
     };
-    let response = match runtime.block_on(client.request("GET", DIRECTORY, Some(credential), None))
-    {
-        Ok(response) => response,
-        Err(_) => return unavailable("transport"),
-    };
-    let directory = match directory_outcome(response.status, &response.body) {
+    let answer = runtime.block_on(client.request("GET", DIRECTORY, Some(credential), None));
+    let directory = match directory_result(answer) {
         Ok(directory) => directory,
         Err(DirectoryFailure::Credential(status)) => {
             return Err(Exit::new(
@@ -560,14 +582,22 @@ fn measure_regions(client: &Client, credential: &str) -> Result<BTreeMap<String,
         "measuring_regions",
         json!({ "regions": directory.regions.len() }),
     );
-    let measured = runtime.block_on(tokio::time::timeout(
+    // On the time limit the border nodes finished by then still count.
+    let result = runtime.block_on(outbound_mesh::region::round::measure_within(
+        &directory,
         MEASURE_LIMIT,
-        outbound_mesh::region::round::measure(&directory),
     ));
-    match measured {
-        Ok(result) => Ok(measured_latencies(result.latencies())),
-        Err(_) => unavailable("timeout"),
+    if result.skipped > 0 || result.timed_out {
+        log(
+            "measure_partial",
+            json!({
+                "skipped": result.skipped,
+                "timed_out": result.timed_out,
+                "measured": result.regions.len(),
+            }),
+        );
     }
+    Ok(measured_latencies(result.latencies()))
 }
 
 /// Options of `enroll`.
@@ -624,7 +654,7 @@ pub fn enroll(options: &EnrollOptions<'_>) -> Result<Value, Exit> {
     };
     state.write_device_file(&host, &file)?;
     let client = client(&file)?;
-    if latencies.is_empty() && file.regions {
+    if wants_measurement(file.regions, !latencies.is_empty()) {
         latencies = measure_regions(&client, &credential)?;
     }
     let features = device_features(file.regions);
@@ -1412,5 +1442,79 @@ mod tests {
         assert!(kept.values().all(|ms| *ms <= 100.0 - 6.0));
         assert!(!kept.contains_key("r00"));
         assert!(kept.contains_key("r69"));
+    }
+
+    #[test]
+    fn transport_errors_and_timeouts_degrade_with_their_kind() {
+        let kind = |error: io::Error| match directory_result(Err(error)) {
+            Err(DirectoryFailure::Unavailable(kind)) => kind,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            kind(io::Error::new(io::ErrorKind::TimedOut, "request timed out")),
+            "timeout"
+        );
+        assert_eq!(
+            kind(io::Error::new(io::ErrorKind::ConnectionRefused, "refused")),
+            "transport"
+        );
+        assert_eq!(
+            kind(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+            "transport"
+        );
+        let answered = |status| {
+            directory_result(Ok(Response {
+                status,
+                retry_after: None,
+                body: directory_body(),
+            }))
+        };
+        assert!(answered(200).is_ok());
+        assert_eq!(answered(409).err(), Some(DirectoryFailure::Credential(409)));
+    }
+
+    #[test]
+    fn no_directory_is_requested_with_regions_off_or_latencies_given() {
+        assert!(!wants_measurement(false, false));
+        assert!(!wants_measurement(false, true));
+        assert!(!wants_measurement(true, true));
+        assert!(wants_measurement(true, false));
+    }
+
+    #[test]
+    fn a_refused_region_stops_before_any_network_is_applied() {
+        // `apply` calls `checked_region` first and returns its error before
+        // `mesh.apply`, so a refusal here means no network is applied. The
+        // check is pure, so no mesh (and no host) is involved.
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let network = json!({
+            "id": "eu", "name": "mesh-eu", "kind": "managed",
+            "native_keys": [key], "secret": "s3cret-value", "secure_mode": true,
+            "cipher": "aes-gcm", "address": "10.150.128.9/16", "role": "access",
+            "listen": [],
+            "peers": [{ "server": "edge-1.example.com", "port": 11010, "transport": "tcp" }],
+            "subnets": { "accept": [], "advertise": [] },
+            "routing": { "policy": "latency", "paths": [] },
+            "dns": { "enabled": true, "suffix": "mesh.internal", "names": [], "resolver_address": "10.150.255.254" }
+        });
+        let config = |region: Value| {
+            let body = serde_json::to_vec(&json!({ "data": {
+                "networks": [network.clone()], "region": region,
+            }}))
+            .unwrap();
+            device::parse_config(&body, true).expect("config")
+        };
+        // No network carries this region.
+        let error =
+            checked_region(&config(json!({ "current": "us", "basis": "admin" }))).unwrap_err();
+        assert!(error.starts_with("region: region.current"), "{error}");
+        // A device never runs a responder.
+        let error = checked_region(&config(json!({ "current": "eu", "basis": "admin",
+            "responder": { "listen": ["0.0.0.0:11013"] } })))
+        .unwrap_err();
+        assert!(error.starts_with("region: region.responder"), "{error}");
+        // A good region passes.
+        let good = checked_region(&config(json!({ "current": "eu", "basis": "admin" })));
+        assert!(good.unwrap().is_some());
     }
 }
