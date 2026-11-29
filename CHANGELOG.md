@@ -8,6 +8,7 @@
 
 - `external_routes`（#450 审计 M-1、L-1–L-4）：只改标注后旧 profile 的组网出站照常连接；`name` 拒绝空白与控制字符，`cidr` 拒绝默认路由与虚拟网段重叠；暂缓中的网络与桥接放行名单同时改动时也不因标注重建。
 - 外部网络桥接的启动清理（#347/#395 审计低危项）：有活动标记但清理没有完成时（找不到 `nft`、删表失败、删除连接跟踪条目失败、标记读不出），标记保留，并在顶层与每个网络的 `alerts` 中给出新告警 `external_bridge_cleanup_failed`，各网络省略 `externalBridge`；此前只写日志，找不到 `nft` 时还会删除标记。删表后未能删除的连接跟踪名单写入标记，下次启动一并删除。主机锁被占用时重试约 2 秒，避免与开关关闭进程的短暂清理撞上后整个生命周期都处于 `external_bridge_lock_held`。文档补充命名空间前提、持锁与清理失败的处理步骤和 Agent 状态文件的完整路径。
+- 无 Agent 设备的上报带接管摘要：状态目录下 `takeover/takeover.json` 有未撤销的步骤时，`POST /api/v5/mesh/device/report` 另带 `takeover: {"found","stopped","error"}`，`stopped` 为停止的服务、启动项与进程名（去重排序，至多 64 项，每项至多 256 字节）；记录无法读取时只带固定文本 `takeover record unreadable`，不含路径与错误详情；没有记录或已全部回滚时不带。记录出现或变化也算上报内容的变化，随之提前上报。
 - 无 Agent 设备服务的停止有总时限：关闭运行时最多等 5 秒，主机改动的撤销卡住也不阻塞退出（未撤销的由下次启动放回）；macOS 守护进程定义设 `ExitTimeOut` 60 秒，Windows 停止等待提示改为 60 秒。
 - 无 Agent 设备的受管网络在 macOS、Windows 上接入主机改动（需求 R10，与 `anixops-mesh run` 共用 `start_host`）：Windows 上监听的完整节点加入站规则；完整节点通告子网时开转发与源地址转换，停止时撤销；只有需要主机改动的网络才做；上次异常退出留下的改动在 macOS 上于设备启动时、在 Windows 上于第一个需要主机改动的网络启动前放回，每个进程只成功放回一次；停止网络时最多等 30 秒撤销完成。本机不承载的通告网段不再通告，新增告警 `advertise_withdrawn`；Windows 主机锁被其他进程持有时告警 `subnet_router_lock_held`。设备卸载脚本停止服务后调用 `restore-host`。Linux 受管网络不变。
 - 组网端到端启用宿主组（P04）、自定义路径与回落（P07、P08）、内网域名（P10）四个场景；`anixops-mesh run` 状态行新增 `advertising`、`standing_in` 与 `paths`（取值同 `GET /v1/mesh`），独立节点也能看到宿主组接管与路径回落（R9 要求报告不可达的途经点）。
