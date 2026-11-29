@@ -933,6 +933,15 @@ impl Node {
     /// its settings and, on a border node, the other regions' summary
     /// prefixes it carries; nothing once it withdrew to stop.
     fn announced(&self) -> Vec<IpNet> {
+        let mut out = self.announced_all();
+        // Members take no more from one peer; what this node advertises
+        // from its settings comes first.
+        out.truncate(routes::MAX_SUBNETS_PER_PEER);
+        out
+    }
+
+    /// What this node would advertise without the limit of one peer.
+    fn announced_all(&self) -> Vec<IpNet> {
         if self.withdrawn {
             return Vec::new();
         }
@@ -942,10 +951,18 @@ impl Node {
                 out.push(*net);
             }
         }
-        // Members take no more from one peer; what this node advertises
-        // from its settings comes first.
-        out.truncate(routes::MAX_SUBNETS_PER_PEER);
         out
+    }
+
+    /// How many prefixes this node leaves out of its route information:
+    /// border prefixes that did not fit, and whatever the limit of one
+    /// peer cuts off the end.
+    pub fn left_out_subnets(&self) -> usize {
+        self.routes.border_left_out()
+            + self
+                .announced_all()
+                .len()
+                .saturating_sub(routes::MAX_SUBNETS_PER_PEER)
     }
 
     /// Puts [`announced`](Self::announced) into this node's information;
