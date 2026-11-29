@@ -20,7 +20,7 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use super::name_book::{NameBook, Place};
-use super::same_settings;
+use super::same_but_labels;
 use super::stack::{Failure, Instance};
 use crate::claims::HostRoutes;
 use crate::config::NetworkKind;
@@ -533,7 +533,7 @@ impl Registry {
         let network = inner
             .networks
             .get(name)
-            .filter(|network| same_settings(&network.settings, settings))
+            .filter(|network| same_but_labels(&network.settings, settings))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotConnected,
@@ -605,15 +605,11 @@ impl Registry {
                 // subnets, members and regions in the snapshot, which
                 // reads them from here: a change of them alone does not
                 // build the network again.
-                let mut labelled = network.settings.clone();
-                labelled
-                    .external_routes
-                    .clone_from(&settings.external_routes);
-                labelled.region_info.clone_from(&settings.region_info);
-                if same_settings(&labelled, &settings)
+                if same_but_labels(&network.settings, &settings)
                     && network.failure != Some(Failure::InstanceIdChanged)
                 {
-                    network.settings = labelled;
+                    network.settings.external_routes = settings.external_routes;
+                    network.settings.region_info = settings.region_info;
                     return;
                 }
                 // The old instance gives way once the new one has joined
@@ -1352,6 +1348,32 @@ mod tests {
         registry.commit(vec![moved.clone()]);
         assert!(first.is_retired());
         assert!(!Arc::ptr_eq(&first, &found(&registry, &moved)));
+    }
+
+    #[test]
+    fn outbounds_of_the_old_labels_keep_their_network_after_a_save() {
+        let (_runtime, registry) = registry();
+        let a = settings("office", "10.146.2.2/24", "legacy");
+        registry.commit(vec![a.clone()]);
+        let first = found(&registry, &a);
+        let mut b = a.clone();
+        b.external_routes = vec![crate::config::ExternalRoute {
+            cidr: IpNet::parse("100.100.0.0/16").unwrap(),
+            bridge: "bridge-1".into(),
+            name: None,
+        }];
+        registry.save(b.clone()).unwrap();
+        // Outbounds of the profile as it was adopted still connect, and so
+        // do those built with the saved labels.
+        assert!(Arc::ptr_eq(
+            &first,
+            &registry.instance("office", &a).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &first,
+            &registry.instance("office", &b).unwrap()
+        ));
+        assert!(!first.is_retired());
     }
 
     #[test]

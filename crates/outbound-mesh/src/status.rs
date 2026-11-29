@@ -441,6 +441,11 @@ pub enum AlertCode {
     /// Another process holds the host's bridge lock: this one does not
     /// bridge, declare the capability or clean up (spec §15.12 item 9).
     ExternalBridgeLockHeld,
+    /// The host-wide active mark is there, but removing the bridge tables
+    /// or their tracked connections failed at start-up: bridge rules may
+    /// be left on the host, so the mark stays (spec §15.12 item 9).
+    /// `detail` is the error.
+    ExternalBridgeCleanupFailed,
     /// Advertised subnets this machine does not carry (no forwarding, no
     /// interface on them, or IPv6 on macOS) are not advertised; `detail`
     /// lists them and says why.
@@ -772,6 +777,11 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&status).unwrap()["alerts"][0]["code"],
             "external_bridge_lock_held"
+        );
+        status.alerts[0].code = AlertCode::ExternalBridgeCleanupFailed;
+        assert_eq!(
+            serde_json::to_value(&status).unwrap()["alerts"][0]["code"],
+            "external_bridge_cleanup_failed"
         );
         for (code, text) in [
             (AlertCode::AdvertiseWithdrawn, "advertise_withdrawn"),
