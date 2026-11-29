@@ -119,11 +119,31 @@ impl Mesh {
 
     /// Parses, validates and applies a `PUT /v1/mesh` body.
     pub(crate) async fn apply(&self, body: &[u8]) -> Result<ManagedStatus, NodeError> {
-        let request = parse(body).map_err(NodeError::Mesh)?;
         // A node that does not list the backbone never becomes a border
-        // node: the whole body is refused and nothing changes.
+        // node: the whole body is refused and nothing changes. This looks at
+        // the raw body before `parse`, so an invalid backbone section is
+        // still refused as disabled, not as a validation error. The switch
+        // is fixed when the node is built, so reading `features()` here,
+        // before taking the PUT lock, is not a race; `ManagedMesh::apply`
+        // checks its own `backbone_enabled` again. If the switch ever
+        // becomes changeable at runtime, both gates must read the same
+        // state under the PUT lock.
         let features = self.features();
-        if request.backbone.is_some() && !features.contains(&BACKBONE_FEATURE) {
+        let backbone_off = !features.contains(&BACKBONE_FEATURE);
+        if backbone_off {
+            if let Ok(serde_json::Value::Object(object)) =
+                serde_json::from_slice::<serde_json::Value>(body)
+            {
+                if object.get("backbone").is_some_and(|value| !value.is_null()) {
+                    return Err(NodeError::Mesh(format!(
+                        "{BACKBONE_DISABLED}: backbone: this node does not run a backbone ({BACKBONE_FEATURE} is not listed)"
+                    )));
+                }
+            }
+        }
+        let request = parse(body).map_err(NodeError::Mesh)?;
+        // Defense in depth: the same refusal on the parsed request.
+        if request.backbone.is_some() && backbone_off {
             return Err(NodeError::Mesh(format!(
                 "{BACKBONE_DISABLED}: backbone: this node does not run a backbone ({BACKBONE_FEATURE} is not listed)"
             )));
