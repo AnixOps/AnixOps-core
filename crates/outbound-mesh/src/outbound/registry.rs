@@ -601,13 +601,15 @@ impl Registry {
                 network.saved |= saved;
                 // A network stopped for its device ID starts again once a
                 // profile or `mesh_save_network` adopts it as it is. The
-                // `external_routes` labels only name subnets in the
-                // snapshot, which reads them from here: a change of them
-                // alone does not build the network again.
+                // `external_routes` labels and `region_info` only name
+                // subnets, members and regions in the snapshot, which
+                // reads them from here: a change of them alone does not
+                // build the network again.
                 let mut labelled = network.settings.clone();
                 labelled
                     .external_routes
                     .clone_from(&settings.external_routes);
+                labelled.region_info.clone_from(&settings.region_info);
                 if same_settings(&labelled, &settings)
                     && network.failure != Some(Failure::InstanceIdChanged)
                 {
@@ -1350,6 +1352,35 @@ mod tests {
         registry.commit(vec![moved.clone()]);
         assert!(first.is_retired());
         assert!(!Arc::ptr_eq(&first, &found(&registry, &moved)));
+    }
+
+    #[test]
+    fn new_region_info_keeps_the_running_network() {
+        let (_runtime, registry) = registry();
+        let office = settings("office", "10.146.2.2/24", "legacy");
+        registry.commit(vec![office.clone()]);
+        let first = found(&registry, &office);
+        let mut labelled = office.clone();
+        labelled.region_info = Some(crate::config::RegionInfo {
+            code: "eu".into(),
+            directory: vec![crate::config::RegionEntry {
+                code: "ap".into(),
+                subnet: IpNet::parse("10.150.0.0/16").unwrap(),
+            }],
+            border_addresses: vec!["10.146.2.1".parse().unwrap()],
+        });
+        registry.commit(vec![labelled.clone()]);
+        assert!(Arc::ptr_eq(&first, &found(&registry, &labelled)));
+        assert!(!first.is_retired());
+        assert_eq!(
+            state(&registry, "office").settings.region_info,
+            labelled.region_info
+        );
+        // Any other change still builds the network again.
+        let mut moved = labelled.clone();
+        moved.mtu -= 1;
+        registry.commit(vec![moved.clone()]);
+        assert!(first.is_retired());
     }
 
     #[test]

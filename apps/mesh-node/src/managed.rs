@@ -1192,12 +1192,14 @@ fn running_ok(running: &Running) -> bool {
 
 /// Whether `new` differs from `old` only in what a running network takes
 /// without a restart: the native key list, the `dns` section, the custom
-/// paths, the host groups and the `external_routes` labels (display only:
-/// a node keeps them with its settings and nothing reads them).
+/// paths, the host groups, and the `external_routes` labels and
+/// `region_info` (display only: a node keeps them with its settings and
+/// nothing reads them).
 fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
     let mut old = old.clone();
     old.native_keys.clone_from(&new.native_keys);
     old.external_routes.clone_from(&new.external_routes);
+    old.region_info.clone_from(&new.region_info);
     old.dns.clone_from(&new.dns);
     old.paths.clone_from(&new.paths);
     old.host_groups.clone_from(&new.host_groups);
