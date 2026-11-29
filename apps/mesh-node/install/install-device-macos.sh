@@ -69,6 +69,11 @@ stop_ours() {
 
 if [ "$uninstall" -eq 1 ]; then
   stop_ours
+  # Put back the forwarding and pf rules a device that died left.
+  if [ -x "$BIN" ]; then
+    "$BIN" restore-host >/dev/null \
+      || log "warning: host changes could not be restored; run '$BIN restore-host' as root"
+  fi
   rm -f "$PLIST" "$BIN"
   rmdir "$PREFIX" 2>/dev/null || true
   if [ "$purge" -eq 1 ]; then
