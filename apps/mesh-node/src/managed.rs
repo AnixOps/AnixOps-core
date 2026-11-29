@@ -1706,16 +1706,7 @@ async fn host_side(
     if !inbound && !serve::forwards(settings) {
         return (None, Vec::new(), settings.clone());
     }
-    if lock(&UNDOING).contains(&settings.network_name) {
-        let detail = "the host changes of this network's last run are still being undone";
-        eprintln!("mesh: {}: {detail}", settings.network_name);
-        let mut served = settings.clone();
-        let withdrawn = serve::withdraw_uncarried(&mut served, &[]);
-        let report = serve::HostReport {
-            forwarding: ("off", Some(detail.to_owned())),
-            ..Default::default()
-        };
-        let alerts = withdrawn_alert(&withdrawn, &report).into_iter().collect();
+    if let Some((alerts, served)) = undoing_side(settings) {
         return (None, alerts, served);
     }
     let given = settings.clone();
@@ -1765,6 +1756,26 @@ async fn host_side(
         }
     }
     (side.forwarder, alerts, served)
+}
+
+/// A network whose host changes of the last run are still being undone
+/// makes none: no guard, every advertised subnet withdrawn (with an alert).
+/// `None` when the network is not being undone.
+#[cfg(any(target_os = "macos", windows))]
+fn undoing_side(settings: &MeshSettings) -> Option<(Vec<Alert>, MeshSettings)> {
+    if !lock(&UNDOING).contains(&settings.network_name) {
+        return None;
+    }
+    let detail = "the host changes of this network's last run are still being undone";
+    eprintln!("mesh: {}: {detail}", settings.network_name);
+    let mut served = settings.clone();
+    let withdrawn = serve::withdraw_uncarried(&mut served, &[]);
+    let report = serve::HostReport {
+        forwarding: ("off", Some(detail.to_owned())),
+        ..Default::default()
+    };
+    let alerts = withdrawn_alert(&withdrawn, &report).into_iter().collect();
+    Some((alerts, served))
 }
 
 /// The alert for advertised subnets the machine does not carry: lists them
@@ -2570,6 +2581,61 @@ mod tests {
             .iter()
             .any(|alert| alert.code == AlertCode::ExternalBridgeLockHeld));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full node with the instance ID `gw-a`, with or without a host
+    /// group it is the gateway of, and advertising `advertise`.
+    fn gateway(group: bool, advertise: &[&str]) -> MeshSettings {
+        let mut config = json!({
+            "config_version": 1,
+            "network": {"name": "office", "secret": "s3cret"},
+            "node": {"address": "10.150.0.5/16", "role": "full", "instance_id": "gw-a"},
+            "peers": [{"server": "203.0.113.10", "port": 11010}],
+            "subnets": {"advertise": advertise},
+        });
+        if group {
+            config["host_groups"] = json!([{"cidr": "10.127.1.0/24", "gateway": "gw-a"}]);
+        }
+        serde_json::from_value::<MeshConfig>(config)
+            .unwrap()
+            .validate()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_change_of_carried_subnets_is_hot_on_linux_only() {
+        let before = gateway(false, &[]);
+        let after = gateway(true, &[]);
+        assert_ne!(before.carried_subnets(), after.carried_subnets());
+        // The host changes of macOS and Windows are made at start for the
+        // subnets carried then, so a change of those restarts the network.
+        assert_eq!(
+            same_but_hot(&before, &after),
+            !cfg!(any(target_os = "macos", windows))
+        );
+        // Nothing else changed: hot everywhere.
+        assert!(same_but_hot(&after, &after));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_network_still_being_undone_gets_no_guard_and_advertises_nothing() {
+        let mut settings = gateway(false, &["192.168.10.0/24", "192.168.20.0/24"]);
+        settings.network_name = format!("undoing-test-{}", std::process::id());
+        // Not being undone: nothing to do.
+        assert!(undoing_side(&settings).is_none());
+        lock(&UNDOING).push(settings.network_name.clone());
+        let result = undoing_side(&settings);
+        lock(&UNDOING).retain(|name| *name != settings.network_name);
+        let (alerts, served) = result.expect("the network is being undone");
+        assert!(served.advertise_subnets.is_empty());
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].code, AlertCode::AdvertiseWithdrawn);
+        assert!(alerts[0].detail.contains("192.168.10.0/24"));
+        assert!(alerts[0].detail.contains("192.168.20.0/24"));
+        assert!(alerts[0].detail.contains("still being undone"));
+        // Only the advertised subnets are withdrawn, the rest is kept.
+        assert_eq!(served.address, settings.address);
     }
 
     #[test]

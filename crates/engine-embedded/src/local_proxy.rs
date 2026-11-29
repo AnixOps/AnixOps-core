@@ -28,7 +28,7 @@ use inbound_mixed::{ClientAddrs, ClientConnector, ClientInterceptor, MixedSettin
 use tokio::sync::oneshot;
 
 use crate::config::RuntimeConfig;
-use crate::connections::{Dispatcher, FlowOrigin};
+use crate::connections::{Dispatcher, FlowOrigin, ProcessInfo};
 use crate::lan_guard::LanPeer;
 use crate::lan_share::{LanShare, LanShareSlot};
 use crate::replay_proxy::{ReplayProxy, ReplayProxySlot};
@@ -307,17 +307,19 @@ pub(crate) enum ClientProcess {
 }
 
 impl ClientProcess {
-    async fn name(self, dispatcher: &Dispatcher, client: ClientAddrs) -> Option<String> {
+    async fn name(self, dispatcher: &Dispatcher, client: ClientAddrs) -> Option<ProcessInfo> {
         match self {
             Self::Local if dispatcher.wants_process() => tokio::task::spawn_blocking(move || {
-                crate::process::process_name(client.peer, client.local)
+                crate::process::process_info(client.peer, client.local)
             })
             .await
             .ok()
             .flatten(),
             Self::Local => None,
-            Self::LanDevice { .. } => Some(crate::lan_share::device_label(client.peer.ip())),
-            Self::Named(name) => Some(name.to_string()),
+            Self::LanDevice { .. } => Some(ProcessInfo::label(crate::lan_share::device_label(
+                client.peer.ip(),
+            ))),
+            Self::Named(name) => Some(ProcessInfo::label(name)),
         }
     }
 
@@ -345,10 +347,11 @@ impl ClientProcess {
         let process = self.name(dispatcher, client).await;
         let http = sniff::http_request_head(first);
         let origin = FlowOrigin {
-            process: process.as_deref(),
             source: client_source(client),
             lan_peer: self.lan_peer(client),
-        };
+            ..FlowOrigin::default()
+        }
+        .with_process(process.as_ref());
         dispatcher
             .connect_origin_flow(target, None, origin, http.as_ref())
             .await
@@ -466,10 +469,11 @@ impl ClientInterceptor for Decrypting {
             let process = self.process.name(&self.dispatcher, client).await;
             let http = sniff::http_request_head(&first);
             let origin = FlowOrigin {
-                process: process.as_deref(),
                 source: client_source(client),
                 lan_peer: self.process.lan_peer(client),
-            };
+                ..FlowOrigin::default()
+            }
+            .with_process(process.as_ref());
             // The interceptor holds a placeholder address for a name; the
             // view connects and routes what the client asked for instead.
             let outbound =

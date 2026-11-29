@@ -15,6 +15,8 @@
 //! | `set_mode` | `mode` | `{"mode": ...}` |
 //! | `block_quic` | | `{"block_quic": bool}` |
 //! | `set_block_quic` | `enabled` | `{"block_quic": bool}`: refuse UDP to port 443 so apps fall back to TCP |
+//! | `connection_details` | | `{"process": bool, "route_trace": bool}`: the switches for the extra fields of `connections` (`docs/architecture/connection-details.md`), both off until set |
+//! | `set_connection_details` | optional `process`, `route_trace` (bool) | the `connection_details` answer, as set: `process` looks up the process (`process`, `process_path`, `pid`) of every later connection even without a `PROCESS-NAME` rule, `route_trace` keeps a decision trace (`route_trace`) per later connection; both last until the engine stops |
 //! | `groups` | | `{"groups": [`[`crate::routing::GroupView`]`]}` |
 //! | `select` | `group`, `member` | `{"now": member}` |
 //! | `rule_sets` | | `{"rule_sets": [`[`crate::rule_sets::RuleSetStatus`]`], "missing": [names]}`: `missing` lists the `geoip-<cc>` and `asn-<number>` sets `GEOIP` and `IP-ASN` rules use that the config lacks ([`crate::routing::RoutedOutbound::missing_data_sets`]) |
@@ -53,6 +55,7 @@
 //! | `capture_h2_frames` | `id`, optional `since` | `{"h2_frames": {"seen", "dropped", "frames": [...]} \| null}`: the HTTP/2 frame headers of a decrypted `h2` connection on both links (`link`: `app` \| `origin`, `dir`, `type`, `flags`, `stream`, `length`, `error`, `value`), the last 512 |
 //! | `mitm_hosts` | | `{"enabled", "hosts": [{"host", "decrypted", "failed", "last_failure", "last_failure_at_ms", "last_decrypted_at_ms", "failures"}]}`: what HTTPS decryption did per host since the engine started, the most recently seen first, at most 256; `last_failure` is `client_rejected_certificate` (certificate alert from the app: untrusted root or pinning), `client_closed` (the app hung up during the handshake, often pinning), `client_handshake_failed`, `client_timeout`, `origin_tls` or `origin_unreachable` |
 //! | `clear_mitm_hosts` | | the `mitm_hosts` answer, after forgetting it |
+//! | `path_latency` | optional `timeout_ms` (default 1000, clamped to 100–3000) | [`crate::path_latency::PathLatencyAnswer`]: `{"measured_at_ms", "gateway": {"address", "ms" \| "error"} \| null, "dns": [{"server", "ms" \| "error"}]}`: one ICMP Echo to the `router` of `set_network` (`null` without one) and one root `NS` query to each of the first four DNS servers, through the path each normally uses; `error` is `timeout`, `unreachable`, `not_permitted` or `unsupported`. One probe runs at a time and a request within 2 seconds of the last one gets its answer |
 //! | `pro_status` | | [`crate::pro::ProStatus`] |
 //! | `set_pro_license` | `license` (string or `null`) | [`crate::pro::ProStatus`]: the client's stored license, `null` removes it |
 //!
@@ -173,6 +176,13 @@ enum ControlRequest {
     BlockQuic,
     SetBlockQuic {
         enabled: bool,
+    },
+    ConnectionDetails,
+    SetConnectionDetails {
+        #[serde(default)]
+        process: Option<bool>,
+        #[serde(default)]
+        route_trace: Option<bool>,
     },
     Groups,
     Select {
@@ -326,6 +336,10 @@ enum ControlRequest {
     },
     MitmHosts,
     ClearMitmHosts,
+    PathLatency {
+        #[serde(default)]
+        timeout_ms: Option<i64>,
+    },
     ProStatus,
     SetProLicense {
         #[serde(default)]
@@ -503,6 +517,14 @@ pub fn handle_with_interceptor(
             dispatcher.set_block_quic(enabled);
             Ok(json!({ "block_quic": dispatcher.block_quic() }))
         }
+        ControlRequest::ConnectionDetails => Ok(connection_details(dispatcher)),
+        ControlRequest::SetConnectionDetails {
+            process,
+            route_trace,
+        } => {
+            dispatcher.set_connection_details(process, route_trace);
+            Ok(connection_details(dispatcher))
+        }
         ControlRequest::Groups => {
             let groups = dispatcher
                 .routed_outbound()
@@ -613,6 +635,7 @@ pub fn handle_with_interceptor(
             radio,
         } => {
             let network = network_context(kind, ssid, bssid, router, addresses, radio)?;
+            dispatcher.set_router(network.as_ref().and_then(|network| network.router));
             let changed = dispatcher
                 .routed_outbound()
                 .is_some_and(|routed| routed.set_network(network));
@@ -735,6 +758,13 @@ pub fn handle_with_interceptor(
                 "content_type": metrics::CONTENT_TYPE,
                 "text": metrics::render(dispatcher, labels),
             }))
+        }
+        ControlRequest::PathLatency { timeout_ms } => {
+            let answer =
+                crate::path_latency::measure_blocking(dispatcher, timeout_ms).ok_or_else(|| {
+                    RuntimeError::new(RuntimeErrorCode::InternalError, "path latency failed")
+                })?;
+            serde_json::to_value(answer)
         }
         ControlRequest::ProStatus => serde_json::to_value(pro::status()),
         ControlRequest::SetProLicense { license } => {
@@ -1042,6 +1072,12 @@ fn mitm_hosts(interceptor: Option<&dyn FlowInterceptor>, clear: bool) -> serde_j
 
 fn storage_error(error: capture::storage::StorageError) -> RuntimeError {
     invalid(error.message())
+}
+
+/// The `connection_details` answer: the switches as they are now.
+fn connection_details(dispatcher: &Dispatcher) -> serde_json::Value {
+    let (process, route_trace) = dispatcher.connection_details();
+    json!({ "process": process, "route_trace": route_trace })
 }
 
 fn default_true() -> bool {

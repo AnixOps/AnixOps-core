@@ -44,7 +44,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use crate::config::DnsVia;
-use crate::connections::{Dispatcher, FlowOrigin, Mode};
+use crate::connections::{Dispatcher, FlowOrigin, Mode, ProcessInfo};
 use crate::dns::{self, OutboundFailure};
 use crate::dns_cache::{CacheKey, DnsCache, DnsPools, Lookup, Waiter};
 use crate::dns_policy::{DnsPolicy, Plan};
@@ -786,6 +786,7 @@ fn spawn_tasks(
     let upstream_pool = Arc::new(DnsPools::default());
     // `reset_network` reaches them through the dispatcher.
     dispatcher.attach_dns(&dns_state, &upstream_pool);
+    dispatcher.set_dns_policy(settings.dns.clone());
     let mut flows = UdpFlows::default();
     tokio::spawn(async move {
         while let Some((payload, src, dst)) = udp_rx.next().await {
@@ -1401,14 +1402,14 @@ async fn run_udp_flow(
         let open: BoxFuture<'_, io::Result<UdpFlow>> = Box::pin(async {
             let target = TargetAddr::Ip(destination);
             let origin = FlowOrigin {
-                process: process.as_deref(),
                 source: FlowSource {
                     address: Some(app.ip().to_canonical()),
                     in_port: None,
                     port: Some(app.port()),
                 },
-                lan_peer: None,
-            };
+                ..FlowOrigin::default()
+            }
+            .with_process(process.as_ref());
             dispatcher.open_origin_udp_flow(&target, None, origin).await
         });
         tokio::time::timeout(connect_timeout, open).await
@@ -1718,7 +1719,7 @@ async fn answer_rejected(
 #[cfg(feature = "local-proxy")]
 mod flow_lookup {
     pub use crate::process::{
-        process_name as tcp, udp_process_name as udp, TUNNEL_LOOKUP as ENABLED,
+        process_info as tcp, udp_process_info as udp, TUNNEL_LOOKUP as ENABLED,
     };
 }
 
@@ -1726,25 +1727,27 @@ mod flow_lookup {
 mod flow_lookup {
     use std::net::SocketAddr;
 
+    use crate::connections::ProcessInfo;
+
     pub const ENABLED: bool = false;
 
-    pub fn tcp(_app: SocketAddr, _server: SocketAddr) -> Option<String> {
+    pub fn tcp(_app: SocketAddr, _server: SocketAddr) -> Option<ProcessInfo> {
         None
     }
 
-    pub fn udp(_app: SocketAddr) -> Option<String> {
+    pub fn udp(_app: SocketAddr) -> Option<ProcessInfo> {
         None
     }
 }
 
-/// The local process behind a tunnel flow, for `PROCESS-NAME` rules: looked
-/// up on a blocking thread with `lookup`, only where the tunnel can see the
-/// app's socket (`process::TUNNEL_LOOKUP`) and only when a rule
-/// needs it.
+/// The local process behind a tunnel flow, for `PROCESS-NAME` rules and the
+/// connection list: looked up on a blocking thread with `lookup`, only where
+/// the tunnel can see the app's socket (`process::TUNNEL_LOOKUP`) and only
+/// when a rule or the `process` detail switch needs it.
 async fn flow_process(
     dispatcher: &Dispatcher,
-    lookup: impl FnOnce() -> Option<String> + Send + 'static,
-) -> Option<String> {
+    lookup: impl FnOnce() -> Option<ProcessInfo> + Send + 'static,
+) -> Option<ProcessInfo> {
     if !flow_lookup::ENABLED || !dispatcher.wants_process() {
         return None;
     }
@@ -1833,10 +1836,10 @@ async fn handle_tcp(
     let process = flow_process(dispatcher, move || flow_lookup::tcp(inbound_app, target)).await;
     let target = TargetAddr::Ip(target);
     let origin = FlowOrigin {
-        process: process.as_deref(),
         source,
-        lan_peer: None,
-    };
+        ..FlowOrigin::default()
+    }
+    .with_process(process.as_ref());
     let connect = dispatcher.connect_origin_flow(&target, host.as_deref(), origin, http.as_ref());
     let mut remote = match tokio::time::timeout(settings.connect_timeout, connect).await {
         Ok(Ok(remote)) => remote,

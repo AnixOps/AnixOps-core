@@ -10,11 +10,15 @@
 //! which `PROCESS-NAME` matches without regard to case. Processes the engine
 //! may not inspect (another user's, without privileges) give no name, so
 //! their connections skip `PROCESS-NAME` rules. Names are only used for
-//! routing and the connection list, never logged.
+//! routing and the connection list, never logged. The same lookup gives the
+//! executable's full path (`/proc/<pid>/exe`, `QueryFullProcessImageNameW`,
+//! `proc_pidpath`) and the process id ([`ProcessInfo`]), which the connection
+//! list shows as `process_path` and `pid`; rules still match the file name.
 //!
 //! A lookup reads kernel tables and, on Linux and macOS, walks every
 //! process's descriptors, so it blocks: callers run it on a blocking thread
-//! and only for configs that have `PROCESS-NAME` rules.
+//! and only for configs that have `PROCESS-NAME` rules, or while the
+//! `process` switch of `connection_details` is on.
 //!
 //! The packet tunnel uses the same lookup on Linux and Windows
 //! ([`TUNNEL_LOOKUP`]): the app's socket there is an ordinary host socket
@@ -27,12 +31,22 @@
 
 use std::net::SocketAddr;
 
+/// The process behind a socket: what `PROCESS-NAME` rules and the connection
+/// list's `process`, `process_path` and `pid` fields show. One lookup gives
+/// all three; only the file name is matched by rules.
+pub use crate::connections::ProcessInfo;
+
 /// The executable name of the process whose TCP socket has local address
 /// `client` and is connected to `server`.
 pub fn process_name(client: SocketAddr, server: SocketAddr) -> Option<String> {
+    process_info(client, server).map(|info| info.name)
+}
+
+/// [`process_name`] with the executable's full path and the process id.
+pub fn process_info(client: SocketAddr, server: SocketAddr) -> Option<ProcessInfo> {
     let client = canonical(client);
     let server = canonical(server);
-    platform::process_name(client, server)
+    platform::process_info(client, server)
 }
 
 /// Whether the packet tunnel looks up the process behind its flows.
@@ -41,10 +55,15 @@ pub const TUNNEL_LOOKUP: bool = cfg!(any(target_os = "linux", target_os = "windo
 /// The executable name of the process whose UDP socket is bound to `local`
 /// (or to the wildcard address on its port). Linux and Windows only.
 pub fn udp_process_name(local: SocketAddr) -> Option<String> {
+    udp_process_info(local).map(|info| info.name)
+}
+
+/// [`udp_process_name`] with the executable's full path and the process id.
+pub fn udp_process_info(local: SocketAddr) -> Option<ProcessInfo> {
     let local = canonical(local);
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        platform::udp_process_name(local)
+        platform::udp_process_info(local)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
@@ -81,10 +100,12 @@ mod platform {
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+    use super::ProcessInfo;
+
     const TCP_TABLES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
     const UDP_TABLES: [&str; 2] = ["/proc/net/udp", "/proc/net/udp6"];
 
-    pub fn process_name(client: SocketAddr, server: SocketAddr) -> Option<String> {
+    pub fn process_info(client: SocketAddr, server: SocketAddr) -> Option<ProcessInfo> {
         let inode = TCP_TABLES.iter().find_map(|table| {
             socket_inode(table, |local, remote| {
                 super::canonical(local) == client && super::canonical(remote) == server
@@ -93,7 +114,7 @@ mod platform {
         process_of(inode)
     }
 
-    pub fn udp_process_name(local: SocketAddr) -> Option<String> {
+    pub fn udp_process_info(local: SocketAddr) -> Option<ProcessInfo> {
         // A socket bound to this address wins over one bound to the wildcard.
         let inode = UDP_TABLES
             .iter()
@@ -106,17 +127,24 @@ mod platform {
         process_of(inode)
     }
 
-    fn process_of(inode: u64) -> Option<String> {
+    fn process_of(inode: u64) -> Option<ProcessInfo> {
         let pid = owner_pid(inode)?;
-        fs::read_link(format!("/proc/{pid}/exe"))
-            .ok()
-            .and_then(|path| super::file_name(&path))
-            .or_else(|| {
-                fs::read_to_string(format!("/proc/{pid}/comm"))
-                    .ok()
-                    .map(|comm| comm.trim().to_string())
-                    .filter(|comm| !comm.is_empty())
-            })
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
+        let path = exe
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .map(str::to_string);
+        let name = exe.as_deref().and_then(super::file_name).or_else(|| {
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .ok()
+                .map(|comm| comm.trim().to_string())
+                .filter(|comm| !comm.is_empty())
+        })?;
+        Some(ProcessInfo {
+            name,
+            path,
+            pid: Some(pid),
+        })
     }
 
     /// The inode of the first socket in one of the `/proc/net` tables whose
@@ -183,6 +211,8 @@ mod platform {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::os::windows::ffi::OsStringExt;
 
+    use super::ProcessInfo;
+
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
@@ -203,7 +233,7 @@ mod platform {
     const UDP_ROW_V4: usize = 12;
     const UDP_ROW_V6: usize = 28;
 
-    pub fn udp_process_name(local: SocketAddr) -> Option<String> {
+    pub fn udp_process_info(local: SocketAddr) -> Option<ProcessInfo> {
         let family = if local.is_ipv4() { AF_INET } else { AF_INET6 };
         let rows = udp_rows(family)?;
         // A socket bound to this address wins over one bound to the wildcard.
@@ -246,7 +276,7 @@ mod platform {
         )
     }
 
-    pub fn process_name(client: SocketAddr, server: SocketAddr) -> Option<String> {
+    pub fn process_info(client: SocketAddr, server: SocketAddr) -> Option<ProcessInfo> {
         let pid = if client.is_ipv4() {
             owner_pid(AF_INET, client, server)
         } else {
@@ -332,7 +362,7 @@ mod platform {
         ))
     }
 
-    fn image_name(pid: u32) -> Option<String> {
+    fn image_name(pid: u32) -> Option<ProcessInfo> {
         // SAFETY: plain call; a null handle means no access.
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
@@ -357,7 +387,11 @@ mod platform {
         }
         buffer.truncate(length as usize);
         let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer));
-        super::file_name(&path)
+        Some(ProcessInfo {
+            name: super::file_name(&path)?,
+            path: path.to_str().map(str::to_string),
+            pid: Some(pid),
+        })
     }
 }
 
@@ -366,6 +400,8 @@ mod platform {
     use std::ffi::c_void;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::os::unix::ffi::OsStrExt;
+
+    use super::ProcessInfo;
 
     /// `PROC_PIDFDSOCKETINFO` from `sys/proc_info.h`.
     const PROC_PIDFDSOCKETINFO: i32 = 3;
@@ -389,7 +425,7 @@ mod platform {
     /// only requires the buffer to be at least that big.
     const SOCKET_FDINFO_BUFFER: usize = 1280;
 
-    pub fn process_name(client: SocketAddr, server: SocketAddr) -> Option<String> {
+    pub fn process_info(client: SocketAddr, server: SocketAddr) -> Option<ProcessInfo> {
         let pid = all_pids().into_iter().find(|pid| {
             descriptors(*pid)
                 .into_iter()
@@ -404,7 +440,12 @@ mod platform {
             return None;
         }
         path.truncate(length as usize);
-        super::file_name(std::path::Path::new(std::ffi::OsStr::from_bytes(&path)))
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&path));
+        Some(ProcessInfo {
+            name: super::file_name(path)?,
+            path: path.to_str().map(str::to_string),
+            pid: u32::try_from(pid).ok(),
+        })
     }
 
     fn all_pids() -> Vec<i32> {
@@ -506,7 +547,9 @@ mod platform {
 mod platform {
     use std::net::SocketAddr;
 
-    pub fn process_name(_client: SocketAddr, _server: SocketAddr) -> Option<String> {
+    use super::ProcessInfo;
+
+    pub fn process_info(_client: SocketAddr, _server: SocketAddr) -> Option<ProcessInfo> {
         None
     }
 }
@@ -538,5 +581,15 @@ mod tests {
         let port = wildcard.local_addr().unwrap().port();
         let seen = std::net::SocketAddr::from(([198, 18, 0, 1], port));
         assert_eq!(super::udp_process_name(seen), own);
+    }
+
+    #[test]
+    fn process_info_has_the_path_and_pid() {
+        let exe = std::env::current_exe().unwrap();
+        let bound = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let info = super::udp_process_info(bound.local_addr().unwrap()).unwrap();
+        assert_eq!(info.pid, Some(std::process::id()));
+        assert_eq!(info.name, super::file_name(&exe).unwrap());
+        assert_eq!(info.path.as_deref(), exe.to_str());
     }
 }

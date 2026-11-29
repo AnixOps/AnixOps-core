@@ -267,6 +267,60 @@ fn process_name_rules_apply_to_local_proxy_connections() {
 }
 
 #[test]
+fn the_process_switch_adds_the_process_without_a_process_rule() {
+    let echo = echo_server();
+    let config = r#"{"schema_version":1,"profile_id":"routed","routing":{"outbounds":{"node":{"type":"direct"}},"rules":["FINAL,node"]}}"#;
+    let proxy = LocalProxy::start(config.as_bytes(), loopback(), MixedSettings::default()).unwrap();
+    let control = |request: &[u8]| -> serde_json::Value {
+        serde_json::from_slice(&proxy.control_json(request).unwrap()).unwrap()
+    };
+    let active = |destination: SocketAddr| -> serde_json::Value {
+        let listed = control(br#"{"cmd":"connections"}"#);
+        listed["active"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|connection| connection["destination"] == destination.to_string())
+            .unwrap()
+            .clone()
+    };
+
+    // Off by default and no PROCESS-NAME rule: nobody looks the process up.
+    assert_eq!(
+        control(br#"{"cmd":"connection_details"}"#),
+        serde_json::json!({ "process": false, "route_trace": false })
+    );
+    let (_before, reply) = socks_connect(proxy.local_addr(), echo);
+    assert_eq!(reply, 0x00);
+    let entry = active(echo);
+    for absent in ["process", "process_path", "pid"] {
+        assert!(entry.get(absent).is_none(), "{absent}: {entry}");
+    }
+    assert_eq!(entry["source"], serde_json::json!({ "kind": "local" }));
+
+    // On: the next connection has the name, the full path and the pid.
+    control(br#"{"cmd":"set_connection_details","process":true}"#);
+    let (_after, reply) = socks_connect(proxy.local_addr(), echo);
+    assert_eq!(reply, 0x00);
+    let listed = control(br#"{"cmd":"connections"}"#);
+    let with_process: Vec<_> = listed["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|connection| connection.get("process").is_some())
+        .collect();
+    assert_eq!(with_process.len(), 1, "{listed}");
+    let entry = with_process[0];
+    assert_eq!(entry["process"], own_process_name());
+    assert_eq!(entry["pid"], std::process::id());
+    let path = std::path::Path::new(entry["process_path"].as_str().unwrap());
+    assert_eq!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(own_process_name().as_str())
+    );
+}
+
+#[test]
 fn src_ip_and_in_port_rules_apply_to_local_proxy_connections() {
     let echo = echo_server();
     let start = |rules: &str, listen: SocketAddr| {

@@ -233,6 +233,9 @@ impl State {
     }
 }
 
+/// How long the process waits for blocking tasks once the service has stopped.
+const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(5);
+
 fn runtime() -> Result<tokio::runtime::Runtime, Exit> {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -696,7 +699,11 @@ pub fn device_service(state_dir: &Path) -> Result<(), Exit> {
         }
         Err(error) => return Err(Exit::new(EXIT_USAGE, "state", error.to_string())),
     }
-    let result = runtime()?.block_on(serve(&host, &state, file, token, config, client));
+    let runtime = runtime()?;
+    let result = runtime.block_on(serve(&host, &state, file, token, config, client));
+    // Dropping a runtime waits for every `spawn_blocking` task, so a host
+    // undo that hangs would block the exit; give up on it after a while.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN);
     host.unlock(&state.lock());
     result
 }
