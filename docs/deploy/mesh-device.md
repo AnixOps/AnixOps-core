@@ -42,6 +42,8 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 | `device.lock` | 0600 | `device` 运行期间持有的排他锁，防止同一状态目录上同时运行两个服务（由系统在进程退出时释放） |
 | `takeover/` | 0700 目录 | 接管记录，执行 `takeover --state-dir <状态目录>/takeover` 时写入；设备安装脚本目前不做接管 |
 
+`config.json` 的格式与读取配置的应答相同：`{"data":{"networks":[…]}}`，只含通过校验的网络，每个网络的字段与取值原样保留（见「配置校验」），读回时按同一规则重新校验。其他组件只读、不写该文件；OpenWrt 软件包的防火墙规则（[`openwrt.md`](openwrt.md)「防火墙」）从中读取每个网络的 `role`（`full` 或 `access`）、`listen`（`[{"transport":"tcp"|"udp","port":整数}]`，省略 `port` 时为 11010）与 `subnets.advertise`（面板已批准的通告网段，IPv4 CIDR）。
+
 `device_key`：首次接入时由系统随机数生成 32 字节，标准 base64 编码（44 个字符），此后一直沿用；重新接入同一设备必须使用同一值（面板以之核对）。删除状态目录即放弃该设备身份，需要管理员为新设备签发凭据。
 
 ## 接入
