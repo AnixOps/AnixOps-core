@@ -2131,6 +2131,7 @@ mod tests {
 
     /// A host with one left bridge table (until it is deleted) whose
     /// tracked connections may fail to go.
+    #[cfg(target_os = "linux")]
     #[derive(Default)]
     struct LeftTableHost {
         deleted: std::sync::atomic::AtomicBool,
@@ -2138,6 +2139,7 @@ mod tests {
         conntrack_reads: std::sync::atomic::AtomicUsize,
     }
 
+    #[cfg(target_os = "linux")]
     impl BridgeHost for LeftTableHost {
         fn nft(&self, args: &[&str], stdin: Option<&str>) -> io::Result<String> {
             use std::sync::atomic::Ordering::SeqCst;
@@ -2176,6 +2178,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn open_left(dir: &Path, host: &Arc<LeftTableHost>) -> ManagedMesh {
         let host: Arc<dyn BridgeHost> = host.clone();
         let lock_path = dir.with_extension("lock");
