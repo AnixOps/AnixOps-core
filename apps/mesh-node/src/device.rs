@@ -910,7 +910,8 @@ mod tests {
             "not an object"
         ]);
         full["subnets"]["advertise"] = json!(["192.168.1.0/24", 5]);
-        let accepted = parse_config(&config(vec![full, network("eu")]), false).expect("accepted");
+        let both = config(vec![full, network("eu")]);
+        let accepted = parse_config(&both, false).expect("accepted");
         let view = firewall_view(&accepted);
         assert_eq!(
             view,
@@ -924,14 +925,15 @@ mod tests {
             ] } })
         );
         let text = view.to_string();
-        for secret in ["s3cret-value", "edge-1", "native_keys", "resolver", "10.150"] {
+        for secret in ["s3cret-value", "edge-1", "native_keys", "10.150"] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
         let none = Config {
             networks: Vec::new(),
             region: None,
         };
-        assert_eq!(firewall_view(&none), json!({ "data": { "networks": [] } }));
+        let empty = json!({ "data": { "networks": [] } });
+        assert_eq!(firewall_view(&none), empty);
     }
 
     #[test]

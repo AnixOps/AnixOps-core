@@ -182,7 +182,8 @@ network = {
     "address": "10.150.128.9/16",
     "role": "access",
     "listen": [],
-    "peers": [],
+    # An access node needs a peer to connect to: a documentation address.
+    "peers": [{"server": "192.0.2.1", "port": 11010, "transport": "tcp"}],
     "subnets": {"accept": [], "advertise": []},
     "routing": {"policy": "latency", "paths": []},
 }

@@ -110,7 +110,7 @@ pub fn decide(observed: Observed, euid: u32, command: Command) -> Decision {
         Observed::Missing => Decision::Stay,
         Observed::Directory { uid: 0 } | Observed::NotDirectory { uid: 0 } => Decision::Stay,
         Observed::NotDirectory { .. } => {
-            Decision::Refuse("the state directory must be a directory, not a link".to_owned())
+            Decision::Refuse("the state directory must not be a link".to_owned())
         }
         Observed::Directory { uid } if euid == 0 => Decision::Switch {
             uid,
@@ -286,8 +286,10 @@ fn clear_ambient() -> Result<(), Exit> {
 fn switch(uid: u32, kept: u64) -> Result<(), Exit> {
     // The calls below act on the calling thread only: with another thread
     // alive, it would keep root's bounding set and lack no_new_privs.
-    let status = std::fs::read_to_string("/proc/self/status")
-        .map_err(|error| failure("thread check", format!("/proc/self/status: {error}")))?;
+    let status = match std::fs::read_to_string("/proc/self/status") {
+        Ok(text) => text,
+        Err(error) => return Err(failure("thread check", error)),
+    };
     if thread_count(&status) != Some(1) {
         return Err(failure(
             "thread check",
@@ -297,7 +299,7 @@ fn switch(uid: u32, kept: u64) -> Result<(), Exit> {
     let gid = primary_group(uid).ok_or_else(|| Exit {
         code: EXIT_USAGE,
         kind: "state",
-        detail: format!("the owner of the state directory (uid {uid}) has no password entry"),
+        detail: format!("uid {uid} has no password entry"),
     })?;
     restrict_bounding_set(kept)?;
     clear_ambient()?;
@@ -357,7 +359,7 @@ fn verify(uid: u32, gid: u32, kept: u64) -> Result<(), Exit> {
         return Err(wrong("the process can become root again"));
     }
     if get_capabilities()? != cap_data(kept) {
-        return Err(wrong("the capability sets are not exactly the expected ones"));
+        return Err(wrong("capability sets differ from the expected"));
     }
     for capability in 0..capability_count() {
         let bit = libc::c_ulong::from(capability);
@@ -488,7 +490,8 @@ mod tests {
 
     #[test]
     fn the_thread_count_is_read_from_the_status_text() {
-        assert_eq!(thread_count("Name:\tx\nThreads:\t1\nSigQ:\t0/1\n"), Some(1));
+        let text = "Name:\tx\nThreads:\t1\nSigQ:\t0/1\n";
+        assert_eq!(thread_count(text), Some(1));
         assert_eq!(thread_count("Threads:\t12\n"), Some(12));
         assert_eq!(thread_count("Name:\tx\n"), None);
         assert_eq!(thread_count("Threads:\tmany\n"), None);
@@ -497,14 +500,15 @@ mod tests {
 
     #[test]
     fn subcommand_names_map_to_commands() {
-        assert_eq!(Command::parse("device"), Some(Command::Device));
-        assert_eq!(Command::parse("device-config"), Some(Command::DeviceConfig));
-        assert_eq!(Command::parse("device-status"), Some(Command::DeviceStatus));
-        assert_eq!(Command::parse("enroll"), Some(Command::Enroll));
-        assert_eq!(Command::parse("subnet-request"), Some(Command::SubnetRequest));
-        assert_eq!(Command::parse("region-request"), Some(Command::RegionRequest));
-        assert_eq!(Command::parse("run"), None);
-        assert_eq!(Command::parse("takeover"), None);
+        let parse = Command::parse;
+        assert_eq!(parse("device"), Some(Command::Device));
+        assert_eq!(parse("device-config"), Some(Command::DeviceConfig));
+        assert_eq!(parse("device-status"), Some(Command::DeviceStatus));
+        assert_eq!(parse("enroll"), Some(Command::Enroll));
+        assert_eq!(parse("subnet-request"), Some(Command::SubnetRequest));
+        assert_eq!(parse("region-request"), Some(Command::RegionRequest));
+        assert_eq!(parse("run"), None);
+        assert_eq!(parse("takeover"), None);
     }
 
     #[test]
