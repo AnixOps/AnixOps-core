@@ -24,7 +24,7 @@ const USAGE: &str = "usage:
   anixops-mesh run      --config FILE [--interface NAME]
   anixops-mesh restore-host
   anixops-mesh enroll   --control URL --token-file FILE --state-dir DIR
-                        [--latency CODE=MS]... [--ca-file FILE]
+                        [--latency CODE=MS]... [--ca-file FILE] [--regions]
   anixops-mesh device   --state-dir DIR
   anixops-mesh device-status --state-dir DIR
   anixops-mesh subnet-request --state-dir DIR [--cidr CIDR]...
@@ -57,6 +57,8 @@ struct Options {
     token_file: Option<PathBuf>,
     latencies: Vec<String>,
     ca_file: Option<PathBuf>,
+    /// `enroll`: turn region measurement on.
+    regions: bool,
     /// `subnet-request`: the networks asked for.
     cidrs: Vec<String>,
 }
@@ -93,6 +95,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         token_file: None,
         latencies: Vec::new(),
         ca_file: None,
+        regions: false,
         cidrs: Vec::new(),
     };
     let mut index = 0;
@@ -126,6 +129,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--latency" => options.latencies.push(take(args, &mut index, arg)?),
             "--ca-file" => options.ca_file = Some(PathBuf::from(take(args, &mut index, arg)?)),
+            "--regions" => options.regions = true,
             "--cidr" => options.cidrs.push(take(args, &mut index, arg)?),
             "--" => {
                 options.manual = Some(args[index..].to_vec());
@@ -207,6 +211,7 @@ fn run_device(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
                 state_dir: &state_dir,
                 latencies: &options.latencies,
                 ca_file: options.ca_file.as_deref(),
+                regions: options.regions,
             })
             .map(Some)
         }

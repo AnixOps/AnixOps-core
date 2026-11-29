@@ -14,7 +14,11 @@
 //! of the networks by its tag `mesh-<region>`; without it the backbone
 //! stops. A top-level `region` object (appendix D.9.1: current region,
 //! directory, probe responder) is taken only when the mesh lists
-//! `mesh_region_probe`; its `current` must name one of the networks. One
+//! `mesh_region_probe`; its `current` must name one of the networks. A
+//! network's `region_request` (D.7 item 3: the panel's answer to this
+//! node's region change request) is taken only when the mesh lists
+//! `mesh_region_request_state`; a pending one holds back the region change
+//! suggestion. One
 //! invalid item refuses the whole body with 400 and nothing
 //! changes. Neither the network secret nor a backbone link parameter ever
 //! appears in an answer: refusals name the item or field and the rule, not
@@ -25,6 +29,7 @@ use std::sync::Arc;
 
 use outbound_mesh::backbone::BackboneConfig;
 use outbound_mesh::region::directory::RegionSection;
+use outbound_mesh::region::request::RegionRequest;
 use outbound_mesh::status::{
     valid_tag, ApplyError, ManagedBackbone, ManagedNetwork, ManagedStatus, MeshControl,
     OverrideError, SubnetRoute, MAX_MANAGED_NETWORKS, TAG_PREFIX,
@@ -188,6 +193,15 @@ impl Mesh {
             }
             region => region,
         };
+        // A network's `region_request` (not even `null`) likewise needs its
+        // feature, which the same switch lists.
+        if let Some(index) = request.region_request_at {
+            if !features.contains(&REGION_REQUEST_FEATURE) {
+                return Err(NodeError::Mesh(format!(
+                    "{REGIONS_DISABLED}: networks[{index}].region_request: this node does not take region request states ({REGION_REQUEST_FEATURE} is not listed)"
+                )));
+            }
+        }
         let stopped = self.apply.lock().await;
         if *stopped {
             return Err(NodeError::MeshFailed("the node is shutting down".into()));
@@ -226,7 +240,13 @@ impl Mesh {
 /// configuration, off by default).
 pub const REGION_FEATURE: &str = "mesh_region_probe";
 
-/// The refusal of a top-level `region` object while regions are off.
+/// The feature that makes a network's `region_request` acceptable
+/// (appendix D.7 item 3). Listed with [`REGION_FEATURE`], under the same
+/// switch.
+pub const REGION_REQUEST_FEATURE: &str = "mesh_region_request_state";
+
+/// The refusal of a top-level `region` object, or of a network's
+/// `region_request`, while regions are off.
 pub const REGIONS_DISABLED: &str = "regions_disabled";
 
 #[derive(Deserialize)]
@@ -273,8 +293,12 @@ pub struct MeshRequest {
     /// The border node's backbone; `None` when the body has none.
     pub backbone: Option<ManagedBackbone>,
     /// The `region` object: `None` when the body has no such key,
-    /// `Some(None)` for `null`.
+    /// `Some(None)` for `null`. Its `request_pending` is set when the
+    /// network of the current region carries a pending `region_request`.
     pub region: Option<Option<RegionSection>>,
+    /// The index of the first network with a `region_request` key (`null`
+    /// included); `None` when no network has one.
+    pub region_request_at: Option<usize>,
 }
 
 /// Validates a `PUT /v1/mesh` body: every item, unique tags and unique
@@ -291,6 +315,8 @@ pub fn parse(body: &[u8]) -> Result<MeshRequest, String> {
     let mut tags = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut networks = Vec::with_capacity(body.networks.len());
+    let mut region_request_at = None;
+    let mut pending = BTreeSet::new();
     for (index, mut item) in body.networks.into_iter().enumerate() {
         let tag = match item.remove("tag") {
             Some(Value::String(tag)) if valid_tag(&tag) => tag,
@@ -302,6 +328,17 @@ pub fn parse(body: &[u8]) -> Result<MeshRequest, String> {
         };
         if !tags.insert(tag.clone()) {
             return Err(format!("networks[{index}]: tag {tag} is used twice"));
+        }
+        // Not part of the network's configuration: it never changes how
+        // the network runs.
+        if let Some(value) = item.remove("region_request") {
+            region_request_at.get_or_insert(index);
+            let at = format!("networks[{index}].region_request");
+            let request =
+                RegionRequest::from_value(&value, &at).map_err(|error| error.to_string())?;
+            if request.is_some_and(|request| request.pending()) {
+                pending.insert(tag.clone());
+            }
         }
         let config: MeshConfig = serde_json::from_value(Value::Object(item))
             .map_err(|error| format!("networks[{index}] ({tag}): {}", describe(&error)))?;
@@ -323,13 +360,22 @@ pub fn parse(body: &[u8]) -> Result<MeshRequest, String> {
         None => None,
         Some(value) => {
             let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
-            Some(RegionSection::from_value(&value, &tags).map_err(|error| error.to_string())?)
+            let mut section =
+                RegionSection::from_value(&value, &tags).map_err(|error| error.to_string())?;
+            if let Some(section) = &mut section {
+                section.request_pending = section
+                    .current
+                    .as_ref()
+                    .is_some_and(|code| pending.contains(&format!("{TAG_PREFIX}{code}")));
+            }
+            Some(section)
         }
     };
     Ok(MeshRequest {
         networks,
         backbone,
         region,
+        region_request_at,
     })
 }
 

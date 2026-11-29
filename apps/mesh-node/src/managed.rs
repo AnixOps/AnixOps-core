@@ -109,6 +109,12 @@ pub const HOST_GROUPS_DISABLED: &str = "host_groups_disabled";
 /// handed over anyway is dropped and no `region_probe` is given.
 pub const REGION_PROBE_FEATURE: &str = "mesh_region_probe";
 
+/// Listed with [`REGION_PROBE_FEATURE`], under the same switch: a network's
+/// `region_request` (appendix D.7 item 3) is then taken, and a pending one
+/// holds back the region change suggestion (D.9.2). Off, the management
+/// API refuses it (`regions_disabled`).
+pub const REGION_REQUEST_FEATURE: &str = "mesh_region_request_state";
+
 /// Listed only when the operator turned custom paths on (`mesh_paths`, off
 /// by default): `routing.paths` is then applied as spec §17.2 asks
 /// (waypoint encapsulation, capability queries, fallback and the `paths`
@@ -980,6 +986,7 @@ impl MeshControl for ManagedMesh {
         }
         if self.regions_enabled() {
             features.push(REGION_PROBE_FEATURE);
+            features.push(REGION_REQUEST_FEATURE);
         }
         if self.paths_enabled() {
             features.push(PATHS_FEATURE);
@@ -2620,6 +2627,7 @@ mod tests {
         ] {
             assert!(!list.contains(&PATHS_FEATURE), "{list:?}");
             assert!(!list.contains(&REGION_PROBE_FEATURE), "{list:?}");
+            assert!(!list.contains(&REGION_REQUEST_FEATURE), "{list:?}");
             assert!(!list.contains(&HOST_GROUPS_FEATURE), "{list:?}");
         }
     }
@@ -2735,6 +2743,7 @@ mod tests {
         let dir = temp_dir("regions-off");
         let mesh = open(&dir).expect("open");
         assert!(!mesh.features().contains(&REGION_PROBE_FEATURE));
+        assert!(!mesh.features().contains(&REGION_REQUEST_FEATURE));
         mesh.set_region(Some(section())).await;
         assert!(lock(&mesh.inner.region).status().is_none());
         assert_eq!(mesh.status().region_probe, None);
@@ -2743,6 +2752,7 @@ mod tests {
         let dir = temp_dir("regions-on");
         let mesh = open(&dir).expect("open").with_regions(true);
         assert!(mesh.features().contains(&REGION_PROBE_FEATURE));
+        assert!(mesh.features().contains(&REGION_REQUEST_FEATURE));
         mesh.set_region(Some(section())).await;
         assert!(mesh.status().region_probe.is_some());
         mesh.set_region(None).await;
