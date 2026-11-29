@@ -1,0 +1,1 @@
+- 嵌入式引擎的 `subnets[].kind = summary` 判定增加条件：`cidr` 须被 `region_info.directory` 中其他地区的虚拟子网覆盖，否则按 `lan` 给出。边界节点同时担任旧网桥接时通告的旧网网段和业务网段不再被标成 `summary`（`region` 为 `null`）。规则见 `docs/architecture/mesh-status.md`（#468 审计 L-1）。
