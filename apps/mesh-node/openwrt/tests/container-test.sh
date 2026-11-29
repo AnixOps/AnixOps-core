@@ -41,8 +41,8 @@ case "${format}" in
 		main_pkg="$(ls "${pkg_dir}"/anixops-mesh_*_"${arch}".ipk)"
 		luci_pkg="$(ls "${pkg_dir}"/luci-app-anixops-mesh_*_all.ipk)"
 		next_pkgs="$(ls "${pkg_dir}"/upgrade/anixops-mesh_*_"${arch}".ipk "${pkg_dir}"/upgrade/luci-app-anixops-mesh_*_all.ipk)"
-		pm_update() { opkg update; }
-		pm_install() { opkg install "$@"; }
+		pm_update() { PATH="/tmp/feed-bin:${PATH}" opkg update; }
+		pm_install() { PATH="/tmp/feed-bin:${PATH}" opkg install "$@"; }
 		pm_reinstall() { opkg install --force-reinstall "${main_pkg}"; }
 		pm_remove() { opkg remove "$@"; }
 		pm_installed() { opkg status "$1" | grep -q '^Status: .* installed'; }
@@ -87,18 +87,38 @@ deps_missing() {
 	done
 	return 1
 }
-# The release feeds' mirrors drop single downloads now and then: the lists
-# are fetched again, a few times with a pause, until every dependency is in.
+# The release feeds' mirror answers single downloads from the CI runners
+# with server errors (wget exit 8), at times for most of a run. opkg
+# fetches with the wget it finds on PATH: each of its downloads is tried
+# again there, a few times with a growing pause. apk fetches by itself and
+# has not shown the errors. The lists are also fetched again as a whole
+# until every dependency is in.
+mkdir -p /tmp/feed-bin
+cat > /tmp/feed-bin/wget <<'EOF'
+#!/bin/sh
+real=/bin/uclient-fetch
+[ -x "${real}" ] || real=/usr/bin/wget
+n=1
+while :; do
+	"${real}" "$@" && exit 0
+	code=$?
+	[ "${n}" -lt 6 ] || exit "${code}"
+	echo "download failed (exit ${code}); again in ${n} s" >&2
+	sleep "${n}"
+	n=$((n + 1))
+done
+EOF
+chmod 755 /tmp/feed-bin/wget
 attempt=1
 while :; do
-	if pm_update; then
-		# kmod-tun's own scripts load the module, which a container cannot
-		# do; the dependencies only have to be present so that our packages
-		# install.
-		# shellcheck disable=SC2086 # one word per package
-		pm_install ${deps} || true
-		deps_missing || break
-	fi
+	# A list that failed leaves only its own feed out: what is there is
+	# installed, and the loop ends when nothing is missing.
+	pm_update || true
+	# kmod-tun's own scripts load the module, which a container cannot do;
+	# the dependencies only have to be present so that our packages install.
+	# shellcheck disable=SC2086 # one word per package
+	pm_install ${deps} || true
+	deps_missing || break
 	[ "${attempt}" -lt 4 ] || break
 	echo "the release feeds did not answer in full; again in $((attempt * 15)) s"
 	sleep $((attempt * 15))
