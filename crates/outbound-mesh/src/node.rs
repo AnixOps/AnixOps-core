@@ -148,7 +148,14 @@ pub enum Action {
     /// [`Node::set_border`]).
     ToBackbone(Vec<u8>),
     /// Close a connection.
-    Close { conn: ConnId, reason: CloseReason },
+    ///
+    /// `peer` is the neighbour when the connection had finished its
+    /// handshake.
+    Close {
+        conn: ConnId,
+        reason: CloseReason,
+        peer: Option<u32>,
+    },
 }
 
 /// Counters for the status (requirement R16).
@@ -1223,6 +1230,11 @@ impl Node {
             .is_some_and(|state| state.peer.is_some())
     }
 
+    /// The neighbour of a connection that finished its handshake.
+    pub fn peer_of(&self, conn: ConnId) -> Option<u32> {
+        self.conns.get(&conn).and_then(|state| state.peer)
+    }
+
     /// Direct neighbours that have a connection up.
     pub fn neighbours(&self) -> Vec<u32> {
         let mut peers: Vec<u32> = self.conns.values().filter_map(|conn| conn.peer).collect();
@@ -1375,8 +1387,9 @@ impl Node {
     }
 
     fn close(&mut self, conn: ConnId, reason: CloseReason, now: Instant) {
+        let peer = self.conns.get(&conn).and_then(|state| state.peer);
         self.disconnected(conn, now);
-        self.actions.push_back(Action::Close { conn, reason });
+        self.actions.push_back(Action::Close { conn, reason, peer });
     }
 
     fn direct_key(&self, peer: u32) -> crate::secure::session::SessionKey {
@@ -1475,6 +1488,23 @@ impl Node {
             self.counters.dropped += 1;
             return;
         };
+        // The answer to our own ping keeps the ping's header (spec §10), so
+        // `from` is this node and `to` the neighbour: it is not a packet to
+        // relay. Ping and Pong are never encrypted (spec §7).
+        if header.packet_type == packet_type::PONG
+            && header.from == self.local.id
+            && header.to == neighbour
+        {
+            if header.has(flags::ENCRYPTED) {
+                self.counters.dropped += 1;
+                return;
+            }
+            match packet.get(HEADER_LEN..) {
+                Some(payload) => self.pong(conn, payload, now),
+                None => self.counters.dropped += 1,
+            }
+            return;
+        }
         if header.to != self.local.id {
             self.forward(packet);
             return;
@@ -4589,6 +4619,49 @@ mod tests {
             }
         }
         assert!(net.nodes[0].neighbours().is_empty());
+    }
+
+    #[test]
+    fn keep_alive_answers_reach_a_node_that_does_not_relay() {
+        let mut first = settings("10.144.0.1/24", false);
+        let mut second = settings("10.144.0.2/24", false);
+        first.relay = false;
+        second.relay = false;
+        let mut net = Net::with(vec![first, second]);
+        net.link(0, 1);
+        net.settle();
+        // Far beyond the time silent connections are closed after.
+        for _ in 0..90 {
+            net.tick(Duration::from_secs(1));
+        }
+        assert_eq!(net.nodes[0].neighbours(), vec![101]);
+        assert_eq!(net.nodes[1].neighbours(), vec![100]);
+        // The simulated time stands still while packets move.
+        assert_eq!(net.nodes[0].latency(101), Some(Duration::ZERO));
+        assert_eq!(net.nodes[1].latency(100), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn close_action_names_the_peer_of_an_established_connection() {
+        let mut net = Net::new(&["10.144.0.1/24", "10.144.0.2/24"], false);
+        net.link(0, 1);
+        net.settle();
+        net.wires.clear();
+        let rng = SystemRandom::new();
+        let mut closed = None;
+        for _ in 0..(PING_MISSES * 40) {
+            net.now += Duration::from_secs(1);
+            net.nodes[0].tick(&rng, net.now, (0, 0));
+            while let Some(action) = net.nodes[0].poll_action() {
+                if let Action::Close { peer, .. } = action {
+                    closed = Some(peer);
+                }
+            }
+            if closed.is_some() {
+                break;
+            }
+        }
+        assert_eq!(closed, Some(Some(101)));
     }
 
     #[test]
