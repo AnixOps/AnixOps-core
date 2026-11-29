@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 use mesh_bridge::apply::IPV4_FORWARD;
 use mesh_bridge::lock::{ACTIVE_MARK_PATH, LOCK_PATH};
-use mesh_bridge::mark::MarkContent;
 use mesh_bridge::router::LOCK_HELD_ALERT;
 use mesh_bridge::{BridgeAlert, FlowLists, Forwarding, Host, HostLock, Router, SystemHost};
 use outbound_mesh::IpNet;
@@ -109,7 +108,8 @@ impl LinuxRouter {
             mark,
             _lock: lock,
         };
-        let forwarding = Forwarding::new(host.clone());
+        // Forwarding clears the record in the mark once it gave it back.
+        let forwarding = Forwarding::with_mark(host.clone(), Some(mark.to_owned()));
         let mut router = Router::new(host, forwarding, interface).map_err(|error| {
             Refused::Failed(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -149,9 +149,9 @@ impl LinuxRouter {
                 }
             }
             // The router, and with it its forwarding guard, goes before the
-            // cleanup. The guard writes 0 when it switched forwarding on;
-            // the cleanup writes it again when the mark says so, which does
-            // no harm.
+            // cleanup. The guard writes 0 when it switched forwarding on and
+            // then clears the record in the mark; when that write failed the
+            // record stays and the cleanup tries again.
         }
         if let Err(error) = mesh_bridge::mark::cleanup(self.host.as_ref(), self.mark) {
             warnings.push(format!("cleanup: {error}"));
@@ -197,33 +197,16 @@ pub(crate) fn clean_host(host: &dyn Host, mark: &Path) -> io::Result<(usize, boo
 /// since the value read now may be the 1 an earlier network set. An
 /// unreadable mark is an error: writing over it would lose what it records.
 pub(crate) fn mark_merge(host: &dyn Host, mark: &Path, subnets: &[IpNet]) -> io::Result<()> {
-    let existing = match mesh_bridge::mark::read(mark) {
-        Ok(content) => Some(content),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
     let forwarding = host
         .read_sysctl(IPV4_FORWARD)
         .map_err(|error| io::Error::new(error.kind(), format!("{IPV4_FORWARD}: {error}")))?;
     let off = records_forwarding(subnets, &forwarding);
-    match existing {
-        Some(content) if content.ipv4_forward_was_off || !off => Ok(()),
-        Some(content) => mesh_bridge::mark::write(
-            mark,
-            &MarkContent {
-                ipv4_forward_was_off: true,
-                ..content
-            },
-        ),
-        None if off => mesh_bridge::mark::write(
-            mark,
-            &MarkContent {
-                pending: Vec::new(),
-                ipv4_forward_was_off: true,
-            },
-        ),
-        None => mesh_bridge::mark::touch(mark),
-    }
+    // Read, change and write under the process-wide update lock, so that a
+    // network stopping at the same time cannot lose this change or the other
+    // way round. A mark that is there and needs no change is not written.
+    mesh_bridge::mark::update(mark, |content| {
+        content.ipv4_forward_was_off |= off;
+    })
 }
 
 /// Whether the mark records that IPv4 forwarding was off: only when it is
@@ -244,17 +227,13 @@ pub(crate) fn keep_pending(mark: &Path, pending: &[FlowLists]) -> io::Result<()>
     if pending.is_empty() {
         return Ok(());
     }
-    let mut content = match mesh_bridge::mark::read(mark) {
-        Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => MarkContent::default(),
-        Err(error) => return Err(error),
-    };
-    for lists in pending {
-        if !content.pending.contains(lists) {
-            content.pending.push(lists.clone());
+    mesh_bridge::mark::update(mark, |content| {
+        for lists in pending {
+            if !content.pending.contains(lists) {
+                content.pending.push(lists.clone());
+            }
         }
-    }
-    mesh_bridge::mark::write(mark, &content)
+    })
 }
 
 /// The alert of a node that cannot take the lock.
@@ -319,7 +298,7 @@ mod tests {
             mark_merge(host, &mark, subnets).unwrap();
             assert_eq!(
                 mesh_bridge::mark::read(&mark).unwrap(),
-                MarkContent::default()
+                mesh_bridge::mark::MarkContent::default()
             );
             std::fs::remove_file(&mark).unwrap();
         }

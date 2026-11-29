@@ -18,6 +18,7 @@
 
 use std::io;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -156,6 +157,9 @@ pub(crate) fn flush(host: &dyn Host, pairs: &[(Vec<IpNet>, Vec<IpNet>)]) -> io::
 /// The process-wide IPv4 forwarding switch, shared by all bridges.
 pub struct Forwarding {
     host: Arc<dyn Host>,
+    /// The active mark whose `ipv4_forward_was_off` this process clears once
+    /// it has put forwarding back; `None`: the caller does not use the mark.
+    mark: Option<PathBuf>,
     state: Mutex<ForwardingState>,
 }
 
@@ -168,8 +172,18 @@ struct ForwardingState {
 
 impl Forwarding {
     pub fn new(host: Arc<dyn Host>) -> Arc<Self> {
+        Self::with_mark(host, None)
+    }
+
+    /// [`Forwarding::new`] for a process whose callers record the original
+    /// forwarding value in `mark` ([`crate::mark::MarkContent`]). When the
+    /// last holder gives forwarding back, the record is cleared, so that a
+    /// cleanup at exit or after a crash does not write 0 over a value an
+    /// operator set later. The caller holds the host lock.
+    pub fn with_mark(host: Arc<dyn Host>, mark: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             host,
+            mark,
             state: Mutex::new(ForwardingState::default()),
         })
     }
@@ -180,6 +194,10 @@ impl Forwarding {
         if state.holders == 0 {
             let current = self.host.read_sysctl(IPV4_FORWARD)?;
             if current != "1" {
+                // Recorded under the same lock as the clearing in `release`,
+                // before forwarding goes on: a caller's own record could fall
+                // between a release's write of 0 and its clearing, and be lost.
+                self.record_off()?;
                 self.host.write_sysctl(IPV4_FORWARD, "1")?;
                 state.turned_on = true;
             }
@@ -195,9 +213,43 @@ impl Forwarding {
         state.holders = state.holders.saturating_sub(1);
         if state.holders == 0 && state.turned_on {
             // Best effort: a failure leaves forwarding on, which only keeps
-            // the host as it was while the bridge ran.
-            let _ = self.host.write_sysctl(IPV4_FORWARD, "0");
+            // the host as it was while the bridge ran, and the record in the
+            // mark, so that a cleanup tries again.
+            if self.host.write_sysctl(IPV4_FORWARD, "0").is_ok() {
+                self.forget_record();
+            }
             state.turned_on = false;
+        }
+    }
+
+    /// Forwarding is about to be switched on: the mark says it was off, so
+    /// that a cleanup after a crash puts it back. Without a mark nothing is
+    /// recorded; a failure keeps forwarding off.
+    fn record_off(&self) -> io::Result<()> {
+        let Some(mark) = &self.mark else {
+            return Ok(());
+        };
+        crate::mark::update(mark, |content| {
+            content.ipv4_forward_was_off = true;
+        })
+        .map(|_| ())
+    }
+
+    /// Forwarding is back at its original value: the mark no longer says it
+    /// was off. A missing mark has nothing to clear; an error leaves the
+    /// record, whose worst case is the write of 0 the cleanup would have made
+    /// anyway.
+    fn forget_record(&self) {
+        let Some(mark) = &self.mark else {
+            return;
+        };
+        if let Err(error) = crate::mark::update_existing(mark, |content| {
+            content.ipv4_forward_was_off = false;
+        }) {
+            eprintln!(
+                "mesh: could not clear the forwarding record in {}: {error}",
+                mark.display()
+            );
         }
     }
 
@@ -1227,6 +1279,82 @@ pub(crate) mod tests {
         assert_eq!(host.v4(), "1", "b still needs it");
         drop(b);
         assert_eq!(host.v4(), "0");
+    }
+
+    fn mark_file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-bridge-forwarding-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("active")
+    }
+
+    fn flagged(mark: &std::path::Path) -> bool {
+        crate::mark::read(mark).unwrap().ipv4_forward_was_off
+    }
+
+    fn record_off(mark: &std::path::Path) {
+        crate::mark::write(
+            mark,
+            &crate::mark::MarkContent {
+                pending: Vec::new(),
+                ipv4_forward_was_off: true,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_record_is_cleared_after_the_last_holder_gives_forwarding_back() {
+        let mark = mark_file("cleared");
+        let host = FakeHost::with_forwarding("0", "1");
+        record_off(&mark);
+        let forwarding = Forwarding::with_mark(host.clone(), Some(mark.clone()));
+        let first = forwarding.hold().unwrap();
+        let second = forwarding.hold().unwrap();
+        assert_eq!(host.v4(), "1");
+        drop(first);
+        assert!(flagged(&mark), "another holder remains");
+        assert_eq!(host.v4(), "1");
+        drop(second);
+        assert_eq!(host.v4(), "0");
+        assert!(!flagged(&mark), "given back, so no longer on record");
+        // Operator turns it on later; a new holder and release go the same way.
+        host.sysctl
+            .lock()
+            .unwrap()
+            .insert(IPV4_FORWARD.into(), "1".into());
+        drop(forwarding.hold().unwrap());
+        assert_eq!(host.v4(), "1", "was on, stays on");
+        let _ = std::fs::remove_dir_all(mark.parent().unwrap());
+    }
+
+    #[test]
+    fn the_record_stays_when_forwarding_was_already_on_and_is_made_when_missing() {
+        // Already on: this process did not turn it on, so it clears nothing.
+        let mark = mark_file("was-on");
+        let host = FakeHost::with_forwarding("1", "1");
+        record_off(&mark);
+        let forwarding = Forwarding::with_mark(host.clone(), Some(mark.clone()));
+        drop(forwarding.hold().unwrap());
+        assert_eq!(host.v4(), "1");
+        assert!(flagged(&mark));
+        let _ = std::fs::remove_dir_all(mark.parent().unwrap());
+
+        // A missing mark is created with the record before forwarding goes
+        // on, and the record goes once forwarding is back.
+        let mark = mark_file("missing");
+        let host = FakeHost::with_forwarding("0", "1");
+        let forwarding = Forwarding::with_mark(host.clone(), Some(mark.clone()));
+        let guard = forwarding.hold().unwrap();
+        assert_eq!(host.v4(), "1");
+        assert!(flagged(&mark), "recorded before forwarding went on");
+        drop(guard);
+        assert_eq!(host.v4(), "0");
+        assert!(!flagged(&mark));
+        let _ = std::fs::remove_dir_all(mark.parent().unwrap());
     }
 
     #[test]

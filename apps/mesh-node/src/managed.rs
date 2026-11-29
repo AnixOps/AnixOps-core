@@ -249,7 +249,9 @@ struct Bridging {
     lock_held: bool,
     /// The start-up cleanup under the mark failed; the error. Bridge rules
     /// may be left, so the mark stays (`external_bridge_cleanup_failed`).
-    cleanup_failed: Option<String>,
+    /// Linux: a subnet router's cleanup that then succeeds, as the lock
+    /// holder, resets it ([`Bridging::take_routing_lock`]).
+    cleanup_failed: Mutex<Option<String>>,
     /// [`mesh_bridge::lock::ACTIVE_MARK_PATH`] (another path in tests);
     /// `None`: never written.
     mark: Option<PathBuf>,
@@ -316,7 +318,7 @@ impl Bridging {
             bridges: false,
             lock: None,
             lock_held: false,
-            cleanup_failed: None,
+            cleanup_failed: Mutex::new(None),
             mark: None,
             #[cfg(target_os = "linux")]
             routing: Routing::default(),
@@ -351,6 +353,10 @@ impl Bridging {
         let mut bridging = Self::with_host(host);
         let left = std::fs::symlink_metadata(mark).is_ok();
         bridging.mark = Some(mark.to_owned());
+        // Forwarding clears its record in the mark once it gave forwarding
+        // back, so that a later cleanup does not write 0 over a value the
+        // operator set meanwhile.
+        bridging.forwarding = Forwarding::with_mark(bridging.host.clone(), Some(mark.to_owned()));
         #[cfg(target_os = "linux")]
         {
             bridging.routing.lock_path = Some(lock_path.to_owned());
@@ -377,7 +383,7 @@ impl Bridging {
         if left {
             if let Err(error) = bridging.cleanup() {
                 eprintln!("mesh: external bridge unavailable: start-up cleanup: {error}");
-                bridging.cleanup_failed = Some(error.to_string());
+                bridging.cleanup_failed = Mutex::new(Some(error.to_string()));
                 return bridging;
             }
         }
@@ -466,6 +472,10 @@ impl Bridging {
         if count > 0 {
             eprintln!("mesh: removed {count} bridge or router table(s)");
         }
+        // The mark and the tables an earlier run left are gone: what the
+        // failed start-up cleanup could not remove, this one did, so the
+        // alert goes (bridges stay off until the process restarts).
+        *lock(&self.cleanup_failed) = None;
         mesh_bridge::probe(self.host.as_ref()).map_err(|error| failed("nftables probe", error))?;
         Ok(Some(held))
     }
@@ -1065,7 +1075,7 @@ impl Inner {
         if !self.bridging.available() {
             return Err(if self.bridging.lock_held {
                 "external_bridge_lock_held".to_owned()
-            } else if self.bridging.cleanup_failed.is_some() {
+            } else if lock(&self.bridging.cleanup_failed).is_some() {
                 "external_bridge_cleanup_failed".to_owned()
             } else {
                 "external_bridge_unsupported".to_owned()
@@ -1098,9 +1108,7 @@ impl Inner {
 
     fn describe(&self, networks: &[Instance]) -> ManagedStatus {
         let lock_held = self.bridging.lock_held;
-        let cleanup_failed = self
-            .bridging
-            .cleanup_failed
+        let cleanup_failed = lock(&self.bridging.cleanup_failed)
             .as_deref()
             .map(cleanup_failed_alert);
         ManagedStatus {

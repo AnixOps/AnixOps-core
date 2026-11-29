@@ -18,6 +18,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 
 use outbound_mesh::IpNet;
 
@@ -138,6 +139,52 @@ pub fn write(mark: &Path, content: &MarkContent) -> io::Result<()> {
     )?;
     file.write_all(&text)?;
     file.sync_all()
+}
+
+/// Serialises the read-modify-write of the mark inside this process: several
+/// networks stop, start and give forwarding back at the same time, and each
+/// would otherwise write back what it read, losing the others' changes.
+/// Across processes the host-wide lock does that job.
+static UPDATE: Mutex<()> = Mutex::new(());
+
+/// Reads the mark, lets `change` edit its content, and writes it back when
+/// the content changed or the mark was missing, all under the process-wide
+/// update lock. A missing mark counts as an empty one and is created. An
+/// unreadable mark is an error and is not written over, since that would
+/// lose what it records.
+pub fn update<T>(mark: &Path, change: impl FnOnce(&mut MarkContent) -> T) -> io::Result<T> {
+    modify(mark, true, change).map(|done| done.expect("the mark is created when missing"))
+}
+
+/// [`update`] for a mark that is there: a missing mark is left missing and
+/// `change` does not run (`None`).
+pub fn update_existing<T>(
+    mark: &Path,
+    change: impl FnOnce(&mut MarkContent) -> T,
+) -> io::Result<Option<T>> {
+    modify(mark, false, change)
+}
+
+fn modify<T>(
+    mark: &Path,
+    create: bool,
+    change: impl FnOnce(&mut MarkContent) -> T,
+) -> io::Result<Option<T>> {
+    let _serial = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (content, existed) = match read(mark) {
+        Ok(content) => (content, true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
+            (MarkContent::default(), false)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut changed = content.clone();
+    let done = change(&mut changed);
+    if !existed || changed != content {
+        write(mark, &changed)?;
+    }
+    Ok(Some(done))
 }
 
 /// Writes the mark before a table is installed; what it holds stays.
@@ -340,6 +387,32 @@ mod tests {
             .insert(IPV4_FORWARD.into(), "1".into());
         assert_eq!(cleanup(host.as_ref(), &mark).unwrap(), 0);
         assert_eq!(host.v4(), "1");
+        remove(&mark);
+    }
+
+    #[test]
+    fn update_creates_a_missing_mark_and_keeps_what_it_holds() {
+        let mark = mark_path("update");
+        update(&mark, |_| ()).unwrap();
+        assert_eq!(read(&mark).unwrap(), MarkContent::default());
+        update(&mark, |content| content.pending.push(lists())).unwrap();
+        update(&mark, |content| content.ipv4_forward_was_off = true).unwrap();
+        let content = read(&mark).unwrap();
+        assert_eq!(content.pending, vec![lists()]);
+        assert!(content.ipv4_forward_was_off);
+        std::fs::write(&mark, "not the mark").unwrap();
+        assert!(update(&mark, |_| ()).is_err());
+        assert_eq!(std::fs::read(&mark).unwrap(), b"not the mark");
+        remove(&mark);
+    }
+
+    #[test]
+    fn update_existing_leaves_a_missing_mark_missing() {
+        let mark = mark_path("update-existing");
+        assert_eq!(update_existing(&mark, |_| 1).unwrap(), None);
+        assert!(!mark.exists());
+        write(&mark, &MarkContent::default()).unwrap();
+        assert_eq!(update_existing(&mark, |_| 1).unwrap(), Some(1));
         remove(&mark);
     }
 
