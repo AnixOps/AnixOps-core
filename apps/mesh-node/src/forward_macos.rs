@@ -213,6 +213,9 @@ fn valid_interface(name: &str) -> bool {
 
 /// The `nat` rules: for each LAN interface and family, mesh sources to the
 /// advertised subnets it carries, translated to the interface's address.
+/// `lan` holds the plain advertised subnets only: host group ranges are
+/// forwarded without translation (spec §15.7 rule 3), so they are not in
+/// it; with none, no rule is made.
 pub fn nat_rules(lan: &[(String, IpNet)], sources: &[IpNet]) -> String {
     let mut rules = String::new();
     let mut interfaces: Vec<&String> = lan.iter().map(|(name, _)| name).collect();
@@ -594,7 +597,8 @@ pub struct HostForwarding {
 impl HostForwarding {
     /// Switches IPv4 forwarding on and loads the translation rules of
     /// `network` for the IPv4 subnets in `lan` (LAN interface, advertised
-    /// subnet), from `sources` (the virtual subnets and the subnets routed
+    /// subnet; host group ranges are not in it, so they are forwarded
+    /// without translation; an empty `lan` makes no rule), from `sources` (the virtual subnets and the subnets routed
     /// into the mesh). Returns warnings: dead holders that could not be
     /// cleaned, and an unreadable state file.
     pub fn start(
@@ -1100,6 +1104,33 @@ mod tests {
         // An interface name pf would misread is skipped.
         let odd = vec![("en0; pass".to_string(), net("192.168.1.0/24"))];
         assert_eq!(nat_rules(&odd, &sources), "");
+    }
+
+    #[test]
+    fn without_translation_targets_there_is_no_nat_rule_but_forwarding_is_on() {
+        // Only host group ranges are carried: they are forwarded, not
+        // translated, so no `nat` rule is made for any source.
+        assert_eq!(
+            nat_rules(&[], &[net("10.144.0.0/24"), net("fd00:144::/64")]),
+            ""
+        );
+        let fake = Fake::new();
+        let dir = temp_dir("no-targets");
+        let (forwarding, warnings) = HostForwarding::start(
+            Box::new(Shared(fake.clone())),
+            &dir,
+            "office",
+            Vec::new(),
+            &[net("10.144.0.0/24")],
+        )
+        .expect("start without translation targets");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(fake.sysctl(FORWARDING_V4), Some(1));
+        assert_eq!(forwarding.rules(), "");
+        assert!(forwarding.lan().is_empty());
+        drop(forwarding);
+        assert_eq!(fake.sysctl(FORWARDING_V4), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

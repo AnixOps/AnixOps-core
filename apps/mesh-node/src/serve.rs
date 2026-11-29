@@ -712,17 +712,50 @@ pub(crate) fn withdraw_uncarried(settings: &mut MeshSettings, carried: &[IpNet])
     withdrawn
 }
 
-/// Spec §15.7 rule 3 wants no address translation between a host group
-/// and the mesh; macOS and Windows translate what they forward (see
-/// `docs/manual-intervention.md`).
-#[cfg(any(target_os = "macos", windows))]
-fn warn_translated_groups(settings: &MeshSettings, report: &mut HostReport) {
-    if !settings.gateway_groups().is_empty() {
-        report.warn(
-            "forwarding",
-            "this host translates the source of the traffic it forwards for host groups; run host group gateways on Linux",
-        );
-    }
+/// Why a Windows node leaves its host group ranges to the other gateway:
+/// WinNAT translates by the internal prefix and cannot exempt a
+/// destination, so it cannot carry a range without address translation
+/// (spec §15.7 rule 3).
+pub(crate) const WINDOWS_GROUPS_WITHHELD: &str = "Windows cannot carry host group ranges without address translation; this node leaves them to the other gateway";
+
+/// The ranges of the host groups this node is a gateway or standby gateway
+/// of.
+#[cfg(any(target_os = "macos", windows, test))]
+pub(crate) fn group_ranges(settings: &MeshSettings) -> Vec<IpNet> {
+    settings
+        .gateway_groups()
+        .into_iter()
+        .map(|(group, _)| group.cidr)
+        .collect()
+}
+
+/// `subnets` less the host group ranges of this node: what a host that
+/// translates addresses (Windows) can be given. The ranges stay out of
+/// what it carries, so [`withdraw_uncarried`] and the managed networks
+/// withhold them for the other gateway.
+#[cfg(any(windows, test))]
+pub(crate) fn plain_subnets(settings: &MeshSettings, subnets: &[IpNet]) -> Vec<IpNet> {
+    let groups = group_ranges(settings);
+    subnets
+        .iter()
+        .copied()
+        .filter(|subnet| !groups.contains(subnet))
+        .collect()
+}
+
+/// The LAN entries to translate towards: those of plain advertised
+/// subnets. Host group ranges are forwarded but not translated (spec §15.7
+/// rule 3), so no `nat` rule names them.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn nat_targets(
+    settings: &MeshSettings,
+    lan: &[(String, IpNet)],
+) -> Vec<(String, IpNet)> {
+    let groups = group_ranges(settings);
+    lan.iter()
+        .filter(|(_, subnet)| !groups.contains(subnet))
+        .cloned()
+        .collect()
 }
 
 /// Subnets as `a, b, c`.
@@ -879,7 +912,6 @@ pub(crate) fn start_host(
         report.forwarding("not_needed", None);
         return HostSide::none();
     }
-    warn_translated_groups(settings, report);
     let (v4, v6): (Vec<IpNet>, Vec<IpNet>) = settings
         .carried_subnets()
         .iter()
@@ -924,7 +956,8 @@ pub(crate) fn start_host(
         Box::new(MacSystem),
         dir,
         &settings.network_name,
-        lan.clone(),
+        // Host group ranges are forwarded, not translated.
+        nat_targets(settings, &lan),
         &settings.virtual_subnets(),
     ) {
         Ok((forwarding, warnings)) => {
@@ -1004,14 +1037,27 @@ pub(crate) fn start_host(
             carried: Vec::new(),
         };
     }
-    warn_translated_groups(settings, report);
     let ipv6 = settings.address_v6.is_some();
-    let wanted: Vec<IpNet> = settings
-        .carried_subnets()
-        .iter()
-        .copied()
+    // Host group ranges are left out: WinNAT would translate them.
+    let wanted: Vec<IpNet> = plain_subnets(settings, &settings.carried_subnets())
+        .into_iter()
         .filter(|subnet| ipv6 || subnet.is_ipv4())
         .collect();
+    let groups = group_ranges(settings);
+    if !groups.is_empty() {
+        report.warn(
+            "advertise_withdrawn",
+            &format!("{}: {WINDOWS_GROUPS_WITHHELD}", join_subnets(&groups)),
+        );
+    }
+    if wanted.is_empty() {
+        // Only host group ranges: nothing to forward or translate.
+        report.forwarding("not_needed", None);
+        return HostSide {
+            forwarder: Some(Box::new(host)),
+            carried: Vec::new(),
+        };
+    }
     let lan = match host_interfaces(interface) {
         Ok(found) => host_routes::lan_interfaces(&found.lan, &wanted, interface),
         Err(error) => {
@@ -1569,6 +1615,55 @@ mod tests {
         // The groups stay known (custom paths and names are checked
         // against them).
         assert_eq!(settings.host_groups.len(), 3);
+    }
+
+    #[test]
+    fn group_ranges_are_forwarded_but_never_translated() {
+        let net = |text: &str| IpNet::parse(text).unwrap();
+        let text = serde_json::json!({
+            "config_version": 1,
+            "network": { "name": "office", "secret": "s3cret", "kind": "legacy" },
+            "node": { "address": "10.144.144.5/24", "role": "full", "instance_id": "gw-a" },
+            "peers": [{ "server": "peer.example", "port": 40000 }],
+            "subnets": { "advertise": ["192.168.10.0/24"] },
+            "host_groups": [
+                { "cidr": "10.127.1.0/24", "gateway": "gw-a" },
+                { "cidr": "10.127.2.0/24", "gateway": "gw-b", "backup_gateway": "gw-a" },
+                { "cidr": "10.127.3.0/24", "gateway": "gw-b" },
+            ],
+        })
+        .to_string();
+        let settings = settings_from_json(&text).expect("valid");
+        let carried = settings.carried_subnets();
+        assert_eq!(carried.len(), 3);
+        // A host that translates (Windows) is given the plain subnet only,
+        // so the group ranges are withheld for the other gateway.
+        assert_eq!(
+            plain_subnets(&settings, &carried),
+            vec![net("192.168.10.0/24")]
+        );
+        let lan = vec![
+            ("en0".to_owned(), net("192.168.10.0/24")),
+            ("en1".to_owned(), net("10.127.1.0/24")),
+            ("en0".to_owned(), net("10.127.2.0/24")),
+        ];
+        // macOS: forwarded on every LAN interface, translated only towards
+        // the plain subnet.
+        assert_eq!(
+            nat_targets(&settings, &lan),
+            vec![("en0".to_owned(), net("192.168.10.0/24"))]
+        );
+        // Only group ranges: forwarding without any translation target.
+        assert!(nat_targets(&settings, &lan[1..]).is_empty());
+        let plain = plain_subnets(&settings, &carried);
+        let mut settings = settings;
+        let withdrawn = withdraw_uncarried(&mut settings, &plain);
+        assert_eq!(withdrawn, vec![net("10.127.1.0/24"), net("10.127.2.0/24")]);
+        assert_eq!(
+            settings.withheld_groups,
+            vec![net("10.127.1.0/24"), net("10.127.2.0/24")]
+        );
+        assert!(WINDOWS_GROUPS_WITHHELD.starts_with("Windows cannot carry host group ranges"));
     }
 
     #[test]
