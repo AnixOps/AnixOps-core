@@ -571,6 +571,12 @@ pub async fn run(
                             if let Some(ticket) = open.ticket {
                                 budget.release(ticket);
                             }
+                            if let Some(peer) = node.peer_of(conn) {
+                                eprintln!(
+                                    "mesh: warning: network {}: connection to node {peer} ended by the peer or the network",
+                                    node.settings().network_name
+                                );
+                            }
                             node.disconnected(conn, now);
                         }
                     }
@@ -820,7 +826,13 @@ fn carry_out(
                     let _ = to_backbone.try_send(packet);
                 }
             }
-            Action::Close { conn, reason } => {
+            Action::Close { conn, reason, peer } => {
+                if let Some(peer) = peer {
+                    eprintln!(
+                        "mesh: warning: network {}: connection to node {peer} closed: {reason:?}",
+                        node.settings().network_name
+                    );
+                }
                 if let Some(open) = conns.remove(&conn) {
                     note_refusal(reason, open.refused.as_ref());
                     open.closer.notify_one();
@@ -892,7 +904,11 @@ async fn run_tcp(
             _ = closer.notified() => break 'read,
         };
         let Ok(n) = read else { break };
-        if n == 0 || decoder.push(&buffer[..n]).is_err() {
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = decoder.push(&buffer[..n]) {
+            eprintln!("mesh: warning: closing a connection: {e}");
             break;
         }
         loop {
@@ -908,7 +924,10 @@ async fn run_tcp(
                     }
                 }
                 Ok(None) => break,
-                Err(_) => break 'read,
+                Err(e) => {
+                    eprintln!("mesh: warning: closing a connection: {e}");
+                    break 'read;
+                }
             }
         }
     }
