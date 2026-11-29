@@ -83,10 +83,23 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Verify structured fast policy
         shell: bash
         run: bash .github/scripts/verify-repository-policy.sh fast
+
+      # One fragment per pull request instead of editing CHANGELOG.md (changelog.d/README.md).
+      - name: Changelog fragment tests
+        run: python3 .github/scripts/test_changelog_fragments.py
+
+      - name: Changelog fragments
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/changelog_fragments.py check "${BASE_SHA}" "${HEAD_SHA}"
 
       # Every action is pinned to a full commit SHA with its release tag (audit 2026-11-25 REL-02).
       - name: Workflow action pinning

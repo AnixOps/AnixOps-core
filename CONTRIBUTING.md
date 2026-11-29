@@ -48,6 +48,12 @@ PR 应说明：
 
 如果 GitHub Actions 无法运行，必须在 `docs/manual-intervention.md` 记录阻塞原因。
 
+## 更新日志片段
+
+用户可见的改动（`crates/`、`apps/`、`third_party/` 下的代码）在 `changelog.d/` 新增一个片段文件 `<PR 编号>.<category>.md`，不得直接编辑 `CHANGELOG.md` 的 Unreleased 小节；格式、检查与发布时编译见 [changelog.d/README.md](changelog.d/README.md)。
+
+本文件与 `CLAUDE.md`、`AGENTS.md` 同步描述该规则；发布准备 PR 负责编译片段并删除，见 [docs/release-strategy.md](docs/release-strategy.md)。
+
 ## 禁止事项
 
 禁止把本地测试、构建或打包结果作为合并依据。禁止提交本地构建产物，除非它是明确需要版本化的源码资产。

@@ -56,5 +56,5 @@ current-main-cross-platform-run-plan=public-engine-run-plan-active
 
 - 每轮迭代最多完成一个最小可验证增量。
 - 新增源码前必须先有对应规格或设计说明。
-- 完成项从本文件移除，并在同一变更中同步更新 [CHANGELOG.md](CHANGELOG.md)。
+- 完成项从本文件移除，并在同一变更中新增 [changelog.d/](changelog.d/README.md) 片段（不直接编辑 CHANGELOG.md）。
 - 需要人工处理的外部事项必须记录到 [docs/manual-intervention.md](docs/manual-intervention.md)。
