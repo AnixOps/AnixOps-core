@@ -537,3 +537,12 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 ## 独立运行的路由器无法覆盖子网路由（机主）
 
 组网规范 §15.4：子网与本机已有路由重叠时，该子网判为本地、不经组网转发；管理员可用 `PUT /v1/mesh/subnet_route` 把它改为经组网转发。覆盖只保存在 Agent 管理模式的状态目录中，独立 `run`（OpenWrt 上只装网页插件、不装 Agent 的方式）不提供覆盖。OpenWrt 默认为私有前缀下发 `unreachable` 路由，这类路由器上的成员子网可能因此一直判为本地，目前无法补救。处理方式：需要这些子网经组网转发的路由器改用 Agent 管理模式；或由机主手工删除对应的 `unreachable` 路由（重启或网络重载后会恢复）。独立模式是否支持覆盖在 0.3.1 再定。
+
+## macOS 完整节点取不到 pf 令牌时手工释放（机主）
+
+`anixops-mesh run` 在 macOS 上用 `pfctl -E` 取得 pf 引用令牌，退出时用 `pfctl -X` 释放。如果 `pfctl -E` 成功了，但输出里读不到令牌，节点会启动失败，并报 `pfctl -E gave no token`。这时 pf 的这个引用会一直保留到重启。不想重启的话，可以手工释放：
+
+1. 运行 `sudo pfctl -s References`，找到时间与这次启动相符的令牌。
+2. 运行 `sudo pfctl -X <令牌>` 释放它。
+
+如果 pf 原本就是开着的，或者还有其他程序持有令牌，不要释放别人的令牌。

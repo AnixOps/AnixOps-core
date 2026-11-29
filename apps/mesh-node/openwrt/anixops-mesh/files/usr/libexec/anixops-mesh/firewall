@@ -16,11 +16,18 @@
 #
 # Every run holds LOCK (flock, released when the run ends however it ends),
 # so that the watcher's clear on stop and the next start's sync never
-# change the firewall file at the same time.
+# change the firewall file at the same time. The lock does not order them:
+# a watcher clears on stop only while WATCHER still names it, so that the
+# old watcher of a restart cannot undo the new one's rules. Without flock
+# only clear, remove and zone run (they never open anything).
 
 RULES=/usr/share/anixops-mesh/firewall.uc
 FAILED=/var/run/anixops-mesh/firewall-failed
 LOCK=/var/lock/anixops-mesh-firewall
+# The pid of the watcher that owns the rules: on a restart the old
+# watcher's clear on stop may come after the new one's first sync, and it
+# then leaves the rules alone.
+WATCHER=/var/run/anixops-mesh/firewall-watcher
 FAIL_LIMIT=3
 # Seconds between syncs (tests shorten it).
 INTERVAL="${ANIXOPS_MESH_FIREWALL_INTERVAL:-30}"
@@ -30,22 +37,55 @@ log() { # PRIORITY MESSAGE
 	echo "$2" >&2
 }
 
-# rules MODE: one run of firewall.uc under the lock.
+# rules MODE: one run of firewall.uc under the lock. The lock's descriptor
+# is not passed on, so that nothing firewall.uc starts can keep holding it.
 rules() {
 	(
 		flock 9 || {
 			log err "firewall: the lock ${LOCK} cannot be taken"
 			exit 1
 		}
-		ucode "${RULES}" "$1"
+		ucode "${RULES}" "$1" 9>&-
+		# Not the subshell's last command: the shell would run that one in
+		# place of the subshell (exec), and with the descriptor closed the
+		# lock would go with it.
+		code=$?
+		exit "${code}"
 	) 9> "${LOCK}"
 }
 
-if ! command -v flock > /dev/null; then
-	log err "firewall: flock is missing from this system; the rules are not changed"
-	exit 1
-fi
+# claim: this watcher owns the rules from now on.
+claim() {
+	mkdir -p "${WATCHER%/*}" && echo "$$" > "${WATCHER}"
+}
+
+# release: the rules removed on stop, unless a newer watcher owns them by
+# now (checked under the lock, so that its sync is not undone).
+release() {
+	(
+		flock 9 || exit 1
+		[ "$(cat "${WATCHER}" 2> /dev/null)" = "$$" ] || exit 0
+		ucode "${RULES}" clear 9>&- || exit 1
+		rm -f "${WATCHER}"
+		exit 0
+	) 9> "${LOCK}"
+}
+
 mkdir -p "${LOCK%/*}"
+if ! command -v flock > /dev/null; then
+	case "$1" in
+	clear | remove | zone)
+		# Removing rules, or only creating the zone, is never worse than
+		# leaving things as they are: done without the lock.
+		log warning "firewall: flock is missing from this system; running ${1} without the lock"
+		exec ucode "${RULES}" "$1"
+		;;
+	*)
+		log err "firewall: flock is missing from this system; the rules are not changed"
+		exit 1
+		;;
+	esac
+fi
 
 case "$1" in
 sync | zone | clear | remove)
@@ -57,11 +97,18 @@ watch)
 	# shellcheck disable=SC2329 # invoked by the trap below
 	finish() {
 		[ -n "${sleeper}" ] && kill "${sleeper}" 2>/dev/null
-		rules clear || log err "firewall rules could not be removed on stop"
+		release || log err "firewall rules could not be removed on stop"
 		rm -f "${FAILED}"
 		exit 0
 	}
 	trap finish TERM INT
+	if ! claim; then
+		# A watcher that could not be cleared on stop must not keep ports
+		# open: the rules go, and procd starts the watcher again.
+		log err "firewall: ${WATCHER} cannot be written; rules removed"
+		rules clear
+		exit 1
+	fi
 	while :; do
 		if rules sync; then
 			if [ -e "${FAILED}" ]; then

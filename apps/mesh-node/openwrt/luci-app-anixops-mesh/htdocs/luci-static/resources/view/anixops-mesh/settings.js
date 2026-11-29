@@ -28,7 +28,7 @@ const callLanNetworks = rpc.declare({
 const callEnroll = rpc.declare({
 	object: 'luci.anixops-mesh',
 	method: 'enroll',
-	params: [ 'control', 'token' ],
+	params: [ 'control', 'token', 'regions' ],
 	expect: { '': {} }
 });
 
@@ -43,6 +43,7 @@ const ENROLL_RESULTS = {
 	ok: _('Enrollment completed. The service has been started.'),
 	invalid_control: _('The panel address must be an https address.'),
 	invalid_token: _('The enrollment credential is invalid.'),
+	invalid_regions: _('The region measurement setting is invalid.'),
 	unsupported: _('Not supported by the installed program version.'),
 	rejected: _('The panel rejected the enrollment credential. Request a new credential from the administrator.'),
 	unreachable: _('The panel is unreachable or returned an invalid response.'),
@@ -91,6 +92,20 @@ return view.extend({
 		const token = E('input', {
 			'class': 'cbi-input-password', 'type': 'password', 'autocomplete': 'off'
 		});
+		// Offered only when the installed program can measure regions; the
+		// key is not sent otherwise, so an older program is never asked for it.
+		const canRegions = !!(status.supported && status.supported.regions);
+		const regions = E('input', { 'type': 'checkbox' });
+		regions.checked = canRegions && status.regions === true;
+		const regionsRow = canRegions ? [
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, [ _('Measure the latency to the regions') ]),
+				E('div', { 'class': 'cbi-value-field' }, [
+					regions,
+					E('p', { 'class': 'cbi-value-description' }, [ _('The device measures its latency to each region of the panel and reports it, so that the panel can place it in the nearest region. Off by default; enrolling again without it turns it off.') ])
+				])
+			])
+		] : [];
 		ui.showModal(_('Enroll device'), [
 			E('p', {}, [ _('Enter the panel address and the one-time enrollment credential issued by the administrator.') ]),
 			E('div', { 'class': 'cbi-value' }, [
@@ -100,14 +115,15 @@ return view.extend({
 			E('div', { 'class': 'cbi-value' }, [
 				E('label', { 'class': 'cbi-value-title' }, [ _('Enrollment credential') ]),
 				E('div', { 'class': 'cbi-value-field' }, [ token ])
-			]),
+			])
+		].concat(regionsRow, [
 			E('div', { 'class': 'right' }, [
 				E('button', { 'class': 'btn', 'click': ui.hideModal }, [ _('Cancel') ]),
 				' ',
 				E('button', {
 					'class': 'btn cbi-button-action',
 					'click': ui.createHandlerFn(this, function() {
-						return callEnroll(control.value.trim(), token.value.trim()).then(function(res) {
+						return callEnroll(control.value.trim(), token.value.trim(), canRegions ? regions.checked : undefined).then(function(res) {
 							const message = ENROLL_RESULTS[res.result] || ENROLL_RESULTS.error;
 							token.value = '';
 							ui.hideModal();
@@ -118,7 +134,7 @@ return view.extend({
 					})
 				}, [ _('Enroll') ])
 			])
-		]);
+		]));
 	},
 
 	renderSubnets: function(status, lans) {
@@ -218,7 +234,12 @@ return view.extend({
 					E('td', { 'class': 'td left', 'width': '33%' }, [ _('Panel address') ]),
 					E('td', { 'class': 'td left' }, [ status.control || '—' ])
 				])
-			]),
+			].concat(status.enrolled && status.supported && status.supported.regions ? [
+				E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td left', 'width': '33%' }, [ _('Region measurement') ]),
+					E('td', { 'class': 'td left' }, [ status.regions === true ? _('On') : _('Off') ])
+				])
+			] : [])),
 			E('div', { 'class': 'right' }, [ E('button', {
 				'class': 'btn cbi-button-action',
 				'click': function() { self.enrollDialog(status); }

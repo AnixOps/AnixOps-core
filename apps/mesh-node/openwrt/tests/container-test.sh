@@ -48,6 +48,10 @@ case "${format}" in
 		next_pkgs="$(ls "${pkg_dir}"/upgrade/anixops-mesh_*_"${arch}".ipk "${pkg_dir}"/upgrade/luci-app-anixops-mesh_*_all.ipk)"
 		pm_update() { PATH="/tmp/feed-bin:${PATH}" opkg update; }
 		pm_install() { PATH="/tmp/feed-bin:${PATH}" opkg install "$@"; }
+		pm_install_feed() { pm_install "$@"; }
+		# Lists are checked against the release keys (usign), packages
+		# against the lists' checksums, wherever they were downloaded from.
+		pm_verifies() { grep -q '^option check_signature' /etc/opkg.conf; }
 		pm_reinstall() { opkg install --force-reinstall "${main_pkg}"; }
 		pm_remove() { opkg remove "$@"; }
 		pm_installed() { opkg status "$1" | grep -q '^Status: .* installed'; }
@@ -60,6 +64,9 @@ case "${format}" in
 		pm_update() { apk update; }
 		# Local packages are not signed by the OpenWrt build key.
 		pm_install() { apk add --allow-untrusted "$@"; }
+		# The feeds' packages are verified against the release keys.
+		pm_install_feed() { apk add "$@"; }
+		pm_verifies() { [ -n "$(ls /etc/apk/keys 2> /dev/null)" ]; }
 		pm_reinstall() { apk fix --reinstall anixops-mesh; }
 		pm_remove() { apk del "$@"; }
 		pm_installed() { apk info -e "$1" > /dev/null; }
@@ -101,6 +108,7 @@ deps_missing() {
 # the list, wherever they came from. apk fetches by itself and has not
 # shown the errors. The lists are also fetched again as a whole until every
 # dependency is in; a dependency still missing fails the test.
+pm_verifies || fail "the package manager must verify the release feeds' signatures"
 mkdir -p /tmp/feed-bin
 cat > /tmp/feed-bin/wget <<'EOF'
 #!/bin/sh
@@ -148,7 +156,7 @@ while :; do
 	# kmod-tun's own scripts load the module, which a container cannot do;
 	# the dependencies only have to be present so that our packages install.
 	# shellcheck disable=SC2086 # one word per package
-	pm_install ${deps} || true
+	pm_install_feed ${deps} || true
 	deps_missing || break
 	[ "${attempt}" -lt 4 ] || break
 	echo "the release feeds did not answer in full; again in $((attempt * 15)) s"
@@ -212,7 +220,7 @@ mode="$(cat /tmp/stub/mode 2> /dev/null || echo ok)"
 echo "$*" >> /tmp/stub/calls
 case "$1" in
 	capabilities)
-		echo '{"version":"0.0.0","commands":["detect","import","takeover","rollback","run","enroll","device","device-status","subnet-request"]}'
+		echo '{"version":"0.0.0","commands":["detect","import","takeover","rollback","run","enroll","device","device-status","subnet-request"],"enroll_options":["ca-file","latency","regions"]}'
 		;;
 	device)
 		echo "$$" > /tmp/stub/pid
@@ -450,6 +458,8 @@ capabilities="$("${program}" capabilities)"
 for command in enroll device device-status subnet-request; do
 	echo "${capabilities}" | grep -q "\"${command}\"" || fail "real build: capabilities lack ${command}"
 done
+# The web page offers region measurement only when the program lists it.
+echo "${capabilities}" | grep -q '"enroll_options":\[[^]]*"regions"' || fail "real build: enroll_options lack regions"
 : > "${PANEL_LOG}"
 # The earlier steps left a token behind; this one starts from nothing and
 # puts it back at the end.
@@ -598,6 +608,55 @@ echo unreachable > /tmp/stub/mode
 call enroll '{"control":"https://panel.example.com","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = unreachable ] || fail "exit 9 means unreachable"
 ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 && fail "credential files left behind"
+
+# Region measurement: offered by the program, off unless asked for.
+echo ok > /tmp/stub/mode
+call status
+[ "$(json /tmp/reply.json '@.supported.regions')" = true ] || fail "regions supported by the stand-in"
+[ "$(json /tmp/reply.json '@.regions')" = false ] || fail "regions off before enrollment"
+: > /tmp/stub/calls
+enroll_before="$(cat /tmp/stub/token-path)"
+# A non-boolean value is refused before anything is written or run. The
+# ubus layer may already refuse the wrong type, which is as good.
+ubus call luci.anixops-mesh enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":"yes"}' > /tmp/reply.json 2> /dev/null || : > /tmp/reply.json
+[ -z "$(cat /tmp/reply.json)" ] || [ "$(json /tmp/reply.json '@.result')" = invalid_regions ] || fail "non-boolean regions must be refused"
+if grep -q '^enroll' /tmp/stub/calls; then
+	fail "refused regions value must not run the program"
+fi
+[ "$(cat /tmp/stub/token-path)" = "${enroll_before}" ] || fail "refused regions value must not write a credential file"
+call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":true}'
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll with regions"
+grep '^enroll' /tmp/stub/calls | grep -q -- ' --regions' || fail "enroll with regions must pass --regions"
+: > /tmp/stub/calls
+call enroll '{"control":"https://panel.example.com","token":"mse_abc"}'
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll without regions"
+grep '^enroll' /tmp/stub/calls | grep -q -- '--regions' && fail "enroll without regions must not pass --regions"
+: > /tmp/stub/calls
+call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":false}'
+grep '^enroll' /tmp/stub/calls | grep -q -- '--regions' && fail "regions false must not pass --regions"
+# The state shows the setting but never the rest of device.json.
+mkdir -p /etc/anixops-mesh
+printf '{"schema_version":1,"control":"https://x","device_id":1,"device_key":"k-secret","regions":true}\n' > /etc/anixops-mesh/device.json
+chmod 0600 /etc/anixops-mesh/device.json
+call status
+[ "$(json /tmp/reply.json '@.regions')" = true ] || fail "regions on from device.json"
+if grep -q 'k-secret' /tmp/reply.json; then
+	fail "status must not return the device key"
+fi
+rm -f /etc/anixops-mesh/device.json
+# A program that does not list enroll_options cannot measure regions.
+cp /usr/bin/anixops-mesh /tmp/stub/with-options
+sed -i 's/,"enroll_options":\[[^]]*\]//' /usr/bin/anixops-mesh
+call status
+[ "$(json /tmp/reply.json '@.supported.regions')" = false ] || fail "no enroll_options means no regions"
+: > /tmp/stub/calls
+call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":true}'
+[ "$(json /tmp/reply.json '@.result')" = unsupported ] || fail "regions without program support"
+if grep -q '^enroll' /tmp/stub/calls; then
+	fail "unsupported regions must not run the program"
+fi
+cp /tmp/stub/with-options /usr/bin/anixops-mesh
+chmod 0755 /usr/bin/anixops-mesh
 
 echo ok > /tmp/stub/mode
 for bad in '["192.168.1.1/24"]' '["8.8.8.0/24"]' '["192.168.1.0/31"]' '["192.168.01.0/24"]' \
@@ -804,6 +863,32 @@ done
 kill -TERM "${watcher}"
 wait "${watcher}" || true
 [ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "stopping the watcher removes the rules"
+# A restart: the new watcher has synced before the old one stops. The old
+# one's clear must not undo the new one's rules; the new one's still does.
+ANIXOPS_MESH_FIREWALL_INTERVAL=1 /usr/libexec/anixops-mesh/firewall watch &
+old_watcher=$!
+tries=0
+until [ "$(cat /var/run/anixops-mesh/firewall-watcher 2> /dev/null)" = "${old_watcher}" ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "watcher did not claim the rules"
+	sleep 1
+done
+ANIXOPS_MESH_FIREWALL_INTERVAL=1 /usr/libexec/anixops-mesh/firewall watch &
+new_watcher=$!
+tries=0
+until [ "$(cat /var/run/anixops-mesh/firewall-watcher 2> /dev/null)" = "${new_watcher}" ] &&
+	[ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "new watcher did not take over"
+	sleep 1
+done
+kill -TERM "${old_watcher}"
+wait "${old_watcher}" || true
+[ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ] || fail "the old watcher's stop undid the new watcher's rules"
+kill -TERM "${new_watcher}"
+wait "${new_watcher}" || true
+[ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "the current watcher's stop removes the rules"
+[ ! -e /var/run/anixops-mesh/firewall-watcher ] || fail "the current watcher's stop releases the rules"
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 end
 
