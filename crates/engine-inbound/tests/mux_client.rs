@@ -327,9 +327,11 @@ async fn refused_targets_fail_the_stream_not_the_connection() {
     let echo = tcp_echo().await;
     let mux = client(server, None, MuxSettings::default());
     // Nothing listens there: the server closes the stream.
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let nowhere = closed.local_addr().unwrap();
-    drop(closed);
+    // Bound but never listening, and kept alive for the whole test: a freed
+    // port could be handed to a parallel test's listener, which would accept.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let nowhere = reserved.local_addr().unwrap();
     timeout(TIMEOUT, async {
         let mut stream = mux.connect(&TargetAddr::Ip(nowhere)).await.unwrap();
         let _ = stream.write_all(b"hello").await;

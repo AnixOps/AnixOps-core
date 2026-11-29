@@ -397,10 +397,11 @@ async fn reusing_clients_send_several_requests_on_one_connection() {
 
 #[tokio::test]
 async fn unreachable_targets_get_an_error_reply() {
-    let closed = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap()
-    };
+    // Bound but never listening, and kept alive for the whole test: a freed
+    // port could be handed to a parallel test's listener, which would accept.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = reserved.local_addr().unwrap();
     for (version, mode) in [(4u8, None), (6, Some("default"))] {
         let mut settings = serde_json::json!({ "psk": PSK, "version": version });
         if let Some(mode) = mode {

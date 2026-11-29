@@ -241,9 +241,11 @@ async fn ends_are_relayed_both_ways() {
     let mut client = TcpStream::connect(server).await.unwrap();
 
     // A refused target gets End with the error option.
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let refused = closed.local_addr().unwrap();
-    drop(closed);
+    // Bound but never listening, and kept alive for the whole test: a freed
+    // port could be handed to a parallel test's listener, which would accept.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refused = reserved.local_addr().unwrap();
     client
         .write_all(&frame(3, 1, Some((1, refused)), false, None))
         .await
