@@ -262,11 +262,10 @@ pub(crate) fn fill_random(buf: &mut [u8]) -> io::Result<()> {
 /// by ml-kem) is not, so the 32 secret bytes are drawn here and the library
 /// clamps them as it always does.
 pub(crate) fn random_x25519_secret() -> io::Result<x25519_dalek::StaticSecret> {
-    let mut bytes = [0u8; 32];
-    fill_random(&mut bytes)?;
-    let secret = x25519_dalek::StaticSecret::from(bytes);
-    bytes.fill(0);
-    Ok(secret)
+    // Wiped on drop in a way the compiler keeps.
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    fill_random(bytes.as_mut())?;
+    Ok(x25519_dalek::StaticSecret::from(*bytes))
 }
 
 pub(crate) fn random_u32() -> io::Result<u32> {
