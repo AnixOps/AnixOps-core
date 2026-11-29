@@ -54,7 +54,9 @@ const PFCTL: &str = "/sbin/pfctl";
 /// How long the state file lock is waited for.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const FORWARDING_V4: &str = "net.inet.ip.forwarding";
-/// Switched by earlier versions; restored from old records only.
+/// Switched by earlier versions; old records carrying it are restored like
+/// any other entry, so only the tests name it.
+#[cfg(test)]
 const FORWARDING_V6: &str = "net.inet6.ip6.forwarding";
 const ANCHOR_PREFIX: &str = "com.apple/anixops-mesh";
 /// The main ruleset line that makes our anchors count.
