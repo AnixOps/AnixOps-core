@@ -134,6 +134,16 @@ pub async fn measure(directory: &Directory) -> RoundResult {
     .await
 }
 
+/// [`measure`] with a caller-chosen target filter, for tests whose
+/// responders listen on loopback (which [`probe_target_ok`] rejects).
+#[cfg(feature = "test-support")]
+pub async fn measure_accepting(
+    directory: &Directory,
+    accept: fn(&SocketAddr) -> bool,
+) -> RoundResult {
+    run(directory, MAX_PROBE_TARGETS, None, Timing::SPEC, accept).await
+}
+
 /// Like [`measure`], but stops after `limit`: the border nodes finished by
 /// then give the result (`timed_out` is set) instead of nothing.
 pub async fn measure_within(directory: &Directory, limit: Duration) -> RoundResult {
