@@ -874,6 +874,18 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # The OpenWrt workflow's checks, including the installation tests that run
+  # the real program against a test panel (docs/deploy/openwrt.md). They
+  # build from the release commit, and the packages below are only made
+  # when they pass.
+  openwrt-install-test:
+    name: OpenWrt installation tests
+    needs:
+      - release-policy
+    permissions:
+      contents: read
+    uses: ./.github/workflows/openwrt.yml
+
   # OpenWrt packages of the Linux builds above (docs/deploy/openwrt.md),
   # same script as the OpenWrt workflow. Uploaded as a mesh-node-* artifact
   # so they are attested and published with the programs.
@@ -884,6 +896,7 @@ jobs:
     needs:
       - release-policy
       - package-mesh-node
+      - openwrt-install-test
     permissions:
       contents: read
     steps:
