@@ -257,6 +257,18 @@ pub(crate) fn fill_random(buf: &mut [u8]) -> io::Result<()> {
         .map_err(|_| io::Error::other("system random generator failed"))
 }
 
+/// A fresh X25519 secret from the system generator. x25519-dalek 3 takes a
+/// `rand_core` 0.10 generator, which the `rand_core` 0.6 `OsRng` (still needed
+/// by ml-kem) is not, so the 32 secret bytes are drawn here and the library
+/// clamps them as it always does.
+pub(crate) fn random_x25519_secret() -> io::Result<x25519_dalek::StaticSecret> {
+    let mut bytes = [0u8; 32];
+    fill_random(&mut bytes)?;
+    let secret = x25519_dalek::StaticSecret::from(bytes);
+    bytes.fill(0);
+    Ok(secret)
+}
+
 pub(crate) fn random_u32() -> io::Result<u32> {
     let mut bytes = [0u8; 4];
     fill_random(&mut bytes)?;
