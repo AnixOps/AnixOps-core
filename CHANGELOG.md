@@ -7,12 +7,14 @@
 ### Mesh
 
 - 组网端到端启用宿主组（P04）、自定义路径与回落（P07、P08）、内网域名（P10）四个场景；`anixops-mesh run` 状态行新增 `advertising`、`standing_in` 与 `paths`（取值同 `GET /v1/mesh`），独立节点也能看到宿主组接管与路径回落（R9 要求报告不可达的途经点）。
+- 无 Agent 设备支持地区测量（默认关闭）：`enroll --regions` 在 `device.json` 记下 `regions`，设备列出 `mesh_region_probe`，接受配置（与接入应答）中的 `region` 并交给受管组网（先按内核的地区校验检查，不合规则整份不应用），每 6 小时测量一轮并在上报中带 `region_probe`；未打开时 `region` 仍使整份应答无效。接入时没有 `--latency` 且打开地区测量，用接入凭据读取 `GET /api/v5/mesh/device/directory` 并测一轮作为接入时延（404 则不带时延继续）。地区申请与撤回暂不支持。
 - 外部网络地址的显示信息（内核 0.4，需求 R36，规范 §15.12）：组网配置接受 `external_routes: [{cidr, bridge, name?}]`（最多 256 项；`cidr` 须为规范文本且不重复，`bridge` 为设备实例 ID，`name` 为 1–64 个字符），不改变路由、通告与访问控制。嵌入式引擎的 `mesh_status` 新增 `subnets[].kind`（`host_group`、`external`、`lan`；`summary` 需成员角色，暂按 `lan` 给出）、`hostGroup`、`bridge`、`name` 与 `members[].bridgesExternal`；只改这一节时网络不重建。anixcore 不声明 `mesh_external_routes`（节点不提供成员快照），收到时照常接受、不重启网络。
 - 嵌入式引擎接入内网域名（0.3.1，用户批准的补丁版例外）：运行配置带 `allow_mesh: true` 的隧道（WireGuard 隧道除外）中，发往 53 端口的 UDP 查询里组网网络的内网域名（后缀、推算的反向区、本地区单标签主机名）由组网模块直接应答，先于 hosts、DNS 规则、Fake-IP 与上游；查不到返回 NXDOMAIN，读不懂的这类查询返回 FORMERR，都不外发。参与应答的是所有运行中且内网域名开启的网络，与 `tunnel.dns.matchDomains` 范围相同。快照 `tunnel.dns` 给出 `{"servers": ["198.18.0.2", "fd00::53"], "matchDomains": [...]}`（客户端须把这两个地址路由进隧道），`network.dnsSuffix`、`network.dnsEnabled` 给出实际取值；`tunnel.routesVersion` 也随 `matchDomains` 变化。多个网络有同一名字时合并全部地址（managed 网络在前，其余按网络加入引擎的顺序，重建后不变）。组网出站的内网域名目标改从同一名单取地址，不再交给系统解析器。只应答 UDP：经 TCP 的 DNS 查询（含 TC 后的重试）仍按规则转发；上游 DNS 服务器的出站选择不经组网分流（已知限制）。
 - 嵌入式引擎支持 `mesh_set_dns`（0.3.0 返回 `unsupported`）：可省的 `network`、`enabled`、可省的 `suffix`，本机覆盖网络配置的 `dns.enabled` 与 `suffix`；`network` 省略时作用于全部网络（含之后加入的）并清除按网络的覆盖；`suffix` 按配置同一规则校验，不合规返回 `invalid_argument`；运行中的网络不重启。覆盖在引擎停止后清除，没有引擎运行时返回 `not_found`。
 - 组网驱动启动前发出的 `dns` 变化不再被丢弃（独立节点与嵌入式引擎相同）。
 - 组网驱动启动前发出的 `native_keys`、`paths`、`host_groups` 热更新不再被丢弃：此前独立节点在启动窗口内（扫描网卡期间，最长约 10 秒）收到的这些更新会被丢掉，面板在节点启动后几秒内从 `native_keys` 撤下的密钥会一直被接纳，直到网络重启。
 - 嵌入式引擎的 `mesh_status` 快照给出名字视图 `names[]`、`refusedNames[]`（需求 R28，字段同节点管理 API）；隧道会把某个名字与其他运行中网络的地址合并应答时（全名、短名或单标签查询，不论后缀与地区），`duplicate` 为 `true`，新增可省字段 `duplicateNetworks` 按 id 字节序列出这些网络。
+- 节点程序（内核 0.4，`mesh_regions` 开启时）接受各网络配置中的 `region_request`（面板回送的迁区申请状态，附录 D.7 第 3 条），同时声明 `mesh_region_request_state`；当前区域网络的申请为 `pending` 时 `region_probe.suggestion` 为 `null`（D.9.2）。该字段不属于网络设置，只有它变化时网络不重启；`mesh_regions` 关闭时任一网络带该键（含 `null`）整份返回 400（`regions_disabled`）。
 
 ## v0.3.0 - 2026-11-27
 

@@ -74,14 +74,18 @@ impl History {
     }
 
     /// Read back from the saved file; anything unexpected starts afresh
-    /// (D.6 item 2), as does a file saved for another region (item 6).
-    pub fn load(text: &str, region: Option<&str>) -> Self {
+    /// (D.6 item 2), as does a file saved for another region (item 6) and
+    /// one with a round after `now` (Unix seconds): the clock went back
+    /// while the node was off, so the streak's time order cannot be
+    /// trusted, as in [`History::push`].
+    pub fn load(text: &str, region: Option<&str>, now: u64) -> Self {
         match serde_json::from_str::<History>(text) {
             Ok(mut history)
                 if history.version == Self::VERSION
                     && history.region.as_deref() == region
                     && history.rounds.len() <= MAX_ROUNDS
                     && history.rounds.windows(2).all(|w| w[0].at <= w[1].at)
+                    && history.rounds.last().is_none_or(|last| last.at <= now)
                     && history
                         .rounds
                         .iter()
@@ -345,9 +349,14 @@ mod tests {
     fn the_saved_file_round_trips_and_bad_files_start_afresh() {
         let h = history(steady(1_700_000_000, 5, 200.0, 100.0));
         let text = h.save();
-        assert_eq!(History::load(&text, Some("eu")), h);
+        let now = 1_800_000_000;
+        assert_eq!(History::load(&text, Some("eu"), now), h);
         // Saved for another region.
-        assert!(History::load(&text, Some("ap")).rounds.is_empty());
+        assert!(History::load(&text, Some("ap"), now).rounds.is_empty());
+        // A round after now: the clock went back while the node was off.
+        let last = h.rounds.last().unwrap().at;
+        assert_eq!(History::load(&text, Some("eu"), last), h);
+        assert!(History::load(&text, Some("eu"), last - 1).rounds.is_empty());
         for bad in [
             "",
             "{}",
@@ -356,8 +365,9 @@ mod tests {
             r#"{"version":1,"region":"eu","rounds":[{"at":2,"regions":{}},{"at":1,"regions":{}}]}"#,
             r#"{"version":1,"region":"eu","rounds":[{"at":1,"regions":{"eu":-1}}]}"#,
             r#"{"version":1,"region":"eu","rounds":[],"extra":1}"#,
+            r#"{"version":1,"region":"eu","rounds":[{"at":18446744073709551615,"regions":{}}]}"#,
         ] {
-            let loaded = History::load(bad, Some("eu"));
+            let loaded = History::load(bad, Some("eu"), now);
             assert!(loaded.rounds.is_empty(), "{bad}");
             assert_eq!(loaded.region.as_deref(), Some("eu"));
         }

@@ -41,6 +41,10 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(600);
 pub const FORWARDING_PROTECTION: Duration = Duration::from_secs(600);
 /// Longest `pending` (spec §17.2.3).
 pub const PENDING_LIMIT: Duration = Duration::from_secs(60);
+/// How long after a path takes effect an unreachable waypoint or
+/// destination still counts as `pending`: the topology is being learnt
+/// (spec §17.2.8). The same bound as a capability query.
+pub const START_GRACE: Duration = QUERY_TIMEOUT;
 /// How long an accepted path error holds the path in `fallback`.
 pub const ERROR_HOLD: Duration = Duration::from_secs(30);
 /// A topology or probe cause must stay away this long before a fallback
@@ -501,6 +505,20 @@ impl Limits {
         if self.echo_sources.len() >= LIMITER_ENTRIES {
             self.echo_sources.retain(|_, bucket| !bucket.is_full(now));
         }
+        // Both tables are hard-bounded: with every entry still active, a
+        // new key is refused like an exhausted bucket (as the CapCache).
+        let from_source = outer == origin;
+        if self.echo_pairs.len() >= LIMITER_ENTRIES
+            && !self.echo_pairs.contains_key(&(origin, outer))
+        {
+            return false;
+        }
+        if !from_source
+            && self.echo_sources.len() >= LIMITER_ENTRIES
+            && !self.echo_sources.contains_key(&outer)
+        {
+            return false;
+        }
         let global = self.echoes.level(now);
         if global == 0 {
             return false;
@@ -512,7 +530,6 @@ impl Limits {
         if pair.level(now) == 0 {
             return false;
         }
-        let from_source = outer == origin;
         if !from_source {
             let source = self
                 .echo_sources
@@ -595,10 +612,12 @@ struct Entry {
     /// Waypoint node IDs as resolved last, in configured order.
     ids: Vec<Option<u32>>,
     /// The path left the `pending` it starts in at least once. Before
-    /// that, an unreachable waypoint or destination keeps it `pending`
-    /// (bounded by the 60 s timeout): right after start or a new list the
-    /// topology is still being learnt (spec §17.2.8).
+    /// that, and for at most [`START_GRACE`] after `born`, an unreachable
+    /// waypoint or destination keeps it `pending`: right after start or a
+    /// new list the topology is still being learnt (spec §17.2.8).
     started: bool,
+    /// When the path took effect.
+    born: Instant,
 }
 
 impl Entry {
@@ -619,6 +638,7 @@ impl Entry {
             sequence: None,
             ids,
             started: false,
+            born: now,
         }
     }
 }
@@ -949,10 +969,12 @@ impl PathRuntime {
                 slot.1 += 1;
             }
             let token = random();
-            if sequence.probe.start(token).is_some() {
-                // The oldest round was closed to make room.
-                sequence.open.remove(0);
-            }
+            // When the oldest round is closed to make room, its verdict
+            // shows in the next `verdict()`; `open` keeps only the rounds
+            // the probe state still has open.
+            let _ = sequence.probe.start(token);
+            let probe = &sequence.probe;
+            sequence.open.retain(|(open, _)| probe.is_open(*open));
             sequence.open.push((token, now + PROBE_WAIT));
             let step = if warming { WARMUP_INTERVAL } else { interval };
             sequence.next_at = Some(match sequence.next_at {
@@ -1217,6 +1239,24 @@ impl PathRuntime {
             .find_map(|owner| waypoint::match_path(&self.paths, address, member, Some(*owner)))
     }
 
+    /// The waypoints that traffic to member `destination` is sure to
+    /// cross, in order, while its `to_peer` path is `active` or
+    /// `first_hop_only`: every waypoint, the leading run that is
+    /// encapsulated, or the first-hop neighbour (`mesh-status.md`,
+    /// `members[].path`). `None` when the member has no such path or it is
+    /// in another state, or the destination is the first waypoint itself.
+    pub fn kept_waypoints(&self, destination: u32) -> Option<Vec<u32>> {
+        let entry = self.entries.iter().find(|entry| {
+            matches!(entry.path.target, PathTarget::Peer(_))
+                && entry.destination == Some(destination)
+        })?;
+        match &entry.plan {
+            Plan::Strict(waypoints) | Plan::Prefix { waypoints, .. } => Some(waypoints.clone()),
+            Plan::FirstHop { neighbour, .. } => Some(vec![*neighbour]),
+            Plan::Pending | Plan::Direct | Plan::Fallback { .. } => None,
+        }
+    }
+
     /// The paths for the status (`mesh-status.md`, `paths[]`).
     pub fn status(&self, facts: &dyn Facts, now: Instant) -> Vec<PathStatus> {
         self.entries
@@ -1327,7 +1367,11 @@ fn judge(
                         None => Capability::Pending,
                     },
                     // A managed network admits native members only (spec
-                    // §8.3.1); without native_keys there is no such check.
+                    // §8.3.1): the handshake refuses a static key outside
+                    // the list (`secure::handshake::admit`, fed by
+                    // `node::admitted_keys`), so every peer here is native.
+                    // A network without native_keys sets no such
+                    // requirement (spec §17.2.5; review of #376, I7).
                     native: true,
                     hops_in: id.map_or(0, |id| hops(previous, id)),
                     hops_to_destination: id.map_or(0, |id| hops(id, b)),
@@ -1407,6 +1451,7 @@ fn judge(
         }
     }
     if !entry.started
+        && now.saturating_duration_since(entry.born) < START_GRACE
         && matches!(
             candidate,
             Plan::Fallback {
@@ -1765,6 +1810,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_waypoint_at_start_is_reported_after_a_short_grace() {
+        // Audit L1 of #376: a few seconds of `pending`, then the node that
+        // is down, not a `pending_timeout` a minute later.
+        let mut world = World::new();
+        world.unreachable.insert(W);
+        let t0 = Instant::now();
+        let mut runtime = PathRuntime::new(vec![path(&[W])], true, t0);
+        answer_all(&mut runtime, &world, |_| supported(), t0);
+        assert_eq!(state(&runtime, &world, t0).0, "pending");
+        let early = t0 + START_GRACE - Duration::from_millis(100);
+        runtime.evaluate(&world, early);
+        assert_eq!(state(&runtime, &world, early).0, "pending");
+        let late = t0 + START_GRACE;
+        runtime.evaluate(&world, late);
+        let status = runtime.status(&world, late);
+        assert_eq!(status[0].state, "fallback");
+        assert_eq!(status[0].reason, Some(Reason::Unreachable));
+        assert_eq!(status[0].unreachable, Some(address(W)));
+    }
+
+    #[test]
     fn partly_encapsulable_paths_and_first_hops() {
         let world = World::new();
         let t0 = Instant::now();
@@ -1957,6 +2023,28 @@ mod tests {
         assert!(others > 0);
         let total = forged + others;
         assert!(total <= ECHO_RATE as usize);
+    }
+
+    #[test]
+    fn echo_tables_are_hard_bounded() {
+        // Audit L3 of #376: with every entry active, new keys are refused
+        // and known keys keep their buckets.
+        let t0 = Instant::now();
+        let mut limits = Limits::new(t0);
+        let busy = || {
+            let mut bucket = Bucket::full(ECHO_PAIR_RATE, t0);
+            bucket.take(t0);
+            bucket
+        };
+        for key in 0..LIMITER_ENTRIES as u32 {
+            limits.echo_pairs.insert((key, key + 1), busy());
+            limits.echo_sources.insert(key + 1, busy());
+        }
+        assert!(!limits.echo(9_999_999, 9_999_999, t0));
+        assert!(!limits.echo(1, 9_999_999, t0));
+        assert_eq!(limits.echo_pairs.len(), LIMITER_ENTRIES);
+        assert_eq!(limits.echo_sources.len(), LIMITER_ENTRIES);
+        assert!(limits.echo(0, 1, t0));
     }
 
     #[test]
