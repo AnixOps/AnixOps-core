@@ -241,6 +241,231 @@ def e12_unencrypted(lab):
     c.unreachable(VA, SILENCE)
 
 
+# -- 0.4 / 0.5 scenarios ----------------------------------------------------
+
+GROUP = "172.20.0.0/24"
+VM = "172.20.0.10"
+RESOLVER = "10.144.1.254"
+
+
+def bytes_during(machine, link, action, direction=1):
+    """Bytes a machine's link counted (0 = rx, 1 = tx) while `action` ran."""
+    before = machine.link_bytes(link)[direction]
+    action()
+    return machine.link_bytes(link)[direction] - before
+
+
+def p04_host_group(lab):
+    a, g1, g2, b, vm = (lab.machine(n) for n in ("a", "g1", "g2", "b", "vm"))
+    lab.segment("wan1", WAN1)
+    _, wa = lab.attach(a, "wan1", 1)
+    g1_wan, _ = lab.attach(g1, "wan1", 2)
+    lab.attach(g2, "wan1", 3)
+    lab.attach(b, "wan1", 4)
+    # The virtual machine host sits behind both gateways (one link each).
+    # A link whose peer is gone takes its routes with it, as a dead host's
+    # would.
+    vm.sysctl("net.ipv4.conf.all.ignore_routes_with_linkdown", 1)
+    vm.sysctl("net.ipv4.conf.default.ignore_routes_with_linkdown", 1)
+    g1_lan, _ = lab.link(g1, vm, "172.20.0.1/28", "172.20.0.10/28")
+    g2_lan, _ = lab.link(g2, vm, "172.20.0.17/28", "172.20.0.20/28")
+    vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.1", "metric", "10"])
+    vm.exec(["ip", "route", "add", "10.144.1.0/24", "via", "172.20.0.17", "metric", "20"])
+    g2.exec(["ip", "route", "add", f"{VM}/32", "via", "172.20.0.20"])
+    for gateway in (g1, g2):
+        gateway.sysctl("net.ipv4.ip_forward", 1)
+    members = ["A", "G1", "G2", "B"]
+    groups = {"host_groups": [{"cidr": GROUP, "gateway": "gw1", "backup_gateway": "gw2"}]}
+
+    def node(machine, name, address, instance, peers):
+        return lab.node(machine, name, mesh_config(
+            lab, name, NETWORK, va(address), members=members, peers=peers,
+            node_extra={"instance_id": instance}, top=groups)).start()
+
+    node(a, "A", VA, "hub", [])
+    n1 = node(g1, "G1", "10.144.1.11", "gw1", [(wa, "tcp")])
+    n2 = node(g2, "G2", "10.144.1.12", "gw2", [(wa, "tcp")])
+    nb = node(b, "B", VB, "member-b", [(wa, "tcp")])
+
+    nb.wait_status(lambda s: GROUP in s.get("system_routes", []), REACH, f"route {GROUP}")
+    n1.wait_status(lambda s: GROUP in s.get("advertising", []), REACH, f"G1 advertising {GROUP}")
+    b.reach(VM, REACH)
+    status = n2.last_status()
+    if status is None or GROUP in status.get("standing_in", []) or GROUP in status.get("advertising", []):
+        raise LabError(f"the standby gateway advertises while the gateway is online: {status}")
+    via_g2 = bytes_during(g2, g2_lan, lambda: b.flood(VM, 20, 1000))
+    if via_g2 > 5000:
+        raise LabError(f"traffic to the group went through the standby gateway ({via_g2} bytes)")
+
+    # The gateway host dies: process, uplink and LAN link all gone.
+    started = time.monotonic()
+    n1.kill()
+    lab.set_link(g1, g1_wan, False)
+    lab.set_link(g1, g1_lan, False)
+    n2.wait_status(lambda s: GROUP in s.get("standing_in", []), 90, f"G2 standing in for {GROUP}")
+    b.reach(VM, 90)
+    print(f"host group failover: {time.monotonic() - started:.1f} s", flush=True)
+    via_g2 = bytes_during(g2, g2_lan, lambda: b.flood(VM, 20, 1000))
+    if via_g2 < 20 * 1000:
+        raise LabError(f"after failover only {via_g2} bytes reached the group through G2")
+
+
+def path_topology(lab):
+    """A, B, C, D on one segment, all reaching each other directly; A sends
+    to B through C. Returns machines, A's node and C's uplink."""
+    a, b, c, d = (lab.machine(n) for n in ("a", "b", "c", "d"))
+    lab.segment("wan1", WAN1)
+    _, wa = lab.attach(a, "wan1", 1)
+    lab.attach(b, "wan1", 2)
+    c_wan, _ = lab.attach(c, "wan1", 3)
+    lab.attach(d, "wan1", 4)
+    members = ["A", "B", "C", "D"]
+    na = lab.node(a, "A", mesh_config(
+        lab, "A", NETWORK, va(VA), members=members,
+        top={"routing": {"paths": [{"to_peer": VB, "via": [VC]}]}})).start()
+    lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), members=members,
+                                 peers=[(wa, "tcp")])).start()
+    nc = lab.node(c, "C", mesh_config(lab, "C", NETWORK, va(VC), members=members,
+                                      peers=[(wa, "tcp")],
+                                      node_extra={"waypoint_relay": True})).start()
+    lab.node(d, "D", mesh_config(lab, "D", NETWORK, va(VD), members=members,
+                                 peers=[(wa, "tcp")])).start()
+    a.reach(VB, REACH)
+    a.reach(VD, REACH)
+    return a, b, c, d, na, nc, c_wan
+
+
+def wait_path_active(a, c, c_wan, na):
+    """Traffic A -> B crosses C's uplink and A reports the path active."""
+    deadline = time.monotonic() + 90
+    last = 0
+    while time.monotonic() < deadline:
+        last = bytes_during(c, c_wan, lambda: a.flood(VB, 20, 1000), direction=0)
+        status = na.last_status() or {}
+        states = [p.get("state") for p in status.get("paths", [])]
+        if last >= 20 * 1000 and states == ["active"]:
+            return
+        time.sleep(1)
+    raise LabError(f"path A -> B via C not active: {last} bytes on C, status {na.last_status()}")
+
+
+def p07_custom_path(lab):
+    a, b, c, d, na, nc, c_wan = path_topology(lab)
+    wait_path_active(a, c, c_wan, na)
+    # Control: traffic to D has no path and does not cross C.
+    to_d = bytes_during(c, c_wan, lambda: a.flood(VD, 20, 1000), direction=0)
+    if to_d > 5000:
+        raise LabError(f"traffic A -> D crossed the waypoint ({to_d} bytes)")
+
+
+def p08_path_fallback(lab):
+    a, b, c, d, na, nc, c_wan = path_topology(lab)
+    wait_path_active(a, c, c_wan, na)
+    nc.kill()
+    lab.set_link(c, c_wan, False)
+    # Default routing carries the traffic on ...
+    a.reach(VB, REACH)
+    # ... and A names the unreachable waypoint.
+    na.wait_status(
+        lambda s: [(p.get("state"), p.get("unreachable")) for p in s.get("paths", [])]
+        == [("fallback", VC)],
+        90, f"path fallback naming {VC}")
+
+
+def p10_dns(lab):
+    a, b, c, d = (lab.machine(n) for n in ("a", "b", "c", "d"))
+    lab.segment("wan1", WAN1)
+    _, wa = lab.attach(a, "wan1", 1)
+    for machine, host in ((b, 2), (c, 3), (d, 4)):
+        lab.attach(machine, "wan1", host)
+    members = ["A", "B", "C", "D"]
+    dns = {"dns": {"enabled": True, "suffix": "mesh.internal", "region": "eu",
+                   "resolver_address": RESOLVER,
+                   "names": [{"name": "files.eu", "address": VC}]}}
+    lab.node(a, "A", mesh_config(lab, "A", NETWORK, va(VA), members=members, top=dns)).start()
+    lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), members=members,
+                                 peers=[(wa, "tcp")], top=dns)).start()
+    lab.node(c, "C", mesh_config(lab, "C", NETWORK, va(VC), members=members,
+                                 peers=[(wa, "tcp")], top=dns)).start()
+    # D reports the same host name as B: both addresses are answered (R28).
+    lab.node(d, "D", mesh_config(lab, "D", NETWORK, va(VD), members=members,
+                                 peers=[(wa, "tcp")], hostname="b", top=dns)).start()
+    for address in (VA, VC, VD):
+        b.reach(address, REACH)
+
+    def expect(name, qtype, rcode, answers=None, tcp=False):
+        deadline = time.monotonic() + REACH
+        while True:
+            got = b.dns(RESOLVER, name, qtype, tcp=tcp)
+            ok = got.get("rcode") == rcode and (
+                answers is None or sorted(got.get("answers", [])) == sorted(answers))
+            if ok:
+                return
+            if time.monotonic() > deadline:
+                raise LabError(f"{qtype} {name}{' (tcp)' if tcp else ''}: got {got}, "
+                               f"expected rcode {rcode} answers {answers}")
+            time.sleep(1)
+
+    expect("a.eu.mesh.internal", "A", 0, [VA])
+    expect("a.mesh.internal", "A", 0, [VA])
+    expect("a", "A", 0, [VA])
+    expect("files.eu.mesh.internal", "A", 0, [VC])
+    expect("b.eu.mesh.internal", "A", 0, [VB, VD])
+    expect("a.eu.mesh.internal", "A", 0, [VA], tcp=True)
+    expect("1.1.144.10.in-addr.arpa", "PTR", 0, ["a.eu.mesh.internal"])
+    expect("nosuch.eu.mesh.internal", "A", 3)
+    expect("example.com", "A", 5)
+
+
+EXTERNAL = "172.30.0"
+
+
+def p09_external_bridge(lab):
+    br, m, x, e = (lab.machine(n) for n in ("br", "m", "x", "e"))
+    lab.segment("wan1", WAN1)
+    _, wbr = lab.attach(br, "wan1", 1)
+    lab.attach(m, "wan1", 2)
+    lab.attach(x, "wan1", 3)
+    # The external network: only the bridge node has an interface on it,
+    # and the external host has no route to the mesh.
+    lab.link(br, e, f"{EXTERNAL}.1/24", f"{EXTERNAL}.10/24", first_name="ext0")
+    host = f"{EXTERNAL}.10"
+
+    bridge = lab.managed(br, "BR", ["mesh_external_bridge"]).start()
+    network = mesh_config(lab, "BR", NETWORK, va(VA), members=["M", "X"])
+    del network["node"]["private_key"]  # the managed node keeps its own key
+    network["tag"] = f"mesh-{NETWORK}"
+    network["external_bridge"] = {"interface": "ext0", "routes": [f"{EXTERNAL}.0/24"],
+                                  "allow": [f"{VB}/32"]}
+    # First PUT without this node's key: the network waits (native_keys_pending)
+    # and the status gives the key, which is then listed, as the panel does.
+    bridge.put_mesh({"networks": [network]})
+    lab.keys["BR"] = (None, bridge.static_key(NETWORK))
+    members = ["BR", "M", "X"]
+    network["network"]["native_keys"] = [lab.key(member)[1] for member in members]
+    bridge.put_mesh({"networks": [network]})
+
+    lab.node(m, "M", mesh_config(lab, "M", NETWORK, va(VB), members=members,
+                                 peers=[(wbr, "tcp")])).start()
+    lab.node(x, "X", mesh_config(lab, "X", NETWORK, va(VC), members=members,
+                                 peers=[(wbr, "tcp")])).start()
+    bridge.wait_mesh(
+        lambda s: s["networks"] and s["networks"][0].get("running")
+        and (s["networks"][0].get("externalBridge") or {}).get("allowCount") == 1,
+        REACH, "running network with externalBridge allowCount 1")
+    m.reach(VA, REACH)
+    x.reach(VA, REACH)
+    # An allowed member reaches the external host; the answer can only come
+    # back through the bridge's address translation.
+    m.reach(host, REACH)
+    # A member outside the allow list does not.
+    x.unreachable(host, SILENCE)
+    # A new connection from the external network into the mesh is dropped.
+    e.exec(["ip", "route", "add", "10.144.1.0/24", "via", f"{EXTERNAL}.1"])
+    e.unreachable(VB, SILENCE)
+    e.unreachable(VA, 3)
+
+
 # -- helpers -----------------------------------------------------------------
 
 
@@ -277,38 +502,33 @@ ENABLED = {
     "E10": (e10_startup_conflict, "端口或虚拟网卡被占用时拒绝启动并给出冲突原因", ["R12"]),
     "E11": (e11_legacy_mode, "旧网（默认模式）中我方节点互访", ["R2"]),
     "E12": (e12_unencrypted, "未加密网络须显式选择，未选择的节点丢弃明文流量", ["R14"]),
+    "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R21", "R25"]),
+    "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
+    "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
+    "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
+    "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
 }
 
 # id: (title, requirements, what it waits for)
 PENDING = {
     "P01": ("两地区各两台边界节点经骨干互联，跨地区互访", ["R18", "R19", "R22"],
-            "骨干与边界节点（core #342）、区域迁区线程；专线链路场景在 anx 私有仓库运行"),
+            "开源构建没有骨干链路实现（#342 已合并，engine-outbound 只有注册接口）；实际链路场景在闭源构建中运行"),
     "P02": ("一台边界节点下线后跨地区流量改走同区另一台边界节点", ["R19"],
-            "骨干与边界节点（core #342）"),
+            "同 P01"),
     "P03": ("地区间直连劣化时经第三地区绕行，恢复后切回", ["R19"],
-            "骨干与边界节点（core #342）、测量与绕行"),
-    "P04": ("宿主组网关通告组地址段，网关下线后改走备用网关", ["R21", "R25"],
-            "宿主组线程的 host_groups 运行时"),
+            "同 P01；另需第三地区"),
     "P05": ("旧版节点与我方节点黑盒互通（两种模式）", ["R1", "R2"],
             "M3 黑盒互通：仓库变量 MESH_PEER_URL、MESH_PEER_SHA256（docs/manual-intervention.md）"),
     "P06": ("旧版节点留在旧网，经我方桥接节点访问区域网络", ["R1", "R30"],
             "P05 与桥接迁移（规范 §15.11）"),
-    "P07": ("自定义路径：全为我方途经点时严格按路径转发", ["R8"],
-            "自定义路径接入驱动（core #346 为第一部分，转发尚未接入）"),
-    "P08": ("自定义路径途经点不可达时回落默认路由并报告", ["R9"],
-            "同 P07"),
-    "P09": ("外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"],
-            "外部网络桥接运行时（Linux 完整节点）"),
-    "P10": ("内网域名：节点按后缀本机应答成员名字", ["R28"],
-            "独立节点的固定解析地址（dns.resolver_address，内核 0.4）"),
     "P11": ("OpenWrt 设备（QEMU）安装软件包后入网并通告局域网", ["R32", "R35"],
             "OpenWrt 镜像与 QEMU 接入实验床"),
 }
 
 
-def run_one(binary, sid, keep):
+def run_one(binary, sid, keep, anixcore=None):
     function = ENABLED[sid][0]
-    lab = Lab(binary, keep=keep)
+    lab = Lab(binary, keep=keep, anixcore=anixcore)
     started = time.monotonic()
     failed = True
     try:
@@ -354,6 +574,7 @@ def check_docs(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary")
+    parser.add_argument("--anixcore", help="anixcore binary for scenarios with managed nodes")
     parser.add_argument("--only", default="")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--results")
@@ -384,7 +605,7 @@ def main():
     for round_number in range(1, args.repeat + 1):
         for sid in selected:
             print(f"::group::{sid} round {round_number}: {ENABLED[sid][1]}", flush=True)
-            result = run_one(args.binary, sid, args.keep)
+            result = run_one(args.binary, sid, args.keep, args.anixcore)
             result["round"] = round_number
             print(f"{sid} round {round_number}: {result['result']} ({result['seconds']} s)", flush=True)
             print("::endgroup::", flush=True)
