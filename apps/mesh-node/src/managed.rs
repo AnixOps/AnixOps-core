@@ -392,6 +392,8 @@ struct Running {
     /// Alerts of the host side, raised at start (advertised subnets the
     /// machine does not carry).
     host_alerts: Vec<Alert>,
+    /// The host changes, undone by `stop_running` after the task ends.
+    host: Arc<HostHold>,
 }
 
 impl ManagedMesh {
@@ -1257,6 +1259,9 @@ async fn stop_running(mut running: Running) {
         running.task.abort();
         let _ = (&mut running.task).await;
     }
+    // After the task, however it ended: the host is back before the
+    // network counts as stopped and anything starts in its place.
+    running.host.shutdown().await;
 }
 
 /// Binds, creates the interface and starts the driver of one network.
@@ -1313,8 +1318,9 @@ async fn launch(
     // against what was asked for.
     let settings = served;
     let virtual_subnets = settings.virtual_subnets();
-    let held = Arc::new(Mutex::new(forwarder));
+    let held = Arc::new(HostHold::new(forwarder));
     let held_by_driver = Arc::clone(&held);
+    let held_by_task = Arc::clone(&held);
     let host = (routes.clone(), tag.to_owned());
     let task = tokio::spawn(async move {
         let until = async {
@@ -1342,7 +1348,7 @@ async fn launch(
                 if let Some(hub) = &hub {
                     hub.publish_region(RegionView::of(&observed, next));
                 }
-                if let Some(forwarder) = lock(&held_by_driver).as_mut() {
+                if let Some(forwarder) = lock(&held_by_driver.guard).as_mut() {
                     let mut sources = virtual_subnets.clone();
                     sources.extend(next.system_routes.iter().copied());
                     if let Err(error) = forwarder.set_sources(&sources) {
@@ -1360,16 +1366,9 @@ async fn launch(
             Err(error) if error.is_panic() => Some("the network stopped unexpectedly".to_owned()),
             Err(error) => Some(error.to_string()),
         };
-        // Undone before the network counts as stopped; when the task is cut
-        // off instead, dropping the guards puts the host back.
-        let forwarder = lock(&held).take();
-        if let Some(forwarder) = forwarder {
-            if let Ok(warnings) = tokio::task::spawn_blocking(move || forwarder.shutdown()).await {
-                for warning in warnings {
-                    eprintln!("mesh: host changes: {warning}");
-                }
-            }
-        }
+        // A network that ended on its own puts the host back now; a stopped
+        // one is finished by `stop_running`, which waits for this too.
+        held_by_task.begin_shutdown();
         if exit.is_some() {
             *lock(&exit_of_task) = exit;
         }
@@ -1388,7 +1387,49 @@ async fn launch(
         bridge: None,
         started: Instant::now(),
         host_alerts,
+        host: held,
     })
+}
+
+/// The host changes of one running network, and their undoing once begun.
+struct HostHold {
+    guard: Mutex<HostGuard>,
+    undoing: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl HostHold {
+    fn new(guard: HostGuard) -> Self {
+        Self {
+            guard: Mutex::new(guard),
+            undoing: Mutex::new(None),
+        }
+    }
+
+    /// Starts undoing the changes on a blocking thread, once; the driver
+    /// sees no guard from then on. Runs to the end even when the task that
+    /// started it is cut off.
+    fn begin_shutdown(&self) {
+        let Some(guard) = lock(&self.guard).take() else {
+            return;
+        };
+        let undoing = tokio::task::spawn_blocking(move || {
+            for warning in guard.shutdown() {
+                eprintln!("mesh: host changes: {warning}");
+            }
+        });
+        *lock(&self.undoing) = Some(undoing);
+    }
+
+    /// Undoes the changes and waits until they are undone, so that a
+    /// network started next (the same network again, among others) finds
+    /// the host as it was: same pf anchor, firewall rule and NAT names.
+    async fn shutdown(&self) {
+        self.begin_shutdown();
+        let undoing = lock(&self.undoing).take();
+        if let Some(undoing) = undoing {
+            let _ = undoing.await;
+        }
+    }
 }
 
 /// The guard of a network's host changes, held while it runs.
@@ -2250,6 +2291,7 @@ mod tests {
                 bridge: None,
                 started: Instant::now(),
                 host_alerts: Vec::new(),
+                host: Arc::new(HostHold::new(None)),
             })),
         });
         mesh.set_subnet_route("mesh-cn".into(), net("192.168.10.0/24"), SubnetRoute::Mesh)
