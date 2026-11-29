@@ -550,14 +550,23 @@ fn forwards(settings: &MeshSettings) -> bool {
     settings.role == outbound_mesh::Role::Full && !settings.carried_subnets().is_empty()
 }
 
-/// Keeps only the advertised subnets the machine carries. A subnet it does
-/// not carry would draw traffic that is dropped, or forwarded by the host
-/// outside our rules.
+/// Keeps only the advertised subnets the machine carries, host group
+/// ranges included: a subnet it does not carry would draw traffic that is
+/// dropped, or forwarded by the host outside our rules. A gateway that
+/// cannot carry its group's range acts as no gateway for it, so that the
+/// standby gateway takes over.
 fn withdraw_uncarried(settings: &mut MeshSettings, carried: &[IpNet]) {
+    let groups: Vec<IpNet> = settings
+        .gateway_groups()
+        .into_iter()
+        .map(|(group, _)| group.cidr)
+        .filter(|cidr| !carried.contains(cidr))
+        .collect();
     let withdrawn: Vec<String> = settings
-        .advertise_subnets
+        .plain_advertised()
         .iter()
         .filter(|subnet| !carried.contains(subnet))
+        .chain(&groups)
         .map(IpNet::to_string)
         .collect();
     if !withdrawn.is_empty() {
@@ -572,6 +581,7 @@ fn withdraw_uncarried(settings: &mut MeshSettings, carried: &[IpNet]) {
     settings
         .advertise_subnets
         .retain(|subnet| carried.contains(subnet));
+    settings.withheld_groups = groups;
 }
 
 /// One line saying whether the host forwards for the advertised subnets
@@ -843,7 +853,8 @@ fn start_host(settings: &MeshSettings, interface: &str, _listen_ports: &[u16]) -
             return HostSide::none();
         }
     };
-    let advertised = &settings.advertise_subnets;
+    // Its own subnets and the ranges of the host groups it is a gateway of.
+    let advertised = &settings.carried_subnets();
     let lan = host_routes::lan_interfaces(&interfaces.lan, advertised, interface);
     for warning in host_routes::missing_interfaces(&lan, advertised) {
         warn("forwarding", &warning);
@@ -1225,6 +1236,50 @@ pub(crate) async fn serve_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gateway_that_cannot_carry_its_group_range_stops_being_its_gateway() {
+        let net = |text: &str| IpNet::parse(text).unwrap();
+        let text = serde_json::json!({
+            "config_version": 1,
+            "network": { "name": "office", "secret": "s3cret", "kind": "legacy" },
+            "node": { "address": "10.144.144.5/24", "role": "full", "instance_id": "gw-a" },
+            "peers": [{ "server": "peer.example", "port": 40000 }],
+            "subnets": { "advertise": ["192.168.10.0/24", "192.168.20.0/24"] },
+            "host_groups": [
+                { "cidr": "10.127.1.0/24", "gateway": "gw-a" },
+                { "cidr": "10.127.2.0/24", "gateway": "gw-b", "backup_gateway": "gw-a" },
+                { "cidr": "10.127.3.0/24", "gateway": "gw-a" },
+            ],
+        })
+        .to_string();
+        let mut settings = settings_from_json(&text).expect("valid");
+        assert!(forwards(&settings));
+        assert_eq!(settings.carried_subnets().len(), 5);
+        // The host carries one LAN and one group range only.
+        withdraw_uncarried(
+            &mut settings,
+            &[net("192.168.10.0/24"), net("10.127.3.0/24")],
+        );
+        assert_eq!(settings.advertise_subnets, vec![net("192.168.10.0/24")]);
+        assert_eq!(
+            settings.withheld_groups,
+            vec![net("10.127.1.0/24"), net("10.127.2.0/24")]
+        );
+        let roles: Vec<IpNet> = settings
+            .gateway_groups()
+            .into_iter()
+            .map(|(group, _)| group.cidr)
+            .collect();
+        assert_eq!(roles, vec![net("10.127.3.0/24")]);
+        assert_eq!(
+            settings.carried_subnets(),
+            vec![net("192.168.10.0/24"), net("10.127.3.0/24")]
+        );
+        // The groups stay known (custom paths and names are checked
+        // against them).
+        assert_eq!(settings.host_groups.len(), 3);
+    }
 
     #[test]
     fn linux_carries_only_the_families_the_host_forwards() {

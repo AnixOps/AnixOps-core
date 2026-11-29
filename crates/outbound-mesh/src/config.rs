@@ -517,6 +517,13 @@ pub struct MeshSettings {
     /// network (not part of the config); it tells which host groups this
     /// node is a gateway of. `None`: none.
     pub instance_id: Option<String>,
+    /// Ranges of host groups this node is a gateway of but cannot carry
+    /// (the host does not forward, or no interface of it is on the range),
+    /// set by the node program that runs the network (not part of the
+    /// config). The node acts as no gateway for them: it neither
+    /// advertises nor stands in for them, so their traffic is not drawn
+    /// to a host that drops it (requirement R10).
+    pub withheld_groups: Vec<IpNet>,
     /// The checked `external_bridge` section; its routes are also in
     /// `advertise_subnets`.
     pub external_bridge: Option<ExternalBridge>,
@@ -554,6 +561,7 @@ impl PartialEq for MeshSettings {
             external_bridge,
             host_groups,
             instance_id,
+            withheld_groups,
         } = self;
         let exact = |net: &IpNet| (net.address(), net.prefix());
         *network_name == other.network_name
@@ -581,6 +589,7 @@ impl PartialEq for MeshSettings {
             && *external_bridge == other.external_bridge
             && *host_groups == other.host_groups
             && *instance_id == other.instance_id
+            && *withheld_groups == other.withheld_groups
     }
 }
 
@@ -634,6 +643,7 @@ impl MeshSettings {
         }
         self.host_groups
             .iter()
+            .filter(|group| !self.withheld_groups.contains(&group.cidr))
             .filter_map(|group| {
                 if group.gateway == id {
                     Some((group, GatewayRole::Gateway))
@@ -925,6 +935,7 @@ impl MeshConfig {
             dns,
             host_groups: Vec::new(),
             instance_id: node.instance_id,
+            withheld_groups: Vec::new(),
             external_bridge,
         };
         if let Some(bridge) = &settings.external_bridge {
@@ -1921,6 +1932,10 @@ mod tests {
         assert_eq!(settings.carried_subnets(), vec![lan, range]);
         settings.instance_id = Some("gw-a".into());
         assert_eq!(settings.gateway_groups()[0].1, GatewayRole::Gateway);
+        // A range the host cannot carry: no gateway role for it.
+        settings.withheld_groups = vec![range];
+        assert!(settings.gateway_groups().is_empty());
+        assert_eq!(settings.carried_subnets(), vec![lan]);
     }
 
     #[test]
