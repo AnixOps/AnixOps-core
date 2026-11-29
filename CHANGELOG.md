@@ -7,6 +7,7 @@
 ### Mesh
 
 - 无 Agent 设备支持地区申请与撤回：打开地区测量（`enroll --regions`）时额外列出 `mesh_region_request_state`；配置中的网络可带 `region_request`（按内核校验，未打开时仍为多余字段使整份无效），保存在 `config.json` 但不交给内核网络配置；当前地区所在网络有待处理申请时地区对象的 `request_pending` 置位，不再给出迁区建议。新增子命令 `region-request --region CODE [--reason TEXT]` 与 `--withdraw`（`POST`/`DELETE /api/v5/mesh/device/region-change`），未打开地区测量时退出码 2（`regions_off`），其余退出码与 `subnet-request` 一致，面板拒绝（400、404、409、413）为 10。设备拒绝带 `responder` 的 `region`（整份配置不应用）；接入时除 401、409 外的目录问题（含 60 秒测量超时）记录 `directory_unavailable` 后不带时延继续，开始测量前输出 `measuring_regions`；接入应答中不合规的 `region` 丢弃并记录 `region_rejected`；关闭地区测量后遗留的 `region` 与 `region_request` 被忽略（`region_ignored`）。
+- 无 Agent 设备的上报带接管摘要：状态目录下 `takeover/takeover.json` 有未撤销的步骤时，`POST /api/v5/mesh/device/report` 另带 `takeover: {"found","stopped","error"}`，`stopped` 为停止的服务、启动项与进程名（去重排序，至多 64 项，每项至多 256 字节）；记录无法读取时只带固定文本 `takeover record unreadable`，不含路径与错误详情；没有记录或已全部回滚时不带。记录出现或变化也算上报内容的变化，随之提前上报。
 - 无 Agent 设备服务的停止有总时限：关闭运行时最多等 5 秒，主机改动的撤销卡住也不阻塞退出（未撤销的由下次启动放回）；macOS 守护进程定义设 `ExitTimeOut` 60 秒，Windows 停止等待提示改为 60 秒。
 - 无 Agent 设备的受管网络在 macOS、Windows 上接入主机改动（需求 R10，与 `anixops-mesh run` 共用 `start_host`）：Windows 上监听的完整节点加入站规则；完整节点通告子网时开转发与源地址转换，停止时撤销；只有需要主机改动的网络才做；上次异常退出留下的改动在 macOS 上于设备启动时、在 Windows 上于第一个需要主机改动的网络启动前放回，每个进程只成功放回一次；停止网络时最多等 30 秒撤销完成。本机不承载的通告网段不再通告，新增告警 `advertise_withdrawn`；Windows 主机锁被其他进程持有时告警 `subnet_router_lock_held`。设备卸载脚本停止服务后调用 `restore-host`。Linux 受管网络不变。
 - 组网端到端启用宿主组（P04）、自定义路径与回落（P07、P08）、内网域名（P10）四个场景；`anixops-mesh run` 状态行新增 `advertising`、`standing_in` 与 `paths`（取值同 `GET /v1/mesh`），独立节点也能看到宿主组接管与路径回落（R9 要求报告不可达的途经点）。
@@ -18,6 +19,11 @@
 - 组网驱动启动前发出的 `native_keys`、`paths`、`host_groups` 热更新不再被丢弃：此前独立节点在启动窗口内（扫描网卡期间，最长约 10 秒）收到的这些更新会被丢掉，面板在节点启动后几秒内从 `native_keys` 撤下的密钥会一直被接纳，直到网络重启。
 - 嵌入式引擎的 `mesh_status` 快照给出名字视图 `names[]`、`refusedNames[]`（需求 R28，字段同节点管理 API）；隧道会把某个名字与其他运行中网络的地址合并应答时（全名、短名或单标签查询，不论后缀与地区），`duplicate` 为 `true`，新增可省字段 `duplicateNetworks` 按 id 字节序列出这些网络。
 - 节点程序（内核 0.4，`mesh_regions` 开启时）接受各网络配置中的 `region_request`（面板回送的迁区申请状态，附录 D.7 第 3 条），同时声明 `mesh_region_request_state`；当前区域网络的申请为 `pending` 时 `region_probe.suggestion` 为 `null`（D.9.2）。该字段不属于网络设置，只有它变化时网络不重启；`mesh_regions` 关闭时任一网络带该键（含 `null`）整份返回 400（`regions_disabled`）。
+
+### 引擎
+
+- 新增控制命令 `path_latency`（`docs/architecture/connection-details.md` §5）：只在客户端发出请求时探测，不在后台探测、不写日志。对 `set_network` 给出的 `router` 发一次不需要特权的 ICMP Echo（Linux / macOS / iOS / Android 用 `SOCK_DGRAM` ICMP 套接字并经套接字保护离开物理网络，Windows 用 `IcmpSendEcho`；没有 `router` 时 `gateway` 为 `null`），对配置中前 4 个上游 DNS 服务器各发一次根域 `NS` 查询（按服务器平时的路径，不经缓存），返回 `{measured_at_ms, gateway, dns}`；失败用 `error`：`timeout`、`unreachable`、`not_permitted`（Linux 的 `ping_group_range` 不含本进程等）、`unsupported`。`timeout_ms` 默认 1000，超出 100–3000 时取边界值；同一时间只探测一次，距上次探测不到 2 秒的请求返回上次结果。
+- 连接列表（`connections`）新增可省字段（`docs/architecture/connection-details.md` §3、§4），旧字段不变，没有值时省略：`process_path`、`pid`（与 `process` 同一次进程查找得到；`PROCESS-NAME` 仍只匹配文件名）、`source`（`{"kind": "local"}`，或局域网共享设备 `{"kind": "lan", "address", "device"}`，`device` 取自 `set_devices`；`process` 对局域网设备仍写 `LAN <地址>`）、`remote_ip`（引擎已知的目标地址：IP 目标、为规则或直连解析出的地址、Fake-IP 还原后解析出的地址；经代理且未在本地解析的域名没有）、`remote_geo`（`remote_ip` 落在已加载的 `geoip-<cc>` / `asn-<number>` 规则集里的国家与 AS 号，确定地址时算一次；不做在线查询，不新增地址库）、`route_trace`（判定轨迹：试过未命中的规则最多保留最后 16 条与总数、被域名索引越过的规则数、命中的规则、策略组及选择原因、最终出口）。新增控制命令 `connection_details` / `set_connection_details`（`process`、`route_trace` 两个开关，默认都关闭，只影响之后新建的连接，到引擎停止为止有效）：`process` 打开后桌面端对每条连接都查进程，即使配置里没有 `PROCESS-NAME` 规则；`route_trace` 打开后每次规则判定才记录轨迹，关闭时不分配。开关关闭时进程查找与规则判定的行为和性能与之前相同。
 
 ## v0.3.0 - 2026-11-27
 

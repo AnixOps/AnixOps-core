@@ -20,6 +20,8 @@ use std::time::Duration;
 use outbound_mesh::region::request::{RegionRequest, RequestState};
 use serde_json::{json, Map, Value};
 
+use crate::takeover::{Action, Manifest, TakeoverError};
+
 /// Fields a network may have in a device answer (contract §4 item 3).
 /// `region_request` is allowed besides these only when regions are on.
 pub const NETWORK_FIELDS: &[&str] = &[
@@ -669,6 +671,61 @@ fn dns_section(dns: &Value, resolver_address: bool) -> Value {
     }
 }
 
+/// Most names `takeover.stopped` lists.
+pub const MAX_TAKEOVER_STOPPED: usize = 64;
+/// Longest name in `takeover.stopped`, in bytes.
+pub const MAX_TAKEOVER_NAME: usize = 256;
+
+/// The `takeover` object of a report from the takeover record: `None` (the
+/// key is left out) without a record or when no step is left, otherwise
+/// `{"found", "stopped", "error"}`. `stopped` names the services, startup
+/// entries and processes the record stopped, deduplicated and sorted (at
+/// most 64, each at most 256 bytes). An unreadable record gives a fixed
+/// text: the error detail and paths never leave the device.
+pub fn takeover_summary(manifest: &Result<Option<Manifest>, TakeoverError>) -> Option<Value> {
+    let manifest = match manifest {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return None,
+        Err(_) => {
+            return Some(json!({
+                "found": true,
+                "stopped": [],
+                "error": "takeover record unreadable",
+            }))
+        }
+    };
+    if manifest.steps.is_empty() {
+        return None;
+    }
+    let stopped: BTreeSet<String> = manifest
+        .steps
+        .iter()
+        .filter_map(|step| match &step.action {
+            Action::SystemdStop { unit } => Some(unit.clone()),
+            Action::ScriptStop { name, .. }
+            | Action::WinServiceStop { name }
+            | Action::TaskEnd { name } => Some(name.clone()),
+            Action::LaunchdBootout { label, .. } => Some(label.clone()),
+            Action::Terminate { pid, .. } => Some(format!("process {pid}")),
+            _ => None,
+        })
+        .map(|name| truncate_name(&name, MAX_TAKEOVER_NAME).to_owned())
+        .collect();
+    let stopped: Vec<String> = stopped.into_iter().take(MAX_TAKEOVER_STOPPED).collect();
+    Some(json!({ "found": true, "stopped": stopped, "error": "" }))
+}
+
+fn truncate_name(name: &str, max: usize) -> &str {
+    if name.len() <= max {
+        return name;
+    }
+    let mut end = max;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 /// The report body from the local managed mesh's state (the `GET /v1/mesh`
 /// answer): each network's `tag` becomes its region `id`, its static key is
 /// attached by network name, and the kernel's `features` go on top.
@@ -963,6 +1020,95 @@ mod tests {
             kernel_body(&[], Sections::default()),
             json!({ "networks": [] })
         );
+    }
+
+    fn manifest_of(actions: Vec<Action>) -> Result<Option<Manifest>, TakeoverError> {
+        let steps = actions
+            .into_iter()
+            .map(|action| crate::takeover::Step {
+                action,
+                at: 1,
+                run: 1,
+            })
+            .collect();
+        Ok(Some(Manifest {
+            manifest_version: crate::takeover::MANIFEST_VERSION,
+            steps,
+            runs: 1,
+            forgotten: Vec::new(),
+        }))
+    }
+
+    fn stop(unit: &str) -> Action {
+        Action::SystemdStop {
+            unit: unit.to_owned(),
+        }
+    }
+
+    #[test]
+    fn takeover_summary_is_left_out_without_steps() {
+        assert_eq!(takeover_summary(&Ok(None)), None);
+        assert_eq!(takeover_summary(&manifest_of(Vec::new())), None);
+    }
+
+    #[test]
+    fn takeover_summary_lists_what_was_stopped() {
+        let terminate: Action = serde_json::from_value(json!({
+            "action": "terminate", "pid": 42, "exe": "/usr/bin/x", "argv": ["x", "--secret"],
+            "env": [], "cwd": null, "restart": false, "killed": false
+        }))
+        .expect("terminate");
+        let summary = takeover_summary(&manifest_of(vec![
+            stop("a.service"),
+            stop("a.service"),
+            Action::ScriptStop {
+                name: "b".to_owned(),
+                script: "/etc/init.d/b".to_owned(),
+                openrc: false,
+            },
+            terminate,
+            Action::SystemdDisable {
+                unit: "c".to_owned(),
+                previous: "enabled".to_owned(),
+            },
+        ]));
+        assert_eq!(
+            summary,
+            Some(json!({
+                "found": true,
+                "stopped": ["a.service", "b", "process 42"],
+                "error": ""
+            }))
+        );
+    }
+
+    #[test]
+    fn takeover_summary_hides_the_error_detail() {
+        let summary = takeover_summary(&Err(TakeoverError::Manifest("/secret/path".to_owned())));
+        assert_eq!(
+            summary,
+            Some(json!({
+                "found": true,
+                "stopped": [],
+                "error": "takeover record unreadable"
+            }))
+        );
+    }
+
+    #[test]
+    fn takeover_summary_is_bounded() {
+        let many = (0..70).map(|n| stop(&format!("s{n:02}.service"))).collect();
+        let summary = takeover_summary(&manifest_of(many)).expect("summary");
+        let list = summary["stopped"].as_array().expect("list");
+        assert_eq!(list.len(), 64);
+        assert_eq!(list[0], "s00.service");
+
+        let long = "名".repeat(100);
+        let summary = takeover_summary(&manifest_of(vec![stop(&long)])).expect("summary");
+        let name = summary["stopped"][0].as_str().expect("name");
+        assert!(name.len() <= 256);
+        assert_eq!(name.len(), 255);
+        assert!(long.starts_with(name));
     }
 
     #[test]

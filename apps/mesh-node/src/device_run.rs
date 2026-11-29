@@ -68,6 +68,8 @@ const REPORT: &str = "/api/v5/mesh/device/report";
 const SUBNET_REQUEST: &str = "/api/v5/mesh/device/subnet-request";
 const REGION_CHANGE: &str = "/api/v5/mesh/device/region-change";
 const DIRECTORY: &str = "/api/v5/mesh/device/directory";
+/// The takeover record's directory under the state directory.
+const TAKEOVER_DIR: &str = "takeover";
 
 /// Reports on a change come at most this often.
 const CHANGE_INTERVAL: Duration = Duration::from_secs(10);
@@ -155,6 +157,9 @@ impl State {
     }
     fn lock(&self) -> PathBuf {
         self.dir.join("device.lock")
+    }
+    fn takeover_dir(&self) -> PathBuf {
+        self.dir.join(TAKEOVER_DIR)
     }
 
     /// Creates the directory when it is missing: mode 0700, or on Windows
@@ -854,6 +859,18 @@ pub fn report_shape(report: &Value) -> Value {
     shape
 }
 
+/// The `takeover` part of a report from the record under the state
+/// directory (a missing directory or file gives `None`). An unreadable
+/// record is logged once per process.
+fn takeover_report(host: &dyn Host, state: &State, logged: &mut bool) -> Option<Value> {
+    let manifest = crate::takeover::load_manifest(host, &state.takeover_dir());
+    if manifest.is_err() && !*logged {
+        *logged = true;
+        log("takeover_unreadable", json!({}));
+    }
+    device::takeover_summary(&manifest)
+}
+
 /// 0-5 seconds, so that devices do not ask at the same moment.
 fn jitter() -> Duration {
     let mut bytes = [0u8; 2];
@@ -977,6 +994,7 @@ async fn serve(
     let mut check = tokio::time::interval(CHANGE_INTERVAL);
     let features = device_features(file.regions);
     let features_query = features.join(",");
+    let mut takeover_logged = false;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(next_config) => {
@@ -1023,7 +1041,8 @@ async fn serve(
             }
             _ = tokio::time::sleep_until(next_report) => {
                 let status = serde_json::to_value(mesh.status()).unwrap_or(Value::Null);
-                let report = device::report_body(&status, &features, None);
+                let takeover = takeover_report(host, state, &mut takeover_logged);
+                let report = device::report_body(&status, &features, takeover.as_ref());
                 let body = serde_json::to_vec(&report).unwrap_or_default();
                 let answer = client.request("POST", REPORT, Some(&token), Some(&body)).await;
                 match classify(answer, 204, &mut report_backoff) {
@@ -1044,7 +1063,8 @@ async fn serve(
                 // A change goes out early, at most every 10 seconds, while
                 // Control answers.
                 let status = serde_json::to_value(mesh.status()).unwrap_or(Value::Null);
-                let shape = report_shape(&device::report_body(&status, &features, None));
+                let takeover = takeover_report(host, state, &mut takeover_logged);
+                let shape = report_shape(&device::report_body(&status, &features, takeover.as_ref()));
                 let quiet = last_report_at.is_none_or(|at| at.elapsed() >= CHANGE_INTERVAL);
                 if shape != last_shape && quiet && report_backoff.wait() == INTERVAL {
                     next_report = next_report.min(Instant::now());
