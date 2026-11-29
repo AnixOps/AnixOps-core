@@ -1063,11 +1063,12 @@ pub(crate) fn start_host(
     }
 }
 
-/// Linux: the node does not change the host's forwarding yet; it relies on
-/// the host's own setting (`net.ipv4.ip_forward`,
-/// `net.ipv6.conf.all.forwarding`), read once at start. An advertised
-/// subnet is carried when a LAN interface is on it and its address family
-/// is forwarded; the others are not advertised (requirement R10).
+/// Linux: routes the virtual subnets to the advertised subnets a LAN
+/// interface of this machine is on, through a router table under the
+/// host-wide lock (`forward_linux`), with IPv4 forwarding held on. IPv6
+/// subnets are routed only when the host forwards IPv6 itself
+/// (`ipv6_forwarding_off` otherwise). A node that cannot take the lock, or
+/// whose rules fail, advertises nothing (requirement R10).
 #[cfg(target_os = "linux")]
 pub(crate) fn start_host(
     settings: &MeshSettings,
@@ -1076,6 +1077,8 @@ pub(crate) fn start_host(
     _listen_ports: &[u16],
     report: &mut HostReport,
 ) -> HostSide {
+    use crate::forward_linux::{lock_held_alert, LinuxRouter, Refused};
+
     if !forwards(settings) {
         report.forwarding("not_needed", None);
         return HostSide::none();
@@ -1093,24 +1096,46 @@ pub(crate) fn start_host(
     for warning in host_routes::missing_interfaces(&lan, advertised) {
         report.warn("forwarding", &warning);
     }
-    let (ipv4, ipv6) = linux_switches();
-    let (carried, off) = linux_carried(carried(&lan), ipv4, ipv6);
-    for family in &off {
-        report.warn("forwarding", &format!("the host does not forward {family}"));
+    let wanted = carried(&lan);
+    if wanted.is_empty() {
+        report.forwarding(
+            "off",
+            Some("no interface of this machine is on the advertised subnets"),
+        );
+        return HostSide::none();
     }
-    if carried.is_empty() {
-        let detail = if lan.is_empty() {
-            "no interface of this machine is on the advertised subnets".to_owned()
-        } else {
-            format!("the host does not forward {}", off.join(" or "))
-        };
-        report.forwarding("off", Some(&detail));
-    } else {
-        report.forwarding("on", Some("the host's own forwarding setting"));
+    match LinuxRouter::start(interface, &settings.virtual_subnets(), &wanted) {
+        Ok((router, routed, alerts)) => {
+            for alert in alerts {
+                report.warn(alert.code, &alert.detail);
+            }
+            report.forwarding(if routed.is_empty() { "off" } else { "on" }, None);
+            HostSide {
+                forwarder: Some(Box::new(router)),
+                carried: routed,
+            }
+        }
+        Err(refused) => {
+            if matches!(refused, Refused::LockHeld) {
+                let alert = lock_held_alert();
+                report.warn(alert.code, &alert.detail);
+            }
+            report.forwarding("off", Some(&refused.to_string()));
+            HostSide::none()
+        }
     }
-    HostSide {
-        forwarder: None,
-        carried,
+}
+
+#[cfg(target_os = "linux")]
+impl HostForwarder for crate::forward_linux::LinuxRouter {
+    /// The router translates the virtual subnets only (routes into the
+    /// mesh from other nodes need a route back), so this changes nothing.
+    fn set_sources(&mut self, _sources: &[IpNet]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn shutdown(mut self: Box<Self>) -> Vec<String> {
+        crate::forward_linux::LinuxRouter::shutdown(&mut self)
     }
 }
 

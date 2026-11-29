@@ -136,11 +136,10 @@ def e06_subnet(lab):
     _, wg = lab.attach(g, "wan1", 1)
     lab.attach(b, "wan1", 2)
     host = lab.lan(g, h, LAN)
-    # Linux host forwarding is not switched on by the node yet: the node
-    # advertises a subnet only when the host forwards its family
-    # (mesh-module.md), so the testbed switches it on in the gateway's
-    # namespace. Everything else is the mesh's own doing.
-    g.sysctl("net.ipv4.ip_forward", 1)
+    # The gateway starts with forwarding off: the node switches IPv4
+    # forwarding on itself and routes the subnet through its own nftables
+    # table (mesh-module.md, Linux host changes).
+    g.sysctl("net.ipv4.ip_forward", 0)
     members = ["G", "B"]
     lab.node(g, "G", mesh_config(lab, "G", NETWORK, va(VA), members=members,
                                  advertise=[f"{LAN}.0/24"])).start()

@@ -17,6 +17,8 @@
 //! - [`status`]: `externalBridge` of the status API and its digests.
 //! - [`lock`]: the host-wide lock that keeps a second node program from
 //!   cleaning up the first one's tables.
+//! - [`router`]: the nftables table of a full node that advertises subnets
+//!   (requirement R10), under the same lock and cleanup.
 //!
 //! The section's type and checks live in `outbound-mesh` (re-exported here
 //! as [`config`]) so that the network config can carry it; the node
@@ -29,6 +31,7 @@ pub mod apply;
 pub use outbound_mesh::bridge as config;
 pub mod conntrack;
 pub mod lock;
+pub mod router;
 pub mod ruleset;
 pub mod status;
 
@@ -38,6 +41,7 @@ pub use apply::{
 };
 pub use config::{BridgeError, ExternalBridge, ExternalBridgeConfig};
 pub use lock::HostLock;
+pub use router::Router;
 pub use status::BridgeStatus;
 
 /// The capability name a kernel lists once the node program applies
