@@ -705,7 +705,10 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     // host groups the settings carry never change while it runs; the
     // sender only keeps the receiver open. The `dns` settings change with
     // `mesh_set_dns` ([`Instance::set_dns`]).
-    let (host_groups_tx, host_groups) = watch::channel(settings.host_groups.clone());
+    let (host_groups_tx, host_groups) = watch::channel(crate::config::HostGroupUpdate {
+        groups: settings.host_groups.clone(),
+        withheld: settings.withheld_groups.clone(),
+    });
     // Custom paths likewise come with the settings.
     let (paths_tx, paths) = watch::channel(Vec::new());
     let channels = {

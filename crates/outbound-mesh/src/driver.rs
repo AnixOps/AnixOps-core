@@ -22,7 +22,8 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::config::{
-    CustomPath, HostGroup, MeshSettings, PathTarget, PeerEndpoint, Role, SecurityMode, Transport,
+    CustomPath, HostGroupUpdate, MeshSettings, PathTarget, PeerEndpoint, Role, SecurityMode,
+    Transport,
 };
 use crate::dns::{DnsSettings, Names};
 use crate::link::{self, Admission, CloseReason, HandshakeBudget, Ticket};
@@ -302,10 +303,10 @@ pub struct Channels {
     /// current one at once (spec §17.2.8). The settings carry the value at
     /// start; a value not seen yet is applied at once.
     pub paths: watch::Receiver<Vec<CustomPath>>,
-    /// New `host_groups`, applied without a restart (spec §15.7). The
-    /// settings carry the value at start; a value not seen yet is applied
-    /// at once.
-    pub host_groups: watch::Receiver<Vec<HostGroup>>,
+    /// New `host_groups` and the ranges among them this machine cannot
+    /// carry, applied without a restart (spec §15.7). The settings carry
+    /// the value at start; a value not seen yet is applied at once.
+    pub host_groups: watch::Receiver<HostGroupUpdate>,
     /// Advertised subnets the user routes through the mesh although they
     /// overlap a network of this machine (`mesh_set_subnet_route`,
     /// spec §15.4); the value at start applies too.
@@ -466,8 +467,8 @@ pub async fn run(
             }
             _ = until(closing_at) => break,
             Ok(()) = host_groups.changed() => {
-                let groups = host_groups.borrow_and_update().clone();
-                node.set_host_groups(groups, Instant::now());
+                let update = host_groups.borrow_and_update().clone();
+                node.set_host_groups(update.groups, update.withheld, Instant::now());
                 publish(&snapshots, snapshot(&node, local_read));
             }
             Ok(()) = local_networks.changed() => {
@@ -1240,7 +1241,7 @@ async fn serve_udp(socket: UdpSocket, shared: Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ListenConfig, MeshConfig};
+    use crate::config::{HostGroup, ListenConfig, MeshConfig};
 
     fn settings(address: &str, role: &str) -> MeshSettings {
         let config = serde_json::json!({
@@ -1312,7 +1313,7 @@ mod tests {
         local: Option<Vec<IpNet>>,
     ) -> Running {
         let (_, paths) = watch::channel(Vec::new());
-        let (_, host_groups) = watch::channel(Vec::new());
+        let (_, host_groups) = watch::channel(HostGroupUpdate::default());
         start_with_routing(settings, listeners, local, paths, host_groups).await
     }
 
@@ -1321,7 +1322,7 @@ mod tests {
         listeners: Listeners,
         local: Option<Vec<IpNet>>,
         paths: watch::Receiver<Vec<CustomPath>>,
-        host_groups: watch::Receiver<Vec<HostGroup>>,
+        host_groups: watch::Receiver<HostGroupUpdate>,
     ) -> Running {
         let rng = SystemRandom::new();
         let static_key = KeyPair::generate(&rng).unwrap();
@@ -1573,7 +1574,7 @@ mod tests {
         let (_local, local_networks) = watch::channel(Some(Vec::new()));
         let (_keys, native_keys) = watch::channel(None);
         let (_dns, dns) = watch::channel(DnsSettings::default());
-        let (_groups, host_groups) = watch::channel(Vec::new());
+        let (_groups, host_groups) = watch::channel(HostGroupUpdate::default());
         let (_paths, paths) = watch::channel(Vec::new());
         let (_overrides, route_overrides) = watch::channel(Vec::new());
         let (_foreign, foreign_routes) = watch::channel(Vec::new());
@@ -1634,7 +1635,7 @@ mod tests {
         let (_local, local_networks) = watch::channel(Some(Vec::new()));
         let (_keys, native_keys) = watch::channel(None);
         let (dns_tx, dns) = watch::channel(node.dns.clone());
-        let (_groups, host_groups) = watch::channel(Vec::new());
+        let (_groups, host_groups) = watch::channel(HostGroupUpdate::default());
         let (_paths, paths) = watch::channel(Vec::new());
         let (_overrides, route_overrides) = watch::channel(Vec::new());
         let (_foreign, foreign_routes) = watch::channel(Vec::new());
@@ -1705,7 +1706,7 @@ mod tests {
         let (_local, local_networks) = watch::channel(Some(Vec::new()));
         let (keys_tx, native_keys) = watch::channel(node.native_keys.clone());
         let (_dns, dns) = watch::channel(node.dns.clone());
-        let (_groups, host_groups) = watch::channel(Vec::new());
+        let (_groups, host_groups) = watch::channel(HostGroupUpdate::default());
         let (_paths, paths) = watch::channel(Vec::new());
         let (_overrides, route_overrides) = watch::channel(Vec::new());
         let (_foreign, foreign_routes) = watch::channel(Vec::new());
@@ -1758,15 +1759,21 @@ mod tests {
         };
         let cidr = IpNet::parse("192.168.10.0/24").unwrap();
         let (paths_tx, paths) = watch::channel(node.paths.clone());
-        let (groups_tx, host_groups) = watch::channel(node.host_groups.clone());
+        let (groups_tx, host_groups) = watch::channel(HostGroupUpdate {
+            groups: node.host_groups.clone(),
+            withheld: Vec::new(),
+        });
         // Both receivers exist, but the driver has yet to start.
         paths_tx.send(vec![path.clone()]).unwrap();
         groups_tx
-            .send(vec![HostGroup {
-                cidr,
-                gateway: "test-gateway".into(),
-                backup_gateway: None,
-            }])
+            .send(HostGroupUpdate {
+                groups: vec![HostGroup {
+                    cidr,
+                    gateway: "test-gateway".into(),
+                    backup_gateway: None,
+                }],
+                withheld: Vec::new(),
+            })
             .unwrap();
 
         let running =
@@ -1869,7 +1876,7 @@ mod tests {
         let (_keep_networks, local_networks) = watch::channel(Some(Vec::new()));
         let (_keep_keys, native_keys) = watch::channel(None);
         let (_keep_dns, dns) = watch::channel(DnsSettings::default());
-        let (_keep_groups, host_groups) = watch::channel(Vec::new());
+        let (_keep_groups, host_groups) = watch::channel(HostGroupUpdate::default());
         let (_keep_paths, paths) = watch::channel(Vec::new());
         let (_keep_overrides, route_overrides) = watch::channel(Vec::new());
         let (_keep_routes, foreign_routes) = watch::channel(Vec::new());

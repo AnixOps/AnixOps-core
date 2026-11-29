@@ -6,6 +6,9 @@
 
 ### Mesh
 
+- 边界节点不再把落在本网络某组地址段内（含相等）的其他区域汇总网段通告进本区，组变化时立即重算；本机承载网段变化（如热更新增组）后汇总网段按剩余名额重新裁剪，字段 5 合计不超过 256 条（本机设置的通告在前）。受管网络停机改为先撤回通告、等节点停止后再拆除外部网络桥接规则，撤回等待期间桥接路由不再被黑洞（规范 §15.7 第 6 条）。
+- 宿主组的组地址段不再能被拆开（需求 R25）：其他节点通告的、落在某组地址段内且前缀更长的网段（如组内单台虚拟机的 /32）记为冲突，列入 `overlaps`，不选路、不装系统路由，也不用于入站来源检查，以免任意成员截走或冒用组内单台虚拟机的流量。规范 §15.7 第 5、6 条改为与实现一致：备用网关只在网关不在线时通告；虚拟机发出的包须经当前通告者转出，部署层须让虚拟机的下一跳随通告切换。
+- 宿主组网关只通告本机承载的组地址段（需求 R10、R21），独立节点（`anixops-mesh run`）与受管网络（`anixcore`）相同：组地址段找不到承载它的本机接口、或该地址族不转发时，本节点不再充当该组的网关或备用网关（不通告、不代为通告、不接收该段流量），并告警 `advertise_withdrawn`（受管网络写在标准错误），由另一台网关接管。主机的转发设置在网络启动和组变化时读取，内核不修改它。此前 Linux 网关在 `ip_forward=0` 时仍通告组地址段，流量被丢弃，并压住备用网关。
 - 无 Agent 设备支持地区申请与撤回：打开地区测量（`enroll --regions`）时额外列出 `mesh_region_request_state`；配置中的网络可带 `region_request`（按内核校验，未打开时仍为多余字段使整份无效），保存在 `config.json` 但不交给内核网络配置；当前地区所在网络有待处理申请时地区对象的 `request_pending` 置位，不再给出迁区建议。新增子命令 `region-request --region CODE [--reason TEXT]` 与 `--withdraw`（`POST`/`DELETE /api/v5/mesh/device/region-change`），未打开地区测量时退出码 2（`regions_off`），其余退出码与 `subnet-request` 一致，面板拒绝（400、404、409、413）为 10。设备拒绝带 `responder` 的 `region`（整份配置不应用）；接入时除 401、409 外的目录问题（含 60 秒测量超时）记录 `directory_unavailable` 后不带时延继续，开始测量前输出 `measuring_regions`；接入应答中不合规的 `region` 丢弃并记录 `region_rejected`；关闭地区测量后遗留的 `region` 与 `region_request` 被忽略（`region_ignored`）。
 - 无 Agent 设备（Linux）：程序新建的状态目录在 `anixops-mesh` 组存在时为 0710、属组 `anixops-mesh`，组员可以使用 `device-status`（此前目录为 0700，只有 root 能穿过目录访问 0660 的 `status.sock`）；目录中的文件仍为 0600，组员不能列出目录。组不存在时仍为 0700，已存在的目录不改动。属组与权限经以 `O_NOFOLLOW` 打开的目录描述符修改。
 - 无 Agent 设备的上报带接管摘要：状态目录下 `takeover/takeover.json` 有未撤销的步骤时，`POST /api/v5/mesh/device/report` 另带 `takeover: {"found","stopped","error"}`，`stopped` 为停止的服务、启动项与进程名（去重排序，至多 64 项，每项至多 256 字节）；记录无法读取时只带固定文本 `takeover record unreadable`，不含路径与错误详情；没有记录或已全部回滚时不带。记录出现或变化也算上报内容的变化，随之提前上报。
