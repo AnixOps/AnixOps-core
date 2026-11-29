@@ -601,8 +601,9 @@ pub(crate) enum Recovery {
 /// Puts back what an earlier run left, once per process and before any
 /// host change: a second recovery would undo the changes of the networks
 /// already running (Windows refuses it). Only a recovery that went through
-/// is kept; a refused one (another process held the host lock) is tried
-/// again on the next call, since nothing was taken. Callers are one at a
+/// is kept; one that was refused (another process held the host lock) or
+/// failed is tried again on the next call: no host change was made after
+/// it, so no guard is held. Callers are one at a
 /// time (`run`, or the managed networks under their apply lock).
 pub(crate) fn recover_host_once(report: &mut HostReport) -> Recovery {
     static RECOVERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
