@@ -60,12 +60,16 @@ impl std::fmt::Display for Refused {
 impl LinuxRouter {
     /// Takes the lock, removes what earlier runs left, and routes
     /// `sources` (the virtual subnets) to `subnets` (those a LAN interface
-    /// of this machine is on) through `interface`. Returns the router, the
-    /// subnets to advertise and its alerts.
+    /// of this machine is on) through `interface`. `untranslated` are the
+    /// ranges among `subnets` that are forwarded without address
+    /// translation (host group ranges, spec §15.7 rule 3); the rest are
+    /// masqueraded. Returns the router, the subnets to advertise and its
+    /// alerts.
     pub fn start(
         interface: &str,
         sources: &[IpNet],
         subnets: &[IpNet],
+        untranslated: &[IpNet],
     ) -> Result<(Self, Vec<IpNet>, Vec<BridgeAlert>), Refused> {
         let lock = match mesh_bridge::lock::acquire_waiting(LOCK_PATH) {
             Ok(lock) => lock,
@@ -74,7 +78,7 @@ impl LinuxRouter {
             }
             Err(error) => return Err(Refused::Failed(error)),
         };
-        Self::start_with(lock, interface, sources, subnets)
+        Self::start_with(lock, interface, sources, subnets, untranslated)
     }
 
     /// [`LinuxRouter::start`] for a process that holds the lock already
@@ -85,6 +89,7 @@ impl LinuxRouter {
         interface: &str,
         sources: &[IpNet],
         subnets: &[IpNet],
+        untranslated: &[IpNet],
     ) -> Result<(Self, Vec<IpNet>, Vec<BridgeAlert>), Refused> {
         let host: Arc<dyn Host> = Arc::new(SystemHost);
         let failed = |context: &str, error: io::Error| {
@@ -116,7 +121,7 @@ impl LinuxRouter {
                 error.to_string(),
             ))
         })?;
-        match router.apply(sources, subnets) {
+        match router.apply(sources, subnets, untranslated) {
             Ok(routed) => {
                 let alerts = router.alerts();
                 this.router = Some(router);

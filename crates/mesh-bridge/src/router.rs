@@ -11,7 +11,11 @@
 //!   traffic this table does not name is left to the host's own rules.
 //! - `postrouting`: the same traffic leaves with the address of the
 //!   interface it goes out on (masquerade), so hosts on the advertised
-//!   subnets need no route back to the virtual subnet.
+//!   subnets need no route back to the virtual subnet. Subnets given as
+//!   untranslated (the ranges of host groups, spec §15.7 rule 3) are in
+//!   the forwarded sets (`routes_*`) but not in the translated ones
+//!   (`nat_*`): they are forwarded with the mesh addresses unchanged, so
+//!   the tracked connections towards them carry no translation.
 //!
 //! No other table or chain is touched; deleting the table removes
 //! everything. Tables are told apart from the bridge's by their prefix
@@ -72,12 +76,19 @@ pub fn is_router_table(name: &str) -> bool {
 }
 
 /// The script that installs or replaces the table of `mesh_interface`
-/// (checked by [`valid_interface`]): `sources` towards `subnets` and back.
-pub fn render(mesh_interface: &str, sources: &[IpNet], subnets: &[IpNet]) -> String {
+/// (checked by [`valid_interface`]): `sources` towards `subnets` and back,
+/// translated towards `translated` (a subset of `subnets`) only.
+pub fn render(
+    mesh_interface: &str,
+    sources: &[IpNet],
+    subnets: &[IpNet],
+    translated: &[IpNet],
+) -> String {
     let table = table_name(mesh_interface);
     let mesh = mesh_interface;
     let (allow_v4, allow_v6) = split(sources);
     let (routes_v4, routes_v6) = split(subnets);
+    let (nat_v4, nat_v6) = split(translated);
     // Creating the table first makes the delete succeed when it does not
     // exist yet; all three statements are one transaction. The set names
     // are the bridge's, so `table_lists` reads both kinds.
@@ -86,6 +97,8 @@ pub fn render(mesh_interface: &str, sources: &[IpNet], subnets: &[IpNet]) -> Str
     set(&mut out, "allow_v6", false, true, &allow_v6);
     set(&mut out, "routes_v4", true, true, &routes_v4);
     set(&mut out, "routes_v6", false, true, &routes_v6);
+    set(&mut out, "nat_v4", true, true, &nat_v4);
+    set(&mut out, "nat_v6", false, true, &nat_v6);
     let _ = write!(
         out,
         "\tchain forward {{\n\
@@ -100,8 +113,8 @@ pub fn render(mesh_interface: &str, sources: &[IpNet], subnets: &[IpNet]) -> Str
         out,
         "\tchain postrouting {{\n\
          \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
-         \t\tiifname \"{mesh}\" ip saddr @allow_v4 ip daddr @routes_v4 masquerade\n\
-         \t\tiifname \"{mesh}\" ip6 saddr @allow_v6 ip6 daddr @routes_v6 masquerade\n\
+         \t\tiifname \"{mesh}\" ip saddr @allow_v4 ip daddr @nat_v4 masquerade\n\
+         \t\tiifname \"{mesh}\" ip6 saddr @allow_v6 ip6 daddr @nat_v6 masquerade\n\
          \t}}\n"
     );
     out.push_str("}\n");
@@ -124,7 +137,9 @@ pub struct Router {
     guard: Option<ForwardingGuard>,
     /// IPv6 subnets left out because the host does not forward IPv6.
     ipv6_left_out: Vec<IpNet>,
-    /// (sources, subnets) of the rules now installed.
+    /// (sources, translated subnets) of the rules now installed: the
+    /// tracked connections that carry a translation are the ones towards
+    /// the translated subnets.
     rules: Option<(Vec<IpNet>, Vec<IpNet>)>,
     /// Tracked connections still to delete, from narrowed or removed rules
     /// whose deletion failed; retried on every change.
@@ -155,11 +170,18 @@ impl Router {
 
     /// Routes `sources` (the network's virtual subnets) to `subnets` (the
     /// subnets this machine carries), installing or replacing the table in
-    /// one transaction. Returns the subnets now routed, which are the ones
+    /// one transaction. `untranslated` names the carried subnets that are
+    /// forwarded without address translation (host group ranges); the
+    /// others are masqueraded. Returns the subnets now routed, which are the ones
     /// to advertise: IPv6 ones only when the host forwards IPv6. On failure
     /// the previous rules and forwarding stay, and nothing new should be
     /// advertised.
-    pub fn apply(&mut self, sources: &[IpNet], subnets: &[IpNet]) -> io::Result<Vec<IpNet>> {
+    pub fn apply(
+        &mut self,
+        sources: &[IpNet],
+        subnets: &[IpNet],
+        untranslated: &[IpNet],
+    ) -> io::Result<Vec<IpNet>> {
         let ipv6 = subnets.iter().any(|net| !net.is_ipv4()) && self.forwarding.ipv6_on();
         let (routed, left_out): (Vec<IpNet>, Vec<IpNet>) = subnets
             .iter()
@@ -182,7 +204,12 @@ impl Router {
                 .and_then(|json| table_lists(&json).ok());
             self.installed |= self.rules.is_some();
         }
-        let script = render(&self.mesh_interface, sources, &routed);
+        let translated: Vec<IpNet> = routed
+            .iter()
+            .copied()
+            .filter(|net| !untranslated.contains(net))
+            .collect();
+        let script = render(&self.mesh_interface, sources, &routed, &translated);
         if let Err(error) = self.host.nft(&["-f", "-"], Some(&script)) {
             // `new_guard` drops here, so forwarding goes back if this
             // attempt turned it on.
@@ -202,10 +229,10 @@ impl Router {
             self.pending.extend(conntrack::narrowed(
                 &old_sources,
                 &old_subnets,
-                Some((sources, &routed)),
+                Some((sources, &translated)),
             ));
         }
-        self.rules = Some((sources.to_vec(), routed.clone()));
+        self.rules = Some((sources.to_vec(), translated));
         self.flush_pending()?;
         Ok(routed)
     }
@@ -308,12 +335,14 @@ mod tests {
             "anixmesh0",
             &[net("10.144.0.0/24")],
             &[net("192.168.10.0/24"), net("fd10::/64")],
+            &[net("192.168.10.0/24"), net("fd10::/64")],
         );
         assert!(script.contains("elements = { 10.144.0.0/24 }"));
         assert!(script.contains("elements = { 192.168.10.0/24 }"));
         assert!(script.contains("elements = { fd10::/64 }"));
-        assert!(script
-            .contains("iifname \"anixmesh0\" ip saddr @allow_v4 ip daddr @routes_v4 masquerade"));
+        assert!(
+            script.contains("iifname \"anixmesh0\" ip saddr @allow_v4 ip daddr @nat_v4 masquerade")
+        );
         assert!(script.contains(
             "oifname \"anixmesh0\" ip saddr @routes_v4 ip daddr @allow_v4 ct state established,related accept"
         ));
@@ -324,6 +353,64 @@ mod tests {
         }
     }
 
+    /// Spec §15.7 rule 3: a host group range is forwarded, never
+    /// masqueraded.
+    #[test]
+    fn an_untranslated_range_is_forwarded_but_not_masqueraded() {
+        let plain = net("192.168.10.0/24");
+        let group = net("192.168.50.0/24");
+        let script = render(
+            "anixmesh0",
+            &[net("10.144.0.0/24")],
+            &[plain, group],
+            &[plain],
+        );
+        let set_of = |name: &str| {
+            let start = script.find(&format!("set {name} ")).unwrap();
+            script[start..].split('}').next().unwrap().to_owned()
+        };
+        assert!(set_of("routes_v4").contains("192.168.10.0/24"));
+        assert!(set_of("routes_v4").contains("192.168.50.0/24"));
+        assert!(set_of("nat_v4").contains("192.168.10.0/24"));
+        assert!(!set_of("nat_v4").contains("192.168.50.0/24"));
+        // Forwarded through `routes`, translated through `nat` only.
+        assert!(script.contains("ip saddr @allow_v4 ip daddr @routes_v4 accept"));
+        assert!(!script.contains("daddr @routes_v4 masquerade"));
+        assert!(!script.contains("daddr @routes_v6 masquerade"));
+    }
+
+    #[test]
+    fn a_range_that_stops_being_untranslated_loses_nothing_it_never_had() {
+        let host = FakeHost::with_forwarding("0", "0");
+        let mut router = router(&host);
+        let sources = [net("10.144.0.0/24")];
+        let group = net("192.168.50.0/24");
+        let routed = router
+            .apply(&sources, &[net("192.168.10.0/24"), group], &[group])
+            .unwrap();
+        assert_eq!(routed.len(), 2);
+        let plain_flow = test_flow(
+            "10.144.0.5".parse().unwrap(),
+            "192.168.10.9".parse().unwrap(),
+        );
+        host.flows.lock().unwrap().push(plain_flow.clone());
+        // Making the range plain adds it to the translated set; nothing
+        // is deleted. Making it a group range again deletes the
+        // translated entries towards it.
+        router
+            .apply(&sources, &[net("192.168.10.0/24"), group], &[])
+            .unwrap();
+        let translated = test_flow(
+            "10.144.0.5".parse().unwrap(),
+            "192.168.50.9".parse().unwrap(),
+        );
+        host.flows.lock().unwrap().push(translated);
+        router
+            .apply(&sources, &[net("192.168.10.0/24"), group], &[group])
+            .unwrap();
+        assert_eq!(*host.flows.lock().unwrap(), vec![plain_flow]);
+    }
+
     #[test]
     fn ipv4_forwarding_is_held_and_ipv6_subnets_wait_for_the_host() {
         let host = FakeHost::with_forwarding("0", "0");
@@ -332,6 +419,7 @@ mod tests {
             .apply(
                 &[net("10.144.0.0/24")],
                 &[net("192.168.10.0/24"), net("fd10::/64")],
+                &[],
             )
             .unwrap();
         assert_eq!(routed, vec![net("192.168.10.0/24")]);
@@ -353,6 +441,7 @@ mod tests {
             .apply(
                 &[net("10.144.0.0/24")],
                 &[net("192.168.10.0/24"), net("fd10::/64")],
+                &[],
             )
             .unwrap();
         assert_eq!(routed.len(), 2);
@@ -368,7 +457,7 @@ mod tests {
         let host = FakeHost::with_forwarding("1", "0");
         let mut router = router(&host);
         router
-            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")])
+            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")], &[])
             .unwrap();
         drop(router);
         assert_eq!(host.sysctl.lock().unwrap()[IPV4_FORWARD], "1");
@@ -380,7 +469,7 @@ mod tests {
         let mut router = router(&host);
         *host.fail_nft.lock().unwrap() = true;
         assert!(router
-            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")])
+            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")], &[])
             .is_err());
         assert_eq!(host.v4(), "0");
         assert!(router.alerts().is_empty());
@@ -392,7 +481,11 @@ mod tests {
         let mut router = router(&host);
         let sources = [net("10.144.0.0/24")];
         router
-            .apply(&sources, &[net("192.168.10.0/24"), net("192.168.20.0/24")])
+            .apply(
+                &sources,
+                &[net("192.168.10.0/24"), net("192.168.20.0/24")],
+                &[],
+            )
             .unwrap();
         let kept = test_flow(
             "10.144.0.5".parse().unwrap(),
@@ -403,7 +496,9 @@ mod tests {
             "192.168.20.9".parse().unwrap(),
         );
         host.flows.lock().unwrap().extend([kept.clone(), gone]);
-        router.apply(&sources, &[net("192.168.10.0/24")]).unwrap();
+        router
+            .apply(&sources, &[net("192.168.10.0/24")], &[])
+            .unwrap();
         assert_eq!(*host.flows.lock().unwrap(), vec![kept]);
         router.remove().unwrap();
         assert!(host.flows.lock().unwrap().is_empty());
@@ -414,7 +509,7 @@ mod tests {
         let host = FakeHost::with_forwarding("0", "0");
         let mut router = router(&host);
         router
-            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")])
+            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")], &[])
             .unwrap();
         assert!(router.pending().is_empty());
         host.flows.lock().unwrap().push(test_flow(
@@ -443,7 +538,7 @@ mod tests {
         let host = FakeHost::with_forwarding("0", "0");
         let mut router = router(&host);
         router
-            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")])
+            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")], &[])
             .unwrap();
         // As a crash would leave it: the table stays, nobody removes it.
         std::mem::forget(router);

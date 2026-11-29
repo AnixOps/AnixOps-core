@@ -815,7 +815,7 @@ pub(crate) const WINDOWS_GROUPS_WITHHELD: &str = "Windows cannot carry host grou
 
 /// The ranges of the host groups this node is a gateway or standby gateway
 /// of.
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 pub(crate) fn group_ranges(settings: &MeshSettings) -> Vec<IpNet> {
     settings
         .gateway_groups()
@@ -1247,7 +1247,10 @@ pub(crate) fn start_host(
         );
         return HostSide::none();
     }
-    match LinuxRouter::start(interface, &settings.virtual_subnets(), &wanted) {
+    // The host group ranges are forwarded but not masqueraded (§15.7
+    // rule 3); the router's table names them apart from the plain subnets.
+    let groups = group_ranges(settings);
+    match LinuxRouter::start(interface, &settings.virtual_subnets(), &wanted, &groups) {
         Ok((router, routed, alerts)) => {
             for alert in alerts {
                 report.warn(alert.code, &alert.detail);
@@ -1271,8 +1274,8 @@ pub(crate) fn start_host(
 
 #[cfg(target_os = "linux")]
 impl HostForwarder for crate::forward_linux::LinuxRouter {
-    /// The router translates the virtual subnets only (routes into the
-    /// mesh from other nodes need a route back), so this changes nothing.
+    /// The router names the virtual subnets only (routes into the mesh
+    /// from other nodes need a route back), so this changes nothing.
     fn set_sources(&mut self, _sources: &[IpNet]) -> io::Result<()> {
         Ok(())
     }
