@@ -600,10 +600,18 @@ impl Registry {
             Some(network) => {
                 network.saved |= saved;
                 // A network stopped for its device ID starts again once a
-                // profile or `mesh_save_network` adopts it as it is.
-                if same_settings(&network.settings, &settings)
+                // profile or `mesh_save_network` adopts it as it is. The
+                // `external_routes` labels only name subnets in the
+                // snapshot, which reads them from here: a change of them
+                // alone does not build the network again.
+                let mut labelled = network.settings.clone();
+                labelled
+                    .external_routes
+                    .clone_from(&settings.external_routes);
+                if same_settings(&labelled, &settings)
                     && network.failure != Some(Failure::InstanceIdChanged)
                 {
+                    network.settings = labelled;
                     return;
                 }
                 // The old instance gives way once the new one has joined
@@ -1313,6 +1321,35 @@ mod tests {
         registry.commit(vec![office.clone()]);
         assert!(Arc::ptr_eq(&first, &found(&registry, &office)));
         assert!(!first.is_retired());
+    }
+
+    #[test]
+    fn new_external_route_labels_keep_the_running_network() {
+        let (_runtime, registry) = registry();
+        let office = settings("office", "10.146.1.2/24", "legacy");
+        registry.commit(vec![office.clone()]);
+        let first = found(&registry, &office);
+        let mut labelled = office.clone();
+        labelled.external_routes = vec![crate::config::ExternalRoute {
+            cidr: IpNet::parse("100.100.0.0/16").unwrap(),
+            bridge: "bridge-1".into(),
+            name: Some("外部网络".into()),
+        }];
+        registry.commit(vec![labelled.clone()]);
+        // The same instance serves the new labels, and the snapshot reads
+        // them from the network's settings.
+        assert!(Arc::ptr_eq(&first, &found(&registry, &labelled)));
+        assert!(!first.is_retired());
+        assert_eq!(
+            state(&registry, "office").settings.external_routes,
+            labelled.external_routes
+        );
+        // Any other change still builds the network again.
+        let mut moved = labelled.clone();
+        moved.mtu -= 1;
+        registry.commit(vec![moved.clone()]);
+        assert!(first.is_retired());
+        assert!(!Arc::ptr_eq(&first, &found(&registry, &moved)));
     }
 
     #[test]

@@ -177,6 +177,9 @@ const methods = {
 				enabled: conf.enabled,
 				control: conf.control,
 				enrolled: token_present(STATE_DIR),
+				// Set by the firewall watcher after repeated failed syncs:
+				// mesh forwarding and listening ports are closed.
+				firewall_failed: stat('/var/run/anixops-mesh/firewall-failed') != null,
 				requested: conf.advertise,
 				supported: {
 					device: index(commands, 'device') >= 0,
