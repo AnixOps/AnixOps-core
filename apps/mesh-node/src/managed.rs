@@ -404,6 +404,12 @@ struct Running {
     /// (macOS, Windows); `None` on Linux, where the host is looked at again
     /// whenever the groups change ([`withheld_groups`]).
     host_carried: Option<Vec<IpNet>>,
+    /// The group ranges the driver has as withheld now.
+    withheld: Vec<IpNet>,
+    /// Those of them the host side listed in `host_alerts` at start.
+    withheld_listed: Vec<IpNet>,
+    /// The alert for the other withheld ranges ([`update_groups`]).
+    group_alert: Option<Alert>,
 }
 
 impl ManagedMesh {
@@ -874,12 +880,7 @@ impl Inner {
                     // The bridge may have switched forwarding on: the
                     // group ranges withheld at launch are looked at again.
                     if !settings.gateway_groups().is_empty() {
-                        let withheld =
-                            withheld_groups(&settings, &running.interface, &running.host_carried);
-                        let _ = running.host_groups.send(HostGroupUpdate {
-                            groups: settings.host_groups.clone(),
-                            withheld,
-                        });
+                        update_groups(&mut running, &settings, false);
                     }
                 }
                 taken.push(running.interface.clone());
@@ -1154,12 +1155,7 @@ fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
                     let _ = running.paths.send(settings.paths.clone());
                 }
                 if instance.settings.host_groups != settings.host_groups {
-                    let withheld =
-                        withheld_groups(settings, &running.interface, &running.host_carried);
-                    let _ = running.host_groups.send(HostGroupUpdate {
-                        groups: settings.host_groups.clone(),
-                        withheld,
-                    });
+                    update_groups(running, settings, true);
                 }
                 true
             } else if same_but_bridge_allow(&instance.settings, settings) {
@@ -1349,6 +1345,14 @@ async fn launch(
     // What the host side left of the advertised subnets and group ranges,
     // for the group changes to come; Linux looks at the host each time.
     let host_carried = host_carried(&served);
+    let withheld = served.withheld_groups.clone();
+    // macOS and Windows list them in the host side's alert already.
+    let withheld_listed = if host_carried.is_some() {
+        withheld.clone()
+    } else {
+        Vec::new()
+    };
+    let group_alert = group_alert(&withheld, &withheld_listed);
     let (stop, stopped) = oneshot::channel::<()>();
     let (native_keys, keys) = watch::channel(settings.native_keys.clone());
     let (dns, dns_settings) = watch::channel(settings.dns.clone());
@@ -1438,6 +1442,9 @@ async fn launch(
         host_alerts,
         host: held,
         host_carried,
+        withheld,
+        withheld_listed,
+        group_alert,
     })
 }
 
@@ -1521,28 +1528,64 @@ async fn host_side(
 ) -> (HostGuard, Vec<Alert>, MeshSettings) {
     let mut served = settings.clone();
     served.withheld_groups = withheld_groups(settings, interface, &None);
-    let alerts = withheld_alert(&served.withheld_groups)
-        .into_iter()
-        .collect();
-    (None, alerts, served)
+    log_withheld(&served.network_name, &served.withheld_groups);
+    // The alert is the network's own (`Running::group_alert`): it follows
+    // the group changes.
+    (None, Vec::new(), served)
 }
 
-/// The alert for group ranges this node is a gateway of but does not
-/// carry (Linux; macOS and Windows list them in [`withdrawn_alert`]).
-#[cfg(target_os = "linux")]
-fn withheld_alert(withheld: &[IpNet]) -> Option<Alert> {
-    if withheld.is_empty() {
+/// The alert for the group ranges this node is a gateway of but does not
+/// carry, less those the host side already listed at start (`listed`,
+/// macOS and Windows, in [`withdrawn_alert`]).
+fn group_alert(withheld: &[IpNet], listed: &[IpNet]) -> Option<Alert> {
+    let new: Vec<IpNet> = withheld
+        .iter()
+        .filter(|cidr| !listed.contains(cidr))
+        .copied()
+        .collect();
+    if new.is_empty() {
         return None;
     }
+    let why = if cfg!(target_os = "linux") {
+        "this machine does not carry them (no interface on the range, or the host does not forward)"
+    } else {
+        "forwarding was set up without them when the network started; they are carried once it starts again"
+    };
     Some(Alert {
         code: AlertCode::AdvertiseWithdrawn,
         address: None,
         peer: String::new(),
-        detail: format!(
-            "{}: this machine does not carry them (no interface on the range, or the host does not forward)",
-            serve::join_subnets(withheld)
-        ),
+        detail: format!("{}: {why}", serve::join_subnets(&new)),
     })
+}
+
+/// Hands the instance's host groups to the running driver with the ranges
+/// this machine does not carry now, and updates the alert. `force`: also
+/// when the withheld ranges did not change (the groups did).
+fn update_groups(running: &mut Running, settings: &MeshSettings, force: bool) {
+    let withheld = withheld_groups(settings, &running.interface, &running.host_carried);
+    if !force && withheld == running.withheld {
+        return;
+    }
+    if withheld != running.withheld {
+        log_withheld(&settings.network_name, &withheld);
+    }
+    running.group_alert = group_alert(&withheld, &running.withheld_listed);
+    running.withheld.clone_from(&withheld);
+    let _ = running.host_groups.send(HostGroupUpdate {
+        groups: settings.host_groups.clone(),
+        withheld,
+    });
+}
+
+/// Logs the withheld group ranges, if any, on the standard error.
+fn log_withheld(network: &str, withheld: &[IpNet]) {
+    if !withheld.is_empty() {
+        eprintln!(
+            "mesh: {network}: advertise_withdrawn: not a gateway for {}, this machine does not carry them",
+            serve::join_subnets(withheld)
+        );
+    }
 }
 
 /// What the host side set up forwarding for: `None` on Linux, where
@@ -1675,7 +1718,6 @@ fn withdrawn_alert(withdrawn: &[IpNet], report: &serve::HostReport) -> Option<Al
 /// The host group ranges this node is a gateway of but the machine does not
 /// carry (requirement R10, spec §15.7, [`serve::uncarried_groups`]): the
 /// node acts as no gateway for them, so that the other gateway takes over.
-/// Reported on the standard error, like the other host-side problems.
 fn withheld_groups(
     settings: &MeshSettings,
     interface: &str,
@@ -1692,14 +1734,6 @@ fn withheld_groups(
             .collect(),
         None => serve::uncarried_groups(settings, interface),
     };
-    if !withheld.is_empty() {
-        let list: Vec<String> = withheld.iter().map(IpNet::to_string).collect();
-        eprintln!(
-            "mesh: {}: advertise_withdrawn: not a gateway for {}, this machine does not carry them (no interface on the range, or the host does not forward)",
-            settings.network_name,
-            list.join(", ")
-        );
-    }
     withheld
 }
 
@@ -1767,6 +1801,7 @@ fn network_status(instance: &Instance) -> ManagedNetworkStatus {
                     running.started.elapsed(),
                 );
                 status.alerts.extend(running.host_alerts.iter().cloned());
+                status.alerts.extend(running.group_alert.iter().cloned());
             }
             // The rules stay until the network is stopped or replaced.
             bridge_status(&mut status, running.bridge.as_ref());
@@ -2455,6 +2490,9 @@ mod tests {
                 host_alerts: Vec::new(),
                 host: Arc::new(HostHold::new("office", None)),
                 host_carried: None,
+                withheld: Vec::new(),
+                withheld_listed: Vec::new(),
+                group_alert: None,
             })),
         });
         mesh.set_subnet_route("mesh-cn".into(), net("192.168.10.0/24"), SubnetRoute::Mesh)

@@ -761,8 +761,8 @@ pub(crate) fn uncarried_groups(settings: &MeshSettings, interface: &str) -> Vec<
     )
 }
 
-/// Other systems: a managed network does not check (only Linux runs
-/// managed networks; see `docs/manual-intervention.md` for gateways).
+/// Other systems: not used at run time; their managed networks judge by
+/// what the host side set up at start (`managed::withheld_groups`).
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn uncarried_groups(_settings: &MeshSettings, _interface: &str) -> Vec<IpNet> {
     Vec::new()
