@@ -143,10 +143,15 @@ impl RegionRuntime {
                 || measured.history.version == 0
             {
                 let text = std::fs::read_to_string(self.dir.join(HISTORY_FILE)).unwrap_or_default();
-                measured.history = History::load(&text, section.current.as_deref());
+                measured.history = History::load(&text, section.current.as_deref(), unix_now());
                 measured.last = None;
                 measured.measured_at = measured.history.rounds.last().map(|r| r.at);
-                save_history(&self.dir, &measured.history);
+                // Without a region (no object, `null`, the node shutting
+                // down) the file stays: only a new region drops its rounds
+                // (D.6 items 2 and 6).
+                if section.current.is_some() {
+                    save_history(&self.dir, &measured.history);
+                }
             }
         }
         match section.directory {
@@ -182,7 +187,7 @@ impl RegionRuntime {
                             let mut m = lock(&self.measured);
                             let wait =
                                 first_delay(&m.history, input.current.as_deref(), unix_now());
-                            m.next_at = Some(unix_now() + wait);
+                            m.next_at = Some(unix_now().saturating_add(wait));
                             wait
                         };
                         let (sender, receiver) = watch::channel(input);
@@ -319,9 +324,10 @@ fn first_delay(history: &History, current: Option<&str>, now: u64) -> u64 {
         + round::jitter(Duration::from_secs(FIRST_ROUND_MAX_S - FIRST_ROUND_MIN_S)).as_secs();
     match history.rounds.last() {
         Some(last) => {
-            let due = last.at
-                + ROUND_INTERVAL_S
-                + round::jitter(Duration::from_secs(ROUND_JITTER_S)).as_secs();
+            let due = last
+                .at
+                .saturating_add(ROUND_INTERVAL_S)
+                .saturating_add(round::jitter(Duration::from_secs(ROUND_JITTER_S)).as_secs());
             due.saturating_sub(now).max(early)
         }
         None => early,
@@ -337,7 +343,7 @@ async fn measure_loop(
     let mut current = input.borrow().current.clone();
     let mut wait = first_wait;
     loop {
-        lock(&measured).next_at = Some(unix_now() + wait);
+        lock(&measured).next_at = Some(unix_now().saturating_add(wait));
         // A node without a region waits for a region: when one arrives the
         // schedule starts over (the history is new then).
         let woke = tokio::select! {
@@ -671,8 +677,56 @@ mod tests {
         runtime.set(Some(moved));
         assert!(runtime.status().unwrap().suggestion.is_none());
         let text = std::fs::read_to_string(dir.join(HISTORY_FILE)).unwrap();
-        assert!(History::load(&text, Some("ap")).rounds.is_empty());
+        assert!(History::load(&text, Some("ap"), u64::MAX).rounds.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_history_outlives_a_put_without_region_and_a_restart() {
+        let dir = temp_dir("restart");
+        let mut history = History::new(Some("eu".into()));
+        for i in 0..5u64 {
+            history.push(Round {
+                at: 1_700_000_000 + i * 6 * 3600,
+                regions: [("eu".to_owned(), 200.0), ("ap".to_owned(), 100.0)]
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        save_history(&dir, &history);
+        let section = RegionSection {
+            current: Some("eu".into()),
+            basis: Some(Basis::Latency),
+            directory: Some(Directory::default()),
+            responder: None,
+            request_pending: false,
+        };
+        let mut runtime = RegionRuntime::new(&dir);
+        runtime.set(Some(section.clone()));
+        assert!(runtime.status().unwrap().suggestion.is_some());
+        // A PUT without region, then the node stops (stop_all): the saved
+        // rounds stay on disk.
+        runtime.set(None);
+        runtime.set(None);
+        drop(runtime);
+        let text = std::fs::read_to_string(dir.join(HISTORY_FILE)).unwrap();
+        assert_eq!(History::load(&text, Some("eu"), u64::MAX), history);
+        // After the restart the same region reads them back.
+        let mut runtime = RegionRuntime::new(&dir);
+        runtime.set(Some(section));
+        assert!(runtime.status().unwrap().suggestion.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_last_round_far_ahead_does_not_overflow_the_wait() {
+        let mut history = History::new(Some("eu".into()));
+        history.push(Round {
+            at: u64::MAX,
+            regions: Default::default(),
+        });
+        let wait = first_delay(&history, Some("eu"), 0);
+        assert_eq!(wait, u64::MAX);
     }
 
     #[test]
