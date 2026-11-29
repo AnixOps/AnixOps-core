@@ -242,8 +242,7 @@ fn run_device(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
     // switch when another thread exists.
     #[cfg(target_os = "linux")]
     if let Some(device_command) = mesh_node::privdrop::Command::parse(command) {
-        mesh_node::privdrop::enter(device_command, &state_dir)
-            .map_err(report_exit)?;
+        mesh_node::privdrop::enter(device_command, &state_dir).map_err(report_exit)?;
     }
     let result: Result<Option<serde_json::Value>, Exit> = match command {
         "enroll" => {
