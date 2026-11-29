@@ -80,11 +80,31 @@ calls() {
 }
 
 step "Install dependencies from the release feeds"
-pm_update
-# kmod-tun's own scripts load the module, which a container cannot do; the
-# dependencies only have to be present so that our packages install.
-pm_install kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci || true
-for dep in kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci; do
+deps="kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci"
+deps_missing() {
+	for dep in ${deps}; do
+		pm_installed "${dep}" || return 0
+	done
+	return 1
+}
+# The release feeds' mirrors drop single downloads now and then: the lists
+# are fetched again, a few times with a pause, until every dependency is in.
+attempt=1
+while :; do
+	if pm_update; then
+		# kmod-tun's own scripts load the module, which a container cannot
+		# do; the dependencies only have to be present so that our packages
+		# install.
+		# shellcheck disable=SC2086 # one word per package
+		pm_install ${deps} || true
+		deps_missing || break
+	fi
+	[ "${attempt}" -lt 4 ] || break
+	echo "the release feeds did not answer in full; again in $((attempt * 15)) s"
+	sleep $((attempt * 15))
+	attempt=$((attempt + 1))
+done
+for dep in ${deps}; do
 	pm_installed "${dep}" || fail "dependency ${dep} not installed"
 done
 end
