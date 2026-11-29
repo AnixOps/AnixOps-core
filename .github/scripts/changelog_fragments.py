@@ -82,8 +82,20 @@ def unreleased_section(text):
     return "\n".join(lines[start:end]).strip()
 
 
+TEST_DIRS = ("tests", "benches", "fuzz")
+
+
+def is_test_path(path):
+    """Test-only code under crates/ or apps/: tests/, benches/, fuzz/ segments, *_test.rs and tests.rs."""
+    if not path.startswith(("crates/", "apps/")):
+        return False
+    parts = path.split("/")
+    name = parts[-1]
+    return any(part in TEST_DIRS for part in parts[:-1]) or name == "tests.rs" or name.endswith("_test.rs")
+
+
 def is_code_path(path):
-    if os.path.basename(path) in NON_VISIBLE_NAMES or path.endswith(".md"):
+    if os.path.basename(path) in NON_VISIBLE_NAMES or path.endswith(".md") or is_test_path(path):
         return False
     return path.startswith(CODE_PREFIXES)
 
@@ -102,6 +114,8 @@ def git_show(rev, path):
 
 def check(base, head):
     """Return the list of errors for the pull request diff base...head."""
+    # Compare against the merge base, not the base tip: a branch that is behind must not be blamed for what the base changed.
+    base = git("merge-base", base, head).stdout.strip()
     if git_show(base, f"{FRAGMENT_DIR}/{README}") is None:
         print(f"notice: {FRAGMENT_DIR}/{README} does not exist on the base yet; fragment rules start after this change lands.")
         return []

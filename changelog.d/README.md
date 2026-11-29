@@ -25,9 +25,9 @@
 
 `policy-fast` 的 “Changelog fragments” 步骤对 PR 运行 `.github/scripts/changelog_fragments.py check`（基线可以是 `main` 或 `release/X.Y`）：
 
-1. 改动 `crates/`、`apps/`、`third_party/` 下的非 Markdown 文件（`Cargo.toml`、`Cargo.lock` 除外）的 PR，必须新增至少一个合法片段；文件名、category、内容非空且以 `- ` 开头、不含标题都要通过检查。没有豁免标签。
+1. 改动 `crates/`、`apps/`、`third_party/` 下的非 Markdown 文件（`Cargo.toml`、`Cargo.lock` 除外）的 PR，必须新增至少一个合法片段；`crates/`、`apps/` 下路径含 `tests/`、`benches/`、`fuzz/` 目录段的文件，以及文件名为 `tests.rs` 或 `*_test.rs` 的文件视为纯测试代码，不算用户可见改动；文件名、category、内容非空且以 `- ` 开头、不含标题都要通过检查。没有豁免标签。
 2. 所有新增或修改的片段都必须合法，不论 PR 改了什么。
-3. PR 不得修改 `CHANGELOG.md` 的 Unreleased 小节。
+3. PR 不得修改 `CHANGELOG.md` 的 Unreleased 小节；比较对象是 PR 与基线的合并基点（`git merge-base`），落后于基线的分支不会因基线自身的改动被误报。
 4. 发布准备变更例外：以“删除了至少一个片段”识别（编译与同步回 `main` 时的清理都属此类）。它可以修改 `CHANGELOG.md`，但不得同时改动上述代码路径。`CHANGELOG.md` 其他小节（如版本小节）的改动不受第 3 条限制。
 
 本目录的 `README.md` 在基线不存在时（引入本机制的 PR）上述规则暂不生效。

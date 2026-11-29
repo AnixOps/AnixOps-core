@@ -63,6 +63,30 @@ class CheckTest(unittest.TestCase):
         write(self.tmp.name, "changelog.d/12.fixed.md", "- fix\n")
         self.assertEqual(self.errors(), [])
 
+    def test_test_only_paths_need_no_fragment(self):
+        for path in (
+            "crates/a/tests/foo.rs", "crates/a/benches/b.rs", "crates/fuzz/targets/t.rs",
+            "apps/x/tests/it.rs", "crates/a/src/tests.rs", "crates/a/src/foo_test.rs",
+        ):
+            self.assertTrue(cf.is_test_path(path), path)
+            self.assertFalse(cf.is_code_path(path), path)
+        self.assertFalse(cf.is_test_path("crates/a/src/lib.rs"))
+        self.assertFalse(cf.is_test_path("third_party/x/tests/y.rs"))
+        write(self.tmp.name, "crates/a/tests/foo.rs", "// t\n")
+        write(self.tmp.name, "crates/a/src/foo_test.rs", "// t\n")
+        self.assertEqual(self.errors(), [])
+        write(self.tmp.name, "crates/a/src/lib.rs", "// real\n")
+        self.assertTrue(any("needs a new valid fragment" in e for e in self.errors()))
+
+    def test_unreleased_change_on_base_is_not_blamed_on_pr(self):
+        # main moves on (a release-prep style change to Unreleased) while the PR branch stays behind.
+        self.repo.git("checkout", "--quiet", "main")
+        write(self.tmp.name, "CHANGELOG.md", CHANGELOG.replace("## Unreleased\n", "## Unreleased\n\n- from main\n"))
+        self.base = self.repo.commit("main moves")
+        self.repo.git("checkout", "--quiet", "pr")
+        write(self.tmp.name, "docs/x.md", "x\n")
+        self.assertEqual(self.errors(), [])
+
     def test_docs_and_manifests_need_no_fragment(self):
         write(self.tmp.name, "docs/x.md", "x\n")
         write(self.tmp.name, "crates/a/Cargo.toml", "[package]\n")
