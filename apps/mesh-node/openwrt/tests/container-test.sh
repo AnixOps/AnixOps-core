@@ -1355,6 +1355,7 @@ as_service /etc/anixops-mesh/device.json
 # Arguments are checked before the program runs.
 : > /tmp/stub/calls
 rm -f /tmp/pwned /tmp/pwned2
+# shellcheck disable=SC2016 # a literal $(...) is one of the refused inputs
 for bad in '"EU"' '"e"' '"1eu"' '"eu-"' '"abcdefghijklmnopq"' '"eu;touch /tmp/pwned"' \
 	'"eu touch /tmp/pwned"' '"$(touch /tmp/pwned)"' "\"eu'\"" '""' '5' 'null'; do
 	call request_region "{\"region\":${bad}}"
