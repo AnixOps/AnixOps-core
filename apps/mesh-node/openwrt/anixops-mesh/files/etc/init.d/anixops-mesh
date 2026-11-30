@@ -63,6 +63,20 @@ prepare_state_dir() {
 		logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} belongs to uid ${owner}, an existing user other than ${SERVICE_USER}; not changed"
 		return 1
 	fi
+	if [ "${owner}" != 0 ]; then
+		# A uid that no longer exists: a process of that uid may have
+		# written this tree, and a hard link in it to a root file (for
+		# example /etc/shadow) would be chowned too; chown -h does not
+		# help against hard links. With protected_hardlinks=1 that uid
+		# could not have made such a link to a file it did not own.
+		# (ANIXOPS_MESH_PROTECTED_HARDLINKS names another file: for the
+		# container test only, where /proc/sys cannot be changed.)
+		hardlinks="$(cat "${ANIXOPS_MESH_PROTECTED_HARDLINKS:-/proc/sys/fs/protected_hardlinks}" 2> /dev/null)"
+		if [ "${hardlinks}" != 1 ]; then
+			logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} belongs to uid ${owner}, which does not exist, and fs.protected_hardlinks is not 1; check the directory (no links to other files) and run: chown -R -h ${SERVICE_USER}:${SERVICE_USER} ${STATE_DIR}"
+			return 1
+		fi
+	fi
 	if ! chmod 0700 "${STATE_DIR}" || ! chown -R -h "${uid}:${gid}" "${STATE_DIR}"; then
 		logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} could not be handed over to ${SERVICE_USER}"
 		return 1

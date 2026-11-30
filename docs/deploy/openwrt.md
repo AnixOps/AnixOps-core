@@ -100,7 +100,7 @@ config device 'main'
 | --- | --- |
 | 不存在 | 不做什么（接入时建立） |
 | 符号链接或不是目录 | 拒绝启动，`daemon.err` 记录，删除防火墙规则 |
-| 真实目录，属主 uid 为 0，或属主 uid 在 `/etc/passwd` 中没有条目（sysupgrade 之后数字 uid 变了，原用户已不存在） | `chmod 0700`，再 `chown -R -h` 到服务用户并记 `daemon.notice`。这样的目录此前只有 root（或已不存在的用户）能写，递归改属主是安全的 |
+| 真实目录，属主 uid 为 0，或属主 uid 在 `/etc/passwd` 中没有条目（sysupgrade 之后数字 uid 变了，原用户已不存在） | `chmod 0700`，再 `chown -R -h` 到服务用户并记 `daemon.notice`。这样的目录此前只有 root（或已不存在的用户）能写，递归改属主是安全的。属主 uid 不存在（不是 0）时另有条件：该 uid 的旧进程可能写过这棵树，其中指向 root 文件（如 `/etc/shadow`）的硬链接会被一并改属主，`-h` 防不住硬链接，所以须 `/proc/sys/fs/protected_hardlinks` 为 1（此时该用户不能对不属于它的文件建硬链接）；不是 1 或读不出时拒绝启动，`daemon.err` 提示管理员检查目录后自行执行 `chown -R -h anixops-mesh:anixops-mesh /etc/anixops-mesh` |
 | 属服务用户 | 什么也不做。此后 root **永远不**对该目录做递归操作：服务用户可能在其中放了链接 |
 | 属其他现存用户 | 拒绝启动，`daemon.err` 记录，目录不改动 |
 | 服务用户不存在 | 拒绝启动，`daemon.err` 记录，目录不改动（重装软件包） |
@@ -109,7 +109,7 @@ config device 'main'
 
 ### sysupgrade
 
-`/lib/upgrade/keep.d/anixops-mesh` 保留状态目录，sysupgrade 按数字 uid 还原属主。新固件重新创建用户后，uid 可能与之前不同；这时目录属主是一个 `/etc/passwd` 中没有条目的 uid，满足上表第三行，下次启动自动迁移到现在的服务用户。若该 uid 恰好被另一个现存用户占用，则按「属其他现存用户」拒绝启动，需手工处理（`chown -R -h anixops-mesh:anixops-mesh /etc/anixops-mesh` 之前先确认没有其他用途）。
+`/lib/upgrade/keep.d/anixops-mesh` 保留状态目录，sysupgrade 按数字 uid 还原属主。新固件重新创建用户后，uid 可能与之前不同；这时目录属主是一个 `/etc/passwd` 中没有条目的 uid，满足上表第三行，下次启动在 `protected_hardlinks` 为 1 时自动迁移到现在的服务用户。若该 uid 恰好被另一个现存用户占用，则按「属其他现存用户」拒绝启动，需手工处理（`chown -R -h anixops-mesh:anixops-mesh /etc/anixops-mesh` 之前先确认没有其他用途）。
 
 ## 防火墙
 

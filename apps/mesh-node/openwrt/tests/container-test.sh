@@ -442,9 +442,32 @@ fi
 # Owned by a uid that has no password entry (sysupgrade restores owners by
 # number): handed over like root's.
 ! grep -q ':45678:' /etc/passwd || fail "uid 45678 must be unused"
+# That uid may have written the tree, so root hands it over only with
+# fs.protected_hardlinks=1 (no hard links to files it did not own). The test
+# names a file for the sysctl (ANIXOPS_MESH_PROTECTED_HARDLINKS, test only:
+# /proc/sys is not ours to change in a container).
 chown -R -h 45678:45678 /etc/anixops-mesh
+export ANIXOPS_MESH_PROTECTED_HARDLINKS=/tmp/protected_hardlinks
+for value in 0 ''; do
+	echo "${value}" > /tmp/protected_hardlinks
+	start_logged
+	if started; then
+		fail "a vanished uid's directory must not be handed over with protected_hardlinks '${value}'"
+	fi
+	grep -q 'protected_hardlinks' /tmp/fakebin/log || fail "the refusal must name protected_hardlinks"
+	[ "$(owner /etc/anixops-mesh)" = 45678:45678 ] || fail "a refused directory must not be changed"
+done
+ANIXOPS_MESH_PROTECTED_HARDLINKS=/tmp/missing-protected-hardlinks
+start_logged
+if started; then
+	fail "an unreadable protected_hardlinks must refuse the hand-over"
+fi
+echo 1 > /tmp/protected_hardlinks
+ANIXOPS_MESH_PROTECTED_HARDLINKS=/tmp/protected_hardlinks
 start_logged
 started || fail "a directory of a vanished uid must be handed over and the service started"
+unset ANIXOPS_MESH_PROTECTED_HARDLINKS
+rm -f /tmp/protected_hardlinks
 [ -z "$(not_owned /etc/anixops-mesh "${svc_owner}")" ] || fail "the vanished uid's files must belong to the service user"
 # Owned by another existing user: refused, nothing changed.
 echo 'migtest:x:40001:40001:migtest:/var/run/migtest:/bin/false' >> /etc/passwd
