@@ -16,6 +16,60 @@ USE_PROCD=1
 STATE_DIR=/etc/anixops-mesh
 SERVICE=/usr/libexec/anixops-mesh/service
 FIREWALL=/usr/libexec/anixops-mesh/firewall
+# The user the program runs as (created by the package from Require-User).
+# It owns the state directory; the program becomes it by itself when root
+# starts it on a directory this user owns (docs/deploy/openwrt.md).
+SERVICE_USER=anixops-mesh
+
+# The state directory must belong to the service user before the program
+# starts (every start, repeatable):
+#   - a real directory owned by uid 0, or by a uid that has no password
+#     entry (a sysupgrade restores owners by number): only root (or nobody
+#     who exists any more) could write there, so it is handed over, with
+#     everything in it, and made 0700;
+#   - owned by the service user: nothing is done. Root never recurses into
+#     a directory the service user owns: it could have put links there;
+#   - owned by another user, a link, or not a directory: refused.
+# chown -h: BusyBox's chown without -h follows a link it finds in the tree
+# (-R alone does not follow links to descend, but still calls chown(2) on
+# the link and so changes its target).
+prepare_state_dir() {
+	local uid gid owner
+
+	[ -e "${STATE_DIR}" ] || [ -L "${STATE_DIR}" ] || return 0
+	if [ -L "${STATE_DIR}" ] || [ ! -d "${STATE_DIR}" ]; then
+		logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} is not a real directory"
+		return 1
+	fi
+	uid="$(id -u "${SERVICE_USER}" 2> /dev/null)"
+	gid="$(id -g "${SERVICE_USER}" 2> /dev/null)"
+	if [ -z "${uid}" ] || [ -z "${gid}" ]; then
+		logger -t anixops-mesh -p daemon.err "not started: the service user ${SERVICE_USER} does not exist (reinstall the package)"
+		return 1
+	fi
+	# ls -n: the numeric owner (stat is not in every BusyBox build).
+	# shellcheck disable=SC2012 # BusyBox find has no -printf
+	owner="$(ls -lnd "${STATE_DIR}" | while read -r _ _ o _; do echo "${o}"; done)"
+	case "${owner}" in
+	'' | *[!0-9]*)
+		logger -t anixops-mesh -p daemon.err "not started: the owner of ${STATE_DIR} cannot be read"
+		return 1
+		;;
+	esac
+	if [ "${owner}" = "${uid}" ]; then
+		return 0
+	fi
+	if [ "${owner}" != 0 ] && grep -q "^[^:]*:[^:]*:${owner}:" /etc/passwd 2> /dev/null; then
+		logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} belongs to uid ${owner}, an existing user other than ${SERVICE_USER}; not changed"
+		return 1
+	fi
+	if ! chmod 0700 "${STATE_DIR}" || ! chown -R -h "${uid}:${gid}" "${STATE_DIR}"; then
+		logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} could not be handed over to ${SERVICE_USER}"
+		return 1
+	fi
+	logger -t anixops-mesh -p daemon.notice "${STATE_DIR} handed over to ${SERVICE_USER} (was uid ${owner})"
+	return 0
+}
 
 start_service() {
 	local enabled
@@ -28,9 +82,16 @@ start_service() {
 		"${FIREWALL}" clear
 		return 0
 	fi
+	# The directory's owner decides who the program runs as: settle it
+	# before anything reads the directory.
+	if ! prepare_state_dir; then
+		"${FIREWALL}" clear
+		return 1
+	fi
 	# Without a device token there is nothing to run: the device is not
 	# enrolled yet, or the panel revoked it (exit code 8 removed the token).
-	if [ ! -s "${STATE_DIR}/token" ]; then
+	# A regular file only (not a link the service user could have put there).
+	if [ -L "${STATE_DIR}/token" ] || [ ! -f "${STATE_DIR}/token" ] || [ ! -s "${STATE_DIR}/token" ]; then
 		"${FIREWALL}" clear
 		logger -t anixops-mesh -p daemon.notice "not enrolled; enroll from LuCI or with anixops-mesh enroll"
 		return 0

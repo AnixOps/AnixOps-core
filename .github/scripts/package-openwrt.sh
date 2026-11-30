@@ -306,10 +306,16 @@ while read -r arch target; do
   chmod 0755 "${data}/etc/init.d/anixops-mesh" "${data}/usr/libexec/anixops-mesh/service" \
     "${data}/usr/libexec/anixops-mesh/firewall" "${data}/etc/uci-defaults/90-anixops-mesh"
   # The virtual interface needs the kernel's TUN driver; the firewall rules
-  # are kept by a ucode script (ucode comes with fw4).
+  # are kept by a ucode script (ucode comes with fw4). Require-User (ipk) and
+  # the .rusers file (apk) "anixops-mesh:anixops-mesh" make the device's
+  # default_postinst / add_group_and_user (/lib/functions.sh) create the
+  # group and the service user the program runs as: group_add_next and
+  # user_add, which skip what exists (user_exists), with the home
+  # /var/run/anixops-mesh, the shell /bin/false and no other group. The
+  # program (docs/deploy/openwrt.md) becomes this user by itself.
   build_both anixops-mesh "${arch}" "${data}" "kmod-tun firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci" \
     "Intranet mesh device: joins the mesh networks a panel assigns to this router." \
-    ":anixops-mesh" 0 1
+    "anixops-mesh:anixops-mesh" 0 1
   built=$((built + 1))
 done < "${src}/arches.txt"
 if [ "${built}" -eq 0 ]; then

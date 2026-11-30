@@ -848,11 +848,23 @@ pub fn device_status(state_dir: &Path) -> Result<Value, Exit> {
 /// [`device::firewall_view`]); a device that has no configuration yet gets
 /// an empty network list. The file is read through the checked state
 /// directory, without following a link, only as a regular file and at most
-/// 1 MiB, and checked again as the service checks it.
+/// 1 MiB, and checked again as the service checks it. The top-level
+/// `regions` says whether region measurement is on: the one value taken
+/// from `device.json`, read the same way (false when the file is missing or not valid);
+/// the rest of that file, the device key above all, is never printed.
 pub fn device_config(state_dir: &Path) -> Result<Value, Exit> {
     let host = RealHost::default();
-    let config = State::new(state_dir).config_kept(&host, true)?;
-    Ok(device::firewall_view(&config))
+    let state = State::new(state_dir);
+    // A device.json that is missing, unreadable or not valid counts as
+    // regions off: the firewall's rules do not depend on it, and a broken
+    // file is the service's own problem (it refuses to start on it).
+    let regions = state
+        .device_file(&host)
+        .ok()
+        .flatten()
+        .is_some_and(|file| file.regions);
+    let config = state.config_kept(&host, true)?;
+    Ok(device::device_config_output(&config, regions))
 }
 
 /// What the service shares with the status socket.

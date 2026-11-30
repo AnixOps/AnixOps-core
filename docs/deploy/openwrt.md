@@ -30,7 +30,7 @@ ARMv5（`arm_arm926ej-s`、`arm_xscale`）与 MIPS（`mips_24kc`、`mipsel_24kc`
 
 ### 安装
 
-软件包随发布附带（每个架构的 ipk 与 apk、网页插件，以及列出全部软件包的 `anixops-mesh-<版本>-openwrt-SHA256SUMS`，均有构建证明），尚未进入签名的软件源，以本地文件安装。发布流程先检查该版本的程序是否提供 `enroll`、`device`、`device-status` 与 `subnet-request`，缺任何一项时该版本不附带 OpenWrt 软件包（发布说明注明原因），避免发出无法接入的软件包。发布流程还先运行本页「CI」一节的全部检查（`openwrt.yml` 以 `workflow_call` 被发布流程调用，含对本地测试面板的真实程序测试），任何一项失败则不打包、不发布。
+软件包随发布附带（每个架构的 ipk 与 apk、网页插件，以及列出全部软件包的 `anixops-mesh-<版本>-openwrt-SHA256SUMS`，均有构建证明），尚未进入签名的软件源，以本地文件安装。发布流程先检查该版本的程序是否提供 `enroll`、`device`、`device-status`、`device-config` 与 `subnet-request`，缺任何一项时该版本不附带 OpenWrt 软件包（发布说明注明原因），避免发出无法接入的软件包。发布流程还先运行本页「CI」一节的全部检查（`openwrt.yml` 以 `workflow_call` 被发布流程调用，含对本地测试面板的真实程序测试），任何一项失败则不打包、不发布。
 
 ```sh
 # OpenWrt 23.05、24.10
@@ -79,7 +79,37 @@ config device 'main'
 - 程序异常退出时由 procd 重启：每次间隔 5 秒，不限次数（路由器须在上游网络等原因消除后自行恢复；有限次数用尽后服务会一直停止直到重启或手工操作）。状态页区分「已启用，未运行」与「已停用」。
 - 退出码 8 表示面板已吊销设备令牌（程序已删除令牌）。重启无济于事，因此包装脚本停止服务、不再重启，并写一条系统日志；重新接入后服务再次启动。开机时没有令牌同样不启动。
 - 停止服务时 procd 向包装脚本发送 SIGTERM，包装脚本转发给程序，等待程序关闭网络后退出。程序 25 秒内未退出时包装脚本自行强制结束它；procd 的等待上限（`term_timeout`）为 30 秒，超时后只强制结束包装脚本本身，因此程序必须先于此结束，否则会带着虚拟网卡与监听端口留在系统中。
-- 服务以 root 运行，未使用 procd 的权限收敛：`no_new_privs` 与能力集合由 ujail 实现，而 ujail 不在默认固件中；程序需要 `CAP_NET_ADMIN`（虚拟网卡与路由）并写入 root 所有的状态目录。待程序支持以非 root 用户运行后，再评估以 ujail 仅保留 `CAP_NET_ADMIN` 与 `CAP_NET_BIND_SERVICE`。
+- 包装脚本 `service` 与 procd 仍以 root 启动，未使用 ujail（多数固件没有它，容器测试也无法覆盖）；降权由程序自己完成，见下节「运行身份」。
+
+## 运行身份
+
+程序以服务用户 `anixops-mesh` 运行，不再是 root。root 只负责启动（procd、包装脚本 `service`）和下述迁移；程序被攻破时，攻击者拿不到改写系统文件、安装持久化程序、读取其他服务密钥的能力。
+
+- **用户与组**：软件包以 OpenWrt 自带的 `Require-User: anixops-mesh:anixops-mesh`（ipk 在控制文件中，apk 在 `lib/apk/packages/anixops-mesh.rusers`）声明。安装时 `/lib/functions.sh` 的 `default_postinst`（apk 的 post-install 先调用 `add_group_and_user`）调用 `add_group_and_user`，它用 `group_exists`、`group_add_next`、`user_exists`、`user_add` 与 `group_add_user` 建组与用户：已存在则不改；用户无登录 shell（`/bin/false`）、家目录 `/var/run/anixops-mesh`、不属于其他组。这几个函数的签名与行为在 OpenWrt 23.05、24.10 与 25.12 的 `package/base-files/files/lib/functions.sh` 中一致。
+- **状态目录**：`/etc/anixops-mesh` 为 0700，属 `anixops-mesh:anixops-mesh`。新装时由 uci-defaults 建立（先 0700 再改属主）；从网页接入时 rpcd 在目录不存在时同样建立。其中的文件全部属服务用户。
+- **程序内降权**：root 启动的 `device`、`enroll`、`device-status`、`subnet-request`、`region-request`、`device-config` 在打开状态目录之前，看到目录属非 root 用户，就切换为该用户（规则与顺序见 [`mesh-device.md`](mesh-device.md)「运行身份（Linux）」）。接入时网页插件写的凭据文件是 root 的 0600 临时文件，程序在切换前读入内存。
+- **能力**：只有 `device` 保留 `CAP_NET_ADMIN`（虚拟网卡、地址与路由），同时放进 inheritable 与 ambient 集，使子网路由器启动的外部程序 `nft` 在 `no_new_privs` 下也有它；bounding 集只有这一项。其余子命令没有任何能力。`PR_SET_NO_NEW_PRIVS` 对全部子命令设置。不授予 `CAP_NET_BIND_SERVICE`（面板给每个网络固定的端口 11010）。
+- **防护边界**：`CAP_NET_ADMIN` 本身能改 nftables、路由和网卡，所以本机制**不**防护网络层面的篡改；防护的是文件系统、进程与持久化：程序不能改写系统文件、不能装持久化程序、读不到其他服务的密钥，也不能再变回 root。
+- **root 一侧不读服务用户可写的文件**：防火墙脚本经 `device-config` 取配置，rpcd 经 `device-config` 取地区测量开关，令牌用 `lstat` 判断（见「防火墙」与「网页插件」）。
+
+### 状态目录迁移
+
+早期软件包的状态目录属 root。init 脚本在每次启动时（`enabled=1`，读取任何内容之前，可重复执行）检查目录：
+
+| 状态目录 | 动作 |
+| --- | --- |
+| 不存在 | 不做什么（接入时建立） |
+| 符号链接或不是目录 | 拒绝启动，`daemon.err` 记录，删除防火墙规则 |
+| 真实目录，属主 uid 为 0，或属主 uid 在 `/etc/passwd` 中没有条目（sysupgrade 之后数字 uid 变了，原用户已不存在） | `chmod 0700`，再 `chown -R -h` 到服务用户并记 `daemon.notice`。这样的目录此前只有 root（或已不存在的用户）能写，递归改属主是安全的 |
+| 属服务用户 | 什么也不做。此后 root **永远不**对该目录做递归操作：服务用户可能在其中放了链接 |
+| 属其他现存用户 | 拒绝启动，`daemon.err` 记录，目录不改动 |
+| 服务用户不存在 | 拒绝启动，`daemon.err` 记录，目录不改动（重装软件包） |
+
+`chown -R` 必须带 `-h`：BusyBox 的 `chown` 不带 `-h` 时，`-R` 虽不跟随链接去遍历，但对遇到的链接仍调用 `chown(2)`，改的是链接指向的文件（源码 `coreutils/chown.c`：无 `-h` 时 `chown_func = chown`，有 `-h` 时为 `lchown`）。CI 在目录中放一个指向 root 文件的链接，迁移后该文件仍属 root。
+
+### sysupgrade
+
+`/lib/upgrade/keep.d/anixops-mesh` 保留状态目录，sysupgrade 按数字 uid 还原属主。新固件重新创建用户后，uid 可能与之前不同；这时目录属主是一个 `/etc/passwd` 中没有条目的 uid，满足上表第三行，下次启动自动迁移到现在的服务用户。若该 uid 恰好被另一个现存用户占用，则按「属其他现存用户」拒绝启动，需手工处理（`chown -R -h anixops-mesh:anixops-mesh /etc/anixops-mesh` 之前先确认没有其他用途）。
 
 ## 防火墙
 
@@ -97,7 +127,7 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 
 组网成员访问路由器组网地址上的其他服务（包括 DNS）一律拒绝。内网域名的固定解析地址（`dns.resolver_address`）由程序在虚拟网卡上直接应答，不经过路由器的入站规则，因此不受影响。
 
-规则由 `/usr/libexec/anixops-mesh/firewall`（`firewall.uc`，经 UCI 接口修改）按状态目录中的 `config.json`（格式见 [`mesh-device.md`](mesh-device.md)）生成：这是程序校验通过后保存的面板应答，含网络密钥，只以 root 读取，不复制到其他位置。管理员在网页后台暂存而尚未应用的防火墙修改（`/tmp/.uci`）不会被一并提交：libuci 加载配置时总会合并这些暂存修改，与游标的暂存目录无关，所以每次同步把已提交的 `/etc/config/firewall` 与 `/etc/config/network` 复制到本次运行独有的目录（`/var/run/anixops-mesh/uci.XXXXXX`），以无人暂存的包名修改，再整体写回，写回前确认防火墙文件在此期间未被修改；若已被修改则本次同步失败，下一次同步按新内容重做。比较与替换之间仍有数毫秒的窗口，管理员恰在此刻提交的修改会丢失，这是已知的残留风险。写回时先以 `mktemp` 在 `/etc` 下生成本次运行独有的临时文件（保留原文件的权限与属主），核对写入字节数并 `sync` 后读回比对，一致才以 `rename` 替换；写入失败（例如 overlay 空间已满）时原文件保持不变并报错。每次运行都持有 `/var/lock/anixops-mesh-firewall` 的 `flock` 锁，服务停止时的清理与下一次启动的同步不会同时修改防火墙文件。锁不决定先后：watcher 启动时把自己的 pid 写入 `/var/run/anixops-mesh/firewall-watcher`，停止时只有该文件仍是自己的 pid 才删除规则，所以重启时旧 watcher 的清理不会撤销新 watcher 已同步的规则。系统缺少 busybox 的 `flock` 时，`sync` 与 `watch` 拒绝执行（服务不启动），`clear`、`remove`、`zone` 不加锁照常执行并告警。服务启动时先同步一次，失败则不启动程序；之后 procd 实例 `firewall` 每 30 秒同步一次（面板配置每分钟读取一次），只有规则变化时才提交并重新加载防火墙；重新加载失败时记下待重载标记（`/var/run/anixops-mesh/firewall-reload-pending`），之后即使规则未变也会重新加载，成功前每次同步都计为失败，连续失败照常触发关闭；防火墙被禁用时同步仍成功，但首次发现时告警一次；服务停止时删除全部 `anixmesh_*` 规则（区域保留），不留开放的端口。接入端（`role` 为 `access`）只有 `anixmesh_ping`，组网流量全部由程序主动外连。
+规则由 `/usr/libexec/anixops-mesh/firewall`（`firewall.uc`，经 UCI 接口修改）按状态目录中的 `config.json`（格式见 [`mesh-device.md`](mesh-device.md)）生成：这是程序校验通过后保存的面板应答，含网络密钥。状态目录归服务用户（见「运行身份」），它可以把文件换成符号链接、命名管道或超大文件，所以 root 的防火墙脚本不再自己打开该文件，而是运行 `anixops-mesh device-config --state-dir /etc/anixops-mesh`：程序先成为服务用户，再经目录描述符、不跟随链接、只读普通文件（至多 1 MiB）读出，只把防火墙需要的字段（`role`、`listen`、`subnets.advertise`）以 JSON 打印到标准输出，不含密钥，也不复制到其他位置。该命令限时 20 秒：镜像有 `timeout` 时用 `timeout -s KILL`，没有时（23.05 默认固件没有）由 shell 起一个定时器杀掉它；输出先写入 `/var/run/anixops-mesh/` 下 root 所有的文件再读，因此残留的子进程也不会挂住读取。命令失败、超时或输出不是合法 JSON，都与以前配置读不出一样，计为一次同步失败，连续失败触发关闭。管理员在网页后台暂存而尚未应用的防火墙修改（`/tmp/.uci`）不会被一并提交：libuci 加载配置时总会合并这些暂存修改，与游标的暂存目录无关，所以每次同步把已提交的 `/etc/config/firewall` 与 `/etc/config/network` 复制到本次运行独有的目录（`/var/run/anixops-mesh/uci.XXXXXX`），以无人暂存的包名修改，再整体写回，写回前确认防火墙文件在此期间未被修改；若已被修改则本次同步失败，下一次同步按新内容重做。比较与替换之间仍有数毫秒的窗口，管理员恰在此刻提交的修改会丢失，这是已知的残留风险。写回时先以 `mktemp` 在 `/etc` 下生成本次运行独有的临时文件（保留原文件的权限与属主），核对写入字节数并 `sync` 后读回比对，一致才以 `rename` 替换；写入失败（例如 overlay 空间已满）时原文件保持不变并报错。每次运行都持有 `/var/lock/anixops-mesh-firewall` 的 `flock` 锁，服务停止时的清理与下一次启动的同步不会同时修改防火墙文件。锁不决定先后：watcher 启动时把自己的 pid 写入 `/var/run/anixops-mesh/firewall-watcher`，停止时只有该文件仍是自己的 pid 才删除规则，所以重启时旧 watcher 的清理不会撤销新 watcher 已同步的规则。系统缺少 busybox 的 `flock` 时，`sync` 与 `watch` 拒绝执行（服务不启动），`clear`、`remove`、`zone` 不加锁照常执行并告警。服务启动时先同步一次，失败则不启动程序；之后 procd 实例 `firewall` 每 30 秒同步一次（面板配置每分钟读取一次），只有规则变化时才提交并重新加载防火墙；重新加载失败时记下待重载标记（`/var/run/anixops-mesh/firewall-reload-pending`），之后即使规则未变也会重新加载，成功前每次同步都计为失败，连续失败照常触发关闭；防火墙被禁用时同步仍成功，但首次发现时告警一次；服务停止时删除全部 `anixmesh_*` 规则（区域保留），不留开放的端口。接入端（`role` 为 `access`）只有 `anixmesh_ping`，组网流量全部由程序主动外连。
 
 同步失败（`config.json` 无法读取或解析、`/etc/config/firewall` 无法读写、防火墙重新加载失败）每次都记入系统日志。连续 3 次失败时按失败即关闭处理：删除全部 `anixmesh_*` 规则（转发与监听端口随之关闭），系统日志记录严重级别告警，状态页显示「防火墙规则无法生效」提示；之后一次同步成功即恢复规则并消除提示。
 
@@ -113,7 +143,7 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 
 | 方法 | 权限 | 作用 |
 |---|---|---|
-| `status` | 读 | 读取 UCI、程序能力与 `anixops-mesh device-status` 的快照。程序能力按程序文件（inode、大小、修改时间）缓存，不在每次刷新时运行程序；`device-status` 读写超时各 3 秒 |
+| `status` | 读 | 读取 UCI、程序能力与 `anixops-mesh device-status` 的快照；地区测量是否打开（`regions`）取自 `anixops-mesh device-config` 的顶层字段，rpcd 不再自己读取 `device.json`；令牌是否存在以 `lstat` 判断，必须是普通文件，符号链接不算。程序能力按程序文件（inode、大小、修改时间）缓存，不在每次刷新时运行程序；`device-status` 读写超时各 3 秒 |
 | `lan_networks` | 读 | 本机各接口的私有 IPv4 网段，作为申请候选 |
 | `enroll` | 写 | 接入设备 |
 | `request_subnets` | 写 | 提交或撤回通告网段申请 |
@@ -144,7 +174,7 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 | 软件包文件与网页插件 | 脚本 `sh -n` 与 shellcheck；JSON 有效；页面按网页界面的方式（函数体）解析；页面渲染测试（外部值只以文本节点插入）；权限文件与 rpcd 后端方法一一对应（读写分开）；翻译完整；目录文件的散列与 luci-base 的 C 实现逐条一致 |
 | 静态程序 | x86_64、aarch64、ARMv7 与 ARMv6（各含硬件浮点与软件浮点）musl 静态构建（与发布同一脚本），其他架构的程序在用户态模拟下运行 `capabilities`，在任务摘要中报告程序与压缩后大小；压缩后（gzip -9，近似 overlay 上的占用）超过 5 MiB 即失败，以适应 16 MiB 闪存的路由器（目前约 4 MiB），提高上限须另行决定 |
 | 打包 | 生成全部 ipk 与 apk，第二次打包的 ipk 与 apk 必须逐字节相同；检查归档内容属主为 root、只安装到 `/etc`、`/lib`、`/usr`、`/www`；以预发布版本再打包一次，检查 ipk 版本写法与 apk 接受其版本；以 99.0.0 再打包一次供升级测试 |
-| 安装测试 | 在 OpenWrt 23.05、24.10（opkg）与 25.12（apk）的官方根文件系统镜像中安装（x86_64；aarch64 与 ARMv7 `arm_cortex-a15_neon-vfpv4` 在用户态模拟下运行），检查文件、属主与目录权限、默认配置、用户组、开机自启、procd 服务定义（关闭或未接入时不启动实例，UCI 无法改变状态目录）、包装脚本对退出码 8、其他退出码、SIGTERM 与不响应 SIGTERM 的程序（30 秒内强制结束）的处理、防火墙规则（安装即创建区域；经 fw4 生成规则集，核对区域、ping、监听端口、转发网段按接口所在区域确定、无法确定的网段不开放，接入端只有 ping 规则，暂存的管理员修改不被提交，重新加载失败即同步失败、规则未变时也补做重新加载，防火墙被禁用时告警一次，并发的同步与清理各自成功且不留临时文件，重启时旧 watcher 的停止不撤销新 watcher 的规则，连续失败时关闭并在恢复后重开，停止时删除）、经真实 ubusd 与 rpcd 调用后端的全部方法（含输入校验、凭据文件的权限与删除、命令行中不出现凭据、地区测量选项的校验与 `--regions` 传递、状态不返回 `device.json` 的设备密钥、UCI 中的非法值不返回给页面）、经网页界面自身的目录加载器核对全部翻译、重装保留配置（opkg 强制重装删除设备身份，apk 重装保留）、升级保留配置与设备身份、卸载后不留程序、自启、防火墙规则与设备身份；另在容器内以真实程序（非桩程序）对本地测试面板（`apps/mesh-node/openwrt/tests/test-panel.py`，HTTPS，私有 CA 与 `127.0.0.1` 证书由工作流即时生成）依次检查：构建的 `capabilities` 列出 `enroll`、`device`、`device-status`、`subnet-request`，并在 `enroll_options` 中列出 `regions`；以未知凭据接入退出 8 且不写令牌；以正确凭据（经 `--token-file`）接入退出 0，`device.json`、`token`、`config.json` 均为 0600；直接运行 `device`，面板收到配置读取与上报，`device-status` 返回 `ok: true` 并带上报时间；`subnet-request` 提交 `192.168.1.0/24` 退出 0 且面板记录了请求体，面板拒绝的网段退出 10；SIGTERM 后 30 秒内以 0 退出并删除状态套接字。依赖从官方发布源安装：opkg 的每个下载失败时先重试，再转用 OpenWrt 项目的镜像（`mirror-03.infra.openwrt.org`、`ftp.snt.utwente.nl`），列表签名与软件包校验和照常核对（测试先断言 opkg 开启了 `check_signature`、apk 带有发布密钥，依赖安装不使用 `--allow-untrusted`），最终仍缺依赖即判失败。ARM 作业在模拟下运行，超时放宽到 45 分钟 |
+| 安装测试 | 在 OpenWrt 23.05、24.10（opkg）与 25.12（apk）的官方根文件系统镜像中安装（x86_64；aarch64 与 ARMv7 `arm_cortex-a15_neon-vfpv4` 在用户态模拟下运行），检查文件、属主与目录权限、默认配置、用户组、开机自启、procd 服务定义（关闭或未接入时不启动实例，UCI 无法改变状态目录）、包装脚本对退出码 8、其他退出码、SIGTERM 与不响应 SIGTERM 的程序（30 秒内强制结束）的处理、防火墙规则（安装即创建区域；经 fw4 生成规则集，核对区域、ping、监听端口、转发网段按接口所在区域确定、无法确定的网段不开放，接入端只有 ping 规则，暂存的管理员修改不被提交，重新加载失败即同步失败、规则未变时也补做重新加载，防火墙被禁用时告警一次，并发的同步与清理各自成功且不留临时文件，重启时旧 watcher 的停止不撤销新 watcher 的规则，连续失败时关闭并在恢复后重开，停止时删除）、服务用户与组（一次、无登录 shell、无其他组）、状态目录 0700 属服务用户、目录迁移（root 所有的旧目录连同令牌、`device.json`、密钥全部归服务用户且迁移不跟随链接，第二次启动不再改动，属一个已不存在的 uid 时同样迁移，属其他现存用户、服务用户缺失、目录是链接、令牌是链接时拒绝启动且不改动）、防火墙脚本对 `config.json` 被换成指向 `/etc/shadow` 的链接、命名管道与超过 1 MiB 的文件时同步失败而不挂住、不泄露内容，管道使 watcher 关闭网络，`device-config` 挂住时同步在限时内失败（有 `timeout` 与没有 `timeout` 的两条路径）、经真实 ubusd 与 rpcd 调用后端的全部方法（含输入校验、凭据文件的权限与删除、命令行中不出现凭据、地区测量选项的校验与 `--regions` 传递、状态不返回 `device.json` 的设备密钥、UCI 中的非法值不返回给页面）、经网页界面自身的目录加载器核对全部翻译、重装保留配置（opkg 强制重装删除设备身份，apk 重装保留）、升级保留配置与设备身份、卸载后不留程序、自启、防火墙规则与设备身份；另在容器内（带 `CAP_NET_ADMIN` 与 `/dev/net/tun`）以真实程序（非桩程序）对本地测试面板（`apps/mesh-node/openwrt/tests/test-panel.py`，HTTPS，私有 CA 与 `127.0.0.1` 证书由工作流即时生成）依次检查：构建的 `capabilities` 列出 `enroll`、`device`、`device-status`、`subnet-request`，并在 `enroll_options` 中列出 `regions`；以未知凭据接入退出 8 且不写令牌；以正确凭据（经 `--token-file`）接入退出 0，`device.json`、`token`、`config.json` 均为 0600；直接运行 `device`，面板收到配置读取与上报，`device-status` 返回 `ok: true` 并带上报时间；`subnet-request` 提交 `192.168.1.0/24` 退出 0 且面板记录了请求体，面板拒绝的网段退出 10；SIGTERM 后 30 秒内以 0 退出并删除状态套接字。状态目录属服务用户，上述程序由 root 启动并自行降权：写出的文件全属服务用户；运行中的 `device` 在 `/proc/<pid>/status` 中 `Uid`、`Gid` 为服务用户、没有附加组，`CapInh`、`CapPrm`、`CapEff`、`CapBnd`、`CapAmb` 都只有 `CAP_NET_ADMIN`（`0000000000001000`），`NoNewPrivs` 为 1，并在面板下发一个带通告网段的完整节点网络后建出虚拟网卡（子网路由与通告待 core #501 与主机锁目录改动合入后再断言）；经网页界面的 `enroll`（rpcd 写 root 的 0600 凭据文件、新建状态目录）以真实程序成功，写出的文件全属服务用户，随后地区测量开关经 `device-config` 读出，状态页不返回 `/etc/shadow` 的内容。依赖从官方发布源安装：opkg 的每个下载失败时先重试，再转用 OpenWrt 项目的镜像（`mirror-03.infra.openwrt.org`、`ftp.snt.utwente.nl`），列表签名与软件包校验和照常核对（测试先断言 opkg 开启了 `check_signature`、apk 带有发布密钥，依赖安装不使用 `--allow-untrusted`），最终仍缺依赖即判失败。ARM 作业在模拟下运行，超时放宽到 45 分钟 |
 
 ## 尚未完成
 

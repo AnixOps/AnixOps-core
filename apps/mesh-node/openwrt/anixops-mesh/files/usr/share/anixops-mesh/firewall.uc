@@ -23,9 +23,15 @@
 // milliseconds, beside the copy's sync): an operator's commit landing
 // exactly then would be lost. Our own runs never overlap: the firewall
 // script holds a lock around each one.
-// The configuration ($STATE_DIR/config.json) is the panel's answer as
-// accepted by the program, which validated it; it holds the network keys
-// and is only read here, never copied.
+// The configuration is the panel's answer as accepted by the program,
+// which validated it. The state directory belongs to the service user, who
+// could put a link, a pipe or a huge file in place of config.json, so this
+// root process never opens a file there: it runs `anixops-mesh
+// device-config`, which becomes the service user, reads config.json through
+// the directory without following links (regular file, at most 1 MiB) and
+// prints only what the rules need (no keys), as JSON. The run is bounded
+// in time; a failure or a timeout is a failed sync like an unreadable
+// configuration was.
 //
 //   firewall.uc sync    rules from the configuration (creates the zone)
 //   firewall.uc zone    only create the zone (package installation)
@@ -37,11 +43,15 @@
 
 'use strict';
 
-import { readfile, writefile, rename, stat, popen, unlink } from 'fs';
+import { readfile, writefile, rename, stat, lstat, popen, unlink } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
 const STATE_DIR = '/etc/anixops-mesh';
+const PROGRAM = '/usr/bin/anixops-mesh';
+// Seconds device-config may take before it is killed (it only reads one
+// small file; it never waits for a panel).
+const CONFIG_TIMEOUT = 20;
 const RUN_DIR = '/var/run/anixops-mesh';
 const FIREWALL = '/etc/config/firewall';
 const NETWORK = '/etc/config/network';
@@ -51,6 +61,8 @@ const NET = 'anixops_mesh_network';
 // Present from the moment new rules are written until the firewall has
 // loaded them: a sync that finds nothing to change still reloads then.
 const PENDING = `${RUN_DIR}/firewall-reload-pending`;
+// The output of device-config, in a root-owned directory.
+const CONFIG_OUT = `${RUN_DIR}/device-config.json`;
 // Present while the firewall is disabled and that has been reported once.
 const DISABLED = `${RUN_DIR}/firewall-disabled`;
 // Each run's copy before it replaces the firewall file: beside /etc/config,
@@ -211,6 +223,53 @@ function upstream_zones(uci, upstream, zones) {
 	return wan ? [ 'wan' ] : [];
 }
 
+// `device-config` run with a time limit, its standard output written to
+// CONFIG_OUT (a file: nothing a stuck child still holds can block the
+// reading). BusyBox's `timeout` is used when the image has it; otherwise
+// the program runs in the background beside a timer that kills it, and the
+// shell waits for it. Standard error stays ours, for the log. The exit code
+// is the program's, 137 or 143 when it was killed.
+function run_device_config() {
+	const command = `${PROGRAM} device-config --state-dir ${STATE_DIR}`;
+	const bounded = `if command -v timeout > /dev/null 2>&1; then ` +
+		`timeout -s KILL ${CONFIG_TIMEOUT} ${command} > ${CONFIG_OUT}; ` +
+		`else ` +
+		`${command} > ${CONFIG_OUT} & p=$!; ` +
+		`( sleep ${CONFIG_TIMEOUT}; kill -KILL $p 2> /dev/null ) > /dev/null 2>&1 & k=$!; ` +
+		`wait $p; c=$?; kill $k 2> /dev/null; exit $c; fi`;
+	unlink(CONFIG_OUT);
+	return system(bounded);
+}
+
+// The configuration from device-config, or null (with the reason printed).
+function read_config() {
+	// No state directory at all (nothing enrolled yet): no configuration.
+	if (lstat(STATE_DIR) == null)
+		return { data: { networks: [] } };
+	if (!stat(PROGRAM)) {
+		fail(`${PROGRAM} is missing`);
+		return null;
+	}
+	const code = run_device_config();
+	const text = code == 0 ? readfile(CONFIG_OUT, 4194304) : null;
+	unlink(CONFIG_OUT);
+	if (code != 0) {
+		fail(`device-config failed (exit code ${code}; killed after ${CONFIG_TIMEOUT} s when it hangs)`);
+		return null;
+	}
+	if (text == null) {
+		fail('the output of device-config cannot be read');
+		return null;
+	}
+	try {
+		return json(text);
+	}
+	catch (e) {
+		fail('the output of device-config is not valid JSON');
+		return null;
+	}
+}
+
 // The rules the configuration asks for, or null (with the reason printed)
 // when the configuration cannot be read. No configuration yet (not
 // enrolled) asks for none.
@@ -224,25 +283,12 @@ function desired_rules(uci) {
 		family: 'ipv4',
 		target: 'ACCEPT'
 	};
-	const path = `${STATE_DIR}/config.json`;
-	if (!stat(path))
-		return rules;
-	const text = readfile(path);
-	if (text == null) {
-		fail(`${path} cannot be read`);
+	const doc = read_config();
+	if (doc == null)
 		return null;
-	}
-	let doc = null;
-	try {
-		doc = json(text);
-	}
-	catch (e) {
-		fail(`${path} is not valid JSON`);
-		return null;
-	}
 	const networks = doc?.data?.networks;
 	if (type(networks) != 'array') {
-		fail(`${path} has no network list`);
+		fail('device-config returned no network list');
 		return null;
 	}
 	const full = filter(networks, (network) => network?.role == 'full');
