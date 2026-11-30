@@ -9,7 +9,7 @@
 //! - One process per host holds these changes: the first call creates the
 //!   named object [`MESH_HOST_MUTEX`] (open to SYSTEM and Administrators
 //!   only) in a private namespace whose boundary holds the Administrators
-//!   SID, and keeps it until the process exits; a second process, whatever it
+//!   SID, and keeps it until the process exits (a process that only recovers lets go of it right after, [`recover_mesh_host_and_release`]); a second process, whatever it
 //!   was started with, is refused instead of undoing the first one's changes.
 //!   Only an elevated administrator can create or open that namespace, so a
 //!   standard user cannot create the name first to block the module (a name
@@ -359,13 +359,15 @@ impl Holdings {
 #[cfg(windows)]
 pub use native::{
     add_mesh_firewall_rules, add_mesh_nat, enable_mesh_forwarding, finish_mesh_firewall_removals,
-    last_firewall_error, recover_mesh_host, FirewallGuard, ForwardingGuard, NatGuard,
+    last_firewall_error, recover_mesh_host, recover_mesh_host_and_release, FirewallGuard,
+    ForwardingGuard, NatGuard,
 };
 
 #[cfg(not(windows))]
 pub use unsupported::{
     add_mesh_firewall_rules, add_mesh_nat, enable_mesh_forwarding, finish_mesh_firewall_removals,
-    last_firewall_error, recover_mesh_host, FirewallGuard, ForwardingGuard, NatGuard,
+    last_firewall_error, recover_mesh_host, recover_mesh_host_and_release, FirewallGuard,
+    ForwardingGuard, NatGuard,
 };
 
 #[cfg(not(windows))]
@@ -421,6 +423,11 @@ mod unsupported {
     }
 
     pub fn recover_mesh_host() -> io::Result<RecoveryReport> {
+        Err(unsupported())
+    }
+
+    /// [`recover_mesh_host`], then lets go of the host lock; Windows only.
+    pub fn recover_mesh_host_and_release() -> io::Result<RecoveryReport> {
         Err(unsupported())
     }
 
@@ -1113,6 +1120,21 @@ Get-NetFirewallRule -PolicyStore PersistentStore -Group $env:ANIX_MESH_GROUP -Er
         report.firewall_cleared = run_firewall_script(CLEAR_SCRIPT, &[]).is_ok();
         report.nat_cleared = run_script(NAT_CLEAR_SCRIPT, &[], NAT_FAILURE).is_ok();
         Ok(report)
+    }
+
+    /// [`recover_mesh_host`] for a process that changes nothing on the host
+    /// itself: afterwards the host lock is let go (when this process holds
+    /// no guard), so the process does not keep other processes from taking
+    /// it for as long as it runs.
+    pub fn recover_mesh_host_and_release() -> io::Result<RecoveryReport> {
+        let report = recover_mesh_host();
+        let mut slot = HOST.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|host| {
+            host.holdings.is_empty() && host.networks.is_empty() && host.nats.is_empty()
+        }) {
+            *slot = None;
+        }
+        report
     }
 
     const NAT_FAILURE: &str = "the address translation could not be changed";

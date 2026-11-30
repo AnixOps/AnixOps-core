@@ -485,7 +485,17 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
         listen_ports.dedup();
         let mut settings = settings;
         let mut report = HostReport::default();
-        let recovery = recover_host_once(&mut report);
+        // A Windows node with only host group ranges and no listen port
+        // changes nothing on the host (the ranges are left to another
+        // gateway): it takes no host lock for its lifetime, but still puts
+        // back what an earlier run left, holding the lock only for that.
+        let inbound = settings.role == outbound_mesh::Role::Full && !listen_ports.is_empty();
+        let idle = cfg!(windows) && forwards(&settings) && !needs_host_changes(&settings, inbound);
+        let recovery = if idle {
+            recover_host_idle(&mut report)
+        } else {
+            recover_host_once(&mut report)
+        };
         let host = start_host(
             &settings,
             &recovery,
@@ -499,6 +509,7 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
             .then(|| StopTask(tokio::spawn(watch_linux_forwarding(linux_switches()))));
         if forwards(&settings) {
             let withdrawn = withdraw_uncarried(&mut settings, &host.carried);
+            let withdrawn = unreported(withdrawn, &settings.withheld_groups, cfg!(windows));
             if !withdrawn.is_empty() {
                 warn(
                     "advertise_withdrawn",
@@ -631,6 +642,14 @@ pub(crate) enum Recovery {
     Failed(String),
 }
 
+/// Whether this process has already put back what earlier runs left.
+static RECOVERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+#[cfg(windows)]
+fn recover_host_done() -> bool {
+    *RECOVERED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Puts back what an earlier run left, once per process and before any
 /// host change: a second recovery would undo the changes of the networks
 /// already running (Windows refuses it). Only a recovery that went through
@@ -639,7 +658,6 @@ pub(crate) enum Recovery {
 /// it, so no guard is held. Callers are one at a
 /// time (`run`, or the managed networks under their apply lock).
 pub(crate) fn recover_host_once(report: &mut HostReport) -> Recovery {
-    static RECOVERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
     let mut recovered = RECOVERED.lock().unwrap_or_else(|e| e.into_inner());
     if *recovered {
         return Recovery::Done;
@@ -647,6 +665,55 @@ pub(crate) fn recover_host_once(report: &mut HostReport) -> Recovery {
     let outcome = recover_host(report);
     *recovered = matches!(outcome, Recovery::Done);
     outcome
+}
+
+/// Whether an idle recovery (see [`recover_host_idle`]) was already
+/// attempted in this process, whether it went through or failed.
+#[cfg(windows)]
+static IDLE_RECOVERY_ATTEMPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What an idle node (nothing to change on the host) does about recovery:
+/// once per process, and not when the process already recovered through
+/// [`recover_host_once`]. Pure so the decision is tested on every platform.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn idle_recovery_needed(recovered: bool, attempted: bool) -> bool {
+    !recovered && !attempted
+}
+
+/// Recovery for a node that makes no host change (Windows, only host group
+/// ranges and nothing to allow inbound): runs the full recovery of what
+/// earlier runs left (forwarding record, firewall rules, NAT objects) at
+/// most once per process, whether or not a forwarding record exists, and
+/// lets go of the host lock right after, so the node does not hold the lock
+/// for its lifetime. Another process holding the lock owns the leftovers:
+/// no warning. The attempt is marked whether it succeeds or fails. Does not
+/// mark the process as recovered: a network that does change the host still
+/// recovers first.
+#[cfg(windows)]
+pub(crate) fn recover_host_idle(report: &mut HostReport) -> Recovery {
+    use std::sync::atomic::Ordering;
+    // Callers are one at a time, like those of `recover_host_once`.
+    if !idle_recovery_needed(
+        recover_host_done(),
+        IDLE_RECOVERY_ATTEMPTED.swap(true, Ordering::SeqCst),
+    ) {
+        return Recovery::Done;
+    }
+    match platform_windows::mesh_host::recover_mesh_host_and_release() {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {}
+        Err(error) => report.warn(
+            "host_recovery_failed",
+            &format!("what an earlier run left could not be put back: {error}"),
+        ),
+    }
+    Recovery::Done
+}
+
+#[cfg(not(windows))]
+pub(crate) fn recover_host_idle(_report: &mut HostReport) -> Recovery {
+    Recovery::Done
 }
 
 /// Linux: nothing to put back here; the router cleans up under the host
@@ -672,7 +739,7 @@ fn recover_host(_report: &mut HostReport) -> Recovery {
 }
 
 impl HostSide {
-    fn none() -> Self {
+    pub(crate) fn none() -> Self {
         Self {
             forwarder: None,
             carried: Vec::new(),
@@ -684,6 +751,34 @@ impl HostSide {
 /// node with subnets to advertise (requirement R10).
 pub(crate) fn forwards(settings: &MeshSettings) -> bool {
     settings.role == outbound_mesh::Role::Full && !settings.carried_subnets().is_empty()
+}
+
+/// Whether this node makes host changes: it allows inbound traffic to a
+/// listening full node (`inbound`) or forwards to advertised subnets. On
+/// Windows the host group ranges do not count: it cannot carry them, so a
+/// node with only those changes nothing and takes no host lock.
+pub(crate) fn needs_host_changes(settings: &MeshSettings, inbound: bool) -> bool {
+    if inbound {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        settings.role == outbound_mesh::Role::Full
+            && !plain_subnets(settings, &settings.carried_subnets()).is_empty()
+    }
+    #[cfg(not(windows))]
+    {
+        forwards(settings)
+    }
+}
+
+/// The withdrawn subnets less the host group ranges `start_host` already
+/// reported with their own reason (Windows): each range is reported once.
+fn unreported(mut withdrawn: Vec<IpNet>, groups: &[IpNet], windows: bool) -> Vec<IpNet> {
+    if windows {
+        withdrawn.retain(|subnet| !groups.contains(subnet));
+    }
+    withdrawn
 }
 
 /// Keeps only the advertised subnets the machine carries, host group
@@ -712,17 +807,50 @@ pub(crate) fn withdraw_uncarried(settings: &mut MeshSettings, carried: &[IpNet])
     withdrawn
 }
 
-/// Spec §15.7 rule 3 wants no address translation between a host group
-/// and the mesh; macOS and Windows translate what they forward (see
-/// `docs/manual-intervention.md`).
-#[cfg(any(target_os = "macos", windows))]
-fn warn_translated_groups(settings: &MeshSettings, report: &mut HostReport) {
-    if !settings.gateway_groups().is_empty() {
-        report.warn(
-            "forwarding",
-            "this host translates the source of the traffic it forwards for host groups; run host group gateways on Linux",
-        );
-    }
+/// Why a Windows node leaves its host group ranges to the other gateway:
+/// WinNAT translates by the internal prefix and cannot exempt a
+/// destination, so it cannot carry a range without address translation
+/// (spec §15.7 rule 3).
+pub(crate) const WINDOWS_GROUPS_WITHHELD: &str = "Windows cannot carry host group ranges without address translation; this node does not advertise them, so the group needs a gateway on another platform";
+
+/// The ranges of the host groups this node is a gateway or standby gateway
+/// of.
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+pub(crate) fn group_ranges(settings: &MeshSettings) -> Vec<IpNet> {
+    settings
+        .gateway_groups()
+        .into_iter()
+        .map(|(group, _)| group.cidr)
+        .collect()
+}
+
+/// `subnets` less the host group ranges of this node: what a host that
+/// translates addresses (Windows) can be given. The ranges stay out of
+/// what it carries, so [`withdraw_uncarried`] and the managed networks
+/// withhold them for the other gateway.
+#[cfg(any(windows, test))]
+pub(crate) fn plain_subnets(settings: &MeshSettings, subnets: &[IpNet]) -> Vec<IpNet> {
+    let groups = group_ranges(settings);
+    subnets
+        .iter()
+        .copied()
+        .filter(|subnet| !groups.contains(subnet))
+        .collect()
+}
+
+/// The LAN entries to translate towards: those of plain advertised
+/// subnets. Host group ranges are forwarded but not translated (spec §15.7
+/// rule 3), so no `nat` rule names them.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn nat_targets(
+    settings: &MeshSettings,
+    lan: &[(String, IpNet)],
+) -> Vec<(String, IpNet)> {
+    let groups = group_ranges(settings);
+    lan.iter()
+        .filter(|(_, subnet)| !groups.contains(subnet))
+        .cloned()
+        .collect()
 }
 
 /// Subnets as `a, b, c`.
@@ -824,7 +952,6 @@ pub(crate) fn start_host(
         report.forwarding("not_needed", None);
         return HostSide::none();
     }
-    warn_translated_groups(settings, report);
     let (v4, v6): (Vec<IpNet>, Vec<IpNet>) = settings
         .carried_subnets()
         .iter()
@@ -869,7 +996,8 @@ pub(crate) fn start_host(
         Box::new(MacSystem),
         dir,
         &settings.network_name,
-        lan.clone(),
+        // Host group ranges are forwarded, not translated.
+        nat_targets(settings, &lan),
         &settings.virtual_subnets(),
     ) {
         Ok((forwarding, warnings)) => {
@@ -917,6 +1045,15 @@ pub(crate) fn start_host(
     listen_ports: &[u16],
     report: &mut HostReport,
 ) -> HostSide {
+    // Windows never carries host group ranges: said once, with this reason,
+    // whatever else happens to the host changes.
+    let groups = group_ranges(settings);
+    if !groups.is_empty() {
+        report.warn(
+            "advertise_withdrawn",
+            &format!("{}: {WINDOWS_GROUPS_WITHHELD}", join_subnets(&groups)),
+        );
+    }
     let refused = match recovery {
         Recovery::Done => None,
         Recovery::Busy(detail) => {
@@ -949,14 +1086,20 @@ pub(crate) fn start_host(
             carried: Vec::new(),
         };
     }
-    warn_translated_groups(settings, report);
     let ipv6 = settings.address_v6.is_some();
-    let wanted: Vec<IpNet> = settings
-        .carried_subnets()
-        .iter()
-        .copied()
+    // Host group ranges are left out: WinNAT would translate them.
+    let wanted: Vec<IpNet> = plain_subnets(settings, &settings.carried_subnets())
+        .into_iter()
         .filter(|subnet| ipv6 || subnet.is_ipv4())
         .collect();
+    if wanted.is_empty() {
+        // Only host group ranges: nothing to forward or translate.
+        report.forwarding("not_needed", None);
+        return HostSide {
+            forwarder: Some(Box::new(host)),
+            carried: Vec::new(),
+        };
+    }
     let lan = match host_interfaces(interface) {
         Ok(found) => host_routes::lan_interfaces(&found.lan, &wanted, interface),
         Err(error) => {
@@ -1066,7 +1209,10 @@ pub(crate) fn start_host(
     let Some(wanted) = linux_wanted(settings, interface, report) else {
         return HostSide::none();
     };
-    match LinuxRouter::start(interface, &settings.virtual_subnets(), &wanted) {
+    // The host group ranges are forwarded but not masqueraded (§15.7
+    // rule 3); the router's table names them apart from the plain subnets.
+    let groups = group_ranges(settings);
+    match LinuxRouter::start(interface, &settings.virtual_subnets(), &wanted, &groups) {
         Ok((router, routed, alerts)) => {
             for alert in alerts {
                 report.warn(alert.code, &alert.detail);
@@ -1090,8 +1236,8 @@ pub(crate) fn start_host(
 
 #[cfg(target_os = "linux")]
 impl HostForwarder for crate::forward_linux::LinuxRouter {
-    /// The router translates the virtual subnets only (routes into the
-    /// mesh from other nodes need a route back), so this changes nothing.
+    /// The router names the virtual subnets only (routes into the mesh
+    /// from other nodes need a route back), so this changes nothing.
     fn set_sources(&mut self, _sources: &[IpNet]) -> io::Result<()> {
         Ok(())
     }
@@ -1573,6 +1719,76 @@ mod tests {
         // The groups stay known (custom paths and names are checked
         // against them).
         assert_eq!(settings.host_groups.len(), 3);
+    }
+
+    #[test]
+    fn group_ranges_are_forwarded_but_never_translated() {
+        let net = |text: &str| IpNet::parse(text).unwrap();
+        let text = serde_json::json!({
+            "config_version": 1,
+            "network": { "name": "office", "secret": "s3cret", "kind": "legacy" },
+            "node": { "address": "10.144.144.5/24", "role": "full", "instance_id": "gw-a" },
+            "peers": [{ "server": "peer.example", "port": 40000 }],
+            "subnets": { "advertise": ["192.168.10.0/24"] },
+            "host_groups": [
+                { "cidr": "10.127.1.0/24", "gateway": "gw-a" },
+                { "cidr": "10.127.2.0/24", "gateway": "gw-b", "backup_gateway": "gw-a" },
+                { "cidr": "10.127.3.0/24", "gateway": "gw-b" },
+            ],
+        })
+        .to_string();
+        let settings = settings_from_json(&text).expect("valid");
+        let carried = settings.carried_subnets();
+        assert_eq!(carried.len(), 3);
+        // A host that translates (Windows) is given the plain subnet only,
+        // so the group ranges are withheld for the other gateway.
+        assert_eq!(
+            plain_subnets(&settings, &carried),
+            vec![net("192.168.10.0/24")]
+        );
+        let lan = vec![
+            ("en0".to_owned(), net("192.168.10.0/24")),
+            ("en1".to_owned(), net("10.127.1.0/24")),
+            ("en0".to_owned(), net("10.127.2.0/24")),
+        ];
+        // macOS: forwarded on every LAN interface, translated only towards
+        // the plain subnet.
+        assert_eq!(
+            nat_targets(&settings, &lan),
+            vec![("en0".to_owned(), net("192.168.10.0/24"))]
+        );
+        // Only group ranges: forwarding without any translation target.
+        assert!(nat_targets(&settings, &lan[1..]).is_empty());
+        let plain = plain_subnets(&settings, &carried);
+        let mut settings = settings;
+        let withdrawn = withdraw_uncarried(&mut settings, &plain);
+        assert_eq!(withdrawn, vec![net("10.127.1.0/24"), net("10.127.2.0/24")]);
+        assert_eq!(
+            settings.withheld_groups,
+            vec![net("10.127.1.0/24"), net("10.127.2.0/24")]
+        );
+        assert!(WINDOWS_GROUPS_WITHHELD.starts_with("Windows cannot carry host group ranges"));
+        assert!(WINDOWS_GROUPS_WITHHELD.ends_with("needs a gateway on another platform"));
+        // Windows: the group ranges were reported by `start_host`; the
+        // generic warning lists only the rest. Elsewhere it lists all.
+        let all = vec![net("192.168.10.0/24"), net("10.127.1.0/24")];
+        let groups = vec![net("10.127.1.0/24")];
+        assert_eq!(
+            unreported(all.clone(), &groups, true),
+            vec![net("192.168.10.0/24")]
+        );
+        assert_eq!(unreported(all.clone(), &groups, false), all);
+    }
+
+    #[test]
+    fn an_idle_node_recovers_once_per_process_unless_already_recovered() {
+        // Nothing recovered, no idle attempt yet: recover (no record needed).
+        assert!(idle_recovery_needed(false, false));
+        // An earlier idle attempt, successful or not: not again.
+        assert!(!idle_recovery_needed(false, true));
+        // This process already recovered: the record is its own guards'.
+        assert!(!idle_recovery_needed(true, false));
+        assert!(!idle_recovery_needed(true, true));
     }
 
     fn config(address: &str) -> String {
