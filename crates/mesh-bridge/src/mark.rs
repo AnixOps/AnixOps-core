@@ -1,5 +1,5 @@
-//! The content of the host-wide active mark
-//! ([`crate::lock::ACTIVE_MARK_PATH`]) and the cleanup that goes with it.
+//! The content of the host-wide active mark ([`MARK_NAME`] in the host
+//! directory, [`crate::hostdir`]) and the cleanup that goes with it.
 //!
 //! The external bridge and the Linux subnet router both write the mark
 //! before they install their first table and remove it once a cleanup left
@@ -15,14 +15,21 @@
 //! Keeping the format and the cleanup in one place means the bridge and the
 //! router cannot disagree about what a mark holds. All functions here
 //! expect the caller to hold the host-wide lock ([`crate::lock`]).
+//!
+//! The mark is reached only through the checked host directory
+//! ([`HostDir`]). New versions write only the new mark; a legacy mark
+//! ([`crate::hostdir::LEGACY_MARK_PATH`], read through 0.4.x, removed in
+//! 0.5.0) counts as a
+//! leftover: [`cleanup`] reads it with the new one and deletes it after a
+//! successful cleanup.
 
 use std::io;
-use std::path::Path;
 use std::sync::Mutex;
 
 use outbound_mesh::IpNet;
 
 use crate::apply::{cleanup_marked, FlowLists, Host, IPV4_FORWARD};
+use crate::hostdir::{Access, HostDir, LEGACY_MARK_PATH, MARK_NAME};
 
 /// Largest active mark read back: it holds the lists of tracked
 /// connections still to be deleted.
@@ -63,30 +70,17 @@ struct StoredLists {
     destinations: Vec<String>,
 }
 
-/// Opens the mark without following a link, as [`touch`] writes it.
-fn open_mark(mark: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    // `libc` is a dependency on Linux only, which is where marks are used.
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(mark)
-}
-
 /// Reads the mark; an empty one gives the default content. A missing mark
 /// is `NotFound`: whether that means "nothing to do" is the caller's call.
-pub fn read(mark: &Path) -> io::Result<MarkContent> {
+pub fn read(dir: &HostDir) -> io::Result<MarkContent> {
+    parse(dir.open_file(MARK_NAME, Access::Read)?)
+}
+
+/// The content of an open mark file.
+fn parse(file: std::fs::File) -> io::Result<MarkContent> {
     use std::io::Read as _;
     let mut text = String::new();
-    open_mark(mark, std::fs::OpenOptions::new().read(true))?
-        .take(MAX_MARK_BYTES + 1)
-        .read_to_string(&mut text)?;
+    file.take(MAX_MARK_BYTES + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_MARK_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -122,7 +116,7 @@ pub fn read(mark: &Path) -> io::Result<MarkContent> {
 
 /// Replaces the mark's content, creating the mark when it is missing, and
 /// syncs it.
-pub fn write(mark: &Path, content: &MarkContent) -> io::Result<()> {
+pub fn write(dir: &HostDir, content: &MarkContent) -> io::Result<()> {
     use std::io::Write as _;
     let texts = |nets: &[IpNet]| -> Vec<String> { nets.iter().map(ToString::to_string).collect() };
     let stored = StoredMark {
@@ -138,13 +132,7 @@ pub fn write(mark: &Path, content: &MarkContent) -> io::Result<()> {
         lost: content.lost.clone(),
     };
     let text = serde_json::to_vec(&stored).map_err(io::Error::other)?;
-    let mut file = open_mark(
-        mark,
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true),
-    )?;
+    let mut file = dir.open_file(MARK_NAME, Access::Replace)?;
     file.write_all(&text)?;
     file.sync_all()
 }
@@ -160,26 +148,26 @@ static UPDATE: Mutex<()> = Mutex::new(());
 /// update lock. A missing mark counts as an empty one and is created. An
 /// unreadable mark is an error and is not written over, since that would
 /// lose what it records.
-pub fn update<T>(mark: &Path, change: impl FnOnce(&mut MarkContent) -> T) -> io::Result<T> {
-    modify(mark, true, change).map(|done| done.expect("the mark is created when missing"))
+pub fn update<T>(dir: &HostDir, change: impl FnOnce(&mut MarkContent) -> T) -> io::Result<T> {
+    modify(dir, true, change).map(|done| done.expect("the mark is created when missing"))
 }
 
 /// [`update`] for a mark that is there: a missing mark is left missing and
 /// `change` does not run (`None`).
 pub fn update_existing<T>(
-    mark: &Path,
+    dir: &HostDir,
     change: impl FnOnce(&mut MarkContent) -> T,
 ) -> io::Result<Option<T>> {
-    modify(mark, false, change)
+    modify(dir, false, change)
 }
 
 fn modify<T>(
-    mark: &Path,
+    dir: &HostDir,
     create: bool,
     change: impl FnOnce(&mut MarkContent) -> T,
 ) -> io::Result<Option<T>> {
     let _serial = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
-    let (content, existed) = match read(mark) {
+    let (content, existed) = match read(dir) {
         Ok(content) => (content, true),
         Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
             (MarkContent::default(), false)
@@ -190,21 +178,15 @@ fn modify<T>(
     let mut changed = content.clone();
     let done = change(&mut changed);
     if !existed || changed != content {
-        write(mark, &changed)?;
+        write(dir, &changed)?;
     }
     Ok(Some(done))
 }
 
 /// Writes the mark before a table is installed; what it holds stays.
-pub fn touch(mark: &Path) -> io::Result<()> {
-    open_mark(
-        mark,
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false),
-    )
-    .and_then(|file| file.sync_all())
+pub fn touch(dir: &HostDir) -> io::Result<()> {
+    dir.open_file(MARK_NAME, Access::Touch)
+        .and_then(|file| file.sync_all())
 }
 
 /// Removes every bridge and router table on the host and the tracked
@@ -214,7 +196,14 @@ pub fn touch(mark: &Path) -> io::Result<()> {
 ///
 /// When tables were removed without their lists being read (now or in an
 /// earlier run, recorded as `lost`), the mark stays and the error persists
-/// until an operator removes the mark by hand.
+/// until an operator removes the mark by hand. A `lost` record in a legacy
+/// mark is carried into the new mark first; the old mark is deleted only
+/// after the new one holds it.
+///
+/// A legacy mark is read with the new one (what it lists is done too) and
+/// deleted last. When it cannot be deleted (no permission) the tables are
+/// gone and the error says so; the old mark stays, so the next start
+/// cleans up again.
 ///
 /// When something is left, the mark stays, with the connections still to be
 /// deleted written into it. An unreadable mark does not keep the tables:
@@ -223,12 +212,28 @@ pub fn touch(mark: &Path) -> io::Result<()> {
 /// the tables and connections are gone, so that a failure to write it
 /// leaves the mark (without its pending lists, which are done) for the next
 /// cleanup to try again.
-pub fn cleanup(host: &dyn Host, mark: &Path) -> io::Result<usize> {
-    let (content, unreadable) = match read(mark) {
+pub fn cleanup(host: &dyn Host, dir: &HostDir) -> io::Result<usize> {
+    let (mut content, mut unreadable) = match read(dir) {
         Ok(content) => (content, None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (MarkContent::default(), None),
         Err(error) => (MarkContent::default(), Some(error)),
     };
+    match dir
+        .legacy_mark_file()
+        .and_then(|file| file.map(parse).transpose())
+    {
+        Ok(Some(old)) => {
+            content.pending.extend(old.pending);
+            content.ipv4_forward_was_off |= old.ipv4_forward_was_off;
+            content.lost = content.lost.or(old.lost);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            if unreadable.is_none() {
+                unreadable = Some(error);
+            }
+        }
+    }
     let count = match cleanup_marked(host, &content.pending) {
         Ok(count) => count,
         Err(failure) => {
@@ -238,7 +243,7 @@ pub fn cleanup(host: &dyn Host, mark: &Path) -> io::Result<usize> {
                     ipv4_forward_was_off: content.ipv4_forward_was_off,
                     lost: failure.lost.or(content.lost),
                 };
-                if let Err(error) = write(mark, &rest) {
+                if let Err(error) = write(dir, &rest) {
                     return Err(io::Error::new(
                         failure.error.kind(),
                         format!(
@@ -264,7 +269,7 @@ pub fn cleanup(host: &dyn Host, mark: &Path) -> io::Result<usize> {
                 ipv4_forward_was_off: true,
                 lost: content.lost.clone(),
             };
-            return Err(match write(mark, &rest) {
+            return Err(match write(dir, &rest) {
                 Ok(()) => io::Error::new(
                     error.kind(),
                     format!("IPv4 forwarding could not be switched off again: {error}"),
@@ -281,49 +286,64 @@ pub fn cleanup(host: &dyn Host, mark: &Path) -> io::Result<usize> {
     }
     if let Some(lost) = &content.lost {
         // What was pending is done and forwarding is back; only the unread
-        // tables remain, so the mark keeps just that.
+        // tables remain, so the mark keeps just that. A `lost` that came
+        // from a legacy mark is now in the new mark (written and synced
+        // first), so the old mark may go; if it cannot, it stays and holds
+        // the same record.
         let message = format!(
-            "bridge tables were removed without reading their lists; tracked connections set up through them may remain until the mark {} is removed by hand (docs/manual-intervention.md): {lost}",
-            mark.display()
+            "bridge tables were removed without reading their lists; tracked connections set up through them may remain until the mark {} (and {LEGACY_MARK_PATH}, if present) is removed by hand (docs/manual-intervention.md): {lost}",
+            dir.mark_path().display()
         );
         let rest = MarkContent {
             lost: Some(lost.clone()),
             ..MarkContent::default()
         };
-        return Err(match write(mark, &rest) {
-            Ok(()) => io::Error::other(message),
+        return Err(match write(dir, &rest) {
+            Ok(()) => {
+                let _ = dir.remove_legacy_mark();
+                io::Error::other(message)
+            }
             Err(error) => io::Error::other(format!(
                 "{message}; and the mark could not keep the rest: {error}"
             )),
         });
     }
-    match std::fs::remove_file(mark) {
+    match dir.remove_file(MARK_NAME) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
+    }
+    if let Err(error) = dir.remove_legacy_mark() {
+        return Err(io::Error::new(
+            error.kind(),
+            format!(
+                "bridge tables removed, but the old active mark {LEGACY_MARK_PATH} could not \
+                 be deleted; it is cleaned up again at the next start (a process that is not \
+                 root cannot delete a root-owned one: run `anixops-mesh restore-host` as root): {error}"
+            ),
+        ));
     }
     Ok(count)
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use super::*;
     use crate::apply::tests::FakeHost;
     use crate::conntrack::test_flow;
 
-    fn mark_path(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("mesh-bridge-mark-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("active")
+    use crate::hostdir::tests::private_dir;
+    use crate::hostdir::Legacy;
+
+    /// A host directory in a fresh private temp directory.
+    fn mark_path(name: &str) -> HostDir {
+        HostDir::at(private_dir(&format!("mark-{name}")))
     }
 
-    fn remove(mark: &Path) {
-        let _ = std::fs::remove_dir_all(mark.parent().unwrap());
+    fn remove(dir: &HostDir) {
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     fn net(text: &str) -> IpNet {
@@ -345,22 +365,25 @@ mod tests {
             };
             write(&mark, &content).unwrap();
             assert_eq!(read(&mark).unwrap(), content);
-            let text = std::fs::read_to_string(&mark).unwrap();
+            let text = std::fs::read_to_string(mark.mark_path()).unwrap();
             assert_eq!(text.contains("ipv4_forward_was_off"), flag);
         }
         // Without the flag the bytes are those written before it existed.
         write(&mark, &MarkContent::default()).unwrap();
-        assert_eq!(std::fs::read(&mark).unwrap(), br#"{"pending":[]}"#);
+        assert_eq!(
+            std::fs::read(mark.mark_path()).unwrap(),
+            br#"{"pending":[]}"#
+        );
         remove(&mark);
     }
 
     #[test]
     fn an_empty_mark_and_an_old_mark_parse() {
         let mark = mark_path("old");
-        std::fs::write(&mark, "").unwrap();
+        std::fs::write(mark.mark_path(), "").unwrap();
         assert_eq!(read(&mark).unwrap(), MarkContent::default());
         std::fs::write(
-            &mark,
+            mark.mark_path(),
             r#"{"pending":[{"sources":["10.144.0.0/24"],"destinations":["192.168.10.0/24"]}]}"#,
         )
         .unwrap();
@@ -382,7 +405,7 @@ mod tests {
             r#"{"pending":[{"sources":["nope"],"destinations":[]}]}"#,
             "not the mark",
         ] {
-            std::fs::write(&mark, text).unwrap();
+            std::fs::write(mark.mark_path(), text).unwrap();
             assert_eq!(
                 read(&mark).unwrap_err().kind(),
                 io::ErrorKind::InvalidData,
@@ -399,7 +422,7 @@ mod tests {
         write(&mark, &MarkContent::default()).unwrap();
         assert_eq!(cleanup(host.as_ref(), &mark).unwrap(), 0);
         assert_eq!(host.v4(), "1", "no record, no change");
-        assert!(!mark.exists());
+        assert!(!mark.mark_path().exists());
 
         write(
             &mark,
@@ -412,7 +435,7 @@ mod tests {
         .unwrap();
         assert_eq!(cleanup(host.as_ref(), &mark).unwrap(), 0);
         assert_eq!(host.v4(), "0");
-        assert!(!mark.exists());
+        assert!(!mark.mark_path().exists());
 
         // No mark at all: nothing recorded, nothing changed.
         host.sysctl
@@ -434,9 +457,9 @@ mod tests {
         let content = read(&mark).unwrap();
         assert_eq!(content.pending, vec![lists()]);
         assert!(content.ipv4_forward_was_off);
-        std::fs::write(&mark, "not the mark").unwrap();
+        std::fs::write(mark.mark_path(), "not the mark").unwrap();
         assert!(update(&mark, |_| ()).is_err());
-        assert_eq!(std::fs::read(&mark).unwrap(), b"not the mark");
+        assert_eq!(std::fs::read(mark.mark_path()).unwrap(), b"not the mark");
         remove(&mark);
     }
 
@@ -444,7 +467,7 @@ mod tests {
     fn update_existing_leaves_a_missing_mark_missing() {
         let mark = mark_path("update-existing");
         assert_eq!(update_existing(&mark, |_| 1).unwrap(), None);
-        assert!(!mark.exists());
+        assert!(!mark.mark_path().exists());
         write(&mark, &MarkContent::default()).unwrap();
         assert_eq!(update_existing(&mark, |_| 1).unwrap(), Some(1));
         remove(&mark);
@@ -468,7 +491,7 @@ mod tests {
         touch(&mark).unwrap();
         assert_eq!(cleanup(host.as_ref(), &mark).unwrap(), 1);
         assert!(host.tables.lock().unwrap().is_empty());
-        assert!(!mark.exists());
+        assert!(!mark.mark_path().exists());
         remove(&mark);
     }
 
@@ -502,7 +525,7 @@ mod tests {
         assert_eq!(cleanup(host.as_ref(), &mark).unwrap(), 0);
         assert!(host.flows.lock().unwrap().is_empty());
         assert_eq!(host.v4(), "0");
-        assert!(!mark.exists());
+        assert!(!mark.mark_path().exists());
         remove(&mark);
     }
 
@@ -518,7 +541,9 @@ mod tests {
         assert_eq!(read(&mark).unwrap(), content);
         // Without `lost` the bytes carry no such field.
         write(&mark, &MarkContent::default()).unwrap();
-        assert!(!std::fs::read_to_string(&mark).unwrap().contains("lost"));
+        assert!(!std::fs::read_to_string(mark.mark_path())
+            .unwrap()
+            .contains("lost"));
 
         write(&mark, &content).unwrap();
         let host = FakeHost::with_forwarding("1", "0");
@@ -529,15 +554,84 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_record_in_an_old_mark_moves_into_the_new_mark() {
+        let dir = with_old_mark("old-lost", |path| path.join("old-mark"));
+        let old = dir.legacy().unwrap().mark.clone();
+        std::fs::write(&old, r#"{"pending":[],"lost":"list failed"}"#).unwrap();
+        let host = FakeHost::with_forwarding("1", "0");
+        let error = cleanup(host.as_ref(), &dir).unwrap_err();
+        assert!(error.to_string().contains("removed by hand"), "{error}");
+        assert_eq!(read(&dir).unwrap().lost.as_deref(), Some("list failed"));
+        assert!(!old.exists(), "deleted once the new mark holds the record");
+        assert!(dir.has_mark());
+        remove(&dir);
+    }
+
+    #[test]
     fn an_unreadable_mark_stays_with_the_error() {
         let mark = mark_path("garbled");
-        std::fs::write(&mark, "not the mark").unwrap();
+        std::fs::write(mark.mark_path(), "not the mark").unwrap();
         let host = FakeHost::with_forwarding("1", "0");
         assert_eq!(
             cleanup(host.as_ref(), &mark).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        assert_eq!(std::fs::read(&mark).unwrap(), b"not the mark");
+        assert_eq!(std::fs::read(mark.mark_path()).unwrap(), b"not the mark");
         remove(&mark);
+    }
+
+    fn with_old_mark(
+        name: &str,
+        mark: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
+    ) -> HostDir {
+        let path = private_dir(&format!("mark-{name}"));
+        let legacy = Legacy {
+            lock: path.join("old.lock"),
+            mark: mark(&path),
+        };
+        HostDir::at(&path).with_legacy(legacy)
+    }
+
+    #[test]
+    fn an_old_mark_is_a_leftover_that_a_cleanup_reads_and_deletes() {
+        let dir = with_old_mark("old-mark", |path| path.join("old-mark"));
+        let old = dir.legacy().unwrap().mark.clone();
+        assert!(!dir.has_mark());
+        std::fs::write(&old, r#"{"pending":[],"ipv4_forward_was_off":true}"#).unwrap();
+        assert!(dir.has_mark(), "the old mark counts");
+        let host = FakeHost::with_forwarding("1", "0");
+        assert_eq!(cleanup(host.as_ref(), &dir).unwrap(), 0);
+        assert_eq!(host.v4(), "0", "what the old mark recorded is done");
+        assert!(!old.exists(), "deleted after the cleanup");
+        assert!(
+            !dir.mark_path().exists(),
+            "new versions write only the new mark"
+        );
+        assert!(!dir.has_mark());
+        remove(&dir);
+    }
+
+    #[test]
+    fn an_old_mark_that_cannot_be_deleted_is_reported_and_kept_for_the_next_start() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root may delete anything
+        }
+        let dir = with_old_mark("old-mark-kept", |path| path.join("sub").join("old-mark"));
+        let old = dir.legacy().unwrap().mark.clone();
+        let sub = old.parent().unwrap().to_owned();
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&old, "").unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let host = FakeHost::with_forwarding("1", "0");
+        let error = cleanup(host.as_ref(), &dir).unwrap_err();
+        assert!(error.to_string().contains("old active mark"), "{error}");
+        assert!(old.exists());
+        assert!(dir.has_mark(), "the next start cleans up again");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(cleanup(host.as_ref(), &dir).unwrap(), 0);
+        assert!(!old.exists());
+        remove(&dir);
     }
 }

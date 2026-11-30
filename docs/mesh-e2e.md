@@ -34,7 +34,7 @@
 | E10 | 端口或虚拟网卡被占用时拒绝启动并给出冲突原因 | R12 | 启用 | 退出码 3，stderr 最后一行 `{"error":"conflict","conflict":"port_in_use"}` 与 `tun_in_use`；已运行的节点不受影响 |
 | E11 | 旧网（默认模式）中我方节点互访 | R2 | 启用 | `kind = legacy`、`secure_mode = false`、`aes-gcm` |
 | E12 | 未加密网络须显式选择，未选择的节点丢弃明文流量 | R14 | 启用 | 显式 `cipher: none` 的两节点互通；未选择的第三个节点 15 秒无应答 |
-| E13 | 受管网络的完整节点通告局域网子网，远端节点经组网访问局域网主机 | R10、R17 | 启用 | 同 E06，网关改为 anixcore 受管节点（经 `PUT /v1/mesh` 下发，先取本机静态公钥再下发含本机的成员清单）：网关起始 `ip_forward` 为 0，局域网主机没有回程路由；到达后断言表 `anixops_router_<anixmesh-0 的十六进制>` 存在、`ip_forward` 为 1、活动标记 `anixops-mesh-bridge-active` 记录原值为关；`PUT` 空网络列表后表已删、`ip_forward` 回到 0；anixcore 退出后标记已删 |
+| E13 | 受管网络的完整节点通告局域网子网，远端节点经组网访问局域网主机 | R10、R17 | 启用 | 同 E06，网关改为 anixcore 受管节点（经 `PUT /v1/mesh` 下发，先取本机静态公钥再下发含本机的成员清单）：网关起始 `ip_forward` 为 0，局域网主机没有回程路由；到达后断言表 `anixops_router_<anixmesh-0 的十六进制>` 存在、`ip_forward` 为 1、活动标记 `anixops-mesh-host/bridge-active` 记录原值为关；`PUT` 空网络列表后表已删、`ip_forward` 回到 0；anixcore 退出后标记已删 |
 | P01 | 两地区各两台边界节点经骨干互联，跨地区互访 | R18、R19、R22 | 待启用 | 骨干逻辑已合并（#342），但开源构建没有骨干链路实现（`engine-outbound` 只有注册接口），实际链路场景在闭源构建中运行；边界节点只能由 anixcore 受管模式启动 |
 | P02 | 一台边界节点下线后跨地区流量改走同区另一台边界节点 | R19 | 待启用 | 同 P01 |
 | P03 | 地区间直连劣化时经第三地区绕行，恢复后切回 | R19 | 待启用 | 同 P01，另需第三地区；netem 制造劣化 |

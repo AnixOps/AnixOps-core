@@ -44,7 +44,7 @@ External network bridges of those networks (spec §15.12) stay off unless
 the config sets `"mesh_external_bridge": true`. Off, `anixcore` never runs
 `nft` or touches conntrack, except to remove, under the host lock, the
 bridge tables a node program left on this host (marked by
-`/run/anixops-mesh-bridge-active` while a bridge may be installed).
+`/run/anixops-mesh-host/bridge-active` while a bridge may be installed).
 
 The inter-region backbone of those networks (a border node's top-level
 `backbone` section) stays off unless the config sets
