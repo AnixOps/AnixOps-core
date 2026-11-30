@@ -331,7 +331,7 @@ run timeout 10 "${binary}" device-config --state-dir "${rich}"
 rm -f "${config}"
 # No configuration yet: no networks.
 run "${binary}" device-config --state-dir "${rich}"
-if [ "${code}" -ne 0 ] || [ "${out}" != '{"data":{"networks":[]},"regions":false}' ]; then
+if [ "${code}" -ne 0 ] || [ "${out}" != '{"data":{"networks":[]},"region":null,"region_requests":[],"regions":false}' ]; then
   fail "device-config without a file: ${code}: ${out}${err}"
 fi
 echo "::endgroup::"
