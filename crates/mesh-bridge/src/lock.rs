@@ -272,6 +272,8 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             return;
         }
+        // CI greps for this line to prove the root branch ran.
+        eprintln!("root branch: the_lock_root_took_and_released_is_the_service_users");
         const SERVICE: u32 = 65534;
         let path = private_dir("lock-root");
         std::os::unix::fs::chown(&path, Some(SERVICE), Some(SERVICE)).unwrap();

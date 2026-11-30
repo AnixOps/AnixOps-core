@@ -817,6 +817,8 @@ pub(crate) mod tests {
         if euid() != 0 {
             return;
         }
+        // CI greps for this line to prove the root branch ran.
+        eprintln!("root branch: root_hands_new_files_to_the_directory_owner");
         const SERVICE: u32 = 65534;
         let path = private_dir("root-chown");
         std::os::unix::fs::chown(&path, Some(SERVICE), Some(SERVICE)).unwrap();
