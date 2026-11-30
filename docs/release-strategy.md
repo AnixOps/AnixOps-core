@@ -141,6 +141,11 @@ PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节，而是新增 `changelo
 2. **准备 RC**：对 `release/X.Y` 提 PR，把 workspace 版本改为 `X.Y.Z-rc.N`、编译片段新增 CHANGELOG 小节（含“从上一个小版本升级”：配置、命令行、C ABI、管理接口的变化与示例），CI 全绿后合入。
 3. **验证同一提交**：确认待打标签的提交就是 `release/X.Y` 上 CI 成功的提交；可先以 `workflow_dispatch`（从 `release/X.Y`、输入同一版本号）跑一次发布验证。
    从内核 0.4 起，同一提交的「Mesh end-to-end」工作流（[组网端到端实验床](mesh-e2e.md)）也必须为 `completed` 且 `success`；仍为「待启用」的场景，其功能须在发布说明中标为未启用。
+   RC 前组网实验床必须全绿，且在 RC 提交上满足：
+   - 本仓库「Mesh end-to-end」工作流（`.github/scripts/mesh-e2e/`，场景 P01–P04 等）为 `completed` 且 `success`。
+   - 闭源仓库「Mesh backbone end-to-end」工作流（`.github/workflows/mesh-backbone-e2e.yml`，场景 P01–P03，覆盖地区、边界与骨干）为 `completed` 且 `success`。
+   - 两个工作流各以 `repeat=10` 手动触发一次重复运行，须 10/10 通过；任何一轮失败都视为未通过，修复后重新运行。
+   - 标为「待启用」的场景不得放宽、跳过或改判；对应功能在发布说明中标为未启用，待启用条件满足后才能计入通过。
 4. **打 RC 标签**：经负责人同意后推送 `vX.Y.Z-rc.N`，发布工作流产出预发布版本。
 5. **内核验收**：用脱敏的上一个小版本配置（`v0.3.0` 用 `v0.2.0` 配置）验证候选版能加载配置、启动并完成一次实际连接；对有变化的字段给出升级前后示例；用升级前备份验证回退到上一个小版本可用。
 6. **客户端验收**：客户端测试构建固定到 RC 标签的提交 SHA，在受影响平台验证构建、启动、连接与断开；C ABI 有变化时必须包含实际使用该接口的 Apple 客户端；记录客户端提交与内核提交的对应关系。
