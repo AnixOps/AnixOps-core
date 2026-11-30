@@ -424,7 +424,8 @@ calls
 calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/service", "/etc/anixops-mesh" \]' || {
 	# What the init script logged, and the run directories it works in.
 	cat /tmp/fakebin/log
-	ls -ld /run /var/run /run/anixops-mesh-host || true
+	ls -ld /run /var/run "$(/usr/bin/anixops-mesh host-dir 2> /dev/null)" || true
+	ls -la /var/run /run 2> /dev/null || true
 	fail "instance command"
 }
 calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/firewall", "watch" \]' || fail "firewall instance command"
@@ -563,9 +564,20 @@ as_service /etc/anixops-mesh/token
 end
 
 step "Host directory and leftovers of earlier versions"
-host_dir=/run/anixops-mesh-host
-old_lock=/run/anixops-mesh-host.lock
-old_mark=/run/anixops-mesh-bridge-active
+# Where the program puts them: OpenWrt has no /run, so /var/run, and the
+# directory is not the root-owned firewall run directory /var/run/anixops-mesh.
+host_dir="$(/usr/bin/anixops-mesh host-dir)" || fail "host-dir failed"
+case "${host_dir}" in
+/*/anixops-mesh-host) ;;
+*) fail "host-dir printed '${host_dir}'" ;;
+esac
+host_root="${host_dir%/anixops-mesh-host}"
+old_lock="${host_root}/anixops-mesh-host.lock"
+old_mark="${host_root}/anixops-mesh-bridge-active"
+if [ ! -d /run ]; then
+	[ "${host_dir}" = /var/run/anixops-mesh-host ] || fail "without /run the host directory must be /var/run/anixops-mesh-host, not ${host_dir}"
+fi
+[ "${host_dir}" != /var/run/anixops-mesh ] || fail "the host directory must not be the firewall's run directory"
 host_reset() {
 	[ -z "${holder:-}" ] || kill "${holder}" 2> /dev/null || true
 	holder=
@@ -865,7 +877,7 @@ write_networks ''
 # machine must also carry the advertised subnet, or the program withdraws
 # the advertisement: an address of 192.168.1.0/24 on a dummy interface (on
 # loopback when the kernel has no dummy link type); removed again below.
-host_dir=/run/anixops-mesh-host
+host_dir="$(/usr/bin/anixops-mesh host-dir)" || fail "host-dir failed"
 mkdir -p "${host_dir}"
 chmod 0700 "${host_dir}"
 chown "${svc_owner}" "${host_dir}"

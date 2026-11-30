@@ -18,10 +18,12 @@ SERVICE=/usr/libexec/anixops-mesh/service
 FIREWALL=/usr/libexec/anixops-mesh/firewall
 PROGRAM=/usr/bin/anixops-mesh
 # The host directory of the program's host-wide lock and active mark (spec
-# section 15.12 item 9) and the files of the versions before it.
-HOST_DIR=/run/anixops-mesh-host
-OLD_LOCK=/run/anixops-mesh-host.lock
-OLD_MARK=/run/anixops-mesh-bridge-active
+# section 15.12 item 9) and the files of the versions before it. The program
+# says where they are (/run, or /var/run on OpenWrt, which has no /run);
+# locate_host_dir sets these.
+HOST_DIR=
+OLD_LOCK=
+OLD_MARK=
 # The user the program runs as (created by the package from Require-User).
 # It owns the state directory; the program becomes it by itself when root
 # starts it on a directory this user owns (docs/deploy/openwrt.md).
@@ -100,7 +102,7 @@ prepare_state_dir() {
 
 # The host directory must exist and be the service user's, mode 0700,
 # before the program starts: the program drops root and only root may
-# create things in /run. A link is never followed: mkdir does not follow
+# create things in the run directory. A link is never followed: mkdir does not follow
 # one (it fails with EEXIST), chown has -h, and [ -L ] is checked before
 # and after. A directory root made earlier (restore-host of an older
 # package) that is empty is handed over; anything else is left unchanged
@@ -113,6 +115,31 @@ remove_unheld() {
 		flock -n 9 || exit 1
 		rm -f "$1"
 	)
+}
+
+locate_host_dir() {
+	local dir root
+
+	dir="$("${PROGRAM}" host-dir 2> /dev/null)" || dir=
+	case "${dir}" in
+	/*/anixops-mesh-host) ;;
+	*)
+		logger -t anixops-mesh -p daemon.err "not started: ${PROGRAM} host-dir gave no usable host directory"
+		return 1
+		;;
+	esac
+	case "${dir}" in
+	*[!A-Za-z0-9/._-]* | */./* | */../* | //*)
+		logger -t anixops-mesh -p daemon.err "not started: ${PROGRAM} host-dir gave no usable host directory"
+		return 1
+		;;
+	esac
+	root="${dir%/anixops-mesh-host}"
+	[ -n "${root}" ] || root=/
+	HOST_DIR="${dir}"
+	OLD_LOCK="${root%/}/anixops-mesh-host.lock"
+	OLD_MARK="${root%/}/anixops-mesh-bridge-active"
+	return 0
 }
 
 prepare_host_dir() {
@@ -209,8 +236,8 @@ start_service() {
 		return 1
 	fi
 	# As root, in this order: the host directory is the service user's,
-	# what the earlier versions left in /run is cleaned, the old lock goes.
-	if ! prepare_host_dir || ! settle_old_host_files; then
+	# what the earlier versions left next to it is cleaned, the old lock goes.
+	if ! locate_host_dir || ! prepare_host_dir || ! settle_old_host_files; then
 		"${FIREWALL}" clear
 		return 1
 	fi

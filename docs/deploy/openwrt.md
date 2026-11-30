@@ -115,15 +115,15 @@ config device 'main'
 
 ### 主机目录
 
-`anixops-mesh` 的主机锁 `host.lock` 与活动标记 `bridge-active` 在 `/run/anixops-mesh-host/`（规范 §15.12 第 9 条）。服务用户建不了 `/run` 下的目录，所以 init 脚本在启动程序前、状态目录处理之后，以 root 按下面的顺序处理：
+`anixops-mesh` 的主机锁 `host.lock` 与活动标记 `bridge-active` 在主机目录 `<根>/anixops-mesh-host/`（规范 §15.12 第 9 条）。`<根>` 是 `/run`（它是目录时，链接指向目录也算），否则 `/var/run`；OpenWrt 没有 `/run`，所以实际是 `/var/run/anixops-mesh-host/`，它不是 root 所有的防火墙运行目录 `/var/run/anixops-mesh/`。init 脚本从 `anixops-mesh host-dir` 取得这个路径（失败或输出不是以 `/anixops-mesh-host` 结尾的绝对路径则拒绝启动），旧锁与旧标记在同一个 `<根>` 下。服务用户建不了这里的目录，所以 init 脚本在启动程序前、状态目录处理之后，以 root 按下面的顺序处理：
 
 1. 预建主机目录。目录不存在时 `mkdir -m 0700` 并 `chown -h` 给服务用户，建前建后都检查不是链接。已存在时必须是真实目录、属服务用户、权限 `drwx------`；root 所有且为空的目录（例如旧包的 root `restore-host` 建的）交给服务用户；其他情况（链接、其他属主、权限不符、root 所有但非空）拒绝启动，记 `daemon.err`，目录保持原样。
-2. 旧版本在 `/run` 下留下旧锁 `/run/anixops-mesh-host.lock` 或旧标记 `/run/anixops-mesh-bridge-active`（含链接）时，以 root 执行 `anixops-mesh restore-host`：它读取并清理旧标记、取旧锁；root 在属主不是自己的主机目录中创建的文件会交给目录属主。失败（例如另有进程持锁、标记读不出）则拒绝启动，记 `daemon.err`。
+2. 旧版本在 `<根>` 下留下旧锁 `<根>/anixops-mesh-host.lock` 或旧标记 `<根>/anixops-mesh-bridge-active`（含链接）时，以 root 执行 `anixops-mesh restore-host`：它读取并清理旧标记、取旧锁；root 在属主不是自己的主机目录中创建的文件会交给目录属主。失败（例如另有进程持锁、标记读不出）则拒绝启动，记 `daemon.err`。
 3. 旧锁无人持有（`flock -n` 成功）时删除，链接只删链接本身；被持有则拒绝启动。
 
 这三步的顺序固定：主机目录有问题时旧锁不动。程序以服务用户运行后，`device` 在主机目录中取锁、写标记，`nft` 子进程靠 ambient 中的 `CAP_NET_ADMIN` 建路由表，所以通告子网的 full 节点在服务用户下照常路由。
 
-软件包卸载（`prerm` 的 remove）先以 root 执行 `restore-host`（尽力而为），再删除 `/run/anixops-mesh-host` 与 `/var/run/anixops-mesh`；升级不动它们，状态保持。CI 的容器测试覆盖：目录缺失、链接、其他属主、权限不符、root 所有的空目录与非空目录、旧标记（可读与不可读）、旧锁（无人持有、链接、被持有），以及切换后的 full 节点已建 `anixops_router_*` 表、转发已开、状态无 `advertise_withdrawn` 与锁告警、`host.lock` 与 `bridge-active` 属服务用户（容器以 `--security-opt systempaths=unconfined` 运行，使 `/proc/sys` 可写，转发开关才能打开）。
+软件包卸载（`prerm` 的 remove）先以 root 执行 `restore-host`（尽力而为），再删除主机目录（同样取自 `host-dir`）与 `/var/run/anixops-mesh`；升级不动它们，状态保持。CI 的容器测试还断言这些镜像上 `host-dir` 输出 `/var/run/anixops-mesh-host`。覆盖：目录缺失、链接、其他属主、权限不符、root 所有的空目录与非空目录、旧标记（可读与不可读）、旧锁（无人持有、链接、被持有），以及切换后的 full 节点已建 `anixops_router_*` 表、转发已开、状态无 `advertise_withdrawn` 与锁告警、`host.lock` 与 `bridge-active` 属服务用户（容器以 `--security-opt systempaths=unconfined` 运行，使 `/proc/sys` 可写，转发开关才能打开）。
 
 ### sysupgrade
 
