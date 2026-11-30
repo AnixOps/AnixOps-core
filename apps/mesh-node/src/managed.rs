@@ -2961,7 +2961,7 @@ mod tests {
         let mesh = open_left(&dir, &host);
         assert!(host.deleted.load(SeqCst));
         assert!(mark_of(&dir).exists());
-        let content = mesh_bridge::mark::read(&mark_of(&dir)).unwrap();
+        let content = mesh_bridge::mark::read(&host_of(&dir)).unwrap();
         assert!(content.pending.is_empty());
         let lost = content.lost;
         assert!(lost.as_deref().is_some_and(|l| l.contains("list failed")));
@@ -2976,7 +2976,7 @@ mod tests {
         host.fail_list.store(false, SeqCst);
         let mesh = open_left(&dir, &host);
         assert!(mark_of(&dir).exists());
-        let again = mesh_bridge::mark::read(&mark_of(&dir)).unwrap();
+        let again = mesh_bridge::mark::read(&host_of(&dir)).unwrap();
         assert!(again.pending.is_empty());
         assert_eq!(again.lost, lost);
         let status = mesh.status();
@@ -3006,10 +3006,10 @@ mod tests {
             r#"{"pending":[{"sources":["10.150.0.2/32"],"destinations":["100.64.0.5/32"]}]}"#,
         )
         .unwrap();
-        let content = mesh_bridge::mark::read(&mark_of(&dir)).unwrap();
+        let content = mesh_bridge::mark::read(&host_of(&dir)).unwrap();
         assert_eq!(content.pending.len(), 1);
         assert_eq!(content.lost, None);
-        mesh_bridge::mark::write(&mark_of(&dir), &content).unwrap();
+        mesh_bridge::mark::write(&host_of(&dir), &content).unwrap();
         assert!(!std::fs::read_to_string(mark_of(&dir))
             .unwrap()
             .contains("lost"));

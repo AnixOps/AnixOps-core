@@ -1031,11 +1031,15 @@ jobs:
             lock::tests::the_lock_root_took_and_released_is_the_service_users
           )
           sudo "$bin" --exact --nocapture --test-threads=1 "${tests[@]}" 2>&1 | tee root-tests.log
+          # With --nocapture the marker lands between "test <name> ..." and
+          # "ok", so check the start of each test line, its marker, and the
+          # count: --exact with these two names and "2 passed" means both ran
+          # and passed.
           for name in "${tests[@]}"; do
+            grep -Fq "test ${name} ... " root-tests.log
             grep -Fq "root branch: ${name##*::}" root-tests.log
-            grep -Fq "test ${name} ... ok" root-tests.log
           done
-          grep -Fq "test result: ok. 2 passed" root-tests.log
+          grep -Fq "test result: ok. 2 passed; 0 failed" root-tests.log
 
   script-runtime-jsc:
     name: JavaScriptCore script conformance
