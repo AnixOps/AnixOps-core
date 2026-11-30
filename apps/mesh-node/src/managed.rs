@@ -3073,6 +3073,12 @@ mod tests {
         assert_eq!(side.carried, vec![lan("192.168.10.0/24")]);
         assert_eq!(report.forwarding.0, "on");
         assert!(!report.lock_held);
+        // An IPv4-only router raises no IPv6 alert.
+        assert!(report
+            .warnings
+            .iter()
+            .all(|(kind, _)| *kind != mesh_bridge::router::ALERT_IPV6_FORWARDING_OFF));
+        assert!(report.warnings.is_empty());
         // Forwarding read 0: the mark says so before the router switched it
         // on.
         let content = mesh_bridge::mark::read(&mark_of(&dir)).unwrap();
@@ -3086,6 +3092,150 @@ mod tests {
         drop(mesh);
         assert!(!mark_of(&dir).exists());
         remove_beside(&dir);
+    }
+
+    /// A host with chosen forwarding switches that records every nft script.
+    #[cfg(target_os = "linux")]
+    struct RecordingHost {
+        sysctl: Mutex<BTreeMap<String, String>>,
+        scripts: Mutex<Vec<String>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl RecordingHost {
+        fn new(v4: &str, v6: &str) -> Arc<Self> {
+            let mut sysctl = BTreeMap::new();
+            sysctl.insert(mesh_bridge::apply::IPV4_FORWARD.to_owned(), v4.to_owned());
+            sysctl.insert(mesh_bridge::apply::IPV6_FORWARD.to_owned(), v6.to_owned());
+            Arc::new(Self {
+                sysctl: Mutex::new(sysctl),
+                scripts: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl BridgeHost for RecordingHost {
+        fn nft(&self, args: &[&str], stdin: Option<&str>) -> io::Result<String> {
+            if let (["-f", "-"], Some(script)) = (args, stdin) {
+                self.scripts.lock().unwrap().push(script.to_owned());
+            }
+            Ok(r#"{"nftables": []}"#.to_owned())
+        }
+        fn read_sysctl(&self, path: &str) -> io::Result<String> {
+            Ok(self
+                .sysctl
+                .lock()
+                .unwrap()
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| "0".to_owned()))
+        }
+        fn write_sysctl(&self, path: &str, value: &str) -> io::Result<()> {
+            self.sysctl
+                .lock()
+                .unwrap()
+                .insert(path.to_owned(), value.to_owned());
+            Ok(())
+        }
+        fn conntrack_flows(&self) -> io::Result<Vec<mesh_bridge::conntrack::Flow>> {
+            Ok(Vec::new())
+        }
+        fn conntrack_delete(&self, _flows: &[&mesh_bridge::conntrack::Flow]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A full node, the gateway of one IPv4 and one IPv6 host group.
+    #[cfg(target_os = "linux")]
+    fn dual_group_gateway() -> MeshSettings {
+        let config = json!({
+            "config_version": 1,
+            "network": {"name": "office", "secret": "s3cret"},
+            "node": {"address": "10.150.0.5/16", "role": "full", "instance_id": "gw-a"},
+            "peers": [{"server": "203.0.113.10", "port": 11010}],
+            "host_groups": [
+                {"cidr": "10.127.1.0/24", "gateway": "gw-a"},
+                {"cidr": "fd10:127::/64", "gateway": "gw-a"},
+            ],
+        });
+        serde_json::from_value::<MeshConfig>(config)
+            .unwrap()
+            .validate()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ipv6_group_is_withheld_without_ipv6_forwarding_and_the_ipv4_group_is_not_translated() {
+        // IPv4 forwarding off and already on: both leave IPv6 out.
+        for v4 in ["0", "1"] {
+            let dir = temp_dir(&format!("router-v6-group-{v4}"));
+            remove_beside(&dir);
+            let host = RecordingHost::new(v4, "0");
+            let mesh = {
+                let host: Arc<dyn BridgeHost> = host.clone();
+                let lock_path = dir.with_extension("lock");
+                let mark = mark_of(&dir);
+                ManagedMesh::open_with(&dir, move |_| {
+                    Bridging::start(false, host, lock_path.to_str().unwrap(), &mark)
+                })
+                .expect("open")
+            };
+            let settings = dual_group_gateway();
+            let (v4_group, v6_group) = (lan("10.127.1.0/24"), lan("fd10:127::/64"));
+            let mut report = serve::HostReport::default();
+            let side = route_side(
+                &mesh.inner.bridging,
+                &settings,
+                "anixmesh-0",
+                &[v4_group, v6_group],
+                &mut report,
+            );
+            // 1. Only the IPv4 group is carried.
+            assert_eq!(side.carried, vec![v4_group]);
+            assert_eq!(report.forwarding.0, "on");
+            // 3. The IPv6 range is reported as left out.
+            assert!(report.warnings.iter().any(|(kind, detail)| {
+                *kind == mesh_bridge::router::ALERT_IPV6_FORWARDING_OFF
+                    && detail.contains("fd10:127::/64")
+            }));
+            // 2. The IPv6 group is withheld, and the alert lists it.
+            let mut served = settings.clone();
+            let withdrawn = serve::withdraw_uncarried(&mut served, &side.carried);
+            assert_eq!(served.withheld_groups, vec![v6_group]);
+            assert_eq!(withdrawn, vec![v6_group]);
+            let alerts = HostAlerts::new(&withdrawn, &served.withheld_groups, &report);
+            let alert = alerts.alert(&served.withheld_groups).expect("an alert");
+            assert_eq!(alert.code, AlertCode::AdvertiseWithdrawn);
+            assert!(alert.detail.contains("fd10:127::/64"));
+            assert!(!alert.detail.contains("10.127.1.0/24"));
+            // 4. The IPv4 group is forwarded (routes_v4) but not
+            // masqueraded (nat_v4); the IPv6 one is in no set.
+            let script = host
+                .scripts
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("a script");
+            let set_of = |name: &str| {
+                let start = script.find(&format!("set {name} ")).unwrap();
+                script[start..].split('}').next().unwrap().to_owned()
+            };
+            assert!(set_of("routes_v4").contains("10.127.1.0/24"));
+            assert!(!set_of("nat_v4").contains("10.127.1.0/24"));
+            assert!(!script.contains("fd10:127::/64"));
+            // Forwarding was handed back only as it was found.
+            let guard = side.forwarder.expect("a router");
+            assert!(guard.shutdown().is_empty());
+            drop(mesh);
+            assert_eq!(
+                host.sysctl.lock().unwrap()[mesh_bridge::apply::IPV4_FORWARD],
+                v4
+            );
+            remove_beside(&dir);
+        }
     }
 
     #[tokio::test]
