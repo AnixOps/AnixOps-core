@@ -260,7 +260,7 @@ struct Bridging {
     /// until the process restarts, which a refusal says.
     cleaned_later: std::sync::atomic::AtomicBool,
     /// The host directory with the lock and the active mark
-    /// ([`mesh_bridge::lock::ACTIVE_MARK_PATH`]; another directory in
+    /// ([`mesh_bridge::lock::active_mark_path`]; another directory in
     /// tests); `None`: the mark is never written.
     dir: Option<Arc<HostDir>>,
     #[cfg(target_os = "linux")]
@@ -1108,7 +1108,7 @@ impl Inner {
             .map_err(|error| {
                 format!(
                     "{ALERT_APPLY_FAILED}: {}: {error}",
-                    mesh_bridge::lock::ACTIVE_MARK_PATH
+                    mesh_bridge::lock::active_mark_path().display()
                 )
             })?;
         let mut bridge = Bridge::new(
@@ -1195,7 +1195,7 @@ fn lock_held_alert(detail: &str) -> Alert {
         address: None,
         peer: String::new(),
         detail: if detail.is_empty() {
-            mesh_bridge::lock::LOCK_PATH.to_owned()
+            mesh_bridge::lock::lock_path().display().to_string()
         } else {
             detail.to_owned()
         },
@@ -2073,8 +2073,12 @@ fn route_subnets(
     let Some(dir) = bridging.dir.clone() else {
         return Err(RouterRefusal::Failed("no active mark".to_owned()));
     };
-    crate::forward_linux::mark_merge(bridging.host.as_ref(), &dir, wanted)
-        .map_err(|error| failed(mesh_bridge::lock::ACTIVE_MARK_PATH, &error))?;
+    crate::forward_linux::mark_merge(bridging.host.as_ref(), &dir, wanted).map_err(|error| {
+        failed(
+            &mesh_bridge::lock::active_mark_path().display().to_string(),
+            &error,
+        )
+    })?;
     let mut router = mesh_bridge::Router::new(
         bridging.host.clone(),
         bridging.forwarding.clone(),

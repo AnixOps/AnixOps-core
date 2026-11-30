@@ -16,7 +16,7 @@
 //!
 //! Compatibility with the versions before the host directory (legacy paths
 //! read through 0.4.x, removed in 0.5.0): the old bare lock file
-//! [`LEGACY_LOCK_PATH`] is taken after the new lock, and holding needs
+//! [`crate::hostdir::legacy_lock_path`] is taken after the new lock, and holding needs
 //! both, so an older node and a newer one still exclude each other. When the
 //! old file does not exist and this process may not or cannot create it
 //! (root in a host directory of a non-root user never creates it; a process
@@ -35,20 +35,28 @@
 use std::io;
 use std::time::Duration;
 
-pub use crate::hostdir::{HostDir, LEGACY_LOCK_PATH, LEGACY_MARK_PATH, LOCK_NAME, MARK_NAME};
+pub use crate::hostdir::{
+    legacy_lock_path, legacy_mark_path, HostDir, LEGACY_LOCK_NAME, LEGACY_MARK_NAME, LOCK_NAME,
+    MARK_NAME,
+};
 
 /// Where the lock lives, for messages: [`LOCK_NAME`] in
-/// [`crate::hostdir::HOST_DIR`].
-pub const LOCK_PATH: &str = "/run/anixops-mesh-host/host.lock";
+/// [`crate::hostdir::host_dir_path`].
+pub fn lock_path() -> std::path::PathBuf {
+    crate::hostdir::host_dir_path().join(LOCK_NAME)
+}
 
 /// Says bridge tables may be installed on this host: written before a
 /// node program installs its first bridge, removed once a cleanup removed
-/// every table carrying our mark. Host-wide and under `/run` like the
-/// tables themselves, so both go at reboot, and any node program that sees
-/// it (bridges on or off, whatever its state directory) cleans up under the
-/// lock before it brings up a mesh interface whose name a left table might
-/// still match. For messages: [`MARK_NAME`] in the host directory.
-pub const ACTIVE_MARK_PATH: &str = "/run/anixops-mesh-host/bridge-active";
+/// every table carrying our mark. Host-wide and under `/run` (`/var/run`
+/// where there is no `/run`) like the tables themselves, so both go at
+/// reboot, and any node program that sees it (bridges on or off, whatever
+/// its state directory) cleans up under the lock before it brings up a mesh
+/// interface whose name a left table might still match. For messages:
+/// [`MARK_NAME`] in the host directory.
+pub fn active_mark_path() -> std::path::PathBuf {
+    crate::hostdir::host_dir_path().join(MARK_NAME)
+}
 
 /// How often the host lock is tried at start-up, and how long apart: a
 /// node program with bridges off holds it only for its start-up cleanup,
