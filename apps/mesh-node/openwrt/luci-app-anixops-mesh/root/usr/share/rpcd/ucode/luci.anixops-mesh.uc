@@ -194,6 +194,13 @@ function token_present(state_dir) {
 	return info != null && info.type == 'file' && info.size > 0;
 }
 
+// A region code as the program takes it: 2-16 lowercase letters, digits
+// or '-', starting with a letter and not ending with '-'.
+function valid_region(value) {
+	return type(value) == 'string' &&
+		match(value, /^[a-z][a-z0-9-]{0,14}[a-z0-9]$/) != null;
+}
+
 // A free-text field of the region request state: a string of bounded
 // size, else empty. It is shown as text only.
 function text_field(value) {
@@ -243,13 +250,6 @@ function region_state(state_dir) {
 		region: valid_region(parsed.region) ? parsed.region : null,
 		region_requests: requests
 	};
-}
-
-// A region code as the program takes it: 2-16 lowercase letters, digits
-// or '-', starting with a letter and not ending with '-'.
-function valid_region(value) {
-	return type(value) == 'string' &&
-		match(value, /^[a-z][a-z0-9-]{0,14}[a-z0-9]$/) != null;
 }
 
 // A reason for a region change: a string of at most 500 characters (the
