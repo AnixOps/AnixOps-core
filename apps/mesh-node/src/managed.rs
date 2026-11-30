@@ -405,9 +405,10 @@ struct Running {
     /// The network's external bridge, when it has one.
     bridge: Option<Bridge>,
     started: Instant,
-    /// Alerts of the host side, raised at start (advertised subnets the
-    /// machine does not carry).
-    host_alerts: Vec<Alert>,
+    /// What the host side withdrew at start (advertised subnets the
+    /// machine does not carry); its alert follows the host groups
+    /// ([`HostAlerts::alert`]).
+    host_alerts: HostAlerts,
     /// The host changes, undone by `stop_running` after the task ends.
     host: Arc<HostHold>,
     /// The subnets and group ranges the host side set up forwarding for
@@ -416,7 +417,8 @@ struct Running {
     host_carried: Option<Vec<IpNet>>,
     /// The group ranges the driver has as withheld now.
     withheld: Vec<IpNet>,
-    /// Those of them the host side listed in `host_alerts` at start.
+    /// Those of them the host side listed in `host_alerts` at start (only
+    /// macOS; a Windows node leaves all of them to [`group_alert`]).
     withheld_listed: Vec<IpNet>,
     /// The alert for the other withheld ranges ([`update_groups`]).
     group_alert: Option<Alert>,
@@ -1406,12 +1408,8 @@ async fn launch(
     // for the group changes to come; Linux looks at the host each time.
     let host_carried = host_carried(&served);
     let withheld = served.withheld_groups.clone();
-    // macOS and Windows list them in the host side's alert already.
-    let withheld_listed = if host_carried.is_some() {
-        withheld.clone()
-    } else {
-        Vec::new()
-    };
+    // macOS lists them in the host side's alert already.
+    let withheld_listed = host_alerts.groups.clone();
     let group_alert = group_alert(&withheld, &withheld_listed);
     let (stop, stopped) = oneshot::channel::<()>();
     let (native_keys, keys) = watch::channel(settings.native_keys.clone());
@@ -1586,13 +1584,68 @@ async fn host_side(
     settings: &MeshSettings,
     interface: &str,
     _listeners: &Listeners,
-) -> (HostGuard, Vec<Alert>, MeshSettings) {
+) -> (HostGuard, HostAlerts, MeshSettings) {
     let mut served = settings.clone();
     served.withheld_groups = withheld_groups(settings, interface, &None);
     log_withheld(&served.network_name, &served.withheld_groups);
     // The alert is the network's own (`Running::group_alert`): it follows
     // the group changes.
-    (None, Vec::new(), served)
+    (None, HostAlerts::default(), served)
+}
+
+/// What the host side of macOS and Windows withdrew at start, kept to make
+/// its alert again whenever the host groups change (Linux has none).
+#[derive(Debug, Default)]
+struct HostAlerts {
+    /// Advertised subnets the machine does not carry.
+    plain: Vec<IpNet>,
+    /// Group ranges the host side lists with them (macOS; Windows leaves
+    /// its ranges to [`group_alert`]).
+    groups: Vec<IpNet>,
+    forwarding: (&'static str, Option<String>),
+    lock_held: bool,
+}
+
+impl HostAlerts {
+    /// `withdrawn`: all it withdrew; `groups`: those of them that are group
+    /// ranges.
+    #[cfg(any(target_os = "macos", windows))]
+    fn new(withdrawn: &[IpNet], groups: &[IpNet], report: &serve::HostReport) -> Self {
+        // A Windows node cannot carry a group range at all: its alert
+        // says so and follows the groups ([`group_alert`]).
+        Self {
+            plain: withdrawn
+                .iter()
+                .filter(|range| !groups.contains(range))
+                .copied()
+                .collect(),
+            groups: withdrawn
+                .iter()
+                .filter(|range| groups.contains(range) && !cfg!(windows))
+                .copied()
+                .collect(),
+            forwarding: report.forwarding.clone(),
+            lock_held: report.lock_held,
+        }
+    }
+
+    /// The alert now: the subnets, and the group ranges that are still
+    /// withheld (`withheld`). A range taken out of the host groups after
+    /// start is no longer listed.
+    fn alert(&self, withheld: &[IpNet]) -> Option<Alert> {
+        let ranges: Vec<IpNet> = self
+            .plain
+            .iter()
+            .chain(self.groups.iter().filter(|range| withheld.contains(range)))
+            .copied()
+            .collect();
+        let report = serve::HostReport {
+            forwarding: self.forwarding.clone(),
+            lock_held: self.lock_held,
+            ..Default::default()
+        };
+        withdrawn_alert(&ranges, &report)
+    }
 }
 
 /// The alert for the group ranges this node is a gateway of but does not
@@ -1607,17 +1660,24 @@ fn group_alert(withheld: &[IpNet], listed: &[IpNet]) -> Option<Alert> {
     if new.is_empty() {
         return None;
     }
-    let why = if cfg!(target_os = "linux") {
-        "this machine does not carry them (no interface on the range, or the host does not forward)"
-    } else {
-        "forwarding was set up without them when the network started; this node carries them only after the network restarts and the host setup succeeds"
-    };
+    let why = withheld_why(cfg!(target_os = "linux"), cfg!(windows));
     Some(Alert {
         code: AlertCode::AdvertiseWithdrawn,
         address: None,
         peer: String::new(),
         detail: format!("{}: {why}", serve::join_subnets(&new)),
     })
+}
+
+/// Why a node withholds group ranges, by platform.
+fn withheld_why(linux: bool, windows: bool) -> &'static str {
+    if linux {
+        "this machine does not carry them (no interface on the range, or the host does not forward)"
+    } else if windows {
+        serve::WINDOWS_GROUPS_WITHHELD
+    } else {
+        "forwarding was set up without them when the network started; this node carries them only after the network restarts and the host setup succeeds"
+    }
 }
 
 /// Hands the instance's host groups to the running driver with the ranges
@@ -1671,7 +1731,7 @@ async fn host_side(
     settings: &MeshSettings,
     interface: &str,
     listeners: &Listeners,
-) -> (HostGuard, Vec<Alert>, MeshSettings) {
+) -> (HostGuard, HostAlerts, MeshSettings) {
     let mut ports: Vec<u16> = match listeners.local_addrs() {
         Ok(addresses) => addresses
             .iter()
@@ -1689,20 +1749,40 @@ async fn host_side(
     // would keep the client on this machine from making its own.
     let inbound = cfg!(windows) && settings.role == outbound_mesh::Role::Full && !ports.is_empty();
     if !inbound && !serve::forwards(settings) {
-        return (None, Vec::new(), settings.clone());
+        return (None, HostAlerts::default(), settings.clone());
     }
-    if let Some((alerts, served)) = undoing_side(settings) {
-        return (None, alerts, served);
+    // Windows, only host group ranges and nothing to allow inbound: there is
+    // nothing to change, so the host lock is not taken (the ranges are
+    // withheld below).
+    let idle = !serve::needs_host_changes(settings, inbound);
+    if !idle {
+        if let Some((alerts, served)) = undoing_side(settings) {
+            return (None, alerts, served);
+        }
     }
     let given = settings.clone();
     let interface = interface.to_owned();
-    let done = tokio::task::spawn_blocking(move || {
-        let mut report = serve::HostReport::default();
-        let recovery = serve::recover_host_once(&mut report);
-        let side = serve::start_host(&given, &recovery, &interface, &ports, &mut report);
-        (side, report)
-    })
-    .await;
+    let done = if idle {
+        // No host change and no lock for the life of the process, but what
+        // an earlier run left is still put back (the lock only for that).
+        tokio::task::spawn_blocking(move || {
+            let mut report = serve::HostReport {
+                forwarding: ("not_needed", None),
+                ..Default::default()
+            };
+            let _ = serve::recover_host_idle(&mut report);
+            (serve::HostSide::none(), report)
+        })
+        .await
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let mut report = serve::HostReport::default();
+            let recovery = serve::recover_host_once(&mut report);
+            let side = serve::start_host(&given, &recovery, &interface, &ports, &mut report);
+            (side, report)
+        })
+        .await
+    };
     let (side, report) = match done {
         Ok(done) => done,
         // Nothing is held: the guards were dropped with the task.
@@ -1725,7 +1805,7 @@ async fn host_side(
         eprintln!("mesh: {network}: {kind}: {detail}");
     }
     let mut served = settings.clone();
-    let mut alerts = Vec::new();
+    let mut alerts = HostAlerts::default();
     if serve::forwards(settings) {
         let (state, detail) = &report.forwarding;
         eprintln!(
@@ -1736,9 +1816,7 @@ async fn host_side(
                 .unwrap_or_default()
         );
         let withdrawn = serve::withdraw_uncarried(&mut served, &side.carried);
-        if let Some(alert) = withdrawn_alert(&withdrawn, &report) {
-            alerts.push(alert);
-        }
+        alerts = HostAlerts::new(&withdrawn, &served.withheld_groups, &report);
     }
     (side.forwarder, alerts, served)
 }
@@ -1747,7 +1825,7 @@ async fn host_side(
 /// makes none: no guard, every advertised subnet withdrawn (with an alert).
 /// `None` when the network is not being undone.
 #[cfg(any(target_os = "macos", windows))]
-fn undoing_side(settings: &MeshSettings) -> Option<(Vec<Alert>, MeshSettings)> {
+fn undoing_side(settings: &MeshSettings) -> Option<(HostAlerts, MeshSettings)> {
     if !lock(&UNDOING).contains(&settings.network_name) {
         return None;
     }
@@ -1759,13 +1837,12 @@ fn undoing_side(settings: &MeshSettings) -> Option<(Vec<Alert>, MeshSettings)> {
         forwarding: ("off", Some(detail.to_owned())),
         ..Default::default()
     };
-    let alerts = withdrawn_alert(&withdrawn, &report).into_iter().collect();
+    let alerts = HostAlerts::new(&withdrawn, &served.withheld_groups, &report);
     Some((alerts, served))
 }
 
 /// The alert for advertised subnets the machine does not carry: lists them
 /// and, when forwarding is off as a whole, why.
-#[cfg(any(target_os = "macos", windows, test))]
 fn withdrawn_alert(withdrawn: &[IpNet], report: &serve::HostReport) -> Option<Alert> {
     if withdrawn.is_empty() {
         return None;
@@ -1872,7 +1949,9 @@ fn network_status(instance: &Instance) -> ManagedNetworkStatus {
                     running.started.elapsed(),
                     &running.withheld,
                 );
-                status.alerts.extend(running.host_alerts.iter().cloned());
+                status
+                    .alerts
+                    .extend(running.host_alerts.alert(&running.withheld));
                 status.alerts.extend(running.group_alert.iter().cloned());
             }
             // The rules stay until the network is stopped or replaced.
@@ -2740,11 +2819,11 @@ mod tests {
         lock(&UNDOING).retain(|name| *name != settings.network_name);
         let (alerts, served) = result.expect("the network is being undone");
         assert!(served.advertise_subnets.is_empty());
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].code, AlertCode::AdvertiseWithdrawn);
-        assert!(alerts[0].detail.contains("192.168.10.0/24"));
-        assert!(alerts[0].detail.contains("192.168.20.0/24"));
-        assert!(alerts[0].detail.contains("still being undone"));
+        let alert = alerts.alert(&[]).expect("an alert");
+        assert_eq!(alert.code, AlertCode::AdvertiseWithdrawn);
+        assert!(alert.detail.contains("192.168.10.0/24"));
+        assert!(alert.detail.contains("192.168.20.0/24"));
+        assert!(alert.detail.contains("still being undone"));
         // Only the advertised subnets are withdrawn, the rest is kept.
         assert_eq!(served.address, settings.address);
     }
@@ -2868,7 +2947,7 @@ mod tests {
                 task: tokio::spawn(async {}),
                 bridge: None,
                 started: Instant::now(),
-                host_alerts: Vec::new(),
+                host_alerts: HostAlerts::default(),
                 host: Arc::new(HostHold::new("office", None)),
                 host_carried: None,
                 withheld: Vec::new(),
@@ -2930,7 +3009,7 @@ mod tests {
             task: tokio::spawn(async {}),
             bridge: None,
             started: Instant::now(),
-            host_alerts: Vec::new(),
+            host_alerts: HostAlerts::default(),
             host: Arc::new(HostHold::new("office", None)),
             host_carried: Some(vec![a]),
             withheld: Vec::new(),
@@ -2955,6 +3034,118 @@ mod tests {
         running.withheld_listed = vec![b];
         update_groups(&mut running, &settings, true);
         assert_eq!(running.withheld, vec![b]);
+        assert!(running.group_alert.is_none());
+    }
+
+    #[test]
+    fn host_alerts_list_only_the_ranges_that_are_still_groups() {
+        let a = IpNet::parse("10.127.1.0/24").unwrap();
+        let b = IpNet::parse("10.127.2.0/24").unwrap();
+        let lan = IpNet::parse("192.168.10.0/24").unwrap();
+        let alerts = HostAlerts {
+            plain: vec![lan],
+            groups: vec![a, b],
+            forwarding: ("on", None),
+            lock_held: false,
+        };
+        let detail = alerts.alert(&[a, b]).expect("an alert").detail;
+        assert!(detail.contains("192.168.10.0/24"), "{detail}");
+        assert!(detail.contains("10.127.1.0/24") && detail.contains("10.127.2.0/24"));
+        // `a` was taken out of the host groups: it is not named any more.
+        let detail = alerts.alert(&[b]).expect("an alert").detail;
+        assert!(detail.contains("10.127.2.0/24") && !detail.contains("10.127.1.0/24"));
+        let detail = alerts.alert(&[]).expect("the subnet is left").detail;
+        assert_eq!(detail, "192.168.10.0/24: this machine does not carry them");
+        let only_groups = HostAlerts {
+            plain: Vec::new(),
+            groups: vec![a],
+            forwarding: ("on", None),
+            lock_held: false,
+        };
+        assert!(only_groups.alert(&[]).is_none());
+    }
+
+    #[test]
+    fn the_reason_for_withheld_ranges_names_the_platform() {
+        assert!(withheld_why(true, false).contains("no interface on the range"));
+        assert!(withheld_why(false, true).contains("without address translation"));
+        assert!(withheld_why(false, true).contains("needs a gateway on another platform"));
+        assert!(withheld_why(false, false).contains("restarts"));
+    }
+
+    #[tokio::test]
+    async fn the_host_side_alerts_follow_the_host_group_updates() {
+        let a = IpNet::parse("10.127.1.0/24").unwrap();
+        let b = IpNet::parse("10.127.2.0/24").unwrap();
+        let c = IpNet::parse("10.127.3.0/24").unwrap();
+        let groups = |cidrs: &[IpNet]| -> Vec<HostGroup> {
+            cidrs
+                .iter()
+                .map(|cidr| HostGroup {
+                    cidr: *cidr,
+                    gateway: "gw-a".into(),
+                    backup_gateway: None,
+                })
+                .collect()
+        };
+        let mut settings = settings();
+        settings.instance_id = Some("gw-a".into());
+        settings.host_groups = groups(&[a, b]);
+        let (stop, _stopped) = oneshot::channel();
+        let (native_keys, _keys) = watch::channel(None);
+        let (dns, _dns) = watch::channel(DnsSettings::default());
+        let (paths, _paths) = watch::channel(Vec::new());
+        let (host_groups, _groups_rx) = watch::channel(HostGroupUpdate::default());
+        let (route_overrides, _overrides) = watch::channel(Vec::new());
+        let (_snapshots, snapshot) = watch::channel(Snapshot::default());
+        // macOS or Windows: the host side set up forwarding for nothing and
+        // listed both ranges at start.
+        let mut running = Running {
+            interface: "anixmesh-0".into(),
+            stop: Some(stop),
+            native_keys,
+            dns,
+            paths,
+            host_groups,
+            route_overrides,
+            snapshot,
+            exit: Arc::new(Mutex::new(None)),
+            task: tokio::spawn(async {}),
+            bridge: None,
+            started: Instant::now(),
+            host_alerts: HostAlerts {
+                plain: Vec::new(),
+                groups: vec![a, b],
+                forwarding: ("on", None),
+                lock_held: false,
+            },
+            host: Arc::new(HostHold::new("office", None)),
+            host_carried: Some(Vec::new()),
+            withheld: vec![a, b],
+            withheld_listed: vec![a, b],
+            group_alert: None,
+        };
+        let shown = |running: &Running| running.host_alerts.alert(&running.withheld);
+        assert!(shown(&running).unwrap().detail.contains("10.127.1.0/24"));
+        // `a` leaves the host groups, `c` joins them.
+        settings.host_groups = groups(&[b, c]);
+        update_groups(&mut running, &settings, true);
+        assert_eq!(running.withheld, vec![b, c]);
+        let detail = shown(&running).expect("b is still listed").detail;
+        assert!(detail.contains("10.127.2.0/24"), "{detail}");
+        assert!(!detail.contains("10.127.1.0/24"), "{detail}");
+        let detail = running
+            .group_alert
+            .as_ref()
+            .expect("c is new")
+            .detail
+            .clone();
+        assert!(detail.starts_with("10.127.3.0/24"), "{detail}");
+        // Every range leaves the groups: no alert is left.
+        settings.host_groups = Vec::new();
+        update_groups(&mut running, &settings, true);
+        assert!(running.withheld.is_empty());
+        assert!(shown(&running).is_none());
         assert!(running.group_alert.is_none());
     }
 

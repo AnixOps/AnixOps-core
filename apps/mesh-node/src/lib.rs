@@ -42,6 +42,8 @@ pub mod local_status;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod managed;
 pub mod net;
+#[cfg(target_os = "linux")]
+pub mod privdrop;
 pub mod profile;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod region_probe;
@@ -77,8 +79,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `restore-host` puts back host changes a node that died left; the
 /// uninstallers run it.
 ///
-/// `enroll`, `device`, `device-status`, `subnet-request` and `region-request` (the device
-/// without the Agent, `docs/deploy/mesh-device.md`) run the managed mesh,
+/// `enroll`, `device`, `device-status`, `device-config`, `subnet-request` and
+/// `region-request` (the device without the Agent,
+/// `docs/deploy/mesh-device.md`) run the managed mesh,
 /// which is built on Linux, macOS and Windows, so they are listed there.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub const COMMANDS: &[&str] = &[
@@ -96,6 +99,7 @@ pub const COMMANDS: &[&str] = &[
     "capabilities",
     "detect",
     "device",
+    "device-config",
     "device-status",
     "enroll",
     "import",

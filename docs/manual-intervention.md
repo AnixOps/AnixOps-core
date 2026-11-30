@@ -529,7 +529,7 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 - 虚拟机的下一跳随通告切换（机主，规范 §15.7 第 5、6 条）：其他节点只认当前通告组地址段的网关为组内源地址的来源。部署了备用网关的组，宿主网桥上虚拟机的默认网关须跟随当前通告者（例如两台网关共用一个随通告迁移的网关地址），否则切换后、以及网关停机撤回后的 3 秒内，虚拟机发出的包会被对端丢弃。
 - 有宿主组的网络，所有完整节点都应开启 `mesh_host_groups`（运维与面板，需求 R25）：未开启的节点收不到 `host_groups`，不会把其他成员通告的组内更长前缀（如单台虚拟机的 /32）记为冲突，仍按最长前缀选中。另外，非网关成员精确通告整个组地址段，或通告包含组地址段的更宽前缀时，接收方无法与真正的网关区分（路由信息不带实例 ID）：精确通告与网关并列选择，更宽前缀只在两台网关都离线时生效。这与普通子网通告的信任模型相同，彻底解决需先改规范（路由信息带网关身份），列为待定。面板分配组地址段时也须避开其他区域的汇总网段（规范 §15.7 第 1 条），否则边界节点自己到不了本区的组。
 - 本机当前是否在通告某组可从状态读出（机主）：`GET /v1/mesh` 的 `networks[].hostGroups[]` 给出每个组的 `role`、`advertising` 与 `withheld`。部署工具（例如 keepalived 的 track 脚本）可据 `advertising` 切换虚拟机的下一跳，不必只靠观察路由。独立节点状态行仍不含该字段。升级前核对（运维，需求 R21）：每个网络的 `subnets.advertise`、`external_bridge.routes` 与本机担任网关或备用网关的宿主组数合计须不超过 256；原先超限、靠截断运行的配置，升级后独立节点不会启动，受管 `PUT /v1/mesh` 返回 `Invalid`（400，`subnets_over_limit`）。
-- macOS 与 Windows 独立节点不宜担任网关（启动时告警 `forwarding`）（机主，需求 R21）：这两个平台的主机转发对组网来源做源地址转换（macOS pf `nat`、Windows WinNAT），组内虚拟机看到的来源会变成网关的局域网地址，与规范 §15.7 第 3 条「不需要 NAT」不符。网关请部署在 Linux 上；两平台去掉组地址段的地址转换另行实现。
+- macOS 网关对宿主组只转发、不做地址转换，Windows 节点不能担任宿主组网关（机主与面板，需求 R21，审计 L-6）：macOS 的 pf `nat` 规则只针对普通通告子网，组地址段只开转发，所以组内虚拟机或主机必须把区域虚拟子网的路由指回该网关（通常就是它们的默认网关），否则回程到不了。Windows 的 WinNAT 按内部前缀转换、不能排除目的地，Windows 节点无法在不转换地址的前提下承载组地址段，因此让出全部组地址段（告警 `advertise_withdrawn`：Windows cannot carry host group ranges without address translation; this node does not advertise them, so the group needs a gateway on another platform），该组须有另一平台的网关承载；普通通告子网的 WinNAT 行为不变。macOS 与 Windows 的主机侧告警随 `host_groups` 的变化更新，已从组中删除的地址段不再列出。面板后续：不要选 Windows 节点作为宿主组的网关或备用网关；Windows 网关会在状态 `hostGroups[].withheld = true` 中显示该组地址段，并带告警 `advertise_withdrawn`，面板可据此提示。
 
 ## 组网区域测量默认关闭（运维）
 

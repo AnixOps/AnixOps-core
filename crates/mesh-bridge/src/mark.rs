@@ -389,7 +389,7 @@ mod tests {
         )
         .unwrap();
         router
-            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")])
+            .apply(&[net("10.144.0.0/24")], &[net("192.168.10.0/24")], &[])
             .unwrap();
         std::mem::forget(router);
         touch(&mark).unwrap();

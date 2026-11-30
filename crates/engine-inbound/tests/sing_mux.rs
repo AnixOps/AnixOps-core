@@ -594,9 +594,11 @@ async fn refuses_what_it_does_not_serve() {
 
     // Version 0 has no padding flag. A stream whose target refuses is
     // closed without a status, and the connection stays usable.
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let refused = closed.local_addr().unwrap();
-    drop(closed);
+    // Bound but never listening, and kept alive for the whole test: a freed
+    // port could be handed to a parallel test's listener, which would accept.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refused = reserved.local_addr().unwrap();
     let mut client = TcpStream::connect(server).await.unwrap();
     client.write_all(&[0, 0]).await.unwrap();
     let mut open = smux(0, 3, &[]);

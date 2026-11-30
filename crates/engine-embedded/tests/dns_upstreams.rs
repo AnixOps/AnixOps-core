@@ -332,9 +332,11 @@ async fn unreachable_servers_fall_back_to_the_system_servers() {
     })
     .await;
     // Nothing listens on the primary's TCP port.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let primary = closed.local_addr().unwrap();
-    drop(closed);
+    // Bound but never listening, and kept alive for the whole test: a freed
+    // port could be handed to a parallel test's listener, which would accept.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let primary = reserved.local_addr().unwrap();
     let policy = policy(json!({
         "servers": [
             { "name": "primary", "url": format!("tcp://{primary}") },

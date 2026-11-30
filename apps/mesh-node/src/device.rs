@@ -303,6 +303,53 @@ pub fn approved_advertise(networks: &[Network]) -> Vec<String> {
     out.into_iter().collect()
 }
 
+/// What the OpenWrt firewall needs of `config.json`, in the same shape
+/// (`{"data":{"networks":[…]}}`): per network its `role`, its `listen`
+/// entries (`transport` and `port` only) and `subnets.advertise`. Nothing
+/// else is copied, so that no key, secret or address reaches the caller.
+pub fn firewall_view(config: &Config) -> Value {
+    let networks: Vec<Value> = config
+        .networks
+        .iter()
+        .map(|network| {
+            let mut out = Map::new();
+            if let Some(role) = network.get("role").filter(|role| role.is_string()) {
+                out.insert("role".to_owned(), role.clone());
+            }
+            if let Some(listen) = network.get("listen").and_then(Value::as_array) {
+                let entries: Vec<Value> = listen
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .map(|entry| {
+                        let mut kept = Map::new();
+                        for key in ["transport", "port"] {
+                            if let Some(value) = entry.get(key) {
+                                kept.insert(key.to_owned(), value.clone());
+                            }
+                        }
+                        Value::Object(kept)
+                    })
+                    .collect();
+                out.insert("listen".to_owned(), Value::Array(entries));
+            }
+            if let Some(advertise) = network
+                .get("subnets")
+                .and_then(|subnets| subnets.get("advertise"))
+                .and_then(Value::as_array)
+            {
+                let cidrs: Vec<Value> = advertise
+                    .iter()
+                    .filter(|cidr| cidr.is_string())
+                    .cloned()
+                    .collect();
+                out.insert("subnets".to_owned(), json!({ "advertise": cidrs }));
+            }
+            Value::Object(out)
+        })
+        .collect();
+    json!({ "data": { "networks": networks } })
+}
+
 /// `config.json`: the accepted configuration written as a config answer, so
 /// that [`parse_config`] (with the region accepted) reads it back with the
 /// same checks. `region` is written only when there is one.
@@ -851,6 +898,42 @@ mod tests {
 
     fn config(networks: Vec<Value>) -> Vec<u8> {
         serde_json::to_vec(&json!({ "data": { "networks": networks } })).expect("json")
+    }
+
+    #[test]
+    fn the_firewall_view_keeps_only_role_listen_and_advertised_subnets() {
+        let mut full = network("cn");
+        full["role"] = json!("full");
+        full["listen"] = json!([
+            { "transport": "tcp", "port": 11010, "address": "0.0.0.0" },
+            { "transport": "udp" },
+            "not an object"
+        ]);
+        full["subnets"]["advertise"] = json!(["192.168.1.0/24", 5]);
+        let both = config(vec![full, network("eu")]);
+        let accepted = parse_config(&both, false).expect("accepted");
+        let view = firewall_view(&accepted);
+        assert_eq!(
+            view,
+            json!({ "data": { "networks": [
+                {
+                    "role": "full",
+                    "listen": [{ "transport": "tcp", "port": 11010 }, { "transport": "udp" }],
+                    "subnets": { "advertise": ["192.168.1.0/24"] }
+                },
+                { "role": "access", "listen": [], "subnets": { "advertise": [] } }
+            ] } })
+        );
+        let text = view.to_string();
+        for secret in ["s3cret-value", "edge-1", "native_keys", "10.150"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        let none = Config {
+            networks: Vec::new(),
+            region: None,
+        };
+        let empty = json!({ "data": { "networks": [] } });
+        assert_eq!(firewall_view(&none), empty);
     }
 
     #[test]
