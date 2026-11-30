@@ -83,6 +83,16 @@ function task_dir_ok(dir) {
 	return st != null && st.type == 'directory' && st.uid == 0 && (st.mode & 63) == 0;
 }
 
+// Seconds since boot (/proc/uptime): a monotonic clock for the task's
+// age. The wall clock jumps when NTP first sets it, often right after boot
+// when a first enrollment is likely; the task directory is on tmpfs and
+// gone after a reboot, so a start time in seconds since boot stays valid.
+function uptime() {
+	const text = readfile('/proc/uptime', 64) ?? '';
+	const secs = +split(trim(text), ' ')[0];
+	return (secs >= 0) ? int(secs) : null;
+}
+
 // Reads a small file of the task directory; null when absent.
 function task_read(dir, name, limit) {
 	const info = lstat(`${dir}/${name}`);
@@ -159,7 +169,10 @@ function adopt_task() {
 			continue;
 		}
 		const started = +trim(task_read(dir, 'STARTED') ?? '');
-		t.started = (started > 0 && started <= time()) ? started : (lstat(dir)?.mtime ?? time());
+		// A start time that is not seconds since this boot (or that cannot
+		// be read) counts from now: the task is never killed early.
+		const now = uptime() ?? 0;
+		t.started = (started >= 0 && started <= now && trim(task_read(dir, 'STARTED') ?? '') != '') ? started : now;
 		task = t;
 		enrolling = true;
 		enroll_task = { state: 'running' };
@@ -184,7 +197,7 @@ function poll_enroll() {
 			result = { result: 'error' };
 		}
 	}
-	else if (time() - t.started > LIMIT_ENROLL) {
+	else if (uptime() != null && uptime() - t.started > LIMIT_ENROLL) {
 		task_kill(t);
 		result = { result: 'timeout' };
 	}
@@ -573,7 +586,7 @@ const methods = {
 			const dir = trim(made_dir.output);
 			if (made_dir.code != 0 || !match(dir, /^\/var\/run\/anixops-mesh\/enroll\.[A-Za-z0-9]{6}$/))
 				return { result: 'error' };
-			const t = { dir, token: null, control, started: time() };
+			const t = { dir, token: null, control, started: uptime() ?? 0 };
 			// The credential goes to a 0600 file in /tmp (memory, never the
 			// flash) and is removed when the program has ended; it never
 			// appears in a command line.

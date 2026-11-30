@@ -1578,6 +1578,25 @@ ubus call luci.anixops-mesh enroll "${enroll_args}" > /tmp/reply.json || fail "s
 [ "$(($(date +%s) - t0))" -le "${quick}" ] || fail "busy must be answered at once"
 [ "$(grep -c '^enroll' /tmp/stub/calls)" -ge 1 ] || fail "the first enroll must have run"
 [ -d "/proc/${slow_pid}" ] || fail "the slow program must still be running while the others are answered"
+# The age of the task is counted in seconds since boot, never by the wall
+# clock (NTP moves it far forward soon after boot). rpcd restarts and finds
+# a start time that is a wall-clock value, far from the seconds since boot:
+# it takes the task over from now, and the running program is not killed.
+task_dir="$(ls -d /var/run/anixops-mesh/enroll.* 2> /dev/null | head -n 1)"
+[ -n "${task_dir}" ] && [ -f "${task_dir}/STARTED" ] || fail "the running enrollment must have its task directory"
+kill "$(pidof rpcd)"
+sleep 1
+date +%s > "${task_dir}/STARTED"
+rpcd &
+tries=0
+until ubus list luci.anixops-mesh > /dev/null 2>&1; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "rpcd did not come back"
+	sleep 1
+done
+timed_ok "${quick}" ubus call luci.anixops-mesh status '{}'
+[ "$(json /tmp/quick.out '@.enroll_task.state')" = running ] || fail "after an rpcd restart the enrollment must be taken over as running: $(cat /tmp/quick.out)"
+[ -d "/proc/${slow_pid}" ] || fail "a wall-clock start time must not get the running program killed"
 poll_enroll 240
 elapsed="$(($(date +%s) - start))"
 [ "$(json /tmp/reply.json '@.result')" = ok ] || fail "a run of 70 s must complete, not be killed: $(cat /tmp/reply.json)"
