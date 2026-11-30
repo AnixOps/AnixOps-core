@@ -144,7 +144,11 @@ mod unix {
 
     /// Binds the socket at `path`: a socket left by an earlier run is
     /// replaced, any other file is refused. Mode 0660, group [`GROUP`]
-    /// when it exists.
+    /// when it exists. A process that runs as the owner of the state
+    /// directory (not as root) may give the socket to [`GROUP`] only when it
+    /// belongs to it; when the system refuses (`EPERM`), the socket keeps
+    /// the process's own group and mode 0600, so that no group the user
+    /// happens to have gets access.
     pub fn bind(path: &Path) -> io::Result<UnixListener> {
         match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(path)?,
@@ -163,7 +167,12 @@ mod unix {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path holds a NUL"))?;
             // SAFETY: a valid C string; -1 keeps the owner.
             if unsafe { libc::lchown(name.as_ptr(), u32::MAX, gid) } != 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EPERM) {
+                    return Err(error);
+                }
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                return Ok(listener);
             }
         }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;

@@ -472,7 +472,9 @@ fn open_checked_dir(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
 }
 
 /// Reads a file of at most [`MAX_TEXT_FILE`] bytes from a checked state
-/// directory, relative to its descriptor and never following a link.
+/// directory, relative to its descriptor and never following a link. Only a
+/// regular file is read: it is opened without blocking, so that a pipe or
+/// device planted in its place is refused instead of waiting for a writer.
 #[cfg(unix)]
 fn read_state_file(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
@@ -484,7 +486,7 @@ fn read_state_file(path: &Path) -> io::Result<Vec<u8>> {
         libc::openat(
             dir_fd.as_raw_fd(),
             name_c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd == -1 {
