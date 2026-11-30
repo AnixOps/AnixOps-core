@@ -128,10 +128,21 @@ opkg_index() {
     cd "$1"
     export LC_ALL=C
     : > Packages
-    local ipk control
+    local ipk control file_name file_version file_arch want_version
     for ipk in ./*.ipk; do
       ipk="${ipk#./}"
       control="$(tar -xzOf "${ipk}" ./control.tar.gz | tar -xzOf - ./control)"
+      # The control file must say what the file name says (a pre-release
+      # version is spelled with a tilde in it, as package-openwrt.sh writes).
+      file_name="${ipk%%_*}"
+      file_version="${ipk#*_}"
+      file_version="${file_version%%_*}"
+      file_arch="${ipk#*_*_}"
+      file_arch="${file_arch%.ipk}"
+      want_version="$(printf '%s' "${file_version}" | sed -E 's/-(alpha|beta|rc)\.([0-9]+)-r1$/~\1.\2-r1/')"
+      printf '%s\n' "${control}" | grep -Fxq "Package: ${file_name}" || fail "${ipk}: Package in the control file is not ${file_name}"
+      printf '%s\n' "${control}" | grep -Fxq "Version: ${want_version}" || fail "${ipk}: Version in the control file is not ${want_version}"
+      printf '%s\n' "${control}" | grep -Fxq "Architecture: ${file_arch}" || fail "${ipk}: Architecture in the control file is not ${file_arch}"
       {
         printf '%s\n' "${control}"
         echo "Filename: ${ipk}"

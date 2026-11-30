@@ -1459,8 +1459,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs:
+      - release-policy
       - openwrt-feed-build
     if: ${{ needs.openwrt-feed-build.outputs.publish == 'true' }}
+    # One deployment at a time over all tags (the workflow's concurrency is
+    # per ref): two close stable tags must not deploy out of order.
+    concurrency:
+      group: openwrt-feed-pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -1468,8 +1474,30 @@ jobs:
       pages: write
       id-token: write
     steps:
+      # The build job decided that this tag is the latest stable release when
+      # it ran; a newer tag may have come since, and this deployment may have
+      # waited for another one. The repository is public: no checkout needed.
+      - name: Still the latest stable release
+        id: latest
+        shell: bash
+        env:
+          VERSION: ${{ needs.release-policy.outputs.version }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+          latest="$(git ls-remote --tags --refs "${REPOSITORY_URL}" 'refs/tags/v*' \
+            | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          test -n "${latest}"
+          if [ "${latest}" != "${VERSION}" ]; then
+            echo "::notice::${VERSION} is no longer the latest stable release (${latest}): the OpenWrt feed is not deployed"
+            echo "latest=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "latest=true" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Deploy to GitHub Pages
         id: deployment
+        if: ${{ steps.latest.outputs.latest == 'true' }}
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   release-summary:

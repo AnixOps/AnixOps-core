@@ -453,8 +453,9 @@ jobs:
           name: openwrt-test-feed
           path: dist/feed-test
 
-      # The test feed, and copies of this job's architecture with a
-      # tampered index and a tampered package (both still signed as before),
+      # The test feed, and copies of this job's architecture with another
+      # index (altered or unsigned) and with another package under the feed's
+      # file name (the index still names the original's digest), both
       # served on the runner's loopback for the container (host network).
       - name: Serve the test feed
         shell: bash
@@ -471,14 +472,12 @@ jobs:
             mkdir -p "dist/${copy}/openwrt/${kind}"
             cp -a "dist/feed-test/site/openwrt/${kind}/${ARCH}" "dist/${copy}/openwrt/${kind}/${ARCH}"
           done
+          # Both copies stay structurally valid: only the checks of the
+          # package manager can refuse them (a damaged archive would be
+          # refused without any check of a signature or digest).
           python3 - "${kind}" "${ARCH}" <<'PY'
-          import glob, gzip, sys
+          import glob, gzip, shutil, sys
           kind, arch = sys.argv[1:3]
-
-          def flip(path, at):
-              data = bytearray(open(path, "rb").read())
-              data[at] ^= 0xFF
-              open(path, "wb").write(data)
 
           index_dir = f"dist/feed-bad-index/openwrt/{kind}/{arch}"
           package_dir = f"dist/feed-bad-package/openwrt/{kind}/{arch}"
@@ -493,13 +492,30 @@ jobs:
               with open(f"{index_dir}/Packages.gz", "wb") as out:
                   out.write(gzip.compress(text.encode(), 9, mtime=0))
               package = glob.glob(f"{package_dir}/luci-app-anixops-mesh_*_all.ipk")
+              other = glob.glob("dist/openwrt/upgrade/luci-app-anixops-mesh_99.0.0-r1_all.ipk")
           else:
-              path = f"{index_dir}/packages.adb"
-              flip(path, len(open(path, "rb").read()) // 2)
               package = glob.glob(f"{package_dir}/luci-app-anixops-mesh-*.apk")
+              other = glob.glob("dist/openwrt/upgrade/luci-app-anixops-mesh_99.0.0-r1_all.apk")
           assert len(package) == 1, package
-          flip(package[0], len(open(package[0], "rb").read()) // 2)
+          assert len(other) == 1, other
+          # Another valid package under the feed's file name: the index
+          # keeps the digest of the original, so only the digest check
+          # can refuse it.
+          shutil.copyfile(other[0], package[0])
           PY
+          if [ "${kind}" = apk ]; then
+            # An index of the same packages without a signature: it parses,
+            # and only the signature check can refuse it.
+            rm -f "dist/feed-bad-index/openwrt/apk/${ARCH}/packages.adb"
+            docker run --rm --network none \
+              -v "${PWD}/dist/feed-bad-index/openwrt/apk/${ARCH}:/feed" \
+              -e "OWNER=$(id -u):$(id -g)" "${APK_MKPKG_IMAGE}" /bin/sh -euc '
+                cd /feed
+                apk mkndx --allow-untrusted --output packages.adb ./*.apk
+                chown "${OWNER}" packages.adb
+              '
+            test -s "dist/feed-bad-index/openwrt/apk/${ARCH}/packages.adb"
+          fi
           nohup python3 -m http.server 18080 --bind 127.0.0.1 --directory dist \
             > "${RUNNER_TEMP}/feed-server.out" 2>&1 &
           echo "$!" > "${RUNNER_TEMP}/feed-server.pid"

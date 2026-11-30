@@ -2253,7 +2253,9 @@ key_add /feed-keys/good
 feed_point "${FEED_URL_BAD_INDEX}"
 feed_refused "tampered index"
 
-echo "-- a tampered package (the index is the feed's)"
+echo "-- another package under the feed's file name (the index is the feed's)"
+# A valid package (the 99.0.0 upgrade) in place of the feed's: the archive is
+# sound, only the digest of the index can refuse it.
 feed_point "${FEED_URL_BAD_PACKAGE}"
 feed_update || fail "update from the feed with a tampered package"
 if feed_install luci-app-anixops-mesh > /tmp/feed.out 2>&1; then
