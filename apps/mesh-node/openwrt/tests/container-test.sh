@@ -1041,12 +1041,15 @@ uci set firewall.guest.forward=REJECT
 uci commit firewall
 # The panel's answer as the program saves it (docs/deploy/mesh-device.md):
 # a full node with the default listening ports and one approved subnet, and
-# an access network that must add nothing. Invalid values are ignored.
+# an access network that must add nothing. The program re-validates the
+# file (device-config), so every network has the fields the panel sends;
+# the invalid listen and subnet values are ones the program does not check
+# and the firewall ignores.
 cat > /etc/anixops-mesh/config.json <<'EOF'
 {"data":{"networks":[
- {"id":"eu","name":"mesh-eu","role":"full","listen":[{"transport":"tcp","port":11010},{"transport":"udp"},{"transport":"sctp","port":1},{"transport":"tcp","port":70000}],
+ {"id":"eu","name":"mesh-eu","kind":"managed","secret":"ci-firewall-secret-eu","secure_mode":true,"address":"10.150.1.1/16","role":"full","listen":[{"transport":"tcp","port":11010},{"transport":"udp"},{"transport":"sctp","port":1},{"transport":"tcp","port":70000}],
   "subnets":{"accept":[],"advertise":["192.168.1.0/24","192.168.3.0/25","192.168.9.0/24","192.168.2.0/24; drop","300.1.1.0/24"]}},
- {"id":"us","name":"mesh-us","role":"access","listen":[{"transport":"tcp","port":12000}],"subnets":{"accept":[],"advertise":["10.9.0.0/16"]}}
+ {"id":"us","name":"mesh-us","kind":"managed","secret":"ci-firewall-secret-us","secure_mode":true,"address":"10.151.1.1/16","role":"access","listen":[{"transport":"tcp","port":12000}],"subnets":{"accept":[],"advertise":["10.9.0.0/16"]}}
 ]}}
 EOF
 # The service user owns the directory (the program reads config.json as
