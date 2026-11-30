@@ -339,10 +339,16 @@ class Machine:
         the host would, and returns the holder.
 
         The holder runs on the lab host, not in the namespace: the lock file
-        is the one the node sees as /run/anixops-mesh-host.lock. Returns once
+        is the one the node sees as /run/anixops-mesh-host/host.lock. Returns once
         the lock is seen held.
         """
-        path = os.path.join(self.run_dir, "anixops-mesh-host.lock")
+        # The host directory is private to the node's user (root in the lab):
+        # the node refuses one that others can write, and creates it itself
+        # only when it is missing.
+        host_dir = os.path.join(self.run_dir, "anixops-mesh-host")
+        os.makedirs(host_dir, mode=0o700, exist_ok=True)
+        os.chmod(host_dir, 0o700)
+        path = os.path.join(host_dir, "host.lock")
         # The holder waits for the lock (-w) instead of giving up at once
         # (-n): the probe below briefly takes the same lock with -n, and a
         # non-blocking holder that tried during that instant exited 1

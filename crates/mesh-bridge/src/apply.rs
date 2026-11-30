@@ -18,7 +18,6 @@
 
 use std::io;
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -29,6 +28,7 @@ use outbound_mesh::IpNet;
 
 use crate::config::{valid_interface, BridgeError, ExternalBridge};
 use crate::conntrack::{self, Flow};
+use crate::hostdir::HostDir;
 use crate::ruleset::{self, COUNTER_INBOUND_DENIED, COUNTER_SOURCE_DENIED};
 use crate::status::BridgeStatus;
 
@@ -159,7 +159,7 @@ pub struct Forwarding {
     host: Arc<dyn Host>,
     /// The active mark whose `ipv4_forward_was_off` this process clears once
     /// it has put forwarding back; `None`: the caller does not use the mark.
-    mark: Option<PathBuf>,
+    mark: Option<Arc<HostDir>>,
     state: Mutex<ForwardingState>,
 }
 
@@ -176,11 +176,12 @@ impl Forwarding {
     }
 
     /// [`Forwarding::new`] for a process whose callers record the original
-    /// forwarding value in `mark` ([`crate::mark::MarkContent`]). When the
+    /// forwarding value in the active mark of the host directory `mark`
+    /// ([`crate::mark::MarkContent`]). When the
     /// last holder gives forwarding back, the record is cleared, so that a
     /// cleanup at exit or after a crash does not write 0 over a value an
     /// operator set later. The caller holds the host lock.
-    pub fn with_mark(host: Arc<dyn Host>, mark: Option<PathBuf>) -> Arc<Self> {
+    pub fn with_mark(host: Arc<dyn Host>, mark: Option<Arc<HostDir>>) -> Arc<Self> {
         Arc::new(Self {
             host,
             mark,
@@ -248,7 +249,7 @@ impl Forwarding {
         }) {
             eprintln!(
                 "mesh: could not clear the forwarding record in {}: {error}",
-                mark.display()
+                mark.mark_path().display()
             );
         }
     }
@@ -1344,21 +1345,20 @@ pub(crate) mod tests {
         assert_eq!(host.v4(), "0");
     }
 
-    fn mark_file(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "mesh-bridge-forwarding-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("active")
+    #[cfg(target_os = "linux")]
+    fn mark_file(name: &str) -> Arc<HostDir> {
+        Arc::new(HostDir::at(crate::hostdir::tests::private_dir(&format!(
+            "forwarding-{name}"
+        ))))
     }
 
-    fn flagged(mark: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    fn flagged(mark: &HostDir) -> bool {
         crate::mark::read(mark).unwrap().ipv4_forward_was_off
     }
 
-    fn record_off(mark: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    fn record_off(mark: &HostDir) {
         crate::mark::write(
             mark,
             &crate::mark::MarkContent {
@@ -1370,6 +1370,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_record_is_cleared_after_the_last_holder_gives_forwarding_back() {
         let mark = mark_file("cleared");
@@ -1392,9 +1393,10 @@ pub(crate) mod tests {
             .insert(IPV4_FORWARD.into(), "1".into());
         drop(forwarding.hold().unwrap());
         assert_eq!(host.v4(), "1", "was on, stays on");
-        let _ = std::fs::remove_dir_all(mark.parent().unwrap());
+        let _ = std::fs::remove_dir_all(mark.path());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_record_stays_when_forwarding_was_already_on_and_is_made_when_missing() {
         // Already on: this process did not turn it on, so it clears nothing.
@@ -1405,7 +1407,7 @@ pub(crate) mod tests {
         drop(forwarding.hold().unwrap());
         assert_eq!(host.v4(), "1");
         assert!(flagged(&mark));
-        let _ = std::fs::remove_dir_all(mark.parent().unwrap());
+        let _ = std::fs::remove_dir_all(mark.path());
 
         // A missing mark is created with the record before forwarding goes
         // on, and the record goes once forwarding is back.
@@ -1418,7 +1420,7 @@ pub(crate) mod tests {
         drop(guard);
         assert_eq!(host.v4(), "0");
         assert!(!flagged(&mark));
-        let _ = std::fs::remove_dir_all(mark.parent().unwrap());
+        let _ = std::fs::remove_dir_all(mark.path());
     }
 
     #[test]

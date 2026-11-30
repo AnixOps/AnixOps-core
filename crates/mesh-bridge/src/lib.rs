@@ -33,6 +33,7 @@ pub mod apply;
 /// so that the network config can carry it.
 pub use outbound_mesh::bridge as config;
 pub mod conntrack;
+pub mod hostdir;
 pub mod lock;
 pub mod mark;
 pub mod router;
@@ -44,6 +45,7 @@ pub use apply::{
     FlowLists, Forwarding, Host, SystemHost,
 };
 pub use config::{BridgeError, ExternalBridge, ExternalBridgeConfig};
+pub use hostdir::HostDir;
 pub use lock::HostLock;
 pub use router::Router;
 pub use status::BridgeStatus;

@@ -18,28 +18,30 @@
 //! ([`LOCK_HELD_ALERT`]).
 
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
 use mesh_bridge::apply::IPV4_FORWARD;
-use mesh_bridge::lock::{ACTIVE_MARK_PATH, LOCK_PATH};
+use mesh_bridge::lock::ACTIVE_MARK_PATH;
 use mesh_bridge::router::LOCK_HELD_ALERT;
-use mesh_bridge::{BridgeAlert, FlowLists, Forwarding, Host, HostLock, Router, SystemHost};
+use mesh_bridge::{
+    BridgeAlert, FlowLists, Forwarding, Host, HostDir, HostLock, Router, SystemHost,
+};
 use outbound_mesh::IpNet;
 
 /// The router of one running node and the lock it holds.
 pub struct LinuxRouter {
     router: Option<Router>,
     host: Arc<dyn Host>,
-    mark: &'static Path,
+    dir: Arc<HostDir>,
     _lock: HostLock,
 }
 
 /// Why no router runs.
 #[derive(Debug)]
 pub enum Refused {
-    /// Another process holds the host-wide lock.
-    LockHeld,
+    /// Another process holds the host-wide lock, or the host directory is
+    /// not fit (spec §15.12 item 9); the reason, which is the alert detail.
+    LockHeld(String),
     /// Something else failed; nothing is left installed.
     Failed(io::Error),
 }
@@ -47,9 +49,9 @@ pub enum Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::LockHeld => write!(
+            Self::LockHeld(detail) => write!(
                 f,
-                "another node program holds {LOCK_PATH}, so no subnet is routed or advertised"
+                "cannot take the host lock ({detail}), so no subnet is routed or advertised"
             ),
             Self::Failed(error) => write!(f, "{error}"),
         }
@@ -70,21 +72,23 @@ impl LinuxRouter {
         subnets: &[IpNet],
         untranslated: &[IpNet],
     ) -> Result<(Self, Vec<IpNet>, Vec<BridgeAlert>), Refused> {
-        let lock = match mesh_bridge::lock::acquire_waiting(LOCK_PATH) {
+        let dir = Arc::new(HostDir::host());
+        let lock = match mesh_bridge::lock::acquire_waiting(&dir) {
             Ok(lock) => lock,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                return Err(Refused::LockHeld)
+            Err(error) if mesh_bridge::hostdir::cannot_take(&error) => {
+                return Err(Refused::LockHeld(error.to_string()))
             }
             Err(error) => return Err(Refused::Failed(error)),
         };
-        Self::start_with(lock, interface, sources, subnets, untranslated)
+        Self::start_with(lock, dir, interface, sources, subnets, untranslated)
     }
 
-    /// [`LinuxRouter::start`] for a process that holds the lock already
-    /// (a second `acquire` in the same process is refused, since `flock`
-    /// locks belong to the open file).
+    /// [`LinuxRouter::start`] for a process that holds the lock in `dir`
+    /// already (a second `acquire` in the same process is refused, since
+    /// `flock` locks belong to the open file).
     pub fn start_with(
         lock: HostLock,
+        dir: Arc<HostDir>,
         interface: &str,
         sources: &[IpNet],
         subnets: &[IpNet],
@@ -94,27 +98,26 @@ impl LinuxRouter {
         let failed = |context: &str, error: io::Error| {
             Refused::Failed(io::Error::new(error.kind(), format!("{context}: {error}")))
         };
-        let mark = Path::new(ACTIVE_MARK_PATH);
         // As the lock holder, this node removes what a crashed run may have
         // left, and puts forwarding back when the mark recorded it.
         let (count, _) =
-            clean_host(host.as_ref(), mark).map_err(|error| failed("start-up cleanup", error))?;
+            clean_host(host.as_ref(), &dir).map_err(|error| failed("start-up cleanup", error))?;
         if count > 0 {
             eprintln!("mesh: removed {count} bridge or router table(s)");
         }
         mesh_bridge::probe(host.as_ref()).map_err(|error| failed("nftables probe", error))?;
-        mark_merge(host.as_ref(), mark, subnets)
+        mark_merge(host.as_ref(), &dir, subnets)
             .map_err(|error| failed(ACTIVE_MARK_PATH, error))?;
         // From here the mark is on the host, so `this` cleans up on every
         // way out, including a router that cannot be built.
         let mut this = Self {
             router: None,
             host: host.clone(),
-            mark,
+            dir: dir.clone(),
             _lock: lock,
         };
         // Forwarding clears the record in the mark once it gave it back.
-        let forwarding = Forwarding::with_mark(host.clone(), Some(mark.to_owned()));
+        let forwarding = Forwarding::with_mark(host.clone(), Some(dir));
         let mut router = Router::new(host, forwarding, interface).map_err(|error| {
             Refused::Failed(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -149,7 +152,7 @@ impl LinuxRouter {
                 warnings.push(format!("routing rules: {error}"));
                 // The router keeps these in memory only, and the cleanup
                 // below deletes the mark, so they go into the mark first.
-                if let Err(error) = keep_pending(self.mark, &router.pending()) {
+                if let Err(error) = keep_pending(&self.dir, &router.pending()) {
                     warnings.push(format!("pending connections: {error}"));
                 }
             }
@@ -158,7 +161,7 @@ impl LinuxRouter {
             // then clears the record in the mark; when that write failed the
             // record stays and the cleanup tries again.
         }
-        if let Err(error) = mesh_bridge::mark::cleanup(self.host.as_ref(), self.mark) {
+        if let Err(error) = mesh_bridge::mark::cleanup(self.host.as_ref(), &self.dir) {
             warnings.push(format!("cleanup: {error}"));
         }
         warnings
@@ -180,9 +183,9 @@ impl Drop for LinuxRouter {
 /// every bridge and router table is removed as before
 /// ([`mesh_bridge::cleanup_all`]), and a host without `nft` is clean.
 /// Returns how many tables went and whether the mark was there.
-pub(crate) fn clean_host(host: &dyn Host, mark: &Path) -> io::Result<(usize, bool)> {
-    if std::fs::symlink_metadata(mark).is_ok() {
-        mesh_bridge::mark::cleanup(host, mark).map(|count| (count, true))
+pub(crate) fn clean_host(host: &dyn Host, dir: &HostDir) -> io::Result<(usize, bool)> {
+    if dir.has_mark() {
+        mesh_bridge::mark::cleanup(host, dir).map(|count| (count, true))
     } else {
         mesh_bridge::cleanup_all(host).map(|count| (count, false))
     }
@@ -201,7 +204,7 @@ pub(crate) fn clean_host(host: &dyn Host, mark: &Path) -> io::Result<(usize, boo
 /// missing mark counts as an empty one, and the flag is never cleared here,
 /// since the value read now may be the 1 an earlier network set. An
 /// unreadable mark is an error: writing over it would lose what it records.
-pub(crate) fn mark_merge(host: &dyn Host, mark: &Path, subnets: &[IpNet]) -> io::Result<()> {
+pub(crate) fn mark_merge(host: &dyn Host, dir: &HostDir, subnets: &[IpNet]) -> io::Result<()> {
     let forwarding = host
         .read_sysctl(IPV4_FORWARD)
         .map_err(|error| io::Error::new(error.kind(), format!("{IPV4_FORWARD}: {error}")))?;
@@ -209,7 +212,7 @@ pub(crate) fn mark_merge(host: &dyn Host, mark: &Path, subnets: &[IpNet]) -> io:
     // Read, change and write under the process-wide update lock, so that a
     // network stopping at the same time cannot lose this change or the other
     // way round. A mark that is there and needs no change is not written.
-    mesh_bridge::mark::update(mark, |content| {
+    mesh_bridge::mark::update(dir, |content| {
         content.ipv4_forward_was_off |= off;
     })
 }
@@ -228,11 +231,11 @@ pub(crate) fn records_forwarding(subnets: &[IpNet], forwarding: &str) -> bool {
 /// without duplicates; the rest of the mark stays. A missing mark counts as
 /// an empty one. An unreadable mark is left alone, since writing over it
 /// would lose what it records.
-pub(crate) fn keep_pending(mark: &Path, pending: &[FlowLists]) -> io::Result<()> {
+pub(crate) fn keep_pending(dir: &HostDir, pending: &[FlowLists]) -> io::Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
-    mesh_bridge::mark::update(mark, |content| {
+    mesh_bridge::mark::update(dir, |content| {
         for lists in pending {
             if !content.pending.contains(lists) {
                 content.pending.push(lists.clone());
@@ -241,11 +244,12 @@ pub(crate) fn keep_pending(mark: &Path, pending: &[FlowLists]) -> io::Result<()>
     })
 }
 
-/// The alert of a node that cannot take the lock.
-pub fn lock_held_alert() -> BridgeAlert {
+/// The alert of a node that cannot take the lock; `detail` says why: who
+/// holds it, or what is wrong with the host directory.
+pub fn lock_held_alert(detail: &str) -> BridgeAlert {
     BridgeAlert {
         code: LOCK_HELD_ALERT,
-        detail: LOCK_PATH.to_owned(),
+        detail: detail.to_owned(),
     }
 }
 
@@ -281,13 +285,23 @@ mod tests {
         }
     }
 
-    fn mark_path(name: &str) -> std::path::PathBuf {
+    /// A host directory in a fresh private temp directory.
+    fn mark_path(name: &str) -> HostDir {
+        use std::os::unix::fs::DirBuilderExt;
         let path = std::env::temp_dir().join(format!(
             "mesh-node-forward-linux-{}-{name}",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(&path);
-        path
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        HostDir::at(path)
+    }
+
+    fn mark_file(dir: &HostDir) -> std::path::PathBuf {
+        dir.mark_path()
     }
 
     #[test]
@@ -305,13 +319,13 @@ mod tests {
                 mesh_bridge::mark::read(&mark).unwrap(),
                 mesh_bridge::mark::MarkContent::default()
             );
-            std::fs::remove_file(&mark).unwrap();
+            std::fs::remove_dir_all(mark.path()).unwrap();
         }
         // IPv4 with forwarding off: the flag.
         let mark = mark_path("flag");
         mark_merge(&off, &mark, &v4).unwrap();
         assert!(mesh_bridge::mark::read(&mark).unwrap().ipv4_forward_was_off);
-        std::fs::remove_file(&mark).unwrap();
+        std::fs::remove_dir_all(mark.path()).unwrap();
     }
 
     #[test]
@@ -333,17 +347,17 @@ mod tests {
         let content = mesh_bridge::mark::read(&mark).unwrap();
         assert!(content.ipv4_forward_was_off);
         assert_eq!(content.pending, vec![lists]);
-        std::fs::remove_file(&mark).unwrap();
+        std::fs::remove_dir_all(mark.path()).unwrap();
     }
 
     #[test]
     fn an_unreadable_mark_is_not_written_over() {
         let off = SysctlHost { forwarding: "0" };
         let mark = mark_path("garbled");
-        std::fs::write(&mark, "not the mark").unwrap();
+        std::fs::write(mark_file(&mark), "not the mark").unwrap();
         assert!(mark_merge(&off, &mark, &[net("192.168.1.0/24")]).is_err());
-        assert_eq!(std::fs::read(&mark).unwrap(), b"not the mark");
-        std::fs::remove_file(&mark).unwrap();
+        assert_eq!(std::fs::read(mark_file(&mark)).unwrap(), b"not the mark");
+        std::fs::remove_dir_all(mark.path()).unwrap();
     }
 
     #[test]

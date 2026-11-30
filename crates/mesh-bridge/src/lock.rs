@@ -9,14 +9,26 @@
 //! cannot take it does not declare [`crate::FEATURE`], does not clean up
 //! and raises [`LOCK_HELD_ALERT`].
 //!
-//! The lock is `flock` on [`LOCK_PATH`]; the kernel releases it when the
-//! process ends, so a crash leaves no stale lock.
+//! The lock is `flock` on [`LOCK_NAME`] in the host directory
+//! ([`crate::hostdir`]); the kernel releases it when the process ends, so a
+//! crash leaves no stale lock. A host directory that is not fit counts as
+//! "cannot take the lock" ([`crate::hostdir::cannot_take`]).
+//!
+//! 0.4.x compatibility (removed in 0.5): the old bare lock file
+//! [`LEGACY_LOCK_PATH`] is taken after the new lock, and holding needs
+//! both, so a 0.4.x node and a newer one still exclude each other. When the
+//! old file does not exist and this process may not create it (not root),
+//! only the new lock is used. An old file that exists but cannot be opened
+//! is "cannot take the lock".
 
 use std::io;
 use std::time::Duration;
 
-/// Where the lock lives.
-pub const LOCK_PATH: &str = "/run/anixops-mesh-host.lock";
+pub use crate::hostdir::{HostDir, LEGACY_LOCK_PATH, LEGACY_MARK_PATH, LOCK_NAME, MARK_NAME};
+
+/// Where the lock lives, for messages: [`LOCK_NAME`] in
+/// [`crate::hostdir::HOST_DIR`].
+pub const LOCK_PATH: &str = "/run/anixops-mesh-host/host.lock";
 
 /// Says bridge tables may be installed on this host: written before a
 /// node program installs its first bridge, removed once a cleanup removed
@@ -24,8 +36,8 @@ pub const LOCK_PATH: &str = "/run/anixops-mesh-host.lock";
 /// tables themselves, so both go at reboot, and any node program that sees
 /// it (bridges on or off, whatever its state directory) cleans up under the
 /// lock before it brings up a mesh interface whose name a left table might
-/// still match.
-pub const ACTIVE_MARK_PATH: &str = "/run/anixops-mesh-bridge-active";
+/// still match. For messages: [`MARK_NAME`] in the host directory.
+pub const ACTIVE_MARK_PATH: &str = "/run/anixops-mesh-host/bridge-active";
 
 /// How often the host lock is tried at start-up, and how long apart: a
 /// node program with bridges off holds it only for its start-up cleanup,
@@ -35,53 +47,66 @@ pub const LOCK_ATTEMPTS: u32 = 10;
 /// See [`LOCK_ATTEMPTS`].
 pub const LOCK_RETRY: Duration = Duration::from_millis(200);
 
-/// Raised when another process holds the lock.
+/// Raised when another process holds the lock, or the host directory is
+/// not fit.
 pub const LOCK_HELD_ALERT: &str = "external_bridge_lock_held";
 
 /// Held while it lives; dropping it releases the lock.
 #[derive(Debug)]
 pub struct HostLock {
+    /// The new lock first, then the 0.4.x one when it applies.
     #[cfg(target_os = "linux")]
-    _file: std::fs::File,
+    _files: Vec<std::fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+fn flock(file: &std::fs::File, name: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file` owns a valid descriptor for this call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{name} is held by another process"),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 impl HostLock {
-    /// Takes the lock at [`LOCK_PATH`] without waiting.
-    pub fn acquire() -> io::Result<Self> {
-        Self::acquire_at(LOCK_PATH)
-    }
-
-    /// Takes the lock at `path` without waiting. `WouldBlock` means another
-    /// process holds it. Not supported outside Linux.
+    /// Takes the lock in `dir` without waiting: the new lock, then the old
+    /// one. `WouldBlock` means another process holds one of them; an error
+    /// for which [`crate::hostdir::cannot_take`] is true means the host
+    /// directory or the old lock file is not fit. Not supported outside
+    /// Linux.
     #[cfg(target_os = "linux")]
-    pub fn acquire_at(path: &str) -> io::Result<Self> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(path)?;
-        // SAFETY: `file` owns a valid descriptor for this call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!("{path} is held by another process"),
-                ));
-            }
-            return Err(error);
+    pub fn acquire(dir: &HostDir) -> io::Result<Self> {
+        let new = dir
+            .open_file(LOCK_NAME, crate::hostdir::Access::Lock)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    crate::hostdir::refused(error.to_string())
+                } else {
+                    error
+                }
+            })?;
+        flock(&new, &dir.lock_path().display().to_string())?;
+        let mut files = vec![new];
+        if let Some(old) = dir.legacy_lock_file()? {
+            let name = dir
+                .legacy()
+                .map_or_else(String::new, |legacy| legacy.lock.display().to_string());
+            flock(&old, &name)?;
+            files.push(old);
         }
-        Ok(Self { _file: file })
+        Ok(Self { _files: files })
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn acquire_at(_path: &str) -> io::Result<Self> {
+    pub fn acquire(_dir: &HostDir) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the external bridge runs on Linux only",
@@ -89,13 +114,13 @@ impl HostLock {
     }
 }
 
-/// Takes the lock at `path`, waiting for a holder that is about to let go:
-/// [`HostLock::acquire_at`] up to [`LOCK_ATTEMPTS`] times, [`LOCK_RETRY`]
+/// Takes the lock in `dir`, waiting for a holder that is about to let go:
+/// [`HostLock::acquire`] up to [`LOCK_ATTEMPTS`] times, [`LOCK_RETRY`]
 /// apart, retrying only on `WouldBlock`.
-pub fn acquire_waiting(path: &str) -> io::Result<HostLock> {
+pub fn acquire_waiting(dir: &HostDir) -> io::Result<HostLock> {
     let mut attempt = 1;
     loop {
-        match HostLock::acquire_at(path) {
+        match HostLock::acquire(dir) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < LOCK_ATTEMPTS => {
                 attempt += 1;
                 std::thread::sleep(LOCK_RETRY);
@@ -108,21 +133,90 @@ pub fn acquire_waiting(path: &str) -> io::Result<HostLock> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::hostdir::tests::private_dir;
+    use crate::hostdir::{cannot_take, Legacy};
 
     #[test]
     fn a_second_holder_is_refused_until_the_first_lets_go() {
-        let dir = std::env::temp_dir().join(format!("mesh-bridge-lock-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("bridge.lock");
-        let path = path.to_str().unwrap();
-        let first = HostLock::acquire_at(path).unwrap();
+        let path = private_dir("lock");
+        let dir = HostDir::at(&path);
+        let first = HostLock::acquire(&dir).unwrap();
         // flock locks belong to the open file, so a second open in the same
         // process conflicts just as another process would.
-        let second = HostLock::acquire_at(path).unwrap_err();
+        let second = HostLock::acquire(&dir).unwrap_err();
         assert_eq!(second.kind(), io::ErrorKind::WouldBlock);
+        assert!(cannot_take(&second));
         drop(first);
-        let again = HostLock::acquire_at(path).unwrap();
+        let again = HostLock::acquire(&dir).unwrap();
         drop(again);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    fn legacy_of(path: &std::path::Path) -> Legacy {
+        Legacy {
+            lock: path.join("old.lock"),
+            mark: path.join("old-mark"),
+        }
+    }
+
+    #[test]
+    fn holding_needs_the_new_lock_then_the_old_one() {
+        let path = private_dir("legacy-order");
+        let dir = HostDir::at(&path).with_legacy(legacy_of(&path));
+        // The old lock exists and another process (a 0.4.x node) holds it.
+        let old = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.join("old.lock"))
+            .unwrap();
+        flock(&old, "old").unwrap();
+        let error = HostLock::acquire(&dir).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains("old.lock"), "{error}");
+        // The new lock was not kept: it is free again once the old goes.
+        drop(old);
+        let held = HostLock::acquire(&dir).unwrap();
+        // While both are held, neither a new nor an old holder gets in.
+        let plain = HostDir::at(&path);
+        assert_eq!(
+            HostLock::acquire(&plain).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(held);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn an_old_lock_that_cannot_be_opened_is_cannot_take() {
+        let path = private_dir("legacy-bad");
+        // A directory where the old lock should be: it exists, is no
+        // regular file and cannot be locked.
+        let legacy = legacy_of(&path);
+        std::fs::create_dir(&legacy.lock).unwrap();
+        let dir = HostDir::at(&path).with_legacy(legacy);
+        let error = HostLock::acquire(&dir).unwrap_err();
+        assert!(cannot_take(&error), "{error}");
+        assert!(error.to_string().contains("old.lock"), "{error}");
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_missing_old_lock_that_may_not_be_created_leaves_only_the_new_one() {
+        // Root can create it; only a user that cannot checks the fallback.
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let path = private_dir("legacy-missing");
+        let legacy = Legacy {
+            lock: "/anixops-no-such-lock".into(),
+            mark: path.join("old-mark"),
+        };
+        let dir = HostDir::at(&path).with_legacy(legacy);
+        let held = HostLock::acquire(&dir).unwrap();
+        drop(held);
+        std::fs::remove_dir_all(&path).unwrap();
     }
 }
