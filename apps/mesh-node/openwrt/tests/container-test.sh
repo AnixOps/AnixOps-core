@@ -1357,7 +1357,7 @@ as_service /etc/anixops-mesh/device.json
 rm -f /tmp/pwned /tmp/pwned2
 # shellcheck disable=SC2016 # a literal $(...) is one of the refused inputs
 for bad in '"EU"' '"e"' '"1eu"' '"eu-"' '"abcdefghijklmnopq"' '"eu;touch /tmp/pwned"' \
-	'"eu touch /tmp/pwned"' '"$(touch /tmp/pwned)"' "\"eu'\"" '""' '5' 'null'; do
+	'"eu touch /tmp/pwned"' '"$(touch /tmp/pwned)"' "\"eu'\"" '""'; do
 	call request_region "{\"region\":${bad}}"
 	[ "$(json /tmp/reply.json '@.result')" = invalid_region ] || fail "must refuse region ${bad}"
 done
@@ -1366,8 +1366,18 @@ call request_region '{}'
 long="$(awk 'BEGIN { for (i = 0; i < 501; i++) printf "a" }')"
 call request_region "{\"region\":\"eu\",\"reason\":\"${long}\"}"
 [ "$(json /tmp/reply.json '@.result')" = invalid_reason ] || fail "a reason over 500 characters is refused"
-call request_region '{"region":"eu","reason":5}'
-[ "$(json /tmp/reply.json '@.result')" = invalid_reason ] || fail "a reason that is not text is refused"
+# Not text: ubus itself refuses the call against the declared string
+# arguments, before the method runs.
+for args in '{"region":5}' '{"region":"eu","reason":5}'; do
+	if ubus call luci.anixops-mesh request_region "${args}" > /tmp/reply.json 2>&1; then
+		cat /tmp/reply.json
+		fail "a call with ${args} must be refused"
+	fi
+done
+# null: refused by ubus, or by the method as no region.
+if ubus call luci.anixops-mesh request_region '{"region":null}' > /tmp/reply.json 2>&1; then
+	[ "$(json /tmp/reply.json '@.result')" = invalid_region ] || fail "a null region must be refused"
+fi
 [ ! -e /tmp/pwned ] || fail "a region must never be executed"
 if grep -q '^region-request' /tmp/stub/calls; then
 	fail "invalid arguments must not run the program: $(cat /tmp/stub/calls)"
