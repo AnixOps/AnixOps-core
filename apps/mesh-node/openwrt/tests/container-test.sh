@@ -571,6 +571,7 @@ host_reset() {
 	holder=
 	rm -rf "${host_dir}" "${old_lock}" "${old_mark}" /tmp/hd-target
 }
+# shellcheck disable=SC2012 # BusyBox find has no -printf
 host_info() { ls -lnd "${host_dir}" | while read -r p _ o _; do echo "${p} ${o}"; done; }
 holder=
 host_reset
