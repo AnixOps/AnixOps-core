@@ -35,9 +35,24 @@ tracked_paths="$(git ls-files)"
 if grep -En '(^|/)(target|dist|node_modules|coverage|\.next|\.turbo|\.gradle|DerivedData)(/|$)' <<<"${tracked_paths}"; then
   fail "tracked build output is forbidden"
 fi
-if grep -Ein '(^|/)(id_(rsa|dsa|ecdsa|ed25519)|\.env($|\.)|[^/]+\.(p12|pfx|jks|keystore|mobileprovision|provisionprofile|key|pem))$' <<<"${tracked_paths}"; then
+# The OpenWrt feed's apk public keys (apps/mesh-node/openwrt/keys/apk/*.pem,
+# docs/deploy/openwrt.md) are the one exception: each must be exactly one PEM
+# public key and nothing else, so a private key there still fails.
+feed_key_dir='apps/mesh-node/openwrt/keys/apk/'
+if grep -Ein '(^|/)(id_(rsa|dsa|ecdsa|ed25519)|\.env($|\.)|[^/]+\.(p12|pfx|jks|keystore|mobileprovision|provisionprofile|key|pem))$' \
+  <<<"$(grep -Ev "^${feed_key_dir}[^/]+\.pem$" <<<"${tracked_paths}")"; then
   fail "tracked credential or signing material is forbidden"
 fi
+while IFS= read -r feed_key; do
+  [ -n "${feed_key}" ] || continue
+  if [ "$(sed -n '1p' "${feed_key}")" != '-----BEGIN PUBLIC KEY-----' ] \
+    || [ "$(grep -c -- '-----BEGIN ' "${feed_key}")" != 1 ] \
+    || [ "$(grep -c -- '-----END PUBLIC KEY-----' "${feed_key}")" != 1 ] \
+    || [ "$(grep -Ec -- '-----END PUBLIC KEY-----$' <(tail -n 1 "${feed_key}"))" != 1 ] \
+    || grep -qi 'PRIVATE' "${feed_key}"; then
+    fail "${feed_key} must hold exactly one PEM public key (a private key is forbidden)"
+  fi
+done < <(grep -E "^${feed_key_dir}[^/]+\.pem$" <<<"${tracked_paths}")
 if grep -En '\.(swift|xcodeproj|xcworkspace|xcframework|ipa|entitlements)(/|$)' <<<"${tracked_paths}"; then
   fail "iOS/Apple source and signing material belongs to the client repository"
 fi
