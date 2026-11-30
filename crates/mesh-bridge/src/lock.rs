@@ -246,7 +246,8 @@ mod tests {
         }
         let path = private_dir("lock-eacces");
         std::fs::write(path.join(LOCK_NAME), "").unwrap();
-        std::fs::set_permissions(path.join(LOCK_NAME), std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(path.join(LOCK_NAME), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
         let error = HostLock::acquire(&HostDir::at(&path)).unwrap_err();
         assert!(cannot_take(&error), "{error}");
         assert!(error.to_string().contains(LOCK_NAME), "{error}");
