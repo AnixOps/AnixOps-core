@@ -8,7 +8,10 @@ the log file so that container-test.sh can check what the program sent:
     {"method":"POST","path":"/api/v5/mesh/device/report","status":204,"body":{...}}
 
 It accepts one enrolment credential and one device token, both fixed, so
-that a test run has nothing to look up. The standard library is enough.
+that a test run has nothing to look up. With --networks FILE, the networks
+in that file (a JSON list, read at every request) are what the
+configuration answer carries, as long as the file exists; the test writes
+it, to run a network on the device. The standard library is enough.
 """
 
 import argparse
@@ -32,6 +35,7 @@ class Panel(BaseHTTPRequestHandler):
     # The program closes the connection after each request.
     protocol_version = "HTTP/1.1"
     log_file = ""
+    networks_file = ""
 
     def log_message(self, *_):
         pass  # the request log below is the record
@@ -80,7 +84,18 @@ class Panel(BaseHTTPRequestHandler):
             return self.refuse(401, "unauthorized")
         if "features=" not in self.path:
             return self.refuse(400, "invalid_request")
-        self.answer(200, {"data": {"networks": []}})
+        self.answer(200, {"data": {"networks": self.networks()}})
+
+    def networks(self):
+        """The networks the test put in the file; none when there is no file."""
+        if not self.networks_file:
+            return []
+        try:
+            with open(self.networks_file, encoding="utf-8") as handle:
+                value = json.load(handle)
+        except (OSError, ValueError):
+            return []
+        return value if isinstance(value, list) else []
 
     def do_POST(self):
         if not self.path.startswith(PREFIX) or "?" in self.path:
@@ -141,9 +156,11 @@ def main():
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
     parser.add_argument("--log", required=True)
+    parser.add_argument("--networks", default="")
     args = parser.parse_args()
 
     Panel.log_file = args.log
+    Panel.networks_file = args.networks
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(args.cert, args.key)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Panel)

@@ -86,6 +86,37 @@ owner() {
 	ls -lnd "$1" | awk '{ print $3 ":" $4 }'
 }
 
+# not_owned DIR OWNER: the entries of DIR (and DIR itself, links as such)
+# whose numeric owner:group is not OWNER; empty when all are.
+not_owned() {
+	find "$1" -exec ls -lnd {} \; | awk -v want="$2" '$3 ":" $4 != want'
+}
+
+# proc_field PID NAME: a field of /proc/PID/status, whitespace squeezed.
+proc_field() {
+	sed -n "s/^$2:[[:space:]]*//p" "/proc/$1/status" | tr -s ' \t' '  '
+}
+
+# expect_process PID WHAT CAPS: the process runs as the service user with
+# exactly the capabilities CAPS (hex, 16 digits) in every set, and no new
+# privileges (docs/deploy/mesh-device.md, 运行身份).
+expect_process() {
+	[ "$(proc_field "$1" Uid)" = "${svc_uid} ${svc_uid} ${svc_uid} ${svc_uid}" ] || fail "$2: Uid is $(proc_field "$1" Uid)"
+	[ "$(proc_field "$1" Gid)" = "${svc_gid} ${svc_gid} ${svc_gid} ${svc_gid}" ] || fail "$2: Gid is $(proc_field "$1" Gid)"
+	[ -z "$(proc_field "$1" Groups | tr -d ' ')" ] || fail "$2: supplementary groups $(proc_field "$1" Groups)"
+	for field in CapInh CapPrm CapEff CapBnd CapAmb; do
+		[ "$(proc_field "$1" "${field}")" = "$3" ] || fail "$2: ${field} is $(proc_field "$1" "${field}"), want $3"
+	done
+	[ "$(proc_field "$1" NoNewPrivs)" = 1 ] || fail "$2: NoNewPrivs is $(proc_field "$1" NoNewPrivs)"
+}
+
+# as_service FILE...: files root wrote into the state directory become the
+# service user's, 0600. In production only the program (as that user) writes
+# there; a root-owned 0600 file would be unreadable to it.
+as_service() {
+	chown -h "${svc_owner}" "$@" && chmod 0600 "$@"
+}
+
 # calls: the recorded ubus calls, with JSON's escaped slashes undone.
 calls() {
 	sed 's#\\/#/#g' /tmp/fakebin/calls 2> /dev/null
@@ -196,6 +227,25 @@ for dir in /etc/init.d /usr/libexec/anixops-mesh /usr/share/anixops-mesh; do
 	esac
 done
 grep -q '^anixops-mesh:' /etc/group || fail "group anixops-mesh not created"
+# The service user the program runs as (docs/deploy/openwrt.md): made by
+# the package's own Require-User (add_group_and_user), no login shell, no
+# group but its own, and the state directory is its.
+grep -q '^anixops-mesh:' /etc/passwd || fail "service user anixops-mesh not created"
+[ "$(grep -c '^anixops-mesh:' /etc/passwd)" = 1 ] || fail "service user must exist once"
+[ "$(grep -c '^anixops-mesh:' /etc/group)" = 1 ] || fail "service group must exist once"
+svc_uid="$(id -u anixops-mesh)"
+svc_gid="$(id -g anixops-mesh)"
+svc_owner="${svc_uid}:${svc_gid}"
+[ "${svc_uid}" != 0 ] && [ "${svc_gid}" != 0 ] || fail "the service user must not be root"
+[ "$(grep '^anixops-mesh:' /etc/passwd | cut -d: -f7)" = /bin/false ] || fail "the service user must have no login shell"
+[ "$(grep '^anixops-mesh:' /etc/group | cut -d: -f3)" = "${svc_gid}" ] || fail "the service user's group"
+[ "$(id -G anixops-mesh)" = "${svc_gid}" ] || fail "the service user must be in no other group"
+[ -d /etc/anixops-mesh ] && [ ! -L /etc/anixops-mesh ] || fail "state directory missing after installation"
+[ "$(owner /etc/anixops-mesh)" = "${svc_owner}" ] || fail "state directory must belong to the service user (is $(owner /etc/anixops-mesh))"
+case "$(ls -ld /etc/anixops-mesh)" in
+	drwx------*) ;;
+	*) fail "state directory must be 0700" ;;
+esac
 [ "$(uci -q get firewall.anixmesh)" = zone ] || fail "mesh zone must exist from installation on"
 ls /etc/rc.d/S95anixops-mesh > /dev/null 2>&1 || fail "init script not enabled"
 for file in \
@@ -209,6 +259,36 @@ for file in \
 done
 end
 
+# Under user-mode emulation (qemu-user, the aarch64 and ARMv7 jobs) the
+# emulator has threads of its own and applies setuid and capset per host
+# thread, so the identity switch cannot run there and its refusal (the
+# process is not single-threaded) is the correct, fail-closed answer. That
+# is asserted; then the service user is made uid and gid 0 in this root
+# file system, so that the state directory's owner is root, the program
+# does not switch, and the rest of the suite runs as on a native image. The
+# switch itself (process identity, capabilities, files owned by a non-root
+# service user, the hand-over) is verified on the native x86_64 jobs only.
+native=1
+if [ "${EMULATED:-0}" = 1 ]; then
+	native=0
+	step "Identity switch under user-mode emulation"
+	code=0
+	/usr/bin/anixops-mesh device-config --state-dir /etc/anixops-mesh > /tmp/emu.out 2> /tmp/emu.err || code=$?
+	cat /tmp/emu.err
+	[ "${code}" = 1 ] || fail "under emulation the identity switch must be refused with exit 1 (got ${code})"
+	grep -q '"error":"privilege"' /tmp/emu.err || fail "the refusal must be a privilege error"
+	grep -q 'thread check' /tmp/emu.err || fail "the refusal must come from the thread check"
+	[ ! -s /tmp/emu.out ] || fail "a refused switch must print nothing"
+	sed -i "s/^anixops-mesh:\([^:]*\):${svc_uid}:${svc_gid}:/anixops-mesh:\1:0:0:/" /etc/passwd
+	sed -i "s/^anixops-mesh:\([^:]*\):${svc_gid}:/anixops-mesh:\1:0:/" /etc/group
+	chown -R -h 0:0 /etc/anixops-mesh
+	svc_uid=0
+	svc_gid=0
+	svc_owner=0:0
+	[ "$(id -u anixops-mesh)" = 0 ] || fail "the service user is root in the emulated test"
+	end
+fi
+
 # A stand-in for the program, for behaviour the installed build does not
 # have yet or that needs a panel. Mode and records live in /tmp/stub.
 stub_install() {
@@ -220,7 +300,7 @@ mode="$(cat /tmp/stub/mode 2> /dev/null || echo ok)"
 echo "$*" >> /tmp/stub/calls
 case "$1" in
 	capabilities)
-		echo '{"version":"0.0.0","commands":["detect","import","takeover","rollback","run","enroll","device","device-status","subnet-request"],"enroll_options":["ca-file","latency","regions"]}'
+		echo '{"version":"0.0.0","commands":["detect","import","takeover","rollback","run","enroll","device","device-status","device-config","subnet-request"],"enroll_options":["ca-file","latency","regions"]}'
 		;;
 	device)
 		echo "$$" > /tmp/stub/pid
@@ -235,6 +315,12 @@ case "$1" in
 			wait $!
 		fi
 		exit "$(cat /tmp/stub/code 2> /dev/null || echo 0)"
+		;;
+	device-config)
+		# The real program (it becomes the state directory's owner by
+		# itself), or one that hangs.
+		[ "${mode}" = hang ] && exec sleep 300
+		exec /tmp/stub/real "$@"
 		;;
 	device-status)
 		[ "${mode}" = stopped ] && exit 1
@@ -303,6 +389,13 @@ echo "$*" >> /tmp/fakebin/calls
 exit 0
 EOF
 chmod 0755 /tmp/fakebin/ubus
+# ... and for logger: what the init script logs, without a log daemon.
+cat > /tmp/fakebin/logger <<'EOF'
+#!/bin/sh
+echo "$*" >> /tmp/fakebin/log
+exit 0
+EOF
+chmod 0755 /tmp/fakebin/logger
 
 step "procd service definition"
 rm -f /tmp/fakebin/calls
@@ -324,10 +417,17 @@ fi
 mkdir -p /etc/anixops-mesh
 chmod 0700 /etc/anixops-mesh
 echo msd_test > /etc/anixops-mesh/token
+as_service /etc/anixops-mesh/token
 rm -f /tmp/fakebin/calls
 PATH="/tmp/fakebin:${PATH}" /etc/init.d/anixops-mesh start
 calls
-calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/service", "/etc/anixops-mesh" \]' || fail "instance command"
+calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/service", "/etc/anixops-mesh" \]' || {
+	# What the init script logged, and the run directories it works in.
+	cat /tmp/fakebin/log
+	ls -ld /run /var/run "$(/usr/bin/anixops-mesh host-dir 2> /dev/null)" || true
+	ls -la /var/run /run 2> /dev/null || true
+	fail "instance command"
+}
 calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/firewall", "watch" \]' || fail "firewall instance command"
 calls | grep -q '"respawn": \[ "3600", "5", "0" \]' || fail "respawn without a limit"
 calls | grep -q '"term_timeout": 30' || fail "term timeout"
@@ -339,6 +439,278 @@ PATH="/tmp/fakebin:${PATH}" /etc/init.d/anixops-mesh start
 calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/service", "/etc/anixops-mesh" \]' || fail "state directory must stay fixed"
 uci delete anixops-mesh.main.state_dir
 uci commit anixops-mesh
+end
+
+# docs/deploy/openwrt.md, 状态目录迁移: every start settles who owns the
+# state directory before the program runs.
+step "State directory ownership and migration"
+start_logged() {
+	rm -f /tmp/fakebin/calls /tmp/fakebin/log
+	PATH="/tmp/fakebin:${PATH}" /etc/init.d/anixops-mesh start > /tmp/start.out 2>&1 || true
+}
+started() { calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/service"'; }
+# An installation of an earlier package: the directory belongs to root.
+rm -rf /etc/anixops-mesh
+mkdir /etc/anixops-mesh
+chmod 0750 /etc/anixops-mesh
+mkdir /etc/anixops-mesh/keys
+echo key > /etc/anixops-mesh/keys/net-key
+echo msd_test > /etc/anixops-mesh/token
+printf '{"schema_version":1,"control":"https://panel.example.com","device_id":5,"device_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}\n' > /etc/anixops-mesh/device.json
+chmod 0600 /etc/anixops-mesh/keys/net-key /etc/anixops-mesh/token /etc/anixops-mesh/device.json
+# A link inside must not be followed by the hand-over.
+echo outside > /tmp/migration-target
+ln -s /tmp/migration-target /etc/anixops-mesh/link
+[ "$(owner /etc/anixops-mesh)" = 0:0 ] || fail "the old directory belongs to root"
+start_logged
+started || fail "a root-owned state directory must be handed over and the service started"
+# (Native only: with the service user made root there is nothing to hand over.)
+if [ "${native}" = 1 ]; then
+	grep -q 'handed over' /tmp/fakebin/log || fail "the hand-over must be logged"
+	case "$(ls -ld /etc/anixops-mesh)" in
+		drwx------*) ;;
+		*) fail "state directory must be 0700 after the hand-over" ;;
+	esac
+fi
+[ "$(owner /etc/anixops-mesh)" = "${svc_owner}" ] || fail "state directory not handed over to the service user"
+[ -z "$(not_owned /etc/anixops-mesh "${svc_owner}")" ] || fail "everything in the state directory must belong to the service user: $(not_owned /etc/anixops-mesh "${svc_owner}")"
+[ "$(cat /etc/anixops-mesh/token)" = msd_test ] || fail "token kept"
+[ "$(owner /tmp/migration-target)" = 0:0 ] || fail "the hand-over must not follow a link (chown -h)"
+# Owned by the service user: nothing more is done, and root never recurses
+# into it (a file of root's in it stays root's).
+echo marker > /etc/anixops-mesh/root-file
+[ "$(owner /etc/anixops-mesh/root-file)" = 0:0 ] || fail "root-file is root's"
+start_logged
+started || fail "a service-owned state directory must start"
+if grep -q 'handed over' /tmp/fakebin/log 2> /dev/null; then
+	fail "a second start must not hand over again"
+fi
+[ "$(owner /etc/anixops-mesh/root-file)" = 0:0 ] || fail "a second start must change nothing"
+# Owned by a uid that has no password entry (sysupgrade restores owners by
+# number): handed over like root's.
+! grep -q ':45678:' /etc/passwd || fail "uid 45678 must be unused"
+# That uid may have written the tree, so root hands it over only with
+# fs.protected_hardlinks=1 (no hard links to files it did not own). The test
+# names a file for the sysctl (ANIXOPS_MESH_PROTECTED_HARDLINKS, test only:
+# /proc/sys is not ours to change in a container).
+chown -R -h 45678:45678 /etc/anixops-mesh
+export ANIXOPS_MESH_PROTECTED_HARDLINKS=/tmp/protected_hardlinks
+for value in 0 ''; do
+	echo "${value}" > /tmp/protected_hardlinks
+	start_logged
+	if started; then
+		fail "a vanished uid's directory must not be handed over with protected_hardlinks '${value}'"
+	fi
+	grep -q 'protected_hardlinks' /tmp/fakebin/log || fail "the refusal must name protected_hardlinks"
+	[ "$(owner /etc/anixops-mesh)" = 45678:45678 ] || fail "a refused directory must not be changed"
+done
+ANIXOPS_MESH_PROTECTED_HARDLINKS=/tmp/missing-protected-hardlinks
+start_logged
+if started; then
+	fail "an unreadable protected_hardlinks must refuse the hand-over"
+fi
+echo 1 > /tmp/protected_hardlinks
+ANIXOPS_MESH_PROTECTED_HARDLINKS=/tmp/protected_hardlinks
+start_logged
+started || fail "a directory of a vanished uid must be handed over and the service started"
+unset ANIXOPS_MESH_PROTECTED_HARDLINKS
+rm -f /tmp/protected_hardlinks
+[ -z "$(not_owned /etc/anixops-mesh "${svc_owner}")" ] || fail "the vanished uid's files must belong to the service user"
+# Owned by another existing user: refused, nothing changed.
+echo 'migtest:x:40001:40001:migtest:/var/run/migtest:/bin/false' >> /etc/passwd
+chown 40001:40001 /etc/anixops-mesh
+start_logged
+if started; then
+	fail "a state directory of another existing user must not start the service"
+fi
+grep -q 'uid 40001' /tmp/fakebin/log || fail "the refusal must be logged"
+[ "$(owner /etc/anixops-mesh)" = 40001:40001 ] || fail "a refused directory must not be changed"
+[ "$(owner /etc/anixops-mesh/token)" = "${svc_owner}" ] || fail "a refused directory's files must not be changed"
+sed -i '/^migtest:/d' /etc/passwd
+chown -R -h "${svc_owner}" /etc/anixops-mesh
+# The service user missing: refused, nothing changed.
+cp /etc/passwd /tmp/passwd.keep
+sed -i '/^anixops-mesh:/d' /etc/passwd
+chown -R -h 0:0 /etc/anixops-mesh
+start_logged
+if started; then
+	fail "the service must not start without its user"
+fi
+grep -q 'does not exist' /tmp/fakebin/log || fail "a missing service user must be logged"
+[ "$(owner /etc/anixops-mesh)" = 0:0 ] || fail "nothing is changed without the service user"
+cat /tmp/passwd.keep > /etc/passwd
+chown -R -h "${svc_owner}" /etc/anixops-mesh
+# A link in place of the directory is refused.
+mv /etc/anixops-mesh /etc/anixops-mesh.real
+ln -s /etc/anixops-mesh.real /etc/anixops-mesh
+start_logged
+if started; then
+	fail "a link in place of the state directory must not start the service"
+fi
+grep -q 'not a real directory' /tmp/fakebin/log || fail "the refusal of a link must be logged"
+rm /etc/anixops-mesh
+mv /etc/anixops-mesh.real /etc/anixops-mesh
+rm -f /tmp/migration-target /tmp/passwd.keep /etc/anixops-mesh/link /etc/anixops-mesh/root-file
+# A token that is a link is no token.
+rm -f /etc/anixops-mesh/token
+ln -s /etc/shadow /etc/anixops-mesh/token
+start_logged
+if started; then
+	fail "a token that is a link must not start the service"
+fi
+rm -f /etc/anixops-mesh/token
+echo msd_test > /etc/anixops-mesh/token
+as_service /etc/anixops-mesh/token
+end
+
+step "Host directory and leftovers of earlier versions"
+# Where the program puts them: OpenWrt has no /run, so /var/run, and the
+# directory is not the root-owned firewall run directory /var/run/anixops-mesh.
+host_dir="$(/usr/bin/anixops-mesh host-dir)" || fail "host-dir failed"
+case "${host_dir}" in
+/*/anixops-mesh-host) ;;
+*) fail "host-dir printed '${host_dir}'" ;;
+esac
+host_root="${host_dir%/anixops-mesh-host}"
+old_lock="${host_root}/anixops-mesh-host.lock"
+old_mark="${host_root}/anixops-mesh-bridge-active"
+if [ ! -d /run ]; then
+	[ "${host_dir}" = /var/run/anixops-mesh-host ] || fail "without /run the host directory must be /var/run/anixops-mesh-host, not ${host_dir}"
+fi
+[ "${host_dir}" != /var/run/anixops-mesh ] || fail "the host directory must not be the firewall's run directory"
+host_reset() {
+	[ -z "${holder:-}" ] || kill "${holder}" 2> /dev/null || true
+	holder=
+	rm -rf "${host_dir}" "${old_lock}" "${old_mark}" /tmp/hd-target
+}
+# shellcheck disable=SC2012 # BusyBox find has no -printf
+host_info() { ls -lnd "${host_dir}" | while read -r p _ o _; do echo "${p} ${o}"; done; }
+holder=
+host_reset
+# Missing: made 0700 for the service user.
+start_logged
+started || fail "a missing host directory must be made and the service started"
+[ "$(host_info)" = "drwx------ ${svc_uid}" ] || fail "the made host directory must be 0700 of the service user: $(host_info)"
+# Present and right: kept as it is.
+touch "${host_dir}/keep"
+start_logged
+started || fail "a right host directory must start"
+[ -e "${host_dir}/keep" ] || fail "a right host directory must not be touched"
+# A link: refused, nothing followed.
+host_reset
+mkdir /tmp/hd-target
+ln -s /tmp/hd-target "${host_dir}"
+start_logged
+if started; then fail "a link in place of the host directory must not start the service"; fi
+grep -q 'is a link' /tmp/fakebin/log || fail "the refusal of a link must be logged"
+[ -L "${host_dir}" ] || fail "the link must stay"
+[ "$(owner /tmp/hd-target)" = 0:0 ] || fail "the link's target must not be changed"
+# Another user's, or the wrong mode: refused, unchanged.
+host_reset
+mkdir -m 0700 "${host_dir}"
+chown 45678:45678 "${host_dir}"
+start_logged
+if started; then fail "a host directory of another user must not start the service"; fi
+grep -q 'not changed' /tmp/fakebin/log || fail "the refusal must be logged"
+[ "$(owner "${host_dir}")" = 45678:45678 ] || fail "a refused host directory must stay as it is"
+host_reset
+mkdir -m 0755 "${host_dir}"
+chown "${svc_owner}" "${host_dir}"
+start_logged
+if started; then fail "a host directory with mode 0755 must not start the service"; fi
+[ "$(owner "${host_dir}")" = "${svc_owner}" ] || fail "a refused host directory must stay as it is"
+case "$(ls -ld "${host_dir}")" in drwxr-xr-x*) ;; *) fail "a refused host directory's mode must stay" ;; esac
+# Root's empty directory (restore-host of an older package made it): handed
+# over. Root's with something in it: refused. (Not with a root service user:
+# then it is the service user's already.)
+if [ "${native}" = 1 ]; then
+	host_reset
+	mkdir -m 0700 "${host_dir}"
+	start_logged
+	started || fail "root's empty host directory must be handed over"
+	[ "$(host_info)" = "drwx------ ${svc_uid}" ] || fail "the handed-over host directory: $(host_info)"
+	host_reset
+	mkdir -m 0700 "${host_dir}"
+	echo x > "${host_dir}/host.lock"
+	start_logged
+	if started; then fail "root's host directory with files in it must not start the service"; fi
+	[ "$(owner "${host_dir}")" = 0:0 ] || fail "a refused host directory must stay root's"
+fi
+# Under user-mode emulation restore-host cannot work: qemu-user passes no
+# netlink but the route, uevent and audit families, so the nftables tables
+# can be neither listed nor removed. There a leftover must refuse the start
+# and stay (fail-closed); the cleaning itself is verified on native jobs.
+restore_works=1
+if [ "${native}" = 0 ]; then
+	host_reset
+	code=0
+	/usr/bin/anixops-mesh restore-host > /tmp/restore.out 2> /tmp/restore.err || code=$?
+	cat /tmp/restore.out /tmp/restore.err
+	[ "${code}" != 0 ] || fail "restore-host worked under emulation: let the restore-host cases below run here too"
+	restore_works=0
+fi
+# The old mark (an empty one is a valid mark): restore-host removes it.
+host_reset
+: > "${old_mark}"
+start_logged
+if [ "${restore_works}" = 1 ]; then
+	started || { cat /tmp/fakebin/log 2> /dev/null; fail "a leftover old mark must be cleaned and the service started"; }
+	[ ! -e "${old_mark}" ] || fail "restore-host must remove the old mark"
+else
+	if started; then fail "a leftover old mark restore-host cannot clean must not start the service"; fi
+	grep -q 'restore-host failed' /tmp/fakebin/log || fail "the refusal must be logged"
+	[ -e "${old_mark}" ] || fail "an old mark restore-host could not clean must be kept"
+fi
+# A mark restore-host cannot read: refused, kept.
+host_reset
+echo 'not a mark' > "${old_mark}"
+start_logged
+if started; then fail "an unreadable old mark must not start the service"; fi
+grep -q 'restore-host failed' /tmp/fakebin/log || fail "the refusal must be logged"
+[ -e "${old_mark}" ] || fail "an unreadable old mark must be kept"
+# The old lock, not held: removed after the restore. A link is removed as a
+# link and its target stays.
+host_reset
+: > "${old_lock}"
+chmod 0600 "${old_lock}"
+start_logged
+if [ "${restore_works}" = 1 ]; then
+	started || { cat /tmp/fakebin/log 2> /dev/null; fail "an old lock nobody holds must be removed and the service started"; }
+	[ ! -e "${old_lock}" ] || fail "the old lock must be removed"
+else
+	if started; then fail "an old lock must not start the service when restore-host fails"; fi
+	[ -e "${old_lock}" ] || fail "an old lock must be kept when restore-host fails"
+fi
+host_reset
+echo target > /tmp/hd-target
+ln -s /tmp/hd-target "${old_lock}"
+start_logged
+[ "$(cat /tmp/hd-target)" = target ] || fail "a link as the old lock must not be followed"
+if started; then
+	[ ! -L "${old_lock}" ] || fail "a started service must have removed the old lock link"
+else
+	[ -L "${old_lock}" ] || fail "a refused start must leave the old lock link"
+fi
+# The old lock, held by a process: refused, kept.
+host_reset
+: > "${old_lock}"
+flock "${old_lock}" sleep 300 &
+holder=$!
+sleep 1
+start_logged
+if started; then fail "an old lock a process holds must not start the service"; fi
+grep -q 'not started' /tmp/fakebin/log || fail "the refusal must be logged"
+[ -e "${old_lock}" ] || fail "a held old lock must be kept"
+host_reset
+# The order: the host directory comes first, so a refusal there leaves the
+# old lock alone.
+mkdir -m 0700 "${host_dir}"
+chown 45678:45678 "${host_dir}"
+: > "${old_lock}"
+start_logged
+if started; then fail "a wrong host directory must refuse before anything else"; fi
+[ -e "${old_lock}" ] || fail "the old lock must stay while the host directory is refused"
+host_reset
 end
 
 step "procd wrapper exit codes"
@@ -456,7 +828,7 @@ program=/usr/bin/anixops-mesh
 state=/etc/anixops-mesh
 # A program without these commands cannot be installed as a device.
 capabilities="$("${program}" capabilities)"
-for command in enroll device device-status subnet-request; do
+for command in enroll device device-status device-config subnet-request; do
 	echo "${capabilities}" | grep -q "\"${command}\"" || fail "real build: capabilities lack ${command}"
 done
 # The web page offers region measurement only when the program lists it.
@@ -467,13 +839,21 @@ echo "${capabilities}" | grep -q '"enroll_options":\[[^]]*"regions"' || fail "re
 rm -rf "${state}"
 mkdir "${state}"
 chmod 0700 "${state}"
+# The state directory belongs to the service user: the program, started by
+# root, becomes that user by itself (the credential file is root's, 0600,
+# and read before it does).
+chown "${svc_owner}" "${state}"
+# The authority's certificate must be readable by that user.
+ca=/tmp/panel-ca.pem
+cp "${PANEL_CA}" "${ca}"
+chmod 0644 "${ca}"
 credential="$(mktemp)"
 
 # A credential the panel does not know: exit 8, no token.
 printf 'mse_wrong\n' > "${credential}"
 code=0
 "${program}" enroll --control "${PANEL_URL}" --token-file "${credential}" --state-dir "${state}" \
-	--ca-file "${PANEL_CA}" > /tmp/enroll.json 2> /tmp/enroll.err || code=$?
+	--ca-file "${ca}" > /tmp/enroll.json 2> /tmp/enroll.err || code=$?
 cat /tmp/enroll.err
 [ "${code}" = 8 ] || fail "enroll with an unknown credential must exit 8 (got ${code})"
 [ ! -e "${state}/token" ] || fail "a refused enrolment must not save a token"
@@ -481,7 +861,7 @@ cat /tmp/enroll.err
 printf 'mse_real-test\n' > "${credential}"
 code=0
 "${program}" enroll --control "${PANEL_URL}" --token-file "${credential}" --state-dir "${state}" \
-	--ca-file "${PANEL_CA}" > /tmp/enroll.json 2> /tmp/enroll.err || code=$?
+	--ca-file "${ca}" > /tmp/enroll.json 2> /tmp/enroll.err || code=$?
 cat /tmp/enroll.json /tmp/enroll.err
 [ "${code}" = 0 ] || fail "enroll must exit 0 (got ${code})"
 [ "$(json /tmp/enroll.json '@.ok')" = true ] || fail "enroll result"
@@ -493,12 +873,49 @@ for file in device.json token config.json; do
 	# shellcheck disable=SC2012 # BusyBox find has no -printf
 	[ "$(ls -l "${state}/${file}" | cut -c1-10)" = -rw------- ] || fail "${file} must be 0600"
 done
+for file in device.json token config.json; do
+	[ "$(owner "${state}/${file}")" = "${svc_owner}" ] || fail "${file} must belong to the service user (is $(owner "${state}/${file}"))"
+done
+[ "$(owner "${state}")" = "${svc_owner}" ] || fail "the state directory must still belong to the service user"
 [ "$(cat "${state}/token")" = msd_real-test-token ] || fail "device token saved"
 [ "$(json "${state}/device.json" '@.device_id')" = 7 ] || fail "device.json device id"
 if grep -q 'mse_real-test' "${state}/device.json" /tmp/enroll.json /tmp/enroll.err; then
 	fail "the credential must not be kept or printed"
 fi
 grep -qF '"path":"/api/v5/mesh/device/enroll","status":201' "${PANEL_LOG}" || fail "panel saw no successful enrolment"
+
+# A full node with a subnet to advertise, from the panel (test-panel.py
+# serves the file's networks): the network the service runs below. It lists
+# no key of this device yet; the device's own is added once it is known.
+panel_networks="${PANEL_LOG%/*}/networks.json"
+write_networks() { # NATIVE_KEYS: a JSON member ending in a comma, or nothing
+	cat > "${panel_networks}.tmp" <<NETWORKS
+[{"id":"cn","name":"mesh-cn","kind":"managed",${1}"secret":"ci-openwrt-secret-0123456789abcdef","secure_mode":true,"cipher":"aes-gcm","address":"10.150.128.9/16","role":"full","listen":[{"transport":"tcp","port":11010},{"transport":"udp","port":11010}],"peers":[{"server":"192.0.2.1","port":11010,"transport":"tcp"}],"subnets":{"accept":[],"advertise":["192.168.1.0/24"]},"routing":{"policy":"latency","paths":[]}}]
+NETWORKS
+	mv "${panel_networks}.tmp" "${panel_networks}"
+}
+write_networks ''
+
+# What the init script does as root before it starts the program: the host
+# directory (the host lock and the active mark) is the service user's. The
+# machine must also carry the advertised subnet, or the program withdraws
+# the advertisement: an address of 192.168.1.0/24 on a dummy interface (on
+# loopback when the kernel has no dummy link type); removed again below.
+host_dir="$(/usr/bin/anixops-mesh host-dir)" || fail "host-dir failed"
+mkdir -p "${host_dir}"
+chmod 0700 "${host_dir}"
+chown "${svc_owner}" "${host_dir}"
+lan_dev=anixlan0
+ip link add "${lan_dev}" type dummy 2> /dev/null || lan_dev=lo
+ip addr add 192.168.1.1/24 dev "${lan_dev}" || fail "no address for the advertised subnet"
+ip link set "${lan_dev}" up || true
+lan_remove() {
+	if [ "${lan_dev}" = lo ]; then
+		ip addr del 192.168.1.1/24 dev lo 2> /dev/null || true
+	else
+		ip link del "${lan_dev}" 2> /dev/null || true
+	fi
+}
 
 # The service, run directly: the first configuration read comes at once and
 # the first report after 10 seconds (slower under emulation).
@@ -545,6 +962,85 @@ if grep -v 'device/enroll' "${PANEL_LOG}" | grep -qF '"status":401'; then
 fi
 kill -0 "${device}" 2> /dev/null || fail "device stopped while running"
 
+# The service runs as the state directory's owner, with CAP_NET_ADMIN and
+# nothing else (inheritable and ambient too: the nft child of the subnet
+# router needs it), and cannot gain more.
+if [ "${native}" = 1 ]; then
+	tries=0
+	until [ "$(proc_field "${device}" NoNewPrivs)" = 1 ]; do
+		tries=$((tries + 1))
+		[ "${tries}" -lt 30 ] || fail "the device never switched to the service user"
+		sleep 1
+	done
+	expect_process "${device}" "the switched device" 0000000000001000
+fi
+[ -z "$(not_owned "${state}" "${svc_owner}")" ] || fail "the service wrote files that are not the service user's: $(not_owned "${state}" "${svc_owner}")"
+# The panel lists the device's own key after its report; the network then
+# comes up (the device reads its configuration once a minute).
+key=""
+tries=0
+while [ -z "${key}" ]; do
+	"${program}" device-status --state-dir "${state}" > /tmp/status.json 2> /dev/null || true
+	key="$(json /tmp/status.json '@.mesh.static_keys[0].static_key' 2> /dev/null || true)"
+	[ -n "${key}" ] && break
+	tries=$((tries + 1))
+	[ "${tries}" -lt 90 ] || { cat /tmp/device.err; fail "the device lists no static key"; }
+	sleep 1
+done
+write_networks "\"native_keys\":[\"${key}\"],"
+tries=0
+# The virtual interface of the network, by name prefix.
+mesh_interface() {
+	for link in /sys/class/net/anixmesh-*; do
+		[ -e "${link}" ] && return 0
+	done
+	return 1
+}
+until mesh_interface; do
+	kill -0 "${device}" 2> /dev/null || { cat /tmp/device.err; fail "device stopped by itself"; }
+	tries=$((tries + 1))
+	[ "${tries}" -lt 240 ] || { cat /tmp/device.err; fail "the virtual interface was not created with CAP_NET_ADMIN alone"; }
+	sleep 1
+done
+if [ "${native}" = 1 ]; then
+	expect_process "${device}" "the switched device with its network" 0000000000001000
+fi
+[ -z "$(not_owned "${state}" "${svc_owner}")" ] || fail "the running service wrote files that are not the service user's"
+"${program}" device-status --state-dir "${state}" > /tmp/status.json 2> /dev/null || fail "device-status of the running network"
+[ "$(json /tmp/status.json '@.ok')" = true ] || fail "device-status ok with a network"
+# The switched full node routes the advertised subnet (core #501): its nft
+# table, the forwarding switch and the host directory's files, all made by
+# the service user. The table is made by the nft child process, which has
+# CAP_NET_ADMIN only through the ambient set (so this also proves that).
+# Native only: under user-mode emulation nft has no netfilter netlink.
+if [ "${native}" = 1 ]; then
+	command -v nft > /dev/null || fail "nft is missing (firewall4 should have brought it)"
+	tries=0
+	until nft list tables 2> /tmp/nft.err | grep -q 'anixops_router_'; do
+		kill -0 "${device}" 2> /dev/null || { cat /tmp/device.err; fail "device stopped by itself"; }
+		tries=$((tries + 1))
+		[ "${tries}" -lt 60 ] || { cat /tmp/nft.err /tmp/device.err; nft list tables || true; fail "the subnet router's nft table was not set up"; }
+		sleep 1
+	done
+	[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || fail "IPv4 forwarding must be on for the subnet router"
+	"${program}" device-status --state-dir "${state}" > /tmp/status.json 2> /dev/null || fail "device-status with the subnet router"
+	for code in advertise_withdrawn subnet_router_lock_held external_bridge_lock_held external_bridge_cleanup_failed; do
+		if grep -q "\"${code}\"\|${code}" /tmp/status.json; then
+			cat /tmp/status.json /tmp/device.err
+			fail "the status must not carry ${code}"
+		fi
+	done
+	if grep -q 'advertise_withdrawn' /tmp/device.err; then
+		cat /tmp/device.err
+		fail "the advertisement of 192.168.1.0/24 was withdrawn"
+	fi
+	for file in host.lock bridge-active; do
+		[ -f "${host_dir}/${file}" ] || fail "${host_dir}/${file} missing"
+		[ "$(owner "${host_dir}/${file}")" = "${svc_owner}" ] || fail "${host_dir}/${file} must belong to the service user, not $(owner "${host_dir}/${file}")"
+	done
+	[ "$(owner "${host_dir}")" = "${svc_owner}" ] || fail "the host directory must stay the service user's"
+fi
+
 # SIGTERM: stops its networks, removes the status socket and exits 0.
 kill -TERM "${device}"
 tries=0
@@ -560,16 +1056,23 @@ code=0
 wait "${device}" || code=$?
 [ "${code}" = 0 ] || fail "device must exit 0 after SIGTERM (got ${code})"
 [ ! -e "${state}/status.sock" ] || fail "status socket left behind"
+lan_remove
+if nft list tables 2> /dev/null | grep -q 'anixops_router_'; then
+	fail "the subnet router's table must go with the service"
+fi
 code=0
 "${program}" device-status --state-dir "${state}" > /dev/null 2>&1 || code=$?
 [ "${code}" = 1 ] || fail "device-status without a service must exit 1 (got ${code})"
 
 # Back to what the following steps expect: a token and nothing else.
+rm -f "${panel_networks}"
 rm -rf "${state}" "${credential}" /tmp/enroll.json /tmp/enroll.err /tmp/device.out /tmp/device.err \
 	/tmp/status.json /tmp/subnet.json /tmp/subnet.err
 mkdir "${state}"
 chmod 0700 "${state}"
+chown "${svc_owner}" "${state}"
 echo msd_test > "${state}/token"
+as_service "${state}/token"
 end
 
 step "rpcd backend with a stand-in program"
@@ -637,14 +1140,36 @@ call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":
 grep '^enroll' /tmp/stub/calls | grep -q -- '--regions' && fail "regions false must not pass --regions"
 # The state shows the setting but never the rest of device.json.
 mkdir -p /etc/anixops-mesh
-printf '{"schema_version":1,"control":"https://x","device_id":1,"device_key":"k-secret","regions":true}\n' > /etc/anixops-mesh/device.json
-chmod 0600 /etc/anixops-mesh/device.json
+# The program (as the service user) reads it: device-config.
+printf '{"schema_version":1,"control":"https://panel.example.com","device_id":1,"device_key":"k-secret","regions":true}\n' > /etc/anixops-mesh/device.json
+as_service /etc/anixops-mesh/device.json
 call status
 [ "$(json /tmp/reply.json '@.regions')" = true ] || fail "regions on from device.json"
 if grep -q 'k-secret' /tmp/reply.json; then
 	fail "status must not return the device key"
 fi
+# The service user can put anything in place of its files: the status
+# page (root) must not read through a link or return what it points to.
 rm -f /etc/anixops-mesh/device.json
+ln -s /etc/shadow /etc/anixops-mesh/device.json
+chown -h "${svc_owner}" /etc/anixops-mesh/device.json
+call status
+[ "$(json /tmp/reply.json '@.regions')" = false ] || fail "a link in place of device.json means regions off"
+if grep -q 'root:' /tmp/reply.json; then
+	fail "status must not return the content of a link's target"
+fi
+rm -f /etc/anixops-mesh/device.json
+mv /etc/anixops-mesh/token /tmp/token.keep
+ln -s /etc/shadow /etc/anixops-mesh/token
+chown -h "${svc_owner}" /etc/anixops-mesh/token
+call status
+[ "$(json /tmp/reply.json '@.enrolled')" = false ] || fail "a token that is a link is not an enrollment"
+if grep -q 'root:' /tmp/reply.json; then
+	fail "status must not return the content of a link's target"
+fi
+rm -f /etc/anixops-mesh/token
+mv /tmp/token.keep /etc/anixops-mesh/token
+as_service /etc/anixops-mesh/token
 # A program that does not list enroll_options cannot measure regions.
 cp /usr/bin/anixops-mesh /tmp/stub/with-options
 sed -i 's/,"enroll_options":\[[^]]*\]//' /usr/bin/anixops-mesh
@@ -699,6 +1224,50 @@ uci commit anixops-mesh
 stub_remove
 end
 
+# The web interface's enrollment with the real program: rpcd (root) writes
+# the credential to a 0600 file, creates the state directory for the service
+# user, and the program that runs becomes that user; everything it writes is
+# the service user's. A wrapper gives `enroll` the test panel's authority
+# (rpcd passes none).
+step "LuCI enrollment runs the program as the service user"
+cp /usr/bin/anixops-mesh /tmp/real-mesh
+cat > /usr/bin/anixops-mesh <<'EOF'
+#!/bin/sh
+if [ "$1" = enroll ]; then
+	exec /tmp/real-mesh "$@" --ca-file /tmp/panel-ca.pem
+fi
+exec /tmp/real-mesh "$@"
+EOF
+chmod 0755 /usr/bin/anixops-mesh
+cp "${PANEL_CA}" /tmp/panel-ca.pem
+chmod 0644 /tmp/panel-ca.pem
+rm -rf /etc/anixops-mesh
+call enroll "{\"control\":\"${PANEL_URL}\",\"token\":\"mse_real-test\",\"regions\":true}"
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "LuCI enrollment with the real program: $(cat /tmp/reply.json)"
+[ "$(owner /etc/anixops-mesh)" = "${svc_owner}" ] || fail "the state directory rpcd makes must belong to the service user (is $(owner /etc/anixops-mesh))"
+case "$(ls -ld /etc/anixops-mesh)" in
+	drwx------*) ;;
+	*) fail "the state directory rpcd makes must be 0700" ;;
+esac
+for file in device.json token config.json; do
+	[ -f "/etc/anixops-mesh/${file}" ] || fail "enrollment did not write ${file}"
+done
+[ -z "$(not_owned /etc/anixops-mesh "${svc_owner}")" ] || fail "everything the enrollment wrote must belong to the service user: $(not_owned /etc/anixops-mesh "${svc_owner}")"
+[ "$(cat /etc/anixops-mesh/token)" = msd_real-test-token ] || fail "device token saved"
+ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 && fail "the credential file must be removed"
+call status
+[ "$(json /tmp/reply.json '@.enrolled')" = true ] || fail "enrolled after the LuCI enrollment"
+[ "$(json /tmp/reply.json '@.regions')" = true ] || fail "regions on after enrolling with them (read by device-config)"
+if grep -q 'device_key' /tmp/reply.json; then
+	fail "status must not return the device key"
+fi
+cp /tmp/real-mesh /usr/bin/anixops-mesh
+chmod 0755 /usr/bin/anixops-mesh
+rm -f /tmp/real-mesh
+uci set anixops-mesh.main.control=''
+uci commit anixops-mesh
+end
+
 step "Firewall rules"
 mkdir -p /etc/anixops-mesh
 # Without netifd (a container) the interfaces' networks come from their
@@ -722,14 +1291,27 @@ uci set firewall.guest.forward=REJECT
 uci commit firewall
 # The panel's answer as the program saves it (docs/deploy/mesh-device.md):
 # a full node with the default listening ports and one approved subnet, and
-# an access network that must add nothing. Invalid values are ignored.
+# an access network that must add nothing. The program re-validates the
+# file (device-config), so every network has the fields the panel sends;
+# the invalid listen and subnet values are ones the program does not check
+# and the firewall ignores.
 cat > /etc/anixops-mesh/config.json <<'EOF'
 {"data":{"networks":[
- {"id":"eu","name":"mesh-eu","role":"full","listen":[{"transport":"tcp","port":11010},{"transport":"udp"},{"transport":"sctp","port":1},{"transport":"tcp","port":70000}],
+ {"id":"eu","name":"mesh-eu","kind":"managed","secret":"ci-firewall-secret-eu","secure_mode":true,"address":"10.150.1.1/16","role":"full","listen":[{"transport":"tcp","port":11010},{"transport":"udp"},{"transport":"sctp","port":1},{"transport":"tcp","port":70000}],
   "subnets":{"accept":[],"advertise":["192.168.1.0/24","192.168.3.0/25","192.168.9.0/24","192.168.2.0/24; drop","300.1.1.0/24"]}},
- {"id":"us","name":"mesh-us","role":"access","listen":[{"transport":"tcp","port":12000}],"subnets":{"accept":[],"advertise":["10.9.0.0/16"]}}
+ {"id":"us","name":"mesh-us","kind":"managed","secret":"ci-firewall-secret-us","secure_mode":true,"address":"10.151.1.1/16","role":"access","listen":[{"transport":"tcp","port":12000}],"subnets":{"accept":[],"advertise":["10.9.0.0/16"]}}
 ]}}
 EOF
+# The service user owns the directory (the program reads config.json as
+# that user, the firewall script never opens it itself).
+chown -R -h "${svc_owner}" /etc/anixops-mesh
+as_service /etc/anixops-mesh/config.json
+# edit_config EXPRESSION: sed on config.json, the result the service user's.
+edit_config() {
+	sed "$1" /etc/anixops-mesh/config.json > /tmp/config.edit
+	cat /tmp/config.edit > /etc/anixops-mesh/config.json
+	as_service /etc/anixops-mesh/config.json
+}
 # An operator's change staged in the web interface but not applied: never
 # committed by the rules' own changes.
 uci set firewall.operator_probe=include
@@ -777,15 +1359,15 @@ if grep -q updated /tmp/fw-sync.out; then
 	fail "unchanged rules must not be rewritten"
 fi
 # The node becomes an access node: the rules go, the zone stays.
-sed -i 's/"role":"full"/"role":"access"/' /etc/anixops-mesh/config.json
+edit_config 's/"role":"full"/"role":"access"/'
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 [ "$(uci show firewall | grep -c '^firewall\.anixmesh_[a-z0-9_]*=rule$')" = 1 ] || fail "access node keeps only the ping rule"
 [ "$(uci -q get firewall.anixmesh_ping)" = rule ] || fail "access node keeps the ping rule"
 [ "$(uci -q get firewall.anixmesh)" = zone ] || fail "zone kept"
-sed -i 's/"role":"access"/"role":"full"/' /etc/anixops-mesh/config.json
+edit_config 's/"role":"access"/"role":"full"/'
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 # A firewall that does not reload is a failure, not a success.
-sed -i 's/"role":"full"/"role":"access"/' /etc/anixops-mesh/config.json
+edit_config 's/"role":"full"/"role":"access"/'
 touch /tmp/fw-reload-fail
 if /usr/libexec/anixops-mesh/firewall sync; then
 	fail "a failed firewall reload must fail the sync"
@@ -829,7 +1411,7 @@ fw4 print > /dev/null 2>&1 || fail "overlapping runs broke the ruleset"
 if ls /etc/.anixops-mesh-firewall.* > /dev/null 2>&1; then
 	fail "a run left its copy of the firewall file behind"
 fi
-sed -i 's/"role":"access"/"role":"full"/' /etc/anixops-mesh/config.json
+edit_config 's/"role":"access"/"role":"full"/'
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 /usr/libexec/anixops-mesh/firewall clear || fail "firewall clear"
 [ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "clear removes the rules"
@@ -846,6 +1428,7 @@ done
 # in a row removes the forwarding rules and listening ports and marks it.
 cp /etc/anixops-mesh/config.json /tmp/config.json.good
 echo '{' > /etc/anixops-mesh/config.json
+as_service /etc/anixops-mesh/config.json
 tries=0
 until [ -e /var/run/anixops-mesh/firewall-failed ]; do
 	tries=$((tries + 1))
@@ -854,6 +1437,7 @@ until [ -e /var/run/anixops-mesh/firewall-failed ]; do
 done
 [ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "failing closed removes every rule"
 cp /tmp/config.json.good /etc/anixops-mesh/config.json
+as_service /etc/anixops-mesh/config.json
 tries=0
 while [ -e /var/run/anixops-mesh/firewall-failed ]; do
 	tries=$((tries + 1))
@@ -920,6 +1504,151 @@ kill -TERM "${new_watcher}"
 wait "${new_watcher}" || true
 [ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "a watcher that started during the old one's release must still remove the rules on stop"
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
+[ -z "$(not_owned /etc/anixops-mesh "${svc_owner}")" ] || fail "the firewall run must not change the state directory's owners"
+[ ! -e /var/run/anixops-mesh/device-config.json ] || fail "the firewall run left device-config's output behind"
+
+# The service user can put a link, a pipe or a huge file in place of
+# config.json. The firewall (root) gets the configuration only from the
+# program, which refuses all three: the sync fails, in bounded time, and
+# nothing of the link's target appears.
+config=/etc/anixops-mesh/config.json
+cp "${config}" /tmp/config.json.keep
+attack() { # KIND: replace config.json by it
+	rm -f "${config}"
+	case "$1" in
+		link) ln -s /etc/shadow "${config}" ;;
+		fifo) mkfifo "${config}" ;;
+		big) head -c 1100000 /dev/zero | tr '\0' ' ' > "${config}" ;;
+	esac
+	chown -h "${svc_owner}" "${config}"
+}
+for kind in link fifo big; do
+	attack "${kind}"
+	started="$(date +%s)"
+	code=0
+	/usr/libexec/anixops-mesh/firewall sync > /tmp/attack.out 2> /tmp/attack.err || code=$?
+	elapsed=$(($(date +%s) - started))
+	[ "${code}" != 0 ] || fail "a ${kind} in place of config.json must fail the firewall sync"
+	[ "${elapsed}" -lt 30 ] || fail "a ${kind} in place of config.json hung the firewall sync for ${elapsed} s"
+	if cat /tmp/attack.out /tmp/attack.err | grep -q 'root:'; then
+		fail "a ${kind} in place of config.json leaked the target's content"
+	fi
+	grep -q 'device-config' /tmp/attack.err || fail "the failure must name device-config (${kind}): $(cat /tmp/attack.err)"
+done
+# Repeated failures close the mesh (the watcher's fail-closed path) for a
+# pipe as for an unreadable file.
+cp /tmp/config.json.keep "${config}"
+as_service "${config}"
+ANIXOPS_MESH_FIREWALL_INTERVAL=1 /usr/libexec/anixops-mesh/firewall watch &
+watcher=$!
+tries=0
+until [ "$(uci -q get firewall.anixmesh_wan_tcp_11010)" = rule ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "watcher did not sync"
+	sleep 1
+done
+attack fifo
+tries=0
+until [ -e /var/run/anixops-mesh/firewall-failed ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 40 ] || fail "a pipe in place of config.json did not close the mesh"
+	sleep 1
+done
+[ "$(uci show firewall | grep -c '^firewall\.anixmesh_')" = 0 ] || fail "failing closed removes every rule"
+rm -f "${config}"
+cp /tmp/config.json.keep "${config}"
+as_service "${config}"
+tries=0
+while [ -e /var/run/anixops-mesh/firewall-failed ]; do
+	tries=$((tries + 1))
+	[ "${tries}" -lt 20 ] || fail "a successful sync did not reopen the mesh"
+	sleep 1
+done
+kill -TERM "${watcher}"
+wait "${watcher}" || true
+rm -f /tmp/config.json.keep /tmp/attack.out /tmp/attack.err
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
+end
+
+step "The firewall's configuration reader is bounded in time"
+# A program that does not return (a stuck device-config) must not hang the
+# watcher: the run is killed after 20 s and counts as a failed sync. With
+# BusyBox's timeout where the image has it, and with the shell's own timer
+# where it has not (23.05 has none by default): both are run.
+stub_install
+echo hang > /tmp/stub/mode
+bounded_run() { # WHAT PATH
+	started="$(date +%s)"
+	code=0
+	PATH="$2" /usr/libexec/anixops-mesh/firewall sync > /tmp/hang.out 2> /tmp/hang.err || code=$?
+	elapsed=$(($(date +%s) - started))
+	[ "${code}" != 0 ] || fail "$1: a device-config that hangs must fail the sync"
+	[ "${elapsed}" -ge 15 ] || fail "$1: the sync failed after ${elapsed} s without waiting for the program"
+	[ "${elapsed}" -lt 60 ] || fail "$1: the sync took ${elapsed} s with a program that hangs"
+	grep -q 'device-config failed' /tmp/hang.err || fail "$1: the failure must be reported: $(cat /tmp/hang.err)"
+}
+if command -v timeout > /dev/null 2>&1; then
+	echo "this image has timeout"
+	bounded_run "with timeout" "${PATH}"
+else
+	echo "this image has no timeout"
+fi
+# A PATH without timeout: the shell's own timer.
+rm -rf /tmp/nobin
+mkdir /tmp/nobin
+for dir in /usr/sbin /usr/bin /sbin /bin; do
+	for file in "${dir}"/*; do
+		name="${file##*/}"
+		if [ "${name}" != timeout ] && [ ! -e "/tmp/nobin/${name}" ]; then
+			ln -s "${file}" "/tmp/nobin/${name}"
+		fi
+	done
+done
+[ -z "$(env PATH=/tmp/nobin sh -c 'command -v timeout' 2> /dev/null || true)" ] || fail "the test path must not have timeout"
+bounded_run "without timeout" /tmp/nobin
+# Both paths still give the configuration of a program that answers.
+echo ok > /tmp/stub/mode
+PATH=/tmp/nobin /usr/libexec/anixops-mesh/firewall sync || fail "the sync without timeout must succeed with a program that answers"
+/usr/libexec/anixops-mesh/firewall sync || fail "the sync must succeed with a program that answers"
+stub_remove
+rm -rf /tmp/nobin /tmp/hang.out /tmp/hang.err
+end
+
+step "Run directory guard of the firewall"
+# The service user's home is the run directory; the root-side firewall must
+# refuse it unless it is a real directory of root that only root can write.
+run_dir=/var/run/anixops-mesh
+run_guard() {
+	code=0
+	/usr/libexec/anixops-mesh/firewall sync > /tmp/rd.out 2> /tmp/rd.err || code=$?
+	[ "${code}" != 0 ] || fail "$1: the firewall sync must fail closed"
+	grep -q "${run_dir}" /tmp/rd.err || { cat /tmp/rd.err; fail "$1: the message must name the run directory"; }
+}
+rm -rf /tmp/rd.real
+mv "${run_dir}" /tmp/rd.real
+ln -s /tmp/rd.real "${run_dir}"
+run_guard "run directory as a link"
+rm -f "${run_dir}"
+mkdir -m 0755 "${run_dir}"
+chown 45678:45678 "${run_dir}"
+run_guard "run directory of another user"
+if [ "${native}" = 1 ]; then
+	chown anixops-mesh:anixops-mesh "${run_dir}"
+	run_guard "run directory of the service user"
+fi
+chown 0:0 "${run_dir}"
+chmod 0775 "${run_dir}"
+run_guard "run directory writable by the group"
+chmod 0757 "${run_dir}"
+run_guard "run directory writable by everybody"
+chmod 0755 "${run_dir}"
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync with a sound run directory"
+rm -rf "${run_dir}"
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync must create a missing run directory"
+# shellcheck disable=SC2012 # BusyBox find has no -printf
+created="$(ls -lnd "${run_dir}" | while read -r mode _ owner _; do echo "${mode} ${owner}"; done)"
+[ "${created}" = "drwxr-xr-x 0" ] || fail "a created run directory must be 0755 of root, got ${created}"
+rm -rf /tmp/rd.real /tmp/rd.out /tmp/rd.err
 end
 
 step "Translations through the web interface's catalog loader"
@@ -931,13 +1660,18 @@ uci set anixops-mesh.main.control=https://kept.example.com
 uci commit anixops-mesh
 mkdir -p /etc/anixops-mesh
 echo msd_test > /etc/anixops-mesh/token
+as_service /etc/anixops-mesh/token
 pm_reinstall || fail "reinstall failed"
 [ "$(uci -q get anixops-mesh.main.control)" = https://kept.example.com ] || fail "configuration replaced on reinstall"
 # docs/deploy/openwrt.md: opkg's forced reinstall removes the package first
 # (the device identity goes with it); apk fix --reinstall replaces the files
 # only and keeps it.
 case "${format}" in
-	ipk) [ ! -e /etc/anixops-mesh/token ] || fail "opkg --force-reinstall must remove the device identity" ;;
+	ipk)
+		[ ! -e /etc/anixops-mesh/token ] || fail "opkg --force-reinstall must remove the device identity"
+		# The directory is made again for the service user.
+		[ "$(owner /etc/anixops-mesh)" = "${svc_owner}" ] || fail "state directory after a reinstall must belong to the service user"
+		;;
 	apk) [ -s /etc/anixops-mesh/token ] || fail "apk fix --reinstall must keep the device identity" ;;
 esac
 [ "$(uci -q get firewall.anixmesh)" = zone ] || fail "mesh zone after reinstall"
@@ -947,12 +1681,16 @@ step "Upgrade keeps the device"
 mkdir -p /etc/anixops-mesh
 echo msd_test > /etc/anixops-mesh/token
 echo '{}' > /etc/anixops-mesh/device.json
+as_service /etc/anixops-mesh/token /etc/anixops-mesh/device.json
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync"
 # shellcheck disable=SC2086 # two file names
 pm_install ${next_pkgs} || fail "upgrade failed"
 [ "$(pm_version anixops-mesh)" = 99.0.0-r1 ] || fail "upgraded version (got $(pm_version anixops-mesh))"
 [ "$(pm_version luci-app-anixops-mesh)" = 99.0.0-r1 ] || fail "upgraded web interface"
 [ "$(cat /etc/anixops-mesh/token)" = msd_test ] || fail "device token lost on upgrade"
+[ "$(grep -c '^anixops-mesh:' /etc/passwd)" = 1 ] || fail "service user must exist once after the upgrade"
+[ "$(id -u anixops-mesh)" = "${svc_uid}" ] || fail "service user's uid changed on upgrade"
+[ "$(owner /etc/anixops-mesh)" = "${svc_owner}" ] || fail "state directory must still belong to the service user after the upgrade"
 [ -f /etc/anixops-mesh/device.json ] || fail "device key lost on upgrade"
 [ "$(uci -q get anixops-mesh.main.control)" = https://kept.example.com ] || fail "configuration replaced on upgrade"
 [ "$(uci -q get firewall.anixmesh)" = zone ] || fail "firewall zone lost on upgrade"

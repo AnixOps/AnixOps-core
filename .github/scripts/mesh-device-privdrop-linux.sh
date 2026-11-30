@@ -12,7 +12,9 @@
 #     over 1 MiB without hanging or printing the target;
 #   - a short-lived device-status and the running device have, in
 #     /proc/<pid>/status, the user's Uid and Gid, no supplementary groups,
-#     empty inheritable and ambient sets, NoNewPrivs 1, and (device only)
+#     NoNewPrivs 1, inheritable and ambient sets equal to the kept set (empty
+#     except for the device, which passes CAP_NET_ADMIN on to its nft
+#     child), and (device only)
 #     CapPrm = CapEff = CapBnd = CAP_NET_ADMIN;
 #   - that one capability is enough to create the interface, its address
 #     and flags (the network is let in by listing the device's own key, as
@@ -129,11 +131,11 @@ expect_process() {
   [ "$(field Uid "${text}")" = "${uid} ${uid} ${uid} ${uid}" ] || fail "${what}: Uid is $(field Uid "${text}")"
   [ "$(field Gid "${text}")" = "${gid} ${gid} ${gid} ${gid}" ] || fail "${what}: Gid is $(field Gid "${text}")"
   [ -z "$(field Groups "${text}")" ] || fail "${what}: supplementary groups $(field Groups "${text}")"
-  [ "$(field CapInh "${text}")" = "${none}" ] || fail "${what}: CapInh is $(field CapInh "${text}")"
+  [ "$(field CapInh "${text}")" = "${caps}" ] || fail "${what}: CapInh is $(field CapInh "${text}")"
   [ "$(field CapPrm "${text}")" = "${caps}" ] || fail "${what}: CapPrm is $(field CapPrm "${text}")"
   [ "$(field CapEff "${text}")" = "${caps}" ] || fail "${what}: CapEff is $(field CapEff "${text}")"
   [ "$(field CapBnd "${text}")" = "${caps}" ] || fail "${what}: CapBnd is $(field CapBnd "${text}")"
-  [ "$(field CapAmb "${text}")" = "${none}" ] || fail "${what}: CapAmb is $(field CapAmb "${text}")"
+  [ "$(field CapAmb "${text}")" = "${caps}" ] || fail "${what}: CapAmb is $(field CapAmb "${text}")"
   [ "$(field NoNewPrivs "${text}")" = "1" ] || fail "${what}: NoNewPrivs is $(field NoNewPrivs "${text}")"
 }
 
@@ -228,7 +230,8 @@ python3 - "${out}" <<'PY'
 import json, sys
 
 view = json.loads(sys.argv[1])
-assert list(view) == ["data"], view
+assert list(view) == ["data", "regions"], view
+assert view["regions"] is False, view
 assert list(view["data"]) == ["networks"], view
 networks = view["data"]["networks"]
 assert len(networks) == 1, view
@@ -281,12 +284,29 @@ expected = {
                 "subnets": {"advertise": ["192.168.1.0/24"]},
             }
         ]
-    }
+    },
+    "regions": False,
 }
 assert json.loads(sys.argv[1]) == expected, sys.argv[1]
 assert "secret" not in sys.argv[1] and "edge-1" not in sys.argv[1], sys.argv[1]
 PY
 owned_by_user "${rich}"
+
+# The region switch comes from device.json; nothing else of that file does.
+printf '%s' '{"schema_version":1,"control":"https://panel.example.com","device_id":5,"device_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","regions":true}' \
+  >"${rich}/device.json"
+chown "${user}:${group}" "${rich}/device.json"
+chmod 0600 "${rich}/device.json"
+run "${binary}" device-config --state-dir "${rich}"
+[ "${code}" -eq 0 ] || fail "device-config with regions: ${code}: ${err}"
+python3 - "${out}" <<'PY'
+import json, sys
+
+view = json.loads(sys.argv[1])
+assert list(view) == ["data", "regions"] and view["regions"] is True, sys.argv[1]
+assert "AAAAAAAA" not in sys.argv[1] and "device_key" not in sys.argv[1], sys.argv[1]
+PY
+rm -f "${rich}/device.json"
 
 # What a process of the service user could put in place of the file.
 config="${rich}/config.json"
@@ -308,7 +328,7 @@ run timeout 10 "${binary}" device-config --state-dir "${rich}"
 rm -f "${config}"
 # No configuration yet: no networks.
 run "${binary}" device-config --state-dir "${rich}"
-if [ "${code}" -ne 0 ] || [ "${out}" != '{"data":{"networks":[]}}' ]; then
+if [ "${code}" -ne 0 ] || [ "${out}" != '{"data":{"networks":[]},"regions":false}' ]; then
   fail "device-config without a file: ${code}: ${out}${err}"
 fi
 echo "::endgroup::"

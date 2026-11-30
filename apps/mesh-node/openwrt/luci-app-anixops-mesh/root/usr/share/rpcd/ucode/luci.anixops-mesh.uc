@@ -5,7 +5,7 @@
 
 'use strict';
 
-import { popen, readfile, writefile, unlink, stat } from 'fs';
+import { popen, writefile, unlink, stat, lstat } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
@@ -14,6 +14,8 @@ const INIT = '/etc/init.d/anixops-mesh';
 // Fixed, as in the init script: it holds the device token and keys, so no
 // setting (which LuCI's UCI write access could change) may move it.
 const STATE_DIR = '/etc/anixops-mesh';
+// The user the program runs as; it owns the state directory.
+const SERVICE_USER = 'anixops-mesh';
 // The panel takes at most 16 networks per request.
 const MAX_SUBNETS = 16;
 
@@ -181,16 +183,27 @@ function settings() {
 	};
 }
 
+// lstat, not stat: the state directory belongs to the service user, which
+// could put a link there; only a regular file counts, and nothing in it is
+// read here.
 function token_present(state_dir) {
-	const info = stat(`${state_dir}/token`);
+	const info = lstat(`${state_dir}/token`);
 	return info != null && info.type == 'file' && info.size > 0;
 }
 
-// Whether region measurement is on. Only this one key of device.json is
-// read: the file also holds the device key, which must not leave here.
+// Whether region measurement is on, from `device-config`: the program
+// (as the service user, not this root process) reads device.json and
+// prints only this switch (docs/deploy/mesh-device.md), never the device
+// key. This process opens no file of the state directory. An older program
+// without the command, or any failure, means off.
 function regions_enabled(state_dir) {
+	if (index(capabilities(), 'device-config') < 0)
+		return false;
+	const out = run(`${PROGRAM} device-config --state-dir ${quote(state_dir)}`);
+	if (out.code != 0)
+		return false;
 	try {
-		const parsed = json(readfile(`${state_dir}/device.json`));
+		const parsed = json(out.output);
 		return type(parsed) == 'object' && parsed.regions === true;
 	}
 	catch (e) {
@@ -298,7 +311,10 @@ const methods = {
 				unlink(path);
 				return { result: 'error' };
 			}
-			run(`umask 077 && mkdir -p ${quote(STATE_DIR)}`);
+			// A new state directory is made 0700 and belongs to the service
+			// user, which the program then becomes (an existing one is left
+			// as it is; the init script hands it over at the next start).
+			run(`umask 077 && if ! [ -e ${quote(STATE_DIR)} ] && ! [ -L ${quote(STATE_DIR)} ]; then mkdir ${quote(STATE_DIR)} && chown ${SERVICE_USER}:"$(id -gn ${SERVICE_USER})" ${quote(STATE_DIR)}; fi`);
 			out = run(`${PROGRAM} enroll --control ${quote(control)} --token-file ${quote(path)} --state-dir ${quote(STATE_DIR)}${regions === true ? ' --regions' : ''}`);
 			unlink(path);
 

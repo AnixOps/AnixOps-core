@@ -8,6 +8,16 @@
 # starts (the service creates it too if this could not).
 /usr/libexec/anixops-mesh/firewall zone || true
 
+# The state directory belongs to the service user from the start (0700):
+# the program runs as the directory's owner (docs/deploy/openwrt.md). One
+# that exists already (kept across upgrades and sysupgrade) is not touched
+# here; the init script hands it over when the service starts. Created
+# 0700 first and handed over after, so that it is never open to others.
+if ! [ -e /etc/anixops-mesh ] && ! [ -L /etc/anixops-mesh ] && id anixops-mesh > /dev/null 2>&1; then
+	mkdir -m 0700 /etc/anixops-mesh &&
+		chown anixops-mesh:"$(id -gn anixops-mesh)" /etc/anixops-mesh || true
+fi
+
 if [ -e /etc/config/anixops-mesh ]; then
 	# Earlier packages had a state_dir option; the state now always lives
 	# in /etc/anixops-mesh and the option is ignored, so drop it.

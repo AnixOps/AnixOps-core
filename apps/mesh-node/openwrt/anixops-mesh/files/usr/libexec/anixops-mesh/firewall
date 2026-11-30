@@ -76,7 +76,38 @@ release() {
 	) 9> "${LOCK}"
 }
 
+# check_run_dir: the directory of the marks and the watcher's claim (which
+# is also the service user's home, /var/run/anixops-mesh, since user_add
+# defaults the home to /var/run/NAME) must be a real directory of root that
+# nobody else can write: created 0755 when it is missing. If the service
+# user ever owned it, it could put links there that the root redirections
+# below and in firewall.uc would follow.
+check_run_dir() {
+	dir="${WATCHER%/*}"
+	if [ ! -e "${dir}" ] && [ ! -L "${dir}" ]; then
+		mkdir -m 0755 "${dir}" || return 1
+	fi
+	if [ -L "${dir}" ] || [ ! -d "${dir}" ]; then
+		return 1
+	fi
+	# Parsed in a pipeline's subshell so that the script's own positional
+	# parameters (the mode) stay untouched.
+	# shellcheck disable=SC2012 # BusyBox find has no -printf
+	ls -lnd "${dir}" | {
+		read -r perms _ owner _
+		[ "${owner}" = 0 ] || exit 1
+		case "${perms}" in
+		d????w* | d???????w*) exit 1 ;;
+		esac
+		exit 0
+	}
+}
+
 mkdir -p "${LOCK%/*}"
+if ! check_run_dir; then
+	log err "firewall: ${WATCHER%/*} is not a real directory of root that only root can write; the rules are not changed"
+	exit 1
+fi
 if ! command -v flock > /dev/null; then
 	case "$1" in
 	clear | remove | zone)

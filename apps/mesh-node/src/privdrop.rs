@@ -9,7 +9,9 @@
 //! user's rights and a compromised process cannot rewrite the system,
 //! install itself or read other services' secrets. Only `device` keeps a
 //! capability: `CAP_NET_ADMIN`, which the virtual interface, its addresses
-//! and routes need ([`crate::tun`]). A state directory that belongs to root
+//! and routes need ([`crate::tun`]); it is also made inheritable and
+//! ambient, so that the `nft` child of the subnet router has it too under
+//! `no_new_privs`. A state directory that belongs to root
 //! (or does not exist yet) leaves the process as it is.
 //!
 //! The decision ([`decide`]) and the capability sets ([`Command::kept`],
@@ -35,6 +37,7 @@ const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
 const PR_GET_NO_NEW_PRIVS: libc::c_int = 39;
 const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_IS_SET: libc::c_ulong = 1;
+const PR_CAP_AMBIENT_RAISE: libc::c_ulong = 2;
 const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
 
 /// `_LINUX_CAPABILITY_VERSION_3`: two 32-bit words per set.
@@ -150,13 +153,15 @@ struct CapHeader {
     pid: libc::c_int,
 }
 
-/// The `capset(2)` data of the set `kept`: permitted and effective hold
-/// exactly it, inheritable is empty.
+/// The `capset(2)` data of the set `kept`: permitted, effective and
+/// inheritable hold exactly it (all empty when nothing is kept). The
+/// inheritable set is what lets the kept capability go on to a child
+/// process through the ambient set ([`raise_ambient`]).
 pub fn cap_data(kept: u64) -> [CapData; 2] {
     let word = |bits: u32| CapData {
         effective: bits,
         permitted: bits,
-        inheritable: 0,
+        inheritable: bits,
     };
     [word(kept as u32), word((kept >> 32) as u32)]
 }
@@ -278,11 +283,33 @@ fn clear_ambient() -> Result<(), Exit> {
     Ok(())
 }
 
+/// Puts every capability of `kept` into the ambient set, so that a child
+/// process (the `nft` program the subnet router runs) has it too although
+/// it is not a set-user-id program and `no_new_privs` is set. Needs the
+/// capabilities in both the permitted and the inheritable set, which
+/// [`set_capabilities`] has just made so. Nothing is raised for a command
+/// that keeps nothing.
+fn raise_ambient(kept: u64) -> Result<(), Exit> {
+    for capability in 0..64u32 {
+        if kept & (1 << capability) != 0
+            && prctl(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_RAISE,
+                libc::c_ulong::from(capability),
+            ) != 0
+        {
+            return Err(last_error("PR_CAP_AMBIENT_RAISE"));
+        }
+    }
+    Ok(())
+}
+
 /// The sequence, in this order (design `openwrt-privilege-drop.md` §3):
 /// look up the group; drop the bounding set and the ambient set while the
 /// process can still do it; keep the permitted set across the user change
 /// (`device` only); `setgroups(0)`, `setgid`, `setuid`; set the
-/// capabilities to exactly `kept`; no new privileges; check the result.
+/// capabilities to exactly `kept` and raise them into the ambient set; no
+/// new privileges; check the result.
 fn switch(uid: u32, kept: u64) -> Result<(), Exit> {
     // The calls below act on the calling thread only: with another thread
     // alive, it would keep root's bounding set and lack no_new_privs.
@@ -325,6 +352,7 @@ fn switch(uid: u32, kept: u64) -> Result<(), Exit> {
     if kept != 0 && prctl(PR_SET_KEEPCAPS, 0, 0) != 0 {
         return Err(last_error("PR_SET_KEEPCAPS"));
     }
+    raise_ambient(kept)?;
     if prctl(PR_SET_NO_NEW_PRIVS, 1, 0) != 0 {
         return Err(last_error("PR_SET_NO_NEW_PRIVS"));
     }
@@ -367,10 +395,14 @@ fn verify(uid: u32, gid: u32, kept: u64) -> Result<(), Exit> {
         if prctl(PR_CAPBSET_READ, bit, 0) != expected {
             return Err(wrong("the bounding set is not the expected one"));
         }
-        // An error here means a kernel without the ambient set.
+        // An error here means a kernel without the ambient set, which is
+        // fine for a capability that must not be in it.
         let ambient = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, bit);
-        if ambient == 1 {
-            return Err(wrong("the ambient set is not empty"));
+        if ambient == 1 && kept & (1 << capability) == 0 {
+            return Err(wrong("the ambient set holds more than the kept set"));
+        }
+        if ambient != 1 && kept & (1 << capability) != 0 {
+            return Err(wrong("the ambient set lacks the kept set"));
         }
     }
     if prctl(PR_GET_NO_NEW_PRIVS, 0, 0) != 1 {
@@ -521,7 +553,7 @@ mod tests {
             CapData {
                 effective: 1 << 12,
                 permitted: 1 << 12,
-                inheritable: 0
+                inheritable: 1 << 12
             }
         );
         assert_eq!(net_admin[1], CapData::default());
@@ -529,6 +561,6 @@ mod tests {
         assert_eq!(high[0], CapData::default());
         assert_eq!(high[1].permitted, 1 << 8);
         assert_eq!(high[1].effective, 1 << 8);
-        assert_eq!(high[1].inheritable, 0);
+        assert_eq!(high[1].inheritable, 1 << 8);
     }
 }

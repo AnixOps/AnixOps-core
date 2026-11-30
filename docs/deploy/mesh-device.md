@@ -13,7 +13,7 @@
 | `subnet-request --state-dir DIR [--cidr CIDR]...` | 申请通告局域网网段（仅完整节点；至多 16 个内网网段；不带 `--cidr` 为撤回），由管理员在面板批准后经配置下发；面板不提供申请状态查询，LuCI 对比下发的 `subnets.advertise` 自行判断；LuCI 经 rpcd 调用 | 0 已提交（202）；2 用法或状态目录错误（含主机位非零的网段，不做规范化）；8 令牌失效（401）；9 面板不可达或应答无效；10 面板拒绝（400 `invalid_request`，或接入端申请时 409 `mesh_conflict`），标准错误末行 JSON 的 `detail` 带面板返回的 `code` |
 | `region-request --state-dir DIR --region CODE [--reason TEXT]`<br>`region-request --state-dir DIR --withdraw` | 申请把设备迁到另一地区（`POST /api/v5/mesh/device/region-change`，请求体 `{"region","reason"}`，`--reason` 省略时不带，至多 500 个字符）或撤回申请（`DELETE` 同一路径；没有可撤回的申请时面板同样返回 204）；仅 `enroll --regions` 之后可用；申请状态见配置中各网络的 `region_request`；打印 `{"ok":true}`，申请成功时附面板返回的 `id`（应答体异常不影响成功） | 0 已提交（201）或已撤回（204）；2 用法错误（`--withdraw` 与 `--region`、`--reason` 并用，`--region` 与 `--withdraw` 都没有，地区代码无效，原因超长）或状态目录错误，或未打开地区测量（`regions_off`，需先带 `--regions` 重新接入）；8 未接入、令牌缺失或失效（401）；9 面板不可达或应答无效；10 面板拒绝（400 `invalid_request`、404 `not_found` 地区不存在、409 `mesh_conflict` 已有待处理申请、413；撤回时 404、409 同样按拒绝处理），标准错误末行 JSON 的 `detail` 带面板返回的 `code`，没有时为 `http_<状态码>` |
 | `device-status --state-dir DIR` | 经本机状态套接字读取快照（JSON），供 LuCI 与排障 | 0；1 服务未运行 |
-| `device-config --state-dir DIR` | 读取状态目录中的 `config.json`，只把 OpenWrt 防火墙需要的字段打印为一行 JSON（见「状态目录」与「运行身份」）；没有 `config.json` 时为空的网络列表；经已打开的目录描述符读取，不跟随符号链接，只接受普通文件，至多 1 MiB | 0；2 状态目录错误（目录或文件不合要求、不是合法配置、超过 1 MiB） |
+| `device-config --state-dir DIR` | 读取状态目录中的 `config.json`，只把 OpenWrt 防火墙需要的字段打印为一行 JSON，并在顶层带 `regions`（地区测量是否打开，取自 `device.json`，见「状态目录」与「运行身份」）；没有 `config.json` 时为空的网络列表，没有 `device.json`、读不出或内容不合法时 `regions` 为 false（不使命令失败）；两个文件都经已打开的目录描述符读取，不跟随符号链接，只接受普通文件，`config.json` 至多 1 MiB | 0；2 状态目录错误（目录或文件不合要求、不是合法配置、超过 1 MiB） |
 
 `capabilities` 的命令列表包含 `enroll`、`device`、`device-status` 时，安装器才走无 Agent 路径。`capabilities` 另有布尔值 `identity_switch`：Linux 构建为 `true`（含「运行身份」一节的身份切换），其他平台为 `false`。受管组网在 Linux（含 OpenWrt）、macOS、Windows 上编译，这六个命令（`enroll`、`device`、`device-status`、`device-config`、`subnet-request`、`region-request`）在这三个平台的构建中都列出，行为与退出码在三个平台上相同；平台之间只有状态目录、本机状态接口与服务管理不同（见下文）。`--state-dir` 省略时为默认状态目录。`--region`、`--reason`、`--withdraw` 只属于 `region-request`；其他子命令带这些参数时以退出码 2（`usage`）拒绝，而不是忽略（例如误写的 `enroll --region eu` 不会在没有打开地区测量的情况下接入成功）。实现见 `apps/mesh-node/src/device_run.rs`（传输 `https.rs`，本机状态接口 `local_status.rs`，Windows 访问控制 `win_security.rs`）。
 
@@ -47,16 +47,16 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 `config.json` 的格式与读取配置的应答相同：`{"data":{"networks":[…]}}`，只含通过校验的网络，每个网络的字段与取值原样保留（见「配置校验」），读回时按同一规则重新校验。其他组件只读、不写该文件；OpenWrt 软件包的防火墙规则（[`openwrt.md`](openwrt.md)「防火墙」）需要每个网络的 `role`（`full` 或 `access`）、`listen`（`[{"transport":"tcp"|"udp","port":整数}]`，省略 `port` 时为 11010）与 `subnets.advertise`（面板已批准的通告网段，IPv4 CIDR），经 `device-config` 取得：
 
 ```json
-{"data":{"networks":[{"role":"full","listen":[{"transport":"tcp","port":11010},{"transport":"udp","port":11010}],"subnets":{"advertise":["192.168.1.0/24"]}}]}}
+{"data":{"networks":[{"role":"full","listen":[{"transport":"tcp","port":11010},{"transport":"udp","port":11010}],"subnets":{"advertise":["192.168.1.0/24"]}}]},"regions":false}
 ```
 
-输出的形状与 `config.json` 相同，每个网络只保留 `role`、`listen`（每项只有 `transport` 与 `port`）和 `subnets.advertise`（只留字符串项），不含 `id`、`name`、密钥、`secret`、`native_keys`、`peers`、`dns` 与其他字段；配置中没有的字段在输出中也没有。没有 `config.json` 时输出 `{"data":{"networks":[]}}`。
+输出的形状与 `config.json` 相同，每个网络只保留 `role`、`listen`（每项只有 `transport` 与 `port`）和 `subnets.advertise`（只留字符串项），不含 `id`、`name`、密钥、`secret`、`native_keys`、`peers`、`dns` 与其他字段；配置中没有的字段在输出中也没有。顶层的 `regions` 与 `data` 并列，只取 `device.json` 的 `regions` 一项（缺省或关闭为 false），不输出该文件的其他字段，尤其不输出 `device_key`；LuCI 以此判断地区测量是否打开，不再自己读取 `device.json`。没有 `config.json` 时输出 `{"data":{"networks":[]},"regions":false}`（打开地区测量时为 true）。
 
 `device_key`：首次接入时由系统随机数生成 32 字节，标准 base64 编码（44 个字符），此后一直沿用；重新接入同一设备必须使用同一值（面板以之核对）。删除状态目录即放弃该设备身份，需要管理员为新设备签发凭据。
 
 ## 运行身份（Linux）
 
-状态目录归非 root 用户时，root 启动的设备子命令自动切换为该用户，不再以 root 读写状态目录。适用于 `device`、`enroll`、`device-status`、`subnet-request`、`region-request`、`device-config`（均带 `--state-dir`，省略时为默认目录）。macOS 与 Windows 不变。OpenWrt 软件包的服务用户、目录迁移与防火墙读取方式另行接入，本节只约定程序一侧。
+状态目录归非 root 用户时，root 启动的设备子命令自动切换为该用户，不再以 root 读写状态目录。适用于 `device`、`enroll`、`device-status`、`subnet-request`、`region-request`、`device-config`（均带 `--state-dir`，省略时为默认目录）。macOS 与 Windows 不变。OpenWrt 软件包的服务用户、目录迁移与防火墙读取方式见 [`openwrt.md`](openwrt.md)「运行身份」，本节约定程序一侧。
 
 在读取命令行、打开状态目录之前，程序对状态目录做 `lstat`，按下表决定：
 
@@ -74,11 +74,11 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 2. 仍是 root 时清掉 bounding 集中除保留能力以外的全部能力（`PR_CAPBSET_DROP`），并清空 ambient 集。
 3. 仅 `device`：`PR_SET_KEEPCAPS`，使 `setuid` 之后 permitted 集仍在。
 4. `setgroups(0)`、`setgid`、`setuid`（真实、有效、保存三项全部改变）。
-5. `capset`（版本 3）把 permitted 与 effective 设为保留的能力，inheritable 为空：`device` 保留 `CAP_NET_ADMIN`，其余子命令不保留任何能力；随后关闭 `PR_SET_KEEPCAPS`。
+5. `capset`（版本 3）把 permitted、effective 与 inheritable 设为保留的能力：`device` 保留 `CAP_NET_ADMIN`，其余子命令不保留任何能力（三个集合都为空）；随后关闭 `PR_SET_KEEPCAPS`。仅 `device`：再用 `PR_CAP_AMBIENT_RAISE` 把 `CAP_NET_ADMIN` 放进 ambient 集。原因：Linux 子网路由器经外部程序 `nft` 下发规则，`PR_SET_NO_NEW_PRIVS` 之后子进程只有靠 inheritable 与 ambient 才继承到 `CAP_NET_ADMIN`；不放进去，`nft` 没有权限，规则下发失败。
 6. 全部子命令 `PR_SET_NO_NEW_PRIVS`。
-7. 自检：`getresuid`、`getresgid` 三项都等于目标，没有附加组，`setuid(0)` 必须失败，`capget` 与 bounding、ambient 集必须与预期完全一致，`no_new_privs` 已设。
+7. 自检：`getresuid`、`getresgid` 三项都等于目标，没有附加组，`setuid(0)` 必须失败，`capget`（permitted、effective、inheritable）与 bounding、ambient 集必须与预期完全一致：`device` 的 ambient 集恰为 `CAP_NET_ADMIN`，其余子命令的 ambient 集为空，`no_new_privs` 已设。
 
-第 2 步在第 5 步之前：`PR_CAPBSET_DROP` 需要 `CAP_SETPCAP`，第 5 步之后进程只剩 `CAP_NET_ADMIN`。bounding 集只限制之后的 `execve` 与 inheritable 集，不影响第 3 步保留的 permitted 集。
+第 2 步在第 5 步之前：`PR_CAPBSET_DROP` 需要 `CAP_SETPCAP`，第 5 步之后进程只剩 `CAP_NET_ADMIN`。bounding 集只限制之后的 `execve` 与 inheritable 集，不影响第 3 步保留的 permitted 集；它仍然只有 `CAP_NET_ADMIN`，所以子进程拿到的也不会多于这一项。ambient 集在 `device` 的子进程（`nft`）中成为其 permitted 与 effective 集，不改变进程自身的集合；`PR_SET_NO_NEW_PRIVS` 保持设置，子进程不能靠 set-user-id 程序再提权。其余子命令不启动 `nft`，ambient 集为空。
 
 `device` 的特权操作与所需能力（逐项核对 `tun.rs`、`host_routes/linux.rs`、`serve.rs`、`managed.rs`）：
 
@@ -97,7 +97,7 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 
 状态目录中新写的文件属切换后的用户与其主组；目录归 root 或不存在时仍属 root。`device-config` 切换后才读取 `config.json`：经已打开的目录描述符、不跟随链接、只读普通文件、至多 1 MiB，并以非阻塞方式打开。目录归服务用户后，它把文件换成符号链接、命名管道或超大文件，读取只会失败（退出码 2），不会读到链接指向的内容，也不会挂住调用方。
 
-防护范围：切换防止被攻破的程序改写系统文件、安装持久化程序、读取其他服务的密钥。`CAP_NET_ADMIN` 本身能改 nftables、路由和网卡，网络层面的篡改不在防护之内。CI 作业「Mesh node static build」的步骤「Device identity switch」（`.github/scripts/mesh-device-privdrop-linux.sh`）在系统用户上核对：写出文件的属主、`/proc/<pid>/status` 中的 `Uid`、`Gid`、`CapInh`、`CapPrm`、`CapEff`、`CapBnd`、`CapAmb`、`NoNewPrivs`，以及 `device` 在只有 `CAP_NET_ADMIN` 时建出带地址的网卡。
+防护范围：切换防止被攻破的程序改写系统文件、安装持久化程序、读取其他服务的密钥。`CAP_NET_ADMIN` 本身能改 nftables、路由和网卡，网络层面的篡改不在防护之内。CI 作业「Mesh node static build」的步骤「Device identity switch」（`.github/scripts/mesh-device-privdrop-linux.sh`）在系统用户上核对：写出文件的属主、`/proc/<pid>/status` 中的 `Uid`、`Gid`、`CapInh`、`CapPrm`、`CapEff`、`CapBnd`、`CapAmb`（`device` 五项都只含 `CAP_NET_ADMIN`，其余子命令全为空）、`NoNewPrivs`，以及 `device` 在只有 `CAP_NET_ADMIN` 时建出带地址的网卡。
 
 ## 接入
 

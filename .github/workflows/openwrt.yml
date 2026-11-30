@@ -390,7 +390,8 @@ jobs:
             -out server.pem -days 2 -extfile server.ext
           nohup python3 "${GITHUB_WORKSPACE}/apps/mesh-node/openwrt/tests/test-panel.py" \
             --port 8443 --cert server.pem --key server.key \
-            --log "${RUNNER_TEMP}/panel/requests.log" > "${RUNNER_TEMP}/panel.out" 2>&1 &
+            --log "${RUNNER_TEMP}/panel/requests.log" \
+            --networks "${RUNNER_TEMP}/panel/networks.json" > "${RUNNER_TEMP}/panel.out" 2>&1 &
           echo "$!" > "${RUNNER_TEMP}/panel.pid"
           tries=0
           until curl --noproxy '*' -s -o /dev/null --cacert ca.pem https://127.0.0.1:8443/; do
@@ -409,10 +410,23 @@ jobs:
           IMAGE: ${{ env[matrix.image] }}
           FORMAT: ${{ matrix.format }}
           ARCH: ${{ matrix.arch }}
+          EMULATE: ${{ matrix.emulate }}
         run: |
           set -euo pipefail
+          # User-mode emulation (qemu-user) cannot run the identity switch
+          # faithfully; the test asserts its refusal there and verifies the
+          # switch on the native jobs (container-test.sh).
+          emulated=0
+          if [ -n "${EMULATE}" ]; then
+            emulated=1
+          fi
           # The host network lets the container reach the panel at 127.0.0.1.
-          docker run --rm --network host \
+          # CAP_NET_ADMIN and the tun device: the program keeps exactly that
+          # capability after it becomes the state directory's owner, and
+          # the test runs a network on it. The host network is the runner's
+          # own throwaway one; the interface goes when the program stops.
+          docker run --rm --network host --cap-add NET_ADMIN --device /dev/net/tun \
+            --security-opt systempaths=unconfined \
             -v "${PWD}/dist/openwrt:/pkgs:ro" \
             -v "${PWD}/apps/mesh-node/openwrt/tests:/tests:ro" \
             -v "${RUNNER_TEMP}/panel-tls/ca.pem:/panel-ca.pem:ro" \
@@ -420,6 +434,7 @@ jobs:
             -e PANEL_URL=https://127.0.0.1:8443 \
             -e PANEL_CA=/panel-ca.pem \
             -e PANEL_LOG=/panel/requests.log \
+            -e "EMULATED=${emulated}" \
             "${IMAGE}" /bin/sh /tests/container-test.sh /pkgs "${FORMAT}" "${ARCH}"
 
       - name: Test panel log

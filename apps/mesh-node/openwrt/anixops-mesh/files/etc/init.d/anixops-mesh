@@ -16,6 +16,207 @@ USE_PROCD=1
 STATE_DIR=/etc/anixops-mesh
 SERVICE=/usr/libexec/anixops-mesh/service
 FIREWALL=/usr/libexec/anixops-mesh/firewall
+PROGRAM=/usr/bin/anixops-mesh
+# The host directory of the program's host-wide lock and active mark (spec
+# section 15.12 item 9) and the files of the versions before it. The program
+# says where they are (/run, or /var/run on OpenWrt, which has no /run);
+# locate_host_dir sets these.
+HOST_DIR=
+OLD_LOCK=
+OLD_MARK=
+# The user the program runs as (created by the package from Require-User).
+# It owns the state directory; the program becomes it by itself when root
+# starts it on a directory this user owns (docs/deploy/openwrt.md).
+SERVICE_USER=anixops-mesh
+
+# The state directory must belong to the service user before the program
+# starts (every start, repeatable):
+#   - a real directory owned by uid 0, or by a uid that has no password
+#     entry (a sysupgrade restores owners by number): only root (or nobody
+#     who exists any more) could write there, so it is handed over, with
+#     everything in it, and made 0700;
+#   - owned by the service user: nothing is done. Root never recurses into
+#     a directory the service user owns: it could have put links there;
+#   - owned by another user, a link, or not a directory: refused.
+# The hand-over is depth first with the directory itself last
+# (find -depth, on by default in OpenWrt's BusyBox since 23.05; -exec ... \;
+# because -exec ... + is off by default there), and the mode is set again
+# afterwards: while the tree is being changed the top directory is still
+# not the service user's. chown -h: BusyBox's chown without -h follows a
+# link it finds in the tree (-R alone does not follow links to descend, but
+# still calls chown(2) on the link and so changes its target); find does
+# not follow links either.
+prepare_state_dir() {
+	local uid gid owner
+
+	[ -e "${STATE_DIR}" ] || [ -L "${STATE_DIR}" ] || return 0
+	if [ -L "${STATE_DIR}" ] || [ ! -d "${STATE_DIR}" ]; then
+		logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} is not a real directory"
+		return 1
+	fi
+	uid="$(id -u "${SERVICE_USER}" 2> /dev/null)"
+	gid="$(id -g "${SERVICE_USER}" 2> /dev/null)"
+	if [ -z "${uid}" ] || [ -z "${gid}" ]; then
+		logger -t anixops-mesh -p daemon.err "not started: the service user ${SERVICE_USER} does not exist (reinstall the package)"
+		return 1
+	fi
+	# ls -n: the numeric owner (stat is not in every BusyBox build).
+	# shellcheck disable=SC2012 # BusyBox find has no -printf
+	owner="$(ls -lnd "${STATE_DIR}" | while read -r _ _ o _; do echo "${o}"; done)"
+	case "${owner}" in
+	'' | *[!0-9]*)
+		logger -t anixops-mesh -p daemon.err "not started: the owner of ${STATE_DIR} cannot be read"
+		return 1
+		;;
+	esac
+	if [ "${owner}" = "${uid}" ]; then
+		return 0
+	fi
+	if [ "${owner}" != 0 ] && grep -q "^[^:]*:[^:]*:${owner}:" /etc/passwd 2> /dev/null; then
+		logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} belongs to uid ${owner}, an existing user other than ${SERVICE_USER}; not changed"
+		return 1
+	fi
+	if [ "${owner}" != 0 ]; then
+		# A uid that no longer exists: a process of that uid may have
+		# written this tree, and a hard link in it to a root file (for
+		# example /etc/shadow) would be chowned too; chown -h does not
+		# help against hard links. With protected_hardlinks=1 that uid
+		# could not have made such a link to a file it did not own.
+		# (ANIXOPS_MESH_PROTECTED_HARDLINKS names another file: for the
+		# container test only, where /proc/sys cannot be changed.)
+		hardlinks="$(cat "${ANIXOPS_MESH_PROTECTED_HARDLINKS:-/proc/sys/fs/protected_hardlinks}" 2> /dev/null)"
+		if [ "${hardlinks}" != 1 ]; then
+			logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} belongs to uid ${owner}, which does not exist, and fs.protected_hardlinks is not 1; check the directory (no links to other files) and run: chown -R -h ${SERVICE_USER}:${SERVICE_USER} ${STATE_DIR}"
+			return 1
+		fi
+	fi
+	if ! chmod 0700 "${STATE_DIR}" ||
+		! find "${STATE_DIR}" -depth -exec chown -h "${uid}:${gid}" {} \; ||
+		! chmod 0700 "${STATE_DIR}"; then
+		logger -t anixops-mesh -p daemon.err "not started: ${STATE_DIR} could not be handed over to ${SERVICE_USER}"
+		return 1
+	fi
+	logger -t anixops-mesh -p daemon.notice "${STATE_DIR} handed over to ${SERVICE_USER} (was uid ${owner})"
+	return 0
+}
+
+# The host directory must exist and be the service user's, mode 0700,
+# before the program starts: the program drops root and only root may
+# create things in the run directory. A link is never followed: mkdir does not follow
+# one (it fails with EEXIST), chown has -h, and [ -L ] is checked before
+# and after. A directory root made earlier (restore-host of an older
+# package) that is empty is handed over; anything else is left unchanged
+# and the service does not start.
+# Removes the lock file $1 when no process holds it: the lock is taken
+# without waiting on a descriptor opened for reading, then the name removed.
+remove_unheld() {
+	(
+		exec 9< "$1" || exit 1
+		flock -n 9 || exit 1
+		rm -f "$1"
+	)
+}
+
+locate_host_dir() {
+	local dir root
+
+	dir="$("${PROGRAM}" host-dir 2> /dev/null)" || dir=
+	case "${dir}" in
+	/*/anixops-mesh-host) ;;
+	*)
+		logger -t anixops-mesh -p daemon.err "not started: ${PROGRAM} host-dir gave no usable host directory"
+		return 1
+		;;
+	esac
+	case "${dir}" in
+	*[!A-Za-z0-9/._-]* | */./* | */../* | //*)
+		logger -t anixops-mesh -p daemon.err "not started: ${PROGRAM} host-dir gave no usable host directory"
+		return 1
+		;;
+	esac
+	root="${dir%/anixops-mesh-host}"
+	[ -n "${root}" ] || root=/
+	HOST_DIR="${dir}"
+	OLD_LOCK="${root%/}/anixops-mesh-host.lock"
+	OLD_MARK="${root%/}/anixops-mesh-bridge-active"
+	return 0
+}
+
+prepare_host_dir() {
+	local uid gid info perms owner
+
+	uid="$(id -u "${SERVICE_USER}" 2> /dev/null)"
+	gid="$(id -g "${SERVICE_USER}" 2> /dev/null)"
+	if [ -z "${uid}" ] || [ -z "${gid}" ]; then
+		logger -t anixops-mesh -p daemon.err "not started: the service user ${SERVICE_USER} does not exist (reinstall the package)"
+		return 1
+	fi
+	if [ -L "${HOST_DIR}" ]; then
+		logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} is a link; not changed"
+		return 1
+	fi
+	if [ ! -e "${HOST_DIR}" ]; then
+		if ! mkdir -m 0700 "${HOST_DIR}" 2> /dev/null || [ -L "${HOST_DIR}" ] ||
+			! chown -h "${uid}:${gid}" "${HOST_DIR}" || [ -L "${HOST_DIR}" ]; then
+			logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} could not be created for ${SERVICE_USER}"
+			return 1
+		fi
+	fi
+	# ls -n: numeric owner (stat is not in every BusyBox build).
+	# shellcheck disable=SC2012 # BusyBox find has no -printf
+	info="$(ls -lnd "${HOST_DIR}" | while read -r p _ o _; do echo "${p} ${o}"; done)"
+	perms="${info% *}"
+	owner="${info#* }"
+	if [ -L "${HOST_DIR}" ] || [ ! -d "${HOST_DIR}" ]; then
+		logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} is not a real directory; not changed"
+		return 1
+	fi
+	if [ "${owner}" = 0 ] && [ "${uid}" != 0 ] && [ -z "$(ls -A "${HOST_DIR}" 2> /dev/null)" ]; then
+		if ! chmod 0700 "${HOST_DIR}" || ! chown -h "${uid}:${gid}" "${HOST_DIR}" || [ -L "${HOST_DIR}" ]; then
+			logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} could not be handed over to ${SERVICE_USER}"
+			return 1
+		fi
+		# shellcheck disable=SC2012
+		info="$(ls -lnd "${HOST_DIR}" | while read -r p _ o _; do echo "${p} ${o}"; done)"
+		perms="${info% *}"
+		owner="${info#* }"
+		logger -t anixops-mesh -p daemon.notice "${HOST_DIR} handed over to ${SERVICE_USER} (it was empty and root's)"
+	fi
+	if [ "${owner}" != "${uid}" ] || [ "${perms}" != drwx------ ]; then
+		logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} is ${perms} of uid ${owner}, not drwx------ of ${SERVICE_USER}; not changed"
+		return 1
+	fi
+	return 0
+}
+
+# The lock and the active mark of the versions before the host directory
+# (and a root restore-host's leftovers) are dealt with as root: restore-host
+# reads and cleans the old mark and takes the old lock, then the old lock,
+# when nobody holds it, is removed (a link is removed as a link). The
+# service user could neither read the mark nor delete the lock.
+settle_old_host_files() {
+	local old
+
+	for old in "${OLD_LOCK}" "${OLD_MARK}"; do
+		if [ -e "${old}" ] || [ -L "${old}" ]; then
+			if ! "${PROGRAM}" restore-host > /dev/null 2>&1; then
+				logger -t anixops-mesh -p daemon.err "not started: ${old} is left over and restore-host failed (a node program may hold the host lock; stop it, or run: ${PROGRAM} restore-host)"
+				return 1
+			fi
+			break
+		fi
+	done
+	if [ -L "${OLD_LOCK}" ]; then
+		rm -f "${OLD_LOCK}"
+	elif [ -e "${OLD_LOCK}" ]; then
+		if [ ! -f "${OLD_LOCK}" ] || ! command -v flock > /dev/null ||
+			! remove_unheld "${OLD_LOCK}"; then
+			logger -t anixops-mesh -p daemon.err "not started: ${OLD_LOCK} is held by a process, or is not a plain file; stop the old program and remove it"
+			return 1
+		fi
+	fi
+	return 0
+}
 
 start_service() {
 	local enabled
@@ -28,9 +229,22 @@ start_service() {
 		"${FIREWALL}" clear
 		return 0
 	fi
+	# The directory's owner decides who the program runs as: settle it
+	# before anything reads the directory.
+	if ! prepare_state_dir; then
+		"${FIREWALL}" clear
+		return 1
+	fi
+	# As root, in this order: the host directory is the service user's,
+	# what the earlier versions left next to it is cleaned, the old lock goes.
+	if ! locate_host_dir || ! prepare_host_dir || ! settle_old_host_files; then
+		"${FIREWALL}" clear
+		return 1
+	fi
 	# Without a device token there is nothing to run: the device is not
 	# enrolled yet, or the panel revoked it (exit code 8 removed the token).
-	if [ ! -s "${STATE_DIR}/token" ]; then
+	# A regular file only (not a link the service user could have put there).
+	if [ -L "${STATE_DIR}/token" ] || [ ! -f "${STATE_DIR}/token" ] || [ ! -s "${STATE_DIR}/token" ]; then
 		"${FIREWALL}" clear
 		logger -t anixops-mesh -p daemon.notice "not enrolled; enroll from LuCI or with anixops-mesh enroll"
 		return 0

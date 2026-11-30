@@ -933,7 +933,7 @@ jobs:
           program="dist/bin/anixops-mesh-${VERSION}-x86_64-unknown-linux-musl"
           chmod 0755 "${program}"
           missing=""
-          for command in enroll device device-status subnet-request; do
+          for command in enroll device device-status device-config subnet-request; do
             "${program}" capabilities | jq -e --arg c "${command}" '.commands | index($c)' > /dev/null \
               || missing="${missing} ${command}"
           done

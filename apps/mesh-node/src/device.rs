@@ -303,6 +303,18 @@ pub fn approved_advertise(networks: &[Network]) -> Vec<String> {
     out.into_iter().collect()
 }
 
+/// The `device-config` output: the firewall view, plus at the top level
+/// (next to `data`) whether region measurement is on (`regions`, from
+/// `device.json`; false when that file is missing). Nothing else of
+/// `device.json` is passed on, never the device key.
+pub fn device_config_output(config: &Config, regions: bool) -> Value {
+    let mut out = firewall_view(config);
+    if let Some(map) = out.as_object_mut() {
+        map.insert("regions".to_owned(), Value::Bool(regions));
+    }
+    out
+}
+
 /// What the OpenWrt firewall needs of `config.json`, in the same shape
 /// (`{"data":{"networks":[…]}}`): per network its `role`, its `listen`
 /// entries (`transport` and `port` only) and `subnets.advertise`. Nothing
@@ -934,6 +946,20 @@ mod tests {
         };
         let empty = json!({ "data": { "networks": [] } });
         assert_eq!(firewall_view(&none), empty);
+    }
+
+    #[test]
+    fn the_device_config_output_adds_only_the_regions_switch() {
+        let accepted = parse_config(&config(vec![network("cn")]), false).expect("accepted");
+        let off = device_config_output(&accepted, false);
+        let on = device_config_output(&accepted, true);
+        assert_eq!(off["regions"], json!(false));
+        assert_eq!(on["regions"], json!(true));
+        assert_eq!(off["data"], firewall_view(&accepted)["data"]);
+        assert_eq!(on["data"], off["data"]);
+        let mut keys: Vec<_> = on.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["data", "regions"]);
     }
 
     #[test]
