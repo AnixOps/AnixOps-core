@@ -671,17 +671,14 @@ impl Backbone {
         for (prefix, region) in &foreign {
             let candidates = view.candidates(prefix, region);
             let hint = self.hints.get(region).copied();
-            if let Some(change) = self
-                .selector
-                .evaluate_held(
-                    *prefix,
-                    region,
-                    &candidates,
-                    view.qualifying_direct(prefix, region),
-                    hint,
-                    now,
-                )
-            {
+            if let Some(change) = self.selector.evaluate_held(
+                *prefix,
+                region,
+                &candidates,
+                view.qualifying_direct(prefix, region),
+                hint,
+                now,
+            ) {
                 changes.push(change);
             }
         }
@@ -1212,7 +1209,11 @@ mod tests {
             })
             .encode()
         };
-        b.on_control(21, &advert_bytes(21, "ap", 5, "10.30.0.0/16"), t0 + secs(10));
+        b.on_control(
+            21,
+            &advert_bytes(21, "ap", 5, "10.30.0.0/16"),
+            t0 + secs(10),
+        );
         b.on_control(12, &state(12, 21), t0 + secs(10));
         b.drain_events();
         b.tick(t0 + secs(11), 2_000);

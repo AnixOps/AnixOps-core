@@ -794,12 +794,7 @@ mod tests {
         assert_eq!(change.to.unwrap().via, Some(42));
     }
 
-    fn held(
-        s: &mut Selector,
-        c: &[Path],
-        qualifying: bool,
-        at: Instant,
-    ) -> Option<Change> {
+    fn held(s: &mut Selector, c: &[Path], qualifying: bool, at: Instant) -> Option<Change> {
         s.evaluate_held(net("10.21.0.0/16"), &rid("ap"), c, qualifying, None, at)
     }
 
@@ -860,7 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn qualifying_direct_view_ignores_usable_and_denied_links() {
+    fn qualifying_direct_view_ignores_usable_links() {
         let mut w = World::new(eu_settings());
         w.advert(21, "ap", "10.21.0.0/16");
         w.qualifying.insert(21);
