@@ -880,6 +880,26 @@ mod tests {
         assert!(!q(&w));
     }
 
+    #[test]
+    fn qualifying_direct_in_a_denied_region_pair_does_not_count() {
+        // cn ↔ eu is a denied pair: a qualifying egress in eu is ignored.
+        let mut w = World::new(cn_settings());
+        w.advert(11, "eu", "10.11.0.0/16");
+        w.advert(21, "ap", "10.21.0.0/16");
+        w.qualifying.insert(11);
+        w.qualifying.insert(21);
+        let blocked = |_: BackboneId, _: &RegionId| false;
+        let view = View {
+            settings: &w.settings,
+            topology: &w.topology,
+            links: &w.links,
+            qualifying: &w.qualifying,
+            blocked: &blocked,
+        };
+        assert!(!view.qualifying_direct(&net("10.11.0.0/16"), &rid("eu")));
+        assert!(view.qualifying_direct(&net("10.21.0.0/16"), &rid("ap")));
+    }
+
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
     }
