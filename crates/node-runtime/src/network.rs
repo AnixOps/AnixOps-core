@@ -1053,10 +1053,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let alive = listener.local_addr().unwrap();
         tokio::spawn(async move { while listener.accept().await.is_ok() {} });
-        let dead = {
-            let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            closed.local_addr().unwrap()
-        };
+        // Bound but never listening, and kept alive for the whole test: a freed
+        // port could be handed to a parallel test's listener, which would accept.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dead = reserved.local_addr().unwrap();
         let health = |target: std::net::SocketAddr| {
             json!({"targets": [target.to_string()], "interval_ms": 1000, "timeout_ms": 500,
                    "failure_threshold": 1, "recovery_threshold": 1})
