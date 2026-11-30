@@ -421,7 +421,12 @@ as_service /etc/anixops-mesh/token
 rm -f /tmp/fakebin/calls
 PATH="/tmp/fakebin:${PATH}" /etc/init.d/anixops-mesh start
 calls
-calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/service", "/etc/anixops-mesh" \]' || fail "instance command"
+calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/service", "/etc/anixops-mesh" \]' || {
+	# What the init script logged, and the run directories it works in.
+	cat /tmp/fakebin/log
+	ls -ld /run /var/run /run/anixops-mesh-host || true
+	fail "instance command"
+}
 calls | grep -q '"command": \[ "/usr/libexec/anixops-mesh/firewall", "watch" \]' || fail "firewall instance command"
 calls | grep -q '"respawn": \[ "3600", "5", "0" \]' || fail "respawn without a limit"
 calls | grep -q '"term_timeout": 30' || fail "term timeout"

@@ -105,6 +105,16 @@ prepare_state_dir() {
 # and after. A directory root made earlier (restore-host of an older
 # package) that is empty is handed over; anything else is left unchanged
 # and the service does not start.
+# Removes the lock file $1 when no process holds it: the lock is taken
+# without waiting on a descriptor opened for reading, then the name removed.
+remove_unheld() {
+	(
+		exec 9< "$1" || exit 1
+		flock -n 9 || exit 1
+		rm -f "$1"
+	)
+}
+
 prepare_host_dir() {
 	local uid gid info perms owner
 
@@ -173,7 +183,7 @@ settle_old_host_files() {
 		rm -f "${OLD_LOCK}"
 	elif [ -e "${OLD_LOCK}" ]; then
 		if [ ! -f "${OLD_LOCK}" ] || ! command -v flock > /dev/null ||
-			! (flock -n 9 && rm -f "${OLD_LOCK}") 9< "${OLD_LOCK}"; then
+			! remove_unheld "${OLD_LOCK}"; then
 			logger -t anixops-mesh -p daemon.err "not started: ${OLD_LOCK} is held by a process, or is not a plain file; stop the old program and remove it"
 			return 1
 		fi
