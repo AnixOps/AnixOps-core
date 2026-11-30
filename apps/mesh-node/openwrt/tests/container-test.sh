@@ -1582,7 +1582,10 @@ ubus call luci.anixops-mesh enroll "${enroll_args}" > /tmp/reply.json || fail "s
 # clock (NTP moves it far forward soon after boot). rpcd restarts and finds
 # a start time that is a wall-clock value, far from the seconds since boot:
 # it takes the task over from now, and the running program is not killed.
-task_dir="$(ls -d /var/run/anixops-mesh/enroll.* 2> /dev/null | head -n 1)"
+task_dir=
+for d in /var/run/anixops-mesh/enroll.*; do
+	[ -d "${d}" ] && task_dir="${d}"
+done
 [ -n "${task_dir}" ] && [ -f "${task_dir}/STARTED" ] || fail "the running enrollment must have its task directory"
 kill "$(pidof rpcd)"
 sleep 1
