@@ -28,7 +28,7 @@
 //!
 //! Compatibility with the versions before the host directory (legacy paths
 //! read through 0.4.x, removed in 0.5.0): the old bare files
-//! [`LEGACY_LOCK_PATH`] and [`LEGACY_MARK_PATH`] are still honoured, see
+//! [`legacy_lock_path`] and [`legacy_mark_path`] are still honoured, see
 //! [`Legacy`]. Root does not create the old lock when the host directory
 //! belongs to someone else ([`legacy_create_allowed`]).
 //!
@@ -43,18 +43,51 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
 
-/// The host directory.
-pub const HOST_DIR: &str = "/run/anixops-mesh-host";
+/// The host directory's name, under [`run_base`].
+pub const HOST_DIR_NAME: &str = "anixops-mesh-host";
 /// The lock file inside the host directory.
 pub const LOCK_NAME: &str = "host.lock";
 /// The active mark inside the host directory.
 pub const MARK_NAME: &str = "bridge-active";
-/// The lock of the versions before the host directory, still taken after the
-/// new one (legacy paths read through 0.4.x, removed in 0.5.0).
-pub const LEGACY_LOCK_PATH: &str = "/run/anixops-mesh-host.lock";
-/// The active mark of the versions before the host directory, still treated
-/// as a leftover (legacy paths read through 0.4.x, removed in 0.5.0).
-pub const LEGACY_MARK_PATH: &str = "/run/anixops-mesh-bridge-active";
+/// The name of the lock of the versions before the host directory, under
+/// [`run_base`], still taken after the new one (legacy paths read through
+/// 0.4.x, removed in 0.5.0).
+pub const LEGACY_LOCK_NAME: &str = "anixops-mesh-host.lock";
+/// The name of the active mark of the versions before the host directory,
+/// under [`run_base`], still treated as a leftover (legacy paths read through
+/// 0.4.x, removed in 0.5.0).
+pub const LEGACY_MARK_NAME: &str = "anixops-mesh-bridge-active";
+
+/// The runtime base directory, as a pure rule: `/run` when it is a directory,
+/// otherwise `/var/run` (OpenWrt has no `/run`; `/var` is a link to `/tmp`
+/// and `/var/run` is on tmpfs).
+pub fn run_base_for(run_is_dir: bool) -> &'static Path {
+    Path::new(if run_is_dir { "/run" } else { "/var/run" })
+}
+
+/// The runtime base directory of this machine: `/run` when it is a directory
+/// (a link to one counts), otherwise `/var/run`.
+pub fn run_base() -> PathBuf {
+    let run_is_dir = std::fs::metadata("/run").is_ok_and(|meta| meta.is_dir());
+    run_base_for(run_is_dir).to_path_buf()
+}
+
+/// The host directory of this machine: [`HOST_DIR_NAME`] under [`run_base`].
+pub fn host_dir_path() -> PathBuf {
+    run_base().join(HOST_DIR_NAME)
+}
+
+/// The old bare lock file of this machine: [`LEGACY_LOCK_NAME`] under
+/// [`run_base`].
+pub fn legacy_lock_path() -> PathBuf {
+    run_base().join(LEGACY_LOCK_NAME)
+}
+
+/// The old bare active mark of this machine: [`LEGACY_MARK_NAME`] under
+/// [`run_base`].
+pub fn legacy_mark_path() -> PathBuf {
+    run_base().join(LEGACY_MARK_NAME)
+}
 
 /// The reason this process cannot take the host lock; carried inside an
 /// [`io::Error`] so that callers tell it from a plain failure.
@@ -112,11 +145,12 @@ pub struct Legacy {
 }
 
 impl Legacy {
-    /// [`LEGACY_LOCK_PATH`] and [`LEGACY_MARK_PATH`].
+    /// [`legacy_lock_path`] and [`legacy_mark_path`].
     pub fn host() -> Self {
+        let base = run_base();
         Self {
-            lock: PathBuf::from(LEGACY_LOCK_PATH),
-            mark: PathBuf::from(LEGACY_MARK_PATH),
+            lock: base.join(LEGACY_LOCK_NAME),
+            mark: base.join(LEGACY_MARK_NAME),
         }
     }
 }
@@ -132,9 +166,9 @@ pub struct HostDir {
 }
 
 impl HostDir {
-    /// The host's directory [`HOST_DIR`], with the legacy files.
+    /// The host's directory [`host_dir_path`], with the legacy files.
     pub fn host() -> Self {
-        Self::at(HOST_DIR).with_legacy(Legacy::host())
+        Self::at(host_dir_path()).with_legacy(Legacy::host())
     }
 
     /// A directory at `path` without the legacy files; tests and tools.
@@ -182,6 +216,45 @@ impl HostDir {
                 .legacy
                 .as_ref()
                 .is_some_and(|legacy| std::fs::symlink_metadata(&legacy.mark).is_ok())
+    }
+}
+
+#[cfg(test)]
+mod run_base_tests {
+    use super::*;
+
+    #[test]
+    fn run_is_used_when_it_is_a_directory() {
+        assert_eq!(run_base_for(true), Path::new("/run"));
+        assert_eq!(
+            run_base_for(true).join(HOST_DIR_NAME),
+            Path::new("/run/anixops-mesh-host")
+        );
+        assert_eq!(
+            run_base_for(true).join(LEGACY_LOCK_NAME),
+            Path::new("/run/anixops-mesh-host.lock")
+        );
+        assert_eq!(
+            run_base_for(true).join(LEGACY_MARK_NAME),
+            Path::new("/run/anixops-mesh-bridge-active")
+        );
+    }
+
+    #[test]
+    fn var_run_is_used_when_run_is_not_a_directory() {
+        assert_eq!(run_base_for(false), Path::new("/var/run"));
+        assert_eq!(
+            run_base_for(false).join(HOST_DIR_NAME),
+            Path::new("/var/run/anixops-mesh-host")
+        );
+        assert_eq!(
+            run_base_for(false).join(LEGACY_LOCK_NAME),
+            Path::new("/var/run/anixops-mesh-host.lock")
+        );
+        assert_eq!(
+            run_base_for(false).join(LEGACY_MARK_NAME),
+            Path::new("/var/run/anixops-mesh-bridge-active")
+        );
     }
 }
 

@@ -18,7 +18,7 @@
 //!
 //! The mark is reached only through the checked host directory
 //! ([`HostDir`]). New versions write only the new mark; a legacy mark
-//! ([`crate::hostdir::LEGACY_MARK_PATH`], read through 0.4.x, removed in
+//! ([`crate::hostdir::legacy_mark_path`], read through 0.4.x, removed in
 //! 0.5.0) counts as a
 //! leftover: [`cleanup`] reads it with the new one and deletes it after a
 //! successful cleanup.
@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use outbound_mesh::IpNet;
 
 use crate::apply::{cleanup_marked, FlowLists, Host, IPV4_FORWARD};
-use crate::hostdir::{Access, HostDir, LEGACY_MARK_PATH, MARK_NAME};
+use crate::hostdir::{legacy_mark_path, Access, HostDir, MARK_NAME};
 
 /// Largest active mark read back: it holds the lists of tracked
 /// connections still to be deleted.
@@ -291,8 +291,9 @@ pub fn cleanup(host: &dyn Host, dir: &HostDir) -> io::Result<usize> {
         // first), so the old mark may go; if it cannot, it stays and holds
         // the same record.
         let message = format!(
-            "bridge tables were removed without reading their lists; tracked connections set up through them may remain until the mark {} (and {LEGACY_MARK_PATH}, if present) is removed by hand (docs/manual-intervention.md): {lost}",
-            dir.mark_path().display()
+            "bridge tables were removed without reading their lists; tracked connections set up through them may remain until the mark {} (and {}, if present) is removed by hand (docs/manual-intervention.md): {lost}",
+            dir.mark_path().display(),
+            legacy_mark_path().display()
         );
         let rest = MarkContent {
             lost: Some(lost.clone()),
@@ -317,9 +318,10 @@ pub fn cleanup(host: &dyn Host, dir: &HostDir) -> io::Result<usize> {
         return Err(io::Error::new(
             error.kind(),
             format!(
-                "bridge tables removed, but the old active mark {LEGACY_MARK_PATH} could not \
+                "bridge tables removed, but the old active mark {} could not \
                  be deleted; it is cleaned up again at the next start (a process that is not \
-                 root cannot delete a root-owned one: run `anixops-mesh restore-host` as root): {error}"
+                 root cannot delete a root-owned one: run `anixops-mesh restore-host` as root): {error}",
+                legacy_mark_path().display()
             ),
         ));
     }

@@ -21,7 +21,7 @@ use std::io;
 use std::sync::Arc;
 
 use mesh_bridge::apply::IPV4_FORWARD;
-use mesh_bridge::lock::ACTIVE_MARK_PATH;
+use mesh_bridge::lock::active_mark_path;
 use mesh_bridge::router::LOCK_HELD_ALERT;
 use mesh_bridge::{
     BridgeAlert, FlowLists, Forwarding, Host, HostDir, HostLock, Router, SystemHost,
@@ -107,7 +107,7 @@ impl LinuxRouter {
         }
         mesh_bridge::probe(host.as_ref()).map_err(|error| failed("nftables probe", error))?;
         mark_merge(host.as_ref(), &dir, subnets)
-            .map_err(|error| failed(ACTIVE_MARK_PATH, error))?;
+            .map_err(|error| failed(&active_mark_path().display().to_string(), error))?;
         // From here the mark is on the host, so `this` cleans up on every
         // way out, including a router that cannot be built.
         let mut this = Self {
