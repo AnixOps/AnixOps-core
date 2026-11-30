@@ -226,7 +226,7 @@ LinkCost：
 | `regions[]` | 每个已知区域一项：`region`、`prefixes`、`borders[]`（`id`、`reachable`、`expires_in_s`） |
 | `routes[]` | 每个其他区域的汇总网段一项：`prefix`、`region`、`egress`、`via`（经中转时为中转节点 ID，直达为 null）、`cost`、`since_s`（本路径选定至今的秒数） |
 | `withdrawn` | bool：本节点当前是否因与骨干全部失联而撤回了汇总网段（规格 §15.6 第 6 条） |
-| `counters` | 丢弃计数：`no_route`、`access`、`relay_unreachable`、`inconsistent`、`not_for_us`、`bad_message`、`unknown_type`、`link_send`，以及超出每秒 50 条而未列入 `events[]` 的事件数 `events_dropped` |
+| `counters` | 丢弃计数：`no_route`、`access`、`relay_unreachable`、`inconsistent`、`not_for_us`、`bad_message`、`unknown_type`、`link_send`，以及超出每秒 50 条而未列入 `events[]` 的事件数 `events_dropped`；`bad_message_reasons` 为 `bad_message` 的原因分解，对象键固定、始终全部给出（零值也给出，便于模式稳定），取值为 u64：`unknown_link`（无此链路）、`link_not_secure`（链路未就绪或无前向保密）、`decode`（解码失败）、`not_member`、`region_mismatch`、`prefix_conflict`、`unknown_neighbor`、`seq_duplicate`（后五项为拓扑拒收原因）；`bad_message` 恒等于各项之和，分解中不含报文内容与对端 ID |
 | `events[]` | 最近至多 64 条切换事件（C.2），旧的在前，每条另带 `seq`：从骨干启动时刻的 Unix 毫秒数起逐条加一，重启后仍递增，agent 按 `seq` 只上报新的 |
 | `alerts[]` | 当前未撤销的告警 `{ "code", "peer", "detail" }`，`code` 见 C.2；不适用时 `peer` 为 0、`detail` 为空串 |
 
