@@ -63,6 +63,32 @@ function run_dir_ok() {
 	return st?.type == 'directory' && st.uid == 0 && (st.mode & 18) == 0;
 }
 
+// Panel address as the program takes it (docs/deploy/mesh-device.md):
+// https://host[:port], no path, user part, query or fragment.
+function valid_control(value) {
+	return type(value) == 'string' && length(value) <= 256 &&
+		match(value, /^https:\/\/[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$/) != null;
+}
+
+// The program reports errors as one JSON line, the last line of standard
+// error. Only its category is passed on: `detail` may name local paths.
+function error_kind(output) {
+	const lines = filter(split(trim(output), '\n'), length);
+	if (!length(lines))
+		return null;
+	let parsed = null;
+	try {
+		parsed = json(lines[length(lines) - 1]);
+	}
+	catch (e) {
+		return null;
+	}
+	if (type(parsed) != 'object')
+		return null;
+	const kind = parsed.error;
+	return (type(kind) == 'string' && match(kind, /^[a-z0-9_]{1,64}$/)) ? kind : null;
+}
+
 // The background enrollment. Nothing here depends on rpcd's event loop: one
 // synchronous call starts a detached shell job, and the job's end is
 // noticed lazily by `status` and `enroll` (poll_enroll). The job lives in a
@@ -209,25 +235,6 @@ function poll_enroll() {
 	enroll_task = { state: 'done', result };
 }
 
-// The program reports errors as one JSON line, the last line of standard
-// error. Only its category is passed on: `detail` may name local paths.
-function error_kind(output) {
-	const lines = filter(split(trim(output), '\n'), length);
-	if (!length(lines))
-		return null;
-	let parsed = null;
-	try {
-		parsed = json(lines[length(lines) - 1]);
-	}
-	catch (e) {
-		return null;
-	}
-	if (type(parsed) != 'object')
-		return null;
-	const kind = parsed.error;
-	return (type(kind) == 'string' && match(kind, /^[a-z0-9_]{1,64}$/)) ? kind : null;
-}
-
 // The program's subcommands, read once per installed program (rpcd keeps
 // this script loaded): the status page polls every 5 seconds.
 let capability_cache = null;
@@ -271,13 +278,6 @@ function capabilities() {
 function enroll_options() {
 	capabilities();
 	return capability_cache?.enroll_options ?? [];
-}
-
-// Panel address as the program takes it (docs/deploy/mesh-device.md):
-// https://host[:port], no path, user part, query or fragment.
-function valid_control(value) {
-	return type(value) == 'string' && length(value) <= 256 &&
-		match(value, /^https:\/\/[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$/) != null;
 }
 
 // One-time enrollment credential (docs/deploy/mesh-device.md): `mse_`,
