@@ -36,6 +36,10 @@ pub struct MarkContent {
     /// IPv4 forwarding was off when the node recorded it, before it
     /// switched forwarding on; a cleanup writes 0 back.
     pub ipv4_forward_was_off: bool,
+    /// Tables were removed without their lists being read: tracked
+    /// connections set up through them may remain. The error text; the
+    /// mark is kept until an operator removes it.
+    pub lost: Option<String>,
 }
 
 /// The mark as it is written: empty, or this JSON. A mark without the flag
@@ -47,6 +51,8 @@ struct StoredMark {
     pending: Vec<StoredLists>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     ipv4_forward_was_off: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lost: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -109,6 +115,7 @@ pub fn read(mark: &Path) -> io::Result<MarkContent> {
     Ok(MarkContent {
         pending,
         ipv4_forward_was_off: stored.ipv4_forward_was_off,
+        lost: stored.lost,
     })
 }
 
@@ -127,6 +134,7 @@ pub fn write(mark: &Path, content: &MarkContent) -> io::Result<()> {
             })
             .collect(),
         ipv4_forward_was_off: content.ipv4_forward_was_off,
+        lost: content.lost.clone(),
     };
     let text = serde_json::to_vec(&stored).map_err(io::Error::other)?;
     let mut file = open_mark(
@@ -157,6 +165,10 @@ pub fn touch(mark: &Path) -> io::Result<()> {
 /// says it was off, then removes the mark. Returns how many tables went;
 /// printing it is the caller's job.
 ///
+/// When tables were removed without their lists being read (now or in an
+/// earlier run, recorded as `lost`), the mark stays and the error persists
+/// until an operator removes the mark by hand.
+///
 /// When something is left, the mark stays, with the connections still to be
 /// deleted written into it. An unreadable mark does not keep the tables:
 /// they go, and the mark stays with the error, since its connections and
@@ -177,6 +189,7 @@ pub fn cleanup(host: &dyn Host, mark: &Path) -> io::Result<usize> {
                 let rest = MarkContent {
                     pending: failure.pending,
                     ipv4_forward_was_off: content.ipv4_forward_was_off,
+                    lost: failure.lost.or(content.lost),
                 };
                 if let Err(error) = write(mark, &rest) {
                     return Err(io::Error::new(
@@ -202,6 +215,7 @@ pub fn cleanup(host: &dyn Host, mark: &Path) -> io::Result<usize> {
             let rest = MarkContent {
                 pending: Vec::new(),
                 ipv4_forward_was_off: true,
+                lost: content.lost.clone(),
             };
             return Err(match write(mark, &rest) {
                 Ok(()) => io::Error::new(
@@ -217,6 +231,24 @@ pub fn cleanup(host: &dyn Host, mark: &Path) -> io::Result<usize> {
                 ),
             });
         }
+    }
+    if let Some(lost) = &content.lost {
+        // What was pending is done and forwarding is back; only the unread
+        // tables remain, so the mark keeps just that.
+        let message = format!(
+            "bridge tables were removed without reading their lists; tracked connections set up through them may remain until the mark {} is removed by hand (docs/manual-intervention.md): {lost}",
+            mark.display()
+        );
+        let rest = MarkContent {
+            lost: Some(lost.clone()),
+            ..MarkContent::default()
+        };
+        return Err(match write(mark, &rest) {
+            Ok(()) => io::Error::other(message),
+            Err(error) => io::Error::other(format!(
+                "{message}; and the mark could not keep the rest: {error}"
+            )),
+        });
     }
     match std::fs::remove_file(mark) {
         Ok(()) => {}
@@ -262,6 +294,7 @@ mod tests {
             let content = MarkContent {
                 pending: vec![lists()],
                 ipv4_forward_was_off: flag,
+                lost: None,
             };
             write(&mark, &content).unwrap();
             assert_eq!(read(&mark).unwrap(), content);
@@ -326,6 +359,7 @@ mod tests {
             &MarkContent {
                 pending: Vec::new(),
                 ipv4_forward_was_off: true,
+                lost: None,
             },
         )
         .unwrap();
@@ -374,6 +408,7 @@ mod tests {
             &MarkContent {
                 pending: vec![lists()],
                 ipv4_forward_was_off: true,
+                lost: None,
             },
         )
         .unwrap();
@@ -395,6 +430,28 @@ mod tests {
         assert!(host.flows.lock().unwrap().is_empty());
         assert_eq!(host.v4(), "0");
         assert!(!mark.exists());
+        remove(&mark);
+    }
+
+    #[test]
+    fn lost_lists_keep_the_mark_and_round_trip() {
+        let mark = mark_path("lost");
+        let content = MarkContent {
+            pending: Vec::new(),
+            ipv4_forward_was_off: false,
+            lost: Some("list failed".into()),
+        };
+        write(&mark, &content).unwrap();
+        assert_eq!(read(&mark).unwrap(), content);
+        // Without `lost` the bytes carry no such field.
+        write(&mark, &MarkContent::default()).unwrap();
+        assert!(!std::fs::read_to_string(&mark).unwrap().contains("lost"));
+
+        write(&mark, &content).unwrap();
+        let host = FakeHost::with_forwarding("1", "0");
+        let error = cleanup(host.as_ref(), &mark).unwrap_err();
+        assert!(error.to_string().contains("removed by hand"), "{error}");
+        assert_eq!(read(&mark).unwrap(), content, "the mark keeps `lost`");
         remove(&mark);
     }
 

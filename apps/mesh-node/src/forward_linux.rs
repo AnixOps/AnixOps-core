@@ -204,6 +204,7 @@ fn mark_active(host: &dyn Host, mark: &Path, subnets: &[IpNet]) -> io::Result<()
             &MarkContent {
                 pending: Vec::new(),
                 ipv4_forward_was_off: true,
+                lost: None,
             },
         )
     } else {
