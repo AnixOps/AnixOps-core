@@ -60,10 +60,51 @@ pub struct Counters {
     pub relay_unreachable: u64,
     pub inconsistent: u64,
     pub not_for_us: u64,
+    /// Total of `bad_message_reasons`.
     pub bad_message: u64,
+    /// Why messages were refused; always serialised with every key.
+    pub bad_message_reasons: BadMessageReasons,
     pub unknown_type: u64,
     pub link_send: u64,
     pub events_dropped: u64,
+}
+
+/// Per-reason breakdown of `Counters::bad_message` (appendix C.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BadMessageReasons {
+    pub unknown_link: u64,
+    pub link_not_secure: u64,
+    pub decode: u64,
+    pub not_member: u64,
+    pub region_mismatch: u64,
+    pub prefix_conflict: u64,
+    pub unknown_neighbor: u64,
+    pub seq_duplicate: u64,
+}
+
+impl Counters {
+    fn bad(&mut self, reason: BadReason) {
+        self.bad_message += 1;
+        let r = &mut self.bad_message_reasons;
+        match reason {
+            BadReason::UnknownLink => r.unknown_link += 1,
+            BadReason::LinkNotSecure => r.link_not_secure += 1,
+            BadReason::Decode => r.decode += 1,
+            BadReason::Reject(Reject::NotMember) => r.not_member += 1,
+            BadReason::Reject(Reject::RegionMismatch) => r.region_mismatch += 1,
+            BadReason::Reject(Reject::PrefixConflict) => r.prefix_conflict += 1,
+            BadReason::Reject(Reject::UnknownNeighbor) => r.unknown_neighbor += 1,
+            BadReason::Reject(Reject::SeqDuplicate) => r.seq_duplicate += 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BadReason {
+    UnknownLink,
+    LinkNotSecure,
+    Decode,
+    Reject(Reject),
 }
 
 /// One current alert (appendix C.1, C.2).
@@ -383,17 +424,17 @@ impl Backbone {
     pub fn on_control(&mut self, peer: BackboneId, bytes: &[u8], now: Instant) {
         // Nothing is taken over a link without forward secrecy (A.6 item 1).
         let Some(tracker) = self.trackers.get(&peer) else {
-            self.counters.bad_message += 1;
+            self.counters.bad(BadReason::UnknownLink);
             return;
         };
         if !(tracker.report().up && tracker.report().forward_secrecy) {
-            self.counters.bad_message += 1;
+            self.counters.bad(BadReason::LinkNotSecure);
             return;
         }
         let message = match Message::decode(bytes) {
             Ok(message) => message,
             Err(_) => {
-                self.counters.bad_message += 1;
+                self.counters.bad(BadReason::Decode);
                 return;
             }
         };
@@ -454,7 +495,7 @@ impl Backbone {
     }
 
     fn rejected(&mut self, reason: Reject, peer: BackboneId, now: Instant) {
-        self.counters.bad_message += 1;
+        self.counters.bad(BadReason::Reject(reason));
         if reason == Reject::SeqDuplicate {
             self.last_seq_duplicate = Some((now, peer));
         }
@@ -1014,11 +1055,60 @@ mod tests {
         b.on_link_report(21, insecure, t0);
         b.on_control(21, &probe, t0);
         assert!(b.drain_outputs().is_empty());
-        assert_eq!(b.status(t0).counters.bad_message, 1);
+        let c = b.status(t0).counters;
+        assert_eq!(c.bad_message, 1);
+        assert_eq!(c.bad_message_reasons.link_not_secure, 1);
         assert!(b
             .alerts(t0)
             .iter()
             .any(|a| a.code == "backbone_link_insecure" && a.peer == 21));
+    }
+
+    #[test]
+    fn bad_messages_are_counted_by_reason_and_sum_to_the_total() {
+        let t0 = Instant::now();
+        let mut b = backbone(t0);
+        // unknown_link: no tracker for peer 99.
+        b.on_control(99, &[kind::LINK_PROBE], t0);
+        // decode: a truncated advert on a secure link.
+        b.on_control(21, &[kind::REGION_ADVERT], t0);
+        // not_member, region_mismatch, prefix_conflict, seq_duplicate.
+        b.on_control(21, &advert_bytes(98, "ap", 1, "10.30.0.0/16"), t0);
+        b.on_control(21, &advert_bytes(21, "cn", 1, "10.30.0.0/16"), t0);
+        b.on_control(21, &advert_bytes(21, "ap", 1, "10.20.5.0/24"), t0);
+        b.on_control(21, &advert_bytes(21, "ap", 5, "10.30.0.0/16"), t0);
+        b.on_control(21, &advert_bytes(21, "ap", 5, "10.31.0.0/16"), t0);
+        // unknown_neighbor.
+        let state = Message::LinkState(LinkState {
+            origin: 31,
+            seq: 1,
+            links: vec![super::super::msg::LinkCost {
+                neighbor: 77,
+                cost_milli: 1_000,
+                loss_ppm: None,
+            }],
+            lifetime_s: 60,
+        })
+        .encode();
+        b.on_control(31, &state, t0);
+        // link_not_secure.
+        b.on_link_report(22, LinkReport::default(), t0);
+        b.on_control(22, &[kind::LINK_PROBE], t0);
+        let c = b.status(t0).counters;
+        assert_eq!(
+            c.bad_message_reasons,
+            BadMessageReasons {
+                unknown_link: 1,
+                link_not_secure: 1,
+                decode: 1,
+                not_member: 1,
+                region_mismatch: 1,
+                prefix_conflict: 1,
+                unknown_neighbor: 1,
+                seq_duplicate: 1,
+            }
+        );
+        assert_eq!(c.bad_message, 8);
     }
 
     #[test]
