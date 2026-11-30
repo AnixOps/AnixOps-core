@@ -410,8 +410,16 @@ jobs:
           IMAGE: ${{ env[matrix.image] }}
           FORMAT: ${{ matrix.format }}
           ARCH: ${{ matrix.arch }}
+          EMULATE: ${{ matrix.emulate }}
         run: |
           set -euo pipefail
+          # User-mode emulation (qemu-user) cannot run the identity switch
+          # faithfully; the test asserts its refusal there and verifies the
+          # switch on the native jobs (container-test.sh).
+          emulated=0
+          if [ -n "${EMULATE}" ]; then
+            emulated=1
+          fi
           # The host network lets the container reach the panel at 127.0.0.1.
           # CAP_NET_ADMIN and the tun device: the program keeps exactly that
           # capability after it becomes the state directory's owner, and
@@ -425,6 +433,7 @@ jobs:
             -e PANEL_URL=https://127.0.0.1:8443 \
             -e PANEL_CA=/panel-ca.pem \
             -e PANEL_LOG=/panel/requests.log \
+            -e "EMULATED=${emulated}" \
             "${IMAGE}" /bin/sh /tests/container-test.sh /pkgs "${FORMAT}" "${ARCH}"
 
       - name: Test panel log
