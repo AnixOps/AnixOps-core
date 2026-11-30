@@ -2798,6 +2798,8 @@ mod tests {
         deleted: std::sync::atomic::AtomicBool,
         fail_conntrack: std::sync::atomic::AtomicBool,
         conntrack_reads: std::sync::atomic::AtomicUsize,
+        /// Listing the table fails.
+        fail_list: std::sync::atomic::AtomicBool,
     }
 
     #[cfg(target_os = "linux")]
@@ -2812,6 +2814,9 @@ mod tests {
                 });
             }
             if args == ["-j", "list", "table", "inet", "anixops_bridge_6130"] {
+                if self.fail_list.load(SeqCst) {
+                    return Err(io::Error::other("nft exited with 1: list failed"));
+                }
                 return Ok(r#"{"nftables": [{"set": {"name": "allow_v4", "elem": ["10.150.0.2"]}}, {"set": {"name": "routes_v4", "elem": ["100.64.0.5"]}}]}"#.to_owned());
             }
             if stdin.is_some_and(|script| script.contains("delete table inet anixops_bridge_6130"))
@@ -2890,6 +2895,74 @@ mod tests {
         assert!(!mark_of(&dir).exists());
         assert!(mesh.status().alerts.is_empty());
         drop(mesh);
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unread_table_lists_keep_the_mark_until_it_is_removed_by_hand() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = temp_dir("bridge-lists-lost");
+        remove_beside(&dir);
+        std::fs::write(mark_of(&dir), "").unwrap();
+        let host = Arc::new(LeftTableHost::default());
+        host.fail_list.store(true, SeqCst);
+        // a: the table goes, the mark stays with `lost`, the alert is up.
+        let mesh = open_left(&dir, &host);
+        assert!(host.deleted.load(SeqCst));
+        assert!(mark_of(&dir).exists());
+        let content = mesh_bridge::mark::read(&mark_of(&dir)).unwrap();
+        assert!(content.pending.is_empty());
+        let lost = content.lost;
+        assert!(lost.as_deref().is_some_and(|l| l.contains("list failed")));
+        let status = mesh.status();
+        assert_eq!(
+            status.alerts[0].code,
+            AlertCode::ExternalBridgeCleanupFailed
+        );
+        drop(mesh);
+
+        // b: no table is left, yet the cleanup still errs and keeps `lost`.
+        host.fail_list.store(false, SeqCst);
+        let mesh = open_left(&dir, &host);
+        assert!(mark_of(&dir).exists());
+        let again = mesh_bridge::mark::read(&mark_of(&dir)).unwrap();
+        assert!(again.pending.is_empty());
+        assert_eq!(again.lost, lost);
+        let status = mesh.status();
+        assert_eq!(
+            status.alerts[0].code,
+            AlertCode::ExternalBridgeCleanupFailed
+        );
+        assert!(status.alerts[0].detail.contains("removed by hand"));
+        drop(mesh);
+
+        // c: once the operator removes the mark, the cleanup succeeds.
+        std::fs::remove_file(mark_of(&dir)).unwrap();
+        let mesh = open_left(&dir, &host);
+        assert!(!mark_of(&dir).exists());
+        assert!(mesh.status().alerts.is_empty());
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mark_from_an_older_version_without_lost_still_parses() {
+        let dir = temp_dir("bridge-mark-older");
+        remove_beside(&dir);
+        std::fs::write(
+            mark_of(&dir),
+            r#"{"pending":[{"sources":["10.150.0.2/32"],"destinations":["100.64.0.5/32"]}]}"#,
+        )
+        .unwrap();
+        let content = mesh_bridge::mark::read(&mark_of(&dir)).unwrap();
+        assert_eq!(content.pending.len(), 1);
+        assert_eq!(content.lost, None);
+        mesh_bridge::mark::write(&mark_of(&dir), &content).unwrap();
+        assert!(!std::fs::read_to_string(mark_of(&dir))
+            .unwrap()
+            .contains("lost"));
         remove_beside(&dir);
     }
 

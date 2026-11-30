@@ -835,7 +835,13 @@ mod tests {
                 "withdrawn": true,
                 "counters": {
                     "no_route": 0, "access": 0, "relay_unreachable": 0, "inconsistent": 0,
-                    "not_for_us": 0, "bad_message": 0, "unknown_type": 0, "link_send": 0,
+                    "not_for_us": 0, "bad_message": 0,
+                    "bad_message_reasons": {
+                        "unknown_link": 0, "link_not_secure": 0, "decode": 0, "not_member": 0,
+                        "region_mismatch": 0, "prefix_conflict": 0, "unknown_neighbor": 0,
+                        "seq_duplicate": 0
+                    },
+                    "unknown_type": 0, "link_send": 0,
                     "events_dropped": 0
                 },
                 "alerts": [],

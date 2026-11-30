@@ -1,0 +1,1 @@
+- 组网：骨干状态 `counters` 新增 `bad_message_reasons`，按 `unknown_link`、`link_not_secure`、`decode`、`not_member`、`region_mismatch`、`prefix_conflict`、`unknown_neighbor`、`seq_duplicate` 给出 `bad_message` 的原因分解（键固定、始终全部给出），`bad_message` 保持为各项之和。

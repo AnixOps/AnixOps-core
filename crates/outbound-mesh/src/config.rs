@@ -216,6 +216,20 @@ pub enum GatewayRole {
     Backup,
 }
 
+/// Format characters that draw nothing: a name made only of them (and
+/// whitespace) looks blank in a UI.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+    )
+}
+
 /// Whether `id` is an instance ID as the management API gives it:
 /// `^[0-9A-Za-z][0-9A-Za-z-]{0,63}$`.
 pub fn valid_instance_id(id: &str) -> bool {
@@ -1235,7 +1249,7 @@ fn external_routes(
                 return Err("mesh external_routes name is not 1 to 64 characters");
             }
             // Bidi controls can reorder the text around a label in a UI.
-            if name.trim().is_empty()
+            if name.chars().all(|c| c.is_whitespace() || invisible(c))
                 || name.chars().any(|c| {
                     c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
                 })
@@ -2270,13 +2284,25 @@ mod tests {
                 .bridge,
             longest
         );
-        for name in ["   ", "\n", "a\u{0}b", "\u{202E}abc", "x\u{2066}y"] {
+        for name in [
+            "   ",
+            "\n",
+            "a\u{0}b",
+            "\u{202E}abc",
+            "x\u{2066}y",
+            "\u{200E}",
+            "\u{200F}\u{061C}",
+            "\u{200B} \u{FEFF}",
+            "\u{00AD}",
+        ] {
             assert_eq!(
                 validate(named(name)).err(),
                 Some("mesh external_routes name is blank or has control characters"),
                 "{name:?}"
             );
         }
+        // A joiner inside visible text is fine.
+        assert!(validate(named("a\u{200D}b")).is_ok());
         for name in [String::new(), "名".repeat(65)] {
             assert_eq!(
                 validate(named(&name)).err(),
