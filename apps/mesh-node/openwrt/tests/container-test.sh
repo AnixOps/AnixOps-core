@@ -896,7 +896,7 @@ poll_enroll() {
 	while :; do
 		ubus call luci.anixops-mesh status '{}' > /tmp/enroll-status.json || fail "status while enrolling failed"
 		state="$(json /tmp/enroll-status.json '@.enroll_task.state')"
-		if [ "${state}" = done ]; then
+		if [ "${state}" = "done" ]; then
 			json /tmp/enroll-status.json '@.enroll_task.result' > /tmp/reply.json
 			return 0
 		fi
