@@ -875,7 +875,7 @@ step "rpcd backend"
 # for the record; the behaviour itself is asserted below).
 for lib in /usr/lib/rpcd/ucode.so /usr/lib/ucode/uloop.so; do
 	if [ -f "${lib}" ]; then
-		echo "${lib}: $(tr -c 'a-z' '\n' < "${lib}" | grep -E '^(defer|reply|process|timer)$' | sort | uniq -c | tr '\n' ' ')"
+		echo "${lib}: $(tr -c '[:lower:]' '\n' < "${lib}" | grep -E '^(defer|reply|process|timer)$' | sort | uniq -c | tr '\n' ' ')"
 	else
 		echo "${lib}: missing"
 	fi
