@@ -1556,7 +1556,15 @@ gone() {
 	[ ! -d "/proc/$1" ]
 }
 no_leftovers() {
-	ls /var/run/anixops-mesh/call.* > /dev/null 2>&1 && fail "output files left behind: $(ls /var/run/anixops-mesh)"
+	if ls /var/run/anixops-mesh/call.* > /dev/null 2>&1; then
+		for left in /var/run/anixops-mesh/call.*; do
+			echo "--- ${left}:"
+			head -c 400 "${left}"
+			echo
+		done
+		ps w 2> /dev/null || ps
+		fail "output files left behind: $(ls /var/run/anixops-mesh)"
+	fi
 	ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 && fail "credential files left behind"
 	return 0
 }
