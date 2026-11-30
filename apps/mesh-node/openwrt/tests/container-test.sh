@@ -353,6 +353,12 @@ case "$1" in
 				echo "$$" > /tmp/stub/slowpid
 				exec sleep 300
 				;;
+			slow70)
+				# Longer than the limit of the other panel calls (50 s), then
+				# succeeds.
+				echo "$$" > /tmp/stub/slowpid
+				exec sleep 70
+				;;
 		esac
 		;;
 	subnet-request)
@@ -883,6 +889,34 @@ call() { # METHOD [JSON]
 	cat /tmp/reply.json
 }
 
+# poll_enroll SECONDS: polls `status` every 2 s until enroll_task is done
+# (the result object goes to /tmp/reply.json); fails after SECONDS.
+poll_enroll() {
+	deadline=$(($(date +%s) + $1))
+	while :; do
+		ubus call luci.anixops-mesh status '{}' > /tmp/enroll-status.json || fail "status while enrolling failed"
+		state="$(json /tmp/enroll-status.json '@.enroll_task.state')"
+		if [ "${state}" = done ]; then
+			json /tmp/enroll-status.json '@.enroll_task.result' > /tmp/reply.json
+			return 0
+		fi
+		[ "${state}" = running ] || fail "enroll_task must be running or done while polling (is '${state}')"
+		[ "$(date +%s)" -lt "${deadline}" ] || fail "the enrollment did not finish within $1 s"
+		sleep 2
+	done
+}
+
+# enroll_and_wait JSON: calls enroll. A refusal (validation, busy) answers
+# at once and stays in /tmp/reply.json; otherwise the reply is started, and
+# the final result (enroll_task.result) replaces it in /tmp/reply.json.
+enroll_and_wait() {
+	ubus call luci.anixops-mesh enroll "$1" > /tmp/reply.json || fail "ubus call enroll failed"
+	cat /tmp/reply.json
+	[ "$(json /tmp/reply.json '@.result')" = started ] || return 0
+	poll_enroll 240
+	cat /tmp/reply.json
+}
+
 # The installed build: device subcommands provided, the service not
 # started (no status socket).
 call status
@@ -893,20 +927,20 @@ call status
 call lan_networks
 json /tmp/reply.json '@.networks' > /dev/null || fail "lan_networks must return a list"
 
-call enroll '{"control":"http://panel.example.com","token":"mse_abc"}'
+enroll_and_wait '{"control":"http://panel.example.com","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = invalid_control ] || fail "http panel address must be refused"
-call enroll '{"control":"https://panel.example.com/x?y","token":"mse_abc"}'
+enroll_and_wait '{"control":"https://panel.example.com/x?y","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = invalid_control ] || fail "query in panel address must be refused"
-call enroll '{"control":"https://panel.example.com/base","token":"mse_abc"}'
+enroll_and_wait '{"control":"https://panel.example.com/base","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = invalid_control ] || fail "path in panel address must be refused (the program takes none)"
-call enroll "{\"control\":\"https://panel.example.com'\",\"token\":\"mse_abc\"}"
+enroll_and_wait "{\"control\":\"https://panel.example.com'\",\"token\":\"mse_abc\"}"
 [ "$(json /tmp/reply.json '@.result')" = invalid_control ] || fail "quote in panel address must be refused"
-call enroll '{"control":"https://panel.example.com","token":"abc"}'
+enroll_and_wait '{"control":"https://panel.example.com","token":"abc"}'
 [ "$(json /tmp/reply.json '@.result')" = invalid_token ] || fail "credential without prefix must be refused"
-call enroll '{"control":"https://panel.example.com","token":"mse_a b"}'
+enroll_and_wait '{"control":"https://panel.example.com","token":"mse_a b"}'
 [ "$(json /tmp/reply.json '@.result')" = invalid_token ] || fail "credential with space must be refused"
 # A panel that refuses the connection: the real build exits 9.
-call enroll '{"control":"https://127.0.0.1:1","token":"mse_abc"}'
+enroll_and_wait '{"control":"https://127.0.0.1:1","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = unreachable ] || fail "real build: closed port is unreachable"
 [ -f /etc/anixops-mesh/device.json ] || fail "real build: device.json kept for a retry"
 rm -f /etc/anixops-mesh/device.json
@@ -1184,7 +1218,7 @@ echo ok > /tmp/stub/mode
 uci set anixops-mesh.main.enabled=0
 uci set anixops-mesh.main.control=''
 uci commit anixops-mesh
-call enroll '{"control":"https://panel.example.com:8443","token":"  mse_secret-1  "}'
+enroll_and_wait '{"control":"https://panel.example.com:8443","token":"  mse_secret-1  "}'
 [ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll"
 [ "$(cat /tmp/stub/token-copy)" = mse_secret-1 ] || fail "credential written to the file, trimmed"
 [ "$(cat /tmp/stub/token-mode)" = -rw------- ] || fail "credential file must be 0600"
@@ -1201,10 +1235,10 @@ grep -q -- "--control https://panel.example.com:8443 --token-file /tmp/anixops-m
 [ "$(uci -q get anixops-mesh.main.control)" = https://panel.example.com:8443 ] || fail "panel address saved"
 [ "$(uci -q get anixops-mesh.main.enabled)" = 1 ] || fail "service enabled after enrollment"
 echo rejected > /tmp/stub/mode
-call enroll '{"control":"https://panel.example.com","token":"mse_abc"}'
+enroll_and_wait '{"control":"https://panel.example.com","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = rejected ] || fail "exit 8 means rejected"
 echo unreachable > /tmp/stub/mode
-call enroll '{"control":"https://panel.example.com","token":"mse_abc"}'
+enroll_and_wait '{"control":"https://panel.example.com","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = unreachable ] || fail "exit 9 means unreachable"
 ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 && fail "credential files left behind"
 
@@ -1223,15 +1257,15 @@ if grep -q '^enroll' /tmp/stub/calls; then
 	fail "refused regions value must not run the program"
 fi
 [ "$(cat /tmp/stub/token-path)" = "${enroll_before}" ] || fail "refused regions value must not write a credential file"
-call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":true}'
+enroll_and_wait '{"control":"https://panel.example.com","token":"mse_abc","regions":true}'
 [ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll with regions"
 grep '^enroll' /tmp/stub/calls | grep -q -- ' --regions' || fail "enroll with regions must pass --regions"
 : > /tmp/stub/calls
-call enroll '{"control":"https://panel.example.com","token":"mse_abc"}'
+enroll_and_wait '{"control":"https://panel.example.com","token":"mse_abc"}'
 [ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll without regions"
 grep '^enroll' /tmp/stub/calls | grep -q -- '--regions' && fail "enroll without regions must not pass --regions"
 : > /tmp/stub/calls
-call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":false}'
+enroll_and_wait '{"control":"https://panel.example.com","token":"mse_abc","regions":false}'
 grep '^enroll' /tmp/stub/calls | grep -q -- '--regions' && fail "regions false must not pass --regions"
 # The state shows the setting but never the rest of device.json.
 mkdir -p /etc/anixops-mesh
@@ -1271,7 +1305,7 @@ sed -i 's/,"enroll_options":\[[^]]*\]//' /usr/bin/anixops-mesh
 call status
 [ "$(json /tmp/reply.json '@.supported.regions')" = false ] || fail "no enroll_options means no regions"
 : > /tmp/stub/calls
-call enroll '{"control":"https://panel.example.com","token":"mse_abc","regions":true}'
+enroll_and_wait '{"control":"https://panel.example.com","token":"mse_abc","regions":true}'
 [ "$(json /tmp/reply.json '@.result')" = unsupported ] || fail "regions without program support"
 if grep -q '^enroll' /tmp/stub/calls; then
 	fail "unsupported regions must not run the program"
@@ -1517,37 +1551,66 @@ no_leftovers() {
 }
 enroll_args='{"control":"https://panel.example.com","token":"mse_slow"}'
 
+# (a) An enrollment longer than 50 s (the limit of the other panel calls)
+# but within the program's own worst case is not killed: enroll returns
+# started at once, status reports the task, and the run ends with ok.
 rm -f /tmp/stub/slowpid
-echo slow > /tmp/stub/mode
+echo slow70 > /tmp/stub/mode
 start="$(date +%s)"
-ubus -t 180 call luci.anixops-mesh enroll "${enroll_args}" > /tmp/slow-enroll.json 2>&1 &
-slow_job=$!
+timed_ok "${quick}" ubus call luci.anixops-mesh enroll "${enroll_args}"
+cp /tmp/quick.out /tmp/reply.json
+[ "$(json /tmp/reply.json '@.result')" = started ] || fail "enroll must return started at once: $(cat /tmp/reply.json)"
 wait_slow
 echo ok > /tmp/stub/mode
 slow_pid="$(cat /tmp/stub/slowpid)"
-# (a) other calls are answered at once, the enrollment's included.
+# (b) other calls are answered at once, the enrollment's included.
 timed_ok "${quick}" ubus call luci.anixops-mesh status '{}'
 [ "$(json /tmp/quick.out '@.enrolled')" != "" ] || fail "status during a slow enroll must answer"
+[ "$(json /tmp/quick.out '@.enroll_task.state')" = running ] || fail "status must report the running enrollment: $(cat /tmp/quick.out)"
 timed_ok "${quick}" ubus call luci.anixops-mesh lan_networks '{}'
 timed_ok "${quick}" ubus call session list '{}'
-# (c) a second enrollment is refused while one runs.
+# A second enrollment is refused while one runs.
 t0="$(date +%s)"
 ubus call luci.anixops-mesh enroll "${enroll_args}" > /tmp/reply.json || fail "second enroll call failed"
 [ "$(json /tmp/reply.json '@.result')" = busy ] || fail "a second concurrent enroll must be busy: $(cat /tmp/reply.json)"
 [ "$(($(date +%s) - t0))" -le "${quick}" ] || fail "busy must be answered at once"
 [ "$(grep -c '^enroll' /tmp/stub/calls)" -ge 1 ] || fail "the first enroll must have run"
 [ -d "/proc/${slow_pid}" ] || fail "the slow program must still be running while the others are answered"
-# (b) the limit: the program is killed, nothing is left behind.
-wait "${slow_job}" || fail "the slow enroll call failed: $(cat /tmp/slow-enroll.json)"
+poll_enroll 240
 elapsed="$(($(date +%s) - start))"
-[ "$(json /tmp/slow-enroll.json '@.result')" = timeout ] || fail "a run over the limit must be a timeout: $(cat /tmp/slow-enroll.json)"
-[ "${elapsed}" -ge 45 ] || fail "the limit of 50 s must be waited for (took ${elapsed} s)"
-gone "${slow_pid}" || fail "the program must be killed and reaped after the timeout"
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "a run of 70 s must complete, not be killed: $(cat /tmp/reply.json)"
+[ "${elapsed}" -ge 65 ] || fail "the stand-in runs 70 s (took ${elapsed} s)"
+gone "${slow_pid}" || fail "the slow program must have ended"
 no_leftovers
 # The guard is released: the next enrollment runs.
-call enroll "${enroll_args}"
-[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll after a timeout"
+enroll_and_wait "${enroll_args}"
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll after a long run"
 no_leftovers
+
+# (c) The limit of an enrollment is 180 s, the program's worst case plus a
+# margin: a hanging one is killed then, its result is a timeout, nothing is
+# left behind. It takes three minutes, so native jobs only.
+if [ "${native}" = 1 ]; then
+	rm -f /tmp/stub/slowpid
+	echo slow > /tmp/stub/mode
+	start="$(date +%s)"
+	timed_ok "${quick}" ubus call luci.anixops-mesh enroll "${enroll_args}"
+	cp /tmp/quick.out /tmp/reply.json
+	[ "$(json /tmp/reply.json '@.result')" = started ] || fail "enroll must return started at once: $(cat /tmp/reply.json)"
+	wait_slow
+	echo ok > /tmp/stub/mode
+	slow_pid="$(cat /tmp/stub/slowpid)"
+	ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 || fail "the credential file must exist while the program runs"
+	poll_enroll 240
+	elapsed="$(($(date +%s) - start))"
+	[ "$(json /tmp/reply.json '@.result')" = timeout ] || fail "a run over the limit must be a timeout: $(cat /tmp/reply.json)"
+	[ "${elapsed}" -ge 175 ] || fail "the limit of 180 s must be waited for (took ${elapsed} s)"
+	gone "${slow_pid}" || fail "the program must be killed and reaped after the timeout"
+	no_leftovers
+	enroll_and_wait "${enroll_args}"
+	[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll after a timeout"
+	no_leftovers
+fi
 
 # A hanging device-status ends the status call with a timeout of its own.
 rm -f /tmp/stub/slowpid
@@ -1590,7 +1653,7 @@ chmod 0755 /usr/bin/anixops-mesh
 cp "${PANEL_CA}" /tmp/panel-ca.pem
 chmod 0644 /tmp/panel-ca.pem
 rm -rf /etc/anixops-mesh
-call enroll "{\"control\":\"${PANEL_URL}\",\"token\":\"mse_real-test\",\"regions\":true}"
+enroll_and_wait "{\"control\":\"${PANEL_URL}\",\"token\":\"mse_real-test\",\"regions\":true}"
 [ "$(json /tmp/reply.json '@.result')" = ok ] || fail "LuCI enrollment with the real program: $(cat /tmp/reply.json)"
 [ "$(owner /etc/anixops-mesh)" = "${svc_owner}" ] || fail "the state directory rpcd makes must belong to the service user (is $(owner /etc/anixops-mesh))"
 case "$(ls -ld /etc/anixops-mesh)" in

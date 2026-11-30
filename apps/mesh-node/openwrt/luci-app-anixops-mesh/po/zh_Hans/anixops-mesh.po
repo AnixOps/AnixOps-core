@@ -55,6 +55,9 @@ msgstr "接入"
 msgid "Enroll again"
 msgstr "重新接入"
 
+msgid "Enrolling…"
+msgstr "正在接入…"
+
 msgid "Enroll device"
 msgstr "接入设备"
 
@@ -372,3 +375,6 @@ msgstr "撤回申请"
 
 msgid "Yes"
 msgstr "是"
+
+msgid "This may take a few minutes. Keep this page open."
+msgstr "此过程可能需要几分钟，请保持本页面打开。"

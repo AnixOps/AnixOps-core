@@ -35,12 +35,26 @@ const MAX_SUBNETS = 16;
 const MAX_REASON_CHARS = 500;
 // Seconds a program run may take before it is killed: the local ones
 // (capabilities, device-config, device-status, the init script), and the
-// ones that go to the panel (enroll, subnet-request, region-request). The
-// latter stays under the 60 seconds uhttpd's ubus gateway waits by default.
+// ones that go to the panel (subnet-request, region-request: one request of
+// at most 30 s, apps/mesh-node/src/https.rs REQUEST_TIMEOUT). The latter
+// stays under the 60 seconds uhttpd's ubus gateway waits by default.
 const LIMIT_LOCAL = 20;
 const LIMIT_PANEL = 50;
+// `enroll` runs in the background (its request returns at once) and is
+// killed only after the program's own worst case: a kill after the panel
+// has consumed the one-time credential but before the state is written
+// would leave no identity. `enroll --regions` takes at most the directory
+// GET (REQUEST_TIMEOUT 30 s, connect included) + the measurement
+// (MEASURE_LIMIT 60 s, apps/mesh-node/src/device_run.rs) + the enroll POST
+// (30 s) = 120 s; 180 s leaves a margin of 60 s.
+const LIMIT_ENROLL = 180;
+// The whole background task (capabilities, enroll, init enable, restart)
+// is ended with an error if it is still not done (a step failed in an
+// unexpected way): longer than the sum of the limits of its steps.
+const LIMIT_ENROLL_TASK = LIMIT_LOCAL + LIMIT_ENROLL + 2 * LIMIT_LOCAL + 20;
 // A request not answered by now (a step failed unexpectedly) is answered
-// with an error; longer than the longest chain of runs below.
+// with an error; longer than the longest chain of runs below (the
+// enrollment is not one of them: it runs in the background).
 const LIMIT_REQUEST = 180;
 // Output kept from one run, in bytes.
 const MAX_OUTPUT = 1048576;
@@ -479,8 +493,77 @@ function region_request_result(args, done) {
 	});
 }
 
-// Set while an enrollment runs.
+// Set while an enrollment runs. `status` reports the task: null, or
+// { state: 'running' }, or { state: 'done', result } with the result the
+// enrollment ended with. Kept in memory while rpcd keeps this script loaded.
 let enrolling = false;
+let enroll_task = null;
+
+// The enrollment itself: DONE gets its result once, whatever the outcome.
+// The credential file is removed in every one.
+function run_enroll(control, token, regions, done) {
+	ensure_capabilities(() => {
+		if (index(capabilities(), 'enroll') < 0) {
+			done({ result: 'unsupported' });
+			return;
+		}
+		if (regions === true && index(enroll_options(), 'regions') < 0) {
+			done({ result: 'unsupported' });
+			return;
+		}
+
+		// The credential goes to a 0600 file in /tmp (memory, never the
+		// flash) and is removed right after; it never appears in a
+		// command line.
+		const made = run('umask 077 && mktemp /tmp/anixops-mesh-enroll.XXXXXX');
+		const path = trim(made.output);
+		if (made.code != 0 || !match(path, /^\/tmp\/anixops-mesh-enroll\.[A-Za-z0-9]{6}$/)) {
+			done({ result: 'error' });
+			return;
+		}
+		if (!writefile(path, token + '\n')) {
+			unlink(path);
+			done({ result: 'error' });
+			return;
+		}
+		// A new state directory is made 0700 and belongs to the service
+		// user, which the program then becomes (an existing one is left
+		// as it is; the init script hands it over at the next start).
+		run(`umask 077 && if ! [ -e ${quote(STATE_DIR)} ] && ! [ -L ${quote(STATE_DIR)} ]; then mkdir ${quote(STATE_DIR)} && chown ${SERVICE_USER}:"$(id -gn ${SERVICE_USER})" ${quote(STATE_DIR)}; fi`);
+		const argv = [ PROGRAM, 'enroll', '--control', control, '--token-file', path, '--state-dir', STATE_DIR ];
+		if (regions === true)
+			push(argv, '--regions');
+		run_async(argv, LIMIT_ENROLL, (out) => {
+			unlink(path);
+
+			if (out.timeout) {
+				done({ result: 'timeout' });
+				return;
+			}
+			if (out.code == 8) {
+				done({ result: 'rejected' });
+				return;
+			}
+			if (out.code == 9) {
+				done({ result: 'unreachable' });
+				return;
+			}
+			if (out.code != 0) {
+				done({ result: 'error', error: error_kind(out.output) });
+				return;
+			}
+
+			const uci = cursor();
+			uci.load('anixops-mesh');
+			uci.set('anixops-mesh', 'main', 'control', control);
+			uci.set('anixops-mesh', 'main', 'enabled', '1');
+			uci.commit('anixops-mesh');
+			run_async([ INIT, 'enable' ], LIMIT_LOCAL, () => {
+				run_async([ INIT, 'restart' ], LIMIT_LOCAL, () => done({ result: 'ok' }));
+			});
+		});
+	});
+}
 
 const methods = {
 	status: {
@@ -503,6 +586,9 @@ const methods = {
 							// mesh forwarding and listening ports are closed.
 							firewall_failed: stat('/var/run/anixops-mesh/firewall-failed') != null,
 							requested: conf.advertise,
+							// The background enrollment: null, running, or done with
+							// its result.
+							enroll_task,
 							supported: {
 								device: index(commands, 'device') >= 0,
 								enroll: index(commands, 'enroll') >= 0,
@@ -572,7 +658,10 @@ const methods = {
 		}
 	},
 
-	// One enrollment at a time: the program writes the state directory.
+	// One enrollment at a time: the program writes the state directory. It
+	// runs in the background: the request returns { result: 'started' } at
+	// once and `status` reports `enroll_task`, so that no HTTP request has to
+	// wait for the panel.
 	enroll: {
 		args: { control: 'control', token: 'token', regions: false },
 		call: function(req) {
@@ -588,71 +677,29 @@ const methods = {
 			if (enrolling)
 				return { result: 'busy' };
 			enrolling = true;
-			return deferred(req, (done) => {
-				ensure_capabilities(() => {
-					if (index(capabilities(), 'enroll') < 0) {
-						done({ result: 'unsupported' });
-						return;
-					}
-					if (regions === true && index(enroll_options(), 'regions') < 0) {
-						done({ result: 'unsupported' });
-						return;
-					}
-
-					// The credential goes to a 0600 file in /tmp (memory, never the
-					// flash) and is removed right after; it never appears in a
-					// command line.
-					const made = run('umask 077 && mktemp /tmp/anixops-mesh-enroll.XXXXXX');
-					const path = trim(made.output);
-					if (made.code != 0 || !match(path, /^\/tmp\/anixops-mesh-enroll\.[A-Za-z0-9]{6}$/)) {
-						done({ result: 'error' });
-						return;
-					}
-					if (!writefile(path, token + '\n')) {
-						unlink(path);
-						done({ result: 'error' });
-						return;
-					}
-					// A new state directory is made 0700 and belongs to the service
-					// user, which the program then becomes (an existing one is left
-					// as it is; the init script hands it over at the next start).
-					run(`umask 077 && if ! [ -e ${quote(STATE_DIR)} ] && ! [ -L ${quote(STATE_DIR)} ]; then mkdir ${quote(STATE_DIR)} && chown ${SERVICE_USER}:"$(id -gn ${SERVICE_USER})" ${quote(STATE_DIR)}; fi`);
-					const argv = [ PROGRAM, 'enroll', '--control', control, '--token-file', path, '--state-dir', STATE_DIR ];
-					if (regions === true)
-						push(argv, '--regions');
-					run_async(argv, LIMIT_PANEL, (out) => {
-						unlink(path);
-
-						if (out.timeout) {
-							done({ result: 'timeout' });
-							return;
-						}
-						if (out.code == 8) {
-							done({ result: 'rejected' });
-							return;
-						}
-						if (out.code == 9) {
-							done({ result: 'unreachable' });
-							return;
-						}
-						if (out.code != 0) {
-							done({ result: 'error', error: error_kind(out.output) });
-							return;
-						}
-
-						const uci = cursor();
-						uci.load('anixops-mesh');
-						uci.set('anixops-mesh', 'main', 'control', control);
-						uci.set('anixops-mesh', 'main', 'enabled', '1');
-						uci.commit('anixops-mesh');
-						run_async([ INIT, 'enable' ], LIMIT_LOCAL, () => {
-							run_async([ INIT, 'restart' ], LIMIT_LOCAL, () => done({ result: 'ok' }));
-						});
-					});
-				});
-			}, () => {
+			enroll_task = { state: 'running' };
+			let finished = false;
+			let timer = null;
+			const finish = (value) => {
+				if (finished)
+					return;
+				finished = true;
+				timer?.cancel();
+				enroll_task = { state: 'done', result: value };
 				enrolling = false;
-			});
+			};
+			try {
+				run_enroll(control, token, regions, finish);
+			}
+			catch (e) {
+				finish({ result: 'error' });
+			}
+			// Done already (unsupported, or the synchronous fallback): the
+			// result is returned as before.
+			if (finished)
+				return enroll_task.result;
+			timer = uloop.timer(LIMIT_ENROLL_TASK * 1000, () => finish({ result: 'error' }));
+			return { result: 'started' };
 		}
 	},
 
