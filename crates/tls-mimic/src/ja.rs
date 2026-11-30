@@ -811,7 +811,7 @@ mod tests {
         assert!(!is_x25519_public_key(&[9u8; 31]));
         // Public keys a key pair generator made.
         for _ in 0..32 {
-            let secret = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+            let secret = crate::crypto::random_x25519_secret().unwrap();
             let public = x25519_dalek::PublicKey::from(&secret).to_bytes();
             assert!(is_x25519_public_key(&public));
         }

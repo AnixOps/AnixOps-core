@@ -13,9 +13,11 @@ use std::io;
 use ring::hmac;
 use ring::signature::Ed25519KeyPair;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::PublicKey;
 
-use crate::crypto::{fill_random, invalid_data, CipherSuite, RecordCipher, MAX_PLAINTEXT};
+use crate::crypto::{
+    fill_random, invalid_data, random_x25519_secret, CipherSuite, RecordCipher, MAX_PLAINTEXT,
+};
 use crate::fingerprint::{put_u16, put_u24, GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::handshake::{
     alert_from_payload, binder_finished_key, read_record, HandshakeBuffer, Reader,
@@ -367,7 +369,7 @@ fn x25519_exchange(hello: &ClientHelloInfo) -> io::Result<KeyExchange> {
     let peer = hello
         .x25519_share
         .ok_or_else(|| invalid_data("client sent no X25519 key share"))?;
-    let secret = StaticSecret::random_from_rng(rand_core::OsRng);
+    let secret = random_x25519_secret()?;
     let shared = secret.diffie_hellman(&PublicKey::from(peer)).to_bytes();
     if shared.iter().all(|byte| *byte == 0) {
         return Err(invalid_data(
@@ -667,7 +669,7 @@ mod tests {
         let peer: [u8; 32] = hybrid[MLKEM768_ENCAPSULATION_LEN..]
             .try_into()
             .map_err(|_| invalid_data("invalid X25519 key share"))?;
-        let secret = StaticSecret::random_from_rng(rng);
+        let secret = random_x25519_secret()?;
         let x25519_shared = secret.diffie_hellman(&PublicKey::from(peer)).to_bytes();
         let mut share = ciphertext.as_slice().to_vec();
         share.extend_from_slice(&PublicKey::from(&secret).to_bytes());
