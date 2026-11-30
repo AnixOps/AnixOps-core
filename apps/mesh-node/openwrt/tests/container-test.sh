@@ -1356,7 +1356,7 @@ as_service /etc/anixops-mesh/device.json
 : > /tmp/stub/calls
 rm -f /tmp/pwned /tmp/pwned2
 for bad in '"EU"' '"e"' '"1eu"' '"eu-"' '"abcdefghijklmnopq"' '"eu;touch /tmp/pwned"' \
-	'"eu touch /tmp/pwned"' '"$(touch /tmp/pwned)"' '"eu'"' '""' '5' 'null'; do
+	'"eu touch /tmp/pwned"' '"$(touch /tmp/pwned)"' "\"eu'\"" '""' '5' 'null'; do
 	call request_region "{\"region\":${bad}}"
 	[ "$(json /tmp/reply.json '@.result')" = invalid_region ] || fail "must refuse region ${bad}"
 done
@@ -1390,7 +1390,8 @@ call request_region '{"region":"eu"}'
 grep -qx -- "region-request --state-dir /etc/anixops-mesh --region eu" /tmp/stub/calls ||
 	fail "region-request arguments: $(cat /tmp/stub/calls)"
 : > /tmp/stub/calls
-call request_region '{"region":"us-west","reason":"a; touch /tmp/pwned2 #' $(touch /tmp/pwned2)"}'
+reason="a; touch /tmp/pwned2 #' \$(touch /tmp/pwned2)"
+call request_region "{\"region\":\"us-west\",\"reason\":\"${reason}\"}"
 [ "$(json /tmp/reply.json '@.result')" = ok ] || fail "region request with a reason"
 grep -qF -- "--region us-west --reason a; touch /tmp/pwned2 #' \$(touch /tmp/pwned2)" /tmp/stub/calls ||
 	fail "the reason must reach the program as one argument: $(cat /tmp/stub/calls)"
