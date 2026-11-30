@@ -6,6 +6,10 @@
 #                                              per line of arches.txt whose
 #                                              build is in BIN_DIR
 #   luci-app-anixops-mesh_<version>_all.ipk / .apk   the web plugin
+#   anixops-mesh-keyring_<version>_all.ipk / .apk    the public keys of the
+#                                              signed package feed (written
+#                                              when keys are committed in
+#                                              apps/mesh-node/openwrt/keys)
 #   SHA256SUMS
 #
 # ipk (opkg, OpenWrt 24.10 and older) is written here; apk (OpenWrt 25.12
@@ -22,6 +26,12 @@
 # -alpha.N, -beta.N or -rc.N); the packages are release 1 of it. BIN_DIR
 # holds anixops-mesh-<version>-<rust target> from build-mesh-node.sh, with
 # or without its .sha256 and .buildinfo.json files.
+#
+# Environment: APK_IMAGE (above); FEED_KEYS_DIR, the directory of the feed's
+# public keys (usign/<fingerprint> for opkg, apk/*.pem for apk; default
+# apps/mesh-node/openwrt/keys); KEYRING_ONLY=1 builds only the keyring (BIN_DIR
+# is not read; the feed test of the OpenWrt workflow uses it with throwaway
+# keys). See docs/deploy/openwrt.md, "签名的软件源".
 
 set -euo pipefail
 
@@ -260,6 +270,11 @@ build_apk() {
     "${APK_IMAGE}" /bin/sh -euc '
       cp -a /stage /tmp/stage
       chown -R 0:0 /tmp/stage
+      # A package without dependencies (the keyring) has no depends field.
+      set --
+      if [ -n "${DEPENDS}" ]; then
+        set -- --info "depends:${DEPENDS}"
+      fi
       apk mkpkg \
         --info "name:${NAME}" \
         --info "version:${VERSION}" \
@@ -269,7 +284,7 @@ build_apk() {
         --info "origin:apps/mesh-node/openwrt" \
         --info "url:${URL}" \
         --info "maintainer:${MAINTAINER}" \
-        --info "depends:${DEPENDS}" \
+        "$@" \
         --info "build-time:${SOURCE_DATE_EPOCH}" \
         --script "post-install:/tmp/stage/scripts/post-install" \
         --script "post-upgrade:/tmp/stage/scripts/post-upgrade" \
@@ -287,6 +302,68 @@ build_both() {
     build_apk "$@"
   fi
 }
+
+# The checksum file of everything written to OUT_DIR.
+write_sums() {
+  (
+    cd "${out_dir}"
+    rm -f SHA256SUMS
+    shopt -s nullglob
+    packages=(*.ipk *.apk)
+    sha256sum -- "${packages[@]}" > SHA256SUMS
+    cat SHA256SUMS
+  )
+}
+
+# --- anixops-mesh-keyring -----------------------------------------------
+# The public keys of the signed package feed (docs/deploy/openwrt.md): the
+# ipk puts the usign keys in /etc/opkg/keys (named by fingerprint, as opkg
+# looks them up), the apk puts the PEM keys in /etc/apk/keys. Future key
+# rotation ships through the feed with this package. The programs do not
+# depend on it, so local-file installation keeps working. Without committed
+# keys it is left out (KEYRING_ONLY makes that an error).
+build_keyring() {
+  local keys="${FEED_KEYS_DIR:-${src}/keys}" key
+  local usign_keys=() apk_keys=()
+  if [ -d "${keys}/usign" ]; then
+    mapfile -t usign_keys < <(find "${keys}/usign" -maxdepth 1 -type f | LC_ALL=C sort)
+  fi
+  if [ -d "${keys}/apk" ]; then
+    mapfile -t apk_keys < <(find "${keys}/apk" -maxdepth 1 -type f -name '*.pem' | LC_ALL=C sort)
+  fi
+  if [ "${#usign_keys[@]}" -eq 0 ] || [ "${#apk_keys[@]}" -eq 0 ]; then
+    if [ "${KEYRING_ONLY:-0}" = 1 ]; then
+      echo "::error::no feed keys in ${keys} (usign/<fingerprint> and apk/*.pem)"
+      exit 1
+    fi
+    echo "no feed keys in ${keys}: anixops-mesh-keyring not built"
+    return 0
+  fi
+  local description_ipk="Public key of the AnixOps package feed (usign, for opkg)."
+  local description_apk="Public key of the AnixOps package feed (for apk)."
+  local data="${work}/data-keyring-ipk"
+  mkdir -p "${data}/etc/opkg/keys"
+  for key in "${usign_keys[@]}"; do
+    install -m 0644 "${key}" "${data}/etc/opkg/keys/$(basename "${key}")"
+  done
+  find "${data}" -type d -exec chmod 0755 {} +
+  build_ipk anixops-mesh-keyring all "${data}" "" "${description_ipk}" "" 0 0
+  if [ -n "${APK_IMAGE:-}" ]; then
+    data="${work}/data-keyring-apk"
+    mkdir -p "${data}/etc/apk/keys"
+    for key in "${apk_keys[@]}"; do
+      install -m 0644 "${key}" "${data}/etc/apk/keys/$(basename "${key}")"
+    done
+    find "${data}" -type d -exec chmod 0755 {} +
+    build_apk anixops-mesh-keyring all "${data}" "" "${description_apk}" "" 0 0
+  fi
+}
+
+if [ "${KEYRING_ONLY:-0}" = 1 ]; then
+  build_keyring
+  write_sums
+  exit 0
+fi
 
 # --- anixops-mesh: one package per OpenWrt architecture -----------------
 
@@ -351,11 +428,5 @@ find "${data}" -type f -exec chmod 0644 {} +
 build_both luci-app-anixops-mesh all "${data}" "luci-base rpcd-mod-ucode anixops-mesh" \
   "Web interface of the intranet mesh device: status, enrollment and subnet requests." "" 1 0
 
-(
-  cd "${out_dir}"
-  rm -f SHA256SUMS
-  shopt -s nullglob
-  packages=(*.ipk *.apk)
-  sha256sum -- "${packages[@]}" > SHA256SUMS
-  cat SHA256SUMS
-)
+build_keyring
+write_sums

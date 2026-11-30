@@ -16,6 +16,13 @@
 # FORMAT is ipk (opkg) or apk. PKG_DIR holds the packages, i18n-check.uc
 # (generated from the catalog by the workflow) and upgrade/ (the same
 # packages with a later version).
+#
+# The last step installs from the signed package feed of the workflow, with
+# the package managers' signature checks on (no --allow-untrusted): FEED_URL
+# is the test feed, FEED_URL_BAD_INDEX and FEED_URL_BAD_PACKAGE copies of it
+# whose index and a package were tampered with, and /feed-keys holds the
+# public keys of the feed (good/) and of a stranger (other/), each as
+# usign/<fingerprint> and apk/*.pem.
 
 set -eu
 
@@ -2127,6 +2134,138 @@ if ls /etc/rc.d/*anixops-mesh > /dev/null 2>&1; then
 	fail "init script still enabled"
 fi
 [ ! -e /usr/share/rpcd/ucode/luci.anixops-mesh.uc ] || fail "rpcd backend left behind"
+end
+
+step "Signed package feed"
+[ -n "${FEED_URL:-}" ] && [ -n "${FEED_URL_BAD_INDEX:-}" ] && [ -n "${FEED_URL_BAD_PACKAGE:-}" ] || fail "FEED_URL, FEED_URL_BAD_INDEX and FEED_URL_BAD_PACKAGE must be set"
+[ -d /feed-keys/good ] && [ -d /feed-keys/other ] || fail "/feed-keys/good and /feed-keys/other are missing"
+# Only the test feed is read: the dependencies are installed, and the
+# official lists must not decide the outcome.
+rm -rf /tmp/official
+mkdir -p /tmp/official
+case "${format}" in
+	ipk)
+		for file in /etc/opkg/distfeeds.conf /etc/opkg/customfeeds.conf; do
+			if [ -e "${file}" ]; then
+				mv "${file}" /tmp/official/
+			fi
+		done
+		grep -q '^option check_signature' /etc/opkg.conf || fail "opkg must check signatures"
+		feed_point() {
+			echo "src/gz anixops $1/openwrt/opkg/${arch}" > /etc/opkg/customfeeds.conf
+			rm -rf /var/opkg-lists/*
+		}
+		feed_update() { opkg update; }
+		feed_install() { opkg install "$@"; }
+		# key_add DIR: the keys of DIR as the manual first-time installation
+		# puts them (docs/deploy/openwrt.md); key_drop DIR takes them away.
+		key_add() {
+			mkdir -p /etc/opkg/keys
+			cp "$1"/usign/* /etc/opkg/keys/
+		}
+		key_drop() {
+			for key in "$1"/usign/*; do
+				rm -f "/etc/opkg/keys/${key##*/}"
+			done
+		}
+		keyring_files() { ls /etc/opkg/keys/"$(ls /feed-keys/good/usign)"; }
+		;;
+	apk)
+		for file in /etc/apk/repositories /etc/apk/repositories.d/*.list; do
+			if [ -e "${file}" ]; then
+				mv "${file}" "/tmp/official/${file##*/}"
+			fi
+		done
+		[ -n "$(ls /etc/apk/keys 2> /dev/null)" ] || fail "apk must have keys to check signatures with"
+		mkdir -p /etc/apk/repositories.d
+		feed_point() {
+			echo "$1/openwrt/apk/${arch}/packages.adb" > /etc/apk/repositories.d/customfeeds.list
+			rm -rf /var/cache/apk/* /etc/apk/cache/*
+		}
+		feed_update() { apk update; }
+		feed_install() { apk add "$@"; }
+		# The manual key has a name of its own: the keyring's file is the
+		# package's.
+		key_add() {
+			for key in "$1"/apk/*.pem; do
+				cp "${key}" "/etc/apk/keys/manual-${key##*/}"
+			done
+		}
+		key_drop() {
+			for key in "$1"/apk/*.pem; do
+				rm -f "/etc/apk/keys/manual-${key##*/}"
+			done
+		}
+		keyring_files() { ls /etc/apk/keys/anixops-mesh-feed.pem; }
+		;;
+esac
+
+# feed_refused WHAT: neither the list nor the packages may come in.
+feed_refused() {
+	feed_update > /tmp/feed.out 2>&1 || true
+	cat /tmp/feed.out
+	if feed_install anixops-mesh luci-app-anixops-mesh > /tmp/feed.out 2>&1; then
+		cat /tmp/feed.out
+		fail "$1: the installation from the feed must be refused"
+	fi
+	cat /tmp/feed.out
+	! pm_installed anixops-mesh || fail "$1: anixops-mesh was installed"
+	! pm_installed luci-app-anixops-mesh || fail "$1: luci-app-anixops-mesh was installed"
+}
+
+echo "-- no key of the feed"
+feed_point "${FEED_URL}"
+feed_refused "no key"
+echo "-- the key of another signer"
+key_add /feed-keys/other
+feed_point "${FEED_URL}"
+feed_refused "another signer's key"
+key_drop /feed-keys/other
+
+echo "-- the key of the feed, installed by hand"
+key_add /feed-keys/good
+feed_point "${FEED_URL}"
+feed_update || fail "update from the signed feed"
+feed_install anixops-mesh luci-app-anixops-mesh || fail "installation from the signed feed"
+pm_installed anixops-mesh || fail "anixops-mesh not installed from the feed"
+pm_installed luci-app-anixops-mesh || fail "luci-app-anixops-mesh not installed from the feed"
+/usr/bin/anixops-mesh capabilities | grep -q '"commands"' || fail "the program from the feed does not run"
+pm_remove luci-app-anixops-mesh anixops-mesh || fail "removal of the packages from the feed"
+
+echo "-- the keyring"
+feed_install anixops-mesh-keyring || fail "installation of the keyring from the feed"
+pm_installed anixops-mesh-keyring || fail "the keyring is not installed"
+keyring_files > /dev/null || fail "the keyring did not install the feed's key"
+case "${format}" in
+	ipk) cmp "/etc/opkg/keys/$(ls /feed-keys/good/usign)" "/feed-keys/good/usign/$(ls /feed-keys/good/usign)" || fail "the keyring's key is not the feed's" ;;
+	apk) cmp /etc/apk/keys/anixops-mesh-feed.pem /feed-keys/good/apk/anixops-mesh-feed.pem || fail "the keyring's key is not the feed's" ;;
+esac
+# The keyring is optional: the programs do not depend on it.
+pm_remove anixops-mesh-keyring || fail "removal of the keyring"
+case "${format}" in
+	ipk) [ ! -e "/etc/opkg/keys/$(ls /feed-keys/good/usign)" ] || fail "the keyring's key is left behind" ;;
+	apk) [ ! -e /etc/apk/keys/anixops-mesh-feed.pem ] || fail "the keyring's key is left behind" ;;
+esac
+
+echo "-- a tampered index (the key is trusted)"
+# opkg's keyring wrote the manual key's file, and took it with it.
+key_add /feed-keys/good
+feed_point "${FEED_URL_BAD_INDEX}"
+feed_refused "tampered index"
+
+echo "-- another package under the feed's file name (the index is the feed's)"
+# A valid package (the 99.0.0 upgrade) in place of the feed's: the archive is
+# sound, only the digest of the index can refuse it.
+feed_point "${FEED_URL_BAD_PACKAGE}"
+feed_update || fail "update from the feed with a tampered package"
+if feed_install luci-app-anixops-mesh > /tmp/feed.out 2>&1; then
+	cat /tmp/feed.out
+	fail "a tampered package must be refused"
+fi
+cat /tmp/feed.out
+! pm_installed luci-app-anixops-mesh || fail "the tampered package was installed"
+key_drop /feed-keys/good
+rm -f /tmp/feed.out
 end
 
 echo "OpenWrt ${format} package checks passed"

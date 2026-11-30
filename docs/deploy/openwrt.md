@@ -8,6 +8,7 @@ OpenWrt 路由器以无 Agent 设备接入组网：软件包只含独立组网�
 |---|---|---|---|
 | `anixops-mesh` | 每个 OpenWrt 架构一份，见 [`arches.txt`](../../apps/mesh-node/openwrt/arches.txt) | `/usr/bin/anixops-mesh`（musl 静态构建）、`/etc/init.d/anixops-mesh`、`/usr/libexec/anixops-mesh/service`、`/usr/libexec/anixops-mesh/firewall`、`/usr/share/anixops-mesh/firewall.uc`、`/etc/uci-defaults/90-anixops-mesh`、`/lib/upgrade/keep.d/anixops-mesh` | `kmod-tun`、`firewall4`、`ucode`、`ucode-mod-fs`、`ucode-mod-ubus`、`ucode-mod-uci`（除 `kmod-tun` 外，默认固件均已带有） |
 | `luci-app-anixops-mesh` | `all` | 两个页面（状态、设置）、菜单、权限、rpcd 后端、简体中文翻译 | `luci-base`、`rpcd-mod-ucode`、`anixops-mesh` |
+| `anixops-mesh-keyring` | `all` | 软件源的公钥：ipk 装入 `/etc/opkg/keys/<指纹>`，apk 装入 `/etc/apk/keys/`；用于接收密钥轮换，可选（程序包不依赖它）；仓库提交了公钥后才会生成 | 无 |
 
 每个软件包提供 ipk（opkg，OpenWrt 23.05、24.10）与 apk（OpenWrt 25.12 起）两种格式，由 [`.github/scripts/package-openwrt.sh`](../../.github/scripts/package-openwrt.sh) 生成：ipk 由脚本直接写出（归档内容按名称排序、属主 root、时间取提交时间，文件与目录权限由脚本设定、不取构建机的 umask，可重复构建），apk 由 apk-tools 3 的 `apk mkpkg` 写出（文件时间同样取提交时间，可重复构建）（与 OpenWrt 构建系统在主机上使用的工具相同；设备上的 apk 不含 mkpkg），架构无关的包按 apk 的约定标记为 `noarch`，并在 25.12 设备上实际安装验证。安装与卸载脚本与 OpenWrt 自身构建系统生成的模板相同，由设备的 `/lib/functions.sh` 处理用户组、开机自启与 `uci-defaults`。
 
@@ -30,7 +31,7 @@ ARMv5（`arm_arm926ej-s`、`arm_xscale`）与 MIPS（`mips_24kc`、`mipsel_24kc`
 
 ### 安装
 
-软件包随发布附带（每个架构的 ipk 与 apk、网页插件，以及列出全部软件包的 `anixops-mesh-<版本>-openwrt-SHA256SUMS`，均有构建证明），尚未进入签名的软件源，以本地文件安装。发布流程先检查该版本的程序是否提供 `enroll`、`device`、`device-status`、`device-config` 与 `subnet-request`，缺任何一项时该版本不附带 OpenWrt 软件包（发布说明注明原因），避免发出无法接入的软件包。发布流程还先运行本页「CI」一节的全部检查（`openwrt.yml` 以 `workflow_call` 被发布流程调用，含对本地测试面板的真实程序测试），任何一项失败则不打包、不发布。
+软件包随发布附带（每个架构的 ipk 与 apk、网页插件，以及列出全部软件包的 `anixops-mesh-<版本>-openwrt-SHA256SUMS`，均有构建证明）；最新的正式版本同时发布到签名的软件源（见下节），也可以下载后以本地文件安装。发布流程先检查该版本的程序是否提供 `enroll`、`device`、`device-status`、`device-config` 与 `subnet-request`，缺任何一项时该版本不附带 OpenWrt 软件包（发布说明注明原因），避免发出无法接入的软件包。发布流程还先运行本页「CI」一节的全部检查（`openwrt.yml` 以 `workflow_call` 被发布流程调用，含对本地测试面板的真实程序测试），任何一项失败则不打包、不发布。
 
 ```sh
 # OpenWrt 23.05、24.10
@@ -43,6 +44,46 @@ apk add --allow-untrusted ./anixops-mesh_<版本>_<架构>.apk ./luci-app-anixop
 ```
 
 安装后服务默认关闭；在「服务 → 内网组网 → 设置」中接入设备后自动启用并启动。
+
+### 签名的软件源
+
+最新的正式版本（预发布版本不进入软件源）发布在 GitHub Pages，由发布流程在打标签后生成并签名。软件源按 OpenWrt 架构分目录，每个目录同时含该架构的 `anixops-mesh`、与架构无关的 `luci-app-anixops-mesh` 和 `anixops-mesh-keyring`，所以每台设备只需一行软件源配置：
+
+| 包管理器 | 适用 | 软件源地址 | 配置文件 |
+|---|---|---|---|
+| opkg | OpenWrt 23.05、24.10 | `src/gz anixops https://anixops.github.io/AnixOps-core/openwrt/opkg/<架构>` | `/etc/opkg/customfeeds.conf` |
+| apk | OpenWrt 25.12 起 | `https://anixops.github.io/AnixOps-core/openwrt/apk/<架构>/packages.adb` | `/etc/apk/repositories.d/customfeeds.list` |
+
+`<架构>` 是 `opkg print-architecture`（apk 为 `cat /etc/apk/arch`）列出的、`arches.txt` 中有的那个，例如 `aarch64_generic`。
+
+两种格式使用不同的密钥，私钥只存在于发布流程的受保护环境，不在仓库中：
+
+- opkg：`Packages` 用 usign（Ed25519）签名，签名文件为 `Packages.sig`，设备上的公钥放在 `/etc/opkg/keys/<指纹>`（`check_signature` 为 OpenWrt 默认开启）。
+- apk：`packages.adb` 索引用 ECDSA P-256 私钥签名，设备上的公钥（PEM）放在 `/etc/apk/keys/`。软件包本身不单独签名，其内容由已签名的索引中的摘要保证。
+
+公钥提交在 [`apps/mesh-node/openwrt/keys/`](../../apps/mesh-node/openwrt/keys/README.md)，并发布在软件源根目录的 `keys/`，指纹列在 `fingerprints.txt`。首次安装必须带外核对指纹：以本仓库（提交的公钥与发布说明）为准，不要只凭软件源上的文件。usign 指纹是 `usign -F -p <公钥文件>` 的输出（也是文件名）；apk 公钥的指纹是其 DER 公钥的 SHA-256：`openssl pkey -pubin -in <公钥.pem> -outform DER | sha256sum`。
+
+首次安装（以 aarch64_generic 为例；密钥文件先从仓库取得并核对指纹，再复制到设备）：
+
+```sh
+# OpenWrt 23.05、24.10
+cp <指纹> /etc/opkg/keys/<指纹>
+echo 'src/gz anixops https://anixops.github.io/AnixOps-core/openwrt/opkg/aarch64_generic' >> /etc/opkg/customfeeds.conf
+opkg update
+opkg install anixops-mesh luci-app-anixops-mesh
+
+# OpenWrt 25.12 起
+cp anixops-mesh-feed.pem /etc/apk/keys/manual-anixops-mesh-feed.pem
+echo 'https://anixops.github.io/AnixOps-core/openwrt/apk/aarch64_generic/packages.adb' >> /etc/apk/repositories.d/customfeeds.list
+apk update
+apk add anixops-mesh luci-app-anixops-mesh
+```
+
+不要使用 `--allow-untrusted`、不要关闭 `check_signature`：签名校验失败时（密钥不符、索引被改动）`update` 或安装应当失败。可选地再安装 `anixops-mesh-keyring`（`opkg install anixops-mesh-keyring` 或 `apk add anixops-mesh-keyring`），之后密钥由软件包管理；apk 上可以删除手工放入的 `manual-anixops-mesh-feed.pem`，opkg 的密钥文件同名，由密钥环接管，所以在 opkg 上卸载密钥环也会删除手工放入的同名公钥（文件名即指纹），之后 `opkg update` 会因缺少公钥而失败（失败是安全方向），需要重新手工放入公钥。程序包不依赖密钥环，本地文件安装不受影响。
+
+密钥轮换通过密钥环完成：先把新公钥加入 `keys/`（旧公钥保留），发布一个仍由旧私钥签名、密钥环含新旧两把公钥的版本；设备升级后信任新旧两把，再换用新私钥签名，最后在后续版本中移除旧公钥。私钥泄露时不能走这条路径（攻击者可用旧私钥签发密钥环），需要在发布说明中通知并让用户按首次安装的方式带外更换公钥。
+
+软件源只含最新的正式版本；较旧的补丁线（例如在最新版本之后发布旧系列的补丁）不会替换它，旧版本从发布附件下载。发布没有 OpenWrt 软件包（程序缺少所需子命令）时，软件源保持不变。软件源由仓库变量 `OPENWRT_FEED=1` 开启；开启后缺少私钥、公钥，或签名不能用已提交的公钥验证时，发布流程失败而不是跳过（设置步骤见 `docs/manual-intervention.md`）。
 
 ### 升级与卸载
 
@@ -201,11 +242,12 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 | 静态程序 | x86_64、aarch64、ARMv7 与 ARMv6（各含硬件浮点与软件浮点）musl 静态构建（与发布同一脚本），其他架构的程序在用户态模拟下运行 `capabilities`，在任务摘要中报告程序与压缩后大小；压缩后（gzip -9，近似 overlay 上的占用）超过 5 MiB 即失败，以适应 16 MiB 闪存的路由器（目前约 4 MiB），提高上限须另行决定 |
 | 打包 | 生成全部 ipk 与 apk，第二次打包的 ipk 与 apk 必须逐字节相同；检查归档内容属主为 root、只安装到 `/etc`、`/lib`、`/usr`、`/www`；以预发布版本再打包一次，检查 ipk 版本写法与 apk 接受其版本；以 99.0.0 再打包一次供升级测试 |
 | 安装测试 | 在 OpenWrt 23.05、24.10（opkg）与 25.12（apk）的官方根文件系统镜像中安装（x86_64；aarch64 与 ARMv7 `arm_cortex-a15_neon-vfpv4` 在用户态模拟下运行），检查文件、属主与目录权限、默认配置、用户组、开机自启、procd 服务定义（关闭或未接入时不启动实例，UCI 无法改变状态目录）、包装脚本对退出码 8、其他退出码、SIGTERM 与不响应 SIGTERM 的程序（30 秒内强制结束）的处理、防火墙规则（安装即创建区域；经 fw4 生成规则集，核对区域、ping、监听端口、转发网段按接口所在区域确定、无法确定的网段不开放，接入端只有 ping 规则，暂存的管理员修改不被提交，重新加载失败即同步失败、规则未变时也补做重新加载，防火墙被禁用时告警一次，并发的同步与清理各自成功且不留临时文件，重启时旧 watcher 的停止不撤销新 watcher 的规则，连续失败时关闭并在恢复后重开，停止时删除）、服务用户与组（一次、无登录 shell、无其他组）、状态目录 0700 属服务用户、目录迁移（root 所有的旧目录连同令牌、`device.json`、密钥全部归服务用户且迁移不跟随链接，第二次启动不再改动，属一个已不存在的 uid 时同样迁移，属其他现存用户、服务用户缺失、目录是链接、令牌是链接时拒绝启动且不改动）、防火墙脚本对 `config.json` 被换成指向 `/etc/shadow` 的链接、命名管道与超过 1 MiB 的文件时同步失败而不挂住、不泄露内容，管道使 watcher 关闭网络，`device-config` 挂住时同步在限时内失败（有 `timeout` 与没有 `timeout` 的两条路径）、经真实 ubusd 与 rpcd 调用后端的全部方法（含输入校验、凭据文件的权限与删除、命令行中不出现凭据、地区测量选项的校验与 `--regions` 传递、状态不返回 `device.json` 的设备密钥、UCI 中的非法值不返回给页面）、经网页界面自身的目录加载器核对全部翻译、重装保留配置（opkg 强制重装删除设备身份，apk 重装保留）、升级保留配置与设备身份、卸载后不留程序、自启、防火墙规则与设备身份；另在容器内（带 `CAP_NET_ADMIN` 与 `/dev/net/tun`）以真实程序（非桩程序）对本地测试面板（`apps/mesh-node/openwrt/tests/test-panel.py`，HTTPS，私有 CA 与 `127.0.0.1` 证书由工作流即时生成）依次检查：构建的 `capabilities` 列出 `enroll`、`device`、`device-status`、`subnet-request`，并在 `enroll_options` 中列出 `regions`；以未知凭据接入退出 8 且不写令牌；以正确凭据（经 `--token-file`）接入退出 0，`device.json`、`token`、`config.json` 均为 0600；直接运行 `device`，面板收到配置读取与上报，`device-status` 返回 `ok: true` 并带上报时间；`subnet-request` 提交 `192.168.1.0/24` 退出 0 且面板记录了请求体，面板拒绝的网段退出 10；SIGTERM 后 30 秒内以 0 退出并删除状态套接字。状态目录属服务用户，上述程序由 root 启动并自行降权（身份切换只在原生 x86_64 镜像上核对：用户态模拟（qemu-user）下模拟器有自己的线程，且按宿主线程执行 `setuid` 与 `capset`，切换按设计拒绝——程序不是单线程；模拟作业断言这一拒绝，然后在容器根文件系统里把服务用户的 uid、gid 改为 0，使程序不切换，其余检查照常运行）：写出的文件全属服务用户；运行中的 `device` 在 `/proc/<pid>/status` 中 `Uid`、`Gid` 为服务用户、没有附加组，`CapInh`、`CapPrm`、`CapEff`、`CapBnd`、`CapAmb` 都只有 `CAP_NET_ADMIN`（`0000000000001000`），`NoNewPrivs` 为 1，并在面板下发一个带通告网段的完整节点网络后建出虚拟网卡（子网路由与通告待 core #501 与主机锁目录改动合入后再断言）；经网页界面的 `enroll`（rpcd 写 root 的 0600 凭据文件、新建状态目录）以真实程序成功，写出的文件全属服务用户，随后地区测量开关经 `device-config` 读出，状态页不返回 `/etc/shadow` 的内容。依赖从官方发布源安装：opkg 的每个下载失败时先重试，再转用 OpenWrt 项目的镜像（`mirror-03.infra.openwrt.org`、`ftp.snt.utwente.nl`），列表签名与软件包校验和照常核对（测试先断言 opkg 开启了 `check_signature`、apk 带有发布密钥，依赖安装不使用 `--allow-untrusted`），最终仍缺依赖即判失败。ARM 作业在模拟下运行，超时放宽到 45 分钟 |
+| 签名软件源 | 任务中用一次性密钥（usign 与 ECDSA P-256 各两对：软件源的和陌生人的，即时生成，不含任何机密）以发布用的脚本 [`openwrt-feed.sh`](../../.github/scripts/openwrt-feed.sh) 构建并签名软件源，并验证：构建用的签名密钥必须对应提交的公钥——陌生人的 usign 或 apk 密钥、缺失的密钥、没有公钥目录都使构建失败；索引在用公钥验证时通过、不带公钥时被拒绝。随后每个安装任务（OpenWrt 23.05、24.10、25.12，与安装测试同一容器）在本机回环 HTTP 上从该软件源安装，包管理器的签名校验保持开启（不用 `--allow-untrusted`）：不放公钥、只放陌生人的公钥时，`update`/安装被拒绝且包未装上；手工放入公钥后 `update` 成功，并安装 `anixops-mesh` 与 `luci-app-anixops-mesh`，程序可运行；再安装、核对并卸载 `anixops-mesh-keyring`（公钥与软件源的一致，卸载后移除）；公钥可信时，索引被篡改（opkg 的 `Packages` 被改而签名不变，apk 的 `packages.adb` 换成同一批包生成、未签名的索引）被拒绝，索引正确但软件包被换成另一个结构完好的包（以原文件名放入 99.0.0 升级包，只有摘要校验能拒绝）被拒绝，二者都不装上包 |
 
 ## 尚未完成
 
 - ARMv5 与 MIPS 构建（见上文「软件包」）。
-- 软件包进入签名的软件源（opkg 使用 usign、apk 使用 OpenWrt 的签名密钥）；之前以本地文件安装，校验发布附带的 SHA-256 与构建证明。
+- 签名的软件源已实现（见「签名的软件源」），在机主生成密钥、设置环境与仓库变量（`docs/manual-intervention.md`）之前不生效，仍以本地文件安装，校验发布附带的 SHA-256 与构建证明。
 - 体积上限：需求以 16 MB 闪存路由器可安装为准；CI 先报告大小，跨架构的实际数值出来后设定硬性上限。
 - 服务的权限收敛（见「procd 服务」）。
 - rpcd 后端同步调用程序（`enroll` 除外，见「网页插件」）：`device-status` 最长 3 秒，面板请求最长约 30 秒，期间占用 rpcd。
