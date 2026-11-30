@@ -9,7 +9,7 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.anixops-mesh": [ "enroll", "request_subnets" ]
+				"luci.anixops-mesh": [ "enroll", "request_subnets", "request_region", "withdraw_region" ]
 			},
 			"uci": [ "anixops-mesh" ]
 		}

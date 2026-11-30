@@ -18,6 +18,9 @@ const STATE_DIR = '/etc/anixops-mesh';
 const SERVICE_USER = 'anixops-mesh';
 // The panel takes at most 16 networks per request.
 const MAX_SUBNETS = 16;
+// The program's limit for a region-change reason, in characters
+// (docs/deploy/mesh-device.md).
+const MAX_REASON_CHARS = 500;
 
 function quote(value) {
 	return "'" + replace(`${value}`, "'", "'\\''") + "'";
@@ -191,24 +194,112 @@ function token_present(state_dir) {
 	return info != null && info.type == 'file' && info.size > 0;
 }
 
-// Whether region measurement is on, from `device-config`: the program
-// (as the service user, not this root process) reads device.json and
-// prints only this switch (docs/deploy/mesh-device.md), never the device
-// key. This process opens no file of the state directory. An older program
-// without the command, or any failure, means off.
-function regions_enabled(state_dir) {
+// A region code as the program takes it: 2-16 lowercase letters, digits
+// or '-', starting with a letter and not ending with '-'.
+function valid_region(value) {
+	return type(value) == 'string' &&
+		match(value, /^[a-z][a-z0-9-]{0,14}[a-z0-9]$/) != null;
+}
+
+// A free-text field of the region request state: a string of bounded
+// size, else empty. It is shown as text only.
+function text_field(value) {
+	return (type(value) == 'string' && length(value) <= 2000) ? value : '';
+}
+
+// The region state from `device-config`: the program (as the service
+// user, not this root process) reads device.json and config.json and
+// prints only the region measurement switch, the current region code and
+// the networks' region requests (docs/deploy/mesh-device.md), never the
+// device key or a network secret. This process opens no file of the state
+// directory. An older program without the command, or any failure, means
+// regions off and no request.
+function region_state(state_dir) {
+	const none = { regions: false, region: null, region_requests: [] };
 	if (index(capabilities(), 'device-config') < 0)
-		return false;
+		return none;
 	const out = run(`${PROGRAM} device-config --state-dir ${quote(state_dir)}`);
 	if (out.code != 0)
-		return false;
+		return none;
+	let parsed = null;
 	try {
-		const parsed = json(out.output);
-		return type(parsed) == 'object' && parsed.regions === true;
+		parsed = json(out.output);
 	}
 	catch (e) {
-		return false;
+		return none;
 	}
+	if (type(parsed) != 'object' || parsed.regions !== true)
+		return none;
+	const requests = [];
+	if (type(parsed.region_requests) == 'array') {
+		for (let item in parsed.region_requests) {
+			if (type(item) != 'object' || (item.state != 'pending' && item.state != 'rejected'))
+				continue;
+			push(requests, {
+				network: text_field(item.network),
+				id: text_field(item.id),
+				region: text_field(item.region),
+				state: item.state,
+				reason: text_field(item.reason),
+				reject_reason: text_field(item.reject_reason)
+			});
+		}
+	}
+	return {
+		regions: true,
+		region: valid_region(parsed.region) ? parsed.region : null,
+		region_requests: requests
+	};
+}
+
+// A reason for a region change: a string of at most 500 characters (the
+// program counts characters, not bytes). Bytes are bounded first (4 per
+// character at most), then the UTF-8 lead bytes are counted.
+function valid_reason(value) {
+	if (type(value) != 'string' || length(value) > MAX_REASON_CHARS * 4)
+		return false;
+	let chars = 0;
+	for (let i = 0; i < length(value); i++)
+		if ((ord(value, i) & 0xC0) != 0x80)
+			chars++;
+	return chars <= MAX_REASON_CHARS;
+}
+
+// The panel's own code from the last line of standard error (`detail`),
+// or null when it is not a plain code.
+function refusal_detail(output) {
+	const lines = split(trim(output), '\n');
+	let detail = null;
+	try {
+		detail = json(lines[length(lines) - 1])?.detail;
+	}
+	catch (e) {
+		detail = null;
+	}
+	return (type(detail) == 'string' && match(detail, /^[a-z0-9_]{1,64}$/)) ? detail : null;
+}
+
+// Runs `region-request` with ARGS (already quoted) and maps its exit code.
+function region_request_result(args) {
+	if (index(capabilities(), 'region-request') < 0)
+		return { result: 'unsupported' };
+	if (!token_present(STATE_DIR))
+		return { result: 'not_enrolled' };
+	if (!region_state(STATE_DIR).regions)
+		return { result: 'regions_off' };
+	const out = run(`${PROGRAM} region-request --state-dir ${quote(STATE_DIR)}${args}`);
+	if (out.code == 0)
+		return { result: 'ok' };
+	if (out.code == 8)
+		return { result: 'revoked' };
+	if (out.code == 9)
+		return { result: 'unreachable' };
+	if (out.code == 10)
+		return { result: 'refused', reason: refusal_detail(out.output) };
+	const kind = error_kind(out.output);
+	if (out.code == 2 && kind == 'regions_off')
+		return { result: 'regions_off' };
+	return { result: 'error', error: kind };
 }
 
 const methods = {
@@ -216,11 +307,16 @@ const methods = {
 		call: function() {
 			const conf = settings();
 			const commands = capabilities();
+			const region = region_state(STATE_DIR);
 			const result = {
 				enabled: conf.enabled,
 				control: conf.control,
 				enrolled: token_present(STATE_DIR),
-				regions: regions_enabled(STATE_DIR),
+				regions: region.regions,
+				// The current region code (or null) and the networks'
+				// region requests, only while region measurement is on.
+				region: region.region,
+				region_requests: region.region_requests,
 				// Set by the firewall watcher after repeated failed syncs:
 				// mesh forwarding and listening ports are closed.
 				firewall_failed: stat('/var/run/anixops-mesh/firewall-failed') != null,
@@ -230,6 +326,7 @@ const methods = {
 					enroll: index(commands, 'enroll') >= 0,
 					device_status: index(commands, 'device-status') >= 0,
 					subnet_request: index(commands, 'subnet-request') >= 0,
+					region_request: index(commands, 'region-request') >= 0,
 					regions: index(enroll_options(), 'regions') >= 0
 				}
 			};
@@ -388,6 +485,32 @@ const methods = {
 				uci.delete('anixops-mesh', 'main', 'advertise');
 			uci.commit('anixops-mesh');
 			return { result: 'ok' };
+		}
+	},
+
+	// Asks the panel to move this device to another region; the network's
+	// manager decides there. Needs region measurement (`enroll --regions`).
+	// The reason is optional.
+	request_region: {
+		args: { region: 'region', reason: '' },
+		call: function(req) {
+			const region = req.args?.region;
+			const reason = req.args?.reason;
+			if (!valid_region(region))
+				return { result: 'invalid_region' };
+			if (reason != null && !valid_reason(reason))
+				return { result: 'invalid_reason' };
+			let args = ` --region ${quote(region)}`;
+			if (reason != null && reason != '')
+				args += ` --reason ${quote(reason)}`;
+			return region_request_result(args);
+		}
+	},
+
+	// Withdraws the pending region request (none pending is not an error).
+	withdraw_region: {
+		call: function() {
+			return region_request_result(' --withdraw');
 		}
 	}
 };

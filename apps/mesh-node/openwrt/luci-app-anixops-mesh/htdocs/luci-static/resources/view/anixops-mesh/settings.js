@@ -5,8 +5,8 @@
 'require ui';
 
 // Settings of the intranet mesh device (docs/deploy/openwrt.md): service
-// switch, enrollment with a one-time credential, and requests to advertise
-// LAN subnets. Networks themselves are assigned by the panel; a subnet
+// switch, enrollment with a one-time credential, requests to advertise
+// LAN subnets, and (with region measurement on) region change requests. Networks themselves are assigned by the panel; a subnet
 // request takes effect only after an administrator approves it there.
 //
 // Every value that does not come from this file is passed to E() inside an
@@ -39,6 +39,19 @@ const callRequestSubnets = rpc.declare({
 	expect: { '': {} }
 });
 
+const callRequestRegion = rpc.declare({
+	object: 'luci.anixops-mesh',
+	method: 'request_region',
+	params: [ 'region', 'reason' ],
+	expect: { '': {} }
+});
+
+const callWithdrawRegion = rpc.declare({
+	object: 'luci.anixops-mesh',
+	method: 'withdraw_region',
+	expect: { '': {} }
+});
+
 const ENROLL_RESULTS = {
 	ok: _('Enrollment completed. The service has been started.'),
 	invalid_control: _('The panel address must be an https address.'),
@@ -64,6 +77,26 @@ const REQUEST_RESULTS = {
 const REFUSED_REASONS = {
 	not_full_node: _('Only full nodes can advertise subnets.'),
 	invalid_request: _('The panel rejected one or more subnets.')
+};
+
+const REGION_RESULTS = {
+	ok: _('Request submitted. The change takes effect after the network manager approves it.'),
+	withdrawn: _('The request has been withdrawn.'),
+	invalid_region: _('Enter a region code of 2 to 16 lowercase letters, digits or hyphens, starting with a letter.'),
+	invalid_reason: _('The reason must not exceed 500 characters.'),
+	regions_off: _('Region measurement is off. Enroll the device again with region measurement enabled.'),
+	unsupported: _('Not supported by the installed program version.'),
+	not_enrolled: _('This device is not enrolled.'),
+	revoked: _('The device token has been revoked. Enroll the device again.'),
+	unreachable: _('The panel is unreachable or returned an invalid response.'),
+	refused: _('The panel refused the request.'),
+	error: _('Request failed.')
+};
+
+const REGION_REFUSED_REASONS = {
+	invalid_request: _('The panel rejected the region code or the reason.'),
+	not_found: _('The region does not exist.'),
+	mesh_conflict: _('A request is already pending. Withdraw it first.')
 };
 
 function approvedSubnets(status) {
@@ -211,6 +244,92 @@ return view.extend({
 		]);
 	},
 
+	// Region change: shown only while region measurement is on and the
+	// program has the command. Values from the state are inserted as text.
+	renderRegion: function(status) {
+		if (status.regions !== true || !status.supported || !status.supported.region_request)
+			return null;
+		const requests = Array.isArray(status.region_requests) ? status.region_requests : [];
+		const pending = requests.some(function(r) { return r.state === 'pending'; });
+		const disabled = !status.enrolled;
+
+		function row(title, value) {
+			return E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td left', 'width': '33%' }, [ title ]),
+				E('td', { 'class': 'td left' }, [ value ])
+			]);
+		}
+
+		const rows = [ row(_('Current region'), typeof status.region === 'string' && status.region !== '' ? status.region : '—') ];
+		if (!requests.length)
+			rows.push(row(_('Request'), _('No request')));
+		requests.forEach(function(r) {
+			rows.push(row(_('Requested region'), r.region || '—'));
+			rows.push(row(_('State'), r.state === 'pending' ? _('Pending') : _('Rejected')));
+			rows.push(row(_('Reason'), r.reason || '—'));
+			if (r.state === 'rejected')
+				rows.push(row(_('Rejection reason'), r.reject_reason || '—'));
+		});
+
+		const region = E('input', {
+			'class': 'cbi-input-text', 'type': 'text', 'placeholder': 'eu', 'maxlength': '16'
+		});
+		const reason = E('input', {
+			'class': 'cbi-input-text', 'type': 'text'
+		});
+
+		function report(res, okMessage, refused) {
+			let message = REGION_RESULTS[res.result] || REGION_RESULTS.error;
+			if (res.result === 'ok')
+				message = okMessage;
+			if (res.result === 'refused' && refused[res.reason])
+				message = refused[res.reason];
+			ui.addNotification(null, E('p', {}, [ message ]), res.result === 'ok' ? 'info' : 'danger');
+			if (res.result === 'ok')
+				window.setTimeout(function() { location.reload(); }, 1500);
+		}
+
+		const submit = E('button', {
+			'class': 'btn cbi-button-action',
+			'click': ui.createHandlerFn(this, function() {
+				const text = reason.value.trim();
+				return callRequestRegion(region.value.trim(), text === '' ? undefined : text).then(function(res) {
+					report(res, REGION_RESULTS.ok, REGION_REFUSED_REASONS);
+				});
+			})
+		}, [ _('Submit region request') ]);
+
+		const withdraw = E('button', {
+			'class': 'btn cbi-button-negative',
+			'click': ui.createHandlerFn(this, function() {
+				return callWithdrawRegion().then(function(res) {
+					report(res, REGION_RESULTS.withdrawn, REGION_REFUSED_REASONS);
+				});
+			})
+		}, [ _('Withdraw request') ]);
+
+		if (disabled) {
+			submit.setAttribute('disabled', 'disabled');
+			withdraw.setAttribute('disabled', 'disabled');
+		}
+
+		return E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, [ _('Region change') ]),
+			E('div', { 'class': 'cbi-section-descr' },
+				[ _('Request to move this device to another region. The request is sent to the panel and takes effect after the network manager approves it.') ]),
+			E('table', { 'class': 'table' }, rows),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, [ _('Region code') ]),
+				E('div', { 'class': 'cbi-value-field' }, [ region ])
+			]),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, [ _('Reason (optional)') ]),
+				E('div', { 'class': 'cbi-value-field' }, [ reason ])
+			]),
+			E('div', { 'class': 'right' }, pending ? [ withdraw, ' ', submit ] : [ submit ])
+		]);
+	},
+
 	render: function(data) {
 		const status = data[0] || {};
 		const lans = Array.isArray(data[1]) ? data[1] : [];
@@ -247,7 +366,7 @@ return view.extend({
 		]);
 
 		return m.render().then(function(node) {
-			return E('div', {}, [ node, enrollment, self.renderSubnets(status, lans) ]);
+			return E('div', {}, [ node, enrollment, self.renderSubnets(status, lans), self.renderRegion(status) ].filter(function(part) { return part !== null; }));
 		});
 	}
 });

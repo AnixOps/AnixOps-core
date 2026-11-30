@@ -50,7 +50,7 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 {"data":{"networks":[{"role":"full","listen":[{"transport":"tcp","port":11010},{"transport":"udp","port":11010}],"subnets":{"advertise":["192.168.1.0/24"]}}]},"regions":false}
 ```
 
-输出的形状与 `config.json` 相同，每个网络只保留 `role`、`listen`（每项只有 `transport` 与 `port`）和 `subnets.advertise`（只留字符串项），不含 `id`、`name`、密钥、`secret`、`native_keys`、`peers`、`dns` 与其他字段；配置中没有的字段在输出中也没有。顶层的 `regions` 与 `data` 并列，只取 `device.json` 的 `regions` 一项（缺省或关闭为 false），不输出该文件的其他字段，尤其不输出 `device_key`；LuCI 以此判断地区测量是否打开，不再自己读取 `device.json`。没有 `config.json` 时输出 `{"data":{"networks":[]},"regions":false}`（打开地区测量时为 true）。
+输出的形状与 `config.json` 相同，每个网络只保留 `role`、`listen`（每项只有 `transport` 与 `port`）和 `subnets.advertise`（只留字符串项），不含 `id`、`name`、密钥、`secret`、`native_keys`、`peers`、`dns` 与其他字段；配置中没有的字段在输出中也没有。顶层的 `regions` 与 `data` 并列，只取 `device.json` 的 `regions` 一项（缺省或关闭为 false），不输出该文件的其他字段，尤其不输出 `device_key`；LuCI 以此判断地区测量是否打开，不再自己读取 `device.json`。没有 `config.json` 时输出 `{"data":{"networks":[]},"regions":false}`（打开地区测量时为 true）。顶层另有 `region` 与 `region_requests`，供 LuCI 显示地区申请状态：`regions` 为 true 时，`region` 是配置中 `region.current`（合规的地区代码，没有时为 null），`region_requests` 列出各网络非 null 且合规的 `region_request`，每项为 `{network, id, region, state, reason, reject_reason}`（`network` 为该网络的 id，`state` 为 `pending` 或 `rejected`，`reject_reason` 没有时为空串）；`regions` 为 false 时为 null 与空列表。这些字段不含密钥。
 
 `device_key`：首次接入时由系统随机数生成 32 字节，标准 base64 编码（44 个字符），此后一直沿用；重新接入同一设备必须使用同一值（面板以之核对）。删除状态目录即放弃该设备身份，需要管理员为新设备签发凭据。
 

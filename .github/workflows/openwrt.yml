@@ -124,7 +124,7 @@ jobs:
           write = set(acl["write"]["ubus"]["luci.anixops-mesh"])
           # Methods that change state need write permission; the rest only read.
           expected_read = {"status", "lan_networks"}
-          expected_write = {"enroll", "request_subnets"}
+          expected_write = {"enroll", "request_subnets", "request_region", "withdraw_region"}
           errors = []
           if methods != expected_read | expected_write:
               errors.append(f"backend methods {sorted(methods)}")

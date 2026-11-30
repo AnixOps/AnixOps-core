@@ -4,6 +4,9 @@ msgstr ""
 "Language: zh_Hans\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "A request is already pending. Withdraw it first."
+msgstr "已有待处理的申请，请先撤回。"
+
 msgid "Address conflict"
 msgstr "地址冲突"
 
@@ -21,6 +24,9 @@ msgstr "已批准"
 
 msgid "Cancel"
 msgstr "取消"
+
+msgid "Current region"
+msgstr "当前地区"
 
 msgid "Device"
 msgstr "设备"
@@ -63,6 +69,9 @@ msgstr "入网凭据"
 
 msgid "Enrollment failed."
 msgstr "接入失败。"
+
+msgid "Enter a region code of 2 to 16 lowercase letters, digits or hyphens, starting with a letter."
+msgstr "地区代码为 2 至 16 个小写字母、数字或连字符，且以字母开头。"
 
 msgid "Enter at most 16 private IPv4 subnets in network address form, for example 192.168.1.0/24."
 msgstr "请填写不超过 16 个私有 IPv4 网段，使用网络地址形式，例如 192.168.1.0/24。"
@@ -133,6 +142,9 @@ msgstr "所有对端均无法连接"
 msgid "No private LAN subnet found"
 msgstr "未发现私有局域网网段"
 
+msgid "No request"
+msgstr "无申请"
+
 msgid "Normal"
 msgstr "正常"
 
@@ -178,23 +190,59 @@ msgstr "已拒绝未准入本网络的对端"
 msgid "Peer without encryption refused"
 msgstr "已拒绝未加密的对端"
 
+msgid "Pending"
+msgstr "待处理"
+
 msgid "Pending approval"
 msgstr "待管理员批准"
+
+msgid "Reason"
+msgstr "原因"
+
+msgid "Reason (optional)"
+msgstr "原因（可选）"
+
+msgid "Region change"
+msgstr "地区变更"
+
+msgid "Region code"
+msgstr "地区代码"
 
 msgid "Region measurement"
 msgstr "地区测量"
 
+msgid "Region measurement is off. Enroll the device again with region measurement enabled."
+msgstr "地区测量未开启，请开启地区测量后重新接入设备。"
+
+msgid "Rejected"
+msgstr "已拒绝"
+
 msgid "Rejected subnet advertisements"
 msgstr "被拒绝的网段通告"
+
+msgid "Rejection reason"
+msgstr "拒绝原因"
+
+msgid "Request"
+msgstr "申请"
 
 msgid "Request failed."
 msgstr "申请失败。"
 
+msgid "Request submitted. The change takes effect after the network manager approves it."
+msgstr "申请已提交，网络管理员批准后生效。"
+
 msgid "Request submitted. The subnets take effect after an administrator approves them."
 msgstr "申请已提交，管理员批准后生效。"
 
+msgid "Request to move this device to another region. The request is sent to the panel and takes effect after the network manager approves it."
+msgstr "向面板申请将本设备迁到另一地区，经网络管理员批准后生效。"
+
 msgid "Requested"
 msgstr "已申请"
+
+msgid "Requested region"
+msgstr "申请的地区"
 
 msgid "Route conflicts with an existing route"
 msgstr "路由与现有路由冲突"
@@ -232,6 +280,9 @@ msgstr "无法读取状态"
 msgid "Stopped"
 msgstr "已停止"
 
+msgid "Submit region request"
+msgstr "提交地区申请"
+
 msgid "Submit request"
 msgstr "提交申请"
 
@@ -268,8 +319,20 @@ msgstr "面板拒绝了其中的部分网段。"
 msgid "The panel rejected the enrollment credential. Request a new credential from the administrator."
 msgstr "面板拒绝了该入网凭据，请向管理员申请新的凭据。"
 
+msgid "The panel rejected the region code or the reason."
+msgstr "面板拒绝了该地区代码或原因。"
+
+msgid "The reason must not exceed 500 characters."
+msgstr "原因不得超过 500 个字符。"
+
+msgid "The region does not exist."
+msgstr "该地区不存在。"
+
 msgid "The region measurement setting is invalid."
 msgstr "地区测量设置无效。"
+
+msgid "The request has been withdrawn."
+msgstr "申请已撤回。"
 
 msgid "The service starts only after the device has been enrolled."
 msgstr "设备接入后服务方可启动。"
@@ -297,6 +360,9 @@ msgstr "虚拟网卡名称已被占用"
 
 msgid "Waiting for the administrator to admit this device"
 msgstr "等待管理员准入本设备"
+
+msgid "Withdraw request"
+msgstr "撤回申请"
 
 msgid "Yes"
 msgstr "是"
