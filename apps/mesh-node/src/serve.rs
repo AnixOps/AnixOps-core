@@ -1224,8 +1224,8 @@ pub(crate) fn start_host(
             }
         }
         Err(refused) => {
-            if matches!(refused, Refused::LockHeld) {
-                let alert = lock_held_alert();
+            if let Refused::LockHeld(detail) = &refused {
+                let alert = lock_held_alert(detail);
                 report.warn(alert.code, &alert.detail);
             }
             report.forwarding("off", Some(&refused.to_string()));
@@ -1350,20 +1350,23 @@ pub fn restore_host() -> io::Result<Vec<String>> {
 #[cfg(target_os = "linux")]
 pub fn restore_host() -> io::Result<Vec<String>> {
     use mesh_bridge::apply::IPV4_FORWARD;
-    use mesh_bridge::lock::{acquire_waiting, ACTIVE_MARK_PATH, LOCK_PATH};
+    use mesh_bridge::lock::acquire_waiting;
 
-    let _lock = acquire_waiting(LOCK_PATH).map_err(|error| {
+    let dir = mesh_bridge::HostDir::host();
+    let _lock = acquire_waiting(&dir).map_err(|error| {
         if error.kind() == io::ErrorKind::WouldBlock {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "a node program holds the host lock; stop it before restore-host",
+                format!(
+                    "a node program holds the host lock ({error}); stop it before restore-host"
+                ),
             )
         } else {
             error
         }
     })?;
     let host = mesh_bridge::SystemHost;
-    let (count, marked) = crate::forward_linux::clean_host(&host, Path::new(ACTIVE_MARK_PATH))?;
+    let (count, marked) = crate::forward_linux::clean_host(&host, &dir)?;
     let mut warnings = Vec::new();
     if count > 0 {
         warnings.push(format!("removed {count} bridge or router table(s)"));

@@ -224,7 +224,7 @@ def e13_managed_subnet(lab):
         raise LabError("G did not switch net.ipv4.ip_forward on")
     # The original forwarding value is on record in the active mark (the
     # machine's /run is its run directory) before the table existed.
-    mark = os.path.join(g.run_dir, "anixops-mesh-bridge-active")
+    mark = os.path.join(g.run_dir, "anixops-mesh-host", "bridge-active")
     with open(mark, encoding="utf-8") as handle:
         if "ipv4_forward_was_off" not in handle.read():
             raise LabError("the active mark does not record that forwarding was off")

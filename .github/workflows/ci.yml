@@ -1014,6 +1014,33 @@ jobs:
           sudo env "BRIDGE_NETNS=${GITHUB_WORKSPACE}/target/debug/examples/bridge-netns" \
             bash .github/scripts/mesh-bridge-netns.sh
 
+      # The host directory tests that hand root's files to the service user
+      # (spec §15.12 item 9) return early unless run as root, and the other
+      # jobs run cargo test as a normal user; run them here as root and
+      # check that their root branch really ran.
+      - name: Host directory tests as root
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$(cargo test --locked -p mesh-bridge --lib --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' \
+            | tail -n 1)"
+          test -x "$bin"
+          tests=(
+            hostdir::tests::root_hands_new_files_to_the_directory_owner
+            lock::tests::the_lock_root_took_and_released_is_the_service_users
+          )
+          sudo "$bin" --exact --nocapture --test-threads=1 "${tests[@]}" 2>&1 | tee root-tests.log
+          # With --nocapture the marker lands between "test <name> ..." and
+          # "ok", so check the start of each test line, its marker, and the
+          # count: --exact with these two names and "2 passed" means both ran
+          # and passed.
+          for name in "${tests[@]}"; do
+            grep -Fq "test ${name} ... " root-tests.log
+            grep -Fq "root branch: ${name##*::}" root-tests.log
+          done
+          grep -Fq "test result: ok. 2 passed; 0 failed" root-tests.log
+
   script-runtime-jsc:
     name: JavaScriptCore script conformance
     runs-on: macos-26
