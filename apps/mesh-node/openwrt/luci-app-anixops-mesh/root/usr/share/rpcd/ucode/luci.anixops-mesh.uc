@@ -589,6 +589,9 @@ const methods = {
 							// The background enrollment: null, running, or done with
 							// its result.
 							enroll_task,
+							// Whether programs run without holding rpcd (false: the
+							// synchronous fallback of a release without deferred replies).
+							async: async_ok,
 							supported: {
 								device: index(commands, 'device') >= 0,
 								enroll: index(commands, 'enroll') >= 0,

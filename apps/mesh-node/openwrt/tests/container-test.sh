@@ -871,6 +871,17 @@ stub_remove
 end
 
 step "rpcd backend"
+# What this release's rpcd and ucode offer for deferred replies (printed
+# for the record; the behaviour itself is asserted below).
+for lib in /usr/lib/rpcd/ucode.so /usr/lib/ucode/uloop.so; do
+	if [ -f "${lib}" ]; then
+		echo "${lib}: $(tr -c 'a-z' '\n' < "${lib}" | grep -E '^(defer|reply|process|timer)$' | sort | uniq -c | tr '\n' ' ')"
+	else
+		echo "${lib}: missing"
+	fi
+done
+opkg list-installed 2> /dev/null | grep -E '^(rpcd|rpcd-mod-ucode|ucode|ucode-mod-uloop) ' ||
+	apk list --installed 2> /dev/null | grep -E '^(rpcd|rpcd-mod-ucode|ucode|ucode-mod-uloop)-[0-9]' || true
 ubusd &
 sleep 1
 rpcd &
