@@ -123,7 +123,7 @@ calls() {
 }
 
 step "Install dependencies from the release feeds"
-deps="kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop"
+deps="kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci"
 deps_missing() {
 	for dep in ${deps}; do
 		pm_installed "${dep}" || return 0
@@ -324,12 +324,6 @@ case "$1" in
 		;;
 	device-status)
 		[ "${mode}" = stopped ] && exit 1
-		if [ "${mode}" = slowstatus ]; then
-			# Hangs for good: only the caller's time limit ends it. exec keeps
-			# the pid, so the test can look for the process afterwards.
-			echo "$$" > /tmp/stub/slowpid
-			exec sleep 300
-		fi
 		echo '{"ok":true,"device":{"device_id":5,"control":"https://panel.example.com","control_state":"ok","advertise":["192.168.1.0/24"]},"mesh":{"instance_id":"i","networks":[{"tag":"mesh-eu","running":true,"address":"10.150.0.5/16","peers":[]}]}}'
 		;;
 	enroll)
@@ -349,15 +343,16 @@ case "$1" in
 			rejected) exit 8 ;;
 			unreachable) exit 9 ;;
 			slow)
-				# Hangs for good (see device-status).
+				# Hangs for good: only the backend's time limit ends it (it
+				# kills this pid, which the test looks for afterwards).
 				echo "$$" > /tmp/stub/slowpid
-				exec sleep 300
+				sleep 300
 				;;
 			slow70)
-				# Longer than the limit of the other panel calls (50 s), then
-				# succeeds.
+				# Longer than the program's request limit, within its worst case:
+				# then succeeds.
 				echo "$$" > /tmp/stub/slowpid
-				exec sleep 70
+				sleep 70
 				;;
 		esac
 		;;
@@ -871,17 +866,6 @@ stub_remove
 end
 
 step "rpcd backend"
-# What this release's rpcd and ucode offer for deferred replies (printed
-# for the record; the behaviour itself is asserted below).
-for lib in /usr/lib/rpcd/ucode.so /usr/lib/ucode/uloop.so; do
-	if [ -f "${lib}" ]; then
-		echo "${lib}: $(tr -c '[:lower:]' '\n' < "${lib}" | grep -E '^(defer|reply|process|timer)$' | sort | uniq -c | tr '\n' ' ')"
-	else
-		echo "${lib}: missing"
-	fi
-done
-opkg list-installed 2> /dev/null | grep -E '^(rpcd|rpcd-mod-ucode|ucode|ucode-mod-uloop) ' ||
-	apk list --installed 2> /dev/null | grep -E '^(rpcd|rpcd-mod-ucode|ucode|ucode-mod-uloop)-[0-9]' || true
 ubusd &
 sleep 1
 rpcd &
@@ -1526,8 +1510,9 @@ call request_region '{"region":"eu"}'
 call withdraw_region
 [ "$(json /tmp/reply.json '@.result')" = not_enrolled ] || fail "region withdrawal without token"
 
-# The backend must not hold rpcd while the program runs, and must end a run
-# that takes too long: a slow enroll in the background, then other calls.
+# The enrollment runs in the background (a detached job, completed lazily by
+# status) and must be ended when it takes too long; other calls are answered
+# meanwhile.
 # Strict bounds on native jobs; the emulated ones are slower.
 if [ "${native}" = 1 ]; then
 	quick=5
@@ -1556,22 +1541,20 @@ gone() {
 	[ ! -d "/proc/$1" ]
 }
 no_leftovers() {
-	if ls /var/run/anixops-mesh/call.* > /dev/null 2>&1; then
-		for left in /var/run/anixops-mesh/call.*; do
+	if ls -d /var/run/anixops-mesh/enroll.* > /dev/null 2>&1; then
+		for left in /var/run/anixops-mesh/enroll.*; do
 			echo "--- ${left}:"
-			head -c 400 "${left}"
-			echo
+			ls -l "${left}"
 		done
-		ps w 2> /dev/null || ps
-		fail "output files left behind: $(ls /var/run/anixops-mesh)"
+		fail "task directories left behind: $(ls /var/run/anixops-mesh)"
 	fi
 	ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 && fail "credential files left behind"
 	return 0
 }
 enroll_args='{"control":"https://panel.example.com","token":"mse_slow"}'
 
-# (a) An enrollment longer than 50 s (the limit of the other panel calls)
-# but within the program's own worst case is not killed: enroll returns
+# (a) An enrollment of 70 s (longer than one panel request) is within the
+# program's own worst case, so it is not killed: enroll returns
 # started at once, status reports the task, and the run ends with ok.
 rm -f /tmp/stub/slowpid
 echo slow70 > /tmp/stub/mode
@@ -1631,22 +1614,6 @@ if [ "${native}" = 1 ]; then
 	no_leftovers
 fi
 
-# A hanging device-status ends the status call with a timeout of its own.
-rm -f /tmp/stub/slowpid
-echo slowstatus > /tmp/stub/mode
-start="$(date +%s)"
-ubus -t 180 call luci.anixops-mesh status '{}' > /tmp/slow-status.json 2>&1 &
-slow_job=$!
-wait_slow
-slow_pid="$(cat /tmp/stub/slowpid)"
-timed_ok "${quick}" ubus call luci.anixops-mesh lan_networks '{}'
-timed_ok "${quick}" ubus call session list '{}'
-wait "${slow_job}" || fail "the slow status call failed: $(cat /tmp/slow-status.json)"
-elapsed="$(($(date +%s) - start))"
-[ "$(json /tmp/slow-status.json '@.service.result')" = timeout ] || fail "a device-status over the limit must be a timeout: $(cat /tmp/slow-status.json)"
-[ "${elapsed}" -ge 18 ] || fail "the limit of 20 s must be waited for (took ${elapsed} s)"
-gone "${slow_pid}" || fail "device-status must be killed and reaped after the timeout"
-no_leftovers
 echo ok > /tmp/stub/mode
 call status
 [ "$(json /tmp/reply.json '@.service.result')" = ok ] || fail "status after a timeout"

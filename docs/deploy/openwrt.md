@@ -7,7 +7,7 @@ OpenWrt 路由器以无 Agent 设备接入组网：软件包只含独立组网�
 | 软件包 | 架构 | 内容 | 依赖 |
 |---|---|---|---|
 | `anixops-mesh` | 每个 OpenWrt 架构一份，见 [`arches.txt`](../../apps/mesh-node/openwrt/arches.txt) | `/usr/bin/anixops-mesh`（musl 静态构建）、`/etc/init.d/anixops-mesh`、`/usr/libexec/anixops-mesh/service`、`/usr/libexec/anixops-mesh/firewall`、`/usr/share/anixops-mesh/firewall.uc`、`/etc/uci-defaults/90-anixops-mesh`、`/lib/upgrade/keep.d/anixops-mesh` | `kmod-tun`、`firewall4`、`ucode`、`ucode-mod-fs`、`ucode-mod-ubus`、`ucode-mod-uci`（除 `kmod-tun` 外，默认固件均已带有） |
-| `luci-app-anixops-mesh` | `all` | 两个页面（状态、设置）、菜单、权限、rpcd 后端、简体中文翻译 | `luci-base`、`rpcd-mod-ucode`、`ucode-mod-uloop`、`anixops-mesh` |
+| `luci-app-anixops-mesh` | `all` | 两个页面（状态、设置）、菜单、权限、rpcd 后端、简体中文翻译 | `luci-base`、`rpcd-mod-ucode`、`anixops-mesh` |
 
 每个软件包提供 ipk（opkg，OpenWrt 23.05、24.10）与 apk（OpenWrt 25.12 起）两种格式，由 [`.github/scripts/package-openwrt.sh`](../../.github/scripts/package-openwrt.sh) 生成：ipk 由脚本直接写出（归档内容按名称排序、属主 root、时间取提交时间，文件与目录权限由脚本设定、不取构建机的 umask，可重复构建），apk 由 apk-tools 3 的 `apk mkpkg` 写出（文件时间同样取提交时间，可重复构建）（与 OpenWrt 构建系统在主机上使用的工具相同；设备上的 apk 不含 mkpkg），架构无关的包按 apk 的约定标记为 `noarch`，并在 25.12 设备上实际安装验证。安装与卸载脚本与 OpenWrt 自身构建系统生成的模板相同，由设备的 `/lib/functions.sh` 处理用户组、开机自启与 `uci-defaults`。
 
@@ -168,7 +168,7 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 | `request_region` | 写 | 提交地区变更申请（参数 `region`、可选 `reason`） |
 | `withdraw_region` | 写 | 撤回待处理的地区变更申请 |
 
-rpcd 以异步方式调用程序：`enroll`、`request_subnets`、`request_region`、`withdraw_region` 与 `status` 先延迟应答，再由 rpcd 的事件循环等待子进程结束，期间 rpcd 照常处理 LuCI 与其他 ubus 请求。程序以参数数组启动（不经 shell 拼接命令行），标准输出与错误写入 `/var/run/anixops-mesh` 下由 `mktemp` 创建的 0600 临时文件，结束后读取并删除；该目录须通过与防火墙脚本相同的检查（root 所属的真实目录、仅 root 可写），否则不运行程序。每次运行有时限，超时即以 SIGKILL 结束子进程：本机命令（`capabilities`、`device-config`、`device-status`、init 脚本）20 秒，`subnet-request` 与 `region-request`（各一次面板请求，最长约 30 秒）50 秒（低于 uhttpd 的 ubus 网关默认的 60 秒）。超时时这两个写方法返回 `timeout`，`status` 的 `service.result` 为 `timeout`（`device-config` 超时按地区测量关闭处理）。`enroll` 在后台运行：校验通过后立即返回 `{ "result": "started" }`（校验错误与 `busy` 仍立即返回），不依赖单个 HTTP 请求在 uhttpd 的 60 秒内返回；网页每 2 秒轮询 `status`，其 `enroll_task` 为 `null`（无任务）、`{ "state": "running" }` 或 `{ "state": "done", "result": … }`，`result` 即原先 `enroll` 返回的对象（`ok`、`rejected`、`unreachable`、`timeout` 等）。`enroll` 的时限为 180 秒，不小于程序自身的最坏情况（`enroll --regions`：目录请求最长 30 秒 + 测量 `MEASURE_LIMIT` 60 秒 + 登记请求最长 30 秒 = 120 秒，另留余量），避免在面板已消耗一次性凭据、本机状态尚未写入时被强杀；凭据临时文件在任何结果下都会删除。任务状态保存在 rpcd 内存中（rpcd 重启即丢失）。已有接入在进行时再次调用 `enroll` 返回 `busy`，不运行程序。需要 `ucode-mod-uloop` 与支持延迟应答的 rpcd；二者缺一时（运行时检测）回退为同步调用，行为同旧版，但没有时限。
+除 `enroll` 外，rpcd 后端同步调用程序（与改动前相同）：`status`、`request_subnets`、`request_region`、`withdraw_region` 的运行时间由程序自身的限制约束（面板请求最长约 30 秒，见 `apps/mesh-node/src/https.rs` 的 `REQUEST_TIMEOUT`），低于 uhttpd 的 ubus 网关默认的 60 秒。`enroll` 最长约 120 秒（目录请求 30 秒 + 测量 `MEASURE_LIMIT` 60 秒 + 登记请求 30 秒），在后台运行，不依赖 rpcd 的事件循环或延迟应答（各版本的 rpcd 行为不一致）：校验通过后，后端以一次立即返回的同步调用启动一个脱离的 shell 任务，立即返回 `{ "result": "started" }`（校验错误与 `busy` 仍立即返回）。任务在 `/var/run/anixops-mesh` 下由 `mktemp -d` 创建的 0700 目录中运行（该目录须通过与防火墙脚本相同的检查：root 所属的真实目录、仅 root 可写，否则返回 `error`），程序的参数以位置参数传入（不拼接命令行），输出写入该目录的 `OUT`，程序结束后原子地写入退出码 `RC`。任务的完成由 `status` 与新的 `enroll` 调用惰性处理：发现 `RC` 即读取输出（至多 1 MiB）、按原有规则映射结果、同步执行后续步骤（写 UCI、`init enable`、`init restart`）、删除凭据文件与任务目录；无 `RC` 且运行超过 180 秒（内存中的起始时间，rpcd 重启后取目录内的 `STARTED`）则校验 `/proc/PID/cmdline` 仍是该程序后以 SIGKILL 结束，结果为 `timeout`。网页每 2 秒轮询 `status`，其 `enroll_task` 为 `null`（无任务）、`{ "state": "running" }` 或 `{ "state": "done", "result": … }`，`result` 即原先 `enroll` 返回的对象（`ok`、`rejected`、`unreachable`、`timeout` 等）。180 秒不小于程序自身的最坏情况 120 秒，避免在面板已消耗一次性凭据、本机状态尚未写入时被强杀；凭据文件在任何结果下都会删除。rpcd 重启后，`status` 按任务目录中的文件接管未完成的任务。已有接入在进行时再次调用 `enroll` 返回 `busy`，不运行程序。不需要 `ucode-mod-uloop`。
 
 ### 接入
 
@@ -208,7 +208,7 @@ rpcd 以异步方式调用程序：`enroll`、`request_subnets`、`request_regio
 - 软件包进入签名的软件源（opkg 使用 usign、apk 使用 OpenWrt 的签名密钥）；之前以本地文件安装，校验发布附带的 SHA-256 与构建证明。
 - 体积上限：需求以 16 MB 闪存路由器可安装为准；CI 先报告大小，跨架构的实际数值出来后设定硬性上限。
 - 服务的权限收敛（见「procd 服务」）。
-- rpcd 后端在缺少 `ucode-mod-uloop` 或延迟应答时回退为同步调用（见「网页插件」），此时程序挂住会占用 rpcd；各版本是否回退以安装测试的结果为准。
+- rpcd 后端同步调用程序（`enroll` 除外，见「网页插件」）：`device-status` 最长 3 秒，面板请求最长约 30 秒，期间占用 rpcd。
 - 子网路由覆盖（已知限制）：`PUT /v1/mesh/subnet_route` 只在由 Agent 管理的模式下生效，独立 `run` 不读取覆盖。只装网页插件、不装 Agent 的路由器上，因本机已有路由（含 `unreachable` 私有前缀）而被判为本地的网段无法改为经组网转发；需要时改用 Agent 管理模式。见 `docs/manual-intervention.md`「独立运行的路由器无法覆盖子网路由」。
 
 ## 接管软件包安装的原程序（R35 第 3 条）

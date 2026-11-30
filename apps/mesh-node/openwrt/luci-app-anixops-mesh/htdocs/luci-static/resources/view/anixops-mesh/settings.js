@@ -73,7 +73,6 @@ const REQUEST_RESULTS = {
 	revoked: _('The device token has been revoked. Enroll the device again.'),
 	unreachable: _('The panel is unreachable or returned an invalid response.'),
 	refused: _('The panel refused the request.'),
-	timeout: _('The program did not finish in time. Try again later.'),
 	error: _('Request failed.')
 };
 
@@ -93,7 +92,6 @@ const REGION_RESULTS = {
 	revoked: _('The device token has been revoked. Enroll the device again.'),
 	unreachable: _('The panel is unreachable or returned an invalid response.'),
 	refused: _('The panel refused the request.'),
-	timeout: _('The program did not finish in time. Try again later.'),
 	error: _('Request failed.')
 };
 
