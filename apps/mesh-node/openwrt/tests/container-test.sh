@@ -769,7 +769,14 @@ while [ -z "${key}" ]; do
 done
 write_networks "\"native_keys\":[\"${key}\"],"
 tries=0
-until ls /sys/class/net 2> /dev/null | grep -q '^anixmesh-'; do
+# The virtual interface of the network, by name prefix.
+mesh_interface() {
+	for link in /sys/class/net/anixmesh-*; do
+		[ -e "${link}" ] && return 0
+	done
+	return 1
+}
+until mesh_interface; do
 	kill -0 "${device}" 2> /dev/null || { cat /tmp/device.err; fail "device stopped by itself"; }
 	tries=$((tries + 1))
 	[ "${tries}" -lt 240 ] || { cat /tmp/device.err; fail "the virtual interface was not created with CAP_NET_ADMIN alone"; }
@@ -1339,7 +1346,7 @@ for dir in /usr/sbin /usr/bin /sbin /bin; do
 		fi
 	done
 done
-[ -z "$( (PATH=/tmp/nobin; command -v timeout) 2> /dev/null || true)" ] || fail "the test path must not have timeout"
+[ -z "$(env PATH=/tmp/nobin sh -c 'command -v timeout' 2> /dev/null || true)" ] || fail "the test path must not have timeout"
 bounded_run "without timeout" /tmp/nobin
 # Both paths still give the configuration of a program that answers.
 echo ok > /tmp/stub/mode
