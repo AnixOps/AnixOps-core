@@ -482,7 +482,7 @@ echo marker > /etc/anixops-mesh/root-file
 [ "$(owner /etc/anixops-mesh/root-file)" = 0:0 ] || fail "root-file is root's"
 start_logged
 started || fail "a service-owned state directory must start"
-if grep -q 'handed over' /tmp/fakebin/log; then
+if grep -q 'handed over' /tmp/fakebin/log 2> /dev/null; then
 	fail "a second start must not hand over again"
 fi
 [ "$(owner /etc/anixops-mesh/root-file)" = 0:0 ] || fail "a second start must change nothing"
@@ -636,12 +636,31 @@ if [ "${native}" = 1 ]; then
 	if started; then fail "root's host directory with files in it must not start the service"; fi
 	[ "$(owner "${host_dir}")" = 0:0 ] || fail "a refused host directory must stay root's"
 fi
+# Under user-mode emulation restore-host cannot work: qemu-user passes no
+# netlink but the route, uevent and audit families, so the nftables tables
+# can be neither listed nor removed. There a leftover must refuse the start
+# and stay (fail-closed); the cleaning itself is verified on native jobs.
+restore_works=1
+if [ "${native}" = 0 ]; then
+	host_reset
+	code=0
+	/usr/bin/anixops-mesh restore-host > /tmp/restore.out 2> /tmp/restore.err || code=$?
+	cat /tmp/restore.out /tmp/restore.err
+	[ "${code}" != 0 ] || fail "restore-host worked under emulation: let the restore-host cases below run here too"
+	restore_works=0
+fi
 # The old mark (an empty one is a valid mark): restore-host removes it.
 host_reset
 : > "${old_mark}"
 start_logged
-started || fail "a leftover old mark must be cleaned and the service started"
-[ ! -e "${old_mark}" ] || fail "restore-host must remove the old mark"
+if [ "${restore_works}" = 1 ]; then
+	started || { cat /tmp/fakebin/log 2> /dev/null; fail "a leftover old mark must be cleaned and the service started"; }
+	[ ! -e "${old_mark}" ] || fail "restore-host must remove the old mark"
+else
+	if started; then fail "a leftover old mark restore-host cannot clean must not start the service"; fi
+	grep -q 'restore-host failed' /tmp/fakebin/log || fail "the refusal must be logged"
+	[ -e "${old_mark}" ] || fail "an old mark restore-host could not clean must be kept"
+fi
 # A mark restore-host cannot read: refused, kept.
 host_reset
 echo 'not a mark' > "${old_mark}"
@@ -655,8 +674,13 @@ host_reset
 : > "${old_lock}"
 chmod 0600 "${old_lock}"
 start_logged
-started || fail "an old lock nobody holds must be removed and the service started"
-[ ! -e "${old_lock}" ] || fail "the old lock must be removed"
+if [ "${restore_works}" = 1 ]; then
+	started || { cat /tmp/fakebin/log 2> /dev/null; fail "an old lock nobody holds must be removed and the service started"; }
+	[ ! -e "${old_lock}" ] || fail "the old lock must be removed"
+else
+	if started; then fail "an old lock must not start the service when restore-host fails"; fi
+	[ -e "${old_lock}" ] || fail "an old lock must be kept when restore-host fails"
+fi
 host_reset
 echo target > /tmp/hd-target
 ln -s /tmp/hd-target "${old_lock}"
@@ -988,31 +1012,34 @@ fi
 # table, the forwarding switch and the host directory's files, all made by
 # the service user. The table is made by the nft child process, which has
 # CAP_NET_ADMIN only through the ambient set (so this also proves that).
-command -v nft > /dev/null || fail "nft is missing (firewall4 should have brought it)"
-tries=0
-until nft list tables 2> /tmp/nft.err | grep -q 'anixops_router_'; do
-	kill -0 "${device}" 2> /dev/null || { cat /tmp/device.err; fail "device stopped by itself"; }
-	tries=$((tries + 1))
-	[ "${tries}" -lt 60 ] || { cat /tmp/nft.err /tmp/device.err; nft list tables || true; fail "the subnet router's nft table was not set up"; }
-	sleep 1
-done
-[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || fail "IPv4 forwarding must be on for the subnet router"
-"${program}" device-status --state-dir "${state}" > /tmp/status.json 2> /dev/null || fail "device-status with the subnet router"
-for code in advertise_withdrawn subnet_router_lock_held external_bridge_lock_held external_bridge_cleanup_failed; do
-	if grep -q "\"${code}\"\|${code}" /tmp/status.json; then
-		cat /tmp/status.json /tmp/device.err
-		fail "the status must not carry ${code}"
+# Native only: under user-mode emulation nft has no netfilter netlink.
+if [ "${native}" = 1 ]; then
+	command -v nft > /dev/null || fail "nft is missing (firewall4 should have brought it)"
+	tries=0
+	until nft list tables 2> /tmp/nft.err | grep -q 'anixops_router_'; do
+		kill -0 "${device}" 2> /dev/null || { cat /tmp/device.err; fail "device stopped by itself"; }
+		tries=$((tries + 1))
+		[ "${tries}" -lt 60 ] || { cat /tmp/nft.err /tmp/device.err; nft list tables || true; fail "the subnet router's nft table was not set up"; }
+		sleep 1
+	done
+	[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || fail "IPv4 forwarding must be on for the subnet router"
+	"${program}" device-status --state-dir "${state}" > /tmp/status.json 2> /dev/null || fail "device-status with the subnet router"
+	for code in advertise_withdrawn subnet_router_lock_held external_bridge_lock_held external_bridge_cleanup_failed; do
+		if grep -q "\"${code}\"\|${code}" /tmp/status.json; then
+			cat /tmp/status.json /tmp/device.err
+			fail "the status must not carry ${code}"
+		fi
+	done
+	if grep -q 'advertise_withdrawn' /tmp/device.err; then
+		cat /tmp/device.err
+		fail "the advertisement of 192.168.1.0/24 was withdrawn"
 	fi
-done
-if grep -q 'advertise_withdrawn' /tmp/device.err; then
-	cat /tmp/device.err
-	fail "the advertisement of 192.168.1.0/24 was withdrawn"
+	for file in host.lock bridge-active; do
+		[ -f "${host_dir}/${file}" ] || fail "${host_dir}/${file} missing"
+		[ "$(owner "${host_dir}/${file}")" = "${svc_owner}" ] || fail "${host_dir}/${file} must belong to the service user, not $(owner "${host_dir}/${file}")"
+	done
+	[ "$(owner "${host_dir}")" = "${svc_owner}" ] || fail "the host directory must stay the service user's"
 fi
-for file in host.lock bridge-active; do
-	[ -f "${host_dir}/${file}" ] || fail "${host_dir}/${file} missing"
-	[ "$(owner "${host_dir}/${file}")" = "${svc_owner}" ] || fail "${host_dir}/${file} must belong to the service user, not $(owner "${host_dir}/${file}")"
-done
-[ "$(owner "${host_dir}")" = "${svc_owner}" ] || fail "the host directory must stay the service user's"
 
 # SIGTERM: stops its networks, removes the status socket and exits 0.
 kill -TERM "${device}"
