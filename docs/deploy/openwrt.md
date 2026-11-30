@@ -63,6 +63,13 @@ apk add --allow-untrusted ./anixops-mesh_<版本>_<架构>.apk ./luci-app-anixop
 
 公钥提交在 [`apps/mesh-node/openwrt/keys/`](../../apps/mesh-node/openwrt/keys/README.md)，并发布在软件源根目录的 `keys/`，指纹列在 `fingerprints.txt`。首次安装必须带外核对指纹：以本仓库（提交的公钥与发布说明）为准，不要只凭软件源上的文件。usign 指纹是 `usign -F -p <公钥文件>` 的输出（也是文件名）；apk 公钥的指纹是其 DER 公钥的 SHA-256：`openssl pkey -pubin -in <公钥.pem> -outform DER | sha256sum`。
 
+当前的公钥指纹：
+
+| 用途 | 文件 | 指纹 |
+| --- | --- | --- |
+| opkg（usign） | `keys/usign/6b603fedeeea8645` | `6b603fedeeea8645` |
+| apk（ECDSA P-256） | `keys/apk/anixops-mesh-feed.pem` | `e5953388386ff38f1f589f9e23facbc35b009d17c90757485349b731323fa1e6` |
+
 首次安装（以 aarch64_generic 为例；密钥文件先从仓库取得并核对指纹，再复制到设备）：
 
 ```sh
