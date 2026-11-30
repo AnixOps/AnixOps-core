@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::crypto::{fill_random, invalid_data, random_u32};
+use crate::crypto::{fill_random, invalid_data, random_u32, random_x25519_secret};
 use crate::profile;
 
 pub const GROUP_X25519: u16 = 0x001d;
@@ -720,18 +720,19 @@ impl KeyShareSecrets {
     /// says where that share's X25519 key comes from.
     fn generate(mlkem: Option<HybridX25519>, with_p256: bool) -> io::Result<Self> {
         let mut rng = rand_core::OsRng;
-        let x25519 = StaticSecret::random_from_rng(rng);
-        let mlkem768 = mlkem.map(|hybrid_x25519| {
+        let x25519 = random_x25519_secret()?;
+        let mlkem768 = mlkem.map(|hybrid_x25519| -> io::Result<MlKemShare> {
             let (decapsulation, encapsulation) = MlKem768::generate(&mut rng);
-            MlKemShare {
+            Ok(MlKemShare {
                 decapsulation,
                 encapsulation: encapsulation.as_bytes().as_slice().to_vec(),
                 x25519: match hybrid_x25519 {
-                    HybridX25519::Separate => Some(StaticSecret::random_from_rng(rng)),
+                    HybridX25519::Separate => Some(random_x25519_secret()?),
                     HybridX25519::Shared => None,
                 },
-            }
+            })
         });
+        let mlkem768 = mlkem768.transpose()?;
         let secp256r1 = if with_p256 {
             let private = ring::agreement::EphemeralPrivateKey::generate(
                 &ring::agreement::ECDH_P256,
@@ -1261,7 +1262,7 @@ fn encode_ech_grease(
     let aead = pick(&shape.aeads)?;
     let mut config_id = [0u8; 1];
     fill_random(&mut config_id)?;
-    let enc = PublicKey::from(&StaticSecret::random_from_rng(rand_core::OsRng)).to_bytes();
+    let enc = PublicKey::from(&random_x25519_secret()?).to_bytes();
     let mut payload = vec![0u8; payload_len];
     fill_random(&mut payload)?;
 

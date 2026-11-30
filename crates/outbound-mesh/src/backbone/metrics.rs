@@ -9,6 +9,9 @@ use super::msg::{Probe, MAX_COST_MILLI};
 pub const PROBE_WINDOW: usize = 30;
 /// One probe per second while any field needs probing.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+/// A timer may fire this much before a probe is scheduled and still send it,
+/// so a tick that arrives a hair early is not skipped for a whole interval.
+pub const PROBE_SLACK: Duration = Duration::from_millis(250);
 /// A probe not answered within this time counts as lost (appendix A.4).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Smoothing of the probed round trip.
@@ -218,7 +221,8 @@ pub struct LinkTracker {
     metrics: Option<Metrics>,
     good_since: Option<Instant>,
     usable: bool,
-    last_probe: Option<Instant>,
+    /// When the next probe is scheduled (see [`LinkTracker::probe_due`]).
+    next_probe: Option<Instant>,
 }
 
 impl LinkTracker {
@@ -229,7 +233,7 @@ impl LinkTracker {
             metrics: None,
             good_since: None,
             usable: false,
-            last_probe: None,
+            next_probe: None,
         }
     }
 
@@ -253,17 +257,30 @@ impl LinkTracker {
 
     /// The probe to send now, if one is due: only while the link is up with
     /// forward secrecy and some field needs probing.
+    ///
+    /// Probes follow a schedule, not the observed call time: `next_probe` is
+    /// the deadline of the next one. A call is due when it is within
+    /// [`PROBE_SLACK`] of that deadline, so a timer that fires a little early
+    /// is not skipped (which would stretch the 1 s cadence towards 2 s and
+    /// the 30-probe window far beyond 30 s). After a send the deadline
+    /// advances by one [`PROBE_INTERVAL`] from the previous deadline, but never
+    /// below `now + PROBE_INTERVAL - PROBE_SLACK`: a late call or a stall
+    /// yields one probe, not a catch-up burst, and early calls cannot pull the
+    /// schedule forward. At most one probe is returned per call, and the
+    /// long-run rate never exceeds one per [`PROBE_INTERVAL`]. The schedule is
+    /// kept while the link is down or needs no probing; a deadline that has
+    /// passed in the meantime simply makes the first call afterwards due.
     pub fn probe_due(&mut self, now: Instant) -> Option<Probe> {
         if !(self.report.up && self.report.forward_secrecy && self.report.needs_probe()) {
             return None;
         }
-        if self
-            .last_probe
-            .is_some_and(|last| now.saturating_duration_since(last) < PROBE_INTERVAL)
-        {
-            return None;
-        }
-        self.last_probe = Some(now);
+        let scheduled = match self.next_probe {
+            Some(next) if now + PROBE_SLACK < next => return None,
+            Some(next) => next,
+            None => now,
+        };
+        self.next_probe =
+            Some((scheduled + PROBE_INTERVAL).max(now + PROBE_INTERVAL - PROBE_SLACK));
         Some(self.probes.next(now))
     }
 
@@ -460,7 +477,7 @@ mod tests {
         };
         t.update(report, t0);
         assert!(t.probe_due(t0).is_some());
-        assert!(t.probe_due(t0 + ms(999)).is_none());
+        assert!(t.probe_due(t0 + ms(500)).is_none());
         assert!(t.probe_due(t0 + ms(1000)).is_some());
         let full = LinkReport {
             jitter_ms: Some(1.0),
@@ -468,5 +485,88 @@ mod tests {
         };
         t.update(full, t0 + ms(2000));
         assert!(t.probe_due(t0 + ms(3000)).is_none());
+    }
+
+    fn probing_tracker(t0: Instant) -> LinkTracker {
+        let mut t = LinkTracker::new(t0);
+        let report = LinkReport {
+            up: true,
+            forward_secrecy: true,
+            rtt_ms: Some(20.0),
+            loss: Some(0.0),
+            jitter_ms: None,
+            utilization: None,
+        };
+        t.update(report, t0);
+        t
+    }
+
+    /// Calls `probe_due` at each offset (ms) and returns the offsets that sent.
+    fn sends(t: &mut LinkTracker, t0: Instant, at: &[u64]) -> Vec<u64> {
+        at.iter()
+            .copied()
+            .filter(|&a| t.probe_due(t0 + ms(a)).is_some())
+            .collect()
+    }
+
+    #[test]
+    fn jittered_ticks_send_one_probe_each() {
+        let t0 = Instant::now();
+        let mut t = probing_tracker(t0);
+        // 1000 ms ticks, alternately 3 ms early and 3 ms late.
+        let ticks: Vec<u64> = (0..60u64)
+            .map(|i| {
+                if i % 2 == 0 {
+                    10_000 + i * 1000
+                } else {
+                    10_000 + i * 1000 - 3
+                }
+            })
+            .collect();
+        assert_eq!(sends(&mut t, t0, &ticks), ticks);
+        // One tick delayed by 300 ms, the later ones on time after it.
+        let mut t = probing_tracker(t0);
+        let ticks: Vec<u64> = (0..60u64)
+            .map(|i| i * 1000 + if i >= 10 { 300 } else { 0 })
+            .collect();
+        assert_eq!(sends(&mut t, t0, &ticks), ticks);
+    }
+
+    #[test]
+    fn thirty_probes_span_about_thirty_seconds() {
+        let t0 = Instant::now();
+        let mut t = probing_tracker(t0);
+        let ticks: Vec<u64> = (0..60u64)
+            .map(|i| if i % 2 == 0 { i * 1000 } else { i * 1000 + 1 })
+            .collect();
+        let sent = sends(&mut t, t0, &ticks);
+        assert_eq!(sent.len(), ticks.len());
+        let last30 = &sent[sent.len() - PROBE_WINDOW..];
+        let span = last30[PROBE_WINDOW - 1] - last30[0];
+        assert!(span <= 29_010, "span {span} ms");
+    }
+
+    #[test]
+    fn extra_calls_between_ticks_do_not_raise_the_rate() {
+        let t0 = Instant::now();
+        let mut t = probing_tracker(t0);
+        let mut at = Vec::new();
+        for i in 0..30u64 {
+            at.push(i * 1000);
+            at.extend([i * 1000 + 100, i * 1000 + 400, i * 1000 + 600]);
+        }
+        let sent = sends(&mut t, t0, &at);
+        assert_eq!(sent, (0..30u64).map(|i| i * 1000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_stall_gives_one_probe_then_the_normal_cadence() {
+        let t0 = Instant::now();
+        let mut t = probing_tracker(t0);
+        let at = [0, 1000, 2000, 7000, 7001, 7400, 8000, 9000, 10_000];
+        assert_eq!(
+            sends(&mut t, t0, &at),
+            vec![0, 1000, 2000, 7000, 8000, 9000, 10_000]
+        );
     }
 }

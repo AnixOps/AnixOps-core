@@ -56,7 +56,13 @@ impl Client {
             .map_err(|_| invalid("control host is not a valid server name"))?;
         let roots = match ca_file {
             Some(path) => {
-                let pem = std::fs::read(path)?;
+                let pem = match std::fs::read(path) {
+                    Ok(pem) => pem,
+                    Err(error) => {
+                        let note = format!("cannot read CA file {}: {error}", path.display());
+                        return Err(io::Error::new(error.kind(), note));
+                    }
+                };
                 ca_roots(&pem)?
             }
             None => RootCertStore {

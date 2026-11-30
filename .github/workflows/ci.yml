@@ -811,7 +811,7 @@ jobs:
             sh -n "apps/mesh-node/install/${script}"
             shellcheck --shell=sh "apps/mesh-node/install/${script}"
           done
-          for script in build-mesh-node.sh mesh-device-certs.sh mesh-device-smoke-macos.sh; do
+          for script in build-mesh-node.sh mesh-device-certs.sh mesh-device-smoke-macos.sh mesh-device-privdrop-linux.sh; do
             shellcheck --shell=bash ".github/scripts/${script}"
           done
           python3 -m py_compile .github/scripts/mesh-device-mock-control.py
@@ -838,6 +838,19 @@ jobs:
             .github/scripts/build-mesh-node.sh "${target}" ci dist/mesh-node
             echo "::endgroup::"
           done
+
+      # The device commands become the owner of their state directory when
+      # root runs them on a directory of another user, and `device` keeps
+      # CAP_NET_ADMIN only (docs/deploy/mesh-device.md, 「运行身份」). Needs
+      # root and /dev/net/tun, which this runner has; the program is the
+      # static x86_64 build above.
+      - name: Device identity switch (root, system user)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo bash .github/scripts/mesh-device-privdrop-linux.sh \
+            "${PWD}/dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl" \
+            "${RUNNER_TEMP}/mesh-privdrop"
 
   mesh-node-desktop:
     name: Mesh node desktop build (${{ matrix.label }})
