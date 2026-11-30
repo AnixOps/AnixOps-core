@@ -52,6 +52,9 @@ msgstr ""
 msgid "Enroll again"
 msgstr ""
 
+msgid "Enrolling…"
+msgstr ""
+
 msgid "Enroll device"
 msgstr ""
 
@@ -368,4 +371,7 @@ msgid "Withdraw request"
 msgstr ""
 
 msgid "Yes"
+msgstr ""
+
+msgid "This may take a few minutes. Keep this page open."
 msgstr ""
