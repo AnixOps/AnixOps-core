@@ -628,6 +628,16 @@ impl Backbone {
             .collect()
     }
 
+    /// Peers whose link is up with forward secrecy and measured but still
+    /// inside its stable period (spec §17.3.5 step 4).
+    fn qualifying_links(&self) -> BTreeSet<BackboneId> {
+        self.trackers
+            .iter()
+            .filter(|(_, t)| t.qualifying())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Chooses paths again for every foreign prefix.
     fn reselect(&mut self, now: Instant) {
         let foreign = self.topology.foreign_prefixes();
@@ -646,6 +656,7 @@ impl Backbone {
             }
         }
         let links = self.local_links();
+        let qualifying = self.qualifying_links();
         let blocked = &self.blocked;
         let is_blocked =
             |via: BackboneId, region: &RegionId| blocked.contains_key(&(via, region.clone()));
@@ -653,16 +664,21 @@ impl Backbone {
             settings: &self.settings,
             topology: &self.topology,
             links: &links,
+            qualifying: &qualifying,
             blocked: &is_blocked,
         };
         let mut changes = Vec::new();
         for (prefix, region) in &foreign {
             let candidates = view.candidates(prefix, region);
             let hint = self.hints.get(region).copied();
-            if let Some(change) = self
-                .selector
-                .evaluate(*prefix, region, &candidates, hint, now)
-            {
+            if let Some(change) = self.selector.evaluate_held(
+                *prefix,
+                region,
+                &candidates,
+                view.qualifying_direct(prefix, region),
+                hint,
+                now,
+            ) {
                 changes.push(change);
             }
         }
@@ -1170,6 +1186,49 @@ mod tests {
             vec![(31, Message::RelayUnreachable { region: rid("ap") })]
         );
         assert_eq!(b.status(t0).counters.relay_unreachable, 3);
+    }
+
+    #[test]
+    fn first_route_waits_for_a_direct_link_inside_its_stable_period() {
+        let t0 = Instant::now();
+        let mut b = backbone(t0);
+        // The link to 21 only comes up 5 s later: usable at t0 + 15 s.
+        b.on_link_report(21, LinkReport::default(), t0);
+        b.on_link_report(21, good(), t0 + secs(5));
+        b.on_link_report(12, good(), t0 + secs(10));
+        let state = |origin: u32, neighbor: u32| {
+            Message::LinkState(LinkState {
+                origin,
+                seq: 1,
+                links: vec![super::super::msg::LinkCost {
+                    neighbor,
+                    cost_milli: 10_000,
+                    loss_ppm: None,
+                }],
+                lifetime_s: 60,
+            })
+            .encode()
+        };
+        b.on_control(
+            21,
+            &advert_bytes(21, "ap", 5, "10.30.0.0/16"),
+            t0 + secs(10),
+        );
+        b.on_control(12, &state(12, 21), t0 + secs(10));
+        b.drain_events();
+        b.tick(t0 + secs(11), 2_000);
+        assert!(b.drain_events().is_empty(), "transit via 12 is held back");
+        b.on_link_report(21, good(), t0 + secs(15));
+        let events = b.drain_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].reason, "initial");
+        assert_eq!(
+            events[0].to,
+            Some(PathView {
+                egress: 21,
+                via: None
+            })
+        );
     }
 
     #[test]

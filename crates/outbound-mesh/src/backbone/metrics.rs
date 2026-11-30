@@ -293,6 +293,12 @@ impl LinkTracker {
         self.usable
     }
 
+    /// Up, forward-secret and measured, but not yet stable for
+    /// [`STABLE_FOR`]: it will become usable if it keeps looking good.
+    pub fn qualifying(&self) -> bool {
+        !self.usable && self.good_since.is_some()
+    }
+
     /// Up but without forward secrecy: unusable and alerted (A.6 item 1).
     pub fn insecure(&self) -> bool {
         self.report.up && !self.report.forward_secrecy
