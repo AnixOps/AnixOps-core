@@ -165,6 +165,8 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 | `lan_networks` | 读 | 本机各接口的私有 IPv4 网段，作为申请候选 |
 | `enroll` | 写 | 接入设备 |
 | `request_subnets` | 写 | 提交或撤回通告网段申请 |
+| `request_region` | 写 | 提交地区变更申请（参数 `region`、可选 `reason`） |
+| `withdraw_region` | 写 | 撤回待处理的地区变更申请 |
 
 ### 接入
 
@@ -178,6 +180,10 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 - 只能申请私有 IPv4 网段（10/8、172.16/12、192.168/16 之内），前缀 8–30，主机位必须为零，至多 16 项，不得重复；插件先在本机检查，面板按其规则再次校验（与地区网段、宿主组地址范围、其他完整节点网段等的重叠）。
 - 只有完整节点可以申请；面板以 `not_full_node` 拒绝时插件显示「仅完整节点可通告网段」。
 - 状态列：面板下发的通告网段（`device-status` 的 `device.advertise`）中包含的为「已批准」；本机申请过但尚未下发的为「待管理员批准」。
+
+### 地区变更申请
+
+设置页在地区测量打开且程序列出 `region-request` 时多一节「地区变更」，显示当前地区与申请状态（待处理，或被拒绝及拒绝原因），并提供地区代码与可选原因的表单；有待处理的申请时另有「撤回申请」按钮。这些值来自 `status` 方法：`supported.region_request`，以及取自 `anixops-mesh device-config` 的 `region`（当前地区）与 `region_requests`（各网络的申请，字段见 [`mesh-device.md`](mesh-device.md)），rpcd 不自己读取状态目录。`request_region` 与 `withdraw_region` 调用 `anixops-mesh region-request`：地区代码须为 2–16 个小写字母、数字或连字符，以字母开头且不以连字符结尾，原因至多 500 个字符，校验不通过时不运行程序（`invalid_region`、`invalid_reason`），所有参数都经引号处理后传给程序。其他结果：`unsupported`（程序没有该子命令）、`not_enrolled`、`regions_off`（地区测量未打开，需带 `--regions` 重新接入）、`revoked`（退出码 8）、`unreachable`（9）、`refused`（10，`reason` 为面板返回的错误码，如 `mesh_conflict`）、`error`。
 
 ### 文案
 

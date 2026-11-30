@@ -300,7 +300,7 @@ mode="$(cat /tmp/stub/mode 2> /dev/null || echo ok)"
 echo "$*" >> /tmp/stub/calls
 case "$1" in
 	capabilities)
-		echo '{"version":"0.0.0","commands":["detect","import","takeover","rollback","run","enroll","device","device-status","device-config","subnet-request"],"enroll_options":["ca-file","latency","regions"]}'
+		echo '{"version":"0.0.0","commands":["detect","import","takeover","rollback","run","enroll","device","device-status","device-config","subnet-request","region-request"],"enroll_options":["ca-file","latency","regions"]}'
 		;;
 	device)
 		echo "$$" > /tmp/stub/pid
@@ -349,6 +349,24 @@ case "$1" in
 			refused)
 				echo '{"error":"refused","detail":"not_full_node"}' >&2
 				exit 10
+				;;
+		esac
+		;;
+	region-request)
+		case "${mode}" in
+			refused)
+				echo '{"error":"refused","detail":"mesh_conflict"}' >&2
+				exit 10
+				;;
+			rejected) exit 8 ;;
+			unreachable) exit 9 ;;
+			regions_off)
+				echo '{"error":"regions_off","detail":"enroll with --regions first"}' >&2
+				exit 2
+				;;
+			failing)
+				echo '{"error":"usage","detail":"/etc/anixops-mesh"}' >&2
+				exit 2
 				;;
 		esac
 		;;
@@ -1287,6 +1305,158 @@ call status
 uci delete anixops-mesh.main.advertise
 uci set anixops-mesh.main.control=''
 uci commit anixops-mesh
+
+# Region change requests: status shows what device-config prints (the
+# real program reads the files as the service user), the methods check
+# their arguments before the program runs, and quote every argument.
+mkdir -p /etc/anixops-mesh
+printf 'msd_stub-token\n' > /etc/anixops-mesh/token
+printf '{"schema_version":1,"control":"https://panel.example.com","device_id":1,"device_key":"k-secret","regions":true}\n' > /etc/anixops-mesh/device.json
+cat > /etc/anixops-mesh/config.json <<'EOF'
+{"data":{"networks":[
+ {"id":"cn","name":"mesh-cn","kind":"managed","secret":"ci-region-secret-cn","secure_mode":true,"address":"10.150.1.1/16","role":"access","listen":[],"subnets":{"accept":[],"advertise":[]},
+  "region_request":{"id":"42","region":"eu","state":"rejected","reason":"moved","reject_reason":"no capacity"}},
+ {"id":"eu","name":"mesh-eu","kind":"managed","secret":"ci-region-secret-eu","secure_mode":true,"address":"10.151.1.1/16","role":"access","listen":[],"subnets":{"accept":[],"advertise":[]},"region_request":null}
+],"region":{"current":"cn","basis":"admin"}}}
+EOF
+chown -R -h "${svc_owner}" /etc/anixops-mesh
+as_service /etc/anixops-mesh/token /etc/anixops-mesh/device.json /etc/anixops-mesh/config.json
+echo ok > /tmp/stub/mode
+call status
+[ "$(json /tmp/reply.json '@.supported.region_request')" = true ] || fail "region_request supported"
+[ "$(json /tmp/reply.json '@.region')" = cn ] || fail "current region from device-config"
+[ "$(json /tmp/reply.json '@.region_requests[0].network')" = cn ] || fail "request network"
+[ "$(json /tmp/reply.json '@.region_requests[0].region')" = eu ] || fail "requested region"
+[ "$(json /tmp/reply.json '@.region_requests[0].state')" = rejected ] || fail "request state"
+[ "$(json /tmp/reply.json '@.region_requests[0].reject_reason')" = "no capacity" ] || fail "reject reason"
+[ "$(json /tmp/reply.json '@.region_requests[0].reason')" = moved ] || fail "request reason"
+[ -z "$(json /tmp/reply.json '@.region_requests[1]')" ] || fail "a null request is not listed"
+if grep -q 'k-secret\|ci-region-secret' /tmp/reply.json; then
+	fail "status must not return the device key or a network secret"
+fi
+# Regions off: no region state, whatever config.json holds.
+printf '{"schema_version":1,"control":"https://panel.example.com","device_id":1,"device_key":"k-secret"}\n' > /etc/anixops-mesh/device.json
+as_service /etc/anixops-mesh/device.json
+call status
+[ "$(json /tmp/reply.json '@.regions')" = false ] || fail "regions off"
+[ -z "$(json /tmp/reply.json '@.region')" ] || fail "no current region while regions are off"
+[ -z "$(json /tmp/reply.json '@.region_requests[0]')" ] || fail "no requests while regions are off"
+: > /tmp/stub/calls
+call request_region '{"region":"eu"}'
+[ "$(json /tmp/reply.json '@.result')" = regions_off ] || fail "request with regions off"
+call withdraw_region
+[ "$(json /tmp/reply.json '@.result')" = regions_off ] || fail "withdrawal with regions off"
+if grep -q '^region-request' /tmp/stub/calls; then
+	fail "regions off must not run the program"
+fi
+printf '{"schema_version":1,"control":"https://panel.example.com","device_id":1,"device_key":"k-secret","regions":true}\n' > /etc/anixops-mesh/device.json
+as_service /etc/anixops-mesh/device.json
+
+# Arguments are checked before the program runs.
+: > /tmp/stub/calls
+rm -f /tmp/pwned /tmp/pwned2
+for bad in '"EU"' '"e"' '"1eu"' '"eu-"' '"abcdefghijklmnopq"' '"eu;touch /tmp/pwned"' \
+	'"eu touch /tmp/pwned"' '"$(touch /tmp/pwned)"' '"eu'"' '""' '5' 'null'; do
+	call request_region "{\"region\":${bad}}"
+	[ "$(json /tmp/reply.json '@.result')" = invalid_region ] || fail "must refuse region ${bad}"
+done
+call request_region '{}'
+[ "$(json /tmp/reply.json '@.result')" = invalid_region ] || fail "a missing region is refused"
+long="$(awk 'BEGIN { for (i = 0; i < 501; i++) printf "a" }')"
+call request_region "{\"region\":\"eu\",\"reason\":\"${long}\"}"
+[ "$(json /tmp/reply.json '@.result')" = invalid_reason ] || fail "a reason over 500 characters is refused"
+call request_region '{"region":"eu","reason":5}'
+[ "$(json /tmp/reply.json '@.result')" = invalid_reason ] || fail "a reason that is not text is refused"
+[ ! -e /tmp/pwned ] || fail "a region must never be executed"
+if grep -q '^region-request' /tmp/stub/calls; then
+	fail "invalid arguments must not run the program: $(cat /tmp/stub/calls)"
+fi
+# Characters count, not bytes: 500 letters and 500 two-byte characters
+# pass, 501 two-byte characters do not.
+exact="$(awk 'BEGIN { for (i = 0; i < 500; i++) printf "a" }')"
+call request_region "{\"region\":\"eu\",\"reason\":\"${exact}\"}"
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "a reason of 500 characters is accepted"
+wide="$(awk 'BEGIN { for (i = 0; i < 500; i++) printf "\303\251" }')"
+call request_region "{\"region\":\"eu\",\"reason\":\"${wide}\"}"
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "500 multibyte characters are accepted"
+wide="$(awk 'BEGIN { for (i = 0; i < 501; i++) printf "\303\251" }')"
+call request_region "{\"region\":\"eu\",\"reason\":\"${wide}\"}"
+[ "$(json /tmp/reply.json '@.result')" = invalid_reason ] || fail "501 multibyte characters are refused"
+
+# Success, with and without a reason; the reason is quoted.
+: > /tmp/stub/calls
+call request_region '{"region":"eu"}'
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "region request"
+grep -qx -- "region-request --state-dir /etc/anixops-mesh --region eu" /tmp/stub/calls ||
+	fail "region-request arguments: $(cat /tmp/stub/calls)"
+: > /tmp/stub/calls
+call request_region '{"region":"us-west","reason":"a; touch /tmp/pwned2 #' $(touch /tmp/pwned2)"}'
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "region request with a reason"
+grep -qF -- "--region us-west --reason a; touch /tmp/pwned2 #' \$(touch /tmp/pwned2)" /tmp/stub/calls ||
+	fail "the reason must reach the program as one argument: $(cat /tmp/stub/calls)"
+[ ! -e /tmp/pwned2 ] || fail "a reason must never be executed"
+: > /tmp/stub/calls
+call request_region '{"region":"eu","reason":""}'
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "region request with an empty reason"
+grep -qx -- "region-request --state-dir /etc/anixops-mesh --region eu" /tmp/stub/calls ||
+	fail "an empty reason must not be passed: $(cat /tmp/stub/calls)"
+
+# Withdrawal.
+: > /tmp/stub/calls
+call withdraw_region
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "region withdrawal"
+grep -qx -- "region-request --state-dir /etc/anixops-mesh --withdraw" /tmp/stub/calls ||
+	fail "withdrawal arguments: $(cat /tmp/stub/calls)"
+
+# Exit codes.
+for method in request_region withdraw_region; do
+	args='{"region":"eu"}'
+	[ "${method}" = withdraw_region ] && args='{}'
+	echo rejected > /tmp/stub/mode
+	call "${method}" "${args}"
+	[ "$(json /tmp/reply.json '@.result')" = revoked ] || fail "${method}: exit 8 means revoked"
+	echo unreachable > /tmp/stub/mode
+	call "${method}" "${args}"
+	[ "$(json /tmp/reply.json '@.result')" = unreachable ] || fail "${method}: exit 9 means unreachable"
+	echo refused > /tmp/stub/mode
+	call "${method}" "${args}"
+	[ "$(json /tmp/reply.json '@.result')" = refused ] || fail "${method}: exit 10 means refused"
+	[ "$(json /tmp/reply.json '@.reason')" = mesh_conflict ] || fail "${method}: panel code passed on"
+	echo regions_off > /tmp/stub/mode
+	call "${method}" "${args}"
+	[ "$(json /tmp/reply.json '@.result')" = regions_off ] || fail "${method}: exit 2 regions_off"
+	echo failing > /tmp/stub/mode
+	call "${method}" "${args}"
+	[ "$(json /tmp/reply.json '@.result')" = error ] || fail "${method}: another exit 2 is an error"
+	[ "$(json /tmp/reply.json '@.error')" = usage ] || fail "${method}: error kind passed on"
+	if grep -q 'anixops-mesh' /tmp/reply.json; then
+		fail "${method}: the detail (a path) must not reach the page"
+	fi
+done
+echo ok > /tmp/stub/mode
+
+# A program without the command.
+cp /usr/bin/anixops-mesh /tmp/stub/with-region
+sed -i 's/,"region-request"//' /usr/bin/anixops-mesh
+: > /tmp/stub/calls
+call status
+[ "$(json /tmp/reply.json '@.supported.region_request')" = false ] || fail "no region-request in capabilities"
+call request_region '{"region":"eu"}'
+[ "$(json /tmp/reply.json '@.result')" = unsupported ] || fail "request without program support"
+call withdraw_region
+[ "$(json /tmp/reply.json '@.result')" = unsupported ] || fail "withdrawal without program support"
+if grep -q '^region-request' /tmp/stub/calls; then
+	fail "an unsupported request must not run the program"
+fi
+cp /tmp/stub/with-region /usr/bin/anixops-mesh
+chmod 0755 /usr/bin/anixops-mesh
+
+# Not enrolled.
+rm /etc/anixops-mesh/token
+call request_region '{"region":"eu"}'
+[ "$(json /tmp/reply.json '@.result')" = not_enrolled ] || fail "region request without token"
+call withdraw_region
+[ "$(json /tmp/reply.json '@.result')" = not_enrolled ] || fail "region withdrawal without token"
 stub_remove
 end
 

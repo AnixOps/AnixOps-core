@@ -311,8 +311,58 @@ pub fn device_config_output(config: &Config, regions: bool) -> Value {
     let mut out = firewall_view(config);
     if let Some(map) = out.as_object_mut() {
         map.insert("regions".to_owned(), Value::Bool(regions));
+        // The region state for the web interface: only with region
+        // measurement on (otherwise the program ignores both fields).
+        let (current, requests) = if regions {
+            (current_region(config), region_requests(config))
+        } else {
+            (Value::Null, Vec::new())
+        };
+        map.insert("region".to_owned(), current);
+        map.insert("region_requests".to_owned(), Value::Array(requests));
     }
     out
+}
+
+/// The current region code (`region.current` of the configuration), or
+/// null when there is none or it is not a region code.
+fn current_region(config: &Config) -> Value {
+    config
+        .region
+        .as_ref()
+        .and_then(|region| region.get("current"))
+        .and_then(Value::as_str)
+        .filter(|code| valid_region_code(code))
+        .map_or(Value::Null, |code| json!(code))
+}
+
+/// The non-null `region_request` of every network, with the network's id
+/// as `network`: `id`, `region`, `state` (`pending` or `rejected`),
+/// `reason` and `reject_reason`. Requests that do not pass the check are
+/// left out.
+fn region_requests(config: &Config) -> Vec<Value> {
+    config
+        .networks
+        .iter()
+        .filter_map(|network| {
+            let request = network.fields.get("region_request")?;
+            let request = RegionRequest::from_value(request, "region_request")
+                .ok()
+                .flatten()?;
+            let state = match request.state {
+                RequestState::Pending => "pending",
+                RequestState::Rejected => "rejected",
+            };
+            Some(json!({
+                "network": network.id,
+                "id": request.id,
+                "region": request.region,
+                "state": state,
+                "reason": request.reason,
+                "reject_reason": request.reject_reason,
+            }))
+        })
+        .collect()
 }
 
 /// What the OpenWrt firewall needs of `config.json`, in the same shape
@@ -959,7 +1009,35 @@ mod tests {
         assert_eq!(on["data"], off["data"]);
         let mut keys: Vec<_> = on.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["data", "regions"]);
+        assert_eq!(keys, ["data", "region", "region_requests", "regions"]);
+        assert_eq!(on["region"], Value::Null);
+        assert_eq!(on["region_requests"], json!([]));
+    }
+
+    #[test]
+    fn the_device_config_output_carries_the_region_state_only_when_regions_are_on() {
+        let mut cn = network("cn");
+        cn["region_request"] = json!({ "id": "42", "region": "eu", "state": "rejected",
+            "reason": "moved", "reject_reason": null });
+        let mut eu = network("eu");
+        eu["region_request"] = Value::Null;
+        let body = serde_json::to_vec(&json!({ "data": {
+            "networks": [cn, eu],
+            "region": { "current": "cn", "basis": "admin" }
+        } }))
+        .expect("json");
+        let accepted = parse_config(&body, true).expect("accepted");
+        let on = device_config_output(&accepted, true);
+        assert_eq!(on["region"], json!("cn"));
+        assert_eq!(
+            on["region_requests"],
+            json!([{ "network": "cn", "id": "42", "region": "eu", "state": "rejected",
+                "reason": "moved", "reject_reason": "" }])
+        );
+        assert!(!on.to_string().contains("s3cret-value"), "{on}");
+        let off = device_config_output(&accepted, false);
+        assert_eq!(off["region"], Value::Null);
+        assert_eq!(off["region_requests"], json!([]));
     }
 
     #[test]

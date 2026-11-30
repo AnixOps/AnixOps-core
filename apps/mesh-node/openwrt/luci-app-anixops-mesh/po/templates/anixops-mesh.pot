@@ -1,6 +1,9 @@
 msgid ""
 msgstr "Content-Type: text/plain; charset=UTF-8"
 
+msgid "A request is already pending. Withdraw it first."
+msgstr ""
+
 msgid "Address conflict"
 msgstr ""
 
@@ -17,6 +20,9 @@ msgid "Approved"
 msgstr ""
 
 msgid "Cancel"
+msgstr ""
+
+msgid "Current region"
 msgstr ""
 
 msgid "Device"
@@ -59,6 +65,9 @@ msgid "Enrollment credential"
 msgstr ""
 
 msgid "Enrollment failed."
+msgstr ""
+
+msgid "Enter a region code of 2 to 16 lowercase letters, digits or hyphens, starting with a letter."
 msgstr ""
 
 msgid "Enter at most 16 private IPv4 subnets in network address form, for example 192.168.1.0/24."
@@ -130,6 +139,9 @@ msgstr ""
 msgid "No private LAN subnet found"
 msgstr ""
 
+msgid "No request"
+msgstr ""
+
 msgid "Normal"
 msgstr ""
 
@@ -175,22 +187,58 @@ msgstr ""
 msgid "Peer without encryption refused"
 msgstr ""
 
+msgid "Pending"
+msgstr ""
+
 msgid "Pending approval"
+msgstr ""
+
+msgid "Reason"
+msgstr ""
+
+msgid "Reason (optional)"
+msgstr ""
+
+msgid "Region change"
+msgstr ""
+
+msgid "Region code"
 msgstr ""
 
 msgid "Region measurement"
 msgstr ""
 
+msgid "Region measurement is off. Enroll the device again with region measurement enabled."
+msgstr ""
+
+msgid "Rejected"
+msgstr ""
+
 msgid "Rejected subnet advertisements"
+msgstr ""
+
+msgid "Rejection reason"
+msgstr ""
+
+msgid "Request"
 msgstr ""
 
 msgid "Request failed."
 msgstr ""
 
+msgid "Request submitted. The change takes effect after the network manager approves it."
+msgstr ""
+
 msgid "Request submitted. The subnets take effect after an administrator approves them."
 msgstr ""
 
+msgid "Request to move this device to another region. The request is sent to the panel and takes effect after the network manager approves it."
+msgstr ""
+
 msgid "Requested"
+msgstr ""
+
+msgid "Requested region"
 msgstr ""
 
 msgid "Route conflicts with an existing route"
@@ -229,6 +277,9 @@ msgstr ""
 msgid "Stopped"
 msgstr ""
 
+msgid "Submit region request"
+msgstr ""
+
 msgid "Submit request"
 msgstr ""
 
@@ -265,7 +316,19 @@ msgstr ""
 msgid "The panel rejected the enrollment credential. Request a new credential from the administrator."
 msgstr ""
 
+msgid "The panel rejected the region code or the reason."
+msgstr ""
+
+msgid "The reason must not exceed 500 characters."
+msgstr ""
+
+msgid "The region does not exist."
+msgstr ""
+
 msgid "The region measurement setting is invalid."
+msgstr ""
+
+msgid "The request has been withdrawn."
 msgstr ""
 
 msgid "The service starts only after the device has been enrolled."
@@ -293,6 +356,9 @@ msgid "Virtual interface name in use"
 msgstr ""
 
 msgid "Waiting for the administrator to admit this device"
+msgstr ""
+
+msgid "Withdraw request"
 msgstr ""
 
 msgid "Yes"
