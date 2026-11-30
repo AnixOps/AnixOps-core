@@ -105,8 +105,11 @@ prepare_state_dir() {
 # create things in the run directory. A link is never followed: mkdir does not follow
 # one (it fails with EEXIST), chown has -h, and [ -L ] is checked before
 # and after. A directory root made earlier (restore-host of an older
-# package) that is empty is handed over; anything else is left unchanged
-# and the service does not start.
+# package, or run by hand while the service was stopped) is handed over
+# when it is empty or when its only entry is an unheld host.lock (see
+# adopt_unheld_host_lock); anything else (the active mark bridge-active,
+# other names, links, a held lock) is left unchanged and the service does
+# not start.
 # Removes the lock file $1 when no process holds it: the lock is taken
 # without waiting on a descriptor opened for reading, then the name removed.
 remove_unheld() {
@@ -115,6 +118,28 @@ remove_unheld() {
 		flock -n 9 || exit 1
 		rm -f "$1"
 	)
+}
+
+# Succeeds, after giving ${HOST_DIR}/host.lock to uid $1 and gid $2, only
+# when it is a plain file (not a link) of root with one link and no process
+# holds it. The owner is changed while the lock is held, so no program can
+# have taken it in between; without flock it is refused.
+adopt_unheld_host_lock() {
+	local lock info
+	lock="${HOST_DIR}/host.lock"
+
+	if [ -L "${lock}" ] || [ ! -f "${lock}" ] || ! command -v flock > /dev/null; then
+		return 1
+	fi
+	# ls -n: link count and numeric owner (stat is not in every BusyBox build).
+	# shellcheck disable=SC2012
+	info="$(ls -lnd "${lock}" | while read -r _ l o _; do echo "${l} ${o}"; done)"
+	[ "${info}" = "1 0" ] || return 1
+	(
+		exec 9< "${lock}" || exit 1
+		flock -n 9 || exit 1
+		chown -h "$1:$2" "${lock}" && chmod 0600 "${lock}"
+	) 2> /dev/null
 }
 
 locate_host_dir() {
@@ -143,7 +168,7 @@ locate_host_dir() {
 }
 
 prepare_host_dir() {
-	local uid gid info perms owner
+	local uid gid info perms owner entries how
 
 	uid="$(id -u "${SERVICE_USER}" 2> /dev/null)"
 	gid="$(id -g "${SERVICE_USER}" 2> /dev/null)"
@@ -171,16 +196,36 @@ prepare_host_dir() {
 		logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} is not a real directory; not changed"
 		return 1
 	fi
-	if [ "${owner}" = 0 ] && [ "${uid}" != 0 ] && [ -z "$(ls -A "${HOST_DIR}" 2> /dev/null)" ]; then
-		if ! chmod 0700 "${HOST_DIR}" || ! chown -h "${uid}:${gid}" "${HOST_DIR}" || [ -L "${HOST_DIR}" ]; then
-			logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} could not be handed over to ${SERVICE_USER}"
-			return 1
+	if [ "${owner}" = 0 ] && [ "${uid}" != 0 ]; then
+		entries="$(ls -A "${HOST_DIR}" 2> /dev/null)"
+		how=
+		if [ -z "${entries}" ]; then
+			how="it was empty and root's"
+		elif [ "${entries}" = host.lock ] && adopt_unheld_host_lock "${uid}" "${gid}"; then
+			how="it was root's and held only its unheld lock"
+		else
+			case "
+${entries}
+" in
+			*"
+bridge-active
+"*)
+				logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} is root's and holds an active mark (bridge-active); run: ${PROGRAM} restore-host (it removes the mark), then start again; not changed"
+				return 1
+				;;
+			esac
 		fi
-		# shellcheck disable=SC2012
-		info="$(ls -lnd "${HOST_DIR}" | while read -r p _ o _; do echo "${p} ${o}"; done)"
-		perms="${info% *}"
-		owner="${info#* }"
-		logger -t anixops-mesh -p daemon.notice "${HOST_DIR} handed over to ${SERVICE_USER} (it was empty and root's)"
+		if [ -n "${how}" ]; then
+			if ! chmod 0700 "${HOST_DIR}" || ! chown -h "${uid}:${gid}" "${HOST_DIR}" || [ -L "${HOST_DIR}" ]; then
+				logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} could not be handed over to ${SERVICE_USER}"
+				return 1
+			fi
+			# shellcheck disable=SC2012
+			info="$(ls -lnd "${HOST_DIR}" | while read -r p _ o _; do echo "${p} ${o}"; done)"
+			perms="${info% *}"
+			owner="${info#* }"
+			logger -t anixops-mesh -p daemon.notice "${HOST_DIR} handed over to ${SERVICE_USER} (${how})"
+		fi
 	fi
 	if [ "${owner}" != "${uid}" ] || [ "${perms}" != drwx------ ]; then
 		logger -t anixops-mesh -p daemon.err "not started: ${HOST_DIR} is ${perms} of uid ${owner}, not drwx------ of ${SERVICE_USER}; not changed"
