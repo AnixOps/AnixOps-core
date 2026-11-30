@@ -4,7 +4,9 @@ name: OpenWrt packages
 # static checks of the package files and web plugin, the static program
 # build, ipk/apk packaging, and installation tests inside OpenWrt release
 # root file systems (opkg on 23.05 and 24.10, apk on 25.12; x86_64 natively
-# and aarch64 under user-mode emulation). Each check is its own job so they
+# and aarch64 under user-mode emulation) and of the signed package feed
+# (built with throwaway keys and installed from over local HTTP, with the
+# package managers' signature checks on). Each check is its own job so they
 # run in parallel.
 
 on:
@@ -15,6 +17,7 @@ on:
       - Cargo.lock
       - .github/scripts/build-mesh-node.sh
       - .github/scripts/package-openwrt.sh
+      - .github/scripts/openwrt-feed.sh
       - .github/scripts/openwrt-i18n.py
       - .github/workflows/openwrt.yml
   push:
@@ -25,6 +28,7 @@ on:
       - Cargo.lock
       - .github/scripts/build-mesh-node.sh
       - .github/scripts/package-openwrt.sh
+      - .github/scripts/openwrt-feed.sh
       - .github/scripts/openwrt-i18n.py
       - .github/workflows/openwrt.yml
   workflow_dispatch:
@@ -56,7 +60,11 @@ env:
   IMAGE_ARMV7_2512: openwrt/rootfs@sha256:c32d38ebe9811c647a4171b745313cb221b968198be52cedea9a4632b26195f8 # armsr-armv7-25.12.6
   # QEMU user-mode emulators (10.2.3), registered for the ARM jobs.
   BINFMT_IMAGE: tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 # qemu-v10.2.3
-  # apk-tools 3 (3.0.9) for `apk mkpkg`; OpenWrt's device apk has no mkpkg.
+  # The OpenWrt root file system whose usign signs and verifies the feed's
+  # opkg index (the x86-64-24.10.8 image above).
+  OPENWRT_USIGN_IMAGE: openwrt/rootfs@sha256:9972a4b4747cd136abd597475d7b88c51a49fd849d0d53f069a2f4bf446061b9 # x86-64-24.10.8
+  # apk-tools 3 (3.0.9) for `apk mkpkg` and `apk mkndx`; OpenWrt's device apk
+  # has neither.
   APK_MKPKG_IMAGE: alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 # 3.23.8
   # luci-base's catalog hash, compared with the Python writer.
   LUCI_COMMIT: 8d1aecd0216a02ad52c830e9a03c21da734bf630
@@ -86,7 +94,7 @@ jobs:
             sh -n "${script}"
             shellcheck --shell=sh --exclude=SC3043 "${script}"
           done
-          shellcheck --shell=bash .github/scripts/package-openwrt.sh
+          shellcheck --shell=bash .github/scripts/package-openwrt.sh .github/scripts/openwrt-feed.sh
           python3 -m py_compile "${root}/tests/test-panel.py"
 
       - name: JSON files
@@ -329,12 +337,95 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # The signed feed (docs/deploy/openwrt.md, 签名的软件源), built by the script
+  # the release uses, with throwaway keys made here: nothing secret or
+  # long-lived exists. The install jobs install from it with the package
+  # managers' signature checks on.
+  feed:
+    name: Build test feed
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: package
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openwrt-packages
+          path: dist/openwrt
+
+      - name: Build and sign the test feed
+        shell: bash
+        env:
+          USIGN_IMAGE: ${{ env.OPENWRT_USIGN_IMAGE }}
+          APK_IMAGE: ${{ env.APK_MKPKG_IMAGE }}
+        run: |
+          set -euo pipefail
+          keys="${RUNNER_TEMP}/feed-keys"
+          # Two key pairs: the feed's and a stranger's.
+          .github/scripts/openwrt-feed.sh keygen "${keys}/good"
+          .github/scripts/openwrt-feed.sh keygen "${keys}/other"
+          # The keyring of the throwaway keys replaces the one of the
+          # committed keys (if there are any) in the feed's packages.
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          KEYRING_ONLY=1 FEED_KEYS_DIR="${keys}/good/keys" \
+            .github/scripts/package-openwrt.sh "${version}" dist/none dist/keyring
+          mkdir -p dist/feed-input
+          cp dist/openwrt/*.ipk dist/openwrt/*.apk dist/feed-input/
+          rm -f dist/feed-input/anixops-mesh-keyring_*
+          cp dist/keyring/anixops-mesh-keyring_* dist/feed-input/
+          export FEED_KEYS_DIR="${keys}/good/keys"
+          export FEED_BASE_URL=http://127.0.0.1:18080/feed-test/site
+          FEED_USIGN_SECRET_KEY="${keys}/good/usign.sec" FEED_APK_SIGNING_KEY="${keys}/good/apk.pem" \
+            .github/scripts/openwrt-feed.sh build dist/feed-input dist/feed-test/site
+          find dist/feed-test/site -type f | sort
+          cat dist/feed-test/site/fingerprints.txt
+          mkdir -p dist/feed-test/keys
+          cp -a "${keys}/good/keys" dist/feed-test/keys/good
+          cp -a "${keys}/other/keys" dist/feed-test/keys/other
+          # The build must refuse a signing key that is not the committed
+          # one: a usign key of a stranger (the signature does not verify
+          # against the committed keys) and an apk key of a stranger.
+          if FEED_USIGN_SECRET_KEY="${keys}/other/usign.sec" FEED_APK_SIGNING_KEY="${keys}/good/apk.pem" \
+            .github/scripts/openwrt-feed.sh build dist/feed-input dist/feed-refused-usign; then
+            echo "::error::a feed signed with another usign key was accepted"
+            exit 1
+          fi
+          if FEED_USIGN_SECRET_KEY="${keys}/good/usign.sec" FEED_APK_SIGNING_KEY="${keys}/other/apk.pem" \
+            .github/scripts/openwrt-feed.sh build dist/feed-input dist/feed-refused-apk; then
+            echo "::error::a feed signed with another apk key was accepted"
+            exit 1
+          fi
+          # Missing keys fail as well.
+          if FEED_USIGN_SECRET_KEY="${keys}/good/missing" FEED_APK_SIGNING_KEY="${keys}/good/apk.pem" \
+            .github/scripts/openwrt-feed.sh build dist/feed-input dist/feed-refused-missing; then
+            echo "::error::a feed without its usign key was built"
+            exit 1
+          fi
+          if FEED_KEYS_DIR="${keys}/empty" FEED_USIGN_SECRET_KEY="${keys}/good/usign.sec" FEED_APK_SIGNING_KEY="${keys}/good/apk.pem" \
+            .github/scripts/openwrt-feed.sh build dist/feed-input dist/feed-refused-keys; then
+            echo "::error::a feed without committed public keys was built"
+            exit 1
+          fi
+
+      - name: Upload test feed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openwrt-test-feed
+          path: dist/feed-test/
+          retention-days: 3
+          if-no-files-found: error
+
   install:
     name: Install on OpenWrt ${{ matrix.release }} (${{ matrix.arch }}, ${{ matrix.format }})
     runs-on: ubuntu-latest
     # The emulated ARM jobs are several times slower than the native ones.
     timeout-minutes: 45
-    needs: package
+    needs:
+      - package
+      - feed
     strategy:
       fail-fast: false
       matrix:
@@ -355,6 +446,73 @@ jobs:
         with:
           name: openwrt-packages
           path: dist/openwrt
+
+      - name: Download test feed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openwrt-test-feed
+          path: dist/feed-test
+
+      # The test feed, and copies of this job's architecture with a
+      # tampered index and a tampered package (both still signed as before),
+      # served on the runner's loopback for the container (host network).
+      - name: Serve the test feed
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          FORMAT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          case "${FORMAT}" in
+            ipk) kind=opkg ;;
+            apk) kind=apk ;;
+          esac
+          for copy in feed-bad-index feed-bad-package; do
+            mkdir -p "dist/${copy}/openwrt/${kind}"
+            cp -a "dist/feed-test/site/openwrt/${kind}/${ARCH}" "dist/${copy}/openwrt/${kind}/${ARCH}"
+          done
+          python3 - "${kind}" "${ARCH}" <<'PY'
+          import glob, gzip, sys
+          kind, arch = sys.argv[1:3]
+
+          def flip(path, at):
+              data = bytearray(open(path, "rb").read())
+              data[at] ^= 0xFF
+              open(path, "wb").write(data)
+
+          index_dir = f"dist/feed-bad-index/openwrt/{kind}/{arch}"
+          package_dir = f"dist/feed-bad-package/openwrt/{kind}/{arch}"
+          if kind == "opkg":
+              # A list that still decompresses and parses, with another
+              # signature than the one it was signed with.
+              path = f"{index_dir}/Packages"
+              text = open(path).read()
+              assert "\nSection: net\n" in text
+              text = text.replace("\nSection: net\n", "\nSection: tampered\n", 1)
+              open(path, "w").write(text)
+              with open(f"{index_dir}/Packages.gz", "wb") as out:
+                  out.write(gzip.compress(text.encode(), 9, mtime=0))
+              package = glob.glob(f"{package_dir}/luci-app-anixops-mesh_*_all.ipk")
+          else:
+              path = f"{index_dir}/packages.adb"
+              flip(path, len(open(path, "rb").read()) // 2)
+              package = glob.glob(f"{package_dir}/luci-app-anixops-mesh-*.apk")
+          assert len(package) == 1, package
+          flip(package[0], len(open(package[0], "rb").read()) // 2)
+          PY
+          nohup python3 -m http.server 18080 --bind 127.0.0.1 --directory dist \
+            > "${RUNNER_TEMP}/feed-server.out" 2>&1 &
+          echo "$!" > "${RUNNER_TEMP}/feed-server.pid"
+          tries=0
+          until curl --noproxy '*' -fsS -o /dev/null "http://127.0.0.1:18080/feed-test/site/index.html"; do
+            tries=$((tries + 1))
+            if [ "${tries}" -ge 20 ]; then
+              cat "${RUNNER_TEMP}/feed-server.out"
+              echo "::error::the feed server did not start"
+              exit 1
+            fi
+            sleep 1
+          done
 
       - name: User-mode emulation
         if: ${{ matrix.emulate }}
@@ -431,6 +589,10 @@ jobs:
             -v "${PWD}/apps/mesh-node/openwrt/tests:/tests:ro" \
             -v "${RUNNER_TEMP}/panel-tls/ca.pem:/panel-ca.pem:ro" \
             -v "${RUNNER_TEMP}/panel:/panel" \
+            -v "${PWD}/dist/feed-test/keys:/feed-keys:ro" \
+            -e FEED_URL=http://127.0.0.1:18080/feed-test/site \
+            -e FEED_URL_BAD_INDEX=http://127.0.0.1:18080/feed-bad-index \
+            -e FEED_URL_BAD_PACKAGE=http://127.0.0.1:18080/feed-bad-package \
             -e PANEL_URL=https://127.0.0.1:8443 \
             -e PANEL_CA=/panel-ca.pem \
             -e PANEL_LOG=/panel/requests.log \
@@ -446,4 +608,8 @@ jobs:
           cat "${RUNNER_TEMP}/panel/requests.log" 2> /dev/null || true
           if [ -s "${RUNNER_TEMP}/panel.pid" ]; then
             kill "$(cat "${RUNNER_TEMP}/panel.pid")" 2> /dev/null || true
+          fi
+          cat "${RUNNER_TEMP}/feed-server.out" 2> /dev/null || true
+          if [ -s "${RUNNER_TEMP}/feed-server.pid" ]; then
+            kill "$(cat "${RUNNER_TEMP}/feed-server.pid")" 2> /dev/null || true
           fi
