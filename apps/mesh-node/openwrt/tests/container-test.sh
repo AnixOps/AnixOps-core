@@ -1440,8 +1440,9 @@ chmod 0755 "${run_dir}"
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync with a sound run directory"
 rm -rf "${run_dir}"
 /usr/libexec/anixops-mesh/firewall sync || fail "firewall sync must create a missing run directory"
-set -- $(ls -lnd "${run_dir}")
-[ "$1" = drwxr-xr-x ] && [ "$3" = 0 ] || fail "a created run directory must be 0755 of root, got $1 $3"
+# shellcheck disable=SC2012 # BusyBox find has no -printf
+created="$(ls -lnd "${run_dir}" | while read -r mode _ owner _; do echo "${mode} ${owner}"; done)"
+[ "${created}" = "drwxr-xr-x 0" ] || fail "a created run directory must be 0755 of root, got ${created}"
 rm -rf /tmp/rd.real /tmp/rd.out /tmp/rd.err
 end
 
