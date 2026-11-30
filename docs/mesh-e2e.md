@@ -5,7 +5,7 @@
 ## 原理
 
 - 每台机器是一个 Linux 网络命名空间；底层网段（代替站点之间的公网）是交换命名空间里的网桥，机器经 veth 接入，可用 netem 加延迟与丢包；网关后面的局域网是网关与局域网主机之间的 veth。
-- 节点就是 CI 构建的 `anixops-mesh run`；需要受管模式的场景（P09）另用 CI 构建的 `anixcore`，经本命名空间回环上的管理接口 `PUT /v1/mesh` 下发配置（`mgmt.py`），与 Agent 的做法相同。每个命名空间一个进程，配置格式见 [组网模块设计](architecture/mesh-module.md)「配置」。实验床只搭线、启动程序，并从外部观察：ping、标准输出的状态行、退出码与 stderr 最后一行 JSON。不模拟任何组网行为。
+- 节点就是 CI 构建的 `anixops-mesh run`；需要受管模式的场景（E13、P09）另用 CI 构建的 `anixcore`，经本命名空间回环上的管理接口 `PUT /v1/mesh` 下发配置（`mgmt.py`），与 Agent 的做法相同。每个命名空间一个进程，配置格式见 [组网模块设计](architecture/mesh-module.md)「配置」。实验床只搭线、启动程序，并从外部观察：ping、标准输出的状态行、退出码与 stderr 最后一行 JSON。不模拟任何组网行为。
 - 底层地址用 198.18.0.0/15（基准测试保留段，不在内网白名单内，节点不会把它当作重叠网段）；区域虚拟网段 10.144.1.0/24；局域网 192.168.10.0/24。
 - 每个场景新建一套命名空间，结束即删除，场景之间互不影响。失败时打印全部节点的标准输出与 stderr。
 - 代码：[`.github/scripts/mesh-e2e/`](../.github/scripts/mesh-e2e/)（`lab.py` 实验床，`scenarios.py` 场景与登记表）。只用 Python 标准库与 `ip`、`ping`、`tc`、`sysctl`、`nstat`、`openssl`。
@@ -34,6 +34,7 @@
 | E10 | 端口或虚拟网卡被占用时拒绝启动并给出冲突原因 | R12 | 启用 | 退出码 3，stderr 最后一行 `{"error":"conflict","conflict":"port_in_use"}` 与 `tun_in_use`；已运行的节点不受影响 |
 | E11 | 旧网（默认模式）中我方节点互访 | R2 | 启用 | `kind = legacy`、`secure_mode = false`、`aes-gcm` |
 | E12 | 未加密网络须显式选择，未选择的节点丢弃明文流量 | R14 | 启用 | 显式 `cipher: none` 的两节点互通；未选择的第三个节点 15 秒无应答 |
+| E13 | 受管网络的完整节点通告局域网子网，远端节点经组网访问局域网主机 | R10、R17 | 启用 | 同 E06，网关改为 anixcore 受管节点（经 `PUT /v1/mesh` 下发，先取本机静态公钥再下发含本机的成员清单）：网关起始 `ip_forward` 为 0，局域网主机没有回程路由；到达后断言表 `anixops_router_<anixmesh-0 的十六进制>` 存在、`ip_forward` 为 1、活动标记 `anixops-mesh-bridge-active` 记录原值为关；`PUT` 空网络列表后表已删、`ip_forward` 回到 0；anixcore 退出后标记已删 |
 | P01 | 两地区各两台边界节点经骨干互联，跨地区互访 | R18、R19、R22 | 待启用 | 骨干逻辑已合并（#342），但开源构建没有骨干链路实现（`engine-outbound` 只有注册接口），实际链路场景在闭源构建中运行；边界节点只能由 anixcore 受管模式启动 |
 | P02 | 一台边界节点下线后跨地区流量改走同区另一台边界节点 | R19 | 待启用 | 同 P01 |
 | P03 | 地区间直连劣化时经第三地区绕行，恢复后切回 | R19 | 待启用 | 同 P01，另需第三地区；netem 制造劣化 |

@@ -184,6 +184,67 @@ def e06_subnet(lab):
         raise LabError("restore-host did not put net.ipv4.ip_forward back")
 
 
+def e13_managed_subnet(lab):
+    """E06 with the gateway an anixcore managed network (Linux host changes
+    of the managed mode, mesh-module.md)."""
+    g, h, b = lab.machine("g"), lab.machine("h"), lab.machine("b")
+    lab.segment("wan1", WAN1)
+    _, wg = lab.attach(g, "wan1", 1)
+    lab.attach(b, "wan1", 2)
+    host = lab.lan(g, h, LAN)
+    # As in E06: the LAN host has no way back to the mesh but the gateway's
+    # source address translation, and the gateway's forwarding starts off.
+    h.exec(["ip", "route", "del", "default"])
+    g.sysctl("net.ipv4.ip_forward", 0)
+    gateway = lab.managed(g, "G").start()
+    network = mesh_config(lab, "G", NETWORK, va(VA), members=["B"], advertise=[f"{LAN}.0/24"])
+    del network["node"]["private_key"]  # the managed node keeps its own key
+    network["tag"] = f"mesh-{NETWORK}"
+    gateway.put_mesh({"networks": [network]})
+    lab.keys["G"] = (None, gateway.static_key(NETWORK))
+    members = ["G", "B"]
+    network["network"]["native_keys"] = [lab.key(member)[1] for member in members]
+    gateway.put_mesh({"networks": [network]})
+    nb = lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), members=members,
+                                      peers=[(wg, "tcp")])).start()
+    gateway.wait_mesh(lambda s: s["networks"] and s["networks"][0].get("running"),
+                      REACH, "a running network")
+    nb.wait_status(lambda s: f"{LAN}.0/24" in s.get("system_routes", []), REACH,
+                   f"system route {LAN}.0/24")
+    b.reach(host, REACH)
+    # A managed network's interfaces are `anixmesh-<n>`.
+    table = "anixops_router_" + "anixmesh-0".encode().hex()
+
+    def router_tables():
+        return [name for _, name in g.nft_tables() if name.startswith("anixops_router_")]
+
+    if table not in router_tables():
+        raise LabError(f"G has no table {table}: {g.nft_tables()}")
+    if g.read_sysctl("net.ipv4.ip_forward") != "1":
+        raise LabError("G did not switch net.ipv4.ip_forward on")
+    # The original forwarding value is on record in the active mark (the
+    # machine's /run is its run directory) before the table existed.
+    mark = os.path.join(g.run_dir, "anixops-mesh-bridge-active")
+    with open(mark, encoding="utf-8") as handle:
+        if "ipv4_forward_was_off" not in handle.read():
+            raise LabError("the active mark does not record that forwarding was off")
+    # Taking the network away removes its table and puts forwarding back.
+    gateway.put_mesh({"networks": []})
+    deadline = time.monotonic() + REACH
+    while router_tables() and time.monotonic() < deadline:
+        time.sleep(1)
+    if router_tables():
+        raise LabError(f"G left router tables after the network went: {router_tables()}")
+    if g.read_sysctl("net.ipv4.ip_forward") != "0":
+        raise LabError("G did not put net.ipv4.ip_forward back after the network went")
+    # The process exit cleans up with the mark and removes it.
+    gateway.stop()
+    if os.path.exists(mark):
+        raise LabError("the active mark is still there after anixcore exited")
+    if g.read_sysctl("net.ipv4.ip_forward") != "0":
+        raise LabError("G's net.ipv4.ip_forward is not 0 after anixcore exited")
+
+
 def e07_public_subnet(lab):
     a = lab.machine("a")
     lab.segment("wan1", WAN1)
@@ -839,6 +900,7 @@ ENABLED = {
     "E10": (e10_startup_conflict, "端口或虚拟网卡被占用时拒绝启动并给出冲突原因", ["R12"]),
     "E11": (e11_legacy_mode, "旧网（默认模式）中我方节点互访", ["R2"]),
     "E12": (e12_unencrypted, "未加密网络须显式选择，未选择的节点丢弃明文流量", ["R14"]),
+    "E13": (e13_managed_subnet, "受管网络的完整节点通告局域网子网，远端节点经组网访问局域网主机", ["R10", "R17"]),
     "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R10", "R21", "R25"]),
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
