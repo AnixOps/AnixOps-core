@@ -230,8 +230,9 @@ python3 - "${out}" <<'PY'
 import json, sys
 
 view = json.loads(sys.argv[1])
-assert list(view) == ["data", "regions"], view
+assert list(view) == ["data", "region", "region_requests", "regions"], view
 assert view["regions"] is False, view
+assert view["region"] is None and view["region_requests"] == [], view
 assert list(view["data"]) == ["networks"], view
 networks = view["data"]["networks"]
 assert len(networks) == 1, view
@@ -285,6 +286,8 @@ expected = {
             }
         ]
     },
+    "region": None,
+    "region_requests": [],
     "regions": False,
 }
 assert json.loads(sys.argv[1]) == expected, sys.argv[1]
@@ -303,7 +306,7 @@ python3 - "${out}" <<'PY'
 import json, sys
 
 view = json.loads(sys.argv[1])
-assert list(view) == ["data", "regions"] and view["regions"] is True, sys.argv[1]
+assert list(view) == ["data", "region", "region_requests", "regions"] and view["regions"] is True, sys.argv[1]
 assert "AAAAAAAA" not in sys.argv[1] and "device_key" not in sys.argv[1], sys.argv[1]
 PY
 rm -f "${rich}/device.json"
