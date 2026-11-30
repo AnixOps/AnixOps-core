@@ -631,10 +631,76 @@ if [ "${native}" = 1 ]; then
 	[ "$(host_info)" = "drwx------ ${svc_uid}" ] || fail "the handed-over host directory: $(host_info)"
 	host_reset
 	mkdir -m 0700 "${host_dir}"
-	echo x > "${host_dir}/host.lock"
+	echo x > "${host_dir}/other"
 	start_logged
 	if started; then fail "root's host directory with files in it must not start the service"; fi
 	[ "$(owner "${host_dir}")" = 0:0 ] || fail "a refused host directory must stay root's"
+	# Only an unheld host.lock of root (a manual restore-host as root left
+	# it): handed over with the lock, empty or with content.
+	for content in empty text; do
+		host_reset
+		mkdir -m 0700 "${host_dir}"
+		if [ "${content}" = empty ]; then : > "${host_dir}/host.lock"; else echo x > "${host_dir}/host.lock"; fi
+		chmod 0600 "${host_dir}/host.lock"
+		start_logged
+		started || { cat /tmp/fakebin/log 2> /dev/null; fail "root's host directory with only an unheld ${content} host.lock must be handed over"; }
+		[ "$(host_info)" = "drwx------ ${svc_uid}" ] || fail "the handed-over host directory: $(host_info)"
+		[ "$(owner "${host_dir}/host.lock")" = "${svc_owner}" ] || fail "the handed-over host.lock must belong to the service user: $(owner "${host_dir}/host.lock")"
+		grep -q 'handed over' /tmp/fakebin/log || fail "the hand-over must be logged"
+	done
+	# A lock a process holds: refused, root's stays.
+	host_reset
+	mkdir -m 0700 "${host_dir}"
+	: > "${host_dir}/host.lock"
+	chmod 0600 "${host_dir}/host.lock"
+	flock "${host_dir}/host.lock" sleep 300 &
+	holder=$!
+	sleep 1
+	start_logged
+	if started; then fail "root's host directory with a held host.lock must not start the service"; fi
+	[ "$(owner "${host_dir}")" = 0:0 ] || fail "a refused host directory must stay root's"
+	[ "$(owner "${host_dir}/host.lock")" = 0:0 ] || fail "a held host.lock must stay root's"
+	# A link as host.lock: refused, the target is not changed.
+	host_reset
+	mkdir -m 0700 "${host_dir}"
+	: > /tmp/hd-target
+	ln -s /tmp/hd-target "${host_dir}/host.lock"
+	start_logged
+	if started; then fail "root's host directory with a host.lock link must not start the service"; fi
+	[ -L "${host_dir}/host.lock" ] || fail "the host.lock link must stay"
+	[ "$(owner "${host_dir}")" = 0:0 ] || fail "a refused host directory must stay root's"
+	[ "$(owner /tmp/hd-target)" = 0:0 ] || fail "the link's target must not be changed"
+	# A second hard link outside the directory (OpenWrt's /var is /tmp, one
+	# file system): host.lock is the only entry, the link count refuses it.
+	host_reset
+	mkdir -m 0700 "${host_dir}"
+	: > "${host_dir}/host.lock"
+	ln "${host_dir}/host.lock" /tmp/hd-target || fail "a hard link to host.lock could not be made"
+	start_logged
+	if started; then fail "root's host directory with a hard-linked host.lock must not start the service"; fi
+	[ "$(owner "${host_dir}")" = 0:0 ] || fail "a refused host directory must stay root's"
+	[ "$(owner /tmp/hd-target)" = 0:0 ] || fail "a hard-linked host.lock must stay root's"
+	# host.lock next to another file: refused.
+	host_reset
+	mkdir -m 0700 "${host_dir}"
+	: > "${host_dir}/host.lock"
+	: > "${host_dir}/other"
+	start_logged
+	if started; then fail "root's host directory with host.lock and another file must not start the service"; fi
+	[ "$(owner "${host_dir}")" = 0:0 ] || fail "a refused host directory must stay root's"
+	[ "$(owner "${host_dir}/host.lock")" = 0:0 ] || fail "host.lock must stay root's"
+	# The active mark, alone or with host.lock: refused, restore-host is named.
+	for with_lock in no yes; do
+		host_reset
+		mkdir -m 0700 "${host_dir}"
+		: > "${host_dir}/bridge-active"
+		if [ "${with_lock}" = yes ]; then : > "${host_dir}/host.lock"; fi
+		start_logged
+		if started; then fail "root's host directory with the active mark must not start the service"; fi
+		grep -q 'restore-host' /tmp/fakebin/log || fail "the refusal must say to run restore-host"
+		[ "$(owner "${host_dir}")" = 0:0 ] || fail "a refused host directory must stay root's"
+		[ "$(owner "${host_dir}/bridge-active")" = 0:0 ] || fail "the mark must stay root's"
+	done
 fi
 # Under user-mode emulation restore-host cannot work: qemu-user passes no
 # netlink but the route, uevent and audit families, so the nftables tables

@@ -117,7 +117,7 @@ config device 'main'
 
 `anixops-mesh` 的主机锁 `host.lock` 与活动标记 `bridge-active` 在主机目录 `<根>/anixops-mesh-host/`（规范 §15.12 第 9 条）。`<根>` 是 `/run`（它是目录时，链接指向目录也算），否则 `/var/run`；OpenWrt 没有 `/run`，所以实际是 `/var/run/anixops-mesh-host/`，它不是 root 所有的防火墙运行目录 `/var/run/anixops-mesh/`。init 脚本从 `anixops-mesh host-dir` 取得这个路径（失败或输出不是以 `/anixops-mesh-host` 结尾的绝对路径则拒绝启动），旧锁与旧标记在同一个 `<根>` 下。服务用户建不了这里的目录，所以 init 脚本在启动程序前、状态目录处理之后，以 root 按下面的顺序处理：
 
-1. 预建主机目录。目录不存在时 `mkdir -m 0700` 并 `chown -h` 给服务用户，建前建后都检查不是链接。已存在时必须是真实目录、属服务用户、权限 `drwx------`；root 所有且为空的目录（例如旧包的 root `restore-host` 建的）交给服务用户；其他情况（链接、其他属主、权限不符、root 所有但非空）拒绝启动，记 `daemon.err`，目录保持原样。
+1. 预建主机目录。目录不存在时 `mkdir -m 0700` 并 `chown -h` 给服务用户，建前建后都检查不是链接。已存在时必须是真实目录、属服务用户、权限 `drwx------`；root 所有且为空的目录（例如旧包的 root `restore-host` 建的）交给服务用户；root 所有且仅含无人持有的 `host.lock`（普通文件、属 root、仅一个硬链接，例如服务停止时手动以 root 执行 `restore-host` 留下的）的目录，在持锁状态下把该锁交给服务用户后一并交接；含活动标记 `bridge-active` 的 root 目录拒绝启动，需先执行 `anixops-mesh restore-host`（它会移除标记）再启动；其他情况（链接、其他属主、权限不符、root 所有但含其他内容、`host.lock` 被持有或为链接）拒绝启动，记 `daemon.err`，目录保持原样。
 2. 旧版本在 `<根>` 下留下旧锁 `<根>/anixops-mesh-host.lock` 或旧标记 `<根>/anixops-mesh-bridge-active`（含链接）时，以 root 执行 `anixops-mesh restore-host`：它读取并清理旧标记、取旧锁；root 在属主不是自己的主机目录中创建的文件会交给目录属主。失败（例如另有进程持锁、标记读不出）则拒绝启动，记 `daemon.err`。
 3. 旧锁无人持有（`flock -n` 成功）时删除，链接只删链接本身；被持有则拒绝启动。
 
