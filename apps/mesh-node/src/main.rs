@@ -23,6 +23,7 @@ const USAGE: &str = "usage:
   anixops-mesh rollback --state-dir DIR [--forget-process PID... --confirm] [--report FILE]
   anixops-mesh run      --config FILE [--interface NAME]
   anixops-mesh restore-host
+  anixops-mesh host-dir
   anixops-mesh enroll   --control URL --token-file FILE --state-dir DIR
                         [--latency CODE=MS]... [--ca-file FILE] [--regions]
   anixops-mesh device   --state-dir DIR
@@ -397,6 +398,21 @@ fn restore_host() -> Result<ExitCode, ExitCode> {
     ))
 }
 
+/// Prints the host directory (the lock and the active mark live in it): the
+/// same path the node program uses, `/run/anixops-mesh-host`, or
+/// `/var/run/anixops-mesh-host` where there is no `/run` (OpenWrt). The init
+/// script of such a host reads it to create the directory.
+#[cfg(target_os = "linux")]
+fn host_dir() -> Result<ExitCode, ExitCode> {
+    println!("{}", mesh_bridge::hostdir::host_dir_path().display());
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_dir() -> Result<ExitCode, ExitCode> {
+    Err(fail("platform", "the host directory exists on Linux only"))
+}
+
 /// `--region`, `--reason` and `--withdraw` belong to `region-request`
 /// only; any other command refuses them rather than ignore them (a
 /// mistyped `enroll --region eu` would otherwise enrol without measuring).
@@ -444,6 +460,7 @@ fn run(command: &str, options: &Options) -> Result<ExitCode, ExitCode> {
         }
         "run" => run_node(options),
         "restore-host" => restore_host(),
+        "host-dir" => host_dir(),
         "enroll" | "device" | "device-status" | "device-config" | "subnet-request"
         | "region-request" => run_device(command, options),
         "detect" => {

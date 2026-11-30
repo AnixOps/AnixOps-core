@@ -21,7 +21,7 @@
 //! everything. Tables are told apart from the bridge's by their prefix
 //! ([`TABLE_PREFIX`]); the holder of the host-wide lock ([`crate::lock`])
 //! removes both kinds at start and exit ([`crate::cleanup_all`]). The
-//! caller writes [`crate::lock::ACTIVE_MARK_PATH`] before the first table,
+//! caller writes [`crate::lock::active_mark_path`] before the first table,
 //! as for a bridge.
 //!
 //! IPv4 forwarding is held on through the shared [`Forwarding`] while an
