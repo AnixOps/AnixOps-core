@@ -1409,6 +1409,42 @@ stub_remove
 rm -rf /tmp/nobin /tmp/hang.out /tmp/hang.err
 end
 
+step "Run directory guard of the firewall"
+# The service user's home is the run directory; the root-side firewall must
+# refuse it unless it is a real directory of root that only root can write.
+run_dir=/var/run/anixops-mesh
+run_guard() {
+	code=0
+	/usr/libexec/anixops-mesh/firewall sync > /tmp/rd.out 2> /tmp/rd.err || code=$?
+	[ "${code}" != 0 ] || fail "$1: the firewall sync must fail closed"
+	grep -q "${run_dir}" /tmp/rd.err || { cat /tmp/rd.err; fail "$1: the message must name the run directory"; }
+}
+rm -rf /tmp/rd.real
+mv "${run_dir}" /tmp/rd.real
+ln -s /tmp/rd.real "${run_dir}"
+run_guard "run directory as a link"
+rm -f "${run_dir}"
+mkdir -m 0755 "${run_dir}"
+chown 45678:45678 "${run_dir}"
+run_guard "run directory of another user"
+if [ "${native}" = 1 ]; then
+	chown anixops-mesh:anixops-mesh "${run_dir}"
+	run_guard "run directory of the service user"
+fi
+chown 0:0 "${run_dir}"
+chmod 0775 "${run_dir}"
+run_guard "run directory writable by the group"
+chmod 0757 "${run_dir}"
+run_guard "run directory writable by everybody"
+chmod 0755 "${run_dir}"
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync with a sound run directory"
+rm -rf "${run_dir}"
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync must create a missing run directory"
+set -- $(ls -lnd "${run_dir}")
+[ "$1" = drwxr-xr-x ] && [ "$3" = 0 ] || fail "a created run directory must be 0755 of root, got $1 $3"
+rm -rf /tmp/rd.real /tmp/rd.out /tmp/rd.err
+end
+
 step "Translations through the web interface's catalog loader"
 ucode "${pkg_dir}/i18n-check.uc" || fail "translations"
 end

@@ -507,6 +507,18 @@ function run(mode, dir) {
 	return apply(uci, work, {}, 'remove');
 }
 
+function check_run_dir() {
+	let st = lstat(RUN_DIR);
+	if (st == null) {
+		if (system([ 'mkdir', '-m', '0755', RUN_DIR ]) != 0)
+			return `${RUN_DIR} could not be created`;
+		st = lstat(RUN_DIR);
+	}
+	if (st?.type != 'directory' || st.uid != 0 || (st.mode & 18) != 0)
+		return `${RUN_DIR} is not a real directory of root that only root can write; the rules are not changed`;
+	return null;
+}
+
 function main(mode) {
 	if (index([ 'sync', 'zone', 'clear', 'remove' ], mode) < 0) {
 		warn('usage: firewall.uc sync|zone|clear|remove\n');
@@ -517,7 +529,11 @@ function main(mode) {
 	// Runs are serialised by the caller's lock (the firewall script);
 	// copies a stopped run left behind go first (also the fixed name the
 	// first releases used).
-	system([ 'mkdir', '-p', RUN_DIR ]);
+	// RUN_DIR is also the service user's home: it must be a real directory
+	// of root that only root can write before anything is created in it.
+	const problem = check_run_dir();
+	if (problem != null)
+		return fail(problem);
 	system(`rm -rf ${TEMP} ${TEMP}.* ${RUN_DIR}/uci.*`);
 	const out = popen(`mktemp -d ${RUN_DIR}/uci.XXXXXX`, 'r');
 	const dir = trim(out?.read('all') ?? '');

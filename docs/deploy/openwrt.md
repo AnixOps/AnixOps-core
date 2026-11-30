@@ -100,12 +100,18 @@ config device 'main'
 | --- | --- |
 | 不存在 | 不做什么（接入时建立） |
 | 符号链接或不是目录 | 拒绝启动，`daemon.err` 记录，删除防火墙规则 |
-| 真实目录，属主 uid 为 0，或属主 uid 在 `/etc/passwd` 中没有条目（sysupgrade 之后数字 uid 变了，原用户已不存在） | `chmod 0700`，再 `chown -R -h` 到服务用户并记 `daemon.notice`。这样的目录此前只有 root（或已不存在的用户）能写，递归改属主是安全的。属主 uid 不存在（不是 0）时另有条件：该 uid 的旧进程可能写过这棵树，其中指向 root 文件（如 `/etc/shadow`）的硬链接会被一并改属主，`-h` 防不住硬链接，所以须 `/proc/sys/fs/protected_hardlinks` 为 1（此时该用户不能对不属于它的文件建硬链接）；不是 1 或读不出时拒绝启动，`daemon.err` 提示管理员检查目录后自行执行 `chown -R -h anixops-mesh:anixops-mesh /etc/anixops-mesh` |
+| 真实目录，属主 uid 为 0，或属主 uid 在 `/etc/passwd` 中没有条目（sysupgrade 之后数字 uid 变了，原用户已不存在） | `chmod 0700`，再由内向外逐项 `find -depth -exec chown -h ... \;` 到服务用户（顶层目录最后改），完成后再 `chmod 0700` 顶层目录，并记 `daemon.notice`。这样的目录此前只有 root（或已不存在的用户）能写，递归改属主是安全的。属主 uid 不存在（不是 0）时另有条件：该 uid 的旧进程可能写过这棵树，其中指向 root 文件（如 `/etc/shadow`）的硬链接会被一并改属主，`-h` 防不住硬链接，所以须 `/proc/sys/fs/protected_hardlinks` 为 1（此时该用户不能对不属于它的文件建硬链接）；不是 1 或读不出时拒绝启动，`daemon.err` 提示管理员检查目录后自行执行 `chown -R -h anixops-mesh:anixops-mesh /etc/anixops-mesh` |
 | 属服务用户 | 什么也不做。此后 root **永远不**对该目录做递归操作：服务用户可能在其中放了链接 |
 | 属其他现存用户 | 拒绝启动，`daemon.err` 记录，目录不改动 |
 | 服务用户不存在 | 拒绝启动，`daemon.err` 记录，目录不改动（重装软件包） |
 
 `chown -R` 必须带 `-h`：BusyBox 的 `chown` 不带 `-h` 时，`-R` 虽不跟随链接去遍历，但对遇到的链接仍调用 `chown(2)`，改的是链接指向的文件（源码 `coreutils/chown.c`：无 `-h` 时 `chown_func = chown`，有 `-h` 时为 `lchown`）。CI 在目录中放一个指向 root 文件的链接，迁移后该文件仍属 root。
+
+迁移用 `find "$dir" -depth -exec chown -h uid:gid {} \;` 而不是 `chown -R`：`-depth` 让顶层目录最后才改属主，期间服务用户拿不到目录的写权限。BusyBox 的 `FEATURE_FIND_DEPTH` 与 `FEATURE_FIND_EXEC` 在 OpenWrt 23.05、24.10、25.12 的默认配置中均为开启；`-exec ... +`（`FEATURE_FIND_EXEC_PLUS`）在 23.05 中关闭，所以用 `\;`。
+
+### 运行目录
+
+服务用户的家目录是 `/var/run/anixops-mesh`，与 root 一侧的运行目录相同：`Require-User` 没有家目录字段，`user_add` 默认把家目录设为 `/var/run/用户名`，不手工创建用户就无法改为 `/var/empty`。因此防火墙脚本和 `firewall.uc` 在使用该目录前先检查：不存在时以 `mkdir -m 0755` 创建；已存在时必须是真实目录（不是链接）、属主 uid 为 0、组和其他用户不可写，否则拒绝运行，不改动规则。CI 把它换成链接、改属主为其他用户或服务用户、改成组或其他用户可写，均要求同步失败，并要求缺失时自动重建。
 
 ### sysupgrade
 
