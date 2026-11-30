@@ -144,6 +144,8 @@ removal_cleanup() {
   cat <<'EOF'
 if [ -z "${IPKG_INSTROOT}" ]; then
 	/usr/libexec/anixops-mesh/firewall remove || true
+	/usr/bin/anixops-mesh restore-host > /dev/null 2>&1 || true
+	rm -rf /run/anixops-mesh-host /var/run/anixops-mesh
 	rm -rf /etc/anixops-mesh
 	logger -t anixops-mesh -p daemon.notice "removed with its device identity; revoke the device in the panel" 2>/dev/null || true
 fi

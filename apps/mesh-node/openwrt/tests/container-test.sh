@@ -557,6 +557,120 @@ echo msd_test > /etc/anixops-mesh/token
 as_service /etc/anixops-mesh/token
 end
 
+step "Host directory and leftovers of earlier versions"
+host_dir=/run/anixops-mesh-host
+old_lock=/run/anixops-mesh-host.lock
+old_mark=/run/anixops-mesh-bridge-active
+host_reset() {
+	[ -z "${holder:-}" ] || kill "${holder}" 2> /dev/null || true
+	holder=
+	rm -rf "${host_dir}" "${old_lock}" "${old_mark}" /tmp/hd-target
+}
+host_info() { ls -lnd "${host_dir}" | while read -r p _ o _; do echo "${p} ${o}"; done; }
+holder=
+host_reset
+# Missing: made 0700 for the service user.
+start_logged
+started || fail "a missing host directory must be made and the service started"
+[ "$(host_info)" = "drwx------ ${svc_uid}" ] || fail "the made host directory must be 0700 of the service user: $(host_info)"
+# Present and right: kept as it is.
+touch "${host_dir}/keep"
+start_logged
+started || fail "a right host directory must start"
+[ -e "${host_dir}/keep" ] || fail "a right host directory must not be touched"
+# A link: refused, nothing followed.
+host_reset
+mkdir /tmp/hd-target
+ln -s /tmp/hd-target "${host_dir}"
+start_logged
+if started; then fail "a link in place of the host directory must not start the service"; fi
+grep -q 'is a link' /tmp/fakebin/log || fail "the refusal of a link must be logged"
+[ -L "${host_dir}" ] || fail "the link must stay"
+[ "$(owner /tmp/hd-target)" = 0:0 ] || fail "the link's target must not be changed"
+# Another user's, or the wrong mode: refused, unchanged.
+host_reset
+mkdir -m 0700 "${host_dir}"
+chown 45678:45678 "${host_dir}"
+start_logged
+if started; then fail "a host directory of another user must not start the service"; fi
+grep -q 'not changed' /tmp/fakebin/log || fail "the refusal must be logged"
+[ "$(owner "${host_dir}")" = 45678:45678 ] || fail "a refused host directory must stay as it is"
+host_reset
+mkdir -m 0755 "${host_dir}"
+chown "${svc_owner}" "${host_dir}"
+start_logged
+if started; then fail "a host directory with mode 0755 must not start the service"; fi
+[ "$(owner "${host_dir}")" = "${svc_owner}" ] || fail "a refused host directory must stay as it is"
+case "$(ls -ld "${host_dir}")" in drwxr-xr-x*) ;; *) fail "a refused host directory's mode must stay" ;; esac
+# Root's empty directory (restore-host of an older package made it): handed
+# over. Root's with something in it: refused. (Not with a root service user:
+# then it is the service user's already.)
+if [ "${native}" = 1 ]; then
+	host_reset
+	mkdir -m 0700 "${host_dir}"
+	start_logged
+	started || fail "root's empty host directory must be handed over"
+	[ "$(host_info)" = "drwx------ ${svc_uid}" ] || fail "the handed-over host directory: $(host_info)"
+	host_reset
+	mkdir -m 0700 "${host_dir}"
+	echo x > "${host_dir}/host.lock"
+	start_logged
+	if started; then fail "root's host directory with files in it must not start the service"; fi
+	[ "$(owner "${host_dir}")" = 0:0 ] || fail "a refused host directory must stay root's"
+fi
+# The old mark (an empty one is a valid mark): restore-host removes it.
+host_reset
+: > "${old_mark}"
+start_logged
+started || fail "a leftover old mark must be cleaned and the service started"
+[ ! -e "${old_mark}" ] || fail "restore-host must remove the old mark"
+# A mark restore-host cannot read: refused, kept.
+host_reset
+echo 'not a mark' > "${old_mark}"
+start_logged
+if started; then fail "an unreadable old mark must not start the service"; fi
+grep -q 'restore-host failed' /tmp/fakebin/log || fail "the refusal must be logged"
+[ -e "${old_mark}" ] || fail "an unreadable old mark must be kept"
+# The old lock, not held: removed after the restore. A link is removed as a
+# link and its target stays.
+host_reset
+: > "${old_lock}"
+chmod 0600 "${old_lock}"
+start_logged
+started || fail "an old lock nobody holds must be removed and the service started"
+[ ! -e "${old_lock}" ] || fail "the old lock must be removed"
+host_reset
+echo target > /tmp/hd-target
+ln -s /tmp/hd-target "${old_lock}"
+start_logged
+[ "$(cat /tmp/hd-target)" = target ] || fail "a link as the old lock must not be followed"
+if started; then
+	[ ! -L "${old_lock}" ] || fail "a started service must have removed the old lock link"
+else
+	[ -L "${old_lock}" ] || fail "a refused start must leave the old lock link"
+fi
+# The old lock, held by a process: refused, kept.
+host_reset
+: > "${old_lock}"
+flock "${old_lock}" sleep 300 &
+holder=$!
+sleep 1
+start_logged
+if started; then fail "an old lock a process holds must not start the service"; fi
+grep -q 'not started' /tmp/fakebin/log || fail "the refusal must be logged"
+[ -e "${old_lock}" ] || fail "a held old lock must be kept"
+host_reset
+# The order: the host directory comes first, so a refusal there leaves the
+# old lock alone.
+mkdir -m 0700 "${host_dir}"
+chown 45678:45678 "${host_dir}"
+: > "${old_lock}"
+start_logged
+if started; then fail "a wrong host directory must refuse before anything else"; fi
+[ -e "${old_lock}" ] || fail "the old lock must stay while the host directory is refused"
+host_reset
+end
+
 step "procd wrapper exit codes"
 stub_install
 echo 8 > /tmp/stub/code
@@ -740,6 +854,27 @@ NETWORKS
 }
 write_networks ''
 
+# What the init script does as root before it starts the program: the host
+# directory (the host lock and the active mark) is the service user's. The
+# machine must also carry the advertised subnet, or the program withdraws
+# the advertisement: an address of 192.168.1.0/24 on a dummy interface (on
+# loopback when the kernel has no dummy link type); removed again below.
+host_dir=/run/anixops-mesh-host
+mkdir -p "${host_dir}"
+chmod 0700 "${host_dir}"
+chown "${svc_owner}" "${host_dir}"
+lan_dev=anixlan0
+ip link add "${lan_dev}" type dummy 2> /dev/null || lan_dev=lo
+ip addr add 192.168.1.1/24 dev "${lan_dev}" || fail "no address for the advertised subnet"
+ip link set "${lan_dev}" up || true
+lan_remove() {
+	if [ "${lan_dev}" = lo ]; then
+		ip addr del 192.168.1.1/24 dev lo 2> /dev/null || true
+	else
+		ip link del "${lan_dev}" 2> /dev/null || true
+	fi
+}
+
 # The service, run directly: the first configuration read comes at once and
 # the first report after 10 seconds (slower under emulation).
 "${program}" device --state-dir "${state}" > /tmp/device.out 2> /tmp/device.err &
@@ -831,14 +966,35 @@ fi
 [ -z "$(not_owned "${state}" "${svc_owner}")" ] || fail "the running service wrote files that are not the service user's"
 "${program}" device-status --state-dir "${state}" > /tmp/status.json 2> /dev/null || fail "device-status of the running network"
 [ "$(json /tmp/status.json '@.ok')" = true ] || fail "device-status ok with a network"
-# TODO(#501): once the managed device routes subnets through the nft
-# router (core #501) and the host lock and active mark live in a directory
-# the service user can write (the follow-up that moves them to
-# /run/anixops-mesh-host/), assert here that the table, the forwarding
-# switch and the advertisement of 192.168.1.0/24 are in place for the
-# switched device. Until then main withdraws the advertisement with an
-# alert (not asserted: it comes from the program, not from this package),
-# and what is asserted is that the network runs as the service user.
+# The switched full node routes the advertised subnet (core #501): its nft
+# table, the forwarding switch and the host directory's files, all made by
+# the service user. The table is made by the nft child process, which has
+# CAP_NET_ADMIN only through the ambient set (so this also proves that).
+command -v nft > /dev/null || fail "nft is missing (firewall4 should have brought it)"
+tries=0
+until nft list tables 2> /tmp/nft.err | grep -q 'anixops_router_'; do
+	kill -0 "${device}" 2> /dev/null || { cat /tmp/device.err; fail "device stopped by itself"; }
+	tries=$((tries + 1))
+	[ "${tries}" -lt 60 ] || { cat /tmp/nft.err /tmp/device.err; nft list tables || true; fail "the subnet router's nft table was not set up"; }
+	sleep 1
+done
+[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || fail "IPv4 forwarding must be on for the subnet router"
+"${program}" device-status --state-dir "${state}" > /tmp/status.json 2> /dev/null || fail "device-status with the subnet router"
+for code in advertise_withdrawn subnet_router_lock_held external_bridge_lock_held external_bridge_cleanup_failed; do
+	if grep -q "\"${code}\"\|${code}" /tmp/status.json; then
+		cat /tmp/status.json /tmp/device.err
+		fail "the status must not carry ${code}"
+	fi
+done
+if grep -q 'advertise_withdrawn' /tmp/device.err; then
+	cat /tmp/device.err
+	fail "the advertisement of 192.168.1.0/24 was withdrawn"
+fi
+for file in host.lock bridge-active; do
+	[ -f "${host_dir}/${file}" ] || fail "${host_dir}/${file} missing"
+	[ "$(owner "${host_dir}/${file}")" = "${svc_owner}" ] || fail "${host_dir}/${file} must belong to the service user, not $(owner "${host_dir}/${file}")"
+done
+[ "$(owner "${host_dir}")" = "${svc_owner}" ] || fail "the host directory must stay the service user's"
 
 # SIGTERM: stops its networks, removes the status socket and exits 0.
 kill -TERM "${device}"
@@ -855,6 +1011,10 @@ code=0
 wait "${device}" || code=$?
 [ "${code}" = 0 ] || fail "device must exit 0 after SIGTERM (got ${code})"
 [ ! -e "${state}/status.sock" ] || fail "status socket left behind"
+lan_remove
+if nft list tables 2> /dev/null | grep -q 'anixops_router_'; then
+	fail "the subnet router's table must go with the service"
+fi
 code=0
 "${program}" device-status --state-dir "${state}" > /dev/null 2>&1 || code=$?
 [ "${code}" = 1 ] || fail "device-status without a service must exit 1 (got ${code})"

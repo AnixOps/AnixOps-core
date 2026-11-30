@@ -426,6 +426,7 @@ jobs:
           # the test runs a network on it. The host network is the runner's
           # own throwaway one; the interface goes when the program stops.
           docker run --rm --network host --cap-add NET_ADMIN --device /dev/net/tun \
+            --security-opt systempaths=unconfined \
             -v "${PWD}/dist/openwrt:/pkgs:ro" \
             -v "${PWD}/apps/mesh-node/openwrt/tests:/tests:ro" \
             -v "${RUNNER_TEMP}/panel-tls/ca.pem:/panel-ca.pem:ro" \
