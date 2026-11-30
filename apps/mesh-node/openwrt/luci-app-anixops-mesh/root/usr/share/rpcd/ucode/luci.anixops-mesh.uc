@@ -5,7 +5,7 @@
 
 'use strict';
 
-import { popen, writefile, unlink, stat, lstat } from 'fs';
+import { popen, writefile, readfile, unlink, rmdir, stat, lstat, lsdir } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
@@ -21,6 +21,20 @@ const MAX_SUBNETS = 16;
 // The program's limit for a region-change reason, in characters
 // (docs/deploy/mesh-device.md).
 const MAX_REASON_CHARS = 500;
+// Seconds the enrollment program may run before it is killed. It runs in
+// the background (its request returns at once) and is killed only after the
+// program's own worst case: a kill after the panel has consumed the
+// one-time credential but before the state is written would leave no
+// identity. `enroll --regions` takes at most the directory GET
+// (REQUEST_TIMEOUT 30 s, connect included) + the measurement
+// (MEASURE_LIMIT 60 s, apps/mesh-node/src/device_run.rs) + the enroll POST
+// (30 s) = 120 s; 180 s leaves a margin of 60 s.
+const LIMIT_ENROLL = 180;
+// Output kept from the enrollment, in bytes.
+const MAX_OUTPUT = 1048576;
+// Root's directory of the task directories: the same real, root-only
+// directory the firewall script checks (it is also the service user's home).
+const RUN_DIR = '/var/run/anixops-mesh';
 
 function quote(value) {
 	return "'" + replace(`${value}`, "'", "'\\''") + "'";
@@ -35,6 +49,25 @@ function run(command) {
 	const output = proc.read('all') ?? '';
 	const code = proc.close();
 	return { code, output };
+}
+
+// Same check as the firewall script's check_run_dir: a real directory of
+// root that nobody else can write, made 0755 when missing.
+function run_dir_ok() {
+	let st = lstat(RUN_DIR);
+	if (st == null) {
+		if (system([ 'mkdir', '-m', '0755', RUN_DIR ]) != 0)
+			return false;
+		st = lstat(RUN_DIR);
+	}
+	return st?.type == 'directory' && st.uid == 0 && (st.mode & 18) == 0;
+}
+
+// Panel address as the program takes it (docs/deploy/mesh-device.md):
+// https://host[:port], no path, user part, query or fragment.
+function valid_control(value) {
+	return type(value) == 'string' && length(value) <= 256 &&
+		match(value, /^https:\/\/[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$/) != null;
 }
 
 // The program reports errors as one JSON line, the last line of standard
@@ -54,6 +87,152 @@ function error_kind(output) {
 		return null;
 	const kind = parsed.error;
 	return (type(kind) == 'string' && match(kind, /^[a-z0-9_]{1,64}$/)) ? kind : null;
+}
+
+// The background enrollment. Nothing here depends on rpcd's event loop: one
+// synchronous call starts a detached shell job, and the job's end is
+// noticed lazily by `status` and `enroll` (poll_enroll). The job lives in a
+// task directory (0700, made by mktemp -d in RUN_DIR) with the files
+//   CONTROL, TOKEN_PATH, STARTED  written here before the start,
+//   OUT (output of the program), PID (the program), RC (exit code, made
+//   atomically when the program has ended) written by the job.
+// `status` reports `enroll_task`: null, or { state: 'running' }, or
+// { state: 'done', result }. After an rpcd restart a task directory found
+// in RUN_DIR is taken over from its files.
+const TASK_FILES = [ 'CONTROL', 'TOKEN_PATH', 'STARTED', 'OUT', 'PID', 'PID.tmp', 'RC', 'RC.tmp' ];
+let enrolling = false;
+let enroll_task = null;
+let task = null;
+
+function task_dir_ok(dir) {
+	const st = lstat(dir);
+	return st != null && st.type == 'directory' && st.uid == 0 && (st.mode & 63) == 0;
+}
+
+// Seconds since boot (/proc/uptime): a monotonic clock for the task's
+// age. The wall clock jumps when NTP first sets it, often right after boot
+// when a first enrollment is likely; the task directory is on tmpfs and
+// gone after a reboot, so a start time in seconds since boot stays valid.
+function uptime() {
+	const text = readfile('/proc/uptime', 64) ?? '';
+	const secs = +split(trim(text), ' ')[0];
+	return (secs >= 0) ? int(secs) : null;
+}
+
+// Reads a small file of the task directory; null when absent.
+function task_read(dir, name, limit) {
+	const info = lstat(`${dir}/${name}`);
+	if (info == null || info.type != 'file')
+		return null;
+	return readfile(`${dir}/${name}`, limit ?? 4096);
+}
+
+// Removes the credential file and the task directory, whatever its state.
+function task_cleanup(t) {
+	if (t.token != null && match(t.token, /^\/tmp\/anixops-mesh-enroll\.[A-Za-z0-9]{6}$/))
+		unlink(t.token);
+	for (let name in TASK_FILES)
+		unlink(`${t.dir}/${name}`);
+	rmdir(t.dir);
+}
+
+// Kills the program of the task, only while its command line is still ours.
+function task_kill(t) {
+	const pid = trim(task_read(t.dir, 'PID') ?? '');
+	if (!match(pid, /^[0-9]{1,9}$/))
+		return;
+	const cmdline = readfile(`/proc/${pid}/cmdline`, 65536);
+	if (cmdline != null && index(cmdline, `${PROGRAM}\0enroll\0`) >= 0)
+		system([ 'kill', '-KILL', pid ]);
+}
+
+// The result of the enrollment from its exit code and output; the steps
+// after a success run here, synchronously (local and quick).
+function enroll_result(control, code, output) {
+	if (code == 8)
+		return { result: 'rejected' };
+	if (code == 9)
+		return { result: 'unreachable' };
+	if (code != 0)
+		return { result: 'error', error: error_kind(output) };
+
+	const uci = cursor();
+	uci.load('anixops-mesh');
+	uci.set('anixops-mesh', 'main', 'control', control);
+	uci.set('anixops-mesh', 'main', 'enabled', '1');
+	uci.commit('anixops-mesh');
+	run(`${INIT} enable`);
+	run(`${INIT} restart`);
+	return { result: 'ok' };
+}
+
+// Takes over a task directory left by an earlier rpcd (or a start that
+// failed half way): the first valid one in RUN_DIR. Others are removed.
+function adopt_task() {
+	if (task != null)
+		return;
+	const rd = lstat(RUN_DIR);
+	if (rd == null || rd.type != 'directory' || rd.uid != 0 || (rd.mode & 18) != 0)
+		return;
+	let names = null;
+	try {
+		names = lsdir(RUN_DIR);
+	}
+	catch (e) {
+		names = null;
+	}
+	for (let name in names ?? []) {
+		if (!match(name, /^enroll\.[A-Za-z0-9]{6}$/))
+			continue;
+		const dir = `${RUN_DIR}/${name}`;
+		if (!task_dir_ok(dir))
+			continue;
+		const token = trim(task_read(dir, 'TOKEN_PATH') ?? '');
+		const t = { dir, token: token != '' ? token : null,
+			control: trim(task_read(dir, 'CONTROL') ?? ''), started: null };
+		if (task != null || !valid_control(t.control)) {
+			task_cleanup(t);
+			continue;
+		}
+		const started = +trim(task_read(dir, 'STARTED') ?? '');
+		// A start time that is not seconds since this boot (or that cannot
+		// be read) counts from now: the task is never killed early.
+		const now = uptime() ?? 0;
+		t.started = (started >= 0 && started <= now && trim(task_read(dir, 'STARTED') ?? '') != '') ? started : now;
+		task = t;
+		enrolling = true;
+		enroll_task = { state: 'running' };
+	}
+}
+
+// Completes the background enrollment when it has ended (RC exists), or
+// ends it when it has run longer than LIMIT_ENROLL (killed, `timeout`).
+function poll_enroll() {
+	adopt_task();
+	if (task == null)
+		return;
+	const t = task;
+	let result = null;
+	const rc = task_read(t.dir, 'RC');
+	if (rc != null) {
+		const output = task_read(t.dir, 'OUT', MAX_OUTPUT) ?? '';
+		try {
+			result = enroll_result(t.control, +trim(rc), output);
+		}
+		catch (e) {
+			result = { result: 'error' };
+		}
+	}
+	else if (uptime() != null && uptime() - t.started > LIMIT_ENROLL) {
+		task_kill(t);
+		result = { result: 'timeout' };
+	}
+	if (result == null)
+		return;
+	task_cleanup(t);
+	task = null;
+	enrolling = false;
+	enroll_task = { state: 'done', result };
 }
 
 // The program's subcommands, read once per installed program (rpcd keeps
@@ -99,13 +278,6 @@ function capabilities() {
 function enroll_options() {
 	capabilities();
 	return capability_cache?.enroll_options ?? [];
-}
-
-// Panel address as the program takes it (docs/deploy/mesh-device.md):
-// https://host[:port], no path, user part, query or fragment.
-function valid_control(value) {
-	return type(value) == 'string' && length(value) <= 256 &&
-		match(value, /^https:\/\/[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$/) != null;
 }
 
 // One-time enrollment credential (docs/deploy/mesh-device.md): `mse_`,
@@ -305,6 +477,7 @@ function region_request_result(args) {
 const methods = {
 	status: {
 		call: function() {
+			poll_enroll();
 			const conf = settings();
 			const commands = capabilities();
 			const region = region_state(STATE_DIR);
@@ -321,6 +494,9 @@ const methods = {
 				// mesh forwarding and listening ports are closed.
 				firewall_failed: stat('/var/run/anixops-mesh/firewall-failed') != null,
 				requested: conf.advertise,
+				// The background enrollment: null, running, or done with
+				// its result.
+				enroll_task,
 				supported: {
 					device: index(commands, 'device') >= 0,
 					enroll: index(commands, 'enroll') >= 0,
@@ -379,6 +555,10 @@ const methods = {
 		}
 	},
 
+	// One enrollment at a time: the program writes the state directory. It
+	// runs in the background: the request returns { result: 'started' } at
+	// once and `status` reports `enroll_task`, so that no HTTP request has to
+	// wait for the panel.
 	enroll: {
 		args: { control: 'control', token: 'token', regions: false },
 		call: function(req) {
@@ -395,41 +575,60 @@ const methods = {
 				return { result: 'unsupported' };
 			if (regions === true && index(enroll_options(), 'regions') < 0)
 				return { result: 'unsupported' };
+			poll_enroll();
+			if (enrolling)
+				return { result: 'busy' };
+			if (!run_dir_ok())
+				return { result: 'error' };
 
+			// The task directory (0700, unique name).
+			const made_dir = run(`umask 077 && mktemp -d ${RUN_DIR}/enroll.XXXXXX`);
+			const dir = trim(made_dir.output);
+			if (made_dir.code != 0 || !match(dir, /^\/var\/run\/anixops-mesh\/enroll\.[A-Za-z0-9]{6}$/))
+				return { result: 'error' };
+			const t = { dir, token: null, control, started: uptime() ?? 0 };
 			// The credential goes to a 0600 file in /tmp (memory, never the
-			// flash) and is removed right after; it never appears in a
-			// command line.
+			// flash) and is removed when the program has ended; it never
+			// appears in a command line.
 			const made = run('umask 077 && mktemp /tmp/anixops-mesh-enroll.XXXXXX');
 			const path = trim(made.output);
-			if (made.code != 0 || !match(path, /^\/tmp\/anixops-mesh-enroll\.[A-Za-z0-9]{6}$/))
+			if (made.code != 0 || !match(path, /^\/tmp\/anixops-mesh-enroll\.[A-Za-z0-9]{6}$/)) {
+				task_cleanup(t);
 				return { result: 'error' };
-			let out;
-			if (!writefile(path, token + '\n')) {
-				unlink(path);
+			}
+			t.token = path;
+			if (!writefile(path, token + '\n') ||
+			    !writefile(`${dir}/TOKEN_PATH`, path) ||
+			    !writefile(`${dir}/CONTROL`, control) ||
+			    !writefile(`${dir}/STARTED`, `${t.started}`)) {
+				task_cleanup(t);
 				return { result: 'error' };
 			}
 			// A new state directory is made 0700 and belongs to the service
 			// user, which the program then becomes (an existing one is left
 			// as it is; the init script hands it over at the next start).
 			run(`umask 077 && if ! [ -e ${quote(STATE_DIR)} ] && ! [ -L ${quote(STATE_DIR)} ]; then mkdir ${quote(STATE_DIR)} && chown ${SERVICE_USER}:"$(id -gn ${SERVICE_USER})" ${quote(STATE_DIR)}; fi`);
-			out = run(`${PROGRAM} enroll --control ${quote(control)} --token-file ${quote(path)} --state-dir ${quote(STATE_DIR)}${regions === true ? ' --regions' : ''}`);
-			unlink(path);
 
-			if (out.code == 8)
-				return { result: 'rejected' };
-			if (out.code == 9)
-				return { result: 'unreachable' };
-			if (out.code != 0)
-				return { result: 'error', error: error_kind(out.output) };
-
-			const uci = cursor();
-			uci.load('anixops-mesh');
-			uci.set('anixops-mesh', 'main', 'control', control);
-			uci.set('anixops-mesh', 'main', 'enabled', '1');
-			uci.commit('anixops-mesh');
-			run(`${INIT} enable`);
-			run(`${INIT} restart`);
-			return { result: 'ok' };
+			// One synchronous call that returns at once: a detached job runs
+			// the program (arguments are positional parameters, never part of
+			// a command line), then records its exit code atomically.
+			const argv = [ PROGRAM, 'enroll', '--control', control, '--token-file', path, '--state-dir', STATE_DIR ];
+			if (regions === true)
+				push(argv, '--regions');
+			const script = 'd=$1; t=$2; shift 2; ( umask 077; "$@" > "$d/OUT" 2>&1 < /dev/null & p=$!; ' +
+				'echo $p > "$d/PID.tmp" && mv "$d/PID.tmp" "$d/PID"; wait $p; rc=$?; rm -f "$t"; ' +
+				'echo $rc > "$d/RC.tmp" && mv "$d/RC.tmp" "$d/RC" ) > /dev/null 2>&1 < /dev/null &';
+			const args = [ '/bin/sh', '-c', script, 'sh', dir, path ];
+			for (let a in argv)
+				push(args, a);
+			if (system(args) != 0) {
+				task_cleanup(t);
+				return { result: 'error' };
+			}
+			task = t;
+			enrolling = true;
+			enroll_task = { state: 'running' };
+			return { result: 'started' };
 		}
 	},
 

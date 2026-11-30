@@ -60,6 +60,8 @@ const ENROLL_RESULTS = {
 	unsupported: _('Not supported by the installed program version.'),
 	rejected: _('The panel rejected the enrollment credential. Request a new credential from the administrator.'),
 	unreachable: _('The panel is unreachable or returned an invalid response.'),
+	busy: _('Another enrollment is in progress. Try again later.'),
+	timeout: _('The program did not finish in time. Try again later.'),
 	error: _('Enrollment failed.')
 };
 
@@ -118,6 +120,33 @@ return view.extend({
 	},
 
 	enrollDialog: function(status) {
+		function finish(res) {
+			const message = ENROLL_RESULTS[res.result] || ENROLL_RESULTS.error;
+			ui.hideModal();
+			ui.addNotification(null, E('p', {}, [ message ]), res.result === 'ok' ? 'info' : 'danger');
+			if (res.result === 'ok')
+				window.setTimeout(function() { location.reload(); }, 1500);
+		}
+		// Polls `status` every 2 seconds until the background enrollment is
+		// done; a failed poll is tried again. The result is that of the program.
+		function waitEnroll() {
+			return new Promise(function(resolve) {
+				function poll() {
+					callStatus().then(function(res) {
+						const task = res.enroll_task;
+						if (task && task.state === 'done')
+							resolve(task.result || { result: 'error' });
+						else if (task && task.state === 'running')
+							window.setTimeout(poll, 2000);
+						else
+							resolve({ result: 'error' });
+					}, function() {
+						window.setTimeout(poll, 2000);
+					});
+				}
+				window.setTimeout(poll, 2000);
+			});
+		}
 		const control = E('input', {
 			'class': 'cbi-input-text', 'type': 'text', 'value': status.control || '',
 			'placeholder': 'https://panel.example.com'
@@ -157,12 +186,16 @@ return view.extend({
 					'class': 'btn cbi-button-action',
 					'click': ui.createHandlerFn(this, function() {
 						return callEnroll(control.value.trim(), token.value.trim(), canRegions ? regions.checked : undefined).then(function(res) {
-							const message = ENROLL_RESULTS[res.result] || ENROLL_RESULTS.error;
 							token.value = '';
-							ui.hideModal();
-							ui.addNotification(null, E('p', {}, [ message ]), res.result === 'ok' ? 'info' : 'danger');
-							if (res.result === 'ok')
-								window.setTimeout(function() { location.reload(); }, 1500);
+							if (res.result !== 'started')
+								return finish(res);
+							// The program runs in the background (a request would not
+							// outlast the web server's limit): poll until it is done.
+							ui.showModal(_('Enroll device'), [
+								E('p', { 'class': 'spinning' }, [ _('Enrolling…') ]),
+								E('p', { 'class': 'cbi-value-description' }, [ _('This may take a few minutes. Keep this page open.') ])
+							]);
+							return waitEnroll().then(finish);
 						});
 					})
 				}, [ _('Enroll') ])

@@ -168,6 +168,8 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 | `request_region` | 写 | 提交地区变更申请（参数 `region`、可选 `reason`） |
 | `withdraw_region` | 写 | 撤回待处理的地区变更申请 |
 
+除 `enroll` 外，rpcd 后端同步调用程序（与改动前相同）：`status`、`request_subnets`、`request_region`、`withdraw_region` 的运行时间由程序自身的限制约束（面板请求最长约 30 秒，见 `apps/mesh-node/src/https.rs` 的 `REQUEST_TIMEOUT`），低于 uhttpd 的 ubus 网关默认的 60 秒。`enroll` 最长约 120 秒（目录请求 30 秒 + 测量 `MEASURE_LIMIT` 60 秒 + 登记请求 30 秒），在后台运行，不依赖 rpcd 的事件循环或延迟应答（各版本的 rpcd 行为不一致）：校验通过后，后端以一次立即返回的同步调用启动一个脱离的 shell 任务，立即返回 `{ "result": "started" }`（校验错误与 `busy` 仍立即返回）。任务在 `/var/run/anixops-mesh` 下由 `mktemp -d` 创建的 0700 目录中运行（该目录须通过与防火墙脚本相同的检查：root 所属的真实目录、仅 root 可写，否则返回 `error`），程序的参数以位置参数传入（不拼接命令行），输出写入该目录的 `OUT`，程序结束后原子地写入退出码 `RC`。任务的完成由 `status` 与新的 `enroll` 调用惰性处理：发现 `RC` 即读取输出（至多 1 MiB）、按原有规则映射结果、同步执行后续步骤（写 UCI、`init enable`、`init restart`）、删除凭据文件与任务目录；无 `RC` 且运行超过 180 秒（内存中的起始时间，rpcd 重启后取目录内的 `STARTED`）则校验 `/proc/PID/cmdline` 仍是该程序后以 SIGKILL 结束，结果为 `timeout`。网页每 2 秒轮询 `status`，其 `enroll_task` 为 `null`（无任务）、`{ "state": "running" }` 或 `{ "state": "done", "result": … }`，`result` 即原先 `enroll` 返回的对象（`ok`、`rejected`、`unreachable`、`timeout` 等）。180 秒不小于程序自身的最坏情况 120 秒，避免在面板已消耗一次性凭据、本机状态尚未写入时被强杀；凭据文件在任何结果下都会删除。rpcd 重启后，`status` 按任务目录中的文件接管未完成的任务。已有接入在进行时再次调用 `enroll` 返回 `busy`，不运行程序。不需要 `ucode-mod-uloop`。
+
 ### 接入
 
 面板地址只接受 `https://主机[:端口]`，与程序的 `--control` 相同（见 [`mesh-device.md`](mesh-device.md)），不含路径、用户名、查询参数与需要转义的字符；入网凭据须以 `mse_` 开头、只含可见 ASCII 字符、不超过 256 字节。凭据写入 `/tmp`（内存）中权限 0600 的临时文件，以 `--token-file` 交给 `anixops-mesh enroll`，调用结束立即删除，不出现在任何命令行中，也不写入闪存。成功后保存面板地址、启用并重启服务。程序退出码 8 显示「面板拒绝了该入网凭据」，9 显示「无法连接面板」。程序的 `capabilities` 在 `enroll_options` 中列出 `regions` 时，接入对话框提供「测量到各地区的时延」选项（默认关闭；重新接入时按设备当前状态预先勾选），勾选后 `enroll` 的可选参数 `regions` 为 `true`，后端在命令行追加 `--regions`；`regions` 不是布尔值时返回 `invalid_regions`，程序不支持时返回 `unsupported`。状态方法另返回 `supported.regions` 与 `regions`（仅由状态目录中 `device.json` 的 `regions` 是否为 `true` 得出，不返回该文件的其他内容），接入表格据此显示「地区测量」的开关状态。
@@ -206,7 +208,7 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 - 软件包进入签名的软件源（opkg 使用 usign、apk 使用 OpenWrt 的签名密钥）；之前以本地文件安装，校验发布附带的 SHA-256 与构建证明。
 - 体积上限：需求以 16 MB 闪存路由器可安装为准；CI 先报告大小，跨架构的实际数值出来后设定硬性上限。
 - 服务的权限收敛（见「procd 服务」）。
-- rpcd 后端同步调用程序：`device-status` 最长 3 秒，多个页面同时打开时占用 rpcd；改为异步调用待评估。
+- rpcd 后端同步调用程序（`enroll` 除外，见「网页插件」）：`device-status` 最长 3 秒，面板请求最长约 30 秒，期间占用 rpcd。
 - 子网路由覆盖（已知限制）：`PUT /v1/mesh/subnet_route` 只在由 Agent 管理的模式下生效，独立 `run` 不读取覆盖。只装网页插件、不装 Agent 的路由器上，因本机已有路由（含 `unreachable` 私有前缀）而被判为本地的网段无法改为经组网转发；需要时改用 Agent 管理模式。见 `docs/manual-intervention.md`「独立运行的路由器无法覆盖子网路由」。
 
 ## 接管软件包安装的原程序（R35 第 3 条）

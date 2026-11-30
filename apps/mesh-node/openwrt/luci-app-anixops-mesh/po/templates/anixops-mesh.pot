@@ -16,6 +16,9 @@ msgstr ""
 msgid "Alert"
 msgstr ""
 
+msgid "Another enrollment is in progress. Try again later."
+msgstr ""
+
 msgid "Approved"
 msgstr ""
 
@@ -47,6 +50,9 @@ msgid "Enroll"
 msgstr ""
 
 msgid "Enroll again"
+msgstr ""
+
+msgid "Enrolling…"
 msgstr ""
 
 msgid "Enroll device"
@@ -319,6 +325,9 @@ msgstr ""
 msgid "The panel rejected the region code or the reason."
 msgstr ""
 
+msgid "The program did not finish in time. Try again later."
+msgstr ""
+
 msgid "The reason must not exceed 500 characters."
 msgstr ""
 
@@ -362,4 +371,7 @@ msgid "Withdraw request"
 msgstr ""
 
 msgid "Yes"
+msgstr ""
+
+msgid "This may take a few minutes. Keep this page open."
 msgstr ""

@@ -19,6 +19,9 @@ msgstr "通告的局域网网段"
 msgid "Alert"
 msgstr "告警"
 
+msgid "Another enrollment is in progress. Try again later."
+msgstr "另一个接入正在进行，请稍后再试。"
+
 msgid "Approved"
 msgstr "已批准"
 
@@ -51,6 +54,9 @@ msgstr "接入"
 
 msgid "Enroll again"
 msgstr "重新接入"
+
+msgid "Enrolling…"
+msgstr "正在接入…"
 
 msgid "Enroll device"
 msgstr "接入设备"
@@ -322,6 +328,9 @@ msgstr "面板拒绝了该入网凭据，请向管理员申请新的凭据。"
 msgid "The panel rejected the region code or the reason."
 msgstr "面板拒绝了该地区代码或原因。"
 
+msgid "The program did not finish in time. Try again later."
+msgstr "程序未在限定时间内完成，请稍后再试。"
+
 msgid "The reason must not exceed 500 characters."
 msgstr "原因不得超过 500 个字符。"
 
@@ -366,3 +375,6 @@ msgstr "撤回申请"
 
 msgid "Yes"
 msgstr "是"
+
+msgid "This may take a few minutes. Keep this page open."
+msgstr "此过程可能需要几分钟，请保持本页面打开。"
