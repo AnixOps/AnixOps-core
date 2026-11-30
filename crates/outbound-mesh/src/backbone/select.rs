@@ -2,10 +2,11 @@
 //! transit, region policy, and the hysteresis of switching (spec §17.3.5,
 //! appendix A.6 item 3, A.9).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use super::config::BackboneSettings;
+use super::metrics::STABLE_FOR;
 use super::region::RegionId;
 use super::topology::Topology;
 use super::BackboneId;
@@ -26,6 +27,10 @@ pub const RECOVERY_RATIO: f64 = 0.9;
 pub const SWITCH_HOLD: Duration = Duration::from_secs(5);
 pub const RECOVERY_HOLD: Duration = Duration::from_secs(30);
 pub const MIN_SWITCH_INTERVAL: Duration = Duration::from_secs(60);
+/// The first choice waits at most this long for a direct link to the
+/// egress region that is up but still inside its stable period (spec
+/// §17.3.5 step 4, appendix A.9).
+pub const INITIAL_HOLD: Duration = STABLE_FOR;
 
 /// The local view of one link to a member, when it is usable.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,6 +93,8 @@ pub struct View<'a> {
     pub topology: &'a Topology,
     /// This node's usable links.
     pub links: &'a BTreeMap<BackboneId, LocalLink>,
+    /// Peers whose link is up with forward secrecy but not yet usable.
+    pub qualifying: &'a BTreeSet<BackboneId>,
     /// Transits marked unusable for a region by RelayUnreachable (A.5).
     pub blocked: &'a dyn Fn(BackboneId, &RegionId) -> bool,
 }
@@ -95,6 +102,21 @@ pub struct View<'a> {
 impl View<'_> {
     fn region_of(&self, id: BackboneId) -> Option<&RegionId> {
         self.settings.region_of(id)
+    }
+
+    /// Whether a direct link to an egress of `region` for `prefix` is
+    /// still qualifying: allowed by policy, up, but not yet usable.
+    pub fn qualifying_direct(&self, prefix: &IpNet, region: &RegionId) -> bool {
+        let me = self.settings.id;
+        if self.settings.link_denied(&self.settings.region, region) {
+            return false;
+        }
+        self.topology.exits_for(prefix).into_iter().any(|egress| {
+            egress != me
+                && self.region_of(egress) == Some(region)
+                && !self.links.contains_key(&egress)
+                && self.qualifying.contains(&egress)
+        })
     }
 
     /// Every allowed path to `prefix` in `region` (spec §17.3.5 steps 1–3).
@@ -222,6 +244,8 @@ pub struct Route {
     pub since: Instant,
     last_switch: Option<Instant>,
     pending: Option<(Pending, Instant)>,
+    /// When the first choice began to wait for a qualifying direct link.
+    waiting_since: Option<Instant>,
 }
 
 /// Paths of every foreign prefix.
@@ -320,12 +344,30 @@ impl Selector {
         hint: Option<Reason>,
         now: Instant,
     ) -> Option<Change> {
+        self.evaluate_held(prefix, region, candidates, false, hint, now)
+    }
+
+    /// [`Selector::evaluate`] with the first-choice hold: while `qualifying`
+    /// (a direct link to the destination's egress is up but not yet usable)
+    /// and no healthy direct path exists, a prefix that has never had a
+    /// route waits up to [`INITIAL_HOLD`] from its first candidate. A route
+    /// that lost its path is never held.
+    pub fn evaluate_held(
+        &mut self,
+        prefix: IpNet,
+        region: &RegionId,
+        candidates: &[Path],
+        qualifying: bool,
+        hint: Option<Reason>,
+        now: Instant,
+    ) -> Option<Change> {
         let route = self.routes.entry(prefix).or_insert_with(|| Route {
             region: region.clone(),
             path: None,
             since: now,
             last_switch: None,
             pending: None,
+            waiting_since: None,
         });
         if route.region != *region {
             *route = Route {
@@ -334,10 +376,25 @@ impl Selector {
                 since: now,
                 last_switch: None,
                 pending: None,
+                waiting_since: None,
             };
         }
         let Some(current) = route.path else {
+            if route.last_switch.is_none() {
+                if candidates.is_empty() {
+                    route.waiting_since = None;
+                } else {
+                    let waiting = *route.waiting_since.get_or_insert(now);
+                    if qualifying
+                        && !candidates.iter().any(Path::healthy_direct)
+                        && now.saturating_duration_since(waiting) < INITIAL_HOLD
+                    {
+                        return None;
+                    }
+                }
+            }
             let to = initial(candidates)?;
+            route.waiting_since = None;
             route.path = Some(to);
             route.since = now;
             route.last_switch = Some(now);
@@ -444,6 +501,7 @@ mod tests {
         settings: BackboneSettings,
         topology: Topology,
         links: BTreeMap<BackboneId, LocalLink>,
+        qualifying: BTreeSet<BackboneId>,
     }
 
     impl World {
@@ -459,6 +517,7 @@ mod tests {
                 settings,
                 topology,
                 links: BTreeMap::new(),
+                qualifying: BTreeSet::new(),
             }
         }
 
@@ -517,6 +576,7 @@ mod tests {
                 settings: &self.settings,
                 topology: &self.topology,
                 links: &self.links,
+                qualifying: &self.qualifying,
                 blocked: &blocked,
             }
             .candidates(&net(prefix), &rid(region))
@@ -732,6 +792,92 @@ mod tests {
         s.evaluate(p, &r, &c, None, t0 + secs(60));
         let change = s.evaluate(p, &r, &c, None, t0 + secs(65)).unwrap();
         assert_eq!(change.to.unwrap().via, Some(42));
+    }
+
+    fn held(
+        s: &mut Selector,
+        c: &[Path],
+        qualifying: bool,
+        at: Instant,
+    ) -> Option<Change> {
+        s.evaluate_held(net("10.21.0.0/16"), &rid("ap"), c, qualifying, None, at)
+    }
+
+    #[test]
+    fn initial_waits_for_a_qualifying_direct_that_becomes_usable() {
+        let t0 = Instant::now();
+        let mut s = Selector::new();
+        let transit_only = [transit(21, 41, 80.0)];
+        assert!(held(&mut s, &transit_only, true, t0).is_none());
+        assert!(held(&mut s, &transit_only, true, t0 + secs(5)).is_none());
+        assert_eq!(s.first_hop(&net("10.21.0.0/16")), None);
+        let c = [direct(21, 100.0, 0.0), transit(21, 41, 80.0)];
+        let change = held(&mut s, &c, false, t0 + secs(6)).unwrap();
+        assert_eq!(change.reason, Reason::Initial);
+        assert_eq!(change.to.map(|p| route(&p)), Some((21, None)));
+    }
+
+    #[test]
+    fn initial_hold_ends_after_the_stable_period() {
+        let t0 = Instant::now();
+        let mut s = Selector::new();
+        let c = [transit(21, 41, 80.0)];
+        assert!(held(&mut s, &c, true, t0).is_none());
+        assert!(held(&mut s, &c, true, t0 + INITIAL_HOLD - secs(1)).is_none());
+        let change = held(&mut s, &c, true, t0 + INITIAL_HOLD).unwrap();
+        assert_eq!(change.reason, Reason::Initial);
+        assert_eq!(change.to.map(|p| route(&p)), Some((21, Some(41))));
+    }
+
+    #[test]
+    fn initial_without_a_qualifying_direct_does_not_wait() {
+        let t0 = Instant::now();
+        let mut s = Selector::new();
+        let change = held(&mut s, &[transit(21, 41, 80.0)], false, t0).unwrap();
+        assert_eq!(change.reason, Reason::Initial);
+        assert_eq!(change.to.map(|p| route(&p)), Some((21, Some(41))));
+    }
+
+    #[test]
+    fn a_vanished_path_is_not_held_by_a_qualifying_direct() {
+        let t0 = Instant::now();
+        let mut s = Selector::new();
+        s.evaluate(
+            net("10.21.0.0/16"),
+            &rid("ap"),
+            &[transit(21, 41, 100.0), transit(21, 42, 120.0)],
+            None,
+            t0,
+        );
+        let change = held(&mut s, &[transit(21, 42, 120.0)], true, t0 + secs(1)).unwrap();
+        assert_eq!(change.reason, Reason::Down);
+        assert_eq!(s.first_hop(&net("10.21.0.0/16")), Some(42));
+        // Nothing left, then a transit returns while a direct qualifies:
+        // not a first choice, so no hold.
+        held(&mut s, &[], true, t0 + secs(2));
+        let change = held(&mut s, &[transit(21, 42, 120.0)], true, t0 + secs(3)).unwrap();
+        assert_eq!(change.reason, Reason::Initial);
+    }
+
+    #[test]
+    fn qualifying_direct_view_ignores_usable_and_denied_links() {
+        let mut w = World::new(eu_settings());
+        w.advert(21, "ap", "10.21.0.0/16");
+        w.qualifying.insert(21);
+        let q = |w: &World| {
+            let blocked = |_: BackboneId, _: &RegionId| false;
+            View {
+                settings: &w.settings,
+                topology: &w.topology,
+                links: &w.links,
+                qualifying: &w.qualifying,
+                blocked: &blocked,
+            }
+            .qualifying_direct(&net("10.21.0.0/16"), &rid("ap"))
+        };
+        assert!(q(&w));
+        w.link(21, 50.0, 0.0);
+        assert!(!q(&w));
     }
 
     fn secs(n: u64) -> Duration {
