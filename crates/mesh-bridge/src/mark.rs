@@ -17,8 +17,9 @@
 //! expect the caller to hold the host-wide lock ([`crate::lock`]).
 //!
 //! The mark is reached only through the checked host directory
-//! ([`HostDir`]). New versions write only the new mark; a 0.4.x mark
-//! ([`crate::hostdir::LEGACY_MARK_PATH`], removed in 0.5) counts as a
+//! ([`HostDir`]). New versions write only the new mark; a legacy mark
+//! ([`crate::hostdir::LEGACY_MARK_PATH`], read through 0.4.x, removed in
+//! 0.5.0) counts as a
 //! leftover: [`cleanup`] reads it with the new one and deletes it after a
 //! successful cleanup.
 
@@ -195,11 +196,11 @@ pub fn touch(dir: &HostDir) -> io::Result<()> {
 ///
 /// When tables were removed without their lists being read (now or in an
 /// earlier run, recorded as `lost`), the mark stays and the error persists
-/// until an operator removes the mark by hand. A `lost` record in a 0.4.x
+/// until an operator removes the mark by hand. A `lost` record in a legacy
 /// mark is carried into the new mark first; the old mark is deleted only
 /// after the new one holds it.
 ///
-/// A 0.4.x mark is read with the new one (what it lists is done too) and
+/// A legacy mark is read with the new one (what it lists is done too) and
 /// deleted last. When it cannot be deleted (no permission) the tables are
 /// gone and the error says so; the old mark stays, so the next start
 /// cleans up again.
@@ -286,7 +287,7 @@ pub fn cleanup(host: &dyn Host, dir: &HostDir) -> io::Result<usize> {
     if let Some(lost) = &content.lost {
         // What was pending is done and forwarding is back; only the unread
         // tables remain, so the mark keeps just that. A `lost` that came
-        // from a 0.4.x mark is now in the new mark (written and synced
+        // from a legacy mark is now in the new mark (written and synced
         // first), so the old mark may go; if it cannot, it stays and holds
         // the same record.
         let message = format!(
@@ -317,7 +318,8 @@ pub fn cleanup(host: &dyn Host, dir: &HostDir) -> io::Result<usize> {
             error.kind(),
             format!(
                 "bridge tables removed, but the old active mark {LEGACY_MARK_PATH} could not \
-                 be deleted; it is cleaned up again at the next start: {error}"
+                 be deleted; it is cleaned up again at the next start (a process that is not \
+                 root cannot delete a root-owned one: run `anixops-mesh restore-host` as root): {error}"
             ),
         ));
     }

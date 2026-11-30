@@ -15,12 +15,22 @@
 //!   else counts as "cannot take the lock", with the reason as the alert
 //!   detail ([`refused`], [`cannot_take`]).
 //! - Every file inside is reached through that descriptor (`openat`,
-//!   `unlinkat`, `fstatat`) with `O_NOFOLLOW` and must be a regular file,
-//!   so swapping the path later changes nothing.
+//!   `unlinkat`, `fstatat`) with `O_NOFOLLOW` and must be a regular file
+//!   with exactly one link, owned by this process's effective user or by the
+//!   directory's owner. Nothing is truncated before those checks passed (no
+//!   `O_TRUNC`), so a link the directory's owner planted to some other file
+//!   of root's changes nothing.
+//! - A root process that creates a file in a directory owned by someone
+//!   else hands the new file to that owner (`fchown` to the directory's uid
+//!   and gid), so that the service user of an OpenWrt host can open what
+//!   root made. A file root left behind earlier is handed over the same way.
+//!   See [`judge_owner`].
 //!
-//! Compatibility with 0.4.x (removed in 0.5): the old bare files
+//! Compatibility with the versions before the host directory (legacy paths
+//! read through 0.4.x, removed in 0.5.0): the old bare files
 //! [`LEGACY_LOCK_PATH`] and [`LEGACY_MARK_PATH`] are still honoured, see
-//! [`Legacy`].
+//! [`Legacy`]. Root does not create the old lock when the host directory
+//! belongs to someone else ([`legacy_create_allowed`]).
 //!
 //! The directory is opened on first use, not when a [`HostDir`] is made, so
 //! a node program that never needs the host (bridges off, no mark, no
@@ -39,9 +49,11 @@ pub const HOST_DIR: &str = "/run/anixops-mesh-host";
 pub const LOCK_NAME: &str = "host.lock";
 /// The active mark inside the host directory.
 pub const MARK_NAME: &str = "bridge-active";
-/// The lock of 0.4.x, still taken after the new one (removed in 0.5).
+/// The lock of the versions before the host directory, still taken after the
+/// new one (legacy paths read through 0.4.x, removed in 0.5.0).
 pub const LEGACY_LOCK_PATH: &str = "/run/anixops-mesh-host.lock";
-/// The active mark of 0.4.x, still treated as a leftover (removed in 0.5).
+/// The active mark of the versions before the host directory, still treated
+/// as a leftover (legacy paths read through 0.4.x, removed in 0.5.0).
 pub const LEGACY_MARK_PATH: &str = "/run/anixops-mesh-bridge-active";
 
 /// The reason this process cannot take the host lock; carried inside an
@@ -79,7 +91,8 @@ pub fn cannot_take(error: &io::Error) -> bool {
 pub enum Access {
     /// Read only; the file must exist.
     Read,
-    /// Write, create when missing, truncate.
+    /// Write, create when missing, truncate (after the file passed the
+    /// checks; never through `O_TRUNC`).
     Replace,
     /// Write, create when missing, keep the content.
     Touch,
@@ -87,7 +100,8 @@ pub enum Access {
     Lock,
 }
 
-/// The files 0.4.x used, taken along while 0.4.x compatibility lasts.
+/// The files the versions before the host directory used, taken along until
+/// 0.5.0 removes them.
 #[derive(Clone, Debug)]
 pub struct Legacy {
     /// The old lock: taken after the new one; holding needs both.
@@ -118,12 +132,12 @@ pub struct HostDir {
 }
 
 impl HostDir {
-    /// The host's directory [`HOST_DIR`], with the 0.4.x files.
+    /// The host's directory [`HOST_DIR`], with the legacy files.
     pub fn host() -> Self {
         Self::at(HOST_DIR).with_legacy(Legacy::host())
     }
 
-    /// A directory at `path` without the 0.4.x files; tests and tools.
+    /// A directory at `path` without the legacy files; tests and tools.
     pub fn at(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -133,7 +147,7 @@ impl HostDir {
         }
     }
 
-    /// Takes the 0.4.x files along.
+    /// Takes the legacy files along.
     #[must_use]
     pub fn with_legacy(mut self, legacy: Legacy) -> Self {
         self.legacy = Some(legacy);
@@ -155,12 +169,12 @@ impl HostDir {
         self.path.join(MARK_NAME)
     }
 
-    /// The 0.4.x files, if they are honoured.
+    /// The legacy files, if they are honoured.
     pub fn legacy(&self) -> Option<&Legacy> {
         self.legacy.as_ref()
     }
 
-    /// Whether an active mark is there: the new one, or a 0.4.x one. A
+    /// Whether an active mark is there: the new one, or a legacy one. A
     /// directory that cannot be opened has none; nothing is created.
     pub fn has_mark(&self) -> bool {
         self.new_mark_exists()
@@ -169,6 +183,46 @@ impl HostDir {
                 .as_ref()
                 .is_some_and(|legacy| std::fs::symlink_metadata(&legacy.mark).is_ok())
     }
+}
+
+/// What to do about the owner of a file in the host directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// Fine as it is.
+    Keep,
+    /// Root made (or left) it in a directory of someone else: hand it to
+    /// this uid and gid.
+    Chown(u32, u32),
+    /// Neither this process nor the directory's owner owns it.
+    Refuse,
+}
+
+/// The ownership rule of the host directory, as a pure function so that it
+/// can be tested without changing user. `file_uid` must be `euid` or the
+/// directory's owner `dir_uid`; when `claim` is set (the file is written or
+/// locked, not just read) and this is root in a directory of someone else,
+/// a file that is not yet the owner's goes to `dir_uid:dir_gid`.
+pub fn judge_owner(euid: u32, dir_uid: u32, dir_gid: u32, file_uid: u32, claim: bool) -> Owner {
+    if file_uid != euid && file_uid != dir_uid {
+        return Owner::Refuse;
+    }
+    if claim && euid == 0 && dir_uid != 0 && file_uid != dir_uid {
+        Owner::Chown(dir_uid, dir_gid)
+    } else {
+        Owner::Keep
+    }
+}
+
+/// Whether this process may create the old lock file when it is missing:
+/// not root in a host directory of a non-root owner. There the old lock
+/// would be root's 0600 file in `/run`, which the service user could never
+/// open (`EACCES`), and the service user cannot create one itself; a node
+/// that finds no old lock uses the new lock only. A missing old lock is
+/// therefore never created by root on such a host, and one that exists but
+/// cannot be opened (a non-root process meeting root's file) is "cannot take
+/// the lock", with the path in the alert detail.
+pub fn legacy_create_allowed(euid: u32, dir_uid: u32) -> bool {
+    !(euid == 0 && dir_uid != 0)
 }
 
 #[cfg(target_os = "linux")]
@@ -182,7 +236,7 @@ mod linux {
     use std::path::Path;
     use std::sync::Arc;
 
-    use super::{refused, Access, HostDir};
+    use super::{judge_owner, legacy_create_allowed, refused, Access, HostDir, Owner};
 
     fn euid() -> u32 {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -272,14 +326,62 @@ mod linux {
         Ok(OwnedFd::from(file))
     }
 
-    fn regular(file: File, name: &str) -> io::Result<File> {
-        if file.metadata()?.is_file() {
-            Ok(file)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{name} is not a regular file"),
-            ))
+    fn invalid(message: String) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, message)
+    }
+
+    /// The file is a regular file with exactly one link.
+    fn check_regular(meta: &std::fs::Metadata, name: &str) -> io::Result<()> {
+        if !meta.is_file() {
+            return Err(invalid(format!("{name} is not a regular file")));
+        }
+        if meta.nlink() != 1 {
+            return Err(invalid(format!(
+                "{name} has {} hard links; it must have exactly one",
+                meta.nlink()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The owner and gid of an open directory.
+    fn dir_owner(dir: &OwnedFd) -> io::Result<(u32, u32)> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir` is a valid descriptor and `stat` is room for one
+        // `struct stat`.
+        if unsafe { libc::fstat(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded and filled it in.
+        let stat = unsafe { stat.assume_init() };
+        Ok((stat.st_uid, stat.st_gid))
+    }
+
+    /// Checks an opened file in the host directory (regular, one link,
+    /// owner) and hands it over to the directory's owner when root made it.
+    fn vet(file: &File, name: &str, euid: u32, dir: (u32, u32), claim: bool) -> io::Result<()> {
+        let meta = file.metadata()?;
+        check_regular(&meta, name)?;
+        match judge_owner(euid, dir.0, dir.1, meta.uid(), claim) {
+            Owner::Keep => Ok(()),
+            Owner::Refuse => Err(invalid(format!(
+                "{name} belongs to uid {}, neither to this process (uid {euid}) nor to the \
+                 owner of the host directory (uid {}); if root left it, delete it as root \
+                 or run `anixops-mesh restore-host` as root",
+                meta.uid(),
+                dir.0
+            ))),
+            Owner::Chown(uid, gid) => {
+                // SAFETY: `file` owns a valid descriptor for this call.
+                if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+                    let error = io::Error::last_os_error();
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{name}: cannot hand it to uid {uid}: {error}"),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -302,7 +404,17 @@ mod linux {
         }
         // SAFETY: `open` returned a new descriptor that nothing else owns.
         let file = unsafe { File::from_raw_fd(raw) };
-        regular(file, &path.display().to_string())
+        // The old files sit in `/run`, owned by root or by this process.
+        let meta = file.metadata()?;
+        let name = path.display().to_string();
+        check_regular(&meta, &name)?;
+        if meta.uid() != euid() && meta.uid() != 0 {
+            return Err(invalid(format!(
+                "{name} belongs to uid {}, neither to this process nor to root",
+                meta.uid()
+            )));
+        }
+        Ok(file)
     }
 
     impl HostDir {
@@ -317,15 +429,18 @@ mod linux {
         }
 
         /// Opens `name` in the host directory through the checked
-        /// descriptor, without following a link; the file must be regular.
-        /// Opens (and, for root, creates) the directory first.
+        /// descriptor, without following a link; the file must be regular, have
+        /// one link and belong to this process or the directory's owner (see
+        /// [`judge_owner`]). Opens (and, for root, creates) the directory
+        /// first.
         pub fn open_file(&self, name: &str, access: Access) -> io::Result<File> {
             let dir = self.dir(true)?;
+            let owner = dir_owner(&dir)?;
             let c_name = c_string(std::ffi::OsStr::new(name))?;
             let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
             flags |= match access {
                 Access::Read => libc::O_RDONLY,
-                Access::Replace => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                Access::Replace => libc::O_WRONLY | libc::O_CREAT,
                 Access::Touch => libc::O_WRONLY | libc::O_CREAT,
                 Access::Lock => libc::O_RDWR | libc::O_CREAT,
             };
@@ -338,7 +453,18 @@ mod linux {
             }
             // SAFETY: `openat` returned a new descriptor that nothing else owns.
             let file = unsafe { File::from_raw_fd(raw) };
-            regular(file, &self.path.join(name).display().to_string())
+            vet(
+                &file,
+                &self.path.join(name).display().to_string(),
+                euid(),
+                owner,
+                access != Access::Read,
+            )?;
+            if access == Access::Replace {
+                // Only now: the file is ours, regular and has one link.
+                file.set_len(0)?;
+            }
+            Ok(file)
         }
 
         /// Removes `name` from the host directory (`unlinkat`); a link is
@@ -373,23 +499,35 @@ mod linux {
             }
         }
 
-        /// The 0.4.x lock file, opened for taking: `None` when 0.4.x files
+        /// The old lock file, opened for taking: `None` when legacy files
         /// are not honoured, or the file does not exist and this process may
-        /// not create it (not root). A file that exists but cannot be
-        /// opened, or is not a regular file, is [`refused`].
+        /// not or cannot create it ([`legacy_create_allowed`]; a process that
+        /// is not root gets `EACCES` in `/run`). A file that exists but
+        /// cannot be opened (a non-root process meeting root's file), or is
+        /// not fit, is [`refused`] with the path and the way out.
         pub fn legacy_lock_file(&self) -> io::Result<Option<File>> {
             let Some(legacy) = &self.legacy else {
                 return Ok(None);
             };
             let path = &legacy.lock;
-            let refuse =
-                |error: io::Error| refused(format!("the old lock {}: {error}", path.display()));
+            let refuse = |error: io::Error| {
+                let hint = if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) {
+                    "; it belongs to another user (root, typically): delete it as root"
+                } else {
+                    ""
+                };
+                refused(format!("the old lock {}: {error}{hint}", path.display()))
+            };
             match open_path(path, libc::O_RDWR) {
                 Ok(file) => return Ok(Some(file)),
                 Err(error) if error.raw_os_error() != Some(libc::ENOENT) => {
                     return Err(refuse(error))
                 }
                 Err(_) => {}
+            }
+            let dir = self.dir(false)?;
+            if !legacy_create_allowed(euid(), dir_owner(&dir)?.0) {
+                return Ok(None);
             }
             match open_path(path, libc::O_RDWR | libc::O_CREAT) {
                 Ok(file) => Ok(Some(file)),
@@ -405,8 +543,11 @@ mod linux {
             }
         }
 
-        /// The 0.4.x mark, opened for reading: `None` when 0.4.x files are
-        /// not honoured or there is none.
+        /// The old mark, opened for reading: `None` when legacy files are
+        /// not honoured or there is none. One that exists but cannot be read
+        /// (a process that is not root meeting root's 0600 file) is an error
+        /// that says so and names the way out: root's `restore-host` reads,
+        /// cleans and deletes it.
         pub fn legacy_mark_file(&self) -> io::Result<Option<File>> {
             let Some(legacy) = &self.legacy else {
                 return Ok(None);
@@ -414,11 +555,19 @@ mod linux {
             match open_path(&legacy.mark, libc::O_RDONLY) {
                 Ok(file) => Ok(Some(file)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error),
+                Err(error) => Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "the old active mark {} cannot be read: {error}; a process that is \
+                         not root cannot clean it up: run `anixops-mesh restore-host` as \
+                         root, or delete it",
+                        legacy.mark.display()
+                    ),
+                )),
             }
         }
 
-        /// Deletes the 0.4.x mark; one that is not there counts as deleted.
+        /// Deletes the old mark; one that is not there counts as deleted.
         pub fn remove_legacy_mark(&self) -> io::Result<()> {
             let Some(legacy) = &self.legacy else {
                 return Ok(());
@@ -598,6 +747,98 @@ pub(crate) mod tests {
         std::fs::create_dir(path.join(LOCK_NAME)).unwrap();
         let error = dir.open_file(LOCK_NAME, Access::Read).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn the_owner_rule_is_euid_or_directory_owner_and_root_hands_files_over() {
+        // (euid, dir uid, dir gid, file uid, claim)
+        // A service user in its own directory.
+        assert_eq!(judge_owner(100, 100, 7, 100, true), Owner::Keep);
+        // Root's file in the service user's directory: root hands it over
+        // when it writes or locks, leaves it alone when it only reads.
+        assert_eq!(judge_owner(0, 100, 7, 0, true), Owner::Chown(100, 7));
+        assert_eq!(judge_owner(0, 100, 7, 0, false), Owner::Keep);
+        // Already the directory owner's: nothing to do for root.
+        assert_eq!(judge_owner(0, 100, 7, 100, true), Owner::Keep);
+        // Root in its own directory.
+        assert_eq!(judge_owner(0, 0, 0, 0, true), Owner::Keep);
+        // The service user meeting root's file, or anybody else's.
+        assert_eq!(judge_owner(100, 100, 7, 0, true), Owner::Refuse);
+        assert_eq!(judge_owner(100, 100, 7, 200, false), Owner::Refuse);
+        assert_eq!(judge_owner(0, 100, 7, 200, true), Owner::Refuse);
+    }
+
+    #[test]
+    fn root_never_creates_the_old_lock_in_a_directory_of_someone_else() {
+        assert!(!legacy_create_allowed(0, 100));
+        assert!(legacy_create_allowed(0, 0));
+        // A process that is not root may try (and gets EACCES in `/run`).
+        assert!(legacy_create_allowed(100, 100));
+    }
+
+    #[test]
+    fn a_hard_link_is_refused_and_never_truncated() {
+        for access in [Access::Read, Access::Replace, Access::Touch, Access::Lock] {
+            let path = private_dir(&format!("hardlink-{access:?}"));
+            let dir = HostDir::at(&path);
+            let other = path.join("other");
+            std::fs::write(&other, "keep me").unwrap();
+            std::fs::hard_link(&other, path.join(MARK_NAME)).unwrap();
+            let error = dir.open_file(MARK_NAME, access).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{access:?}: {error}"
+            );
+            assert!(error.to_string().contains("hard link"), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(&other).unwrap(),
+                "keep me",
+                "{access:?} must not truncate or change the target"
+            );
+            std::fs::remove_dir_all(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn replace_truncates_a_regular_file_with_one_link() {
+        let path = private_dir("replace");
+        let dir = HostDir::at(&path);
+        std::fs::write(path.join(MARK_NAME), "old content").unwrap();
+        let file = dir.open_file(MARK_NAME, Access::Replace).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn root_hands_new_files_to_the_directory_owner() {
+        use std::os::unix::fs::MetadataExt;
+        if euid() != 0 {
+            return;
+        }
+        const SERVICE: u32 = 65534;
+        let path = private_dir("root-chown");
+        std::os::unix::fs::chown(&path, Some(SERVICE), Some(SERVICE)).unwrap();
+        let dir = HostDir::at(&path);
+        // A file root creates is the service user's, mode 0600.
+        let lock = dir.open_file(LOCK_NAME, Access::Lock).unwrap();
+        let meta = lock.metadata().unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (SERVICE, SERVICE));
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        // A root-owned file left earlier is handed over when written or
+        // locked, and left alone when only read.
+        std::fs::write(path.join(MARK_NAME), "").unwrap();
+        dir.open_file(MARK_NAME, Access::Read).unwrap();
+        assert_eq!(std::fs::metadata(path.join(MARK_NAME)).unwrap().uid(), 0);
+        let mark = dir.open_file(MARK_NAME, Access::Replace).unwrap();
+        assert_eq!(mark.metadata().unwrap().uid(), SERVICE);
+        // A file of a third user is refused, not taken over.
+        std::fs::write(path.join("third"), "").unwrap();
+        std::os::unix::fs::chown(path.join("third"), Some(4242), None).unwrap();
+        let error = dir.open_file("third", Access::Lock).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert_eq!(std::fs::metadata(path.join("third")).unwrap().uid(), 4242);
         std::fs::remove_dir_all(&path).unwrap();
     }
 }

@@ -14,12 +14,23 @@
 //! crash leaves no stale lock. A host directory that is not fit counts as
 //! "cannot take the lock" ([`crate::hostdir::cannot_take`]).
 //!
-//! 0.4.x compatibility (removed in 0.5): the old bare lock file
+//! Compatibility with the versions before the host directory (legacy paths
+//! read through 0.4.x, removed in 0.5.0): the old bare lock file
 //! [`LEGACY_LOCK_PATH`] is taken after the new lock, and holding needs
-//! both, so a 0.4.x node and a newer one still exclude each other. When the
-//! old file does not exist and this process may not create it (not root),
-//! only the new lock is used. An old file that exists but cannot be opened
-//! is "cannot take the lock".
+//! both, so an older node and a newer one still exclude each other. When the
+//! old file does not exist and this process may not or cannot create it
+//! (root in a host directory of a non-root user never creates it; a process
+//! that is not root gets `EACCES` in `/run`), only the new lock is used. An
+//! old file that exists but cannot be opened is "cannot take the lock".
+//!
+//! Every way of not getting the lock is `WouldBlock` (another process holds
+//! it) or [`crate::hostdir::refused`] with the reason, never a plain error,
+//! so that callers always raise `*_lock_held` with the reason as detail: a
+//! lock file that belongs to another user (`EACCES`), a link in its place,
+//! a failing `flock`. A root process that creates the lock file in a
+//! directory of a service user hands it over to that user
+//! ([`crate::hostdir::judge_owner`]), so root taking and releasing the lock
+//! never locks the service user out.
 
 use std::io;
 use std::time::Duration;
@@ -54,7 +65,7 @@ pub const LOCK_HELD_ALERT: &str = "external_bridge_lock_held";
 /// Held while it lives; dropping it releases the lock.
 #[derive(Debug)]
 pub struct HostLock {
-    /// The new lock first, then the 0.4.x one when it applies.
+    /// The new lock first, then the old one when it applies.
     #[cfg(target_os = "linux")]
     _files: Vec<std::fs::File>,
 }
@@ -71,7 +82,9 @@ fn flock(file: &std::fs::File, name: &str) -> io::Result<()> {
                 format!("{name} is held by another process"),
             ));
         }
-        return Err(error);
+        return Err(crate::hostdir::refused(format!(
+            "{name} cannot be locked: {error}"
+        )));
     }
     Ok(())
 }
@@ -80,17 +93,20 @@ impl HostLock {
     /// Takes the lock in `dir` without waiting: the new lock, then the old
     /// one. `WouldBlock` means another process holds one of them; an error
     /// for which [`crate::hostdir::cannot_take`] is true means the host
-    /// directory or the old lock file is not fit. Not supported outside
+    /// directory, the lock file or the old lock file is not fit. Not
+    /// supported outside
     /// Linux.
     #[cfg(target_os = "linux")]
     pub fn acquire(dir: &HostDir) -> io::Result<Self> {
         let new = dir
             .open_file(LOCK_NAME, crate::hostdir::Access::Lock)
             .map_err(|error| {
-                if error.kind() == io::ErrorKind::InvalidData {
-                    crate::hostdir::refused(error.to_string())
-                } else {
+                if crate::hostdir::cannot_take(&error) {
                     error
+                } else {
+                    // Another user's file (`EACCES`), a link, a full disk:
+                    // whatever the cause, the reason goes into the alert.
+                    crate::hostdir::refused(format!("{}: {error}", dir.lock_path().display()))
                 }
             })?;
         flock(&new, &dir.lock_path().display().to_string())?;
@@ -163,7 +179,7 @@ mod tests {
     fn holding_needs_the_new_lock_then_the_old_one() {
         let path = private_dir("legacy-order");
         let dir = HostDir::at(&path).with_legacy(legacy_of(&path));
-        // The old lock exists and another process (a 0.4.x node) holds it.
+        // The old lock exists and another process (an older node) holds it.
         let old = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -217,6 +233,57 @@ mod tests {
         let dir = HostDir::at(&path).with_legacy(legacy);
         let held = HostLock::acquire(&dir).unwrap();
         drop(held);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_is_cannot_take_with_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root opens anything.
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let path = private_dir("lock-eacces");
+        std::fs::write(path.join(LOCK_NAME), "").unwrap();
+        std::fs::set_permissions(path.join(LOCK_NAME), std::fs::Permissions::from_mode(0)).unwrap();
+        let error = HostLock::acquire(&HostDir::at(&path)).unwrap_err();
+        assert!(cannot_take(&error), "{error}");
+        assert!(error.to_string().contains(LOCK_NAME), "{error}");
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_lock_is_cannot_take() {
+        let path = private_dir("lock-link");
+        std::os::unix::fs::symlink("/etc/passwd", path.join(LOCK_NAME)).unwrap();
+        let error = HostLock::acquire(&HostDir::at(&path)).unwrap_err();
+        assert!(cannot_take(&error), "{error}");
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn the_lock_root_took_and_released_is_the_service_users() {
+        use std::os::unix::fs::MetadataExt;
+        // The service user cannot be simulated without changing user, so
+        // this checks what decides it: the file belongs to the directory's
+        // owner, mode 0600, and root can take it again.
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        const SERVICE: u32 = 65534;
+        let path = private_dir("lock-root");
+        std::os::unix::fs::chown(&path, Some(SERVICE), Some(SERVICE)).unwrap();
+        // The old lock is not created by root here.
+        let legacy = legacy_of(&path);
+        let dir = HostDir::at(&path).with_legacy(legacy.clone());
+        let held = HostLock::acquire(&dir).unwrap();
+        drop(held);
+        let meta = std::fs::metadata(path.join(LOCK_NAME)).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (SERVICE, SERVICE));
+        assert!(!legacy.lock.exists(), "root must not create the old lock");
+        drop(HostLock::acquire(&dir).unwrap());
         std::fs::remove_dir_all(&path).unwrap();
     }
 }
