@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 use mesh_bridge::apply::IPV4_FORWARD;
 use mesh_bridge::lock::{ACTIVE_MARK_PATH, LOCK_PATH};
-use mesh_bridge::mark::MarkContent;
 use mesh_bridge::router::LOCK_HELD_ALERT;
 use mesh_bridge::{BridgeAlert, FlowLists, Forwarding, Host, HostLock, Router, SystemHost};
 use outbound_mesh::IpNet;
@@ -104,7 +103,7 @@ impl LinuxRouter {
             eprintln!("mesh: removed {count} bridge or router table(s)");
         }
         mesh_bridge::probe(host.as_ref()).map_err(|error| failed("nftables probe", error))?;
-        mark_active(host.as_ref(), mark, subnets)
+        mark_merge(host.as_ref(), mark, subnets)
             .map_err(|error| failed(ACTIVE_MARK_PATH, error))?;
         // From here the mark is on the host, so `this` cleans up on every
         // way out, including a router that cannot be built.
@@ -114,7 +113,8 @@ impl LinuxRouter {
             mark,
             _lock: lock,
         };
-        let forwarding = Forwarding::new(host.clone());
+        // Forwarding clears the record in the mark once it gave it back.
+        let forwarding = Forwarding::with_mark(host.clone(), Some(mark.to_owned()));
         let mut router = Router::new(host, forwarding, interface).map_err(|error| {
             Refused::Failed(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -154,9 +154,9 @@ impl LinuxRouter {
                 }
             }
             // The router, and with it its forwarding guard, goes before the
-            // cleanup. The guard writes 0 when it switched forwarding on;
-            // the cleanup writes it again when the mark says so, which does
-            // no harm.
+            // cleanup. The guard writes 0 when it switched forwarding on and
+            // then clears the record in the mark; when that write failed the
+            // record stays and the cleanup tries again.
         }
         if let Err(error) = mesh_bridge::mark::cleanup(self.host.as_ref(), self.mark) {
             warnings.push(format!("cleanup: {error}"));
@@ -188,28 +188,30 @@ pub(crate) fn clean_host(host: &dyn Host, mark: &Path) -> io::Result<(usize, boo
     }
 }
 
-/// Writes the mark that tells node programs our tables may be on the host,
-/// and records in it that IPv4 forwarding was off when the router is about
-/// to switch it on ([`records_forwarding`]). This runs before anything
-/// switches forwarding on, so that a crash leaves the original value on
-/// record: without it a later start would take the 1 the crash left for the
-/// original and keep forwarding on forever.
-fn mark_active(host: &dyn Host, mark: &Path, subnets: &[IpNet]) -> io::Result<()> {
+/// Makes the active mark say that our tables may be on the host, and
+/// records in it that IPv4 forwarding was off when something is about to
+/// switch it on ([`records_forwarding`] for `subnets`, the IPv4 ones a router
+/// or bridge will carry). This runs before anything switches forwarding on,
+/// so that a crash leaves the original value on record: without it a later
+/// start would take the 1 the crash left for the original and keep
+/// forwarding on forever.
+///
+/// The mark is merged, not replaced, because several networks of one process
+/// share it: what it holds stays (the connections still to be deleted), a
+/// missing mark counts as an empty one, and the flag is never cleared here,
+/// since the value read now may be the 1 an earlier network set. An
+/// unreadable mark is an error: writing over it would lose what it records.
+pub(crate) fn mark_merge(host: &dyn Host, mark: &Path, subnets: &[IpNet]) -> io::Result<()> {
     let forwarding = host
         .read_sysctl(IPV4_FORWARD)
         .map_err(|error| io::Error::new(error.kind(), format!("{IPV4_FORWARD}: {error}")))?;
-    if records_forwarding(subnets, &forwarding) {
-        mesh_bridge::mark::write(
-            mark,
-            &MarkContent {
-                pending: Vec::new(),
-                ipv4_forward_was_off: true,
-                lost: None,
-            },
-        )
-    } else {
-        mesh_bridge::mark::touch(mark)
-    }
+    let off = records_forwarding(subnets, &forwarding);
+    // Read, change and write under the process-wide update lock, so that a
+    // network stopping at the same time cannot lose this change or the other
+    // way round. A mark that is there and needs no change is not written.
+    mesh_bridge::mark::update(mark, |content| {
+        content.ipv4_forward_was_off |= off;
+    })
 }
 
 /// Whether the mark records that IPv4 forwarding was off: only when it is
@@ -218,7 +220,7 @@ fn mark_active(host: &dyn Host, mark: &Path, subnets: &[IpNet]) -> io::Result<()
 /// routes every IPv4 subnet it is given). A node that routes IPv6 only never
 /// touches IPv4 forwarding, so its cleanup must not write 0 over a value an
 /// operator set while it ran (#491 recheck, M-N1).
-fn records_forwarding(subnets: &[IpNet], forwarding: &str) -> bool {
+pub(crate) fn records_forwarding(subnets: &[IpNet], forwarding: &str) -> bool {
     forwarding.trim() == "0" && subnets.iter().any(IpNet::is_ipv4)
 }
 
@@ -226,21 +228,17 @@ fn records_forwarding(subnets: &[IpNet], forwarding: &str) -> bool {
 /// without duplicates; the rest of the mark stays. A missing mark counts as
 /// an empty one. An unreadable mark is left alone, since writing over it
 /// would lose what it records.
-fn keep_pending(mark: &Path, pending: &[FlowLists]) -> io::Result<()> {
+pub(crate) fn keep_pending(mark: &Path, pending: &[FlowLists]) -> io::Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
-    let mut content = match mesh_bridge::mark::read(mark) {
-        Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => MarkContent::default(),
-        Err(error) => return Err(error),
-    };
-    for lists in pending {
-        if !content.pending.contains(lists) {
-            content.pending.push(lists.clone());
+    mesh_bridge::mark::update(mark, |content| {
+        for lists in pending {
+            if !content.pending.contains(lists) {
+                content.pending.push(lists.clone());
+            }
         }
-    }
-    mesh_bridge::mark::write(mark, &content)
+    })
 }
 
 /// The alert of a node that cannot take the lock.
@@ -257,6 +255,95 @@ mod tests {
 
     fn net(text: &str) -> IpNet {
         IpNet::parse(text).unwrap()
+    }
+
+    /// A host whose IPv4 forwarding reads `forwarding`; nothing else is
+    /// called by the mark.
+    struct SysctlHost {
+        forwarding: &'static str,
+    }
+
+    impl Host for SysctlHost {
+        fn nft(&self, _args: &[&str], _stdin: Option<&str>) -> io::Result<String> {
+            Ok(String::new())
+        }
+        fn read_sysctl(&self, _path: &str) -> io::Result<String> {
+            Ok(self.forwarding.to_owned())
+        }
+        fn write_sysctl(&self, _path: &str, _value: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn conntrack_flows(&self) -> io::Result<Vec<mesh_bridge::conntrack::Flow>> {
+            Ok(Vec::new())
+        }
+        fn conntrack_delete(&self, _flows: &[&mesh_bridge::conntrack::Flow]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn mark_path(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "mesh-node-forward-linux-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn the_mark_records_forwarding_off_for_ipv4_only() {
+        let off = SysctlHost { forwarding: "0\n" };
+        let on = SysctlHost { forwarding: "1\n" };
+        let v4 = [net("192.168.1.0/24")];
+        let v6 = [net("fd10::/64")];
+        // IPv6 only, or forwarding already on: the mark is made, without
+        // the flag.
+        for (host, subnets) in [(&off, &v6[..]), (&on, &v4[..])] {
+            let mark = mark_path("plain");
+            mark_merge(host, &mark, subnets).unwrap();
+            assert_eq!(
+                mesh_bridge::mark::read(&mark).unwrap(),
+                mesh_bridge::mark::MarkContent::default()
+            );
+            std::fs::remove_file(&mark).unwrap();
+        }
+        // IPv4 with forwarding off: the flag.
+        let mark = mark_path("flag");
+        mark_merge(&off, &mark, &v4).unwrap();
+        assert!(mesh_bridge::mark::read(&mark).unwrap().ipv4_forward_was_off);
+        std::fs::remove_file(&mark).unwrap();
+    }
+
+    #[test]
+    fn the_mark_merge_keeps_what_the_mark_holds_and_never_clears_the_flag() {
+        let off = SysctlHost { forwarding: "0" };
+        let on = SysctlHost { forwarding: "1" };
+        let v4 = [net("192.168.1.0/24")];
+        let mark = mark_path("merge");
+        let lists = (vec![net("10.150.0.0/16")], vec![net("192.168.1.0/24")]);
+        // A mark with connections still to be deleted, and no flag.
+        keep_pending(&mark, std::slice::from_ref(&lists)).unwrap();
+        mark_merge(&off, &mark, &v4).unwrap();
+        let content = mesh_bridge::mark::read(&mark).unwrap();
+        assert!(content.ipv4_forward_was_off);
+        assert_eq!(content.pending, vec![lists.clone()]);
+        // The next network finds forwarding on, because the first switched
+        // it on: the flag stays.
+        mark_merge(&on, &mark, &v4).unwrap();
+        let content = mesh_bridge::mark::read(&mark).unwrap();
+        assert!(content.ipv4_forward_was_off);
+        assert_eq!(content.pending, vec![lists]);
+        std::fs::remove_file(&mark).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_mark_is_not_written_over() {
+        let off = SysctlHost { forwarding: "0" };
+        let mark = mark_path("garbled");
+        std::fs::write(&mark, "not the mark").unwrap();
+        assert!(mark_merge(&off, &mark, &[net("192.168.1.0/24")]).is_err());
+        assert_eq!(std::fs::read(&mark).unwrap(), b"not the mark");
+        std::fs::remove_file(&mark).unwrap();
     }
 
     #[test]
