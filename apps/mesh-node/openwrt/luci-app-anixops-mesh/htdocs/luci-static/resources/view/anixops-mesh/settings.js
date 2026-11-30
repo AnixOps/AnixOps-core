@@ -60,6 +60,8 @@ const ENROLL_RESULTS = {
 	unsupported: _('Not supported by the installed program version.'),
 	rejected: _('The panel rejected the enrollment credential. Request a new credential from the administrator.'),
 	unreachable: _('The panel is unreachable or returned an invalid response.'),
+	busy: _('Another enrollment is in progress. Try again later.'),
+	timeout: _('The program did not finish in time. Try again later.'),
 	error: _('Enrollment failed.')
 };
 
@@ -71,6 +73,7 @@ const REQUEST_RESULTS = {
 	revoked: _('The device token has been revoked. Enroll the device again.'),
 	unreachable: _('The panel is unreachable or returned an invalid response.'),
 	refused: _('The panel refused the request.'),
+	timeout: _('The program did not finish in time. Try again later.'),
 	error: _('Request failed.')
 };
 
@@ -90,6 +93,7 @@ const REGION_RESULTS = {
 	revoked: _('The device token has been revoked. Enroll the device again.'),
 	unreachable: _('The panel is unreachable or returned an invalid response.'),
 	refused: _('The panel refused the request.'),
+	timeout: _('The program did not finish in time. Try again later.'),
 	error: _('Request failed.')
 };
 

@@ -16,6 +16,9 @@ msgstr ""
 msgid "Alert"
 msgstr ""
 
+msgid "Another enrollment is in progress. Try again later."
+msgstr ""
+
 msgid "Approved"
 msgstr ""
 
@@ -317,6 +320,9 @@ msgid "The panel rejected the enrollment credential. Request a new credential fr
 msgstr ""
 
 msgid "The panel rejected the region code or the reason."
+msgstr ""
+
+msgid "The program did not finish in time. Try again later."
 msgstr ""
 
 msgid "The reason must not exceed 500 characters."

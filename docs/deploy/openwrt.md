@@ -7,7 +7,7 @@ OpenWrt 路由器以无 Agent 设备接入组网：软件包只含独立组网�
 | 软件包 | 架构 | 内容 | 依赖 |
 |---|---|---|---|
 | `anixops-mesh` | 每个 OpenWrt 架构一份，见 [`arches.txt`](../../apps/mesh-node/openwrt/arches.txt) | `/usr/bin/anixops-mesh`（musl 静态构建）、`/etc/init.d/anixops-mesh`、`/usr/libexec/anixops-mesh/service`、`/usr/libexec/anixops-mesh/firewall`、`/usr/share/anixops-mesh/firewall.uc`、`/etc/uci-defaults/90-anixops-mesh`、`/lib/upgrade/keep.d/anixops-mesh` | `kmod-tun`、`firewall4`、`ucode`、`ucode-mod-fs`、`ucode-mod-ubus`、`ucode-mod-uci`（除 `kmod-tun` 外，默认固件均已带有） |
-| `luci-app-anixops-mesh` | `all` | 两个页面（状态、设置）、菜单、权限、rpcd 后端、简体中文翻译 | `luci-base`、`rpcd-mod-ucode`、`anixops-mesh` |
+| `luci-app-anixops-mesh` | `all` | 两个页面（状态、设置）、菜单、权限、rpcd 后端、简体中文翻译 | `luci-base`、`rpcd-mod-ucode`、`ucode-mod-uloop`、`anixops-mesh` |
 
 每个软件包提供 ipk（opkg，OpenWrt 23.05、24.10）与 apk（OpenWrt 25.12 起）两种格式，由 [`.github/scripts/package-openwrt.sh`](../../.github/scripts/package-openwrt.sh) 生成：ipk 由脚本直接写出（归档内容按名称排序、属主 root、时间取提交时间，文件与目录权限由脚本设定、不取构建机的 umask，可重复构建），apk 由 apk-tools 3 的 `apk mkpkg` 写出（文件时间同样取提交时间，可重复构建）（与 OpenWrt 构建系统在主机上使用的工具相同；设备上的 apk 不含 mkpkg），架构无关的包按 apk 的约定标记为 `noarch`，并在 25.12 设备上实际安装验证。安装与卸载脚本与 OpenWrt 自身构建系统生成的模板相同，由设备的 `/lib/functions.sh` 处理用户组、开机自启与 `uci-defaults`。
 
@@ -168,6 +168,8 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 | `request_region` | 写 | 提交地区变更申请（参数 `region`、可选 `reason`） |
 | `withdraw_region` | 写 | 撤回待处理的地区变更申请 |
 
+rpcd 以异步方式调用程序：`enroll`、`request_subnets`、`request_region`、`withdraw_region` 与 `status` 先延迟应答，再由 rpcd 的事件循环等待子进程结束，期间 rpcd 照常处理 LuCI 与其他 ubus 请求。程序以参数数组启动（不经 shell 拼接命令行），标准输出与错误写入 `/var/run/anixops-mesh` 下由 `mktemp` 创建的 0600 临时文件，结束后读取并删除；该目录须通过与防火墙脚本相同的检查（root 所属的真实目录、仅 root 可写），否则不运行程序。每次运行有时限，超时即以 SIGKILL 结束子进程：本机命令（`capabilities`、`device-config`、`device-status`、init 脚本）20 秒，访问面板的命令（`enroll`、`subnet-request`、`region-request`）50 秒（低于 uhttpd 的 ubus 网关默认的 60 秒）。超时时写方法返回 `timeout`，`status` 的 `service.result` 为 `timeout`（`device-config` 超时按地区测量关闭处理）。已有接入在进行时再次调用 `enroll` 返回 `busy`，不运行程序。需要 `ucode-mod-uloop` 与支持延迟应答的 rpcd；二者缺一时（运行时检测）回退为同步调用，行为同旧版，但没有时限。
+
 ### 接入
 
 面板地址只接受 `https://主机[:端口]`，与程序的 `--control` 相同（见 [`mesh-device.md`](mesh-device.md)），不含路径、用户名、查询参数与需要转义的字符；入网凭据须以 `mse_` 开头、只含可见 ASCII 字符、不超过 256 字节。凭据写入 `/tmp`（内存）中权限 0600 的临时文件，以 `--token-file` 交给 `anixops-mesh enroll`，调用结束立即删除，不出现在任何命令行中，也不写入闪存。成功后保存面板地址、启用并重启服务。程序退出码 8 显示「面板拒绝了该入网凭据」，9 显示「无法连接面板」。程序的 `capabilities` 在 `enroll_options` 中列出 `regions` 时，接入对话框提供「测量到各地区的时延」选项（默认关闭；重新接入时按设备当前状态预先勾选），勾选后 `enroll` 的可选参数 `regions` 为 `true`，后端在命令行追加 `--regions`；`regions` 不是布尔值时返回 `invalid_regions`，程序不支持时返回 `unsupported`。状态方法另返回 `supported.regions` 与 `regions`（仅由状态目录中 `device.json` 的 `regions` 是否为 `true` 得出，不返回该文件的其他内容），接入表格据此显示「地区测量」的开关状态。
@@ -206,7 +208,7 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 - 软件包进入签名的软件源（opkg 使用 usign、apk 使用 OpenWrt 的签名密钥）；之前以本地文件安装，校验发布附带的 SHA-256 与构建证明。
 - 体积上限：需求以 16 MB 闪存路由器可安装为准；CI 先报告大小，跨架构的实际数值出来后设定硬性上限。
 - 服务的权限收敛（见「procd 服务」）。
-- rpcd 后端同步调用程序：`device-status` 最长 3 秒，多个页面同时打开时占用 rpcd；改为异步调用待评估。
+- rpcd 后端在缺少 `ucode-mod-uloop` 或延迟应答时回退为同步调用（见「网页插件」），此时程序挂住会占用 rpcd；各版本是否回退以安装测试的结果为准。
 - 子网路由覆盖（已知限制）：`PUT /v1/mesh/subnet_route` 只在由 Agent 管理的模式下生效，独立 `run` 不读取覆盖。只装网页插件、不装 Agent 的路由器上，因本机已有路由（含 `unreachable` 私有前缀）而被判为本地的网段无法改为经组网转发；需要时改用 Agent 管理模式。见 `docs/manual-intervention.md`「独立运行的路由器无法覆盖子网路由」。
 
 ## 接管软件包安装的原程序（R35 第 3 条）

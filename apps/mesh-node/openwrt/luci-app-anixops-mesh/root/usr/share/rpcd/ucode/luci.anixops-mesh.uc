@@ -5,9 +5,21 @@
 
 'use strict';
 
-import { popen, writefile, unlink, stat, lstat } from 'fs';
+import { popen, writefile, readfile, unlink, stat, lstat } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
+
+// ucode-mod-uloop gives the asynchronous runner below. Without it, or when
+// this rpcd's requests cannot be deferred (checked on the first call), the
+// program is run synchronously as before, and nothing here times out.
+let uloop = null;
+try {
+	uloop = require('uloop');
+}
+catch (e) {
+	uloop = null;
+}
+let async_ok = uloop != null && type(uloop.process) == 'function' && type(uloop.timer) == 'function';
 
 const PROGRAM = '/usr/bin/anixops-mesh';
 const INIT = '/etc/init.d/anixops-mesh';
@@ -21,13 +33,30 @@ const MAX_SUBNETS = 16;
 // The program's limit for a region-change reason, in characters
 // (docs/deploy/mesh-device.md).
 const MAX_REASON_CHARS = 500;
+// Seconds a program run may take before it is killed: the local ones
+// (capabilities, device-config, device-status, the init script), and the
+// ones that go to the panel (enroll, subnet-request, region-request). The
+// latter stays under the 60 seconds uhttpd's ubus gateway waits by default.
+const LIMIT_LOCAL = 20;
+const LIMIT_PANEL = 50;
+// A request not answered by now (a step failed unexpectedly) is answered
+// with an error; longer than the longest chain of runs below.
+const LIMIT_REQUEST = 180;
+// Output kept from one run, in bytes.
+const MAX_OUTPUT = 1048576;
+// Root's directory of the output files: the same real, root-only directory
+// the firewall script checks (it is also the service user's home).
+const RUN_DIR = '/var/run/anixops-mesh';
 
+// Only for the synchronous runs of local commands and the fallback.
 function quote(value) {
 	return "'" + replace(`${value}`, "'", "'\\''") + "'";
 }
 
-// Runs a shell command line built only from constants and quoted values.
-// Returns the exit code and the output (standard error is merged).
+// Runs a shell command line built only from constants and quoted values,
+// and waits for it. Returns the exit code and the output (standard error is
+// merged). Used for the instant local commands (mktemp, mkdir) and as the
+// fallback of run_async.
 function run(command) {
 	const proc = popen(command + ' 2>&1', 'r');
 	if (!proc)
@@ -35,6 +64,116 @@ function run(command) {
 	const output = proc.read('all') ?? '';
 	const code = proc.close();
 	return { code, output };
+}
+
+// Same check as the firewall script's check_run_dir: a real directory of
+// root that nobody else can write, made 0755 when missing.
+function run_dir_ok() {
+	let st = lstat(RUN_DIR);
+	if (st == null) {
+		if (system([ 'mkdir', '-m', '0755', RUN_DIR ]) != 0)
+			return false;
+		st = lstat(RUN_DIR);
+	}
+	return st?.type == 'directory' && st.uid == 0 && (st.mode & 18) == 0;
+}
+
+// Runs the program ARGV (an argument vector, never a shell string) without
+// holding rpcd: DONE gets { code, output, timeout } when it has ended.
+// Standard output and error go to a file that mktemp creates (0600, a
+// unique name, O_EXCL) in RUN_DIR, read when the child has ended and
+// removed; a child still running after LIMIT seconds is killed (SIGKILL)
+// and reported with timeout set. A child that cannot be started is code -1.
+function run_async(argv, limit, done) {
+	if (!async_ok) {
+		const out = run(join(' ', map(argv, quote)));
+		out.timeout = false;
+		done(out);
+		return;
+	}
+	const failed = { code: -1, output: '', timeout: false };
+	if (!run_dir_ok()) {
+		done(failed);
+		return;
+	}
+	const made = run(`umask 077 && mktemp ${RUN_DIR}/call.XXXXXX`);
+	const path = trim(made.output);
+	if (made.code != 0 || !match(path, /^\/var\/run\/anixops-mesh\/call\.[A-Za-z0-9]{6}$/)) {
+		done(failed);
+		return;
+	}
+	let timer = null;
+	let proc = null;
+	let expired = false;
+	// The shell only redirects (the file is its $0) and becomes the program.
+	const args = [ '-c', 'exec "$@" > "$0" 2>&1', path ];
+	for (let a in argv)
+		push(args, a);
+	proc = uloop.process('/bin/sh', args, null, (code) => {
+		timer?.cancel();
+		const output = readfile(path, MAX_OUTPUT) ?? '';
+		unlink(path);
+		try {
+			done({ code, output, timeout: expired });
+		}
+		catch (e) {
+			// The request's own time limit answers it.
+		}
+	});
+	if (!proc) {
+		unlink(path);
+		done(failed);
+		return;
+	}
+	timer = uloop.timer(limit * 1000, () => {
+		expired = true;
+		system([ 'kill', '-KILL', `${proc.pid()}` ]);
+	});
+}
+
+// Runs a method that may have to wait for programs. FN gets a function to
+// call once with the result. When that is done before FN returns, the
+// result is returned as usual; otherwise the request is deferred and
+// answered by req.reply. CLEANUP runs when the result is known.
+function deferred(req, fn, cleanup) {
+	if (type(req?.defer) != 'function')
+		async_ok = false;
+	let finished = false;
+	let waiting = false;
+	let result = null;
+	let timer = null;
+	const finish = (value) => {
+		if (finished)
+			return;
+		finished = true;
+		timer?.cancel();
+		if (cleanup)
+			cleanup();
+		if (!waiting) {
+			result = value;
+			return;
+		}
+		try {
+			req.reply(value);
+		}
+		catch (e) {
+		}
+	};
+	try {
+		fn(finish);
+	}
+	catch (e) {
+		finish({ result: 'error' });
+	}
+	if (finished)
+		return result;
+	if (!async_ok) {
+		finish({ result: 'error' });
+		return result;
+	}
+	waiting = true;
+	timer = uloop.timer(LIMIT_REQUEST * 1000, () => finish({ result: 'error' }));
+	return req.defer();
 }
 
 // The program reports errors as one JSON line, the last line of standard
@@ -60,45 +199,55 @@ function error_kind(output) {
 // this script loaded): the status page polls every 5 seconds.
 let capability_cache = null;
 
-// Reads `capabilities` once per program file (KEY) into the cache.
-function read_capabilities(key) {
-	const result = run(`${PROGRAM} capabilities`);
-	let commands = [];
-	let options = [];
-	if (result.code == 0) {
-		try {
-			const parsed = json(result.output);
-			if (type(parsed?.commands) == 'array')
-				commands = filter(parsed.commands, (c) => type(c) == 'string');
-			if (type(parsed?.enroll_options) == 'array')
-				options = filter(parsed.enroll_options, (c) => type(c) == 'string');
-		}
-		catch (e) {
-			commands = [];
-			options = [];
-		}
-	}
-	capability_cache = { key, commands, enroll_options: options };
+function capability_key() {
+	const info = stat(PROGRAM);
+	return info ? `${info.inode}:${info.size}:${info.mtime}` : null;
 }
 
-function capabilities() {
-	const info = stat(PROGRAM);
-	const key = info ? `${info.inode}:${info.size}:${info.mtime}` : null;
+// Reads `capabilities` once per program file into the cache, then calls
+// DONE. A run that timed out or could not be started is not cached.
+function ensure_capabilities(done) {
+	const key = capability_key();
 	if (key == null) {
 		capability_cache = null;
-		return [];
+		done();
+		return;
 	}
-	if (capability_cache?.key == key)
-		return capability_cache.commands;
-	read_capabilities(key);
-	return capability_cache.commands;
+	if (capability_cache?.key == key) {
+		done();
+		return;
+	}
+	run_async([ PROGRAM, 'capabilities' ], LIMIT_LOCAL, (result) => {
+		let commands = [];
+		let options = [];
+		if (result.code == 0) {
+			try {
+				const parsed = json(result.output);
+				if (type(parsed?.commands) == 'array')
+					commands = filter(parsed.commands, (c) => type(c) == 'string');
+				if (type(parsed?.enroll_options) == 'array')
+					options = filter(parsed.enroll_options, (c) => type(c) == 'string');
+			}
+			catch (e) {
+				commands = [];
+				options = [];
+			}
+		}
+		if (!result.timeout && result.code != -1)
+			capability_cache = { key, commands, enroll_options: options };
+		done();
+	});
+}
+
+// The cached subcommands (after ensure_capabilities); none when unknown.
+function capabilities() {
+	return capability_cache?.key == capability_key() ? capability_cache.commands : [];
 }
 
 // Options `enroll` accepts besides the required ones; an older program
 // does not list them, so an absent key means none.
 function enroll_options() {
-	capabilities();
-	return capability_cache?.enroll_options ?? [];
+	return capability_cache?.key == capability_key() ? capability_cache.enroll_options : [];
 }
 
 // Panel address as the program takes it (docs/deploy/mesh-device.md):
@@ -212,44 +361,52 @@ function text_field(value) {
 // prints only the region measurement switch, the current region code and
 // the networks' region requests (docs/deploy/mesh-device.md), never the
 // device key or a network secret. This process opens no file of the state
-// directory. An older program without the command, or any failure, means
-// regions off and no request.
-function region_state(state_dir) {
+// directory. An older program without the command, or any failure (a timeout
+// too), means regions off and no request. DONE gets the state.
+function region_state(state_dir, done) {
 	const none = { regions: false, region: null, region_requests: [] };
-	if (index(capabilities(), 'device-config') < 0)
-		return none;
-	const out = run(`${PROGRAM} device-config --state-dir ${quote(state_dir)}`);
-	if (out.code != 0)
-		return none;
-	let parsed = null;
-	try {
-		parsed = json(out.output);
+	if (index(capabilities(), 'device-config') < 0) {
+		done(none);
+		return;
 	}
-	catch (e) {
-		return none;
-	}
-	if (type(parsed) != 'object' || parsed.regions !== true)
-		return none;
-	const requests = [];
-	if (type(parsed.region_requests) == 'array') {
-		for (let item in parsed.region_requests) {
-			if (type(item) != 'object' || (item.state != 'pending' && item.state != 'rejected'))
-				continue;
-			push(requests, {
-				network: text_field(item.network),
-				id: text_field(item.id),
-				region: text_field(item.region),
-				state: item.state,
-				reason: text_field(item.reason),
-				reject_reason: text_field(item.reject_reason)
-			});
+	run_async([ PROGRAM, 'device-config', '--state-dir', state_dir ], LIMIT_LOCAL, (out) => {
+		if (out.code != 0 || out.timeout) {
+			done(none);
+			return;
 		}
-	}
-	return {
-		regions: true,
-		region: valid_region(parsed.region) ? parsed.region : null,
-		region_requests: requests
-	};
+		let parsed = null;
+		try {
+			parsed = json(out.output);
+		}
+		catch (e) {
+			done(none);
+			return;
+		}
+		if (type(parsed) != 'object' || parsed.regions !== true) {
+			done(none);
+			return;
+		}
+		const requests = [];
+		if (type(parsed.region_requests) == 'array') {
+			for (let item in parsed.region_requests) {
+				if (type(item) != 'object' || (item.state != 'pending' && item.state != 'rejected'))
+					continue;
+				push(requests, {
+					network: text_field(item.network),
+					id: text_field(item.id),
+					region: text_field(item.region),
+					state: item.state,
+					reason: text_field(item.reason),
+					reject_reason: text_field(item.reject_reason)
+				});
+			}
+		}
+		done({
+			regions: true,
+			region: valid_region(parsed.region) ? parsed.region : null,
+			region_requests: requests
+		});
+	});
 }
 
 // A reason for a region change: a string of at most 500 characters (the
@@ -279,78 +436,114 @@ function refusal_detail(output) {
 	return (type(detail) == 'string' && match(detail, /^[a-z0-9_]{1,64}$/)) ? detail : null;
 }
 
-// Runs `region-request` with ARGS (already quoted) and maps its exit code.
-function region_request_result(args) {
-	if (index(capabilities(), 'region-request') < 0)
-		return { result: 'unsupported' };
-	if (!token_present(STATE_DIR))
-		return { result: 'not_enrolled' };
-	if (!region_state(STATE_DIR).regions)
-		return { result: 'regions_off' };
-	const out = run(`${PROGRAM} region-request --state-dir ${quote(STATE_DIR)}${args}`);
-	if (out.code == 0)
-		return { result: 'ok' };
-	if (out.code == 8)
-		return { result: 'revoked' };
-	if (out.code == 9)
-		return { result: 'unreachable' };
-	if (out.code == 10)
-		return { result: 'refused', reason: refusal_detail(out.output) };
-	const kind = error_kind(out.output);
-	if (out.code == 2 && kind == 'regions_off')
-		return { result: 'regions_off' };
-	return { result: 'error', error: kind };
+// Runs `region-request` with ARGS (an array of arguments) and maps its exit
+// code; DONE gets the result.
+function region_request_result(args, done) {
+	ensure_capabilities(() => {
+		if (index(capabilities(), 'region-request') < 0) {
+			done({ result: 'unsupported' });
+			return;
+		}
+		if (!token_present(STATE_DIR)) {
+			done({ result: 'not_enrolled' });
+			return;
+		}
+		region_state(STATE_DIR, (state) => {
+			if (!state.regions) {
+				done({ result: 'regions_off' });
+				return;
+			}
+			const argv = [ PROGRAM, 'region-request', '--state-dir', STATE_DIR ];
+			for (let a in args)
+				push(argv, a);
+			run_async(argv, LIMIT_PANEL, (out) => {
+				if (out.timeout)
+					done({ result: 'timeout' });
+				else if (out.code == 0)
+					done({ result: 'ok' });
+				else if (out.code == 8)
+					done({ result: 'revoked' });
+				else if (out.code == 9)
+					done({ result: 'unreachable' });
+				else if (out.code == 10)
+					done({ result: 'refused', reason: refusal_detail(out.output) });
+				else {
+					const kind = error_kind(out.output);
+					if (out.code == 2 && kind == 'regions_off')
+						done({ result: 'regions_off' });
+					else
+						done({ result: 'error', error: kind });
+				}
+			});
+		});
+	});
 }
+
+// Set while an enrollment runs.
+let enrolling = false;
 
 const methods = {
 	status: {
-		call: function() {
-			const conf = settings();
-			const commands = capabilities();
-			const region = region_state(STATE_DIR);
-			const result = {
-				enabled: conf.enabled,
-				control: conf.control,
-				enrolled: token_present(STATE_DIR),
-				regions: region.regions,
-				// The current region code (or null) and the networks'
-				// region requests, only while region measurement is on.
-				region: region.region,
-				region_requests: region.region_requests,
-				// Set by the firewall watcher after repeated failed syncs:
-				// mesh forwarding and listening ports are closed.
-				firewall_failed: stat('/var/run/anixops-mesh/firewall-failed') != null,
-				requested: conf.advertise,
-				supported: {
-					device: index(commands, 'device') >= 0,
-					enroll: index(commands, 'enroll') >= 0,
-					device_status: index(commands, 'device-status') >= 0,
-					subnet_request: index(commands, 'subnet-request') >= 0,
-					region_request: index(commands, 'region-request') >= 0,
-					regions: index(enroll_options(), 'regions') >= 0
-				}
-			};
-			if (!result.supported.device_status) {
-				result.service = { result: 'unsupported' };
-				return result;
-			}
-			const out = run(`${PROGRAM} device-status --state-dir ${quote(STATE_DIR)}`);
-			if (out.code == 1) {
-				result.service = { result: 'not_running' };
-				return result;
-			}
-			let snapshot = null;
-			try {
-				snapshot = json(out.output);
-			}
-			catch (e) {
-				snapshot = null;
-			}
-			if (out.code != 0 || type(snapshot) != 'object' || snapshot.ok !== true)
-				result.service = { result: 'error', error: error_kind(out.output) };
-			else
-				result.service = { result: 'ok', device: snapshot.device, mesh: snapshot.mesh };
-			return result;
+		call: function(req) {
+			return deferred(req, (done) => {
+				const conf = settings();
+				ensure_capabilities(() => {
+					const commands = capabilities();
+					region_state(STATE_DIR, (region) => {
+						const result = {
+							enabled: conf.enabled,
+							control: conf.control,
+							enrolled: token_present(STATE_DIR),
+							regions: region.regions,
+							// The current region code (or null) and the networks'
+							// region requests, only while region measurement is on.
+							region: region.region,
+							region_requests: region.region_requests,
+							// Set by the firewall watcher after repeated failed syncs:
+							// mesh forwarding and listening ports are closed.
+							firewall_failed: stat('/var/run/anixops-mesh/firewall-failed') != null,
+							requested: conf.advertise,
+							supported: {
+								device: index(commands, 'device') >= 0,
+								enroll: index(commands, 'enroll') >= 0,
+								device_status: index(commands, 'device-status') >= 0,
+								subnet_request: index(commands, 'subnet-request') >= 0,
+								region_request: index(commands, 'region-request') >= 0,
+								regions: index(enroll_options(), 'regions') >= 0
+							}
+						};
+						if (!result.supported.device_status) {
+							result.service = { result: 'unsupported' };
+							done(result);
+							return;
+						}
+						run_async([ PROGRAM, 'device-status', '--state-dir', STATE_DIR ], LIMIT_LOCAL, (out) => {
+							if (out.timeout) {
+								result.service = { result: 'timeout' };
+								done(result);
+								return;
+							}
+							if (out.code == 1) {
+								result.service = { result: 'not_running' };
+								done(result);
+								return;
+							}
+							let snapshot = null;
+							try {
+								snapshot = json(out.output);
+							}
+							catch (e) {
+								snapshot = null;
+							}
+							if (out.code != 0 || type(snapshot) != 'object' || snapshot.ok !== true)
+								result.service = { result: 'error', error: error_kind(out.output) };
+							else
+								result.service = { result: 'ok', device: snapshot.device, mesh: snapshot.mesh };
+							done(result);
+						});
+					});
+				});
+			});
 		}
 	},
 
@@ -379,6 +572,7 @@ const methods = {
 		}
 	},
 
+	// One enrollment at a time: the program writes the state directory.
 	enroll: {
 		args: { control: 'control', token: 'token', regions: false },
 		call: function(req) {
@@ -391,45 +585,74 @@ const methods = {
 			const regions = req.args?.regions;
 			if (regions != null && type(regions) != 'bool')
 				return { result: 'invalid_regions' };
-			if (index(capabilities(), 'enroll') < 0)
-				return { result: 'unsupported' };
-			if (regions === true && index(enroll_options(), 'regions') < 0)
-				return { result: 'unsupported' };
+			if (enrolling)
+				return { result: 'busy' };
+			enrolling = true;
+			return deferred(req, (done) => {
+				ensure_capabilities(() => {
+					if (index(capabilities(), 'enroll') < 0) {
+						done({ result: 'unsupported' });
+						return;
+					}
+					if (regions === true && index(enroll_options(), 'regions') < 0) {
+						done({ result: 'unsupported' });
+						return;
+					}
 
-			// The credential goes to a 0600 file in /tmp (memory, never the
-			// flash) and is removed right after; it never appears in a
-			// command line.
-			const made = run('umask 077 && mktemp /tmp/anixops-mesh-enroll.XXXXXX');
-			const path = trim(made.output);
-			if (made.code != 0 || !match(path, /^\/tmp\/anixops-mesh-enroll\.[A-Za-z0-9]{6}$/))
-				return { result: 'error' };
-			let out;
-			if (!writefile(path, token + '\n')) {
-				unlink(path);
-				return { result: 'error' };
-			}
-			// A new state directory is made 0700 and belongs to the service
-			// user, which the program then becomes (an existing one is left
-			// as it is; the init script hands it over at the next start).
-			run(`umask 077 && if ! [ -e ${quote(STATE_DIR)} ] && ! [ -L ${quote(STATE_DIR)} ]; then mkdir ${quote(STATE_DIR)} && chown ${SERVICE_USER}:"$(id -gn ${SERVICE_USER})" ${quote(STATE_DIR)}; fi`);
-			out = run(`${PROGRAM} enroll --control ${quote(control)} --token-file ${quote(path)} --state-dir ${quote(STATE_DIR)}${regions === true ? ' --regions' : ''}`);
-			unlink(path);
+					// The credential goes to a 0600 file in /tmp (memory, never the
+					// flash) and is removed right after; it never appears in a
+					// command line.
+					const made = run('umask 077 && mktemp /tmp/anixops-mesh-enroll.XXXXXX');
+					const path = trim(made.output);
+					if (made.code != 0 || !match(path, /^\/tmp\/anixops-mesh-enroll\.[A-Za-z0-9]{6}$/)) {
+						done({ result: 'error' });
+						return;
+					}
+					if (!writefile(path, token + '\n')) {
+						unlink(path);
+						done({ result: 'error' });
+						return;
+					}
+					// A new state directory is made 0700 and belongs to the service
+					// user, which the program then becomes (an existing one is left
+					// as it is; the init script hands it over at the next start).
+					run(`umask 077 && if ! [ -e ${quote(STATE_DIR)} ] && ! [ -L ${quote(STATE_DIR)} ]; then mkdir ${quote(STATE_DIR)} && chown ${SERVICE_USER}:"$(id -gn ${SERVICE_USER})" ${quote(STATE_DIR)}; fi`);
+					const argv = [ PROGRAM, 'enroll', '--control', control, '--token-file', path, '--state-dir', STATE_DIR ];
+					if (regions === true)
+						push(argv, '--regions');
+					run_async(argv, LIMIT_PANEL, (out) => {
+						unlink(path);
 
-			if (out.code == 8)
-				return { result: 'rejected' };
-			if (out.code == 9)
-				return { result: 'unreachable' };
-			if (out.code != 0)
-				return { result: 'error', error: error_kind(out.output) };
+						if (out.timeout) {
+							done({ result: 'timeout' });
+							return;
+						}
+						if (out.code == 8) {
+							done({ result: 'rejected' });
+							return;
+						}
+						if (out.code == 9) {
+							done({ result: 'unreachable' });
+							return;
+						}
+						if (out.code != 0) {
+							done({ result: 'error', error: error_kind(out.output) });
+							return;
+						}
 
-			const uci = cursor();
-			uci.load('anixops-mesh');
-			uci.set('anixops-mesh', 'main', 'control', control);
-			uci.set('anixops-mesh', 'main', 'enabled', '1');
-			uci.commit('anixops-mesh');
-			run(`${INIT} enable`);
-			run(`${INIT} restart`);
-			return { result: 'ok' };
+						const uci = cursor();
+						uci.load('anixops-mesh');
+						uci.set('anixops-mesh', 'main', 'control', control);
+						uci.set('anixops-mesh', 'main', 'enabled', '1');
+						uci.commit('anixops-mesh');
+						run_async([ INIT, 'enable' ], LIMIT_LOCAL, () => {
+							run_async([ INIT, 'restart' ], LIMIT_LOCAL, () => done({ result: 'ok' }));
+						});
+					});
+				});
+			}, () => {
+				enrolling = false;
+			});
 		}
 	},
 
@@ -448,43 +671,53 @@ const methods = {
 					return { result: 'invalid_subnets' };
 				seen[cidr] = true;
 			}
-			if (index(capabilities(), 'subnet-request') < 0)
-				return { result: 'unsupported' };
+			return deferred(req, (done) => {
+				ensure_capabilities(() => {
+					if (index(capabilities(), 'subnet-request') < 0) {
+						done({ result: 'unsupported' });
+						return;
+					}
+					if (!token_present(STATE_DIR)) {
+						done({ result: 'not_enrolled' });
+						return;
+					}
+					const argv = [ PROGRAM, 'subnet-request', '--state-dir', STATE_DIR ];
+					for (let cidr in cidrs)
+						push(argv, '--cidr', cidr);
+					run_async(argv, LIMIT_PANEL, (out) => {
+						if (out.timeout) {
+							done({ result: 'timeout' });
+							return;
+						}
+						if (out.code == 8) {
+							done({ result: 'revoked' });
+							return;
+						}
+						if (out.code == 9) {
+							done({ result: 'unreachable' });
+							return;
+						}
+						if (out.code == 10) {
+							// The panel's own reason, e.g. not_full_node.
+							done({ result: 'refused', reason: refusal_detail(out.output) });
+							return;
+						}
+						if (out.code != 0) {
+							done({ result: 'error', error: error_kind(out.output) });
+							return;
+						}
 
-			if (!token_present(STATE_DIR))
-				return { result: 'not_enrolled' };
-			let command = `${PROGRAM} subnet-request --state-dir ${quote(STATE_DIR)}`;
-			for (let cidr in cidrs)
-				command += ` --cidr ${quote(cidr)}`;
-			const out = run(command);
-			if (out.code == 8)
-				return { result: 'revoked' };
-			if (out.code == 9)
-				return { result: 'unreachable' };
-			if (out.code == 10) {
-				// The panel's own reason, e.g. not_full_node.
-				const lines = split(trim(out.output), '\n');
-				let detail = null;
-				try {
-					detail = json(lines[length(lines) - 1])?.detail;
-				}
-				catch (e) {
-					detail = null;
-				}
-				const known = (type(detail) == 'string' && match(detail, /^[a-z0-9_]{1,64}$/)) ? detail : null;
-				return { result: 'refused', reason: known };
-			}
-			if (out.code != 0)
-				return { result: 'error', error: error_kind(out.output) };
-
-			const uci = cursor();
-			uci.load('anixops-mesh');
-			if (length(cidrs))
-				uci.set('anixops-mesh', 'main', 'advertise', cidrs);
-			else
-				uci.delete('anixops-mesh', 'main', 'advertise');
-			uci.commit('anixops-mesh');
-			return { result: 'ok' };
+						const uci = cursor();
+						uci.load('anixops-mesh');
+						if (length(cidrs))
+							uci.set('anixops-mesh', 'main', 'advertise', cidrs);
+						else
+							uci.delete('anixops-mesh', 'main', 'advertise');
+						uci.commit('anixops-mesh');
+						done({ result: 'ok' });
+					});
+				});
+			});
 		}
 	},
 
@@ -500,17 +733,17 @@ const methods = {
 				return { result: 'invalid_region' };
 			if (reason != null && !valid_reason(reason))
 				return { result: 'invalid_reason' };
-			let args = ` --region ${quote(region)}`;
+			const args = [ '--region', region ];
 			if (reason != null && reason != '')
-				args += ` --reason ${quote(reason)}`;
-			return region_request_result(args);
+				push(args, '--reason', reason);
+			return deferred(req, (done) => region_request_result(args, done));
 		}
 	},
 
 	// Withdraws the pending region request (none pending is not an error).
 	withdraw_region: {
-		call: function() {
-			return region_request_result(' --withdraw');
+		call: function(req) {
+			return deferred(req, (done) => region_request_result([ '--withdraw' ], done));
 		}
 	}
 };

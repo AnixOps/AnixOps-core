@@ -123,7 +123,7 @@ calls() {
 }
 
 step "Install dependencies from the release feeds"
-deps="kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci"
+deps="kmod-tun luci-base rpcd-mod-ucode firewall4 ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop"
 deps_missing() {
 	for dep in ${deps}; do
 		pm_installed "${dep}" || return 0
@@ -324,6 +324,12 @@ case "$1" in
 		;;
 	device-status)
 		[ "${mode}" = stopped ] && exit 1
+		if [ "${mode}" = slowstatus ]; then
+			# Hangs for good: only the caller's time limit ends it. exec keeps
+			# the pid, so the test can look for the process afterwards.
+			echo "$$" > /tmp/stub/slowpid
+			exec sleep 300
+		fi
 		echo '{"ok":true,"device":{"device_id":5,"control":"https://panel.example.com","control_state":"ok","advertise":["192.168.1.0/24"]},"mesh":{"instance_id":"i","networks":[{"tag":"mesh-eu","running":true,"address":"10.150.0.5/16","peers":[]}]}}'
 		;;
 	enroll)
@@ -342,6 +348,11 @@ case "$1" in
 		case "${mode}" in
 			rejected) exit 8 ;;
 			unreachable) exit 9 ;;
+			slow)
+				# Hangs for good (see device-status).
+				echo "$$" > /tmp/stub/slowpid
+				exec sleep 300
+				;;
 		esac
 		;;
 	subnet-request)
@@ -1469,6 +1480,95 @@ call request_region '{"region":"eu"}'
 [ "$(json /tmp/reply.json '@.result')" = not_enrolled ] || fail "region request without token"
 call withdraw_region
 [ "$(json /tmp/reply.json '@.result')" = not_enrolled ] || fail "region withdrawal without token"
+
+# The backend must not hold rpcd while the program runs, and must end a run
+# that takes too long: a slow enroll in the background, then other calls.
+# Strict bounds on native jobs; the emulated ones are slower.
+if [ "${native}" = 1 ]; then
+	quick=5
+else
+	quick=25
+fi
+# timed_ok SECONDS COMMAND...: the command succeeds within SECONDS.
+timed_ok() {
+	limit="$1"
+	shift
+	t0="$(date +%s)"
+	"$@" > /tmp/quick.out 2>&1 || fail "$* failed: $(cat /tmp/quick.out)"
+	[ "$(($(date +%s) - t0))" -le "${limit}" ] || fail "$* took more than ${limit} s while the program ran"
+}
+# wait_slow: the stand-in has started (it records its pid).
+wait_slow() {
+	tries=0
+	until [ -s /tmp/stub/slowpid ]; do
+		tries=$((tries + 1))
+		[ "${tries}" -lt 30 ] || fail "the slow program did not start"
+		sleep 1
+	done
+}
+# gone PID: the process has ended and been reaped.
+gone() {
+	[ ! -d "/proc/$1" ]
+}
+no_leftovers() {
+	ls /var/run/anixops-mesh/call.* > /dev/null 2>&1 && fail "output files left behind: $(ls /var/run/anixops-mesh)"
+	ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 && fail "credential files left behind"
+	return 0
+}
+enroll_args='{"control":"https://panel.example.com","token":"mse_slow"}'
+
+rm -f /tmp/stub/slowpid
+echo slow > /tmp/stub/mode
+start="$(date +%s)"
+ubus -t 180 call luci.anixops-mesh enroll "${enroll_args}" > /tmp/slow-enroll.json 2>&1 &
+slow_job=$!
+wait_slow
+echo ok > /tmp/stub/mode
+slow_pid="$(cat /tmp/stub/slowpid)"
+# (a) other calls are answered at once, the enrollment's included.
+timed_ok "${quick}" ubus call luci.anixops-mesh status '{}'
+[ "$(json /tmp/quick.out '@.enrolled')" != "" ] || fail "status during a slow enroll must answer"
+timed_ok "${quick}" ubus call luci.anixops-mesh lan_networks '{}'
+timed_ok "${quick}" ubus call session list '{}'
+# (c) a second enrollment is refused while one runs.
+t0="$(date +%s)"
+ubus call luci.anixops-mesh enroll "${enroll_args}" > /tmp/reply.json || fail "second enroll call failed"
+[ "$(json /tmp/reply.json '@.result')" = busy ] || fail "a second concurrent enroll must be busy: $(cat /tmp/reply.json)"
+[ "$(($(date +%s) - t0))" -le "${quick}" ] || fail "busy must be answered at once"
+[ "$(grep -c '^enroll' /tmp/stub/calls)" -ge 1 ] || fail "the first enroll must have run"
+[ -d "/proc/${slow_pid}" ] || fail "the slow program must still be running while the others are answered"
+# (b) the limit: the program is killed, nothing is left behind.
+wait "${slow_job}" || fail "the slow enroll call failed: $(cat /tmp/slow-enroll.json)"
+elapsed="$(($(date +%s) - start))"
+[ "$(json /tmp/slow-enroll.json '@.result')" = timeout ] || fail "a run over the limit must be a timeout: $(cat /tmp/slow-enroll.json)"
+[ "${elapsed}" -ge 45 ] || fail "the limit of 50 s must be waited for (took ${elapsed} s)"
+gone "${slow_pid}" || fail "the program must be killed and reaped after the timeout"
+no_leftovers
+# The guard is released: the next enrollment runs.
+call enroll "${enroll_args}"
+[ "$(json /tmp/reply.json '@.result')" = ok ] || fail "enroll after a timeout"
+no_leftovers
+
+# A hanging device-status ends the status call with a timeout of its own.
+rm -f /tmp/stub/slowpid
+echo slowstatus > /tmp/stub/mode
+start="$(date +%s)"
+ubus -t 180 call luci.anixops-mesh status '{}' > /tmp/slow-status.json 2>&1 &
+slow_job=$!
+wait_slow
+slow_pid="$(cat /tmp/stub/slowpid)"
+timed_ok "${quick}" ubus call luci.anixops-mesh lan_networks '{}'
+timed_ok "${quick}" ubus call session list '{}'
+wait "${slow_job}" || fail "the slow status call failed: $(cat /tmp/slow-status.json)"
+elapsed="$(($(date +%s) - start))"
+[ "$(json /tmp/slow-status.json '@.service.result')" = timeout ] || fail "a device-status over the limit must be a timeout: $(cat /tmp/slow-status.json)"
+[ "${elapsed}" -ge 18 ] || fail "the limit of 20 s must be waited for (took ${elapsed} s)"
+gone "${slow_pid}" || fail "device-status must be killed and reaped after the timeout"
+no_leftovers
+echo ok > /tmp/stub/mode
+call status
+[ "$(json /tmp/reply.json '@.service.result')" = ok ] || fail "status after a timeout"
+no_leftovers
 stub_remove
 end
 

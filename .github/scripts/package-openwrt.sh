@@ -348,7 +348,7 @@ for po in "${app}"/po/*/anixops-mesh.po; do
 done
 find "${data}" -type d -exec chmod 0755 {} +
 find "${data}" -type f -exec chmod 0644 {} +
-build_both luci-app-anixops-mesh all "${data}" "luci-base rpcd-mod-ucode anixops-mesh" \
+build_both luci-app-anixops-mesh all "${data}" "luci-base rpcd-mod-ucode ucode-mod-uloop anixops-mesh" \
   "Web interface of the intranet mesh device: status, enrollment and subnet requests." "" 1 0
 
 (
