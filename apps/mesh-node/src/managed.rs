@@ -2745,6 +2745,8 @@ mod tests {
         HostDir::at(host_path(dir))
     }
 
+    /// The new active mark beside `dir`; only the Linux tests look at it.
+    #[cfg(target_os = "linux")]
     fn mark_of(dir: &Path) -> PathBuf {
         host_path(dir).join("bridge-active")
     }
