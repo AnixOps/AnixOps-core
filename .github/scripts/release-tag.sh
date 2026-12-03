@@ -36,7 +36,7 @@ require_published_release() {
 
 check_release_order() {
   if [[ "${RELEASE_VERSION}" == v0.5.0 || "${RELEASE_VERSION}" == v0.5.0-* ]]; then
-    require_published_release v0.4.0 false
+    require_published_release v0.4.0 false || return 1
   fi
   case "${RELEASE_VERSION}" in
     v0.4.0|v0.5.0)
@@ -51,12 +51,14 @@ check_release_order() {
         release_error "Publish a release candidate for ${RELEASE_VERSION} first."
         return 1
       fi
-      require_published_release "${latest_rc}" true
-      git fetch --no-tags origin "refs/tags/${latest_rc}"
-      rc_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
+      require_published_release "${latest_rc}" true || return 1
+      git fetch --no-tags origin "refs/tags/${latest_rc}" || return 1
+      rc_sha="$(git rev-parse 'FETCH_HEAD^{commit}')" || return 1
       if ! git merge-base --is-ancestor "${rc_sha}" "${RELEASE_SHA}"; then
         release_error "The approved commit must descend from ${latest_rc}."
+        return 1
       fi
+      python3 .github/scripts/release_stable_delta.py "${rc_sha}" "${RELEASE_SHA}" "${latest_rc}" "${RELEASE_VERSION}"
       ;;
   esac
 }
