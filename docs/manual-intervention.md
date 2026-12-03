@@ -569,7 +569,7 @@ CI 通过仓库的 `rules/branches/main` 接口检测 `merge_queue` 规则；检
 
 ## OpenWrt 签名软件源的一次性设置（机主）
 
-发布流程可以把最新的正式版本发布为签名的软件源（GitHub Pages；用法见 `docs/deploy/openwrt.md`「签名的软件源」）。仓库是公开的，签名只在 GitHub 托管的 runner 上进行，私钥放在受保护的环境里。下列操作做完之前，仓库变量 `OPENWRT_FEED` 不应设为 `1`（未设置时发布流程完全不涉及软件源）；设为 `1` 后，缺私钥、缺公钥或签名不能用已提交的公钥验证都会使发布流程失败，而不是跳过。
+从 0.5 起，发布流程可以把最新的正式版本发布为签名的软件源（GitHub Pages；用法见 `docs/deploy/openwrt.md`「签名的软件源」）。仓库是公开的，签名只在 GitHub 托管的 runner 上进行，私钥放在受保护的环境里。下列操作做完之前，仓库变量 `OPENWRT_FEED` 不应设为 `1`（未设置时发布流程完全不涉及软件源）；设为 `1` 后，缺私钥、缺公钥或签名不能用已提交的公钥验证都会使发布流程失败，而不是跳过。
 
 1. 在离线的机器上生成密钥（需要 Docker 与 OpenSSL），私钥离线备份两份，不要放进仓库、聊天或 CI 日志：
 
@@ -590,6 +590,6 @@ CI 通过仓库的 `rules/branches/main` 接口检测 `merge_queue` 规则；检
 3. 创建环境 `openwrt-feed`（Settings → Environments）：Deployment branches and tags 选 Selected branches and tags，只加入标签规则 `v*`；在该环境的 Secrets 中添加 `OPENWRT_USIGN_SECRET_KEY`（`usign.sec` 的完整文件内容）与 `OPENWRT_APK_SIGNING_KEY`（`apk.pem` 的完整 PEM，含 BEGIN/END 行）。可按需给该环境加必需的审批人。不要把这两个值设为仓库级或组织级机密。
 4. Settings → Pages → Build and deployment → Source 选 GitHub Actions。环境 `github-pages`（首次部署时自动创建）默认只允许默认分支部署：在 Settings → Environments → github-pages 的 Deployment branches and tags 中加入标签规则 `v*`，否则标签触发的部署被拒绝。
 5. Settings → Secrets and variables → Actions → Variables 新增仓库变量 `OPENWRT_FEED`，值为 `1`。
-6. 下一个正式版本标签（`vX.Y.Z`，非 alpha/beta/rc）发布后，检查 Actions 里的 `Build signed OpenWrt feed` 与 `Deploy OpenWrt feed` 两个任务成功，并在一台 OpenWrt 设备上按 `docs/deploy/openwrt.md` 首次安装一遍（opkg 与 apk 各一次）。Pages 地址形如 `https://anixops.github.io/AnixOps-core/`，与仓库名一致；仓库改名后地址随之变化，需同步文档中的地址。
+6. 从 `v0.5.0` 正式标签起，检查 Actions 里的 `Build signed OpenWrt feed` 与 `Deploy OpenWrt feed` 两个任务成功，并在一台 OpenWrt 设备上按 `docs/deploy/openwrt.md` 首次安装一遍（opkg 与 apk 各一次）。Pages 地址形如 `https://anixops.github.io/AnixOps-core/`，与仓库名一致；仓库改名后地址随之变化，需同步文档中的地址。
 
 密钥泄露或丢失：把变量 `OPENWRT_FEED` 设回非 `1`，生成新密钥对，替换环境机密与提交的公钥（旧公钥是否保留取决于是否泄露，泄露则移除），发布新版本；设备上需要带外更换公钥（密钥环不能为已泄露的旧密钥提供更换通道）。

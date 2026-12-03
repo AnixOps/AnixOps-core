@@ -31,7 +31,7 @@ ARMv5（`arm_arm926ej-s`、`arm_xscale`）与 MIPS（`mips_24kc`、`mipsel_24kc`
 
 ### 安装
 
-软件包随发布附带（每个架构的 ipk 与 apk、网页插件，以及列出全部软件包的 `anixops-mesh-<版本>-openwrt-SHA256SUMS`，均有构建证明）；最新的正式版本同时发布到签名的软件源（见下节），也可以下载后以本地文件安装。发布流程先检查该版本的程序是否提供 `enroll`、`device`、`device-status`、`device-config` 与 `subnet-request`，缺任何一项时该版本不附带 OpenWrt 软件包（发布说明注明原因），避免发出无法接入的软件包。发布流程还先运行本页「CI」一节的全部检查（`openwrt.yml` 以 `workflow_call` 被发布流程调用，含对本地测试面板的真实程序测试），任何一项失败则不打包、不发布。
+OpenWrt 软件包与签名软件源从 0.5 开始发布；0.4 系列（含候选版）继续在 GitHub Actions 打包、校验和运行安装测试。适用版本的发布附件包括各架构的 ipk 与 apk、网页插件，以及列出全部软件包的 `anixops-mesh-<版本>-openwrt-SHA256SUMS`，均有构建证明。可下载后以本地文件安装。发布流程先检查该版本的程序是否提供 `enroll`、`device`、`device-status`、`device-config` 与 `subnet-request`，缺任何一项时该版本不附带 OpenWrt 软件包（发布说明注明原因），避免发出无法接入的软件包。发布流程还先运行本页「CI」一节的全部检查（`openwrt.yml` 以 `workflow_call` 被发布流程调用，含对本地测试面板的真实程序测试），任何一项失败则不打包、不发布。
 
 ```sh
 # OpenWrt 23.05、24.10
@@ -47,7 +47,7 @@ apk add --allow-untrusted ./anixops-mesh_<版本>_<架构>.apk ./luci-app-anixop
 
 ### 签名的软件源
 
-最新的正式版本（预发布版本不进入软件源）发布在 GitHub Pages，由发布流程在打标签后生成并签名。软件源按 OpenWrt 架构分目录，每个目录同时含该架构的 `anixops-mesh`、与架构无关的 `luci-app-anixops-mesh` 和 `anixops-mesh-keyring`，所以每台设备只需一行软件源配置：
+从 0.5 起，最新的正式版本发布在 GitHub Pages，由发布流程在打标签后生成并签名。软件源按 OpenWrt 架构分目录，每个目录同时含该架构的 `anixops-mesh`、与架构无关的 `luci-app-anixops-mesh` 和 `anixops-mesh-keyring`，所以每台设备只需一行软件源配置：
 
 | 包管理器 | 适用 | 软件源地址 | 配置文件 |
 |---|---|---|---|
@@ -90,7 +90,7 @@ apk add anixops-mesh luci-app-anixops-mesh
 
 密钥轮换通过密钥环完成：先把新公钥加入 `keys/`（旧公钥保留），发布一个仍由旧私钥签名、密钥环含新旧两把公钥的版本；设备升级后信任新旧两把，再换用新私钥签名，最后在后续版本中移除旧公钥。私钥泄露时不能走这条路径（攻击者可用旧私钥签发密钥环），需要在发布说明中通知并让用户按首次安装的方式带外更换公钥。
 
-软件源只含最新的正式版本；较旧的补丁线（例如在最新版本之后发布旧系列的补丁）不会替换它，旧版本从发布附件下载。发布没有 OpenWrt 软件包（程序缺少所需子命令）时，软件源保持不变。软件源由仓库变量 `OPENWRT_FEED=1` 开启；开启后缺少私钥、公钥，或签名不能用已提交的公钥验证时，发布流程失败而不是跳过（设置步骤见 `docs/manual-intervention.md`）。
+软件源只含最新的正式版本；较旧的补丁线（例如在最新版本之后发布旧系列的补丁）不会替换它，旧版本从发布附件下载。0.4 系列以及程序缺少所需子命令的版本都保留原有软件源。软件源由仓库变量 `OPENWRT_FEED=1` 开启；开启后缺少私钥、公钥，或签名不能用已提交的公钥验证时，发布流程失败而不是跳过（设置步骤见 `docs/manual-intervention.md`）。
 
 ### 升级与卸载
 

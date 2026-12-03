@@ -181,6 +181,9 @@ jobs:
       - name: Artifact cleanup contract
         run: bash .github/scripts/test-artifact-cleanup.sh
 
+      - name: OpenWrt release asset contract
+        run: bash .github/scripts/openwrt-release.sh --self-test
+
       # Neutral terminology (AnixOps-design guidelines/terminology.md); the script and word list are
       # byte-identical copies of the AnixOps-design baseline.
       - name: Neutral terminology
