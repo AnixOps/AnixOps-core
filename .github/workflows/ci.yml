@@ -709,7 +709,7 @@ jobs:
         run: cargo test --locked --workspace --all-targets
 
   protocol-features:
-    name: Protocol feature matrix
+    name: Protocol feature matrix (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -732,6 +732,20 @@ jobs:
           needs.changes.outputs.ios == 'true'
         )
       }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each entry is tested alone, including the empty feature set. Keep
+        # the larger feature builds on separate runners to balance the shards.
+        include:
+          - shard: mesh
+            features: [mesh, dns-quic, tuic, wireguard]
+          - shard: scripts
+            features: ["", http, local-proxy, scripts]
+          - shard: mitm
+            features: [dns-tls, iwan, mitm, socks, trojan]
+          - shard: proxies
+            features: [hysteria2, mieru, shadowsocks, snell, vless, vmess]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -747,22 +761,29 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+          # Share the existing cache across shards and keep a single writer.
+          save-if: ${{ matrix.shard == 'mesh' && (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
-      # Every protocol (and the desktop local proxy) is a cargo feature of
-      # engine-embedded. Each one must build, lint and pass the tests alone and
-      # with every other one removed.
       - name: Lint and test each protocol feature alone
         shell: bash
+        env:
+          FEATURE_SETS: ${{ toJSON(matrix.features) }}
         run: |
           set -euo pipefail
-          for features in "" dns-tls dns-quic http hysteria2 iwan mesh mieru shadowsocks snell socks trojan tuic vless vmess wireguard local-proxy mitm scripts; do
+          # Read the JSON array without dropping its empty-string feature set.
+          feature_sets="$(jq -r '.[]' <<< "${FEATURE_SETS}")"
+          while IFS= read -r features; do
             echo "::group::engine-embedded features=[${features}]"
             cargo clippy --locked -p engine-embedded --no-default-features --features "${features}" --all-targets -- -D warnings
             cargo test --locked -p engine-embedded --no-default-features --features "${features}" --tests
             echo "::endgroup::"
-          done
-          # The mesh outbound itself, as engine-embedded's default `mesh` feature uses it.
+          done <<< "${feature_sets}"
+
+      - name: Lint and test the mesh outbound
+        if: matrix.shard == 'mesh'
+        shell: bash
+        run: |
+          set -euo pipefail
           echo "::group::outbound-mesh features=[outbound]"
           cargo clippy --locked -p outbound-mesh --features outbound --all-targets -- -D warnings
           cargo test --locked -p outbound-mesh --features outbound --lib --test outbound
