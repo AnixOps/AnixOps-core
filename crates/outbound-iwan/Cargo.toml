@@ -13,7 +13,7 @@ engine-outbound = { path = "../engine-outbound" }
 md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }
 # The node's private TCP/IP stack; `async` adds the socket wakers.
-smoltcp = { version = "0.12", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "async"] }
+smoltcp = { version = "0.13.1", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "async", "auto-icmp-echo-reply"] }
 tokio = { version = "1", default-features = false, features = ["net", "rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
