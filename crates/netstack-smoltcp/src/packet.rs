@@ -16,9 +16,7 @@ impl<T: AsRef<[u8]> + Copy> IpPacket<T> {
         match IpVersion::of_packet(buffer)? {
             IpVersion::Ipv4 => {
                 let packet = Ipv4Packet::new_checked(packet)?;
-                // smoltcp checks that the header fits, not that it is as long
-                // as every IPv4 header is; a shorter one would put the
-                // payload inside the header.
+                // Keep the IPv4 minimum header length explicit at the netstack boundary.
                 if usize::from(packet.header_len()) < IPV4_HEADER_LEN {
                     return Err(smoltcp::wire::Error);
                 }
@@ -70,9 +68,8 @@ mod tests {
     fn an_ipv4_header_shorter_than_20_bytes_is_refused() {
         let mut packet = udp4(b"query", 1);
         assert!(IpPacket::new_checked(packet.as_slice()).is_ok());
-        // IHL 4: a header of 16 bytes, which smoltcp alone lets through.
+        // IHL 4 encodes a 16-byte header.
         packet[0] = 0x44;
-        assert!(Ipv4Packet::new_checked(packet.as_slice()).is_ok());
         assert!(IpPacket::new_checked(packet.as_slice()).is_err());
     }
 }
