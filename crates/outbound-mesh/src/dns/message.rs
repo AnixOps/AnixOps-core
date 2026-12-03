@@ -29,6 +29,7 @@ pub const CLASS_ANY: u16 = 255;
 pub enum Rcode {
     NoError = 0,
     FormErr = 1,
+    ServFail = 2,
     NxDomain = 3,
     NotImp = 4,
     Refused = 5,

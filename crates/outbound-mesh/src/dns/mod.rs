@@ -311,13 +311,48 @@ pub enum Outcome {
 
 type Key = (String, Option<String>);
 
+/// The suffix and reverse zones a joined network answers for, even before
+/// its driver has a name list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueryScope {
+    suffix: String,
+    suffix_labels: Vec<Vec<u8>>,
+    reverse: ReverseZones,
+}
+
+impl QueryScope {
+    pub(crate) fn new(suffix: &str, ranges: impl IntoIterator<Item = IpNet>) -> Self {
+        Self {
+            suffix: suffix.to_owned(),
+            suffix_labels: suffix
+                .split('.')
+                .map(|label| label.as_bytes().to_vec())
+                .collect(),
+            reverse: ReverseZones::of(ranges),
+        }
+    }
+
+    fn under_suffix<'a>(&self, labels: &'a [Vec<u8>]) -> Option<&'a [Vec<u8>]> {
+        labels.strip_suffix(&self.suffix_labels[..])
+    }
+
+    fn claims(&self, labels: &[Vec<u8>]) -> bool {
+        self.under_suffix(labels).is_some() || self.reverse.zone_of(labels).is_some()
+    }
+
+    pub(crate) fn domains(&self) -> Vec<String> {
+        let mut domains = vec![self.suffix.clone()];
+        domains.extend(self.reverse.names());
+        domains
+    }
+}
+
 /// The name list of one network and the answers to queries for it. Built
 /// again whenever the members change; immutable once built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Names {
     enabled: bool,
-    suffix: String,
-    suffix_labels: Vec<Vec<u8>>,
+    query_scope: QueryScope,
     /// This network's region code, when known.
     region: Option<String>,
     /// Region codes that have names.
@@ -328,8 +363,6 @@ pub struct Names {
     by_address: BTreeMap<IpAddr, Vec<String>>,
     /// Ranges answers may concern (spec §15.9.2 item 9).
     scope: Vec<IpNet>,
-    /// The only reverse names answered (spec §15.9.2 items 1 and 7).
-    reverse: ReverseZones,
     entries: Vec<NameStatus>,
     /// The name and region of each of `entries`, in the same order.
     keys: Vec<Key>,
@@ -485,21 +518,17 @@ impl Names {
             configured.is_some_and(|address| view.local_addresses.contains(&address));
         Self {
             enabled: settings.enabled,
-            suffix: settings.suffix.clone(),
-            suffix_labels: settings
-                .suffix
-                .split('.')
-                .map(|label| label.as_bytes().to_vec())
-                .collect(),
+            // Virtual subnets first, then host group ranges (spec §15.9.2
+            // item 1); the 256-zone limit cuts from the end.
+            query_scope: QueryScope::new(
+                &settings.suffix,
+                view.virtual_subnets.iter().chain(view.host_groups).copied(),
+            ),
             region,
             regions,
             by_name,
             by_address,
             scope,
-            // Virtual subnets first, then host group ranges (spec §15.9.2
-            // item 1); the 256-zone limit cuts from the end. Summary ranges
-            // follow once the backbone hands them to the network.
-            reverse: ReverseZones::of(view.virtual_subnets.iter().chain(view.host_groups).copied()),
             entries,
             keys: entry_keys,
             refused: settings.refused.clone(),
@@ -648,7 +677,11 @@ impl Names {
 
     /// The suffix, without the final dot.
     pub fn suffix(&self) -> &str {
-        &self.suffix
+        &self.query_scope.suffix
+    }
+
+    pub(crate) fn query_scope(&self) -> &QueryScope {
+        &self.query_scope
     }
 
     /// This network's region code, when known.
@@ -703,7 +736,7 @@ impl Names {
     fn queries_of_key(&self, label: &str, region: Option<&str>) -> Vec<String> {
         let mut queries = Vec::new();
         if let Some(region) = region {
-            queries.push(format!("{label}.{region}.{}", self.suffix));
+            queries.push(format!("{label}.{region}.{}", self.suffix()));
         }
         let here = region == self.region.as_deref();
         if here
@@ -711,7 +744,7 @@ impl Names {
                 .by_name
                 .contains_key(&(label.to_owned(), self.region.clone()))
         {
-            queries.push(format!("{label}.{}", self.suffix));
+            queries.push(format!("{label}.{}", self.suffix()));
         }
         if here {
             queries.push(label.to_owned());
@@ -738,20 +771,18 @@ impl Names {
         if !self.enabled {
             return Vec::new();
         }
-        let mut domains = vec![self.suffix.clone()];
-        domains.extend(self.reverse.names());
-        domains
+        self.query_scope.domains()
     }
 
     /// The reverse zones worked out for the network.
     pub fn reverse_zones(&self) -> Vec<String> {
-        self.reverse.names()
+        self.query_scope.reverse.names()
     }
 
     /// Reverse zones left out over the limit of 256; the status warns
     /// `reverse_zones_truncated` when it is not zero.
     pub fn reverse_zones_truncated(&self) -> usize {
-        self.reverse.truncated()
+        self.query_scope.reverse.truncated()
     }
 
     /// Answers `message` when it asks for an intranet name: under the
@@ -796,9 +827,7 @@ impl Names {
     /// Whether `labels` lie under the suffix or in a reverse zone: names
     /// this list answers for, found or not.
     fn claims(&self, labels: &[Vec<u8>]) -> bool {
-        let n = self.suffix_labels.len();
-        (labels.len() >= n && labels[labels.len() - n..] == self.suffix_labels[..])
-            || self.reverse.zone_of(labels).is_some()
+        self.query_scope.claims(labels)
     }
 
     fn resolve(&self, query: &Query) -> Option<Resolution> {
@@ -806,11 +835,10 @@ impl Names {
             return None;
         }
         let labels = &query.labels;
-        let n = self.suffix_labels.len();
-        if labels.len() >= n && labels[labels.len() - n..] == self.suffix_labels[..] {
-            return Some(self.under_suffix(&labels[..labels.len() - n], query.qtype));
+        if let Some(rest) = self.query_scope.under_suffix(labels) {
+            return Some(self.under_suffix(rest, query.qtype));
         }
-        if self.reverse.zone_of(labels).is_some() {
+        if self.query_scope.reverse.zone_of(labels).is_some() {
             // In a reverse zone: answered here, never passed on. A full
             // address name looks the address up; a shorter name may have
             // names below it, so it is there without data; anything else
@@ -895,7 +923,7 @@ impl Names {
             .map(|name| {
                 Record::Pointer(
                     name.split('.')
-                        .chain(self.suffix.split('.'))
+                        .chain(self.suffix().split('.'))
                         .map(|label| label.as_bytes().to_vec())
                         .collect(),
                 )
@@ -921,19 +949,32 @@ impl Names {
 /// FORMERR (or NOTIMP), never passed on. Anything else is
 /// [`Outcome::NotOurs`].
 pub fn answer_from(lists: &[&Names], message: &[u8], transport: Transport) -> Outcome {
+    answer_from_scopes(lists, &[], message, transport)
+}
+
+/// Like `answer_from`, with the scopes whose driver name lists are not ready.
+/// A live positive answer wins, but a pending scope cannot prove nonexistence.
+pub(crate) fn answer_from_scopes(
+    lists: &[&Names],
+    pending: &[&QueryScope],
+    message: &[u8],
+    transport: Transport,
+) -> Outcome {
     let lists: Vec<&Names> = lists
         .iter()
         .copied()
         .filter(|names| names.enabled)
         .collect();
-    if lists.is_empty() {
+    if lists.is_empty() && pending.is_empty() {
         return Outcome::NotOurs;
     }
+    let awaiting = |labels: &[Vec<u8>]| pending.iter().any(|scope| scope.claims(labels));
     let query = match Query::parse(message) {
         Ok(query) => query,
         Err(message::ParseError::Bad(rcode)) => {
-            let ours = message::question_labels(message)
-                .is_some_and(|labels| lists.iter().any(|names| names.claims(&labels)));
+            let ours = message::question_labels(message).is_some_and(|labels| {
+                awaiting(&labels) || lists.iter().any(|names| names.claims(&labels))
+            });
             return match message::header_of(message).filter(|_| ours) {
                 Some((id, rd, opcode)) => {
                     Outcome::Answer(message::bare_answer(id, rd, opcode, rcode))
@@ -943,7 +984,20 @@ pub fn answer_from(lists: &[&Names], message: &[u8], transport: Transport) -> Ou
         }
         Err(message::ParseError::Ignore) => return Outcome::NotOurs,
     };
-    match merge(&lists, &query) {
+    let resolution = merge(&lists, &query);
+    if resolution
+        .as_ref()
+        .is_none_or(|answer| answer.records.is_empty())
+        && awaiting(&query.labels)
+    {
+        let rcode = if matches!(query.qclass, message::CLASS_IN | message::CLASS_ANY) {
+            Rcode::ServFail
+        } else {
+            Rcode::Refused
+        };
+        return Outcome::Answer(Resolution::empty(rcode).write(&query, transport));
+    }
+    match resolution {
         Some(resolution) => Outcome::Answer(resolution.write(&query, transport)),
         None => Outcome::NotOurs,
     }
@@ -955,12 +1009,20 @@ pub fn answer_from(lists: &[&Names], message: &[u8], transport: Transport) -> Ou
 /// name, so that it is never handed to another resolver; `None` for any
 /// other name.
 pub fn lookup(lists: &[&Names], host: &str) -> Option<Vec<IpAddr>> {
+    lookup_with_scopes(lists, &[], host)
+}
+
+pub(crate) fn lookup_with_scopes(
+    lists: &[&Names],
+    pending: &[&QueryScope],
+    host: &str,
+) -> Option<Vec<IpAddr>> {
     let lists: Vec<&Names> = lists
         .iter()
         .copied()
         .filter(|names| names.enabled)
         .collect();
-    if lists.is_empty() {
+    if lists.is_empty() && pending.is_empty() {
         return None;
     }
     let host = host.strip_suffix('.').unwrap_or(host);
@@ -968,16 +1030,14 @@ pub fn lookup(lists: &[&Names], host: &str) -> Option<Vec<IpAddr>> {
         .split('.')
         .map(|label| label.as_bytes().to_ascii_lowercase())
         .collect();
+    let awaiting = pending.iter().any(|scope| scope.claims(&labels));
     if labels
         .iter()
         .any(|label| label.is_empty() || label.len() > 63)
     {
         // A malformed name under a suffix or in a reverse zone fails here
         // rather than going to another resolver.
-        return lists
-            .iter()
-            .any(|names| names.claims(&labels))
-            .then(Vec::new);
+        return (awaiting || lists.iter().any(|names| names.claims(&labels))).then(Vec::new);
     }
     let query = Query {
         id: 0,
@@ -989,7 +1049,9 @@ pub fn lookup(lists: &[&Names], host: &str) -> Option<Vec<IpAddr>> {
         question: Vec::new(),
         edns: None,
     };
-    let resolution = merge(&lists, &query)?;
+    let Some(resolution) = merge(&lists, &query) else {
+        return awaiting.then(Vec::new);
+    };
     Some(
         resolution
             .records
