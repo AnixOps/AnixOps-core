@@ -1163,6 +1163,8 @@ jobs:
           cat > "${body_path}" <<EOF
           # ${VERSION}
 
+          [版本说明与验收清单](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${RELEASE_SHA}/CHANGELOG.md)
+
           ## Linux CLI
 
           - Artifact: ${ARTIFACT_NAME}
