@@ -6,19 +6,23 @@
 //! ([`crate::managed`]) and the local status socket
 //! ([`crate::local_status`]).
 //!
-//! The device only reads its member configuration and reports; it takes no
-//! instruction from Control (R31) and opens no listening port of its own
+//! The device reads its member configuration and reports. It can request a
+//! replacement for its own conflicting access address. It takes no instructions
+//! from Control (R31) and opens no listening port of its own
 //! (R11). Tokens, credentials and network secrets never appear in logs,
 //! errors or the status output.
 
 use std::collections::BTreeMap;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use outbound_mesh::region::directory::{Directory, RegionSection};
-use outbound_mesh::status::{valid_tag, ApplyError, ManagedNetwork, MeshControl};
+use outbound_mesh::status::{
+    valid_tag, AlertCode, ApplyError, ManagedNetwork, ManagedStatus, MeshControl,
+};
 use outbound_mesh::MeshConfig;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -65,6 +69,7 @@ pub const EXIT_REFUSED: u8 = 10;
 const ENROLL: &str = "/api/v5/mesh/device/enroll";
 const CONFIG: &str = "/api/v5/mesh/device/config";
 const REPORT: &str = "/api/v5/mesh/device/report";
+const ADDRESS_REASSIGNMENT: &str = "/api/v5/mesh/device/address-reassignment";
 const SUBNET_REQUEST: &str = "/api/v5/mesh/device/subnet-request";
 const REGION_CHANGE: &str = "/api/v5/mesh/device/region-change";
 const DIRECTORY: &str = "/api/v5/mesh/device/directory";
@@ -912,6 +917,142 @@ fn classify(answer: io::Result<Response>, expected: u16, backoff: &mut Backoff) 
     }
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct AddressClaim {
+    region: String,
+    address: Ipv4Addr,
+}
+
+#[derive(Default)]
+struct AddressReassignment {
+    /// A current grant comes only from an authenticated GET accepted by the device.
+    supported_until: Option<Instant>,
+    next_attempt: Option<Instant>,
+    /// History only for currently assigned access addresses, at most MAX_NETWORKS.
+    attempts: BTreeMap<AddressClaim, AddressAttempt>,
+}
+
+enum AddressAttempt {
+    Retry {
+        backoff: Backoff,
+        not_before: Instant,
+    },
+    /// Control accepted the request. An unchanged configuration cannot reopen it.
+    Accepted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AddressReply {
+    RefreshConfig,
+    TokenRefused,
+    Deferred,
+}
+
+impl AddressReassignment {
+    fn configure(&mut self, supported: bool, config: &Config, now: Instant) {
+        self.supported_until = supported.then_some(now + INTERVAL);
+        self.attempts.retain(|claim, _| {
+            config.networks.iter().any(|network| {
+                network.id == claim.region
+                    && network
+                        .access_address()
+                        .is_some_and(|(address, _)| address == claim.address)
+            })
+        });
+    }
+
+    fn begin(
+        &mut self,
+        config: &Config,
+        status: &ManagedStatus,
+        now: Instant,
+    ) -> Option<AddressClaim> {
+        if self.supported_until.is_none_or(|until| now >= until)
+            || self.next_attempt.is_some_and(|next| now < next)
+        {
+            return None;
+        }
+        for network in &config.networks {
+            let Some((address, prefix)) = network.access_address() else {
+                continue;
+            };
+            let conflict = status.networks.iter().any(|live| {
+                live.tag.strip_prefix(device::TAG_PREFIX) == Some(network.id.as_str())
+                    && live.running
+                    && live.address.is_some_and(|configured| {
+                        configured.address() == IpAddr::V4(address) && configured.prefix() == prefix
+                    })
+                    && live.alerts.iter().any(|alert| {
+                        alert.code == AlertCode::AddressConflict
+                            && alert.address == Some(IpAddr::V4(address))
+                    })
+            });
+            if !conflict {
+                continue;
+            }
+
+            let claim = AddressClaim {
+                region: network.id.clone(),
+                address,
+            };
+            if self.attempts.get(&claim).is_none_or(|attempt| {
+                matches!(attempt, AddressAttempt::Retry { not_before, .. } if now >= *not_before)
+            }) {
+                self.next_attempt = Some(now + INTERVAL);
+                return Some(claim);
+            }
+        }
+        None
+    }
+
+    fn finish(
+        &mut self,
+        claim: AddressClaim,
+        answer: io::Result<Response>,
+        now: Instant,
+    ) -> AddressReply {
+        let retry_after = match answer {
+            Ok(response) if response.status == 204 => {
+                self.attempts.insert(claim, AddressAttempt::Accepted);
+                self.supported_until = None;
+                return AddressReply::RefreshConfig;
+            }
+            Ok(response) if response.status == 401 => return AddressReply::TokenRefused,
+            Ok(response) => {
+                log(
+                    "address_reassignment_deferred",
+                    json!({ "status": response.status }),
+                );
+                if response.status == 429 {
+                    device::retry_after(response.retry_after.as_deref())
+                } else {
+                    None
+                }
+            }
+            Err(_) => {
+                log("address_reassignment_unreachable", json!({}));
+                None
+            }
+        };
+        let mut backoff = match self.attempts.remove(&claim) {
+            Some(AddressAttempt::Retry { backoff, .. }) => backoff,
+            _ => Backoff::default(),
+        };
+        let wait = backoff.failed().max(retry_after.unwrap_or_default());
+        if let Some(retry_after) = retry_after {
+            self.next_attempt = Some(now + retry_after.max(INTERVAL));
+        }
+        self.attempts.insert(
+            claim,
+            AddressAttempt::Retry {
+                backoff,
+                not_before: now + wait,
+            },
+        );
+        AddressReply::Deferred
+    }
+}
+
 /// What a report says, without the figures that change all the time
 /// (peer latencies): a change of it is reported early.
 pub fn report_shape(report: &Value) -> Value {
@@ -1016,12 +1157,16 @@ async fn serve(
         ..Shared::default()
     }));
     // The kept configuration runs even while Control cannot be reached.
-    if let Err(detail) = apply(&mesh, &config).await {
-        log(
-            "config_rejected",
-            json!({ "source": "config.json", "detail": detail }),
-        );
-    }
+    let mut configuration_applied = match apply(&mesh, &config).await {
+        Ok(()) => true,
+        Err(detail) => {
+            log(
+                "config_rejected",
+                json!({ "source": "config.json", "detail": detail }),
+            );
+            false
+        }
+    };
     // The status endpoint is bound again every 10 seconds while it cannot
     // be (on Windows another program may hold the pipe name while the
     // service was stopped); the networks run either way.
@@ -1058,6 +1203,7 @@ async fn serve(
     tokio::pin!(stop_requested);
     let mut config_backoff = Backoff::default();
     let mut report_backoff = Backoff::default();
+    let mut reassignment = AddressReassignment::default();
     let mut next_config = Instant::now();
     let mut next_report = Instant::now() + CHANGE_INTERVAL;
     let mut last_report_at: Option<Instant> = None;
@@ -1074,6 +1220,7 @@ async fn serve(
                     .await;
                 match classify(answer, 200, &mut config_backoff) {
                     Outcome::Done(response) => {
+                        let received_at = Instant::now();
                         let now = now_unix();
                         let rejected = match device::parse_config(&response.body, file.regions) {
                             Ok(fresh) if fresh == config => false,
@@ -1083,12 +1230,13 @@ async fn serve(
                                         log("config_not_saved", json!({ "detail": exit.detail }));
                                     }
                                     config = fresh;
+                                    configuration_applied = true;
                                     false
                                 }
                                 Err(detail) => {
                                     log("config_rejected", json!({ "detail": detail }));
                                     // Back to what ran before.
-                                    let _ = apply(&mesh, &config).await;
+                                    configuration_applied = apply(&mesh, &config).await.is_ok();
                                     true
                                 }
                             },
@@ -1097,6 +1245,11 @@ async fn serve(
                                 true
                             }
                         };
+                        reassignment.configure(
+                            response.address_reassignment && !rejected && configuration_applied,
+                            &config,
+                            received_at,
+                        );
                         let mut shared = lock(&shared);
                         shared.last_config = Some(now);
                         shared.control_state = if rejected { "rejected" } else { "ok" };
@@ -1105,6 +1258,7 @@ async fn serve(
                     }
                     Outcome::TokenRefused => return token_refused(host, state, &mesh).await,
                     Outcome::Later(wait) => {
+                        reassignment.supported_until = None;
                         lock(&shared).control_state = "unreachable";
                         next_config = Instant::now() + wait;
                     }
@@ -1133,12 +1287,25 @@ async fn serve(
             _ = check.tick() => {
                 // A change goes out early, at most every 10 seconds, while
                 // Control answers.
-                let status = serde_json::to_value(mesh.status()).unwrap_or(Value::Null);
+                let live = mesh.status();
+                let status = serde_json::to_value(&live).unwrap_or(Value::Null);
                 let takeover = takeover_report(host, state, &mut takeover_logged);
                 let shape = report_shape(&device::report_body(&status, &features, takeover.as_ref()));
                 let quiet = last_report_at.is_none_or(|at| at.elapsed() >= CHANGE_INTERVAL);
                 if shape != last_shape && quiet && report_backoff.wait() == INTERVAL {
                     next_report = next_report.min(Instant::now());
+                }
+                if let Some(claim) = reassignment.begin(&config, &live, Instant::now()) {
+                    let body = serde_json::to_vec(&claim).expect("region and IPv4 serialize as JSON");
+                    let answer = tokio::select! {
+                        answer = client.request("POST", ADDRESS_REASSIGNMENT, Some(&token), Some(&body)) => answer,
+                        () = &mut stop_requested => return stop(state, &mesh).await,
+                    };
+                    match reassignment.finish(claim, answer, Instant::now()) {
+                        AddressReply::RefreshConfig => next_config = Instant::now(),
+                        AddressReply::TokenRefused => return token_refused(host, state, &mesh).await,
+                        AddressReply::Deferred => {}
+                    }
                 }
             }
             () = &mut stop_requested => return stop(state, &mesh).await,
@@ -1225,6 +1392,196 @@ async fn token_refused(host: &dyn Host, state: &State, mesh: &ManagedMesh) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use outbound_mesh::status::{Alert, ManagedNetworkStatus};
+    use outbound_mesh::IpNet;
+
+    const OLD_ADDRESS: &str = "10.150.0.8/16";
+
+    fn access_config(role: Option<&str>, address: &str) -> Config {
+        let mut entry = json!({
+            "id": "eu", "name": "mesh-eu", "kind": "managed",
+            "secret": "test-network-secret", "secure_mode": true, "address": address,
+        });
+        if let Some(role) = role {
+            entry["role"] = json!(role);
+        }
+        device::parse_config(
+            &serde_json::to_vec(&json!({"data": {"networks": [entry]}})).unwrap(),
+            false,
+        )
+        .unwrap()
+    }
+
+    fn conflict_status(address: &str, alert_address: &str) -> ManagedStatus {
+        let mut live = ManagedNetworkStatus::stopped("mesh-eu", "");
+        live.running = true;
+        live.address = IpNet::parse(address);
+        live.alerts.push(Alert {
+            code: AlertCode::AddressConflict,
+            address: Some(alert_address.parse().unwrap()),
+            peer: String::new(),
+            detail: String::new(),
+        });
+        ManagedStatus {
+            networks: vec![live],
+            ..ManagedStatus::default()
+        }
+    }
+
+    fn reassignment_response(status: u16) -> Response {
+        Response {
+            status,
+            retry_after: None,
+            address_reassignment: false,
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reassignment_posts_only_the_live_own_access_address() {
+        let now = Instant::now();
+        let config = access_config(Some("access"), OLD_ADDRESS);
+        let live = conflict_status(OLD_ADDRESS, "10.150.0.8");
+        let mut reassignment = AddressReassignment::default();
+        reassignment.configure(true, &config, now);
+        assert_eq!(
+            serde_json::to_value(reassignment.begin(&config, &live, now).unwrap()).unwrap(),
+            json!({ "region": "eu", "address": "10.150.0.8" }),
+        );
+
+        let mut stopped = live.clone();
+        stopped.networks[0].running = false;
+        let mut other_region = live.clone();
+        other_region.networks[0].tag = "mesh-us".into();
+        let mut non_conflict = live.clone();
+        non_conflict.networks[0].alerts[0].code = AlertCode::AddressUnmanaged;
+        let mut third_observer = live.clone();
+        third_observer.networks[0].alerts.clear();
+        third_observer.alerts = live.networks[0].alerts.clone();
+        for status in [
+            stopped,
+            other_region,
+            non_conflict,
+            third_observer,
+            conflict_status(OLD_ADDRESS, "10.150.0.9"),
+            conflict_status(OLD_ADDRESS, "fd00::8"),
+            conflict_status("10.150.0.8/24", "10.150.0.8"),
+            conflict_status("10.150.0.9/16", "10.150.0.8"),
+            conflict_status("10.150.0.9/16", "10.150.0.9"),
+        ] {
+            let mut reassignment = AddressReassignment::default();
+            reassignment.configure(true, &config, now);
+            assert!(reassignment.begin(&config, &status, now).is_none());
+        }
+        for role in [Some("full"), None] {
+            let ineligible = access_config(role, OLD_ADDRESS);
+            let mut reassignment = AddressReassignment::default();
+            reassignment.configure(true, &ineligible, now);
+            assert!(reassignment.begin(&ineligible, &live, now).is_none());
+        }
+    }
+
+    #[test]
+    fn reassignment_needs_fresh_support_and_limits_attempts() {
+        let now = Instant::now();
+        let config = access_config(Some("access"), OLD_ADDRESS);
+        let live = conflict_status(OLD_ADDRESS, "10.150.0.8");
+        let mut reassignment = AddressReassignment::default();
+        assert!(reassignment.begin(&config, &live, now).is_none());
+        reassignment.configure(true, &config, now);
+        assert!(reassignment.begin(&config, &live, now + INTERVAL).is_none());
+        reassignment.configure(false, &config, now + INTERVAL);
+        assert!(reassignment.begin(&config, &live, now + INTERVAL).is_none());
+
+        let first = now + INTERVAL;
+        reassignment.configure(true, &config, first);
+        let claim = reassignment.begin(&config, &live, first).unwrap();
+        assert_eq!(
+            reassignment.finish(claim, Ok(reassignment_response(409)), first),
+            AddressReply::Deferred,
+        );
+        let second = first + INTERVAL;
+        reassignment.configure(true, &config, second - Duration::from_secs(1));
+        assert!(reassignment
+            .begin(&config, &live, second - Duration::from_secs(1))
+            .is_none());
+        let retry = reassignment.begin(&config, &live, second).unwrap();
+        assert_eq!(
+            reassignment.finish(retry, Err(io::Error::from(io::ErrorKind::TimedOut)), second),
+            AddressReply::Deferred,
+        );
+        let later = second + INTERVAL;
+        reassignment.configure(true, &config, later);
+        assert!(reassignment.begin(&config, &live, later).is_none());
+        // A persistent conflict can recover after transient 409s or an outage.
+        // Every retry still needs a fresh authenticated config and live evidence.
+        let mut at = later + INTERVAL;
+        for quiet in [240, 480, 600, 600] {
+            assert!(reassignment.begin(&config, &live, at).is_none());
+            reassignment.configure(true, &config, at);
+            let retry = reassignment.begin(&config, &live, at).unwrap();
+            assert_eq!(
+                reassignment.finish(retry, Ok(reassignment_response(409)), at),
+                AddressReply::Deferred,
+            );
+            at += Duration::from_secs(quiet);
+            let just_before = at - Duration::from_secs(1);
+            reassignment.configure(true, &config, just_before);
+            assert!(reassignment.begin(&config, &live, just_before).is_none());
+            reassignment.configure(false, &config, just_before);
+        }
+    }
+
+    #[test]
+    fn successful_reassignment_refreshes_without_reposting_an_old_conflict() {
+        let now = Instant::now();
+        let old = access_config(Some("access"), OLD_ADDRESS);
+        let live = conflict_status(OLD_ADDRESS, "10.150.0.8");
+        let mut reassignment = AddressReassignment::default();
+        reassignment.configure(true, &old, now);
+        let claim = reassignment.begin(&old, &live, now).unwrap();
+        assert_eq!(
+            reassignment.finish(claim, Ok(reassignment_response(204)), now),
+            AddressReply::RefreshConfig,
+        );
+        assert!(reassignment.supported_until.is_none());
+
+        let later = now + INTERVAL;
+        reassignment.configure(true, &old, later);
+        assert!(reassignment.begin(&old, &live, later).is_none());
+        let new = access_config(Some("access"), "10.150.0.12/16");
+        reassignment.configure(true, &new, later);
+        assert!(reassignment.attempts.is_empty());
+        assert!(reassignment.begin(&new, &live, later).is_none());
+    }
+
+    #[test]
+    fn only_401_from_reassignment_refuses_the_device_token() {
+        let now = Instant::now();
+        let config = access_config(Some("access"), OLD_ADDRESS);
+        let live = conflict_status(OLD_ADDRESS, "10.150.0.8");
+        for (status, expected) in [
+            (401, AddressReply::TokenRefused),
+            (403, AddressReply::Deferred),
+            (404, AddressReply::Deferred),
+            (407, AddressReply::Deferred),
+            (429, AddressReply::Deferred),
+            (503, AddressReply::Deferred),
+        ] {
+            let mut reassignment = AddressReassignment::default();
+            reassignment.configure(true, &config, now);
+            let claim = reassignment.begin(&config, &live, now).unwrap();
+            let mut response = reassignment_response(status);
+            response.retry_after = Some("240".into());
+            assert_eq!(reassignment.finish(claim, Ok(response), now), expected);
+            if status == 429 {
+                assert_eq!(
+                    reassignment.next_attempt,
+                    Some(now + Duration::from_secs(240))
+                );
+            }
+        }
+    }
 
     #[test]
     fn times_are_written_in_utc() {
@@ -1478,6 +1835,7 @@ mod tests {
             directory_result(Ok(Response {
                 status,
                 retry_after: None,
+                address_reassignment: false,
                 body: directory_body(),
             }))
         };
