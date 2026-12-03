@@ -20,6 +20,7 @@ on:
       - .github/scripts/openwrt-feed.sh
       - .github/scripts/openwrt-i18n.py
       - .github/workflows/openwrt.yml
+      - .github/workflows/release.yml
   push:
     branches: [main]
     paths:
@@ -31,6 +32,7 @@ on:
       - .github/scripts/openwrt-feed.sh
       - .github/scripts/openwrt-i18n.py
       - .github/workflows/openwrt.yml
+      - .github/workflows/release.yml
   workflow_dispatch:
   # The release workflow runs these checks before it packages (a release
   # is only made from packages that passed the installation tests).
