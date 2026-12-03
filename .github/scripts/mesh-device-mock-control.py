@@ -16,6 +16,8 @@ privilege test (mesh-device-privdrop-linux.sh) writes it.
 Config and report need the device token; while the file DIR/revoke exists
 both answer 401, as for a revoked device. Each request is counted in
 DIR/<kind>.count. The port is written to DIR/port once the server listens.
+With --relay-source, only TLS connections from that loopback source may
+reach the request handlers.
 
     mesh-device-mock-control.py --cert LEAF.pem --key LEAF.key --dir DIR
 """
@@ -120,9 +122,15 @@ def main():
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
     parser.add_argument("--dir", required=True)
+    parser.add_argument("--relay-source")
     args = parser.parse_args()
+
+    class ControlServer(http.server.ThreadingHTTPServer):
+        def verify_request(self, request, client_address):
+            return args.relay_source is None or client_address[0] == args.relay_source
+
     os.makedirs(args.dir, exist_ok=True)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler(args.dir))
+    server = ControlServer(("127.0.0.1", 0), handler(args.dir))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)

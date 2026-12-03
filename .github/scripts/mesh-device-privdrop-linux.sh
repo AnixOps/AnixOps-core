@@ -3,6 +3,8 @@
 # (docs/deploy/mesh-device.md, "运行身份"; apps/mesh-node/src/privdrop.rs).
 # Run as root on a GitHub-hosted runner, against a stand-in for Control
 # (mesh-device-mock-control.py, private CA). Checks that
+#   - enrollment, configuration and reporting go through a TCP relay
+#     with end-to-end TLS, and its outage leaves the applied network up;
 #   - a state directory of root and a missing one leave the program as it is;
 #   - on a directory of a system user, enroll (token file only root reads),
 #     device-config, device-status and device write only files that stay
@@ -161,12 +163,69 @@ chmod 0755 "${work}"
 "${root}/.github/scripts/mesh-device-certs.sh" "${work}/certs"
 install -m 0644 "${work}/certs/ca.pem" "${parent}/ca.pem"
 mkdir -p "${mock}"
+rm -f "${mock}/port"
 python3 "${root}/.github/scripts/mesh-device-mock-control.py" \
   --cert "${work}/certs/leaf.pem" --key "${work}/certs/leaf.key" --dir "${mock}" \
+  --relay-source 127.0.0.2 \
   >"${work}/mock.log" 2>&1 &
-background+=("$!")
+mock_pid="$!"
+background+=("${mock_pid}")
 wait_for "the mock Control" 20 test -s "${mock}/port"
-control="https://localhost:$(cat "${mock}/port")"
+mock_port="$(cat "${mock}/port")"
+relay_port_file="${work}/relay.port"
+relay_outage="${work}/relay-outage"
+rm -f "${relay_port_file}" "${relay_outage}"
+# Only the backend loads the TLS certificate. The relay's source address
+# allows the backend to refuse the device's ordinary direct connections.
+python3 - "${mock_port}" "${relay_port_file}" "${relay_outage}" >"${work}/relay.log" 2>&1 <<'PY' &
+import asyncio
+import sys
+from pathlib import Path
+
+origin_port = int(sys.argv[1])
+port_file, outage = map(Path, sys.argv[2:])
+
+
+async def copy_stream(reader, writer):
+    while data := await reader.read(64 * 1024):
+        writer.write(data)
+        await writer.drain()
+    writer.write_eof()
+
+
+async def relay(reader, writer):
+    try:
+        if outage.exists():
+            return
+        origin_reader, origin_writer = await asyncio.open_connection(
+            "127.0.0.1", origin_port, local_addr=("127.0.0.2", 0)
+        )
+        try:
+            await asyncio.gather(
+                copy_stream(reader, origin_writer), copy_stream(origin_reader, writer)
+            )
+        finally:
+            origin_writer.close()
+    except OSError:
+        # A failed or disconnected stream closes the paired connection.
+        pass
+    finally:
+        writer.close()
+
+
+async def main():
+    server = await asyncio.start_server(relay, "127.0.0.1", 0)
+    async with server:
+        port_file.write_text(str(server.sockets[0].getsockname()[1]), encoding="ascii")
+        await server.serve_forever()
+
+
+asyncio.run(main())
+PY
+background+=("$!")
+wait_for "the Control TCP relay" 20 test -s "${relay_port_file}"
+relay_port="$(cat "${relay_port_file}")"
+control="https://localhost:${relay_port}"
 printf 'mse_ci-smoke\n' >"${work}/credential"
 chmod 0600 "${work}/credential"
 # One network that waits for the device's own key to be listed.
@@ -193,6 +252,32 @@ if key:
     network["native_keys"] = [key]
 json.dump([network], open(path, "w", encoding="utf-8"))
 PY
+
+# The backend still answers a verified TLS handshake directly, but never
+# lets that connection reach the HTTP handlers.
+python3 - "${mock_port}" "${parent}/ca.pem" <<'PY'
+import http.client, ssl, sys
+
+connection = http.client.HTTPSConnection(
+    "localhost", int(sys.argv[1]), timeout=5,
+    source_address=("127.0.0.1", 0), context=ssl.create_default_context(cafile=sys.argv[2]),
+)
+connection.connect()
+try:
+    connection.request("GET", "/api/v5/mesh/device/config")
+    connection.getresponse()
+except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+    pass
+else:
+    raise SystemExit("mock Control accepted a direct HTTP request")
+finally:
+    connection.close()
+PY
+run "${binary}" enroll --control "https://127.0.0.1:${relay_port}" --token-file "${work}/credential" \
+  --state-dir "${parent}/wrong-host" --ca-file "${parent}/ca.pem" --latency cn=30
+if [ "${code}" -ne 9 ] || ! grep -qi 'certificate' <<< "${err}"; then
+  fail "expected TLS rejection for the wrong host through the relay: ${code}: ${err}"
+fi
 echo "::endgroup::"
 
 echo "::group::A directory of root or a missing one: nothing changes"
@@ -421,6 +506,47 @@ ip -o link show dev anixmesh-0 | grep -q '<[^>]*UP' || fail "the interface is no
 text="$(switched "${device}")" || fail "device lost its state"
 expect_process "device with interface" "${uid}" "${gid}" "${net_admin}" "${text}"
 owned_by_user "${state}"
+
+# The interface can appear just before the newly accepted config is saved.
+# Wait for that exact config and an accepted report before cutting the relay.
+# shellcheck disable=SC2317,SC2329 # called through wait_for
+have_relay_state() {
+  have_status || return 1
+  python3 - "${work}/status.json" "${state}/config.json" "${control}" "${key}" <<'PY'
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    device = json.load(handle)["device"]
+with open(sys.argv[2], encoding="utf-8") as handle:
+    [network] = json.load(handle)["data"]["networks"]
+ready = (
+    device["control"] == sys.argv[3]
+    and device["control_state"] == "ok"
+    and device["last_config"] is not None
+    and device["last_report"] is not None
+    and network.get("native_keys") == [sys.argv[4]]
+)
+sys.exit(0 if ready else 1)
+PY
+}
+wait_for "accepted configuration and report through the TCP relay" 75 have_relay_state
+config_digest="$(sha256sum "${state}/config.json")"
+link_index="$(ip -o link show dev anixmesh-0 | cut -d: -f1)"
+
+touch "${relay_outage}"
+# shellcheck disable=SC2317,SC2329 # called through wait_for
+have_relay_outage() {
+  kill -0 "${device}" 2>/dev/null || fail "the device ended while its relay was unavailable"
+  have_status && grep -q '"control_state":"unreachable"' "${work}/status.json"
+}
+# The normal config poll is every 60 seconds with up to 5 seconds of jitter.
+wait_for "the running device to observe the relay outage" 75 have_relay_outage
+kill -0 "${mock_pid}" || fail "the mock Control stopped during the relay outage"
+[ "$(sha256sum "${state}/config.json")" = "${config_digest}" ] || fail "relay outage changed the saved configuration"
+[ "$(ip -o link show dev anixmesh-0 | cut -d: -f1)" = "${link_index}" ] || fail "relay outage replaced the interface"
+ip -o addr show dev anixmesh-0 | grep -q '10.150.128.9/16' || fail "relay outage removed the interface address"
+ip -o link show dev anixmesh-0 | grep -q '<[^>]*UP' || fail "relay outage brought the interface down"
+rm -f "${relay_outage}"
 
 kill -TERM "${device}"
 device_code=0
