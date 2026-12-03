@@ -50,6 +50,8 @@ struct Network {
     /// The order the network was added to the engine in: its place among
     /// the name lists ([`NameBook`]), kept by every instance of it.
     order: u64,
+    /// The owner of this network's configured and published DNS scope.
+    name_generation: Option<u64>,
     /// The local `dns` override in force for this network
     /// (`mesh_set_dns`), whether set for it or for every network.
     dns_override: Option<DnsOverride>,
@@ -68,9 +70,28 @@ impl Network {
         }
     }
 
+    fn name_place(&self) -> Place {
+        Place::new(self.settings.kind == NetworkKind::Managed, self.order)
+    }
+
+    fn dns_scope(&self, dns: &DnsSettings) -> Option<crate::dns::QueryScope> {
+        dns.enabled.then(|| {
+            crate::dns::QueryScope::new(
+                &dns.suffix,
+                self.settings
+                    .virtual_subnets()
+                    .into_iter()
+                    .chain(self.settings.host_groups.iter().map(|group| group.cidr)),
+            )
+        })
+    }
+
     /// Retires the instance, if any, and frees what it held in `claims` at
     /// once: its addresses go back to the rules.
-    fn stop(&mut self, claims: &HostRoutes) {
+    fn stop(&mut self, claims: &HostRoutes, names: &NameBook) {
+        if let Some(generation) = self.name_generation.take() {
+            names.remove(self.name_place(), generation);
+        }
         if let Some(instance) = self.instance.take() {
             instance.retire();
             claims.release(&self.owner);
@@ -202,7 +223,7 @@ impl Registry {
             claims: HostRoutes::reclaiming(),
             machine: watch::channel(None).0,
             owners: AtomicU64::new(0),
-            names: NameBook::default(),
+            names: NameBook::for_registry(),
         }
     }
 
@@ -256,7 +277,7 @@ impl Registry {
                 };
                 if own != id {
                     network.failure = Some(Failure::InstanceIdChanged);
-                    network.stop(&self.claims);
+                    network.stop(&self.claims, &self.names);
                 } else if network.failure == Some(Failure::InstanceIdChanged) {
                     self.start(keys, network);
                 }
@@ -272,7 +293,7 @@ impl Registry {
             // Its key stays: the network may come back in a later profile
             // and should keep its identity (spec §8.1).
             if let Some(mut network) = inner.networks.remove(&name) {
-                network.stop(&self.claims);
+                network.stop(&self.claims, &self.names);
             }
         }
     }
@@ -353,7 +374,7 @@ impl Registry {
             .ok_or(RegistryError::NotFound)?;
         network.joined = false;
         network.failure = None;
-        network.stop(&self.claims);
+        network.stop(&self.claims, &self.names);
         Ok(())
     }
 
@@ -367,7 +388,7 @@ impl Registry {
         if !inner.networks.contains_key(name) {
             return Err(RegistryError::NotFound);
         }
-        remove(&mut inner, &self.claims, name);
+        remove(&mut inner, &self.claims, &self.names, name);
         Ok(())
     }
 
@@ -423,8 +444,13 @@ impl Registry {
         };
         for network in networks {
             network.dns_override = Some(dns.clone());
+            let dns = network.dns();
+            if let Some(generation) = network.name_generation {
+                self.names
+                    .set_scope(network.name_place(), generation, network.dns_scope(&dns));
+            }
             if let Some(instance) = &network.instance {
-                instance.set_dns(network.dns());
+                instance.set_dns(dns);
             }
         }
         if name.is_none() {
@@ -579,7 +605,7 @@ impl Registry {
         let mut inner = self.lock();
         inner.closed = true;
         for (_, mut network) in std::mem::take(&mut inner.networks) {
-            network.stop(&self.claims);
+            network.stop(&self.claims, &self.names);
         }
         inner.keys.clear();
         inner.dns_all = None;
@@ -615,6 +641,7 @@ impl Registry {
                 // rules in between.
                 let old = network.instance.take();
                 let old_owner = std::mem::take(&mut network.owner);
+                let old_generation = network.name_generation.take();
                 // A new key in the settings replaces the one made before.
                 if settings.private_key.is_some() {
                     keys.remove(&name);
@@ -623,6 +650,9 @@ impl Registry {
                 network.failure = None;
                 if network.joined {
                     self.start(keys, network);
+                }
+                if let Some(generation) = old_generation {
+                    self.names.remove(network.name_place(), generation);
                 }
                 if let Some(old) = old {
                     old.retire();
@@ -638,6 +668,7 @@ impl Registry {
                     saved,
                     route_overrides: Vec::new(),
                     order: *next_order,
+                    name_generation: None,
                     dns_override: dns_all.clone(),
                     owner: String::new(),
                 };
@@ -682,8 +713,13 @@ impl Registry {
             &settings.virtual_subnets(),
         );
         instance.set_route_overrides(network.route_overrides.clone());
-        instance.set_dns(network.dns());
+        let dns = network.dns();
+        let scope = network.dns_scope(&dns);
+        instance.set_dns(dns);
         instance.start();
+        let place = network.name_place();
+        self.names.register(place, order, instance.state().0, scope);
+        network.name_generation = Some(order);
         self.runtime.spawn(follow_claims(
             Arc::downgrade(&instance),
             owner.clone(),
@@ -691,7 +727,7 @@ impl Registry {
             self.machine.subscribe(),
             Published {
                 book: self.names.clone(),
-                place: Place::new(settings.kind == NetworkKind::Managed, network.order),
+                place,
                 instance: order,
             },
         ));
@@ -719,7 +755,7 @@ impl Drop for Release {
         self.claims.release(&self.owner);
         self.names
             .book
-            .set(self.names.place, self.names.instance, None);
+            .remove(self.names.place, self.names.instance);
     }
 }
 
@@ -775,10 +811,9 @@ async fn follow_claims(
             let running = instance.state().0;
             let wanted = {
                 let snapshot = snapshots.borrow_and_update();
-                // Its names answer while its driver runs (the book keeps
-                // the same list once).
-                let published = snapshot.names.clone().filter(|_| running);
-                names.book.set(names.place, names.instance, published);
+                names
+                    .book
+                    .publish(names.place, names.instance, running, snapshot.names.clone());
                 let routes: &[IpNet] = if running && snapshot.local_networks_read {
                     &snapshot.system_routes
                 } else {
@@ -845,9 +880,9 @@ fn without_private_key(settings: &mut MeshSettings) -> MeshSettings {
     copy
 }
 
-fn remove(inner: &mut Inner, claims: &HostRoutes, name: &str) {
+fn remove(inner: &mut Inner, claims: &HostRoutes, names: &NameBook, name: &str) {
     if let Some(mut network) = inner.networks.remove(name) {
-        network.stop(claims);
+        network.stop(claims, names);
     }
     inner.keys.remove(name);
 }
@@ -1127,6 +1162,12 @@ mod tests {
                 members: &[],
             },
         ));
+        book.register(
+            Place::new(false, 0),
+            3,
+            false,
+            Some(names.query_scope().clone()),
+        );
         settle();
         // Not running: no names.
         assert!(book.match_domains().is_empty());
@@ -1139,6 +1180,60 @@ mod tests {
         instance.retire();
         settle();
         assert!(book.match_domains().is_empty());
+    }
+
+    #[test]
+    fn the_configured_dns_scope_follows_the_joined_network() {
+        let (_runtime, registry) = registry();
+        let mut office = with_id("office", "10.157.0.2/24", "device-1");
+        office.dns.enabled = true;
+        office.dns.suffix = "office.internal".into();
+        registry.save(office.clone()).unwrap();
+        assert_eq!(registry.dns_domains()[0], "office.internal");
+        assert_eq!(
+            registry.names().lookup("printer.office.internal"),
+            Some(Vec::new())
+        );
+
+        let dns = |enabled| DnsOverride {
+            enabled,
+            suffix: None,
+        };
+        registry.set_dns(Some("office"), dns(false)).unwrap();
+        assert!(registry.dns_domains().is_empty());
+        assert_eq!(registry.names().lookup("printer.office.internal"), None);
+        registry.set_dns(Some("office"), dns(true)).unwrap();
+        assert_eq!(registry.dns_domains()[0], "office.internal");
+
+        registry.leave("office").unwrap();
+        assert!(registry.dns_domains().is_empty());
+        registry.join("office").unwrap();
+        assert_eq!(registry.dns_domains()[0], "office.internal");
+        registry.commit(vec![with_id("other", "10.158.0.2/24", "device-2")]);
+        assert!(registry.dns_domains().is_empty());
+
+        office.instance_id = Some("device-2".into());
+        registry.save(office).unwrap();
+        assert_eq!(registry.dns_domains()[0], "office.internal");
+        registry.remove("office").unwrap();
+        assert!(registry.dns_domains().is_empty());
+    }
+
+    #[test]
+    fn a_refused_start_releases_the_configured_dns_scope() {
+        let (_runtime, registry) = registry();
+        let mut office = settings("office", "10.157.0.2/24", "legacy");
+        office.dns.enabled = true;
+        office.dns.suffix = "office.internal".into();
+        registry.commit(vec![office.clone()]);
+        assert_eq!(registry.dns_domains()[0], "office.internal");
+        office.kind = NetworkKind::Managed;
+        registry.commit(vec![office]);
+        assert_eq!(
+            state(&registry, "office").failure,
+            Some(Failure::PrivateKeyRequired)
+        );
+        assert!(registry.dns_domains().is_empty());
     }
 
     #[test]
