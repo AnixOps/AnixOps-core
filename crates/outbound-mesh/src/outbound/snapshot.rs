@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::time::SystemTime;
 
 use serde_json::{json, Map, Value};
 
@@ -146,6 +147,15 @@ pub fn snapshot(
     networks: &[NetworkView<'_>],
     tunnel: &Tunnel<'_>,
 ) -> Value {
+    snapshot_at(view, networks, tunnel, SystemTime::now())
+}
+
+fn snapshot_at(
+    view: &NetworkView<'_>,
+    networks: &[NetworkView<'_>],
+    tunnel: &Tunnel<'_>,
+    now: SystemTime,
+) -> Value {
     let empty = Snapshot::default();
     let current = view
         .joined
@@ -164,9 +174,9 @@ pub fn snapshot(
             }))
             .collect::<Vec<_>>(),
         "network": network(view),
-        "self": own(view),
+        "self": own(view, now),
         "members": known(current)
-            .map(|member| member_value(member, current, view.settings, &bridging))
+            .map(|member| member_value(member, current, view.settings, &bridging, now))
             .collect::<Vec<_>>(),
         "subnets": subnets(current, view.settings),
         "regions": regions(current, view.settings),
@@ -269,7 +279,7 @@ fn joining(view: &NetworkView<'_>) -> Value {
     }
 }
 
-fn own(view: &NetworkView<'_>) -> Value {
+fn own(view: &NetworkView<'_>, now: SystemTime) -> Value {
     let settings = view.settings;
     let mut own = Map::new();
     // The device's instance ID (`node.instance_id`) of the chosen
@@ -289,6 +299,13 @@ fn own(view: &NetworkView<'_>) -> Value {
         "address".into(),
         json!(settings.address.address().to_string()),
     );
+    if let Some(allocated) = settings
+        .address_allocations
+        .as_ref()
+        .and_then(|evidence| evidence.allocated(settings.address.address(), now))
+    {
+        own.insert("addressManaged".into(), json!(allocated));
+    }
     own.insert(
         "addressV6".into(),
         json!(settings.address_v6.map(|net| net.address().to_string())),
@@ -376,6 +393,7 @@ fn member_value(
     current: &Snapshot,
     settings: &MeshSettings,
     bridging: &BTreeSet<u32>,
+    now: SystemTime,
 ) -> Value {
     let id_of = |peer: u32| {
         current
@@ -386,11 +404,12 @@ fn member_value(
     };
     let mut path: Vec<String> = member.via.iter().map(|peer| id_of(*peer)).collect();
     path.push(member_id(member));
+    let address = member.addresses.first().copied();
     let mut value = json!({
         "id": member_id(member),
         "name": member.hostname,
         "state": "online",
-        "address": member.addresses.first().map(IpAddr::to_string),
+        "address": address.map(|address| address.to_string()),
         "connection": if member.via.is_empty() { "direct" } else { "relay" },
         "hops": member.via.len(),
         "latencyMs": member.latency_ms,
@@ -404,6 +423,13 @@ fn member_value(
     // `region_info` can tell (no flag on the wire).
     if is_border(settings, member) {
         value["role"] = json!("border");
+    }
+    if let Some(allocated) = settings
+        .address_allocations
+        .as_ref()
+        .and_then(|evidence| evidence.allocated(address?, now))
+    {
+        value["addressManaged"] = json!(allocated);
     }
     value
 }
@@ -680,6 +706,68 @@ mod tests {
             path_state: "auto",
             unreachable: None,
         }
+    }
+
+    #[test]
+    fn snapshots_match_only_the_displayed_address_and_omit_expired_evidence() {
+        use crate::address_allocations::AddressAllocationsConfig;
+        use std::sync::Arc;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let mut settings = settings("managed", true);
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        let section = json!({
+            "subnet": "10.144.0.0/24",
+            "valid_until": 700,
+            "entries": [
+                {"address": "10.144.0.2", "allocated": true},
+                {"address": "10.144.0.5", "allocated": false},
+                {"address": "10.144.0.7", "allocated": true},
+            ],
+        });
+        let mut has_ipv6_first = member(7, "fd00::7", &[], vec![]);
+        has_ipv6_first.addresses.push("10.144.0.7".parse().unwrap());
+        let current = Snapshot {
+            members: vec![
+                member(5, "10.144.0.5", &[], vec![]),
+                member(6, "10.144.0.6", &[], vec![]),
+                has_ipv6_first,
+            ],
+            ..Snapshot::default()
+        };
+        let tunnel = Tunnel {
+            routes: &[],
+            routes_version: 0,
+            dns_domains: &[],
+        };
+        let read = |settings: &MeshSettings, now| {
+            let view = NetworkView {
+                settings,
+                joined: Some(Joined {
+                    running: true,
+                    failure: None,
+                    snapshot: &current,
+                }),
+                static_key: None,
+            };
+            snapshot_at(&view, std::slice::from_ref(&view), &tunnel, now)
+        };
+        assert!(read(&settings, at(600))["self"].get("addressManaged").is_none());
+        let evidence = serde_json::from_value::<AddressAllocationsConfig>(section)
+            .unwrap()
+            .validate(settings.kind, settings.address, at(600))
+            .unwrap();
+        settings.address_allocations = Some(Arc::new(evidence));
+        let value = read(&settings, at(699));
+        assert_eq!(value["self"]["addressManaged"], true);
+        assert_eq!(value["members"][0]["addressManaged"], false);
+        assert!(value["members"][1].get("addressManaged").is_none());
+        assert_eq!(value["members"][2]["address"], "fd00::7");
+        assert!(value["members"][2].get("addressManaged").is_none());
+        assert!(value.get("address_allocations").is_none());
+        let expired = read(&settings, at(700));
+        assert!(expired["self"].get("addressManaged").is_none());
+        assert!(expired["members"][0].get("addressManaged").is_none());
     }
 
     #[test]

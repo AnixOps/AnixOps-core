@@ -37,6 +37,8 @@ struct FakeMesh {
     regions: bool,
     /// Lists `mesh_host_groups`, as a node with host groups on.
     host_groups: bool,
+    /// Lists `mesh_address_allocations` when the controller takes evidence.
+    address_allocations: bool,
     /// Reports a `region_probe` whatever it was handed, so that a test can
     /// tell the management API keeps it out while regions are off.
     reports_probe: bool,
@@ -59,6 +61,9 @@ impl MeshControl for FakeMesh {
         }
         if self.host_groups {
             features.push("mesh_host_groups");
+        }
+        if self.address_allocations {
+            features.push("mesh_address_allocations");
         }
         features
     }
@@ -322,6 +327,37 @@ async fn an_invalid_network_refuses_the_whole_body() {
         mesh.applied.lock().unwrap().is_empty(),
         "a refused body reached the mesh"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn address_allocations_are_applied_only_when_listed_in_features() {
+    let mut cn = network("mesh-cn", "mesh-cn", "10.150.0.5/16");
+    cn["address_allocations"] = json!({
+        "subnet": "10.150.0.0/16", "valid_until": 0,
+        "entries": [{"address": "10.150.0.8", "allocated": false}],
+    });
+    for supported in [false, true] {
+        let mesh = Arc::new(FakeMesh {
+            address_allocations: supported,
+            ..Default::default()
+        });
+        let api = start_api(Some(mesh.clone())).await;
+        let put = json!({"networks": [cn.clone()]});
+        let (status, raw, body) = call(api, "PUT", "/v1/mesh", Some(put)).await;
+        assert_eq!(
+            mesh.applied.lock().unwrap().len(),
+            if supported { 1 } else { 0 }
+        );
+        assert!(!raw.contains(SECRET));
+        if supported {
+            assert_eq!(status, 200, "{body}");
+            assert!(!raw.contains("address_allocations"));
+        } else {
+            assert_eq!(status, 400, "{body}");
+            assert!(raw.contains("mesh_address_allocations"));
+            assert!(!raw.contains("10.150.0.8"));
+        }
+    }
 }
 
 fn backbone(region: &str) -> Value {

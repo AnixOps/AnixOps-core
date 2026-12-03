@@ -169,6 +169,6 @@ fn a_runtime_allowed_mesh_says_whether_it_runs_them() {
     let runtime = runtime(&routing(json!({"a": {"type": "direct"}}), Some(true)));
     assert_eq!(
         ask(&runtime, json!({"cmd": "capabilities"})),
-        json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info"] } else { vec![] }}})
+        json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info", "mesh_native_keys", "mesh_address_allocations"] } else { vec![] }}})
     );
 }

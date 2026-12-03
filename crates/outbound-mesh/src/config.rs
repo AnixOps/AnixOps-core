@@ -29,10 +29,13 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use crate::address_allocations::{AddressAllocations, AddressAllocationsConfig};
 use crate::bridge::{ExternalBridge, ExternalBridgeConfig};
 use crate::dns::{DnsConfig, DnsSettings};
 use crate::net::IpNet;
@@ -96,6 +99,9 @@ pub struct MeshConfig {
     /// control. `null` and absent both mean none.
     #[serde(default)]
     pub region_info: Option<RegionInfoConfig>,
+    /// Expiring regional address allocation evidence (R29); absent or null is unknown.
+    #[serde(default)]
+    pub address_allocations: Option<AddressAllocationsConfig>,
 }
 
 /// Most `region_info.directory` entries.
@@ -566,6 +572,27 @@ impl SecurityMode {
 }
 
 impl MeshSettings {
+    /// Copy the settings shown in snapshots and alerts without changing the
+    /// running network.
+    pub fn copy_display_settings_from(&mut self, source: &Self) {
+        self.external_routes.clone_from(&source.external_routes);
+        self.region_info.clone_from(&source.region_info);
+        self.address_allocations
+            .clone_from(&source.address_allocations);
+    }
+
+    /// Reapplying the same evidence to the same network and subnet keeps
+    /// its original monotonic deadline.
+    pub fn retain_address_allocations_from(&mut self, previous: &Self) {
+        if self.network_name == previous.network_name
+            && self.address.trunc() == previous.address.trunc()
+            && self.address_allocations == previous.address_allocations
+        {
+            self.address_allocations
+                .clone_from(&previous.address_allocations);
+        }
+    }
+
     /// Whether traffic is encrypted at all; `false` only with an explicit
     /// `cipher: none` (requirement R14).
     pub fn encrypted(&self) -> bool {
@@ -635,6 +662,8 @@ pub struct MeshSettings {
     /// The `region_info` section: display only (snapshot `regions[]`,
     /// `role = border`, `subnets[].kind = summary`).
     pub region_info: Option<RegionInfo>,
+    /// The `address_allocations` section: display and alert evidence only.
+    pub address_allocations: Option<Arc<AddressAllocations>>,
 }
 
 /// Field by field, except that the node's own addresses compare as written:
@@ -672,6 +701,7 @@ impl PartialEq for MeshSettings {
             withheld_groups,
             external_routes,
             region_info,
+            address_allocations,
         } = self;
         let exact = |net: &IpNet| (net.address(), net.prefix());
         *network_name == other.network_name
@@ -702,6 +732,7 @@ impl PartialEq for MeshSettings {
             && *withheld_groups == other.withheld_groups
             && *external_routes == other.external_routes
             && *region_info == other.region_info
+            && *address_allocations == other.address_allocations
     }
 }
 
@@ -1029,6 +1060,11 @@ impl MeshConfig {
             None => DnsSettings::default(),
             Some(dns) => dns.validate(&virtual_subnets)?,
         };
+        let address_allocations = self
+            .address_allocations
+            .map(|section| section.validate(network.kind, address, SystemTime::now()))
+            .transpose()?
+            .map(Arc::new);
 
         let mut settings = MeshSettings {
             network_name: network.name,
@@ -1063,6 +1099,7 @@ impl MeshConfig {
             external_bridge,
             external_routes: Vec::new(),
             region_info: None,
+            address_allocations,
         };
         settings.region_info = region_info(self.region_info.as_ref(), &settings)?;
         if let Some(bridge) = &settings.external_bridge {

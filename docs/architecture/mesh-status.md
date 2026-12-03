@@ -6,7 +6,8 @@
 
 - 组网与代理在同一个引擎实例里运行（需求 R23，手机上共用一个 VPN），命令走现有控制通道：iOS、macOS 为 `networkcore_ios_runtime_control`，Android、Windows、Linux 为 `client-core` / `client-ipc` 的同名命令。
 - 请求是 JSON，命令名放在 `cmd` 字段，用下划线命名，与现有命令一致，例如 `{"cmd":"mesh_status"}`。
-- 是否支持组网只以 `capabilities.mesh` 判断。`networkcore_ios_feature_set_version` 自 7 起不论是否编入 `mesh` feature 都为 7，只表示 FFI 接口集（含 `capabilities` 命令），不表示组网可用。控制命令 `{"cmd":"capabilities"}` 返回 `{"capabilities":{"mesh":true|false,"mesh_features":[…]}}`，`mesh` 表示这个运行实例是否回答 `mesh_*` 命令：VPN 运行实例（任何隧道，WireGuard 隧道也一样）在引擎编入 `mesh` feature 且配置 `allow_mesh` 为 `true` 时为 `true`，桌面本地代理模式不运行组网，始终为 `false`。它由编译期 feature、运行模式与配置的 `allow_mesh` 决定，与节点上 anixcore `/v1/status` 的 features 无关。为 `false` 时所有 `mesh_*` 命令返回 `{"ok":false,"error":{"code":"unsupported"}}`。`mesh_features` 为能力名数组，`mesh` 为 `false` 时为空数组；目前的 `mesh_region_info` 表示组网配置接受 `region_info`（见 [`mesh-module.md`](mesh-module.md)），客户端只在列出该名时才向网络配置注入 `region_info`，未列出时不注入；不认识的名字忽略。`mesh_features` 只出现在嵌入式引擎的 `capabilities` 应答中；anixcore 的 `GET /v1/status` 不列出 `mesh_region_info`。`capabilities` 与其他短命令一样，请求长度上限 4096 字节；未编入时的 `mesh_*` 与组网命令一样，上限 1 MiB；超出时按长度错误拒绝。命令名用 JSON 转义写出（如 `capabilit\u0069es`）的请求不保证识别。
+- 是否支持组网只以 `capabilities.mesh` 判断。`networkcore_ios_feature_set_version` 自 7 起不论是否编入 `mesh` feature 都为 7，只表示 FFI 接口集（含 `capabilities` 命令），不表示组网可用。控制命令 `{"cmd":"capabilities"}` 返回 `{"capabilities":{"mesh":true|false,"mesh_features":[…]}}`，`mesh` 表示这个运行实例是否回答 `mesh_*` 命令：VPN 运行实例（任何隧道，WireGuard 隧道也一样）在引擎编入 `mesh` feature 且配置 `allow_mesh` 为 `true` 时为 `true`，桌面本地代理模式不运行组网，始终为 `false`。它由编译期 feature、运行模式与配置的 `allow_mesh` 决定，与节点上 anixcore `/v1/status` 的 features 无关。为 `false` 时所有 `mesh_*` 命令返回 `{"ok":false,"error":{"code":"unsupported"}}`。`mesh_features` 为能力名数组，`mesh` 为 `false` 时为空数组；`mesh_region_info` 表示组网配置接受 `region_info`（见 [`mesh-module.md`](mesh-module.md)），客户端只在列出该名时才向网络配置注入 `region_info`，未列出时不注入；不认识的名字忽略。`mesh_features` 只出现在嵌入式引擎的 `capabilities` 应答中；anixcore 的 `GET /v1/status` 不列出 `mesh_region_info`。`capabilities` 与其他短命令一样，请求长度上限 4096 字节；未编入时的 `mesh_*` 与组网命令一样，上限 1 MiB；超出时按长度错误拒绝。命令名用 JSON 转义写出（如 `capabilit\u0069es`）的请求不保证识别。
+- 嵌入式引擎在允许组网时也声明 `mesh_native_keys` 和 `mesh_address_allocations`。前者接受 `network.native_keys` 并用于准入，受管网络仍须由客户端注入 `node.private_key`。后者接受与 `region_info` 同级的地址证据，供状态快照使用。发送端按接收端实际声明的能力下发对应可选节。
 - 默认构建编入组网，运行时由配置的 `allow_mesh` 控制（见下一条）。允许时，profile 里没有 `"type": "mesh"` 出站则组网引擎不启动、不读网卡、不分流，完全惰性；profile 含组网出站时，隧道启动后提交并启动组网引擎。未编入 `mesh` 的旧默认构建（0.3.0-rc.1 及以前）会把这类出站当作未知类型拒绝。
 - 运行配置 `allow_mesh`（布尔，缺省 `false`，0.3.0-rc.2 起接受）是内核侧的闸门，缺省即关闭：客户端漏发时组网配置直接报错，而不是静默放行。为 `false` 或缺省时，任何组网出站（顶层 `outbound`、`routing.outbounds`、内联 `via` 链的任一层）都使整个配置被拒绝，错误码 `config_rejected`，消息固定为 `mesh outbounds are not allowed by this config`；该实例的 `capabilities.mesh` 为 `false`，所有 `mesh_*` 命令返回 `unsupported`。这样的 profile 没有组网出站，隧道启动时与不含组网出站的 profile 相同：不持有组网引擎，同进程里上一个 profile 未经 `mesh_save_network` 保存的网络随之停止，已保存的网络继续运行到持有引擎的运行时放手；流量不会进入组网。这样的实例上 `mesh_engine_stop` 同样返回 `unsupported`，不能提前停止其他实例持有的或宽限期中的组网引擎。C ABI 初始化（`networkcore_ios_runtime_*`）被拒绝时只返回 `NETWORKCORE_IOS_ERR_CONFIG_REJECTED`，看不到具体消息。客户端在组网发布门槛打开时才发送 `allow_mesh: true`，且只向 0.3.0-rc.2 及以后的内核发送（能力集 7 的过渡提交 cbb3c844 不认识该字段，未发布）。
 - 不新增任何网络监听端口（需求 R11）。独立节点程序 `anixops-mesh` 在本机 Unix 域套接字上回答同样的 `mesh_status`（Windows 上为命名管道），文件权限只允许 root 与指定组访问；不监听任何 TCP 或 UDP 端口，回环地址也不行（OpenWrt LuCI 插件使用，需求 R35）。
@@ -25,11 +26,12 @@
 | `network` | `id`（即配置里的 `network.name`）、`name`、`state`、`security`、`failure`、`joining`、`routingPolicy`、`dnsSuffix`、`dnsEnabled` | 0.3 |
 | `self` | `id`、`name`、`role`、`address`、`addressV6`、`domain`、`relay`、`listen`、`advertised`、`suggestedSubnets`、`ipForwarding` | 0.3 |
 | `self` | `staticKey` | 0.3 |
-| `self` | `addressManaged`、`region`、`regionBasis`、`regionState`、`hostMode` | 0.4 |
+| `self` | `region`、`regionBasis`、`regionState`、`hostMode` | 0.4 |
 | `self` | `backbone` | 0.4（规划中，内核尚未给出；只在边界节点上给出） |
 | `self` | `regionRequest`、`regionSuggestion` | 0.4（`regionRequest` 的 `rejected` 需能力 `mesh_region_request_state`） |
 | `members[]` | `id`、`name`、`role`、`state`、`address`、`domain`、`connection`、`hops`、`transport`、`latencyMs`、`path`、`pathState`、`unreachable`、`subnets`、`duplicateOf` | 0.3 |
-| `members[]` | `region`、`addressManaged`、`vms` | 0.4 |
+| `members[]` | `region`、`vms` | 0.4 |
+| `self`、`members[]` | `addressManaged` | 0.4（能力 `mesh_address_allocations`） |
 | `members[]` | `bridgesExternal` | 0.4（能力 `mesh_external_routes`） |
 | `network` | `kind`、`limitations` | 0.3 |
 | `members[]` | `implementation` | 0.3 |
@@ -52,6 +54,7 @@
 | `network.security` | `forward_secrecy`（安全模式）、`standard`（默认模式，未启用前向保密）、`none`（显式选择的不加密，需求 R14） |
 | `network.kind` | `managed`、`legacy`（配置里的 `network.kind`，规范 §5.2） |
 | `self.staticKey` | 本机在该网络的安全模式静态公钥：32 字节 X25519 公钥的标准 base64（RFC 4648 §4，带填充，44 个字符）。按网络各一份（规范 §8.1），保存网络配置时即生成，网络未加入时也给出；旧模式网络为 `null`。没有 Agent 的设备在登记时或首次上报时提交这个值，供面板列入 `network.native_keys`（规范 §8.3.1 第 7 条） |
+| `self.addressManaged`、`members[].addressManaged` | 用快照当前显示的 IPv4 地址查本网络未过期的 `address_allocations.entries`。明确分配为 `true`，明确未分配为 `false`。缺少证据、已过期、无对应地址或显示 IPv6 时省略该字段。此值表示地址在面板分配表中的分类，不证明某成员拥有该地址。原始证据不出现在状态中 |
 | `network.limitations` | 字符串列表，空列表表示没有限制；只在安全模式网络上给出，旧模式网络为空列表（旧模式另由 `security` 标出）。`reference_peers`：`network.kind` 为 `legacy` 且为安全模式（旧网本来就由原版节点组成）；与原版节点之间的会话保密性以参考实现为上限（规范 §19.2 第 5 条），界面显示「含原版节点，保密性受限」。`managed` 网络按规范 §8.3.1 只接纳 `native_keys` 中的我方节点，不会出现该值。`unverified_peers`：保留值，当前不再产生（原用于 `managed` 网络中实现无法判定的成员）；客户端仍应能显示它，提示「无法确认对端实现」 |
 | `members[].implementation` | `native`（我方节点程序）、`reference`（原版实现）、`unknown`（尚不能判断）。判定用的是**经握手认证**的对端静态公钥：直连邻居取 Noise XX 握手中认证的静态公钥，经中继的成员取已建立的中继会话（Noise IK）中认证的静态公钥；还没有会话的成员只有路由信息字段 18 中的自报公钥，一律为 `unknown`。认证后的公钥与配置 `network.native_keys`（面板经 Agent 下发的我方节点静态公钥清单，见 `mesh-module.md`）比较：在清单中为 `native`；清单存在但不在其中为 `reference`；配置没有该清单时为 `unknown`。`managed` 网络必须有清单，且不在清单中的对端握手被拒（规范 §8.3.1），所以已有会话的成员一律为 `native`，`reference` 只出现在带清单的 `legacy` 网络中。旧模式网络没有静态公钥认证，一律为 `unknown` |
 | `network.failure` | `null` 或 `{ "code", "detail" }`，`code` 见下表；`detail` 只给人看。只有一个值，按优先级取：使网络无法运行的原因（`native_keys_pending`、`instance_id_changed`、`port_in_use`、`tun_in_use`、`route_overlap`、`address_in_use`、`identity_online`、`permission_denied` 等）优先，其次 `unreachable_peers`，最后 `peer_not_native`。`peer_not_native` 在以下情况清除：被拒对端此后握手成功（中继握手以会话实际生效为准，应答方的待定会话要等第一个数据包）；10 分钟内没有新的被拒；`native_keys` 更新（新清单使被拒退避复位并立即重拨，对端仍不在清单中时几秒内重新报告，告警会短暂消失一次） |
@@ -181,7 +184,7 @@
 
 anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供成员快照，这一节对节点没有用处，Agent 据此不下发。若仍收到，节点照常接受并随设置保存，不重启网络，也不改变路由、通告与访问控制。能力未声明时，Agent 省略该配置节且不告警，客户端把这些网段显示为 `lan`。
 
-安装组网控制器后，`GET /v1/status` 的 `features` 会声明 `mesh`、`mesh_dns`、`mesh_resolver_address` 和 `mesh_native_keys`。以下 anixcore 运维开关缺省均为 `false`。关闭时省略对应能力名，Agent 据实际声明决定下发内容。
+安装组网控制器后，`GET /v1/status` 的 `features` 会声明 `mesh`、`mesh_dns`、`mesh_resolver_address`、`mesh_native_keys` 和 `mesh_address_allocations`。以下 anixcore 运维开关缺省均为 `false`。关闭时省略对应能力名，Agent 据实际声明决定下发内容。
 
 | 运维开关 | `features` 中的能力 | 能力缺失时触发拒绝的 `PUT /v1/mesh` 配置 | `error` 字符串前缀 |
 |---|---|---|---|
@@ -206,7 +209,7 @@ anixcore 的 `GET /v1/status` 不声明 `mesh_external_routes`：节点不提供
 - 内核不持久化这些网络：重启后 Agent 重新发送最后一次 `PUT`。内核只在状态目录（`anixcore` 配置的 `mesh_state_dir`，缺省 `/var/lib/anixcore/mesh`，权限 0700）保存本设备的 `instance_id` 与各网络的静态密钥（`keys/` 下按 `network.name` 的摘要命名，0600；配置带 `node.private_key` 时用它）与子网路由覆盖（`overrides/` 下同样命名，0600）。网络移出列表时密钥保留，再次加入仍用同一密钥，面板已列入的 `native_keys` 不失效。状态目录不可用时内核不列 `mesh`。
 - 实现（Linux，`apps/mesh-node` 的 `managed`）：每个运行中的网络各有一组监听、一块虚拟网卡（`anixmesh-<n>`，取最小未用编号）和一个驱动。`PUT` 中与上次相同的网络不中断；只有 `native_keys` 变化的运行中网络把新清单交给驱动，不重启：清单外对端的直连与中继会话断开、路由信息删除，其余照常；新清单不再含本机公钥时该网络停下并转为暂缓。启动失败的网络在下一次 `PUT` 时重试。端口占用、网卡占用、无权限分别给出 `failure.code` `port_in_use`、`tun_in_use`、`permission_denied`，其余为 `start_refused`，都带 `start_refused` 告警。
 - 自定义路径（`mesh_paths`，实现自内核 0.3 起已在，运维开关默认关闭，见上表）：`routing.paths` 随 `PUT /v1/mesh` 下发，`mesh_set_paths` 即用新列表重发 `PUT`。与上次相比只有 `native_keys` 与 `routing.paths` 变化的运行中网络不重启，新路径列表交给驱动立即生效（规范 §17.2.8）；校验失败按 `PUT` 整体返回 400，旧列表保留。应答中每个网络多一个 `paths[{ "id", "target", "via", "state", "unreachable", "reason" }]`（字段取值同快照的 `paths[]`；`target` 为 `{"peer": 虚拟地址}` 或 `{"subnet": 网段}`，`via`、`unreachable` 也用虚拟地址；Agent 原样转述，由面板按成员地址换成成员 `id`，同上表 `networks[].paths` 一行），`peers[]` 每项多 `path_state`（`auto`、`custom`、`first_hop_only`、`fallback`，规则同 `members[].pathState`）与 `unreachable`（虚拟地址或 `null`）。
-- `peers[]` 每项取该成员的第一个虚拟地址；`latency_ms` 只给直连成员（经中继的成员为 `null`）；`alerts` 中的 `address_conflict` 为声称本机虚拟地址的成员（`peer` 暂为空串）。`foreign_route_overlap` 为与本机上其他组网程序的路由重叠、因而保持 `route = local` 的通告子网（`detail` 为该子网；与本机网卡网段重叠的不报此告警，规范 §15.4）。`address_unmanaged` 待地址分配（0.4）实现。
+- `peers[]` 每项取该成员的第一个虚拟地址；`latency_ms` 只给直连成员（经中继的成员为 `null`）；`alerts` 中的 `address_conflict` 为声称本机虚拟地址的成员（`peer` 暂为空串）。`foreign_route_overlap` 为与本机上其他组网程序的路由重叠、因而保持 `route = local` 的通告子网（`detail` 为该子网；与本机网卡网段重叠的不报此告警，规范 §15.4）。`address_unmanaged` 针对当前对端明确未分配的 IPv4 地址生成，只查有效的 `address_allocations` 中的 `allocated: false`。告警给出该地址，`peer` 与 `detail` 为空串。证据缺失或过期时省略该告警；地址冲突仍单独报告。
 - `secret` 不出现在任何应答、错误信息和日志中：错误信息只指出第几项、哪条规则或哪个字段名，不回显取值。
 - 组网控制器未安装时（例如状态目录不可用），`features` 不列 `mesh`，`GET`、`PUT /v1/mesh` 都返回 404。
 

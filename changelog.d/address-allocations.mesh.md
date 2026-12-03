@@ -1,0 +1,1 @@
+- 组网地址来源（R29）：内核支持可选的 `mesh_address_allocations` 地区地址证据。有效证据给出快照的 `addressManaged`，节点程序对明确未分配的对端地址报告 `address_unmanaged`；缺省和过期均为未知。证据更新不重启网络。
