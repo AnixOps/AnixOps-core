@@ -7,7 +7,7 @@
 - 当前最新已发布 Linux artifact 是 `v0.2.0` 正式版（2026-10-26，tag 在 `a636b89`）；同一 stable 发布的产物包括 Linux CLI、Linux 图形客户端 tarball 与 `.deb`、Windows MSI 与 portable ZIP 四件套。上一个 stable 是 `v0.1.0`（Linux-only）。
 - `v0.2.0` 之前最后的 prerelease 是 `v0.2.0-rc.2`；更早的 `v0.2.0-beta.5` 与 `v0.2.0-beta.4`（`v0.2.0-beta.3`、`v0.2.0-beta.4` 均为维护者授权的验收候选，未通过真实主机验收）。
 - `v0.2.0-beta.5` 的真机验收没有完成，验收改在 `v0.2.0-rc.2` 上进行并已通过。
-- 客户端已拆分到 [AnixOps/anixops-net](https://github.com/AnixOps/anixops-net)：此后本仓库每次 tag release 产出 Linux CLI 四件套（archive、sha256、manifest、manifest sha256）与 `anixops-mesh` 组网程序（Linux musl、macOS、Windows 可执行文件、安装脚本与 wintun，均带 attestation），release body 注明 Windows/Linux 桌面客户端、MSI 与 iOS App 由 AnixOps/anixops-net 发布。`v0.2.0` 及更早的 tag 曾在本仓库同时产出 Linux 图形客户端 tarball 与 `.deb`、Windows managed client MSI 和 Windows portable ZIP 四件套，只保留为历史记录。`workflow_dispatch` 只验证，不发布。
+- 客户端已拆分到 [AnixOps/anixops-net](https://github.com/AnixOps/anixops-net)：此后本仓库每次 tag release 产出 Linux CLI 四件套（archive、sha256、manifest、manifest sha256）与 `anixops-mesh` 组网程序（Linux musl、macOS、Windows 可执行文件、安装脚本与 wintun，均带 attestation），release body 注明 Windows/Linux 桌面客户端、MSI 与 iOS App 由 AnixOps/anixops-net 发布。`v0.2.0` 及更早的 tag 曾在本仓库同时产出 Linux 图形客户端 tarball 与 `.deb`、Windows managed client MSI 和 Windows portable ZIP 四件套，只保留为历史记录。分支上的手动 Release 运行仅验证。
 - 没有本机打包或发布路径；用户可下载状态以同名 tag workflow 成功结果为准。
 
 Linux artifact release state consistency：
@@ -47,14 +47,14 @@ linux-artifact-publish-scope=tag-release-after-all-gates
 
 当前 job 依次为：
 
-1. `release-policy`：检查治理文档、版本格式和触发来源；`workflow_dispatch` 必须从 `main` 发起，tag release 必须使用同名版本。
+1. `release-policy`：检查治理文档、版本格式和触发来源。分支验证可从 `main` 或匹配版本的 `release/X.Y` 发起。tag 发布使用同名版本，仓库 Actions 机器人从 tag 发起的 `workflow_dispatch` 还必须提供准确的提交 SHA。
 2. `release-ci-gate`：见门禁 1。
 3. `release-artifact-contract`、`release-signing-contract`、`release-rollback-contract`：固定 checksum、签名/attestation 和回滚输出字段。
 4. 平台 readiness：`linux-artifact-readiness`（检查 Linux 源码、设计、全部打包合同和 license/NOTICE marker）。
 5. `package-linux`：`ubuntu-latest` 上以受版本控制的 `Cargo.lock` 执行 `cargo build --locked --release --package networkcore-linux --bin networkcore-linux --target x86_64-unknown-linux-gnu`，组装 `networkcore-linux-${version}-${target}.tar.gz`、`.sha256`、manifest JSON 和 manifest `.sha256`。
 6. `attest-linux`：下载同 run bundle，重新校验 checksum，对 archive、checksum、manifest、manifest checksum 生成 GitHub artifact attestation。
 7. `post-release-summary`、`publish-eligibility-gate`：校验 release notes、rollback、withdrawal/replacement policy 与 eligibility。
-8. `publish-github-release`：仅 tag push 时创建同名 GitHub Release 并上传符合 eligibility 的 Linux CLI 资产，release body 指向 AnixOps/anixops-net 的客户端发布。
+8. `publish-github-release`：经 tag 发布校验后创建同名 GitHub Release 并上传符合 eligibility 的 Linux CLI 资产，release body 指向 AnixOps/anixops-net 的客户端发布。上传前再次读取 tag 指向的提交。
 9. `release-summary`：输出来源、各 gate 与合同状态、人工事项和回滚说明。
 
 未来平台按需增加 `sign-*`（受控 runner 读取 Secrets）和 `notarize-*`（macOS notarization）。仍处 placeholder 的平台必须输出显式 blocked 说明，避免误认为对应 release 已可用。
@@ -135,6 +135,13 @@ PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节，而是新增 `changelo
 - 修复先以 PR 合入 `main`（`main` 已不含该问题时除外），再以单独 PR 挑选到 `release/X.Y`（连同原 PR 的 `changelog.d/` 片段文件），PR 描述引用 `main` 上的原 PR；只存在于维护分支的问题直接对 `release/X.Y` 提 PR。维护分支不接受新功能。
 - `release/*` 的分支保护（禁止强推与删除、合并前要求 CI 通过）需要仓库管理员在 GitHub 设置中开启，见 `docs/manual-intervention.md`。
 
+### 用 GitHub Actions 打标签
+
+1. 从 `main` 发起 **Release tag**（`.github/workflows/release-tag.yml`），输入 `version` 和匹配的 `release/X.Y` 分支当前完整提交 SHA（`expected_sha`）。候选提交须包含支持 tag dispatch 的 Release 工作流。默认 `dry_run=true`，只验证版本、CHANGELOG、分支、发布顺序和适用的工作流。
+2. 候选提交的 `CI summary` 及适用工作流须通过。流程核验源提交、GitHub 可关联的发布准备 PR 及合并队列结果，按工作流、事件、引用和提交检查各自最新运行。按路径过滤而未触发的工作流无需补跑。0.4 起需要同一提交的 Mesh end-to-end 成功记录，RC 需要公开全场景十轮运行。负责人核验闭源骨干十轮证据及下方验收要求，记录对应提交与运行结果。
+3. 负责人逐个批准精确 `VERSION@SHA` 后，以同样输入发起 `dry_run=false`，在 `approval` 填入这组值。工作流使用仓库 `GITHUB_TOKEN` 创建固定 tag，随后在该 tag 显式派发 CI、Mesh end-to-end 和 Release。`v0.4.0` 和 `v0.5.0` 分别要求同一版本线最新已发布 RC 为候选提交的祖先。`v0.5.0` 及其预发布还要求 `v0.4.0` 已正式发布。
+4. 若工作流已创建 tag 但派发中断，可按原批准的输入重跑 **Release tag**，补齐尚无运行的工作流。维护分支已前进时，原批准提交仍须是分支的祖先，且 tag 仍须指向该提交。若下游运行已经启动后失败，重跑原下游运行。
+
 ### 候选版（RC）流程
 
 1. **冻结范围**：发布负责人在 `main` 上选定冻结提交并创建 `release/X.Y`，列出本版本收录的需求、已合并 PR 与审计结论。未完成审计或仍有未修复高危、中危问题的功能不进入候选版：要么先修复并复审，要么在发布说明中明确标为未启用，且默认配置下不可达。
@@ -146,11 +153,11 @@ PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节，而是新增 `changelo
    - 闭源仓库「Mesh backbone end-to-end」工作流（`.github/workflows/mesh-backbone-e2e.yml`，场景 P01–P03，覆盖地区、边界与骨干）为 `completed` 且 `success`。
    - 两个工作流各以 `repeat=10` 手动触发一次重复运行，须 10/10 通过；任何一轮失败都视为未通过，修复后重新运行。
    - 标为「待启用」的场景不得放宽、跳过或改判；对应功能在发布说明中标为未启用，待启用条件满足后才能计入通过。
-4. **打 RC 标签**：经负责人同意后推送 `vX.Y.Z-rc.N`，发布工作流产出预发布版本。
+4. **打 RC 标签**：经负责人批准确切版本与提交后运行 **Release tag**，发布工作流产出预发布版本。
 5. **内核验收**：用脱敏的上一个小版本配置（`v0.3.0` 用 `v0.2.0` 配置）验证候选版能加载配置、启动并完成一次实际连接；对有变化的字段给出升级前后示例；用升级前备份验证回退到上一个小版本可用。
 6. **客户端验收**：客户端测试构建固定到 RC 标签的提交 SHA，在受影响平台验证构建、启动、连接与断开；C ABI 有变化时必须包含实际使用该接口的 Apple 客户端；记录客户端提交与内核提交的对应关系。
 7. **阻断问题**：发现阻断问题时，修复按维护分支规则合入 `main` 与 `release/X.Y`，递增 RC 号（`rc.N+1`）重复第 2–6 步；不覆盖已发布的 RC 标签。
-8. **正式版**：最后一个 RC 验收通过且无阻断问题后，对 `release/X.Y` 提 PR 把版本改为 `X.Y.Z`、把 RC 小节合并为正式版小节，合入后经负责人同意对该提交打 `vX.Y.Z` 标签；随后把 CHANGELOG 的版本小节同步回 `main`，同一个 PR 按「更新日志片段」删除 `main` 上已编译的同名片段。正式版与最后一个 RC 之间只允许版本号与发布说明的改动；有代码改动时必须再出一个 RC。
+8. **正式版**：最后一个 RC 验收通过且无阻断问题后，对 `release/X.Y` 提 PR 把版本改为 `X.Y.Z`、把 RC 小节合并为正式版小节。合入后经负责人批准确切版本与提交，通过 **Release tag** 打 `vX.Y.Z` 标签。随后把 CHANGELOG 的版本小节同步回 `main`，同一个 PR 按「更新日志片段」删除 `main` 上已编译的同名片段。正式版与最后一个 RC 之间只允许版本号与发布说明的改动；有代码改动时必须再出一个 RC。
 
 验收记录（各平台负责人、验证项结果、客户端与内核提交对应关系）写入发布说明或 `docs/manual-intervention.md`。
 

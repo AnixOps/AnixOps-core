@@ -115,11 +115,13 @@ grep -Fq "needs.changes.outputs.macos == 'true'" <<< "${ios_job}" || fail "ios-r
 if awk '/^  [a-z-]+:/{job=$1} /runs-on: macos/{print job}' "${ci}" | grep -vxE 'script-runtime-jsc:|ios-runtime-static-libs:'; then
   fail "a macOS job in ci.yml is not covered by the merge queue deferral"
 fi
-need 'merge_group' "${release}"
+release_ci_gate="${root}/.github/scripts/release-ci-gate.sh"
+need 'run: bash .github/scripts/release-ci-gate.sh' "${release}"
+need 'merge_group' "${release_ci_gate}"
 # Scheduled runs only refresh caches; the release gate never accepts them.
 need 'cron: "47 2 * * *"' "${ci}"
-if grep -n 'schedule' "${release}" | grep -v '^\s*[0-9]*:\s*#'; then
-  fail "release.yml must not accept scheduled CI runs"
+if grep -n 'schedule' "${release_ci_gate}" | grep -v '^\s*[0-9]*:\s*#'; then
+  fail "release CI gate must not accept scheduled CI runs"
 fi
 # Every cache save that main's push run does must also be done by the scheduled run.
 if grep -n 'save-if:' "${ci}" | grep "refs/heads/main" | grep -v "github.event_name == 'schedule'"; then
