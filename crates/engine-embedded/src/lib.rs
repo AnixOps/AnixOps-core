@@ -682,7 +682,11 @@ mod feature_control_tests {
     fn the_capabilities_say_whether_mesh_networks_are_answered() {
         for mesh in [true, false] {
             let features: Vec<&str> = if mesh {
-                vec!["mesh_region_info", "mesh_native_keys", "mesh_address_allocations"]
+                vec![
+                    "mesh_region_info",
+                    "mesh_native_keys",
+                    "mesh_address_allocations",
+                ]
             } else {
                 vec![]
             };
@@ -700,7 +704,11 @@ mod feature_control_tests {
         let on = ask(r#"{"cmd":"capabilities"}"#, true).unwrap();
         assert_eq!(
             on["capabilities"]["mesh_features"],
-            json!(["mesh_region_info", "mesh_native_keys", "mesh_address_allocations"])
+            json!([
+                "mesh_region_info",
+                "mesh_native_keys",
+                "mesh_address_allocations"
+            ])
         );
         assert_eq!(
             on["capabilities"]["mesh_features"]

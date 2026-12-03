@@ -71,12 +71,13 @@ impl AddressAllocationsConfig {
         }
         let mut entries = BTreeMap::new();
         for entry in self.entries {
-            let address: Ipv4Addr = entry
-                .address
-                .parse()
-                .map_err(|_| "mesh address_allocations.entries.address must be a bare IPv4 address")?;
+            let address: Ipv4Addr = entry.address.parse().map_err(|_| {
+                "mesh address_allocations.entries.address must be a bare IPv4 address"
+            })?;
             if !subnet.is_host(IpAddr::V4(address)) {
-                return Err("mesh address_allocations.entries.address must be a host in the virtual subnet");
+                return Err(
+                    "mesh address_allocations.entries.address must be a host in the virtual subnet",
+                );
             }
             if entries.insert(address, entry.allocated).is_some() {
                 return Err("mesh address_allocations.entries lists an address twice");
@@ -126,7 +127,9 @@ fn is_current(valid_until: u64, now: SystemTime) -> bool {
 }
 
 fn unix_seconds(now: SystemTime) -> Option<u64> {
-    now.duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs())
+    now.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|time| time.as_secs())
 }
 
 #[cfg(test)]
@@ -154,17 +157,29 @@ mod tests {
             ("subnet", json!("10.150.0.5/16")),
             ("subnet", json!("10.150.0.0/24")),
             ("subnet", json!("fd00::/64")),
-            ("entries", json!(vec![input["entries"][0].clone(); MAX_ENTRIES + 1])),
+            (
+                "entries",
+                json!(vec![input["entries"][0].clone(); MAX_ENTRIES + 1]),
+            ),
             ("entries", json!([input["entries"][0], input["entries"][0]])),
         ] {
             let mut invalid = input.clone();
             invalid[key] = value;
             assert!(validate(invalid, NetworkKind::Managed).is_err(), "{key}");
         }
-        for address in ["10.150.0.0", "10.150.255.255", "10.151.0.5", "10.150.0.5/32", "fd00::5"] {
+        for address in [
+            "10.150.0.0",
+            "10.150.255.255",
+            "10.151.0.5",
+            "10.150.0.5/32",
+            "fd00::5",
+        ] {
             let mut invalid = input.clone();
             invalid["entries"][0]["address"] = json!(address);
-            assert!(validate(invalid, NetworkKind::Managed).is_err(), "{address}");
+            assert!(
+                validate(invalid, NetworkKind::Managed).is_err(),
+                "{address}"
+            );
         }
         let mut invalid = input;
         invalid["entries"][0]["node_id"] = json!("member");

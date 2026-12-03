@@ -4404,7 +4404,10 @@ mod tests {
     fn address_alerts_follow_fresh_explicit_negatives_without_restarting_the_network() {
         use std::time::UNIX_EPOCH;
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let with_evidence = |valid_until| {
             serde_json::from_value::<MeshConfig>(json!({
                 "config_version": 1,

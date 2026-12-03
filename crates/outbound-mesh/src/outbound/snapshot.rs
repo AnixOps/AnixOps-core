@@ -752,7 +752,9 @@ mod tests {
             };
             snapshot_at(&view, std::slice::from_ref(&view), &tunnel, now)
         };
-        assert!(read(&settings, at(600))["self"].get("addressManaged").is_none());
+        assert!(read(&settings, at(600))["self"]
+            .get("addressManaged")
+            .is_none());
         let evidence = serde_json::from_value::<AddressAllocationsConfig>(section)
             .unwrap()
             .validate(settings.kind, settings.address, at(600))
