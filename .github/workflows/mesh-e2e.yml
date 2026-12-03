@@ -1,4 +1,5 @@
 name: Mesh end-to-end
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.repeat == '10' && inputs.only == '' && 'Mesh end-to-end (10 rounds, all scenarios)' || 'Mesh end-to-end' }}
 
 # Real-topology acceptance of the mesh node (docs/mesh-e2e.md): every
 # machine is a network namespace running the anixops-mesh program built

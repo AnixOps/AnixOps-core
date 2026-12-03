@@ -1,0 +1,82 @@
+name: Release tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag, for example v0.4.0-rc.1
+        required: true
+        type: string
+      expected_sha:
+        description: Exact 40-character commit SHA at the tip of release/MAJOR.MINOR
+        required: true
+        type: string
+      dry_run:
+        description: Validate the candidate without creating a tag or dispatching workflows
+        default: true
+        type: boolean
+      approval:
+        description: Explicit release approval as VERSION@SHA (required for a real tag)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-tag-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_VERSION: ${{ inputs.version }}
+  RELEASE_SHA: ${{ inputs.expected_sha }}
+  RELEASE_REPOSITORY: ${{ github.repository }}
+  DRY_RUN: ${{ inputs.dry_run }}
+  RELEASE_APPROVAL: ${{ inputs.approval }}
+
+jobs:
+  verify:
+    name: Verify release candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Require the main branch
+        run: |
+          if [[ "${GITHUB_REF}" != refs/heads/main ]]; then
+            echo '::error::Run Release tag from the main branch.'
+            exit 1
+          fi
+
+      - name: Checkout workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify version, branch, tag and workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-tag.sh verify
+
+  create:
+    name: Create tag and dispatch workflows
+    if: ${{ !inputs.dry_run }}
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create or recover the approved release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-tag.sh create

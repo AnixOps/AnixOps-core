@@ -200,6 +200,7 @@ Action 固定：所有工作流、可复用工作流和复合 Action 引用的�
 - 更新日志片段：PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节；代码改动的 PR 必须新增 `changelog.d/` 片段，`policy-fast` 的 “Changelog fragments” 步骤检查（基线含 `release/X.Y`），片段编译在发布准备 PR 中完成，见 [changelog.d/README.md](../changelog.d/README.md) 与 `docs/release-strategy.md`。
 - CI 对 `main` 与 `release/MAJOR.MINOR` 的 push 都运行；`release-ci-gate` 使用 `actions: read` 读取 `main` 或该维护分支上同 commit 的成功 CI，校验 `CI summary` job，并输出 CI
   run/source 字段及 release CI gate activation/execution/API implementation 字段。
+- `.github/workflows/release-tag.yml` 从 `main` 发起，检查与版本匹配的维护分支当前提交、发布前置条件和适用工作流。默认只读验证。得到确切版本和提交的发布批准后，使用 `GITHUB_TOKEN` 创建 tag，再显式派发 tag 上的 CI、Mesh end-to-end 和 Release。Release 检查 Actions 机器人、tag 名和精确提交 SHA，随后复用同一套发布门禁。分支上的手动 Release 运行保留原验证用途。具体步骤见 [Release Strategy](release-strategy.md#用-github-actions-打标签)。
 
 产物 job（`package-linux`、`attest-linux`、`post-release-summary`、`publish-eligibility-gate`、
 `publish-github-release`）全部受 GitHub Actions gates 约束；本仓库 tag 只发布 Linux CLI 四件套，Windows/Linux 桌面客户端、
@@ -217,7 +218,7 @@ MSI、portable ZIP 与 iOS App 由 [AnixOps/anixops-net](https://github.com/Anix
   `contents: read`、`id-token: write` 和 `attestations: write`。
 - `publish-eligibility-gate` 聚合 license/NOTICE、同 commit CI、runner/toolchain、archive staging、
   checksum/manifest、artifact manifest、publish/upload、signing/attestation 和 release notes/rollback；只有输出
-  `package_publish_eligibility_status=eligible` 后，tag 触发的 `publish-github-release` 才能创建 GitHub Release 并上传 assets。
+  `package_publish_eligibility_status=eligible` 后，已通过 tag 校验的 `publish-github-release` 才能创建 GitHub Release 并上传 assets。
 
 合同与占位 job：
 

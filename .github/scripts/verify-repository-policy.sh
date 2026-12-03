@@ -27,7 +27,7 @@ for path in \
   AGENT.md AGENTS.md CLAUDE.md CONTRIBUTING.md README.md ROADMAP.md TODO.md CHANGELOG.md \
   LICENSE Cargo.toml Cargo.lock docs/ci-cd-policy.md docs/manual-intervention.md \
   .github/copilot-instructions.md .github/scripts/detect-ci-changes.sh \
-  .github/workflows/ci.yml .github/workflows/release.yml; do
+  .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-tag.yml; do
   require_file "${path}"
 done
 

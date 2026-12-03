@@ -10,6 +10,10 @@ on:
         description: Release version, for example v0.1.0-alpha.2
         required: true
         type: string
+      expected_sha:
+        description: Exact tagged commit from the Release tag workflow (leave blank for branch validation)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -52,10 +56,13 @@ jobs:
         id: policy
         shell: bash
         env:
-          RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_EVENT: ${{ github.event_name }}
           RELEASE_REF_TYPE: ${{ github.ref_type }}
           RELEASE_REF_NAME: ${{ github.ref_name }}
+          RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           test -f AGENT.md
@@ -64,60 +71,19 @@ jobs:
           grep -q "GitHub Actions" AGENT.md
           grep -q "Release Strategy" docs/release-strategy.md
 
-          version_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[1-9][0-9]*)?$'
-          if [[ ! "${RELEASE_VERSION}" =~ ${version_pattern} ]]; then
-            echo "::error::Release version must match vMAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH-alpha.N, vMAJOR.MINOR.PATCH-beta.N, or vMAJOR.MINOR.PATCH-rc.N."
+          if [[ "${RELEASE_EVENT}" == push ]]; then
+            RELEASE_VERSION="${RELEASE_REF_NAME}"
+          fi
+          if [[ "$(git rev-parse HEAD)" != "${RELEASE_SHA}" ]]; then
+            echo '::error::Checkout must match the release event commit.'
             exit 1
           fi
 
-          release_kind=stable
-          if [[ "${RELEASE_VERSION}" =~ -(alpha|beta|rc)\. ]]; then
-            release_kind=prerelease
-          fi
+          source .github/scripts/release-source.sh
+          parse_release_version "${RELEASE_VERSION}"
+          validate_release_source
 
-          if [[ "${RELEASE_VERSION}" =~ -(alpha|beta|rc)\.([1-9][0-9]*)$ ]]; then
-            release_channel="${BASH_REMATCH[1]}"
-            release_sequence=$((10#${BASH_REMATCH[2]}))
-            case "${release_channel}" in
-              alpha) max_sequence=499 ;;
-              beta) max_sequence=399 ;;
-              rc) max_sequence=98 ;;
-            esac
-            if (( release_sequence < 1 || release_sequence > max_sequence )); then
-              echo "::error::${release_channel} release sequence must be between 1 and ${max_sequence} to keep Windows Installer version ordering valid for the AnixOps/anixops-net client release of the same version."
-              exit 1
-            fi
-          fi
-
-          case "${RELEASE_EVENT}" in
-            workflow_dispatch)
-              # main, or the maintenance branch release/MAJOR.MINOR of this version
-              # (docs/release-strategy.md「维护分支」).
-              [[ "${RELEASE_VERSION}" =~ ^v([0-9]+)\.([0-9]+)\. ]]
-              maintenance_branch="release/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-              if [ "${RELEASE_REF_TYPE}" != "branch" ] || { [ "${RELEASE_REF_NAME}" != "main" ] && [ "${RELEASE_REF_NAME}" != "${maintenance_branch}" ]; }; then
-                echo "::error::workflow_dispatch release validation must run from main or ${maintenance_branch}."
-                exit 1
-              fi
-              echo "is_tag_release=false" >> "${GITHUB_OUTPUT}"
-              ;;
-            push)
-              if [ "${RELEASE_REF_TYPE}" != "tag" ]; then
-                echo "::error::push releases must be triggered by a tag ref."
-                exit 1
-              fi
-              if [ "${RELEASE_VERSION}" != "${RELEASE_REF_NAME}" ]; then
-                echo "::error::Tag-triggered release version must match the tag name."
-                exit 1
-              fi
-              echo "is_tag_release=true" >> "${GITHUB_OUTPUT}"
-              ;;
-            *)
-              echo "::error::Unsupported release event: ${RELEASE_EVENT}."
-              exit 1
-              ;;
-          esac
-
+          echo "is_tag_release=${is_tag_release}" >> "${GITHUB_OUTPUT}"
           echo "version=${RELEASE_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "release_kind=${release_kind}" >> "${GITHUB_OUTPUT}"
           {
@@ -174,104 +140,7 @@ jobs:
           RELEASE_SHA: ${{ github.sha }}
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_VERSION: ${{ needs.release-policy.outputs.version }}
-        run: |
-          set -euo pipefail
-          test -f docs/architecture/release-ci-success-source-contract.md
-          test -f docs/architecture/release-ci-gate-execution-validation-contract.md
-
-          # The CI run may come from main or from this version's maintenance branch
-          # release/MAJOR.MINOR (docs/release-strategy.md「维护分支」); no other branch counts.
-          # A commit that reached main through the merge queue also counts by its merge_group
-          # run (branch gh-readonly-queue/main/...), which ran every job before the merge; the
-          # push run of main may then have skipped the jobs the queue already ran.
-          [[ "${RELEASE_VERSION}" =~ ^v([0-9]+)\.([0-9]+)\. ]]
-          maintenance_branch="release/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-
-          runs_json="$(gh api --method GET "repos/${RELEASE_REPOSITORY}/actions/workflows/ci.yml/runs" \
-            -f status=completed \
-            -f head_sha="${RELEASE_SHA}" \
-            -f per_page=50)"
-          run_total="$(jq -r '.total_count // 0' <<< "${runs_json}")"
-          run_count="$(jq -r '.workflow_runs | length' <<< "${runs_json}")"
-          if [ "${run_total}" -gt "${run_count}" ]; then
-            echo "::error::CI workflow runs query returned paginated results."
-            exit 1
-          fi
-
-          ci_run_json="$(jq -c --arg sha "${RELEASE_SHA}" --arg repo "${RELEASE_REPOSITORY}" --arg maintenance "${maintenance_branch}" '
-            [
-              .workflow_runs[]
-              | select(.name == "CI")
-              | select(.path == ".github/workflows/ci.yml")
-              | select(
-                  ((.head_branch == "main" or .head_branch == $maintenance) and (.event == "push" or .event == "workflow_dispatch"))
-                  or (.event == "merge_group" and (.head_branch | startswith("gh-readonly-queue/main/")))
-                )
-              | select(.head_sha == $sha)
-              | select(.status == "completed")
-              | select(.conclusion == "success")
-              | select(.repository.full_name == $repo)
-            ]
-            | sort_by(.created_at, .run_attempt)
-            | last // empty
-          ' <<< "${runs_json}")"
-          if [ -z "${ci_run_json}" ]; then
-            echo "::error::No successful completed CI run on main, its merge queue or ${maintenance_branch} was found for ${RELEASE_REPOSITORY}@${RELEASE_SHA}."
-            exit 1
-          fi
-
-          ci_run_id="$(jq -r '.id' <<< "${ci_run_json}")"
-          ci_run_attempt="$(jq -r '.run_attempt' <<< "${ci_run_json}")"
-          ci_run_url="$(jq -r '.html_url' <<< "${ci_run_json}")"
-          ci_run_status="$(jq -r '.status' <<< "${ci_run_json}")"
-          ci_run_conclusion="$(jq -r '.conclusion' <<< "${ci_run_json}")"
-          ci_head_sha="$(jq -r '.head_sha' <<< "${ci_run_json}")"
-          ci_head_branch="$(jq -r '.head_branch' <<< "${ci_run_json}")"
-          ci_event="$(jq -r '.event' <<< "${ci_run_json}")"
-          ci_repository="$(jq -r '.repository.full_name' <<< "${ci_run_json}")"
-
-          jobs_json="$(gh api --method GET "repos/${RELEASE_REPOSITORY}/actions/runs/${ci_run_id}/jobs" \
-            -f filter=latest \
-            -f per_page=100)"
-          job_total="$(jq -r '.total_count // 0' <<< "${jobs_json}")"
-          job_count="$(jq -r '.jobs | length' <<< "${jobs_json}")"
-          if [ "${job_total}" -gt "${job_count}" ]; then
-            echo "::error::CI workflow jobs query returned paginated results."
-            exit 1
-          fi
-          if ! jq -e '[.jobs[] | select(.name == "CI summary") | select(.status == "completed") | select(.conclusion == "success")] | length > 0' <<< "${jobs_json}" >/dev/null; then
-            echo "::error::Selected CI run does not contain a successful CI summary job."
-            exit 1
-          fi
-
-          ci_checked_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          {
-            echo "ci_workflow_name=CI"
-            echo "ci_workflow_file=.github/workflows/ci.yml"
-            echo "ci_run_id=${ci_run_id}"
-            echo "ci_run_attempt=${ci_run_attempt}"
-            echo "ci_run_url=${ci_run_url}"
-            echo "ci_run_status=${ci_run_status}"
-            echo "ci_run_conclusion=${ci_run_conclusion}"
-            echo "ci_head_sha=${ci_head_sha}"
-            echo "ci_head_branch=${ci_head_branch}"
-            echo "ci_event=${ci_event}"
-            echo "ci_repository=${ci_repository}"
-            echo "ci_checked_at=${ci_checked_at}"
-          } >> "${GITHUB_OUTPUT}"
-
-          {
-            echo "### Release CI Gate"
-            echo
-            echo "| Item | Value |"
-            echo "| --- | --- |"
-            echo "| CI run | ${ci_run_id} |"
-            echo "| CI URL | ${ci_run_url} |"
-            echo "| CI branch | ${ci_head_branch} |"
-            echo "| CI commit | ${ci_head_sha} |"
-            echo "| CI conclusion | ${ci_run_conclusion} |"
-            echo "| CI summary job | success |"
-          } >> "${GITHUB_STEP_SUMMARY}"
+        run: bash .github/scripts/release-ci-gate.sh
 
   release-artifact-contract:
     name: Release artifact contract
@@ -1176,7 +1045,7 @@ jobs:
       - attest-mesh-node
       - post-release-summary
       - publish-eligibility-gate
-    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    if: ${{ needs.release-policy.outputs.is_tag_release == 'true' }}
     permissions:
       contents: write
     outputs:
@@ -1205,6 +1074,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.release-policy.outputs.version }}
+          RELEASE_SHA: ${{ github.sha }}
           RELEASE_KIND: ${{ needs.release-policy.outputs.release_kind }}
           ELIGIBILITY_STATUS: ${{ needs.publish-eligibility-gate.outputs.package_publish_eligibility_status }}
           ARTIFACT_NAME: ${{ needs.package-linux.outputs.artifact_name }}
@@ -1326,6 +1196,12 @@ jobs:
             prerelease_args+=(--prerelease)
           fi
 
+          source .github/scripts/release-source.sh
+          if [[ "$(resolve_release_tag "${VERSION}" origin)" != "${RELEASE_SHA}" ]]; then
+            echo '::error::The release tag no longer points to the validated commit.'
+            exit 1
+          fi
+
           gh release create "${VERSION}" \
             "${archive_path}" \
             "${archive_checksum_path}" \
@@ -1351,7 +1227,7 @@ jobs:
   # belong to the environment openwrt-feed (restricted to the tags v*), exist
   # only in the one step that signs, and never reach a pull request or a
   # branch run: this workflow starts only from tags and manual runs, and the
-  # job below runs only for a tag push. The deployment is a separate job
+  # job below runs only for a validated tag release. The deployment is a separate job
   # without secrets, in the github-pages environment.
   openwrt-feed-build:
     name: Build signed OpenWrt feed
@@ -1361,7 +1237,7 @@ jobs:
       - release-policy
       - package-openwrt
       - publish-github-release
-    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' && needs.release-policy.outputs.release_kind == 'stable' && vars.OPENWRT_FEED == '1' }}
+    if: ${{ needs.release-policy.outputs.is_tag_release == 'true' && needs.release-policy.outputs.release_kind == 'stable' && vars.OPENWRT_FEED == '1' }}
     environment: openwrt-feed
     permissions:
       contents: read
