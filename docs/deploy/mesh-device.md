@@ -194,6 +194,8 @@ Windows 服务没有控制台：由服务管理器启动时，`device` 把标准
 
 CI（`mesh-node-desktop` 作业）在 macos-26 与 windows-latest 上以模拟面板（私有 CA）走完安装、接入、上报、重复安装、令牌吊销与卸载，并检查状态目录权限与状态接口（`.github/scripts/mesh-device-smoke-macos.sh`、`mesh-device-smoke-windows.ps1`）。
 
+Linux 的 `mesh-node-static` 作业另用两个网络命名空间里的真实设备验证 R29。接入端和独立配置的固定地址完整节点在同一区域报告相同的本机 IPv4 冲突。HTTPS 模拟面板随后接受接入端的认证申请并返回 204，设备在下一次常规轮询前读取新配置，保存替换地址并恢复双向组网连通。完整节点保持原地址，且没有申请换址。两个节点恢复后的报告均无地址冲突。Control 的实际地址池、租约和事务由其 API 与 PostgreSQL 测试另行覆盖。
+
 ## OpenWrt（R35，内核 0.5）
 
 软件包、UCI、procd 服务、防火墙与网页插件的细节以 [`openwrt.md`](openwrt.md) 为准，这里只列与本程序相关的约定：
