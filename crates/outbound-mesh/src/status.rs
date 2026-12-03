@@ -400,7 +400,8 @@ pub struct Alert {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertCode {
-    /// Another member uses this node's virtual address (R29).
+    /// Another member uses this node's virtual address (R29). `detail`
+    /// includes its node ID and the announced hostname when known.
     AddressConflict,
     /// A member uses an address the panel did not assign (R29).
     AddressUnmanaged,
