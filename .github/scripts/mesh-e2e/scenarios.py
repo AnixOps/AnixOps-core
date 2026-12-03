@@ -2,7 +2,7 @@
 """Mesh end-to-end scenarios on the namespace testbed (docs/testing/mesh-e2e.md).
 
 Usage:
-  sudo scenarios.py --binary PATH [--only E01,E03] [--repeat N] [--results FILE] [--keep]
+  sudo scenarios.py --binary PATH [--only E01,E03] [--repeat N] [--first-round N] [--results FILE] [--keep]
   scenarios.py --list
   scenarios.py --check-docs docs/testing/mesh-e2e.md
 
@@ -970,12 +970,17 @@ def check_docs(path):
     return not errors
 
 
+def pending_results():
+    return [{"id": sid, "result": "pending", "waits_for": entry[2]} for sid, entry in PENDING.items()]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary")
     parser.add_argument("--anixcore", help="anixcore binary for scenarios with managed nodes")
     parser.add_argument("--only", default="")
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--first-round", type=int, default=1)
     parser.add_argument("--results")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--list", action="store_true")
@@ -994,6 +999,8 @@ def main():
         parser.error("--binary is required")
     if os.geteuid() != 0:
         parser.error("the testbed needs root (network namespaces)")
+    if args.first_round < 1:
+        parser.error("--first-round must be at least 1")
 
     selected = [sid.strip() for sid in args.only.split(",") if sid.strip()] or list(ENABLED)
     unknown = [sid for sid in selected if sid not in ENABLED]
@@ -1001,7 +1008,7 @@ def main():
         parser.error(f"not enabled scenarios: {', '.join(unknown)}")
 
     results = []
-    for round_number in range(1, args.repeat + 1):
+    for round_number in range(args.first_round, args.first_round + args.repeat):
         for sid in selected:
             print(f"::group::{sid} round {round_number}: {ENABLED[sid][1]}", flush=True)
             result = run_one(args.binary, sid, args.keep, args.anixcore)
@@ -1009,11 +1016,9 @@ def main():
             print(f"{sid} round {round_number}: {result['result']} ({result['seconds']} s)", flush=True)
             print("::endgroup::", flush=True)
             results.append(result)
-    pending = [{"id": sid, "result": "pending", "waits_for": entry[2]}
-               for sid, entry in PENDING.items()]
     if args.results:
         with open(args.results, "w", encoding="utf-8") as handle:
-            json.dump({"results": results, "pending": pending}, handle, ensure_ascii=False, indent=2)
+            json.dump({"results": results, "pending": pending_results()}, handle, ensure_ascii=False, indent=2)
     failed = [r for r in results if r["result"] != "passed"]
     for result in failed:
         print(f"FAILED {result['id']} round {result['round']}: {result['error']}", file=sys.stderr)
