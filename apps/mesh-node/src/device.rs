@@ -39,6 +39,7 @@ pub const NETWORK_FIELDS: &[&str] = &[
     "subnets",
     "routing",
     "dns",
+    "address_allocations",
 ];
 
 /// Most networks in one answer, as for `PUT /v1/mesh`.
@@ -415,11 +416,16 @@ pub fn firewall_view(config: &Config) -> Value {
 /// `config.json`: the accepted configuration written as a config answer, so
 /// that [`parse_config`] (with the region accepted) reads it back with the
 /// same checks. `region` is written only when there is one.
+/// Transient address evidence comes from Control again after a restart.
 pub fn config_file(config: &Config) -> Vec<u8> {
     let list: Vec<Value> = config
         .networks
         .iter()
-        .map(|network| Value::Object(network.fields.clone()))
+        .map(|network| {
+            let mut fields = network.fields.clone();
+            fields.remove("address_allocations");
+            Value::Object(fields)
+        })
         .collect();
     let mut data = Map::new();
     data.insert("networks".to_owned(), Value::Array(list));
@@ -744,7 +750,7 @@ pub fn kernel_body(networks: &[Network], sections: Sections) -> Value {
                 "peers".to_owned(),
                 n.get("peers").cloned().unwrap_or_else(|| json!([])),
             );
-            for key in ["subnets", "routing"] {
+            for key in ["subnets", "routing", "address_allocations"] {
                 if let Some(value) = n.get(key) {
                     config.insert(key.to_owned(), value.clone());
                 }
@@ -1161,9 +1167,17 @@ mod tests {
 
     #[test]
     fn the_kernel_body_is_the_agents_layered_form() {
-        let networks = parse_config(&config(vec![network("cn")]), false)
-            .expect("valid")
-            .networks;
+        let mut node = network("cn");
+        let allocations = json!({
+            "subnet": "10.150.0.0/16",
+            "valid_until": 0,
+            "entries": [{"address": "10.150.128.9", "allocated": true}],
+        });
+        node["address_allocations"] = allocations.clone();
+        let accepted = parse_config(&config(vec![node]), false).expect("valid");
+        let kept = parse_config(&config_file(&accepted), false).expect("valid");
+        assert!(kept.networks[0].get("address_allocations").is_none());
+        let networks = accepted.networks;
         let body = kernel_body(
             &networks,
             Sections {
@@ -1186,6 +1200,7 @@ mod tests {
             "an empty listen list is left out"
         );
         assert_eq!(item["peers"][0]["port"], 11010);
+        assert_eq!(item["address_allocations"], allocations);
         assert!(item.get("id").is_none());
         assert!(item["dns"].get("resolver_address").is_none());
         assert_eq!(item["dns"]["suffix"], "mesh.internal");

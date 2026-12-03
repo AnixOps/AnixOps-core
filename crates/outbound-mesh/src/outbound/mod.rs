@@ -56,13 +56,10 @@ fn same_settings(running: &MeshSettings, wanted: &MeshSettings) -> bool {
 }
 
 /// [`same_settings`] apart from the `external_routes` labels and
-/// `region_info`, which only name subnets, members and regions in the
-/// snapshot: a running network serves outbounds built
-/// with other labels.
+/// `region_info` and `address_allocations`, which only affect the snapshot.
 fn same_but_labels(running: &MeshSettings, wanted: &MeshSettings) -> bool {
     let mut running = running.clone();
-    running.external_routes.clone_from(&wanted.external_routes);
-    running.region_info.clone_from(&wanted.region_info);
+    running.copy_display_settings_from(wanted);
     same_settings(&running, wanted)
 }
 

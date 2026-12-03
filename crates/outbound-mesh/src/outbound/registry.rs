@@ -587,7 +587,7 @@ impl Registry {
 
     /// Adopts `settings` for its network (the later writer wins) and starts
     /// it if it is joined and changed.
-    fn put(&self, inner: &mut Inner, settings: MeshSettings, saved: bool) {
+    fn put(&self, inner: &mut Inner, mut settings: MeshSettings, saved: bool) {
         let name = settings.network_name.clone();
         let Inner {
             networks,
@@ -599,17 +599,15 @@ impl Registry {
         match networks.get_mut(&name) {
             Some(network) => {
                 network.saved |= saved;
+                settings.retain_address_allocations_from(&network.settings);
                 // A network stopped for its device ID starts again once a
                 // profile or `mesh_save_network` adopts it as it is. The
-                // `external_routes` labels and `region_info` only name
-                // subnets, members and regions in the snapshot, which
-                // reads them from here: a change of them alone does not
-                // build the network again.
+                // The snapshot reads display-only settings from here.
+                // Changing them alone keeps the running network.
                 if same_but_labels(&network.settings, &settings)
                     && network.failure != Some(Failure::InstanceIdChanged)
                 {
-                    network.settings.external_routes = settings.external_routes;
-                    network.settings.region_info = settings.region_info;
+                    network.settings.copy_display_settings_from(&settings);
                     return;
                 }
                 // The old instance gives way once the new one has joined
@@ -1403,6 +1401,63 @@ mod tests {
         moved.mtu -= 1;
         registry.commit(vec![moved.clone()]);
         assert!(first.is_retired());
+    }
+
+    #[test]
+    fn refreshing_or_omitting_address_evidence_keeps_the_running_network_and_routes() {
+        use crate::address_allocations::AddressAllocationsConfig;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let (_runtime, registry) = registry();
+        let mut office = settings("office", "10.146.2.2/24", "managed");
+        let key = Box::new(zeroize::Zeroizing::new([7; 32]));
+        office.native_keys = Some(vec![KeyPair::from_private_ref(&key).public()]);
+        office.private_key = Some(key);
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        let with_evidence = |now: SystemTime| {
+            let section: AddressAllocationsConfig = serde_json::from_value(json!({
+                "subnet": "10.146.2.0/24",
+                "valid_until": 700,
+                "entries": [{"address": "10.146.2.2", "allocated": true}],
+            }))
+            .unwrap();
+            let mut settings = office.clone();
+            settings.address_allocations = Some(Arc::new(
+                section
+                    .validate(settings.kind, settings.address, now)
+                    .unwrap(),
+            ));
+            settings
+        };
+        registry.commit(vec![office.clone()]);
+        let first = found(&registry, &office);
+        let routes = registry.tunnel_routes();
+        let accepted = with_evidence(at(600));
+        for settings in [
+            accepted.clone(),
+            with_evidence(at(610)),
+            with_evidence(at(701)),
+        ] {
+            registry.commit(vec![settings.clone()]);
+            assert!(Arc::ptr_eq(&first, &found(&registry, &settings)));
+            assert!(!first.is_retired());
+            assert_eq!(registry.tunnel_routes(), routes);
+            let reported = state(&registry, "office").settings;
+            assert!(Arc::ptr_eq(
+                reported.address_allocations.as_ref().unwrap(),
+                accepted.address_allocations.as_ref().unwrap(),
+            ));
+        }
+        let evidence = accepted.address_allocations.as_ref().unwrap();
+        assert_eq!(evidence.allocated(office.address.address(), at(701)), None);
+        assert_eq!(evidence.allocated(office.address.address(), at(699)), None);
+        registry.commit(vec![office.clone()]);
+        assert!(Arc::ptr_eq(&first, &found(&registry, &office)));
+        assert_eq!(registry.tunnel_routes(), routes);
+        assert!(state(&registry, "office")
+            .settings
+            .address_allocations
+            .is_none());
     }
 
     #[test]

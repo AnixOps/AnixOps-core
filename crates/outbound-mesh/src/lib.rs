@@ -45,6 +45,7 @@
 //!   management API (`/v1/mesh`), and the trait that API drives the mesh
 //!   through.
 
+pub mod address_allocations;
 pub mod backbone;
 pub mod bridge;
 #[cfg(feature = "runtime")]

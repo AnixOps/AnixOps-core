@@ -619,7 +619,11 @@ impl Drop for EmbeddedRuntime {
 /// Mesh config sections this engine accepts that a client must not inject
 /// unless they are listed (spec §15.6 rule 8 for `region_info`). The names
 /// match the `GET /v1/status` features.
-pub const MESH_CONFIG_FEATURES: &[&str] = &["mesh_region_info"];
+pub const MESH_CONFIG_FEATURES: &[&str] = &[
+    "mesh_region_info",
+    "mesh_native_keys",
+    "mesh_address_allocations",
+];
 
 /// `{"cmd": "capabilities"}`: what this runtime runs,
 /// `{"capabilities": {"mesh": bool, "mesh_features": [..]}}`
@@ -678,7 +682,11 @@ mod feature_control_tests {
     fn the_capabilities_say_whether_mesh_networks_are_answered() {
         for mesh in [true, false] {
             let features: Vec<&str> = if mesh {
-                vec!["mesh_region_info"]
+                vec![
+                    "mesh_region_info",
+                    "mesh_native_keys",
+                    "mesh_address_allocations",
+                ]
             } else {
                 vec![]
             };
@@ -696,14 +704,18 @@ mod feature_control_tests {
         let on = ask(r#"{"cmd":"capabilities"}"#, true).unwrap();
         assert_eq!(
             on["capabilities"]["mesh_features"],
-            json!(["mesh_region_info"])
+            json!([
+                "mesh_region_info",
+                "mesh_native_keys",
+                "mesh_address_allocations"
+            ])
         );
         assert_eq!(
             on["capabilities"]["mesh_features"]
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            3
         );
         let off = ask(r#"{"cmd":"capabilities"}"#, false).unwrap();
         assert_eq!(off["capabilities"]["mesh_features"], json!([]));

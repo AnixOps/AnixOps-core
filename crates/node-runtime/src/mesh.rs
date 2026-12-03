@@ -27,6 +27,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use outbound_mesh::address_allocations::FEATURE as ADDRESS_ALLOCATIONS_FEATURE;
 use outbound_mesh::backbone::BackboneConfig;
 use outbound_mesh::region::directory::RegionSection;
 use outbound_mesh::region::request::RegionRequest;
@@ -152,6 +153,17 @@ impl Mesh {
             return Err(NodeError::Mesh(format!(
                 "{BACKBONE_DISABLED}: backbone: this node does not run a backbone ({BACKBONE_FEATURE} is not listed)"
             )));
+        }
+        if !features.contains(&ADDRESS_ALLOCATIONS_FEATURE) {
+            if let Some(index) = request
+                .networks
+                .iter()
+                .position(|network| network.settings.address_allocations.is_some())
+            {
+                return Err(NodeError::Mesh(format!(
+                    "networks[{index}].address_allocations: {ADDRESS_ALLOCATIONS_FEATURE} is not listed"
+                )));
+            }
         }
         // Likewise for custom paths: a node that does not list them takes
         // neither `routing.paths` nor `node.waypoint_relay`, so the waypoint

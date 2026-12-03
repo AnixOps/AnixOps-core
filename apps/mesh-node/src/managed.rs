@@ -52,13 +52,14 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mesh_bridge::apply::{ALERT_APPLY_FAILED, ALERT_IPV6_FORWARDING_OFF};
 use mesh_bridge::{
     ApplyError as BridgeApplyError, Bridge, Forwarding, Host as BridgeHost, HostDir, HostLock,
     SystemHost,
 };
+use outbound_mesh::address_allocations::FEATURE as ADDRESS_ALLOCATIONS_FEATURE;
 use outbound_mesh::bridge::ExternalBridge;
 use outbound_mesh::config::{encode_key, CustomPath, GatewayRole, HostGroupUpdate, PathTarget};
 use outbound_mesh::dns::DnsSettings;
@@ -90,6 +91,7 @@ use outbound_mesh::region::directory::RegionSection;
 /// is listed because `network.kind` and `native_keys` are handled as spec
 /// §8.3.1 asks: admission, waiting for the list (`native_keys_pending`),
 /// refusing members off the list (`peer_not_native`) and `static_keys`.
+/// `mesh_address_allocations` supplies the evidence for address alerts.
 /// [`HOST_GROUPS_FEATURE`], [`REGION_PROBE_FEATURE`] and [`PATHS_FEATURE`]
 /// are added only when the operator turned host groups
 /// ([`ManagedMesh::with_host_groups`]), regions
@@ -100,6 +102,7 @@ pub const FEATURES: &[&str] = &[
     "mesh_dns",
     "mesh_resolver_address",
     "mesh_native_keys",
+    ADDRESS_ALLOCATIONS_FEATURE,
 ];
 
 /// Listed only when the operator turned host groups on (`mesh_host_groups`,
@@ -149,6 +152,7 @@ pub const FEATURES_WITH_BRIDGE: &[&str] = &[
     "mesh_dns",
     "mesh_resolver_address",
     "mesh_native_keys",
+    ADDRESS_ALLOCATIONS_FEATURE,
     mesh_bridge::FEATURE,
 ];
 
@@ -164,6 +168,7 @@ pub const FEATURES_WITH_BACKBONE: &[&str] = &[
     "mesh_dns",
     "mesh_resolver_address",
     "mesh_native_keys",
+    ADDRESS_ALLOCATIONS_FEATURE,
     BACKBONE_FEATURE,
 ];
 
@@ -173,6 +178,7 @@ pub const FEATURES_WITH_BRIDGE_AND_BACKBONE: &[&str] = &[
     "mesh_dns",
     "mesh_resolver_address",
     "mesh_native_keys",
+    ADDRESS_ALLOCATIONS_FEATURE,
     mesh_bridge::FEATURE,
     BACKBONE_FEATURE,
 ];
@@ -966,6 +972,9 @@ impl Inner {
                 .position(|instance| instance.tag == network.tag)
                 .map(|at| current.remove(at));
             let previous = previous.map(|mut instance| {
+                network
+                    .settings
+                    .retain_address_allocations_from(&instance.settings);
                 let kept = keep(&mut instance, &network.settings);
                 (instance, kept)
             });
@@ -1365,9 +1374,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Whether `instance` can go on under `settings` without a restart: the
 /// same settings, or, while it runs, the same but for the native key
 /// list, the `dns` section, the custom paths and the host groups, which
-/// are handed to the running driver, and the `external_routes` labels,
-/// which only the settings keep. A network that failed to start is
-/// tried again. `false` means the instance is to be stopped.
+/// are handed to the running driver, and the display-only settings.
+/// A network that failed to start is tried again. `false` means the
+/// instance is to be stopped.
 fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
     let same = instance.settings == *settings;
     let mut next = settings.clone();
@@ -1429,13 +1438,10 @@ fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
     update
 }
 
-/// Whether a waiting network takes new `external_routes` labels and
-/// `region_info` without being stopped: they only name subnets and
-/// regions in the snapshot.
+/// Whether a waiting network takes new display settings without being stopped.
 fn labels_only(old: &MeshSettings, new: &MeshSettings) -> bool {
     let mut old = old.clone();
-    old.external_routes.clone_from(&new.external_routes);
-    old.region_info.clone_from(&new.region_info);
+    old.copy_display_settings_from(new);
     old == *new
 }
 
@@ -1449,8 +1455,7 @@ fn same_but_bridge_allow(old: &MeshSettings, new: &MeshSettings) -> bool {
         {
             let mut old = old.clone();
             old.external_bridge.clone_from(&new.external_bridge);
-            old.external_routes.clone_from(&new.external_routes);
-            old.region_info.clone_from(&new.region_info);
+            old.copy_display_settings_from(new);
             old == *new
         }
         _ => false,
@@ -1464,9 +1469,7 @@ fn running_ok(running: &Running) -> bool {
 /// Whether `new` differs from `old` only in what a running network takes
 /// without a restart: the native key list, the `dns` section, the custom
 /// paths, the host groups (as long as the subnets this node carries, the
-/// ranges it is a gateway of among them, stay), and the `external_routes` labels and
-/// `region_info` (display only: a node keeps them with its settings and
-/// nothing reads them).
+/// ranges it is a gateway of among them, stay), and the display-only settings.
 fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
     // The host changes (the router's table, forwarding) are made at start
     // for the subnets carried then (gateway groups among them), so a change
@@ -1476,8 +1479,7 @@ fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
     }
     let mut old = old.clone();
     old.native_keys.clone_from(&new.native_keys);
-    old.external_routes.clone_from(&new.external_routes);
-    old.region_info.clone_from(&new.region_info);
+    old.copy_display_settings_from(new);
     old.dns.clone_from(&new.dns);
     old.paths.clone_from(&new.paths);
     old.host_groups.clone_from(&new.host_groups);
@@ -2389,6 +2391,21 @@ fn fill_running(
             detail: subnet.to_string(),
         }))
         .collect();
+    if let Some(evidence) = &settings.address_allocations {
+        let now = SystemTime::now();
+        status.alerts.extend(
+            status
+                .peers
+                .iter()
+                .filter(|peer| evidence.allocated(peer.address, now) == Some(false))
+                .map(|peer| Alert {
+                    code: AlertCode::AddressUnmanaged,
+                    address: Some(peer.address),
+                    peer: String::new(),
+                    detail: String::new(),
+                }),
+        );
+    }
     // The panel's resolver address is this node's own: it is not
     // intercepted (spec §15.9.2 item 8).
     if snapshot
@@ -4039,34 +4056,32 @@ mod tests {
         }
     }
 
-    /// The features of kernel 0.3, written out: a node with every switch at
-    /// its default declares exactly these, and so does the device mode,
-    /// which reports [`FEATURES`]. A feature of a later version is listed
-    /// only behind its switch; adding one here is a change reviewers see.
-    const FEATURES_0_3: &[&str] = &[
+    /// Default capabilities of a managed node and of the device mode.
+    const DEFAULT_FEATURES: &[&str] = &[
         "mesh",
         "mesh_dns",
         "mesh_resolver_address",
         "mesh_native_keys",
+        "mesh_address_allocations",
     ];
 
     #[test]
-    fn every_switch_at_its_default_declares_the_0_3_features_only() {
-        assert_eq!(FEATURES, FEATURES_0_3);
+    fn every_switch_at_its_default_declares_the_default_features_only() {
+        assert_eq!(FEATURES, DEFAULT_FEATURES);
         let dir = temp_dir("defaults");
         let mesh = open(&dir).expect("open");
-        assert_eq!(mesh.features(), FEATURES_0_3);
+        assert_eq!(mesh.features(), DEFAULT_FEATURES);
         let mesh = mesh
             .with_backbone(false)
             .with_paths(false)
             .with_regions(false)
             .with_host_groups(false);
-        assert_eq!(mesh.features(), FEATURES_0_3);
+        assert_eq!(mesh.features(), DEFAULT_FEATURES);
         let _ = std::fs::remove_dir_all(&dir);
         // The public constructor, with the external bridge at its default.
         let dir = temp_dir("defaults-public");
         let mesh = ManagedMesh::open(&dir).expect("open");
-        assert_eq!(mesh.features(), FEATURES_0_3);
+        assert_eq!(mesh.features(), DEFAULT_FEATURES);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4383,6 +4398,72 @@ mod tests {
         assert!(off.names.is_empty() && off.refused_names.is_empty());
         let json = serde_json::to_value(&off).unwrap();
         assert!(json.get("names").is_none() && json.get("refusedNames").is_none());
+    }
+
+    #[test]
+    fn address_alerts_follow_fresh_explicit_negatives_without_restarting_the_network() {
+        use std::time::UNIX_EPOCH;
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let with_evidence = |valid_until| {
+            serde_json::from_value::<MeshConfig>(json!({
+                "config_version": 1,
+                "network": {"name": "office", "secret": "s3cret", "kind": "managed"},
+                "node": {"address": "10.150.0.5/16", "role": "full"},
+                "peers": [{"server": "203.0.113.10", "port": 11010}],
+                "address_allocations": {
+                    "subnet": "10.150.0.0/16",
+                    "valid_until": valid_until,
+                    "entries": [{"address": "10.150.0.8", "allocated": false}],
+                },
+            }))
+            .unwrap()
+            .validate()
+            .unwrap()
+        };
+        let fresh = with_evidence(now + 120);
+        let expired_on_arrival = with_evidence(now - 1);
+        let out_of_window = with_evidence(now + 300);
+        let absent = settings();
+        for (before, after) in [
+            (&fresh, &expired_on_arrival),
+            (&fresh, &out_of_window),
+            (&fresh, &absent),
+            (&absent, &fresh),
+        ] {
+            assert!(labels_only(before, after));
+            assert!(same_but_hot(before, after));
+        }
+
+        let unallocated = "10.150.0.8".parse().unwrap();
+        let snapshot = Snapshot {
+            members: vec![
+                Member {
+                    addresses: vec![unallocated],
+                    ..Member::default()
+                },
+                Member {
+                    addresses: vec!["10.150.0.9".parse().unwrap()],
+                    ..Member::default()
+                },
+            ],
+            ..Snapshot::default()
+        };
+        let read = |settings: &MeshSettings| {
+            let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+            fill_running(&mut status, settings, &snapshot, Duration::ZERO, &[]);
+            status.alerts
+        };
+        let alerts = read(&fresh);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].code, AlertCode::AddressUnmanaged);
+        assert_eq!(alerts[0].address, Some(unallocated));
+        assert!(read(&expired_on_arrival).is_empty());
+        assert!(read(&out_of_window).is_empty());
+        assert!(read(&absent).is_empty());
     }
 
     #[test]

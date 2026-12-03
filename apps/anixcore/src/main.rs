@@ -228,20 +228,17 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
 
-    /// The mesh features of kernel 0.3, written out. A node whose config
-    /// leaves every mesh switch at its default lists exactly these beside
-    /// [`node_runtime::FEATURES`] in `GET /v1/status`; a feature of a
-    /// later version appears only behind its switch, and adding one here
-    /// is a change reviewers see.
-    const MESH_FEATURES_0_3: &[&str] = &[
+    /// The mesh features with every operator switch at its default.
+    const DEFAULT_MESH_FEATURES: &[&str] = &[
         "mesh",
         "mesh_dns",
         "mesh_resolver_address",
         "mesh_native_keys",
+        "mesh_address_allocations",
     ];
 
     #[test]
-    fn a_node_with_the_default_switches_lists_the_0_3_features_only() {
+    fn a_node_with_the_default_switches_lists_the_default_features_only() {
         let config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         let dir = std::env::temp_dir().join(format!("anixcore-features-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -255,7 +252,7 @@ mod tests {
             config.mesh_host_groups,
         );
         let mut expected = node_runtime::FEATURES.to_vec();
-        expected.extend_from_slice(MESH_FEATURES_0_3);
+        expected.extend_from_slice(DEFAULT_MESH_FEATURES);
         assert_eq!(node.features(), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
