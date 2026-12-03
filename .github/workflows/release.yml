@@ -44,6 +44,7 @@ jobs:
       version: ${{ steps.policy.outputs.version }}
       is_tag_release: ${{ steps.policy.outputs.is_tag_release }}
       release_kind: ${{ steps.policy.outputs.release_kind }}
+      publish_openwrt: ${{ steps.openwrt.outputs.publish }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,6 +106,16 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.policy.outputs.version }}
         run: bash .github/scripts/release-version-check.sh "${RELEASE_VERSION}"
+
+      - name: OpenWrt publication policy
+        id: openwrt
+        shell: bash
+        env:
+          VERSION: ${{ steps.policy.outputs.version }}
+        run: |
+          set -euo pipefail
+          publish="$(bash .github/scripts/openwrt-release.sh publish "${VERSION}")"
+          echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
 
   release-ci-gate:
     name: Release CI gate
@@ -1076,6 +1087,7 @@ jobs:
           VERSION: ${{ needs.release-policy.outputs.version }}
           RELEASE_SHA: ${{ github.sha }}
           RELEASE_KIND: ${{ needs.release-policy.outputs.release_kind }}
+          PUBLISH_OPENWRT: ${{ needs.release-policy.outputs.publish_openwrt }}
           ELIGIBILITY_STATUS: ${{ needs.publish-eligibility-gate.outputs.package_publish_eligibility_status }}
           ARTIFACT_NAME: ${{ needs.package-linux.outputs.artifact_name }}
           CHECKSUM_VALUE: ${{ needs.package-linux.outputs.checksum_value }}
@@ -1104,7 +1116,6 @@ jobs:
             sha256sum -c "${MANIFEST_NAME}.sha256"
           )
           mesh_assets=()
-          openwrt_note=""
           for name in \
             "anixops-mesh-${VERSION}-x86_64-unknown-linux-musl" \
             "anixops-mesh-${VERSION}-aarch64-unknown-linux-musl" \
@@ -1132,14 +1143,16 @@ jobs:
             x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
             mesh_assets+=("dist/mesh-node/anixops-mesh-${VERSION}-${target}.buildinfo.json")
           done
-          if [ -f "dist/mesh-node/anixops-mesh-${VERSION}-openwrt-SHA256SUMS" ]; then
-            (cd dist/mesh-node && sha256sum -c "anixops-mesh-${VERSION}-openwrt-SHA256SUMS")
-            mesh_assets+=("dist/mesh-node/anixops-mesh-${VERSION}-openwrt-SHA256SUMS")
-            while read -r file; do
-              mesh_assets+=("dist/mesh-node/${file}")
-            done < <(awk '{ print $2 }' "dist/mesh-node/anixops-mesh-${VERSION}-openwrt-SHA256SUMS")
+          openwrt_assets="$(bash .github/scripts/openwrt-release.sh assets "${VERSION}" dist/mesh-node)"
+          if [ "${PUBLISH_OPENWRT}" = 'false' ]; then
+            test -z "${openwrt_assets}"
+            openwrt_note="- OpenWrt packages and the signed feed are scheduled for 0.5."
+          elif [ -n "${openwrt_assets}" ]; then
+            mapfile -t packages <<< "${openwrt_assets}"
+            mesh_assets+=("${packages[@]}")
+            openwrt_note="- OpenWrt packages and LuCI for ipk and apk are listed in anixops-mesh-${VERSION}-openwrt-SHA256SUMS. See docs/deploy/openwrt.md."
           else
-            openwrt_note="(not in this release: the program cannot enroll a device yet)"
+            openwrt_note="- OpenWrt packages require a build that can enroll a device."
           fi
           if gh release view "${VERSION}" >/dev/null 2>&1; then
             echo "::error::Release ${VERSION} already exists. Asset overwrite is forbidden."
@@ -1164,7 +1177,7 @@ jobs:
           ## Mesh node
 
           - anixops-mesh-${VERSION}-x86_64-unknown-linux-musl, -aarch64-unknown-linux-musl, -armv7-unknown-linux-musleabihf, -armv7-unknown-linux-musleabi, -arm-unknown-linux-musleabihf and -arm-unknown-linux-musleabi: static programs for intranet mesh nodes, each with a .sha256 file
-          - anixops-mesh_*.ipk and .apk (OpenWrt 23.05 and 24.10, 25.12 and later), one per OpenWrt architecture, and luci-app-anixops-mesh_*_all.ipk and .apk: the OpenWrt packages and web interface, listed in anixops-mesh-${VERSION}-openwrt-SHA256SUMS; see docs/deploy/openwrt.md ${openwrt_note}
+          ${openwrt_note}
           - anixops-mesh-${VERSION}-aarch64-apple-darwin and -x86_64-apple-darwin: macOS programs, each with a .sha256 file
           - anixops-mesh-${VERSION}-x86_64-pc-windows-msvc.exe and -aarch64-pc-windows-msvc.exe: Windows programs with the C runtime linked in, each with a .sha256 file
           - anixops-mesh-${VERSION}-x86_64-pc-windows-msvc-wintun.dll and -aarch64-pc-windows-msvc-wintun.dll: the unmodified Wintun 0.14.1 driver library each Windows program loads from its own folder, with its license anixops-mesh-${VERSION}-wintun-LICENSE.txt
@@ -1218,10 +1231,10 @@ jobs:
           echo "Published ${release_url}"
 
   # Signed OpenWrt package feed on GitHub Pages (docs/deploy/openwrt.md, 签名的软件源).
-  # Off unless the repository variable OPENWRT_FEED is 1; with it on, a stable
-  # tag release must produce the feed or the job fails (no silent skip): the
-  # secrets and the committed public keys must be there and the signatures
-  # must verify with the committed keys. Only the latest stable release is in
+  # Off unless OpenWrt publication is enabled for the release line and the
+  # repository variable OPENWRT_FEED is 1; with both on, a stable tag must
+  # produce the feed or the job fails. The secrets and committed public keys
+  # must be there and the signatures must verify. Only the latest stable release is in
   # the feed (a patch release of an older line does not replace it), and a
   # release without OpenWrt packages leaves the feed as it is. The secrets
   # belong to the environment openwrt-feed (restricted to the tags v*), exist
@@ -1237,7 +1250,7 @@ jobs:
       - release-policy
       - package-openwrt
       - publish-github-release
-    if: ${{ needs.release-policy.outputs.is_tag_release == 'true' && needs.release-policy.outputs.release_kind == 'stable' && vars.OPENWRT_FEED == '1' }}
+    if: ${{ needs.release-policy.outputs.is_tag_release == 'true' && needs.release-policy.outputs.release_kind == 'stable' && needs.release-policy.outputs.publish_openwrt == 'true' && vars.OPENWRT_FEED == '1' }}
     environment: openwrt-feed
     permissions:
       contents: read
@@ -1337,7 +1350,7 @@ jobs:
     needs:
       - release-policy
       - openwrt-feed-build
-    if: ${{ needs.openwrt-feed-build.outputs.publish == 'true' }}
+    if: ${{ needs.release-policy.outputs.publish_openwrt == 'true' && needs.openwrt-feed-build.outputs.publish == 'true' }}
     # One deployment at a time over all tags (the workflow's concurrency is
     # per ref): two close stable tags must not deploy out of order.
     concurrency:
