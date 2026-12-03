@@ -14,6 +14,11 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
+    inputs:
+      mesh_upgrade_rehearsal:
+        description: Rehearse the Core v0.3.0 to 0.4 mesh upgrade and rollback on this commit
+        type: boolean
+        default: false
   # Daily full run on main (never deferred or verified by the merge queue) so the macOS
   # caches, which a verified push no longer refreshes, stay warm for the merge queue.
   schedule:
@@ -63,6 +68,7 @@ jobs:
       macos: ${{ steps.changes.outputs.macos }}
       macos_deferred: ${{ steps.changes.outputs.macos_deferred }}
       verified_by_merge_queue: ${{ steps.changes.outputs.verified_by_merge_queue }}
+      mesh_upgrade_harness: ${{ steps.upgrade-scope.outputs.changed }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,6 +119,20 @@ jobs:
           MACOS_DEFER: ${{ steps.defer.outputs.macos_defer }}
           VERIFIED_RUN_ID: ${{ steps.verified.outputs.verified_run_id }}
         run: bash .github/scripts/detect-ci-changes.sh
+
+      - name: Check whether the 0.4 upgrade harness changed
+        id: upgrade-scope
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- .github/scripts/mesh-e2e/upgrade-rollback.py)"
+          if [[ -n "${changed}" ]]; then
+            echo 'changed=true' >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Summarize changed paths
         shell: bash
@@ -795,6 +815,13 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
+      MESH_UPGRADE_04: >-
+        ${{ github.ref == 'refs/heads/release/0.4'
+          || github.ref == 'refs/tags/v0.4.0'
+          || startsWith(github.ref, 'refs/tags/v0.4.0-rc.')
+          || (github.event_name == 'pull_request' && github.base_ref == 'release/0.4')
+          || needs.changes.outputs.mesh_upgrade_harness == 'true'
+          || (github.event_name == 'workflow_dispatch' && inputs.mesh_upgrade_rehearsal) }}
     needs:
       - changes
       - policy-fast
@@ -865,6 +892,47 @@ jobs:
             .github/scripts/build-mesh-node.sh "${target}" ci dist/mesh-node
             echo "::endgroup::"
           done
+          if [[ "${MESH_UPGRADE_04}" == true ]]; then
+            test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+            checksum="$(sha256sum dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl)"
+            jq -n --arg candidate_sha "${GITHUB_SHA}" --arg run_id "${GITHUB_RUN_ID}" \
+              --arg run_attempt "${GITHUB_RUN_ATTEMPT}" --arg binary_sha256 "${checksum%% *}" \
+              '{candidate_sha: $candidate_sha, run_id: $run_id, run_attempt: $run_attempt, binary_sha256: $binary_sha256}' \
+              > "${RUNNER_TEMP}/mesh-upgrade-build.json"
+          fi
+
+      - name: Rehearse Core 0.4 mesh upgrade and rollback
+        if: env.MESH_UPGRADE_04 == 'true'
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="anixops-mesh-v0.3.0-x86_64-unknown-linux-musl"
+          old="${RUNNER_TEMP}/${asset}"
+          curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+            --max-time 90 --output "${old}" \
+            "https://github.com/AnixOps/AnixOps-core/releases/download/v0.3.0/${asset}"
+          chmod u+x "${old}"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          mode=(--rehearsal)
+          if [[ "${GITHUB_REF}" == refs/tags/v0.4.0 || "${GITHUB_REF}" == refs/tags/v0.4.0-rc.* ]] \
+            || [[ "${GITHUB_REF}" == refs/heads/release/0.4 && "${version}" == 0.4.* ]]; then
+            mode=()
+          fi
+          sudo --preserve-env=GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT \
+            python3 .github/scripts/mesh-e2e/upgrade-rollback.py "${mode[@]}" \
+            --previous "${old}" --candidate "${PWD}/dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl" \
+            --candidate-sha "${GITHUB_SHA}" --build-receipt "${RUNNER_TEMP}/mesh-upgrade-build.json" \
+            --results "${RUNNER_TEMP}/mesh-upgrade-rollback.json"
+
+      - name: Upload upgrade and rollback evidence
+        if: env.MESH_UPGRADE_04 == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mesh-upgrade-rollback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mesh-upgrade-rollback.json
+          if-no-files-found: error
+          retention-days: 30
 
       # The device commands become the owner of their state directory when
       # root runs them on a directory of another user, and `device` keeps
