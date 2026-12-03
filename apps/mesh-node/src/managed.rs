@@ -2378,11 +2378,26 @@ fn fill_running(
     status.alerts = snapshot
         .address_conflicts
         .iter()
-        .map(|&(_, address)| Alert {
-            code: AlertCode::AddressConflict,
-            address: Some(address),
-            peer: String::new(),
-            detail: String::new(),
+        .map(|&(peer_id, address)| {
+            let member = snapshot
+                .members
+                .binary_search_by_key(&peer_id, |member| member.peer_id)
+                .ok()
+                .map(|index| &snapshot.members[index]);
+            let detail = member
+                .and_then(|member| member.hostname.as_deref())
+                .filter(|hostname| !hostname.is_empty())
+                .map(|hostname| format!("node_id={peer_id}, hostname={}", hostname.escape_debug()))
+                .unwrap_or_else(|| format!("node_id={peer_id}"));
+            Alert {
+                code: AlertCode::AddressConflict,
+                address: Some(address),
+                peer: member
+                    .filter(|member| member.instance != "00000000-0000-0000-0000-000000000000")
+                    .map(|member| member.instance.clone())
+                    .unwrap_or_default(),
+                detail,
+            }
         })
         .chain(snapshot.foreign_overlaps.iter().map(|subnet| Alert {
             code: AlertCode::ForeignRouteOverlap,
@@ -4486,10 +4501,14 @@ mod tests {
                 Member {
                     path_state: "fallback",
                     unreachable: Some("10.150.0.3".parse().unwrap()),
+                    instance: "88398d47-03ef-483b-99c7-ed264b8df880".into(),
+                    hostname: Some("gateway\nwest".into()),
                     ..member(9, "10.150.0.9", vec![3], 2)
                 },
                 Member {
                     addresses: Vec::new(),
+                    instance: "00000000-0000-0000-0000-000000000000".into(),
+                    hostname: Some("unknown-instance".into()),
                     ..member(12, "10.150.0.12", Vec::new(), 1)
                 },
             ],
@@ -4497,7 +4516,10 @@ mod tests {
             rejected_advertisements: 2,
             overlaps: vec![IpNet::parse("192.168.1.0/24").unwrap()],
             foreign_overlaps: vec![IpNet::parse("192.168.1.0/24").unwrap()],
-            address_conflicts: vec![(9, "10.150.0.5".parse().unwrap())],
+            address_conflicts: vec![
+                (9, "10.150.0.5".parse().unwrap()),
+                (12, "10.150.0.5".parse().unwrap()),
+            ],
             paths: vec![
                 PathStatus {
                     id: "peer:10.150.0.9".into(),
@@ -4537,6 +4559,20 @@ mod tests {
         assert_eq!(status.failure.as_ref().unwrap().detail, "44");
         assert_eq!(status.rejected_advertisements, 2);
         assert_eq!(status.alerts[0].code, AlertCode::AddressConflict);
+        assert_eq!(
+            status.alerts[0].peer,
+            "88398d47-03ef-483b-99c7-ed264b8df880"
+        );
+        assert_eq!(
+            status.alerts[0].detail,
+            r"node_id=9, hostname=gateway\nwest"
+        );
+        assert_eq!(status.alerts[1].code, AlertCode::AddressConflict);
+        assert!(status.alerts[1].peer.is_empty());
+        assert_eq!(
+            status.alerts[1].detail,
+            "node_id=12, hostname=unknown-instance"
+        );
         assert_eq!(status.peers[0].path_state, "auto");
         assert_eq!(status.peers[1].path_state, "fallback");
         assert_eq!(
@@ -4556,14 +4592,23 @@ mod tests {
         );
         assert_eq!(status.paths[1].state, "active");
         assert_eq!(status.paths[1].reason, None);
-        assert_eq!(status.alerts[1].code, AlertCode::ForeignRouteOverlap);
-        assert_eq!(status.alerts[1].detail, "192.168.1.0/24");
-        assert_eq!(status.alerts[2].code, AlertCode::SystemRoutesTruncated);
-        assert_eq!(status.alerts[2].detail, "3");
-        assert_eq!(status.alerts[3].code, AlertCode::SyncOversize);
-        assert!(status.alerts[3].detail.contains("8400000"));
-        assert!(status.alerts[3].detail.starts_with("received:"));
-        assert!(status.alerts[3].detail.contains("neighbour 9"));
+        assert_eq!(status.alerts[2].code, AlertCode::ForeignRouteOverlap);
+        assert_eq!(status.alerts[2].detail, "192.168.1.0/24");
+        assert_eq!(status.alerts[3].code, AlertCode::SystemRoutesTruncated);
+        assert_eq!(status.alerts[3].detail, "3");
+        assert_eq!(status.alerts[4].code, AlertCode::SyncOversize);
+        assert!(status.alerts[4].detail.contains("8400000"));
+        assert!(status.alerts[4].detail.starts_with("received:"));
+        assert!(status.alerts[4].detail.contains("neighbour 9"));
+
+        let missing_member = Snapshot {
+            address_conflicts: vec![(77, "10.150.0.5".parse().unwrap())],
+            ..Snapshot::default()
+        };
+        fill_running(&mut status, &base, &missing_member, Duration::ZERO, &[]);
+        assert_eq!(status.alerts[0].code, AlertCode::AddressConflict);
+        assert!(status.alerts[0].peer.is_empty());
+        assert_eq!(status.alerts[0].detail, "node_id=77");
 
         // Each kind keeps its own alert; every neighbour closed is named.
         let mut both = Snapshot {
