@@ -13,7 +13,8 @@ description = "Userspace TCP/IP stack (smoltcp) turning TUN packets into TCP str
 etherparse = "0.16"
 futures = "0.3"
 rand = "0.8"
-smoltcp = { version = "0.12", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "socket-udp", "socket-tcp"] }
+# smoltcp 0.13 makes automatic ICMP echo replies a Cargo feature.
+smoltcp = { version = "0.13.1", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "socket-udp", "socket-tcp", "auto-icmp-echo-reply"] }
 spin = "0.9"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
 tokio-util = "0.7.10"

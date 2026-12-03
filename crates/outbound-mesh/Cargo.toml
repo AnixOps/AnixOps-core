@@ -31,7 +31,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "io-
 # TCP/IP stack that holds the node's virtual addresses (as iWAN and
 # WireGuard already use).
 engine-outbound = { path = "../engine-outbound", optional = true }
-smoltcp = { version = "0.12", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"], optional = true }
+smoltcp = { version = "0.13.1", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async", "auto-icmp-echo-reply"], optional = true }
 
 [features]
 default = ["runtime"]
