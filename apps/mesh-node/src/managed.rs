@@ -112,8 +112,8 @@ pub const FEATURES: &[&str] = &[
     ADDRESS_ALLOCATIONS_FEATURE,
 ];
 
-/// Listed only when the operator turned host groups on (`mesh_host_groups`,
-/// off by default): the `host_groups` section of a network is then applied
+/// Listed only when host groups are enabled (`mesh_host_groups`):
+/// the `host_groups` section of a network is then applied
 /// (spec §15.7: gateway and standby gateway advertisement, DNS answers and
 /// reverse zones for the group ranges). Off, an `apply` whose networks
 /// carry a non-empty `host_groups` is refused ([`HOST_GROUPS_DISABLED`]).
@@ -122,8 +122,8 @@ pub const HOST_GROUPS_FEATURE: &str = "mesh_host_groups";
 /// The refusal of `host_groups` while host groups are off.
 pub const HOST_GROUPS_DISABLED: &str = "host_groups_disabled";
 
-/// Listed only when the operator turned regions on (`mesh_regions`, off by
-/// default): `PUT /v1/mesh` then takes the top-level `region` object, which
+/// Listed only when regions are enabled (`mesh_regions`):
+/// `PUT /v1/mesh` then takes the top-level `region` object, which
 /// starts the region measurement and, on a border node, the probe
 /// responder, and `GET /v1/mesh` gives `region_probe` (appendix D.9). Off,
 /// the management API refuses the object (`regions_disabled`), a region
@@ -140,8 +140,8 @@ pub use outbound_mesh::control_device::REGION_REQUEST_FEATURE;
 /// with `external_bridge.routes`) and host group ranges exceed field 5.
 pub const SUBNETS_OVER_LIMIT: &str = "subnets_over_limit";
 
-/// Listed only when the operator turned custom paths on (`mesh_paths`, off
-/// by default): `routing.paths` is then applied as spec §17.2 asks
+/// Listed only when custom paths are enabled (`mesh_paths`):
+/// `routing.paths` is then applied as spec §17.2 asks
 /// (waypoint encapsulation, capability queries, fallback and the `paths`
 /// status), and a changed path list reaches a running network without a
 /// restart (`mesh_set_paths`). Off, a body with `routing.paths` or
@@ -219,19 +219,17 @@ struct Inner {
     /// One per network of the last request, by tag.
     hubs: Mutex<BTreeMap<String, Arc<Hub>>>,
     backbone: Mutex<Option<BorderInstance>>,
-    /// The operator's switch (`mesh_backbone`, off by default): off, no
-    /// backbone section is taken and this node never carries other
-    /// regions' prefixes.
+    /// The `mesh_backbone` setting supplied by the caller. Off, no backbone
+    /// section is taken and this node never carries other regions' prefixes.
     backbone_enabled: AtomicBool,
-    /// The operator's switch (`mesh_paths`, off by default): off, no
-    /// network takes `routing.paths`, so the waypoint code stays closed.
+    /// The `mesh_paths` setting supplied by the caller. Off, no network
+    /// takes `routing.paths`, so the waypoint code stays closed.
     paths_enabled: AtomicBool,
-    /// The operator's switch (`mesh_regions`, off by default): off, no
-    /// region object is taken, so neither the measurement nor the probe
-    /// responder runs.
+    /// The `mesh_regions` setting supplied by the caller. Off, no region
+    /// object is taken, so neither measurement nor the probe responder runs.
     regions_enabled: AtomicBool,
-    /// The operator's switch (`mesh_host_groups`, off by default): off, no
-    /// network takes `host_groups`.
+    /// The `mesh_host_groups` setting supplied by the caller. Off, no network
+    /// takes `host_groups`.
     host_groups_enabled: AtomicBool,
     #[cfg(target_os = "linux")]
     legacy_forwarding: Mutex<legacy_lifecycle::MigrationState>,
