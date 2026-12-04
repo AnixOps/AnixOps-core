@@ -37,7 +37,7 @@ extern "C" fn count_packets(context: *mut c_void, _packet: *const u8, _len: usiz
 fn versions_match_the_swift_handshake() {
     assert_eq!(networkcore_ios_abi_version(), 1);
     assert_eq!(networkcore_ios_schema_version(), 1);
-    assert_eq!(networkcore_ios_feature_set_version(), 7);
+    assert_eq!(networkcore_ios_feature_set_version(), 8);
 }
 
 #[test]
@@ -86,6 +86,58 @@ fn init_rejects_bad_input_with_stable_codes() {
 
     let (code, _) = init(r#"{"schema_version":1,"profile_id":"p","outbound":{"server":"x"}}"#);
     assert_eq!(code, NETWORKCORE_IOS_ERR_CONFIG_REJECTED);
+}
+
+#[test]
+fn replacing_runtime_borrows_a_live_predecessor_and_creates_a_new_handle() {
+    let replace = |previous, out| unsafe {
+        networkcore_ios_runtime_init_replacing(
+            DIRECT_CONFIG.as_ptr(),
+            DIRECT_CONFIG.len(),
+            previous,
+            out,
+        )
+    };
+    let mut next = ptr::null_mut();
+    assert_eq!(
+        replace(ptr::null_mut(), &mut next),
+        NETWORKCORE_IOS_ERR_INVALID_ARGUMENT
+    );
+    assert!(next.is_null());
+
+    let (code, previous) = init(DIRECT_CONFIG);
+    assert_eq!(code, NETWORKCORE_IOS_OK);
+    assert_eq!(replace(previous, &mut next), NETWORKCORE_IOS_OK);
+    assert!(!next.is_null());
+    assert_ne!(next, previous);
+    unsafe { networkcore_ios_runtime_free_handle(previous) };
+    assert!(status_json(next).is_object());
+    unsafe { networkcore_ios_runtime_free_handle(next) };
+}
+
+#[cfg(all(feature = "mesh", feature = "wireguard"))]
+#[test]
+fn a_packet_only_runtime_requires_a_fresh_native_tunnel() {
+    let (code, previous) = init(DIRECT_CONFIG);
+    assert_eq!(code, NETWORKCORE_IOS_OK);
+    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    let config = format!(
+        r#"{{"schema_version":1,"profile_id":"p","outbound":{{"type":"wireguard","private_key":"{key}","peer_public_key":"{key}","server":"192.0.2.1","port":51820}}}}"#
+    );
+    let mut next = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            networkcore_ios_runtime_init_replacing(
+                config.as_ptr(),
+                config.len(),
+                previous,
+                &mut next,
+            )
+        },
+        NETWORKCORE_IOS_ERR_INVALID_ARGUMENT
+    );
+    assert!(next.is_null());
+    unsafe { networkcore_ios_runtime_free_handle(previous) };
 }
 
 #[test]
@@ -491,6 +543,7 @@ fn header_declares_every_exported_symbol() {
         "networkcore_ios_schema_version",
         "networkcore_ios_feature_set_version",
         "networkcore_ios_runtime_init",
+        "networkcore_ios_runtime_init_replacing",
         "networkcore_ios_runtime_start_tunnel",
         "networkcore_ios_runtime_input_packet",
         "networkcore_ios_runtime_start_tunnel_batched",

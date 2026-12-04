@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 
 use crate::config::OutboundConfig;
 use crate::connections::MeshDns;
-use crate::routing::{MeshRoute, RoutedOutbound};
+use crate::routing::{mesh_route_info, MeshRoute, RouteInfo, RoutedOutbound};
 use crate::{RuntimeError, RuntimeErrorCode};
 
 /// The mesh engine of this process.
@@ -59,7 +59,29 @@ pub(crate) struct MeshBinding {
     /// The runtime's tunnel answers the intranet names ([`Self::dns`]).
     answers_dns: AtomicBool,
     /// Prefixes a still-live tunnel may have installed from a status reply.
-    captured: Arc<Mutex<CapturedMeshRoutes>>,
+    captured: TunnelRouteCapture,
+}
+
+/// Retained by a native tunnel across successive runtimes. Ordinary runtimes
+/// create a fresh capture so a definitively stopped tunnel leaves no policy.
+#[derive(Clone, Default)]
+pub(crate) struct TunnelRouteCapture(Arc<Mutex<CapturedMeshRoutes>>);
+
+impl TunnelRouteCapture {
+    pub(crate) fn withdrawn_flow(
+        &self,
+        target: &TargetAddr,
+    ) -> Option<(RouteInfo, Arc<dyn TcpOutbound>)> {
+        let TargetAddr::Ip(address) = target else {
+            return None;
+        };
+        lock(&self.0).contains(address.ip()).then(|| {
+            (
+                mesh_route_info("mesh-withdrawn".to_owned()),
+                Arc::new(WithdrawnMeshRoute) as Arc<dyn TcpOutbound>,
+            )
+        })
+    }
 }
 
 const MAX_CAPTURED_MESH_ROUTES: usize = 4096;
@@ -128,6 +150,17 @@ impl std::ops::Deref for Engine {
 }
 
 impl MeshBinding {
+    pub(crate) fn with_capture(captured: TunnelRouteCapture) -> Self {
+        Self {
+            captured,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn capture(&self) -> TunnelRouteCapture {
+        self.captured.clone()
+    }
+
     /// `registry` with its mesh factory bound to the engine, when it has
     /// one: a registry without mesh support stays without it.
     pub(crate) fn bind(&self, registry: &OutboundRegistry) -> OutboundRegistry {
@@ -210,7 +243,7 @@ impl MeshBinding {
                 .and_then(|engine| engine.registry().route_for(address));
             match route {
                 Some((network, Some(node))) => Some(MeshRoute::Managed(network, Arc::new(node))),
-                _ if lock(&captured).contains(address) => Some(MeshRoute::Managed(
+                _ if lock(&captured.0).contains(address) => Some(MeshRoute::Managed(
                     "mesh-withdrawn".to_owned(),
                     Arc::new(WithdrawnMeshRoute),
                 )),
@@ -319,7 +352,15 @@ impl MeshBinding {
                 };
                 engine.map(Engine)
             },
-            |routes| lock(&self.captured).remember(routes),
+            |routes| {
+                if !routes.is_empty() && !managed_routing {
+                    return Err(control::ManagedRouteCaptureError::UnroutedTunnel);
+                }
+                lock(&self.captured.0)
+                    .remember(routes)
+                    .then_some(())
+                    .ok_or(control::ManagedRouteCaptureError::HistoryFull)
+            },
         );
         Some(encode(&self.without_unanswered_dns(answer)))
     }
@@ -598,6 +639,41 @@ mod tests {
     }
 
     #[test]
+    fn native_runtime_replacement_keeps_a_live_tunnels_withdrawn_routes() {
+        use crate::{EmbeddedRuntime, Engine};
+
+        let config =
+            br#"{"schema_version":1,"profile_id":"proxy-only","outbound":{"type":"direct"}}"#;
+        let early = EmbeddedRuntime::from_json(config).unwrap();
+        let next = EmbeddedRuntime::replacing(config, &early).unwrap();
+        // The platform is allowed to read a final route publication while the
+        // replacement is being built. Both handles use the same capture.
+        assert!(lock(&early.mesh.captured.0).remember(&[IpNet::parse("127.0.0.1/32").unwrap()]));
+        drop(early);
+
+        let fresh = EmbeddedRuntime::from_json(config).unwrap();
+        let dispatcher = |runtime: &EmbeddedRuntime| match &runtime.engine {
+            Engine::Stack(dispatcher) => dispatcher.clone(),
+            #[cfg(feature = "wireguard")]
+            Engine::WireGuard(..) => panic!("direct configs use the stack dispatcher"),
+        };
+        let replacement = dispatcher(&next);
+        let fresh = dispatcher(&fresh);
+        let destination = TargetAddr::Ip("127.0.0.1:9".parse().unwrap());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let tcp = replacement.connect_flow(&destination, None).await;
+                assert_eq!(tcp.err().unwrap().kind(), io::ErrorKind::NotConnected);
+                let udp = replacement.open_udp_flow(&destination, None).await;
+                assert_eq!(udp.err().unwrap().kind(), io::ErrorKind::NotConnected);
+                assert!(fresh.open_udp_flow(&destination, None).await.is_ok());
+            });
+    }
+
+    #[test]
     fn mesh_nodes_are_found_by_network_name() {
         let outbounds: BTreeMap<String, OutboundConfig> = serde_json::from_value(json!({
             "mesh-b": {"type": "mesh", "network": {"name": "office"}},
@@ -789,6 +865,9 @@ mod tests {
             apply("add", json!([network]), false),
             json!({"ok": true, "revision": 1})
         );
+        let denied_status = managed(json!({"cmd":"mesh_status"}), false);
+        assert_eq!(denied_status["error"]["code"], "unsupported");
+        assert!(denied_status.get("tunnel").is_none());
         let inside_managed = TargetAddr::Ip("10.173.0.9:443".parse().unwrap());
         let (flow, outbound) = routed.mesh_flow(&inside_managed).unwrap();
         assert_eq!(flow.outbound, "managed-office");
@@ -797,7 +876,7 @@ mod tests {
         // The registry test verifies that published advertisements, as
         // well as virtual subnets, are included in this capture set.
         let advertised = IpNet::parse("172.16.80.0/24").unwrap();
-        assert!(lock(&first.captured).remember(&[advertised]));
+        assert!(lock(&first.captured.0).remember(&[advertised]));
         assert_eq!(
             apply("retire", json!([]), true),
             json!({"ok": true, "revision": 2})

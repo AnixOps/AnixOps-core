@@ -800,6 +800,8 @@ pub struct Dispatcher {
     /// Answers the queries for the mesh networks' intranet names; see
     /// [`Dispatcher::with_mesh_dns`].
     mesh_dns: Option<MeshDns>,
+    #[cfg(feature = "mesh")]
+    mesh_route_capture: Option<crate::mesh::TunnelRouteCapture>,
     /// `process` of `connection_details`: look up the process of every
     /// connection; see [`Dispatcher::set_connection_details`].
     detail_process: AtomicBool,
@@ -851,6 +853,8 @@ impl Dispatcher {
             server_first: Arc::default(),
             tunnel_dns: Mutex::default(),
             mesh_dns: None,
+            #[cfg(feature = "mesh")]
+            mesh_route_capture: None,
             detail_process: AtomicBool::new(false),
             detail_route_trace: AtomicBool::new(false),
             path_latency: PathLatency::new(),
@@ -875,6 +879,8 @@ impl Dispatcher {
             server_first: Arc::default(),
             tunnel_dns: Mutex::default(),
             mesh_dns: None,
+            #[cfg(feature = "mesh")]
+            mesh_route_capture: None,
             detail_process: AtomicBool::new(false),
             detail_route_trace: AtomicBool::new(false),
             path_latency: PathLatency::new(),
@@ -889,6 +895,15 @@ impl Dispatcher {
     /// device.
     pub fn with_mesh_dns(mut self, dns: Option<MeshDns>) -> Self {
         self.mesh_dns = dns;
+        self
+    }
+
+    #[cfg(feature = "mesh")]
+    pub(crate) fn with_mesh_route_capture(
+        mut self,
+        capture: crate::mesh::TunnelRouteCapture,
+    ) -> Self {
+        self.mesh_route_capture = Some(capture);
         self
     }
 
@@ -1250,7 +1265,13 @@ impl Dispatcher {
     }
 
     fn managed_mesh_flow(&self, target: &TargetAddr) -> Option<(RouteInfo, Arc<dyn TcpOutbound>)> {
-        self.routed.as_ref()?.managed_mesh_flow(target)
+        let route = self
+            .routed
+            .as_ref()
+            .and_then(|routed| routed.managed_mesh_flow(target));
+        #[cfg(feature = "mesh")]
+        let route = route.or_else(|| self.mesh_route_capture.as_ref()?.withdrawn_flow(target));
+        route
     }
 
     /// Picks the outbound for one flow in `mode` and records the decision.
@@ -1371,7 +1392,7 @@ impl Dispatcher {
             .routed
             .as_ref()
             .filter(|routed| routed.uses_request())?;
-        if let Some((route, _)) = routed.managed_mesh_flow(target) {
+        if let Some((route, _)) = self.managed_mesh_flow(target) {
             return Some(route.outbound);
         }
         let unfaked = self.unfake(target, host).ok()?;

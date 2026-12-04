@@ -168,7 +168,7 @@ pub(crate) type ResolvedMeshRoutes = Arc<dyn Fn(IpAddr) -> Option<MeshRoute> + S
 /// The `rule` of a flow that went to a mesh network ahead of the rules.
 pub const MESH_RULE: &str = "MESH";
 
-fn mesh_route_info(id: String) -> RouteInfo {
+pub(crate) fn mesh_route_info(id: String) -> RouteInfo {
     RouteInfo {
         rule: MESH_RULE.to_string(),
         chain: vec![id.clone()],

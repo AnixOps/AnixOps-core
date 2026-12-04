@@ -234,11 +234,38 @@ impl EmbeddedRuntime {
         registry: &OutboundRegistry,
         dialer: Arc<dyn Dialer>,
     ) -> Result<Self, RuntimeError> {
+        Self::build_with_registry(
+            bytes,
+            registry,
+            dialer,
+            #[cfg(feature = "mesh")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "mesh")]
+    fn replacing(bytes: &[u8], previous: &Self) -> Result<Self, RuntimeError> {
+        Self::build_with_registry(
+            bytes,
+            &protocols::default_registry(),
+            Arc::new(TcpDialer),
+            Some(previous.mesh.capture()),
+        )
+    }
+
+    fn build_with_registry(
+        bytes: &[u8],
+        registry: &OutboundRegistry,
+        dialer: Arc<dyn Dialer>,
+        #[cfg(feature = "mesh")] previous_capture: Option<mesh::TunnelRouteCapture>,
+    ) -> Result<Self, RuntimeError> {
         let config = RuntimeConfig::from_json(bytes)?;
         // Mesh outbounds of this profile find their network in the mesh
         // engine, which the runtime commits them to once its tunnel runs.
+        #[cfg(all(feature = "mesh", feature = "wireguard"))]
+        let replacing = previous_capture.is_some();
         #[cfg(feature = "mesh")]
-        let mesh = mesh::MeshBinding::default();
+        let mesh = mesh::MeshBinding::with_capture(previous_capture.unwrap_or_default());
         #[cfg(feature = "mesh")]
         let bound = mesh.bind(registry);
         #[cfg(feature = "mesh")]
@@ -263,25 +290,37 @@ impl EmbeddedRuntime {
         let mesh_dns = || mesh.dns(config.allow_mesh);
         #[cfg(not(feature = "mesh"))]
         let mesh_dns = || None;
+        let stack = |dispatcher: Dispatcher| {
+            let dispatcher = dispatcher.with_mesh_dns(mesh_dns());
+            #[cfg(feature = "mesh")]
+            let dispatcher = dispatcher.with_mesh_route_capture(mesh.capture());
+            Engine::Stack(Arc::new(dispatcher))
+        };
         let engine = match &routed {
-            Some(routed) => Engine::Stack(Arc::new(
-                config
-                    .build_dispatcher(Some(routed.clone()), registry, dialer)?
-                    .with_mesh_dns(mesh_dns()),
-            )),
+            Some(routed) => {
+                stack(config.build_dispatcher(Some(routed.clone()), registry, dialer)?)
+            }
             None => match config.build_mode(registry, dialer.clone())? {
                 TunnelMode::Stack(outbound) => {
                     let dispatcher = Dispatcher::single(outbound)
                         .with_direct(Arc::new(direct::DirectOutbound::new(dialer)))
                         .with_redirects(config.redirect_table()?)
-                        .with_fake_ip(config.runtime_fake_ip_pool()?)
-                        .with_mesh_dns(mesh_dns());
+                        .with_fake_ip(config.runtime_fake_ip_pool()?);
                     dispatcher.set_mode(config.mode);
                     dispatcher.set_block_quic(config.block_quic);
-                    Engine::Stack(Arc::new(dispatcher))
+                    stack(dispatcher)
                 }
                 #[cfg(feature = "wireguard")]
-                TunnelMode::WireGuard(settings) => Engine::WireGuard(settings, Arc::default()),
+                TunnelMode::WireGuard(settings) => {
+                    #[cfg(feature = "mesh")]
+                    if replacing {
+                        return Err(RuntimeError::new(
+                            RuntimeErrorCode::InvalidArgument,
+                            "packet-only tunnel requires a fresh native connection",
+                        ));
+                    }
+                    Engine::WireGuard(settings, Arc::default())
+                }
             },
         };
         if let (Some(interceptor), Engine::Stack(dispatcher)) = (&interceptor, &engine) {

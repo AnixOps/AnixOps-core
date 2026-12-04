@@ -1386,7 +1386,7 @@ mod tests {
             |_| Some(&registry),
             |managed| {
                 installed.extend_from_slice(managed);
-                true
+                Ok(())
             },
         );
         assert_eq!(
@@ -2232,7 +2232,7 @@ mod tests {
         registry.shutdown();
         assert!(first.is_retired());
         assert!(registry.networks().is_empty());
-        registry.commit(vec![office.clone()]).unwrap();
+        assert_eq!(registry.commit(vec![office]), Err(RegistryError::Closed));
         assert!(registry.networks().is_empty());
         assert_eq!(registry.join("office"), Err(RegistryError::Closed));
     }

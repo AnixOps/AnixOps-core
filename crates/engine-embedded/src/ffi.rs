@@ -26,8 +26,9 @@ pub const NETWORKCORE_IOS_SCHEMA_VERSION: u32 = crate::config::CONFIG_SCHEMA_VER
 /// control command and, in builds with the `mesh` feature, mesh networks
 /// (`docs/architecture/mesh-status.md`), and the config's `allow_mesh`
 /// (from 0.3.0-rc.2). The version does not change with the `mesh` feature
-/// or `allow_mesh`: clients read `capabilities.mesh` for that.
-pub const NETWORKCORE_IOS_FEATURE_SET_VERSION: u32 = 7;
+/// or `allow_mesh`: clients read `capabilities.mesh` for that. 8 adds the
+/// local route capture handoff when replacing a runtime in a native tunnel.
+pub const NETWORKCORE_IOS_FEATURE_SET_VERSION: u32 = 8;
 
 pub const NETWORKCORE_IOS_OK: i32 = 0;
 pub const NETWORKCORE_IOS_ERR_ARTIFACT_MISSING: i32 = 1;
@@ -177,7 +178,7 @@ fn with_runtime(
     if handle.is_null() {
         return NETWORKCORE_IOS_ERR_INVALID_ARGUMENT;
     }
-    // SAFETY: non-null handles come from networkcore_ios_runtime_init and stay
+    // SAFETY: non-null handles come from a runtime initializer and stay
     // valid until networkcore_ios_runtime_free_handle.
     let cell = unsafe { &*(handle as *const RuntimeCell) };
     match cell.inner.lock() {
@@ -214,6 +215,35 @@ pub unsafe extern "C" fn networkcore_ios_runtime_init(
     config_len: usize,
     out_handle: *mut *mut NetworkCoreRuntime,
 ) -> i32 {
+    unsafe { init_runtime(config, config_len, None, out_handle) }
+}
+
+/// Creates a replacement inside the same native tunnel. The new handle
+/// shares the predecessor's route capture, even after that handle is freed.
+/// The caller must fence packet delivery and system settings across the
+/// handoff. A new native connection must use `networkcore_ios_runtime_init`.
+///
+/// # Safety
+///
+/// The buffer and output pointer follow the fresh init contract.
+/// `previous` must be a live handle from this library until the call returns.
+/// The caller owns both handles and must release each exactly once.
+#[no_mangle]
+pub unsafe extern "C" fn networkcore_ios_runtime_init_replacing(
+    config: *const u8,
+    config_len: usize,
+    previous: *mut NetworkCoreRuntime,
+    out_handle: *mut *mut NetworkCoreRuntime,
+) -> i32 {
+    unsafe { init_runtime(config, config_len, Some(previous), out_handle) }
+}
+
+unsafe fn init_runtime(
+    config: *const u8,
+    config_len: usize,
+    previous: Option<*mut NetworkCoreRuntime>,
+    out_handle: *mut *mut NetworkCoreRuntime,
+) -> i32 {
     guarded(|| {
         if out_handle.is_null() {
             return NETWORKCORE_IOS_ERR_INVALID_ARGUMENT;
@@ -225,7 +255,7 @@ pub unsafe extern "C" fn networkcore_ios_runtime_init(
         }
         // SAFETY: the caller guarantees `config_len` readable bytes.
         let bytes = unsafe { std::slice::from_raw_parts(config, config_len) };
-        match EmbeddedRuntime::from_json(bytes) {
+        let store = |runtime: Result<EmbeddedRuntime, crate::RuntimeError>| match runtime {
             Ok(runtime) => {
                 let cell = Box::new(RuntimeCell {
                     inner: Mutex::new(runtime),
@@ -235,6 +265,19 @@ pub unsafe extern "C" fn networkcore_ios_runtime_init(
                 NETWORKCORE_IOS_OK
             }
             Err(err) => code_for(err.code),
+        };
+        match previous {
+            Some(handle) => with_runtime(handle, |previous| {
+                #[cfg(feature = "mesh")]
+                let runtime = EmbeddedRuntime::replacing(bytes, previous);
+                #[cfg(not(feature = "mesh"))]
+                let runtime = {
+                    let _ = previous;
+                    EmbeddedRuntime::from_json(bytes)
+                };
+                store(runtime)
+            }),
+            None => store(EmbeddedRuntime::from_json(bytes)),
         }
     })
 }
@@ -243,7 +286,7 @@ pub unsafe extern "C" fn networkcore_ios_runtime_init(
 ///
 /// # Safety
 ///
-/// `handle` must come from `networkcore_ios_runtime_init`. `writer` and
+/// `handle` must come from one of the runtime initializers. `writer` and
 /// `context` must stay valid until `networkcore_ios_runtime_stop_tunnel` or
 /// `networkcore_ios_runtime_free_handle` returns, and `writer` must not call
 /// back into this library.
@@ -306,7 +349,7 @@ pub unsafe extern "C" fn networkcore_ios_runtime_start_tunnel_batched(
 ///
 /// # Safety
 ///
-/// `handle` must come from `networkcore_ios_runtime_init`, `packets` must
+/// `handle` must come from one of the runtime initializers, `packets` must
 /// point to `count` packets that each point to `len` readable bytes, and
 /// `out_accepted` must be null or writable.
 #[no_mangle]
@@ -351,7 +394,7 @@ pub unsafe extern "C" fn networkcore_ios_runtime_input_packets(
 ///
 /// # Safety
 ///
-/// `handle` must come from `networkcore_ios_runtime_init`, and `packet` must
+/// `handle` must come from one of the runtime initializers, and `packet` must
 /// point to `len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn networkcore_ios_runtime_input_packet(
@@ -379,7 +422,7 @@ pub unsafe extern "C" fn networkcore_ios_runtime_input_packet(
 ///
 /// # Safety
 ///
-/// `handle` must come from `networkcore_ios_runtime_init`.
+/// `handle` must come from one of the runtime initializers.
 #[no_mangle]
 pub unsafe extern "C" fn networkcore_ios_runtime_stop_tunnel(
     handle: *mut NetworkCoreRuntime,
@@ -396,7 +439,7 @@ pub unsafe extern "C" fn networkcore_ios_runtime_stop_tunnel(
 ///
 /// # Safety
 ///
-/// `handle` must come from `networkcore_ios_runtime_init`, and `out` must be a
+/// `handle` must come from one of the runtime initializers, and `out` must be a
 /// valid pointer to writable storage for one `NetworkCoreBuffer`. The buffer
 /// must be released with `networkcore_ios_runtime_free_buffer`.
 #[no_mangle]
@@ -566,7 +609,7 @@ pub unsafe extern "C" fn networkcore_ios_checkup(
 ///
 /// # Safety
 ///
-/// `handle` must come from `networkcore_ios_runtime_init`, `request` must
+/// `handle` must come from one of the runtime initializers, `request` must
 /// point to `request_len` readable bytes, and `out` must be a valid pointer to
 /// writable storage for one `NetworkCoreBuffer`. The buffer must be released
 /// with `networkcore_ios_runtime_free_buffer`.
@@ -904,14 +947,14 @@ pub unsafe extern "C" fn networkcore_ios_runtime_free_buffer(buffer: NetworkCore
 ///
 /// # Safety
 ///
-/// `handle` must come from `networkcore_ios_runtime_init` and be released once.
+/// `handle` must come from one of the runtime initializers and be released once.
 #[no_mangle]
 pub unsafe extern "C" fn networkcore_ios_runtime_free_handle(handle: *mut NetworkCoreRuntime) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if handle.is_null() {
             return;
         }
-        // SAFETY: the handle came from Box::into_raw in networkcore_ios_runtime_init.
+        // SAFETY: the handle came from Box::into_raw in init_runtime.
         drop(unsafe { Box::from_raw(handle as *mut RuntimeCell) });
     }));
 }

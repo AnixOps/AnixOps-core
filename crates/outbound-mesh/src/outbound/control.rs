@@ -263,15 +263,21 @@ pub fn answer_with<E>(request: Request, engine: impl FnOnce(bool) -> Option<E>) 
 where
     E: std::ops::Deref<Target = Registry>,
 {
-    answer_with_managed_routes(request, engine, |_| true)
+    answer_with_managed_routes(request, engine, |_| Ok(()))
+}
+
+/// Reasons to withhold a route publication from a tunnel.
+pub enum ManagedRouteCaptureError {
+    UnroutedTunnel,
+    HistoryFull,
 }
 
 /// Captures the managed routes of the same publication before a platform can
-/// install the returned routes. Returning false refuses the status snapshot.
+/// install the returned routes. An error refuses the status snapshot.
 pub fn answer_with_managed_routes<E>(
     request: Request,
     engine: impl FnOnce(bool) -> Option<E>,
-    capture: impl FnOnce(&[IpNet]) -> bool,
+    capture: impl FnOnce(&[IpNet]) -> Result<(), ManagedRouteCaptureError>,
 ) -> Value
 where
     E: std::ops::Deref<Target = Registry>,
@@ -502,7 +508,7 @@ fn collect(state: NetworkState) -> Collected {
 fn status(
     registry: &Registry,
     network: Option<&str>,
-    capture: impl FnOnce(&[IpNet]) -> bool,
+    capture: impl FnOnce(&[IpNet]) -> Result<(), ManagedRouteCaptureError>,
 ) -> Value {
     let _read = registry.published();
     let collected: Vec<Collected> = registry.networks().into_iter().map(collect).collect();
@@ -550,8 +556,16 @@ fn status(
         return refused(RegistryError::NotFound);
     };
     let (routes, managed) = registry.tunnel_routes_with_managed();
-    if !capture(&managed) {
-        return error("resource_exhausted", "managed tunnel route history is full");
+    if let Err(cause) = capture(&managed) {
+        return match cause {
+            ManagedRouteCaptureError::UnroutedTunnel => error(
+                "unsupported",
+                "managed routes require a running routed mesh tunnel",
+            ),
+            ManagedRouteCaptureError::HistoryFull => {
+                error("resource_exhausted", "managed tunnel route history is full")
+            }
+        };
     }
     let domains = registry.dns_domains_locked();
     let routes_version = registry.routes_version(&routes, &domains);
@@ -717,7 +731,7 @@ mod tests {
             ("node", "private_key"),
             ("node", "instance_id"),
         ] {
-            let value = invalid[section]
+            let value = invalid["config"][section]
                 .as_object_mut()
                 .unwrap()
                 .remove(key)
@@ -726,7 +740,7 @@ mod tests {
                 run(registry, apply(1, "invalid", false, json!([a, invalid])))["error"]["code"],
                 "invalid_argument"
             );
-            invalid[section][key] = value;
+            invalid["config"][section][key] = value;
         }
         assert_eq!(
             run(
