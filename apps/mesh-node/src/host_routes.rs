@@ -35,6 +35,11 @@ use outbound_mesh::IpNet;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+pub use linux::legacy_fib::{
+    legacy_fib, paired_local_delivery, paired_tun_local_route, selected_routes, ActiveFibClaim,
+    FamilyFib, FibFence, FibRoute, LegacyFib, LocalRoute, LocalRouteKind,
+};
+#[cfg(target_os = "linux")]
 pub use linux::{foreign_routes, host_links, host_routes};
 #[cfg(target_os = "macos")]
 mod macos;

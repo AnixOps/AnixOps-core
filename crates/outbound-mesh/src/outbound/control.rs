@@ -303,7 +303,7 @@ where
         Err(answer) => return answer,
     };
     let registry = engine(starts);
-    execute(command, starts, registry.as_deref())
+    execute(command, starts, registry.as_deref(), capture)
 }
 
 /// A command whose arguments were checked: the config of
@@ -403,7 +403,12 @@ fn check(command: Command) -> Result<Checked, Value> {
     })
 }
 
-fn execute(command: Checked, starts: bool, registry: Option<&Registry>) -> Value {
+fn execute(
+    command: Checked,
+    starts: bool,
+    registry: Option<&Registry>,
+    capture: impl FnOnce(&[IpNet]) -> Result<(), ManagedRouteCaptureError>,
+) -> Value {
     let Some(registry) = registry else {
         // The caller could not start the engine, or no engine runs.
         return refused(if starts {
@@ -420,7 +425,14 @@ fn execute(command: Checked, starts: bool, registry: Option<&Registry>) -> Value
             }
         }
         Checked::ApplyManaged(apply) => {
-            return match registry.apply_managed(apply) {
+            return match registry.apply_managed_capturing(apply, |ranges| {
+                capture(ranges).map_err(|cause| match cause {
+                    ManagedRouteCaptureError::UnroutedTunnel => {
+                        RegistryError::ManagedUnroutedTunnel
+                    }
+                    ManagedRouteCaptureError::HistoryFull => RegistryError::ManagedRouteHistoryFull,
+                })
+            }) {
                 Ok(revision) => json!({"ok": true, "revision": revision}),
                 Err(error) => refused(error),
             }

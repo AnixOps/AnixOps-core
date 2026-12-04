@@ -262,7 +262,7 @@ impl EmbeddedRuntime {
         let config = RuntimeConfig::from_json(bytes)?;
         // Mesh outbounds of this profile find their network in the mesh
         // engine, which the runtime commits them to once its tunnel runs.
-        #[cfg(all(feature = "mesh", feature = "wireguard"))]
+        #[cfg(feature = "mesh")]
         let replacing = previous_capture.is_some();
         #[cfg(feature = "mesh")]
         let mesh = mesh::MeshBinding::with_capture(previous_capture.unwrap_or_default());
@@ -293,7 +293,11 @@ impl EmbeddedRuntime {
         let stack = |dispatcher: Dispatcher| {
             let dispatcher = dispatcher.with_mesh_dns(mesh_dns());
             #[cfg(feature = "mesh")]
-            let dispatcher = dispatcher.with_mesh_route_capture(mesh.capture());
+            let dispatcher = if replacing || config.allow_mesh {
+                dispatcher.with_mesh_route_capture(mesh.capture())
+            } else {
+                dispatcher
+            };
             Engine::Stack(Arc::new(dispatcher))
         };
         let engine = match &routed {

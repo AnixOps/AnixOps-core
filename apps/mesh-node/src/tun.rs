@@ -147,6 +147,7 @@ pub struct Tun {
     file: AsyncFd<File>,
     name: String,
     index: libc::c_int,
+    exclusively_created: bool,
 }
 
 impl Tun {
@@ -159,6 +160,28 @@ impl Tun {
         address_v6: Option<(Ipv6Addr, u8)>,
         mtu: u16,
     ) -> io::Result<Self> {
+        Self::create_inner(name, address, address_v6, mtu, false)
+    }
+
+    /// Record positive creation ownership when available. For an existing
+    /// TUN preserve ordinary managed networking, but disqualify that
+    /// interface from legacy forwarding.
+    pub fn create_managed(
+        name: &str,
+        address: (Ipv4Addr, u8),
+        address_v6: Option<(Ipv6Addr, u8)>,
+        mtu: u16,
+    ) -> io::Result<Self> {
+        Self::create_inner(name, address, address_v6, mtu, true)
+    }
+
+    fn create_inner(
+        name: &str,
+        address: (Ipv4Addr, u8),
+        address_v6: Option<(Ipv6Addr, u8)>,
+        mtu: u16,
+        try_exclusive: bool,
+    ) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -167,8 +190,24 @@ impl Tun {
         let device = OwnedFd::from(file);
         let mut request = IfReq::new(name)?;
         let flags = libc::IFF_TUN | libc::IFF_NO_PI;
-        request.set_short(libc::c_short::try_from(flags).unwrap_or(0));
-        ioctl(&device, libc::TUNSETIFF as libc::c_ulong, &mut request)?;
+        let open = |request: &mut IfReq, flags: libc::c_int| {
+            request.set_short(flags as libc::c_short);
+            ioctl(&device, libc::TUNSETIFF as libc::c_ulong, request)
+        };
+        let exclusively_created = if try_exclusive {
+            match open(&mut request, flags | libc::IFF_TUN_EXCL) {
+                Ok(()) => true,
+                Err(error) if matches!(error.raw_os_error(), Some(libc::EBUSY | libc::EEXIST)) => {
+                    request = IfReq::new(name)?;
+                    open(&mut request, flags)?;
+                    false
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            open(&mut request, flags)?;
+            false
+        };
         let name = request.name();
 
         let control = socket(libc::AF_INET)?;
@@ -209,12 +248,25 @@ impl Tun {
         // whole lifetime, so the raw fd is neither closed nor replaced while
         // the `AsyncFd` is registered with the reactor.
         let file = unsafe { AsyncFd::register(File::from(device))? };
-        Ok(Self { file, name, index })
+        Ok(Self {
+            file,
+            name,
+            index,
+            exclusively_created,
+        })
     }
 
     /// The name the kernel gave the interface.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The index of a TUN created by this process for a managed network.
+    pub fn forwarding_ifindex(&self) -> Option<std::num::NonZeroU32> {
+        if !self.exclusively_created {
+            return None;
+        }
+        std::num::NonZeroU32::new(u32::try_from(self.index).ok()?)
     }
 
     /// Routes `network`/`prefix` into this interface. The kernel removes

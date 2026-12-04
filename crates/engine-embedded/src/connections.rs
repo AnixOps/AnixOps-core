@@ -26,6 +26,7 @@
 //! afterwards; none of this is written to exports, status, logs or errors.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -671,10 +672,34 @@ fn closed_from_list() -> io::Error {
     )
 }
 
+/// The original destination of an ordinary connection. A managed publication
+/// can invalidate it after the socket opened or while an I/O operation waits.
+#[derive(Clone)]
+struct OrdinaryRouteGuard {
+    #[cfg(feature = "mesh")]
+    capture: Option<(crate::mesh::TunnelRouteCapture, IpAddr)>,
+}
+
+impl OrdinaryRouteGuard {
+    fn poll<T>(&self, operation: impl FnOnce() -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        #[cfg(feature = "mesh")]
+        if let Some((capture, address)) = &self.capture {
+            return capture.poll_ordinary(*address, operation);
+        }
+        operation()
+    }
+
+    async fn run<T>(&self, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        tokio::pin!(operation);
+        poll_fn(|cx| self.poll(|| operation.as_mut().poll(cx))).await
+    }
+}
+
 /// A connected stream counted into its connection.
 struct TrackedStream {
     inner: BoxStream,
     guard: Arc<ConnectionGuard>,
+    ordinary: OrdinaryRouteGuard,
 }
 
 impl AsyncRead for TrackedStream {
@@ -690,7 +715,9 @@ impl AsyncRead for TrackedStream {
             return Poll::Ready(Err(closed_from_list()));
         }
         let before = buf.filled().len();
-        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        let result = this
+            .ordinary
+            .poll(|| Pin::new(&mut this.inner).poll_read(cx, buf));
         let read = buf.filled().len() - before;
         if read > 0 {
             this.guard.count_download(read);
@@ -712,7 +739,9 @@ impl AsyncWrite for TrackedStream {
         if entry.is_aborted() {
             return Poll::Ready(Err(closed_from_list()));
         }
-        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        let result = this
+            .ordinary
+            .poll(|| Pin::new(&mut this.inner).poll_write(cx, buf));
         if let Poll::Ready(Ok(written)) = &result {
             this.guard.count_upload(*written);
             this.guard.capture(Direction::Up, &buf[..*written]);
@@ -721,17 +750,22 @@ impl AsyncWrite for TrackedStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        this.ordinary
+            .poll(|| Pin::new(&mut this.inner).poll_flush(cx))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        this.ordinary
+            .poll(|| Pin::new(&mut this.inner).poll_shutdown(cx))
     }
 }
 
 struct TrackedSend {
     inner: Box<dyn DatagramSend>,
     guard: Arc<ConnectionGuard>,
+    ordinary: OrdinaryRouteGuard,
 }
 
 impl DatagramSend for TrackedSend {
@@ -740,7 +774,7 @@ impl DatagramSend for TrackedSend {
             if self.guard.entry.is_aborted() {
                 return Err(closed_from_list());
             }
-            self.inner.send(payload).await?;
+            self.ordinary.run(self.inner.send(payload)).await?;
             self.guard.count_upload(payload.len());
             self.guard.capture(Direction::Up, payload);
             Ok(())
@@ -751,6 +785,7 @@ impl DatagramSend for TrackedSend {
 struct TrackedRecv {
     inner: Box<dyn DatagramRecv>,
     guard: Arc<ConnectionGuard>,
+    ordinary: OrdinaryRouteGuard,
 }
 
 impl DatagramRecv for TrackedRecv {
@@ -758,7 +793,7 @@ impl DatagramRecv for TrackedRecv {
         Box::pin(async move {
             let guard = self.guard.clone();
             let datagram = tokio::select! {
-                datagram = self.inner.recv() => datagram?,
+                datagram = self.ordinary.run(self.inner.recv()) => datagram?,
                 _ = guard.entry.aborted() => return Err(closed_from_list()),
             };
             guard.count_download(datagram.len());
@@ -1266,6 +1301,29 @@ impl Dispatcher {
         }
     }
 
+    pub(crate) fn capture_has(&self, address: IpAddr) -> bool {
+        #[cfg(feature = "mesh")]
+        let captured = self
+            .mesh_route_capture
+            .as_ref()
+            .is_some_and(|capture| capture.protects(address));
+        #[cfg(not(feature = "mesh"))]
+        let captured = {
+            let _ = address;
+            false
+        };
+        captured
+    }
+
+    fn ordinary_route_guard(&self, original: Option<IpAddr>) -> OrdinaryRouteGuard {
+        #[cfg(not(feature = "mesh"))]
+        let _ = original;
+        OrdinaryRouteGuard {
+            #[cfg(feature = "mesh")]
+            capture: self.mesh_route_capture.clone().zip(original),
+        }
+    }
+
     pub(crate) fn managed_mesh_flow(&self, target: &TargetAddr) -> Option<ManagedMeshFlow> {
         let route = self
             .routed
@@ -1511,10 +1569,28 @@ impl Dispatcher {
         http: Option<&HttpRequestHead>,
         managed_mesh: Option<ManagedMeshFlow>,
     ) -> io::Result<BoxStream> {
+        self.connect_selected(target, host, origin, http, managed_mesh, None)
+            .await
+    }
+
+    async fn connect_selected(
+        &self,
+        target: &TargetAddr,
+        host: Option<&str>,
+        origin: FlowOrigin<'_>,
+        http: Option<&HttpRequestHead>,
+        managed_mesh: Option<ManagedMeshFlow>,
+        intercepted_destination: Option<IpAddr>,
+    ) -> io::Result<BoxStream> {
         // One mode for the whole flow: a `set_mode` meanwhile cannot route
         // it in one mode and resolve its name in another.
         let mode = self.mode();
         let managed_mesh = managed_mesh.or_else(|| self.managed_mesh_flow(target));
+        let original = intercepted_destination.or(match (target, managed_mesh.is_none()) {
+            (TargetAddr::Ip(address), true) => Some(address.ip()),
+            _ => None,
+        });
+        let ordinary = self.ordinary_route_guard(original);
         let unfaked = if managed_mesh.is_none() {
             self.unfake(target, host)?
         } else {
@@ -1596,10 +1672,14 @@ impl Dispatcher {
             resolved.or_else(|| proxied_name(target, host, &*outbound))
         };
         let dial = named.as_ref().unwrap_or(target);
-        let connected = match lan_peer {
-            Some(peer) => self.connect_lan_peer(peer, &*outbound, dial, &guard).await,
-            None => outbound.connect(dial).await,
-        };
+        let connected = ordinary
+            .run(async {
+                match lan_peer {
+                    Some(peer) => self.connect_lan_peer(peer, &*outbound, dial, &guard).await,
+                    None => outbound.connect(dial).await,
+                }
+            })
+            .await;
         let stream = match connected {
             Ok(stream) => stream,
             Err(error) => {
@@ -1611,6 +1691,7 @@ impl Dispatcher {
         Ok(Box::new(TrackedStream {
             inner: stream,
             guard,
+            ordinary,
         }))
     }
 
@@ -1717,6 +1798,11 @@ impl Dispatcher {
         // One mode for the whole flow, as for TCP.
         let mode = self.mode();
         let managed_mesh = self.managed_mesh_flow(target);
+        let original = match (target, managed_mesh.is_none()) {
+            (TargetAddr::Ip(address), true) => Some(address.ip()),
+            _ => None,
+        };
+        let ordinary = self.ordinary_route_guard(original);
         let unfaked = if managed_mesh.is_none() {
             self.unfake(target, host)?
         } else {
@@ -1779,18 +1865,20 @@ impl Dispatcher {
         if let Some(TargetAddr::Ip(address)) = &resolved {
             self.note_remote(&guard, address.ip());
         }
-        let flow = outbound
-            .open_udp(resolved.as_ref().unwrap_or(target))
+        let flow = ordinary
+            .run(outbound.open_udp(resolved.as_ref().unwrap_or(target)))
             .await?;
         guard.connected();
         Ok(UdpFlow::new(
             Box::new(TrackedSend {
                 inner: flow.send,
                 guard: guard.clone(),
+                ordinary: ordinary.clone(),
             }),
             Box::new(TrackedRecv {
                 inner: flow.recv,
                 guard,
+                ordinary,
             }),
         ))
     }
@@ -1828,6 +1916,22 @@ impl Dispatcher {
                 ..FlowOrigin::default()
             },
             requested: None,
+            intercepted_destination: None,
+        }
+    }
+
+    /// The intercepted app's original tunnel destination still owns the
+    /// ordinary egress fence, including upstreams opened by hostname.
+    pub(crate) fn with_tunnel_request<'a>(
+        &'a self,
+        host: &'a str,
+        http: Option<&'a HttpRequestHead>,
+        source: FlowSource,
+        original: IpAddr,
+    ) -> HostedDispatcher<'a> {
+        HostedDispatcher {
+            intercepted_destination: Some(original),
+            ..self.with_origin_request(host, http, source)
         }
     }
 
@@ -1851,6 +1955,7 @@ impl Dispatcher {
             http,
             origin,
             requested: Some(requested),
+            intercepted_destination: None,
         }
     }
 }
@@ -1913,6 +2018,7 @@ pub struct HostedDispatcher<'a> {
     /// What a proxy listener's client asked for, which replaces the target
     /// the interceptor passes in.
     requested: Option<&'a TargetAddr>,
+    intercepted_destination: Option<IpAddr>,
 }
 
 impl HostedDispatcher<'_> {
@@ -1944,10 +2050,14 @@ impl TcpOutbound for HostedDispatcher<'_> {
 
     fn connect<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
         let (target, host) = self.flow(target);
-        Box::pin(
-            self.dispatcher
-                .connect_origin_flow(target, host, self.origin, self.http),
-        )
+        Box::pin(self.dispatcher.connect_selected(
+            target,
+            host,
+            self.origin,
+            self.http,
+            None,
+            self.intercepted_destination,
+        ))
     }
 
     fn open_udp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<UdpFlow>> {

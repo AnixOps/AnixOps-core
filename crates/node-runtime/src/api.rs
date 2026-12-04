@@ -592,7 +592,7 @@ async fn route(node: &Node, endpoint: Endpoint, query: &str, body: &[u8]) -> Res
         },
         Endpoint::GetMesh => node.mesh_state().map(|status| Response::ok(json!(status))),
         Endpoint::PutMesh => node
-            .apply_mesh(body)
+            .apply_mesh_from_management(body)
             .await
             .map(|status| Response::ok(json!(status))),
         Endpoint::PutMeshSubnetRoute => node

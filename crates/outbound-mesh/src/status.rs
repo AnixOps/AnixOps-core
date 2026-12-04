@@ -21,6 +21,7 @@ use crate::backbone::engine::{RouteEvent, Status as BackboneEngineStatus};
 use crate::backbone::BackboneId;
 use crate::config::MeshSettings;
 use crate::dns::{NameStatus, RefusedName};
+use crate::legacy_forwarding::wire::DecodedPair;
 use crate::net::IpNet;
 
 /// Most networks one `PUT /v1/mesh` may carry. A border node joins one
@@ -534,6 +535,27 @@ pub trait MeshControl: Send + Sync {
         networks: Vec<ManagedNetwork>,
         backbone: Option<ManagedBackbone>,
     ) -> BoxFuture<'_, Result<ManagedStatus, ApplyError>>;
+
+    /// Applies a full plan from the authenticated management API under the
+    /// same serialization as the networks and backbone. An empty plan
+    /// revokes existing grants, including before shutdown or replacing their
+    /// interfaces. Unsupported backends refuse a nonempty plan before
+    /// changing anything.
+    fn apply_with_legacy_forwarding(
+        &self,
+        networks: Vec<ManagedNetwork>,
+        backbone: Option<ManagedBackbone>,
+        pairs: Vec<DecodedPair>,
+    ) -> BoxFuture<'_, Result<ManagedStatus, ApplyError>> {
+        if pairs.is_empty() {
+            return self.apply(networks, backbone);
+        }
+        Box::pin(async {
+            Err(ApplyError::Invalid(
+                "legacy_forwarding_disabled: forwarding is unavailable on this build".into(),
+            ))
+        })
+    }
 
     /// Hands over the top-level `region` object of the last `PUT`
     /// (appendix D.9.1; `None` when it had none or `null`), after

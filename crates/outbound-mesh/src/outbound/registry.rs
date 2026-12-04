@@ -177,6 +177,8 @@ pub enum RegistryError {
     ManagedOwnerConflict,
     ManagedRevisionConflict,
     InvalidManagedInventory,
+    ManagedUnroutedTunnel,
+    ManagedRouteHistoryFull,
     NativeKeysRequired,
 }
 
@@ -214,6 +216,13 @@ impl RegistryError {
                 "invalid_argument",
                 "managed inventory requires network.native_keys",
             ),
+            Self::ManagedUnroutedTunnel => (
+                "unsupported",
+                "managed routes require a running routed mesh tunnel",
+            ),
+            Self::ManagedRouteHistoryFull => {
+                ("resource_exhausted", "managed tunnel route history is full")
+            }
             Self::TooManyOverrides => (
                 "invalid_argument",
                 "the network already has 256 subnet route overrides",
@@ -503,7 +512,16 @@ impl Registry {
 
     /// Replaces exactly the managed owner's inventory, after validating the
     /// entire request and all conflicts with the current registry.
+    #[cfg(test)]
     pub(super) fn apply_managed(&self, apply: ManagedApply) -> Result<u64, RegistryError> {
+        self.apply_managed_capturing(apply, |_| Ok(()))
+    }
+
+    pub(super) fn apply_managed_capturing(
+        &self,
+        apply: ManagedApply,
+        capture: impl FnOnce(&[IpNet]) -> Result<(), RegistryError>,
+    ) -> Result<u64, RegistryError> {
         apply.validate()?;
         let _write = self.publication.write();
         let mut inner = self.lock();
@@ -594,6 +612,12 @@ impl Registry {
             .filter(|(name, row)| row.managed_id.is_some() && !wanted.contains(*name))
             .map(|(name, _)| name.clone())
             .collect();
+        let ranges: Vec<_> = apply
+            .networks
+            .iter()
+            .flat_map(|(_, settings)| settings.virtual_subnets())
+            .collect();
+        capture(&ranges)?;
         for (id, settings) in apply.networks {
             self.put(&mut inner, settings, false, Some(id));
         }

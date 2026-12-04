@@ -184,10 +184,11 @@ impl Drop for LinuxRouter {
 /// ([`mesh_bridge::cleanup_all`]), and a host without `nft` is clean.
 /// Returns how many tables went and whether the mark was there.
 pub(crate) fn clean_host(host: &dyn Host, dir: &HostDir) -> io::Result<(usize, bool)> {
+    let recovered = usize::from(mesh_bridge::legacy_apply::recover(host, dir)?);
     if dir.has_mark() {
-        mesh_bridge::mark::cleanup(host, dir).map(|count| (count, true))
+        mesh_bridge::mark::cleanup(host, dir).map(|count| (count + recovered, true))
     } else {
-        mesh_bridge::cleanup_all(host).map(|count| (count, false))
+        mesh_bridge::cleanup_all(host).map(|count| (count + recovered, false))
     }
 }
 

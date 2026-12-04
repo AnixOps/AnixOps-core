@@ -540,6 +540,74 @@ mod linux {
             Ok(file)
         }
 
+        /// Atomically replaces a state file in the checked directory.
+        /// The caller holds the host lock and serializes writes to this name.
+        /// The `.next` sibling is reserved for an interrupted replacement.
+        pub fn replace_state_file(&self, name: &str, contents: &[u8]) -> io::Result<()> {
+            use std::io::Write as _;
+
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return Err(invalid("invalid host state filename".to_owned()));
+            }
+            let dir = self.dir(true)?;
+            let owner = dir_owner(&dir)?;
+            let target = c_string(std::ffi::OsStr::new(name))?;
+            let pending_name = format!("{name}.next");
+            let pending = c_string(std::ffi::OsStr::new(&pending_name))?;
+            match self.remove_file(&pending_name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let flags =
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: dir and the checked relative filename outlive openat.
+            let raw = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    pending.as_ptr(),
+                    flags,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: openat returned a fresh, exclusively owned descriptor.
+            let mut file = unsafe { File::from_raw_fd(raw) };
+            let result = (|| {
+                vet(&file, &pending_name, euid(), owner, true)?;
+                file.write_all(contents)?;
+                file.sync_all()?;
+                // SAFETY: both names are relative to the same still-open directory.
+                let renamed = unsafe {
+                    libc::renameat(
+                        dir.as_raw_fd(),
+                        pending.as_ptr(),
+                        dir.as_raw_fd(),
+                        target.as_ptr(),
+                    )
+                };
+                if renamed != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: dir is a valid, readable directory descriptor.
+                if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = self.remove_file(&pending_name);
+            }
+            result
+        }
+
         /// Removes `name` from the host directory (`unlinkat`); a link is
         /// removed, not followed.
         pub fn remove_file(&self, name: &str) -> io::Result<()> {
@@ -674,6 +742,11 @@ impl HostDir {
         Self::unsupported()
     }
 
+    /// See the Linux version.
+    pub fn replace_state_file(&self, _name: &str, _contents: &[u8]) -> io::Result<()> {
+        Self::unsupported()
+    }
+
     fn new_mark_exists(&self) -> bool {
         false
     }
@@ -725,6 +798,26 @@ pub(crate) mod tests {
         dir.remove_file(MARK_NAME).unwrap();
         assert!(!dir.has_mark());
         std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn state_replacement_ignores_a_stale_partial_write() {
+        use std::os::unix::fs::symlink;
+
+        let path = private_dir("atomic-mark");
+        let dir = HostDir::at(&path);
+        let name = "migration-state";
+        dir.replace_state_file(name, b"previous").unwrap();
+        let target = path.join(name);
+        let other = path.join("other");
+        std::fs::write(&other, b"kept").unwrap();
+        symlink(&other, path.join("migration-state.next")).unwrap();
+        assert!(dir.replace_state_file("../bad", b"bad").is_err());
+        dir.replace_state_file(name, b"replacement").unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(other).unwrap(), b"kept");
+        assert!(!path.join("migration-state.next").exists());
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

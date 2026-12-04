@@ -20,7 +20,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::task::Poll;
 
 use engine_outbound::registry::OutboundRegistry;
 use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpOutbound, UdpFlow};
@@ -65,9 +66,42 @@ pub(crate) struct MeshBinding {
 /// Retained by a native tunnel across successive runtimes. Ordinary runtimes
 /// create a fresh capture so a definitively stopped tunnel leaves no policy.
 #[derive(Clone, Default)]
-pub(crate) struct TunnelRouteCapture(Arc<Mutex<CapturedMeshRoutes>>);
+pub(crate) struct TunnelRouteCapture(Arc<RwLock<CapturedMeshRoutes>>);
 
 impl TunnelRouteCapture {
+    fn read(&self) -> RwLockReadGuard<'_, CapturedMeshRoutes> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, CapturedMeshRoutes> {
+        self.0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn protects(&self, address: IpAddr) -> bool {
+        self.read().contains(address)
+    }
+
+    /// Fence the nonblocking I/O poll itself, not only the check before it.
+    /// No lock is held while waiting on an I/O future.
+    pub(crate) fn poll_ordinary<T>(
+        &self,
+        address: IpAddr,
+        operation: impl FnOnce() -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let captured = self.read();
+        if captured.contains(address) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "destination now requires managed mesh routing",
+            )));
+        }
+        operation()
+    }
+
     pub(crate) fn withdrawn_flow(
         &self,
         target: &TargetAddr,
@@ -75,7 +109,7 @@ impl TunnelRouteCapture {
         let TargetAddr::Ip(address) = target else {
             return None;
         };
-        lock(&self.0).contains(address.ip()).then(|| {
+        self.protects(address.ip()).then(|| {
             (
                 mesh_route_info("mesh-withdrawn".to_owned()),
                 Arc::new(WithdrawnMeshRoute) as Arc<dyn TcpOutbound>,
@@ -243,7 +277,7 @@ impl MeshBinding {
                 .and_then(|engine| engine.registry().route_for(address));
             match route {
                 Some((network, Some(node))) => Some(MeshRoute::Managed(network, Arc::new(node))),
-                _ if lock(&captured.0).contains(address) => Some(MeshRoute::Managed(
+                _ if captured.protects(address) => Some(MeshRoute::Managed(
                     "mesh-withdrawn".to_owned(),
                     Arc::new(WithdrawnMeshRoute),
                 )),
@@ -334,6 +368,13 @@ impl MeshBinding {
         let request = control::parse(request)?;
         // The engine is looked up once the arguments are checked: a
         // malformed `mesh_save_network` starts nothing.
+        // Capture must precede registry locks, including when ordinary
+        // outbounds consult the mesh while polling their underlying I/O.
+        let mut captured = matches!(
+            name.as_str(),
+            "mesh_status" | "mesh_apply_managed_generation"
+        )
+        .then(|| self.captured.write());
         let answer = control::answer_with_managed_routes(
             request,
             |starts| {
@@ -356,7 +397,9 @@ impl MeshBinding {
                 if !routes.is_empty() && !managed_routing {
                     return Err(control::ManagedRouteCaptureError::UnroutedTunnel);
                 }
-                lock(&self.captured.0)
+                captured
+                    .as_mut()
+                    .expect("route commands hold the capture writer")
                     .remember(routes)
                     .then_some(())
                     .ok_or(control::ManagedRouteCaptureError::HistoryFull)
@@ -648,7 +691,11 @@ mod tests {
         let next = EmbeddedRuntime::replacing(config, &early).unwrap();
         // The platform is allowed to read a final route publication while the
         // replacement is being built. Both handles use the same capture.
-        assert!(lock(&early.mesh.captured.0).remember(&[IpNet::parse("127.0.0.1/32").unwrap()]));
+        assert!(early
+            .mesh
+            .captured
+            .write()
+            .remember(&[IpNet::parse("127.0.0.1/32").unwrap()]));
         drop(early);
 
         let fresh = EmbeddedRuntime::from_json(config).unwrap();
@@ -671,6 +718,135 @@ mod tests {
                 assert_eq!(udp.err().unwrap().kind(), io::ErrorKind::NotConnected);
                 assert!(fresh.open_udp_flow(&destination, None).await.is_ok());
             });
+    }
+
+    #[tokio::test]
+    async fn publishing_a_prefix_fences_pending_ordinary_io_at_its_original_destination() {
+        use crate::connections::Dispatcher;
+        use engine_outbound::{DatagramRecv, DatagramSend};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+        use tokio::sync::mpsc;
+
+        struct OrdinaryOutbound {
+            peers: Mutex<Vec<DuplexStream>>,
+            sends: mpsc::Sender<Vec<u8>>,
+        }
+
+        struct SendDatagram(mpsc::Sender<Vec<u8>>);
+
+        impl DatagramSend for SendDatagram {
+            fn send<'a>(&'a mut self, payload: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+                Box::pin(async move {
+                    self.0
+                        .send(payload.to_vec())
+                        .await
+                        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                })
+            }
+        }
+
+        struct NoReply;
+
+        impl DatagramRecv for NoReply {
+            fn recv(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        impl TcpOutbound for OrdinaryOutbound {
+            fn protocol(&self) -> &'static str {
+                "test-ordinary"
+            }
+
+            fn connect<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<BoxStream>> {
+                Box::pin(async {
+                    let (flow, peer) = tokio::io::duplex(1);
+                    lock(&self.peers).push(peer);
+                    Ok(Box::new(flow) as BoxStream)
+                })
+            }
+
+            fn open_udp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<UdpFlow>> {
+                Box::pin(async {
+                    Ok(UdpFlow::new(
+                        Box::new(SendDatagram(self.sends.clone())),
+                        Box::new(NoReply),
+                    ))
+                })
+            }
+        }
+
+        let (sends, mut datagrams) = mpsc::channel(1);
+        let outbound = Arc::new(OrdinaryOutbound {
+            peers: Mutex::default(),
+            sends,
+        });
+        let capture = TunnelRouteCapture::default();
+        let dispatcher =
+            Dispatcher::single(outbound.clone()).with_mesh_route_capture(capture.clone());
+        let managed = "10.82.0.3:443".parse::<std::net::SocketAddr>().unwrap();
+        let target = TargetAddr::Ip(managed);
+        let unrelated = TargetAddr::Ip("10.85.0.3:443".parse().unwrap());
+        let hosted = dispatcher.with_tunnel_request(
+            "test.invalid",
+            None,
+            crate::routing::FlowSource::default(),
+            managed.ip(),
+        );
+        let mut tcp = dispatcher.connect_flow(&target, None).await.unwrap();
+        let mut intercepted = hosted
+            .connect(&TargetAddr::Domain("intercepted.invalid".into(), 443))
+            .await
+            .unwrap();
+        let mut other_tcp = dispatcher.connect_flow(&unrelated, None).await.unwrap();
+        let mut peers = std::mem::take(&mut *lock(&outbound.peers));
+        let mut other_peer = peers.pop().unwrap();
+        let mut intercept_peer = peers.pop().unwrap();
+        let mut peer = peers.pop().unwrap();
+
+        tcp.write_all(b"a").await.unwrap();
+        intercepted.write_all(b"b").await.unwrap();
+        let mut udp = dispatcher.open_udp_flow(&target, None).await.unwrap();
+        let mut other_udp = dispatcher.open_udp_flow(&unrelated, None).await.unwrap();
+        udp.send.send(b"first").await.unwrap();
+
+        let mut tcp_waiting = Box::pin(tcp.write_all(b"X"));
+        let mut mitm_waiting = Box::pin(intercepted.write_all(b"Y"));
+        let mut udp_waiting = udp.send.send(b"must not escape");
+        assert!(futures::poll!(&mut tcp_waiting).is_pending());
+        assert!(futures::poll!(&mut mitm_waiting).is_pending());
+        assert!(futures::poll!(&mut udp_waiting).is_pending());
+
+        assert!(capture
+            .write()
+            .remember(&[IpNet::parse("10.82.0.0/24").unwrap()]));
+        assert_eq!(peer.read_u8().await.unwrap(), b'a');
+        assert_eq!(intercept_peer.read_u8().await.unwrap(), b'b');
+        assert_eq!(datagrams.recv().await.unwrap().as_slice(), b"first");
+        for error in [
+            tcp_waiting.await.unwrap_err(),
+            mitm_waiting.await.unwrap_err(),
+            udp_waiting.await.unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        }
+        assert!(datagrams.try_recv().is_err());
+        drop(tcp);
+        drop(intercepted);
+        let mut remainder = Vec::new();
+        peer.read_to_end(&mut remainder).await.unwrap();
+        intercept_peer.read_to_end(&mut remainder).await.unwrap();
+        assert!(remainder.is_empty());
+        other_tcp.write_all(b"o").await.unwrap();
+        assert_eq!(other_peer.read_u8().await.unwrap(), b'o');
+        other_udp.send.send(b"unrelated").await.unwrap();
+        assert_eq!(datagrams.recv().await.unwrap().as_slice(), b"unrelated");
     }
 
     #[test]
@@ -876,12 +1052,15 @@ mod tests {
         // The registry test verifies that published advertisements, as
         // well as virtual subnets, are included in this capture set.
         let advertised = IpNet::parse("172.16.80.0/24").unwrap();
-        assert!(lock(&first.captured.0).remember(&[advertised]));
+        assert!(first.captured.write().remember(&[advertised]));
         assert_eq!(
             apply("retire", json!([]), true),
             json!({"ok": true, "revision": 2})
         );
-        assert!(routed.mesh_flow(&inside_managed).is_none());
+        assert_eq!(
+            routed.mesh_flow(&inside_managed).unwrap().0.outbound,
+            "mesh-withdrawn"
+        );
         let still_captured = TargetAddr::Ip("172.16.80.5:443".parse().unwrap());
         let (blocked, outbound) = routed.mesh_flow(&still_captured).unwrap();
         assert_eq!(blocked.rule, crate::routing::MESH_RULE);

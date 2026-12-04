@@ -104,6 +104,10 @@ pub struct NodeConfig {
     /// once under the host lock.
     #[serde(default)]
     pub mesh_external_bridge: bool,
+    /// Enables the managed old-network migration endpoint on a Linux
+    /// bridge with a loopback management API. Off by default.
+    #[serde(default)]
+    pub mesh_legacy_forwarding: bool,
     /// Turns on the inter-region backbone of managed networks (spec
     /// §17.3, `docs/protocols/intranet-mesh-appendix.md` B). Off by
     /// default: the node then does not list `mesh_backbone` and refuses a

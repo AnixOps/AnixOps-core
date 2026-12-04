@@ -48,7 +48,7 @@ outbound-vless = { path = "../outbound-vless", optional = true }
 # `regexp:` matchers of egress routes.
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 # Delivered ClientHello fingerprint bundles (`PUT /v1/tls-fingerprints`).
 tls-mimic = { path = "../tls-mimic" }
 # Dual-stack UDP egress (clears IPV6_V6ONLY).

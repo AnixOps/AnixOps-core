@@ -15,6 +15,8 @@ use outbound_mesh::IpNet;
 
 use super::{is_own_interface, select_foreign, Foreign, HostLink, HostRoute, Lookup, RouteKind};
 
+pub(super) mod legacy_fib;
+
 /// Link type of a device without a link layer (TUN).
 const ARPHRD_NONE: u16 = 0xfffe;
 const IFF_POINTOPOINT: u32 = 0x10;

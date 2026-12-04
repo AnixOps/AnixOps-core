@@ -23,7 +23,7 @@
 //! straight to its peer, on a UDP socket that moves to a new one when the
 //! network changes (see the `wireguard` module).
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -1125,7 +1125,8 @@ impl UdpFlows {
         settings: &TunnelSettings,
     ) {
         let key = (src, dst);
-        let payload = if let Some(flow) = self.map.get(&key) {
+        let guarded = dispatcher.capture_has(dst.ip());
+        let payload = if let Some(flow) = self.cached(key, guarded) {
             match flow.try_send(payload) {
                 Ok(()) => return,
                 Err(TrySendError::Full(_)) => {
@@ -1145,7 +1146,9 @@ impl UdpFlows {
             bump(&stats.udp_dropped);
             return;
         }
-        let (flow, packets) = flow_queue();
+        // Classify the cache entry before the task starts. A capture that begins
+        // while the task opens can at worst force one conservative reopen.
+        let (flow, packets) = flow_queue(guarded);
         let _ = flow.try_send(payload);
         self.map.insert(key, flow);
         tokio::spawn(run_udp_flow(
@@ -1163,6 +1166,19 @@ impl UdpFlows {
 }
 
 impl UdpFlows {
+    fn cached(&mut self, key: FlowKey, guarded: bool) -> Option<&FlowSender> {
+        match self.map.entry(key) {
+            Entry::Occupied(entry) if guarded && !entry.get().guarded => {
+                // The old outbound must not drain its queue after capture starts.
+                // The outbound guard handles packets already dequeued by the relay.
+                entry.remove().discard();
+                None
+            }
+            Entry::Occupied(entry) => Some(entry.into_mut()),
+            Entry::Vacant(_) => None,
+        }
+    }
+
     /// Frees room in the full table for a new flow from `src`, in one pass:
     /// flows that ended go; then up to a batch of those idle longest, idle
     /// for at least `udp_evict_idle`; when none is idle, the least active
@@ -1268,13 +1284,19 @@ struct FlowQueueState {
     closed: bool,
 }
 
-fn flow_queue() -> (FlowSender, FlowReceiver) {
+fn flow_queue(guarded: bool) -> (FlowSender, FlowReceiver) {
     let queue = Arc::new(FlowQueue {
         state: std::sync::Mutex::default(),
         activity: LastActive::new(),
         ready: tokio::sync::Notify::new(),
     });
-    (FlowSender(queue.clone()), FlowReceiver(queue))
+    (
+        FlowSender {
+            queue: queue.clone(),
+            guarded,
+        },
+        FlowReceiver(queue),
+    )
 }
 
 impl FlowQueue {
@@ -1291,11 +1313,23 @@ impl FlowQueue {
 }
 
 /// The tunnel's end: queues datagrams for the flow's task.
-struct FlowSender(Arc<FlowQueue>);
+struct FlowSender {
+    queue: Arc<FlowQueue>,
+    /// The original destination was captured before the relay was spawned.
+    guarded: bool,
+}
 
 impl FlowSender {
+    fn discard(&self) {
+        let mut state = self.queue.state();
+        state.closed = true;
+        state.packets.clear();
+        drop(state);
+        self.queue.ready.notify_one();
+    }
+
     fn try_send(&self, packet: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
-        let mut state = self.0.state();
+        let mut state = self.queue.state();
         if state.closed {
             return Err(TrySendError::Closed(packet));
         }
@@ -1304,24 +1338,24 @@ impl FlowSender {
         }
         state.packets.push_back(packet);
         drop(state);
-        self.0.activity.touch();
-        self.0.ready.notify_one();
+        self.queue.activity.touch();
+        self.queue.ready.notify_one();
         Ok(())
     }
 
     fn is_closed(&self) -> bool {
-        self.0.state().closed
+        self.queue.state().closed
     }
 
     /// How long the flow has been without a datagram either way at `now`.
     fn idle(&self, now: tokio::time::Instant) -> Duration {
-        self.0.activity.idle(now)
+        self.queue.activity.idle(now)
     }
 }
 
 impl Drop for FlowSender {
     fn drop(&mut self) {
-        self.0.close();
+        self.queue.close();
     }
 }
 
@@ -1852,7 +1886,8 @@ async fn handle_tcp(
             reset.disarm();
             bump(&stats.mitm_flows);
             let http = sniff::http_request_head(&first);
-            let outbound = dispatcher.with_origin_request(&host, http.as_ref(), source);
+            let outbound =
+                dispatcher.with_tunnel_request(&host, http.as_ref(), source, target.ip());
             let flow = InterceptedFlow {
                 // Payload either way through the app's side keeps the flow
                 // from looking idle.
@@ -2103,11 +2138,17 @@ mod tests {
                 "test-managed-dns"
             }
 
-            fn connect<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<BoxStream>> {
                 Box::pin(async { Err(io::Error::other("managed test peer only carries UDP")) })
             }
 
-            fn open_udp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<UdpFlow>> {
+            fn open_udp<'a>(
+                &'a self,
+                target: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<UdpFlow>> {
                 Box::pin(async move {
                     assert_eq!(target.to_string(), "10.0.0.53:53");
                     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
@@ -2186,6 +2227,34 @@ mod tests {
         expect(b"managed reply");
         assert_eq!(tunnel.stats().dns_queries, 2);
         tunnel.stop();
+    }
+
+    #[tokio::test]
+    async fn capturing_a_destination_discards_only_its_preexisting_udp_queue() {
+        let mut flows = UdpFlows::default();
+        let source = "10.0.0.2:5000".parse().unwrap();
+        let destination = "10.0.0.53:8000".parse().unwrap();
+        let unrelated = "10.0.0.54:8000".parse().unwrap();
+        let key = (source, destination);
+        let other_key = (source, unrelated);
+        let (sender, mut old) = flow_queue(false);
+        sender.try_send(vec![1]).unwrap();
+        flows.map.insert(key, sender);
+        let (sender, mut other) = flow_queue(false);
+        sender.try_send(vec![2]).unwrap();
+        flows.map.insert(other_key, sender);
+
+        assert!(flows.cached(key, false).is_some());
+        assert!(flows.cached(key, true).is_none());
+        assert_eq!(old.recv().await, None);
+        assert!(flows.cached(other_key, false).is_some());
+        assert_eq!(other.recv().await, Some(vec![2]));
+
+        let (sender, mut replacement) = flow_queue(true);
+        sender.try_send(vec![3]).unwrap();
+        flows.map.insert(key, sender);
+        assert!(flows.cached(key, true).is_some());
+        assert_eq!(replacement.recv().await, Some(vec![3]));
     }
 
     #[tokio::test]
@@ -2317,7 +2386,7 @@ mod tests {
 
     /// Adds a flow as `forward` does; the flow lives while the receiver does.
     fn open(flows: &mut UdpFlows, src: SocketAddr, dst: SocketAddr) -> FlowReceiver {
-        let (sender, receiver) = flow_queue();
+        let (sender, receiver) = flow_queue(false);
         flows.map.insert((src, dst), sender);
         receiver
     }

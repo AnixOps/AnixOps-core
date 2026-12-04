@@ -26,6 +26,8 @@ cleanup() {
 }
 trap cleanup EXIT
 cleanup
+migration_state="$(mktemp -d)"
+trap 'cleanup; rm -f -- "${migration_state}/host.lock" "${migration_state}/legacy-forwarding-owners" "${migration_state}/legacy-forwarding-owners.next"; rmdir -- "${migration_state}"' EXIT
 
 pass() { echo "ok   - $1"; }
 fail() { echo "FAIL - $1"; failures=$((failures + 1)); }
@@ -67,6 +69,71 @@ expect_blocked member -I 10.150.0.2 100.100.0.5
 # Recheck #357 Y1: the capability probe loads inet NAT and leaves nothing.
 if ip netns exec bridge "${BIN}" probe; then pass "probe succeeds"; else fail "probe succeeds"; fi
 if [[ -z "$(ip netns exec bridge nft list tables)" ]]; then pass "probe leaves no table"; else fail "probe leaves no table"; fi
+
+# Exercise the migration renderer on real nftables. Without a route on the
+# destination back to the source, an echo reply also proves translation.
+left="$(ip -n bridge -j link show dev "${MESH_IF}" | jq -er '.[0].ifindex')"
+right="$(ip -n bridge -j link show dev ext0 | jq -er '.[0].ifindex')"
+ip netns exec bridge sysctl -qw net.ipv4.ip_forward=1
+foreign_icmp_id=4242
+foreign_nat() {
+  ip netns exec bridge conntrack -L -p icmp -s 10.150.0.2 -d 100.100.0.5 2>/dev/null |
+    grep -Eq "id=${foreign_icmp_id}([[:space:]]|$)"
+}
+ip netns exec bridge nft -f - <<'NFT'
+table ip foreign_nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr 10.150.0.2 ip daddr 100.100.0.5 masquerade
+  }
+}
+NFT
+ip netns exec extnet sysctl -qw net.ipv4.icmp_echo_ignore_all=1
+expect_blocked member -I 10.150.0.2 -e "${foreign_icmp_id}" 100.100.0.5
+if foreign_nat; then pass "unanswered foreign NAT connection installed"; else fail "foreign NAT fixture missing"; fi
+ip netns exec bridge nft delete table ip foreign_nat
+ip netns exec extnet sysctl -qw net.ipv4.icmp_echo_ignore_all=0
+ip netns exec bridge "${BIN}" migration-apply "${migration_state}" "${MESH_IF}" "${left}" ext0 "${right}"
+jq -e '.version == 1 and (.records | length == 1)' "${migration_state}/legacy-forwarding-owners" >/dev/null
+expect_blocked member -I 10.150.0.2 -e "${foreign_icmp_id}" 100.100.0.5
+expect_reach member -I 10.150.0.2 -e 4243 100.100.0.5
+ip netns exec bridge nft -f - <<'NFT'
+table ip foreign_nat {
+  chain postrouting {
+    type nat hook postrouting priority 90; policy accept;
+    ip saddr 10.150.0.2 ip daddr 100.100.0.5 icmp id 4244 masquerade
+  }
+}
+NFT
+expect_blocked member -I 10.150.0.2 -e 4244 100.100.0.5
+ip netns exec bridge nft delete table ip foreign_nat
+expect_blocked member -I 10.150.0.3 100.100.0.5
+expect_blocked member -I 10.150.0.2 100.100.0.6
+expect_blocked member -I 10.150.0.2 100.100.0.1
+expect_reach member -I 10.150.0.2 10.150.0.1
+expect_reach extnet 100.100.0.1
+n="$(ip netns exec bridge "${BIN}" migration-owned)"
+if (( n == 1 )); then pass "only the migration NAT connection is owned"; else fail "expected one migration-owned connection, observed ${n}"; fi
+ip netns exec bridge "${BIN}" migration-revoke "${migration_state}" "${MESH_IF}" "${left}" ext0 "${right}"
+jq -e '.version == 1 and (.records | length == 0)' "${migration_state}/legacy-forwarding-owners" >/dev/null
+expect_blocked member -I 10.150.0.2 100.100.0.5
+n="$(ip netns exec bridge "${BIN}" migration-owned)"
+if (( n == 0 )); then pass "migration connections removed"; else fail "migration connections remain"; fi
+if foreign_nat; then pass "same-destination foreign NAT connection kept"; else fail "foreign NAT connection removed"; fi
+n="$(tracked 100.100.0.5 100.100.0.1)"
+if (( n > 0 )); then pass "unrelated connections survive migration revoke"; else fail "unrelated connections were removed"; fi
+ip netns exec bridge "${BIN}" migration-apply "${migration_state}" "${MESH_IF}" "${left}" ext0 "${right}"
+expect_reach member -I 10.150.0.2 -e 4245 100.100.0.5
+ip netns exec bridge "${BIN}" migration-recover "${migration_state}"
+if [[ -e "${migration_state}/legacy-forwarding-owners" ]]; then fail "recovery journal remains"; fi
+if ip netns exec bridge nft list table inet anixops_legacy_forwarding >/dev/null 2>&1; then
+  fail "migration table remains after recovery"
+fi
+n="$(ip netns exec bridge "${BIN}" migration-owned)"
+if (( n == 0 )); then pass "recovery removed migration connections"; else fail "recovery left migration connections"; fi
+if foreign_nat; then pass "same-destination foreign NAT connection survived recovery"; else fail "recovery removed foreign NAT connection"; fi
+ip netns exec bridge conntrack -D -p icmp -s 10.150.0.2 -d 100.100.0.5
+ip netns exec bridge sysctl -qw net.ipv4.ip_forward=0
 
 config='{"interface":"ext0","routes":["100.100.0.5"],"allow":["10.150.0.2/32"]}'
 out="$(ip netns exec bridge "${BIN}" apply "${MESH_IF}" "${config}" 10.150.0.0/16 10.150.0.1)"
