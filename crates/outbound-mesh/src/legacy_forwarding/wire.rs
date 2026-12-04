@@ -257,12 +257,10 @@ fn canonical_digest(pair: &Pair) -> [u8; 32] {
 
 fn hex_matches(received: &str, bytes: &[u8; 32]) -> bool {
     const HEX: &[u8] = b"0123456789abcdef";
-    received.len() == bytes.len() * 2
-        && received
-            .as_bytes()
-            .chunks_exact(2)
-            .zip(bytes)
-            .all(|(hex, &byte)| {
-                hex[0] == HEX[(byte >> 4) as usize] && hex[1] == HEX[(byte & 15) as usize]
-            })
+    let (digits, remainder) = received.as_bytes().as_chunks::<2>();
+    remainder.is_empty()
+        && digits.len() == bytes.len()
+        && digits.iter().zip(bytes).all(|(hex, &byte)| {
+            hex[0] == HEX[(byte >> 4) as usize] && hex[1] == HEX[(byte & 15) as usize]
+        })
 }
