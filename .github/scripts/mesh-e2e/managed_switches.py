@@ -95,6 +95,41 @@ def check(lab, machine, name, settings, expected, denied=None, *, host_lock_avai
         node.stop()
 
 
+def check_shared_bridge_host(lab, machine):
+    """The lock is shared by the host; bridge readiness belongs to one node."""
+    ordinary = lab.managed(machine, "shared-omitted")
+    opted_in = lab.managed(machine, "shared-explicit", {"mesh_external_bridge": True},
+                          port=ordinary.port + 1)
+
+    def check_status(node, *, ready):
+        reply = node.call("GET", "/v1/status")
+        if reply["status"] != 200 or node.process.poll() is not None:
+            raise LabError(f"{node.name}: management endpoint must be live")
+        features = reply["body"]["features"]
+        if "mesh" not in features or ("mesh_external_bridge" in features) != ready:
+            raise LabError(f"{node.name}: unexpected bridge readiness in {features}")
+        if node.mesh()["networks"]:
+            raise LabError(f"{node.name}: shared-host test configured no networks")
+
+    try:
+        ordinary.start()
+        check_status(ordinary, ready=False)
+        check_host_lock(machine, ordinary, available=True)
+        try:
+            opted_in.start()
+            check_status(opted_in, ready=True)
+            check_status(ordinary, ready=False)
+            check_host_lock(machine, opted_in, available=False)
+        finally:
+            opted_in.stop()
+        # The same ordinary process stays up after the other node exits.
+        check_status(ordinary, ready=False)
+        check_host_lock(machine, ordinary, available=True)
+        print("shared host: only the explicit node advertised bridge readiness and held the lock")
+    finally:
+        ordinary.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
@@ -112,6 +147,7 @@ def main():
         check(lab, machine, "all-off", dict.fromkeys(CAPABILITIES, False), (), host_lock_available=True)
         for key in CAPABILITIES:
             check(lab, machine, f"without-{key}", {**all_on, key: False}, CAPABILITIES.keys() - {key}, key)
+        check_shared_bridge_host(lab, machine)
         # Turning on a capability must not override real host availability.
         holder = machine.hold_host_lock()
         try:
