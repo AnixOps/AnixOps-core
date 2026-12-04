@@ -20,7 +20,7 @@ iwan = ["dep:outbound-iwan"]
 # Intranet mesh networks (`"type": "mesh"`), each on a private TCP/IP stack,
 # with the `mesh_*` control commands and `tunnel.routes` routing
 # (`docs/architecture/mesh-status.md`); feature set 7.
-mesh = ["dep:outbound-mesh"]
+mesh = ["dep:outbound-mesh", "node-import/control-device-codec"]
 # Desktop local proxy (SOCKS5/HTTP listener), URL delay tests and remote rule
 # set downloads (with optional Ed25519 signatures).
 local-proxy = ["dep:inbound-mixed", "dep:transport-tls"]

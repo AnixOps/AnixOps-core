@@ -12,6 +12,12 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::{import_text, set_anx_license, share_link, AnxLicense, ImportError};
 
+#[cfg(feature = "control-device-codec")]
+#[path = "control_device_ffi.rs"]
+mod control_device;
+#[cfg(feature = "control-device-codec")]
+pub use control_device::*;
+
 pub const NETWORKCORE_IMPORT_ABI_VERSION: u32 = 1;
 
 pub const NETWORKCORE_IMPORT_OK: i32 = 0;

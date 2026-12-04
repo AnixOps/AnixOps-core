@@ -6,7 +6,15 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 
+use crate::region::directory::RegionSection;
+
 mod configuration;
+mod report;
+
+pub use report::{
+    daemon_report_body, native_report_body, NativeDeviceReport, NativeDeviceReportFeature,
+    NativeDeviceReportNetwork,
+};
 
 /// Capability for the top-level region measurement section.
 pub const REGION_PROBE_FEATURE: &str = "mesh_region_probe";
@@ -129,6 +137,24 @@ impl fmt::Display for Rejection {
 }
 
 impl std::error::Error for Rejection {}
+
+/// The kernel's check of a `region` object, plus the device's own rule: a
+/// device never runs a probe responder (D.9.3 gives it to border nodes
+/// only), so a `responder` refuses the whole object.
+pub fn device_region_section(
+    value: &Value,
+    tags: &[&str],
+) -> Result<Option<RegionSection>, Rejection> {
+    let section = RegionSection::from_value(value, tags)
+        .map_err(|invalid| Rejection::new(invalid.field, invalid.rule))?;
+    if section.as_ref().is_some_and(|s| s.responder.is_some()) {
+        return Err(Rejection::new(
+            "region.responder",
+            "not accepted on a device",
+        ));
+    }
+    Ok(section)
+}
 
 /// A region code: 2-16 lowercase letters, digits or '-', starting with a
 /// letter and not ending with '-' (the same rule as the kernel tag).
