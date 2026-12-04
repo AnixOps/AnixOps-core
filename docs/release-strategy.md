@@ -147,6 +147,7 @@ PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节，而是新增 `changelo
 1. **冻结范围**：发布负责人在 `main` 上选定冻结提交并创建 `release/X.Y`，列出本版本收录的需求、已合并 PR 与审计结论。未完成审计或仍有未修复高危、中危问题的功能不进入候选版：要么先修复并复审，要么在发布说明中明确标为未启用，且默认配置下不可达。
 2. **准备 RC**：对 `release/X.Y` 提 PR，把 workspace 版本改为 `X.Y.Z-rc.N`、编译片段新增 CHANGELOG 小节（含“从上一个小版本升级”：配置、命令行、C ABI、管理接口的变化与示例），CI 全绿后合入。
 3. **验证同一提交**：确认待打标签的提交就是 `release/X.Y` 上 CI 成功的提交；可先以 `workflow_dispatch`（从 `release/X.Y`、输入同一版本号）跑一次发布验证。
+   对 `v0.4.0`、`v0.5.0` 和两者的 RC，**Release tag** 要求同一维护分支、提交、运行和运行尝试上，Linux、macOS、Windows 的 Rust `Test`、静态组网构建、对应版本的升级/回退及其证据上传全部成功。仅运行部分检查的 CI 不能提供这份证据；若稳定版只改版本和发布说明，可在维护分支手动派发完整 CI。
    从内核 0.4 起，同一提交的「Mesh end-to-end」工作流（[组网端到端实验床](mesh-e2e.md)）也必须为 `completed` 且 `success`；仍为「待启用」的场景，其功能须在发布说明中标为未启用。
    RC 前组网实验床必须全绿，且在 RC 提交上满足：
    - 本仓库「Mesh end-to-end」工作流（`.github/scripts/mesh-e2e/`，场景 P01–P04 等）为 `completed` 且 `success`。

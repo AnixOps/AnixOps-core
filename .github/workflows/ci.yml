@@ -196,7 +196,9 @@ jobs:
         run: bash .github/scripts/release-version-check.sh --self-test
 
       - name: Release source and tag guards
-        run: bash .github/scripts/test-release-source.sh
+        run: |
+          bash .github/scripts/test-release-source.sh
+          bash .github/scripts/test-release-exact-ci.sh
 
       - name: Artifact cleanup contract
         run: bash .github/scripts/test-artifact-cleanup.sh
