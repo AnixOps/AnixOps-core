@@ -3177,6 +3177,8 @@ fn plain_http_proxy_connect_method_establishes_tls_foundation_tunnel_via_socks_o
                     frame_tx
                         .send(request_frame)
                         .expect("captured outbound frame should be reported to the test");
+                    // Outbound proxies may need more than 100 ms to connect to the target.
+                    thread::sleep(Duration::from_millis(250));
                     outbound_stream
                         .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x04, 0x38])
                         .expect("outbound stream should send the SOCKS5 CONNECT response frame");
@@ -3187,6 +3189,8 @@ fn plain_http_proxy_connect_method_establishes_tls_foundation_tunnel_via_socks_o
                     payload_tx
                         .send(tunneled_payload.to_vec())
                         .expect("captured tunnel payload should be reported to the test");
+                    // Tunnel response bytes can likewise arrive after the handshake budget.
+                    thread::sleep(Duration::from_millis(250));
                     outbound_stream
                         .write_all(b"tls-server-hello")
                         .expect("outbound should send finite tunnel response bytes");
@@ -3235,9 +3239,14 @@ fn plain_http_proxy_connect_method_establishes_tls_foundation_tunnel_via_socks_o
         .shutdown(Shutdown::Write)
         .expect("test client should close the request write side");
     let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .expect("test client should read the HTTP TLS blocked response");
+    if let Err(error) = stream.read_to_end(&mut response) {
+        let report = accept_loop.shutdown();
+        panic!(
+            "test client could not read the CONNECT tunnel response: {error}; response: {:?}; runtime: {:?}",
+            String::from_utf8_lossy(&response),
+            report.diagnostics,
+        );
+    }
     wait_until_accept_count(&accept_loop, 1);
     wait_until_relayed_count(&accept_loop, 1);
     drop(stream);

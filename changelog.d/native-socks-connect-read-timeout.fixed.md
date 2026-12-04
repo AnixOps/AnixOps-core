@@ -1,0 +1,1 @@
+- 防止 SOCKS 上游应答稍慢时，原生 HTTP CONNECT 隧道提前断开。
