@@ -109,11 +109,11 @@ pub struct NodeConfig {
     #[serde(default)]
     pub mesh_legacy_forwarding: bool,
     /// Turns on the inter-region backbone of managed networks (spec
-    /// §17.3, `docs/protocols/intranet-mesh-appendix.md` B). Off by
-    /// default: the node then does not list `mesh_backbone` and refuses a
-    /// `PUT /v1/mesh` body that carries a `backbone` section
+    /// §17.3, `docs/protocols/intranet-mesh-appendix.md` B). Set to false
+    /// to stop listing `mesh_backbone` and refuse a `PUT /v1/mesh` body
+    /// that carries a `backbone` section
     /// (`backbone_disabled`), so it never becomes a border node.
-    #[serde(default)]
+    #[serde(default = "managed_mesh_capability_default")]
     pub mesh_backbone: bool,
     /// Turns on custom paths of managed networks (`routing.paths`, spec
     /// §17.2). Off by default: the node then does not list `mesh_paths`
@@ -123,18 +123,23 @@ pub struct NodeConfig {
     #[serde(default)]
     pub mesh_paths: bool,
     /// Turns on regions of managed networks (appendix D.9: the region
-    /// measurement and, on a border node, the probe responder). Off by
-    /// default: the node then does not list `mesh_region_probe`, refuses a
-    /// `PUT /v1/mesh` body that carries a top-level `region` object
-    /// (`regions_disabled`) and gives no `region_probe`.
-    #[serde(default)]
+    /// measurement and, on a border node, the probe responder). Set to
+    /// false to stop listing `mesh_region_probe` and
+    /// `mesh_region_request_state`, refuse a `PUT /v1/mesh` body that carries
+    /// `region` or `region_request` (`regions_disabled`), and give no
+    /// `region_probe`.
+    #[serde(default = "managed_mesh_capability_default")]
     pub mesh_regions: bool,
     /// Turns on host groups of managed networks (`host_groups`, spec
-    /// §15.7). Off by default: the node then does not list
-    /// `mesh_host_groups` and refuses a `PUT /v1/mesh` body whose networks
-    /// carry a non-empty `host_groups` (`host_groups_disabled`).
-    #[serde(default)]
+    /// §15.7). Set to false to stop listing `mesh_host_groups` and refuse
+    /// a `PUT /v1/mesh` body whose networks carry a non-empty `host_groups`
+    /// (`host_groups_disabled`).
+    #[serde(default = "managed_mesh_capability_default")]
     pub mesh_host_groups: bool,
+}
+
+fn managed_mesh_capability_default() -> bool {
+    true
 }
 
 /// Has no `Debug`: `token` is a credential.
@@ -375,31 +380,29 @@ mod tests {
     }
 
     #[test]
-    fn regions_are_off_unless_the_config_turns_them_on() {
-        let config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(!config.mesh_regions);
-        let config: NodeConfig =
-            serde_json::from_value(serde_json::json!({"mesh_regions": true})).unwrap();
-        assert!(config.mesh_regions);
-    }
-
-    /// Every operator switch of a later kernel version is off when the
-    /// config does not name it.
-    #[test]
-    fn every_mesh_switch_is_off_by_default() {
-        let config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(!config.mesh_external_bridge);
-        assert!(!config.mesh_backbone);
+    fn omitted_mesh_switches_default_to_capabilities_not_host_opt_ins() {
+        let config: NodeConfig = serde_json::from_str("{}").unwrap();
+        assert!(config.mesh_backbone);
         assert!(!config.mesh_paths);
-        assert!(!config.mesh_regions);
-        assert!(!config.mesh_host_groups);
+        assert!(config.mesh_regions);
+        assert!(config.mesh_host_groups);
+        assert!(!config.mesh_external_bridge);
+        assert!(!config.mesh_legacy_forwarding);
+        assert!(config.management.is_none());
     }
 
     #[test]
-    fn host_groups_are_off_unless_the_config_turns_them_on() {
-        let config: NodeConfig =
-            serde_json::from_value(serde_json::json!({"mesh_host_groups": true})).unwrap();
-        assert!(config.mesh_host_groups);
+    fn explicit_false_overrides_each_mesh_capability_independently() {
+        for key in ["mesh_backbone", "mesh_regions", "mesh_host_groups"] {
+            let config: NodeConfig =
+                serde_json::from_value(serde_json::json!({(key): false})).unwrap();
+            assert_eq!(config.mesh_backbone, key != "mesh_backbone");
+            assert_eq!(config.mesh_regions, key != "mesh_regions");
+            assert_eq!(config.mesh_host_groups, key != "mesh_host_groups");
+            assert!(!config.mesh_paths);
+            assert!(!config.mesh_external_bridge);
+            assert!(!config.mesh_legacy_forwarding);
+        }
     }
 
     #[test]
@@ -409,15 +412,6 @@ mod tests {
         let config: NodeConfig =
             serde_json::from_value(serde_json::json!({"mesh_paths": true})).unwrap();
         assert!(config.mesh_paths);
-    }
-
-    #[test]
-    fn the_mesh_backbone_is_off_unless_the_config_turns_it_on() {
-        let config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(!config.mesh_backbone);
-        let config: NodeConfig =
-            serde_json::from_value(serde_json::json!({"mesh_backbone": true})).unwrap();
-        assert!(config.mesh_backbone);
     }
 
     #[test]
