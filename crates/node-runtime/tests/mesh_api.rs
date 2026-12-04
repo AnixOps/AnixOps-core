@@ -177,10 +177,20 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> (u16, String, Value) {
+    call_with_token(api, method, path, body, TOKEN).await
+}
+
+async fn call_with_token(
+    api: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: &str,
+) -> (u16, String, Value) {
     let body = body.map(|body| body.to_string()).unwrap_or_default();
     let mut stream = TcpStream::connect(api).await.unwrap();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: node\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: node\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -218,6 +228,46 @@ fn features(status: &Value) -> Vec<String> {
         .iter()
         .map(|f| f.as_str().unwrap().to_owned())
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_forwarding_decode_never_enables_or_applies_a_nonempty_grant() {
+    let mesh = Arc::new(FakeMesh::default());
+    let api = start_api(Some(mesh.clone())).await;
+    let body: Value =
+        serde_json::from_str(include_str!("fixtures/r30-forwarding-v1.json")).unwrap();
+    let (_, _, status) = call(api, "GET", "/v1/status", None).await;
+    assert!(!features(&status).contains(&"mesh_legacy_forwarding_v1".to_owned()));
+    let (status, _, _) = call_with_token(api, "PUT", "/v1/mesh", None, "incorrect").await;
+    assert_eq!(status, 401);
+    assert!(mesh.applied.lock().unwrap().is_empty());
+
+    let mut base = body.clone();
+    base.as_object_mut().unwrap().remove("legacy_forwarding");
+    for clear in [
+        None,
+        Some(Value::Null),
+        Some(json!({"version":1,"pairs":[]})),
+    ] {
+        let mut clear_body = base.clone();
+        if let Some(clear) = clear {
+            clear_body["legacy_forwarding"] = clear;
+        }
+        let (status, _, response) = call(api, "PUT", "/v1/mesh", Some(clear_body)).await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["networks"].as_array().unwrap().len(), 2);
+        assert!(response.get("legacy_forwarding").is_none());
+    }
+    let (status, raw, error) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+    assert_eq!(status, 400);
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("legacy_forwarding_disabled"));
+    assert!(!raw.contains("fixture-only"));
+    let applied = mesh.applied.lock().unwrap();
+    assert_eq!(applied.len(), 3);
+    assert!(applied.iter().all(|networks| networks.len() == 2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
