@@ -61,13 +61,15 @@ const TYPE_OPT: u16 = 41;
 
 /// What a cached answer is for: the question, the servers that answer it
 /// (a target of [`crate::dns_policy::DnsPolicy`]) and whether they are
-/// reached through the proxy.
+/// reached through the proxy. The app's original resolver scopes the
+/// answer and the in-flight query to one managed-route protection context.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub name: String,
     pub qtype: u16,
     pub server: usize,
     pub proxied: bool,
+    pub resolver: Option<IpAddr>,
 }
 
 /// The result of [`DnsCache::lookup`].
@@ -578,7 +580,20 @@ mod tests {
             qtype: 1,
             server: 0,
             proxied: true,
+            resolver: None,
         }
+    }
+
+    #[test]
+    fn different_original_resolvers_do_not_share_capture_aware_exchanges() {
+        let mut cache = DnsCache::default();
+        let mut first = key("example.com");
+        first.resolver = Some("192.0.2.53".parse().unwrap());
+        let mut second = first.clone();
+        second.resolver = Some("192.0.2.54".parse().unwrap());
+        assert!(cache.begin(&first, None));
+        assert!(cache.begin(&second, None));
+        assert!(!cache.begin(&first, None));
     }
 
     #[test]

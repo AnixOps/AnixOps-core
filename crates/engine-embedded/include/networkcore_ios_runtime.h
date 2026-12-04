@@ -62,10 +62,14 @@ typedef void (*NetworkCorePacketBatchWriter)(void *context, const NetworkCorePac
 
 uint32_t networkcore_ios_abi_version(void);
 uint32_t networkcore_ios_schema_version(void);
-/* 7: mesh networks (`"type": "mesh"` outbounds, `mesh_*` and `capabilities` control commands). */
+/* 7: mesh control. 8: route capture handoff within an existing native tunnel. */
 uint32_t networkcore_ios_feature_set_version(void);
 
 int32_t networkcore_ios_runtime_init(const uint8_t *config, size_t config_len, NetworkCoreRuntime **out_handle);
+/* Same native tunnel only. The caller fences packet input and settings updates, owns both
+ * handles, and retains previous until the call returns. A new tunnel uses runtime_init. */
+int32_t networkcore_ios_runtime_init_replacing(const uint8_t *config, size_t config_len,
+                                                NetworkCoreRuntime *previous, NetworkCoreRuntime **out_handle);
 int32_t networkcore_ios_runtime_start_tunnel(NetworkCoreRuntime *handle, NetworkCorePacketWriter writer, void *context);
 int32_t networkcore_ios_runtime_input_packet(NetworkCoreRuntime *handle, const uint8_t *packet, size_t len);
 /* Batched packet I/O (feature set 4): the tunnel hands packets that are ready together to `writer`

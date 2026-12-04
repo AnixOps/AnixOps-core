@@ -80,6 +80,7 @@ XCFramework 只能由 GitHub Actions `macos-26` runner 从同一 commit 的受�
 | `networkcore_ios_abi_version` | Swift -> Rust | 返回当前 C ABI version |
 | `networkcore_ios_schema_version` | Swift -> Rust | 返回 runtime config schema version |
 | `networkcore_ios_runtime_init` | Swift -> Rust | 创建 opaque runtime handle |
+| `networkcore_ios_runtime_init_replacing` | Swift -> Rust | 在同一次原生隧道连接内创建后继句柄并保留受管路由保护 |
 | `networkcore_ios_runtime_start_tunnel` | Swift -> Rust | 在 Extension 进程内启动 runtime |
 | `networkcore_ios_runtime_stop_tunnel` | Swift -> Rust | 幂等停止并释放 runtime resources |
 | `networkcore_ios_runtime_collect_status` | Swift -> Rust | 返回去敏 status/diagnostic buffer |
@@ -191,6 +192,7 @@ FFI 只能使用明确 ownership 的 string/buffer 模型：
 - Swift 输入 buffer 由 Swift 拥有，Rust 只能在调用期间读取，不得保存 pointer。
 - Rust 输出 buffer 由 Rust 分配，Swift 必须调用 `networkcore_ios_runtime_free_buffer` 释放。
 - Opaque runtime handle 由 Rust 创建，Swift 必须调用 `networkcore_ios_runtime_free_handle` 释放。
+- 能力集 8 的替换接口接受同一原生隧道内的前一个句柄。提供程序在替换期间须隔离旧的数据包回调与系统设置更新，保留旧句柄直到创建完成，并分别释放两个句柄。后继句柄保留此前捕获的受管前缀，直到该次原生隧道结束。捕获的前缀只能由当前受管组网所有者处理，失去所有者时拒绝转发。新的原生隧道使用普通初始化接口。没有栈派发的包隧道模式需要新建原生隧道。
 - 字符串必须使用 UTF-8 bytes 加长度，不依赖 NUL terminator。
 - 空 buffer、null pointer、长度溢出、非 UTF-8、schema 不匹配必须返回结构化 error，不得 panic。
 

@@ -150,15 +150,32 @@ pub struct RoutedOutbound {
     scripts: Arc<RuleScripts>,
     /// The node of the mesh network that routes an address, if any
     /// ([`RoutedOutbound::set_mesh_routes`]).
-    mesh_routes: RwLock<Option<MeshRoutes>>,
+    mesh_routes: RwLock<Option<ResolvedMeshRoutes>>,
 }
 
 /// Gives the node id (a key of `routing.outbounds`) of the mesh network
 /// whose `tunnel.routes` hold an address (`mesh-status.md`).
 pub type MeshRoutes = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
 
+pub(crate) enum MeshRoute {
+    Profile(String),
+    #[cfg(feature = "mesh")]
+    Managed(String, Arc<dyn TcpOutbound>),
+}
+
+pub(crate) type ResolvedMeshRoutes = Arc<dyn Fn(IpAddr) -> Option<MeshRoute> + Send + Sync>;
+
 /// The `rule` of a flow that went to a mesh network ahead of the rules.
 pub const MESH_RULE: &str = "MESH";
+
+pub(crate) fn mesh_route_info(id: String) -> RouteInfo {
+    RouteInfo {
+        rule: MESH_RULE.to_string(),
+        chain: vec![id.clone()],
+        outbound: id,
+        reject: None,
+    }
+}
 
 /// Probing one member gives up after this long.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1737,6 +1754,12 @@ impl RoutedOutbound {
     /// (`mesh-status.md`, `tunnel.routes`): the user's rules cannot keep
     /// an intranet address off the mesh.
     pub fn set_mesh_routes(&self, routes: MeshRoutes) {
+        self.set_resolved_mesh_routes(Arc::new(move |address| {
+            routes(address).map(MeshRoute::Profile)
+        }));
+    }
+
+    pub(crate) fn set_resolved_mesh_routes(&self, routes: ResolvedMeshRoutes) {
         *self
             .mesh_routes
             .write()
@@ -1747,6 +1770,34 @@ impl RoutedOutbound {
     /// network routes and the profile has that network's node. A name is
     /// left to the rules: intranet names come with the mesh DNS.
     pub fn mesh_flow(&self, target: &TargetAddr) -> Option<(RouteInfo, Arc<dyn TcpOutbound>)> {
+        let route = self.resolved_mesh_route(target)?;
+        let (id, node) = match route {
+            MeshRoute::Profile(id) => {
+                let node = self.nodes.get(&id)?.clone();
+                (id, node)
+            }
+            #[cfg(feature = "mesh")]
+            MeshRoute::Managed(id, node) => (id, node),
+        };
+        Some((mesh_route_info(id), node))
+    }
+
+    /// Managed destinations must retain the original address through dispatch,
+    /// including routes withdrawn since the platform installed its snapshot.
+    pub(crate) fn managed_mesh_flow(
+        &self,
+        target: &TargetAddr,
+    ) -> Option<(RouteInfo, Arc<dyn TcpOutbound>)> {
+        #[cfg(feature = "mesh")]
+        if let Some(MeshRoute::Managed(id, node)) = self.resolved_mesh_route(target) {
+            return Some((mesh_route_info(id), node));
+        }
+        #[cfg(not(feature = "mesh"))]
+        let _ = target;
+        None
+    }
+
+    fn resolved_mesh_route(&self, target: &TargetAddr) -> Option<MeshRoute> {
         let TargetAddr::Ip(address) = target else {
             return None;
         };
@@ -1755,17 +1806,7 @@ impl RoutedOutbound {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()?;
-        let id = routes(address.ip())?;
-        let node = self.nodes.get(&id)?.clone();
-        Some((
-            RouteInfo {
-                rule: MESH_RULE.to_string(),
-                chain: vec![id.clone()],
-                outbound: id,
-                reject: None,
-            },
-            node,
-        ))
+        routes(address.ip())
     }
 
     /// Names devices by the address their connections come from, for

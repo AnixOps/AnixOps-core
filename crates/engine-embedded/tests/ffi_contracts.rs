@@ -37,7 +37,7 @@ extern "C" fn count_packets(context: *mut c_void, _packet: *const u8, _len: usiz
 fn versions_match_the_swift_handshake() {
     assert_eq!(networkcore_ios_abi_version(), 1);
     assert_eq!(networkcore_ios_schema_version(), 1);
-    assert_eq!(networkcore_ios_feature_set_version(), 7);
+    assert_eq!(networkcore_ios_feature_set_version(), 8);
 }
 
 #[test]
@@ -86,6 +86,143 @@ fn init_rejects_bad_input_with_stable_codes() {
 
     let (code, _) = init(r#"{"schema_version":1,"profile_id":"p","outbound":{"server":"x"}}"#);
     assert_eq!(code, NETWORKCORE_IOS_ERR_CONFIG_REJECTED);
+}
+
+#[test]
+fn replacing_runtime_borrows_a_live_predecessor_and_creates_a_new_handle() {
+    let replace = |previous, out| unsafe {
+        networkcore_ios_runtime_init_replacing(
+            DIRECT_CONFIG.as_ptr(),
+            DIRECT_CONFIG.len(),
+            previous,
+            out,
+        )
+    };
+    let mut next = ptr::null_mut();
+    assert_eq!(
+        replace(ptr::null_mut(), &mut next),
+        NETWORKCORE_IOS_ERR_INVALID_ARGUMENT
+    );
+    assert!(next.is_null());
+
+    let (code, previous) = init(DIRECT_CONFIG);
+    assert_eq!(code, NETWORKCORE_IOS_OK);
+    assert_eq!(replace(previous, &mut next), NETWORKCORE_IOS_OK);
+    assert!(!next.is_null());
+    assert_ne!(next, previous);
+    unsafe { networkcore_ios_runtime_free_handle(previous) };
+    assert!(status_json(next).is_object());
+    unsafe { networkcore_ios_runtime_free_handle(next) };
+}
+
+#[cfg(feature = "mesh")]
+#[test]
+fn a_managed_only_tunnel_can_start_empty_enroll_and_withdraw() {
+    use serde_json::json;
+
+    struct LiveHandle(*mut NetworkCoreRuntime);
+    impl Drop for LiveHandle {
+        fn drop(&mut self) {
+            unsafe { networkcore_ios_runtime_free_handle(self.0) };
+        }
+    }
+
+    // Routing requires an outbound at construction, but the final rule
+    // refuses ordinary traffic. No mesh networks come from the profile.
+    let (code, handle) = init(
+        r#"{"schema_version":1,"profile_id":"managed-only","allow_mesh":true,"routing":{"outbounds":{"bootstrap":{"type":"direct"}},"rules":["FINAL,REJECT"],"groups":[]}}"#,
+    );
+    assert_eq!(code, NETWORKCORE_IOS_OK);
+    let received = AtomicUsize::new(0);
+    let handle = LiveHandle(handle);
+    let query = |request: &str| {
+        let (code, answer) = control(handle.0, request);
+        assert_eq!(code, NETWORKCORE_IOS_OK);
+        answer.unwrap()
+    };
+    let generation = r#"{"cmd":"mesh_managed_generation"}"#;
+    assert_eq!(query(generation)["error"]["code"], "unsupported");
+
+    let context = (&received as *const AtomicUsize)
+        .cast_mut()
+        .cast::<c_void>();
+    assert_eq!(
+        unsafe { networkcore_ios_runtime_start_tunnel(handle.0, Some(count_packets), context) },
+        NETWORKCORE_IOS_OK
+    );
+    let snapshot = || query(r#"{"cmd":"mesh_status"}"#);
+    assert_eq!(snapshot()["tunnel"]["routes"], json!([]));
+    let read = query(generation);
+    let epoch = read["epoch"].as_str().unwrap();
+    assert_eq!(read["revision"], 0);
+    let apply = |revision, request, networks, retire| {
+        let command = json!({
+            "cmd": "mesh_apply_managed_generation",
+            "epoch": epoch,
+            "owner": "test-device-session",
+            "expected_revision": revision,
+            "request_id": request,
+            "networks": networks,
+            "retire": retire
+        });
+        query(&command.to_string())
+    };
+    let enrolled = json!([{
+        "id": "region-1",
+        "config": {
+            "config_version": 1,
+            "network": {"name": "office", "secret": "test-secret", "kind": "managed", "native_keys": []},
+            "node": {
+                "address": "10.88.0.2/24", "role": "access", "instance_id": "test-device",
+                "private_key": outbound_mesh::config::encode_key(&[9; 32])
+            },
+            "peers": [{"server":"127.0.0.1", "port":1}]
+        }
+    }]);
+    assert_eq!(
+        apply(0, "enroll", enrolled, false),
+        json!({"ok":true,"revision":1})
+    );
+    assert_eq!(snapshot()["tunnel"]["routes"], json!(["10.88.0.0/24"]));
+    assert_eq!(
+        apply(0, "stale", json!([]), true)["error"]["code"],
+        "managed_revision_conflict"
+    );
+    assert_eq!(snapshot()["tunnel"]["routes"], json!(["10.88.0.0/24"]));
+    assert_eq!(
+        apply(1, "withdraw", json!([]), true),
+        json!({"ok":true,"revision":2})
+    );
+    assert_eq!(snapshot()["tunnel"]["routes"], json!([]));
+    assert_eq!(
+        unsafe { networkcore_ios_runtime_stop_tunnel(handle.0) },
+        NETWORKCORE_IOS_OK
+    );
+}
+
+#[cfg(all(feature = "mesh", feature = "wireguard"))]
+#[test]
+fn a_packet_only_runtime_requires_a_fresh_native_tunnel() {
+    let (code, previous) = init(DIRECT_CONFIG);
+    assert_eq!(code, NETWORKCORE_IOS_OK);
+    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    let config = format!(
+        r#"{{"schema_version":1,"profile_id":"p","outbound":{{"type":"wireguard","private_key":"{key}","peer_public_key":"{key}","server":"192.0.2.1","port":51820}}}}"#
+    );
+    let mut next = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            networkcore_ios_runtime_init_replacing(
+                config.as_ptr(),
+                config.len(),
+                previous,
+                &mut next,
+            )
+        },
+        NETWORKCORE_IOS_ERR_INVALID_ARGUMENT
+    );
+    assert!(next.is_null());
+    unsafe { networkcore_ios_runtime_free_handle(previous) };
 }
 
 #[test]
@@ -491,6 +628,7 @@ fn header_declares_every_exported_symbol() {
         "networkcore_ios_schema_version",
         "networkcore_ios_feature_set_version",
         "networkcore_ios_runtime_init",
+        "networkcore_ios_runtime_init_replacing",
         "networkcore_ios_runtime_start_tunnel",
         "networkcore_ios_runtime_input_packet",
         "networkcore_ios_runtime_start_tunnel_batched",

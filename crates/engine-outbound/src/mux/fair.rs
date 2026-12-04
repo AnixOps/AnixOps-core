@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
+use crate::write_fence::WriteFence;
+
 /// How fast a lane's byte count is forgotten.
 pub const HALF_LIFE: Duration = Duration::from_millis(500);
 
@@ -84,7 +86,7 @@ struct State {
 }
 
 struct Lane {
-    frames: VecDeque<(u64, Vec<u8>)>,
+    frames: VecDeque<(u64, Vec<u8>, Option<QueuedFence>)>,
     queued: usize,
     /// Bytes sent, decayed to `stamp`.
     served: f64,
@@ -110,6 +112,36 @@ impl Lane {
     fn served_at(&self, now: Instant) -> f64 {
         let age = now.saturating_duration_since(self.stamp).as_secs_f64();
         self.served * 0.5f64.powf(age / HALF_LIFE.as_secs_f64())
+    }
+}
+
+pub(super) struct QueuedFence {
+    pub fence: WriteFence,
+    /// A guarded write inside a carrier can share its lane with unguarded
+    /// frames already coalesced in the writer's batch.
+    pub shared_carrier: bool,
+}
+
+pub(super) struct WriteChunk {
+    pub bytes: Vec<u8>,
+    pub guarded: Option<(u32, QueuedFence)>,
+}
+
+pub(super) struct WriteBatch {
+    pub chunks: Vec<WriteChunk>,
+    pub trailing: Vec<u8>,
+}
+
+impl WriteBatch {
+    fn flatten(self) -> Vec<u8> {
+        if self.chunks.is_empty() {
+            return self.trailing;
+        }
+        self.chunks
+            .into_iter()
+            .flat_map(|chunk| chunk.bytes)
+            .chain(self.trailing)
+            .collect()
     }
 }
 
@@ -174,6 +206,15 @@ impl FairQueue {
     /// Queues `frame` behind the earlier frames of `lane`, whether or not
     /// the lane has room. `false` once closed.
     pub fn push(&self, lane: u32, frame: Vec<u8>) -> bool {
+        self.push_guarded(lane, frame, None)
+    }
+
+    pub(super) fn push_guarded(
+        &self,
+        lane: u32,
+        frame: Vec<u8>,
+        fence: Option<QueuedFence>,
+    ) -> bool {
         let mut state = self.lock();
         if state.closed {
             return false;
@@ -186,7 +227,7 @@ impl FairQueue {
             .or_insert_with(|| Lane::new(Instant::now()));
         lane.retired = false;
         lane.queued += frame.len();
-        lane.frames.push_back((seq, frame));
+        lane.frames.push_back((seq, frame, fence));
         drop(state);
         self.ready.notify_one();
         true
@@ -242,33 +283,45 @@ impl FairQueue {
     /// the discipline's order until about `limit` bytes. `None` once the
     /// queue is closed.
     pub async fn next_batch(&self, limit: usize) -> Option<Vec<u8>> {
+        self.next_chunks(limit).await.map(WriteBatch::flatten)
+    }
+
+    pub(super) async fn next_chunks(&self, limit: usize) -> Option<WriteBatch> {
         loop {
-            if let Some(batch) = self.try_batch(limit) {
-                return batch;
+            if let Some(chunks) = self.try_chunks(limit) {
+                return chunks;
             }
             self.ready.notified().await;
         }
     }
 
-    /// `None` when there is nothing to send yet; `Some(None)` once closed.
+    #[cfg(test)]
     fn try_batch(&self, limit: usize) -> Option<Option<Vec<u8>>> {
+        self.try_chunks(limit)
+            .map(|chunks| chunks.map(WriteBatch::flatten))
+    }
+
+    /// `None` when there is nothing to send yet; `Some(None)` once closed.
+    fn try_chunks(&self, limit: usize) -> Option<Option<WriteBatch>> {
         let mut state = self.lock();
         if state.closed {
             return Some(None);
         }
-        let mut batch = Vec::new();
+        let mut chunks = Vec::new();
+        let mut plain = Vec::new();
         while let Some(frame) = state.control.pop_front() {
-            batch.extend_from_slice(&frame);
+            plain.extend_from_slice(&frame);
         }
+        let mut len = plain.len();
         let now = Instant::now();
         let mut woken = Vec::new();
-        while batch.len() < limit {
+        while len < limit {
             let Some(id) = self.pick(&state, now) else {
                 break;
             };
             let cap = self.lane_cap;
             let lane = state.lanes.get_mut(&id).expect("picked lane exists");
-            let (_, frame) = lane.frames.pop_front().expect("picked lane has a frame");
+            let (_, frame, fence) = lane.frames.pop_front().expect("picked lane has a frame");
             lane.queued -= frame.len();
             lane.served = lane.served_at(now) + frame.len() as f64;
             lane.stamp = now;
@@ -280,20 +333,37 @@ impl FairQueue {
             if lane.retired && lane.frames.is_empty() {
                 state.lanes.remove(&id);
             }
-            batch.extend_from_slice(&frame);
+            len += frame.len();
+            if let Some(fence) = fence {
+                if !plain.is_empty() {
+                    chunks.push(WriteChunk {
+                        bytes: std::mem::take(&mut plain),
+                        guarded: None,
+                    });
+                }
+                chunks.push(WriteChunk {
+                    bytes: frame,
+                    guarded: Some((id, fence)),
+                });
+            } else {
+                plain.extend_from_slice(&frame);
+            }
         }
         drop(state);
         for waker in woken {
             waker.wake();
         }
-        (!batch.is_empty()).then_some(Some(batch))
+        (len != 0).then_some(Some(WriteBatch {
+            chunks,
+            trailing: plain,
+        }))
     }
 
     fn pick(&self, state: &State, now: Instant) -> Option<u32> {
         let waiting = state
             .lanes
             .iter()
-            .filter_map(|(id, lane)| lane.frames.front().map(|(seq, _)| (*id, lane, *seq)));
+            .filter_map(|(id, lane)| lane.frames.front().map(|(seq, _, _)| (*id, lane, *seq)));
         match self.discipline {
             Discipline::Fifo => waiting.min_by_key(|(_, _, seq)| *seq).map(|(id, _, _)| id),
             Discipline::Fair => waiting
