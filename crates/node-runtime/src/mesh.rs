@@ -278,12 +278,12 @@ impl Mesh {
 /// The feature that makes the top-level `region` object acceptable. Listed
 /// only when the operator turned regions on (`mesh_regions` in the node
 /// configuration, off by default).
-pub const REGION_FEATURE: &str = "mesh_region_probe";
+pub use outbound_mesh::control_device::REGION_PROBE_FEATURE as REGION_FEATURE;
 
 /// The feature that makes a network's `region_request` acceptable
 /// (appendix D.7 item 3). Listed with [`REGION_FEATURE`], under the same
 /// switch.
-pub const REGION_REQUEST_FEATURE: &str = "mesh_region_request_state";
+pub use outbound_mesh::control_device::REGION_REQUEST_FEATURE;
 
 /// The refusal of a top-level `region` object, or of a network's
 /// `region_request`, while regions are off.

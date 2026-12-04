@@ -19,6 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use outbound_mesh::control_device::refusal_code;
+use outbound_mesh::control_device::{
+    parse_directory, request_id, Endpoint, Reply, ADDRESS_REASSIGNMENT, CONFIG, DIRECTORY, ENROLL,
+    REGION_CHANGE, REGION_WITHDRAW, REPORT, SUBNET_REQUEST,
+};
 use outbound_mesh::region::directory::{Directory, RegionSection};
 use outbound_mesh::status::{
     valid_tag, AlertCode, ApplyError, ManagedNetwork, ManagedStatus, MeshControl,
@@ -66,13 +71,6 @@ pub const EXIT_TOKEN: u8 = 8;
 pub const EXIT_UNREACHABLE: u8 = 9;
 pub const EXIT_REFUSED: u8 = 10;
 
-const ENROLL: &str = "/api/v5/mesh/device/enroll";
-const CONFIG: &str = "/api/v5/mesh/device/config";
-const REPORT: &str = "/api/v5/mesh/device/report";
-const ADDRESS_REASSIGNMENT: &str = "/api/v5/mesh/device/address-reassignment";
-const SUBNET_REQUEST: &str = "/api/v5/mesh/device/subnet-request";
-const REGION_CHANGE: &str = "/api/v5/mesh/device/region-change";
-const DIRECTORY: &str = "/api/v5/mesh/device/directory";
 /// The takeover record's directory under the state directory.
 const TAKEOVER_DIR: &str = "takeover";
 
@@ -333,23 +331,6 @@ fn new_device_key() -> Result<String, Exit> {
     Ok(outbound_mesh::config::encode_key(&key))
 }
 
-/// The error code in a refusal body (`{"error":{"code"}}` or `{"code"}`),
-/// only when it is a plain code.
-pub fn refusal_code(body: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let code = value
-        .get("error")
-        .and_then(|error| error.get("code"))
-        .or_else(|| value.get("code"))?
-        .as_str()?;
-    let plain = !code.is_empty()
-        && code.len() <= 64
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    plain.then(|| code.to_owned())
-}
-
 fn log(event: &str, fields: Value) {
     let mut line = Map::new();
     line.insert("event".to_owned(), json!(event));
@@ -522,23 +503,12 @@ enum DirectoryFailure {
 
 /// The directory in an answer, or why there is none.
 fn directory_outcome(status: u16, body: &[u8]) -> Result<Directory, DirectoryFailure> {
-    let unavailable = |kind: &str| DirectoryFailure::Unavailable(kind.to_owned());
-    match status {
-        200 => {}
-        401 | 409 => return Err(DirectoryFailure::Credential(status)),
-        status => return Err(DirectoryFailure::Unavailable(status.to_string())),
+    match DIRECTORY.reply(status) {
+        Reply::Success => {}
+        Reply::CredentialRefused => return Err(DirectoryFailure::Credential(status)),
+        _ => return Err(DirectoryFailure::Unavailable(status.to_string())),
     }
-    if body.len() > device::MAX_ANSWER {
-        return Err(unavailable("invalid_directory"));
-    }
-    let answer: Value =
-        serde_json::from_slice(body).map_err(|_| unavailable("invalid_directory"))?;
-    let data = match &answer {
-        Value::Object(top) if top.len() == 1 => top.get("data"),
-        _ => None,
-    }
-    .ok_or_else(|| unavailable("invalid_directory"))?;
-    Directory::from_value(data).map_err(|_| unavailable("invalid_directory"))
+    parse_directory(body).map_err(|_| DirectoryFailure::Unavailable("invalid_directory".to_owned()))
 }
 
 /// The directory in an answer to the directory request, or why there is
@@ -571,7 +541,8 @@ fn measure_regions(client: &Client, credential: &str) -> Result<BTreeMap<String,
         log("directory_unavailable", json!({ "kind": kind }));
         Ok(BTreeMap::new())
     };
-    let answer = runtime.block_on(client.request("GET", DIRECTORY, Some(credential), None));
+    let answer =
+        runtime.block_on(client.request(DIRECTORY.method, DIRECTORY.path, Some(credential), None));
     let directory = match directory_result(answer) {
         Ok(directory) => directory,
         Err(DirectoryFailure::Credential(status)) => {
@@ -667,22 +638,22 @@ pub fn enroll(options: &EnrollOptions<'_>) -> Result<Value, Exit> {
         .map_err(|rejection| Exit::rejected(EXIT_USAGE, "usage", &rejection))?;
     let body = serde_json::to_vec(&body).unwrap_or_default();
     let response = runtime()?
-        .block_on(client.request("POST", ENROLL, None, Some(&body)))
+        .block_on(client.request(ENROLL.method, ENROLL.path, None, Some(&body)))
         .map_err(|error| Exit::new(EXIT_UNREACHABLE, "unreachable", error.to_string()))?;
-    match response.status {
-        201 => {}
-        401 | 409 => {
+    match ENROLL.reply(response.status) {
+        Reply::Success => {}
+        Reply::CredentialRefused => {
             return Err(Exit::new(
                 EXIT_TOKEN,
                 "credential_refused",
                 format!("Control answered {}", response.status),
             ))
         }
-        status => {
+        _ => {
             return Err(Exit::new(
                 EXIT_UNREACHABLE,
                 "unexpected_answer",
-                format!("Control answered {status}"),
+                format!("Control answered {}", response.status),
             ))
         }
     }
@@ -738,24 +709,25 @@ pub fn subnet_request(state_dir: &Path, cidrs: &[String]) -> Result<Value, Exit>
     let client = client(&file)?;
     let body = serde_json::to_vec(&body).unwrap_or_default();
     let response = runtime()?
-        .block_on(client.request("POST", SUBNET_REQUEST, Some(&token), Some(&body)))
+        .block_on(client.request(
+            SUBNET_REQUEST.method,
+            SUBNET_REQUEST.path,
+            Some(&token),
+            Some(&body),
+        ))
         .map_err(|error| Exit::new(EXIT_UNREACHABLE, "unreachable", error.to_string()))?;
-    match response.status {
-        202 => Ok(json!({ "ok": true })),
-        401 => Err(Exit::new(
+    match SUBNET_REQUEST.reply(response.status) {
+        Reply::Success => Ok(json!({ "ok": true })),
+        Reply::CredentialRefused => Err(Exit::new(
             EXIT_TOKEN,
             "token_refused",
             "Control answered 401",
         )),
-        400 | 409 => Err(Exit::new(
-            EXIT_REFUSED,
-            "refused",
-            refusal_code(&response.body).unwrap_or_else(|| format!("http_{}", response.status)),
-        )),
-        status => Err(Exit::new(
+        Reply::Refused => Err(refused(&response)),
+        _ => Err(Exit::new(
             EXIT_UNREACHABLE,
             "unexpected_answer",
-            format!("Control answered {status}"),
+            format!("Control answered {}", response.status),
         )),
     }
 }
@@ -786,38 +758,41 @@ pub fn region_request(
         ));
     }
     let client = client(&file)?;
-    let (method, payload, expected) = match &body {
+    let (endpoint, payload) = match &body {
         Some(body) => (
-            "POST",
+            REGION_CHANGE,
             Some(serde_json::to_vec(body).unwrap_or_default()),
-            201,
         ),
-        None => ("DELETE", None, 204),
+        None => (REGION_WITHDRAW, None),
     };
     let response = runtime()?
-        .block_on(client.request(method, REGION_CHANGE, Some(&token), payload.as_deref()))
+        .block_on(client.request(
+            endpoint.method,
+            endpoint.path,
+            Some(&token),
+            payload.as_deref(),
+        ))
         .map_err(|error| Exit::new(EXIT_UNREACHABLE, "unreachable", error.to_string()))?;
-    if response.status == expected {
-        let mut answer = json!({ "ok": true });
-        if body.is_some() {
-            if let Some(id) = request_id(&response.body) {
-                answer["id"] = id;
+    match endpoint.reply(response.status) {
+        Reply::Success => {
+            let mut answer = json!({ "ok": true });
+            if body.is_some() {
+                if let Some(id) = request_id(&response.body) {
+                    answer["id"] = id;
+                }
             }
+            Ok(answer)
         }
-        return Ok(answer);
-    }
-    match response.status {
-        401 => Err(Exit::new(
+        Reply::CredentialRefused => Err(Exit::new(
             EXIT_TOKEN,
             "token_refused",
             "Control answered 401",
         )),
-        400 | 404 | 409 | 413 if body.is_some() => Err(refused(&response)),
-        404 | 409 if body.is_none() => Err(refused(&response)),
-        status => Err(Exit::new(
+        Reply::Refused => Err(refused(&response)),
+        _ => Err(Exit::new(
             EXIT_UNREACHABLE,
             "unexpected_answer",
-            format!("Control answered {status}"),
+            format!("Control answered {}", response.status),
         )),
     }
 }
@@ -828,19 +803,6 @@ fn refused(response: &Response) -> Exit {
         "refused",
         refusal_code(&response.body).unwrap_or_else(|| format!("http_{}", response.status)),
     )
-}
-
-/// The request id of a created region change: a string or a number at `id`
-/// or `data.id`; anything else gives none.
-fn request_id(body: &[u8]) -> Option<Value> {
-    if body.len() > device::MAX_ANSWER {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let id = value
-        .get("id")
-        .or_else(|| value.get("data").and_then(|data| data.get("id")))?;
-    (id.is_string() || id.is_number()).then(|| id.clone())
 }
 
 /// `device-status`: the service's snapshot through the local socket.
@@ -892,13 +854,15 @@ enum Outcome {
     Later(Duration),
 }
 
-fn classify(answer: io::Result<Response>, expected: u16, backoff: &mut Backoff) -> Outcome {
+fn classify(answer: io::Result<Response>, endpoint: Endpoint, backoff: &mut Backoff) -> Outcome {
     match answer {
-        Ok(response) if response.status == expected => {
+        Ok(response) if endpoint.reply(response.status) == Reply::Success => {
             backoff.succeeded();
             Outcome::Done(response)
         }
-        Ok(response) if response.status == 401 => Outcome::TokenRefused,
+        Ok(response) if endpoint.reply(response.status) == Reply::CredentialRefused => {
+            Outcome::TokenRefused
+        }
         Ok(response) if response.status == 429 => {
             let wait = backoff.failed();
             Outcome::Later(device::retry_after(response.retry_after.as_deref()).unwrap_or(wait))
@@ -1012,12 +976,16 @@ impl AddressReassignment {
         now: Instant,
     ) -> AddressReply {
         let retry_after = match answer {
-            Ok(response) if response.status == 204 => {
+            Ok(response) if ADDRESS_REASSIGNMENT.reply(response.status) == Reply::Success => {
                 self.attempts.insert(claim, AddressAttempt::Accepted);
                 self.supported_until = None;
                 return AddressReply::RefreshConfig;
             }
-            Ok(response) if response.status == 401 => return AddressReply::TokenRefused,
+            Ok(response)
+                if ADDRESS_REASSIGNMENT.reply(response.status) == Reply::CredentialRefused =>
+            {
+                return AddressReply::TokenRefused;
+            }
             Ok(response) => {
                 log(
                     "address_reassignment_deferred",
@@ -1210,15 +1178,15 @@ async fn serve(
     let mut last_shape = Value::Null;
     let mut check = tokio::time::interval(CHANGE_INTERVAL);
     let features = device_features(file.regions);
-    let features_query = features.join(",");
+    let config_path = format!("{}?features={}", CONFIG.path, features.join(","));
     let mut takeover_logged = false;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(next_config) => {
                 let answer = client
-                    .request("GET", &format!("{CONFIG}?features={features_query}"), Some(&token), None)
+                    .request(CONFIG.method, &config_path, Some(&token), None)
                     .await;
-                match classify(answer, 200, &mut config_backoff) {
+                match classify(answer, CONFIG, &mut config_backoff) {
                     Outcome::Done(response) => {
                         let received_at = Instant::now();
                         let now = now_unix();
@@ -1269,8 +1237,10 @@ async fn serve(
                 let takeover = takeover_report(host, state, &mut takeover_logged);
                 let report = device::report_body(&status, &features, takeover.as_ref());
                 let body = serde_json::to_vec(&report).unwrap_or_default();
-                let answer = client.request("POST", REPORT, Some(&token), Some(&body)).await;
-                match classify(answer, 204, &mut report_backoff) {
+                let answer = client
+                    .request(REPORT.method, REPORT.path, Some(&token), Some(&body))
+                    .await;
+                match classify(answer, REPORT, &mut report_backoff) {
                     Outcome::Done(_) => {
                         last_shape = report_shape(&report);
                         last_report_at = Some(Instant::now());
@@ -1298,7 +1268,7 @@ async fn serve(
                 if let Some(claim) = reassignment.begin(&config, &live, Instant::now()) {
                     let body = serde_json::to_vec(&claim).expect("region and IPv4 serialize as JSON");
                     let answer = tokio::select! {
-                        answer = client.request("POST", ADDRESS_REASSIGNMENT, Some(&token), Some(&body)) => answer,
+                        answer = client.request(ADDRESS_REASSIGNMENT.method, ADDRESS_REASSIGNMENT.path, Some(&token), Some(&body)) => answer,
                         () = &mut stop_requested => return stop(state, &mesh).await,
                     };
                     match reassignment.finish(claim, answer, Instant::now()) {
