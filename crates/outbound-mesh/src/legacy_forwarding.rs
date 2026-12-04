@@ -845,7 +845,7 @@ mod tests {
 
     #[test]
     fn requires_valid_panel_pairs_and_disjoint_legacy_networks() {
-        use ValidationError::*;
+        use ValidationError::{Overlap, Pair, Platform, Prefix, Version};
 
         let home = network(HOME, "managed", "10.81.0.5/24");
         let mut old = network(OLD, "legacy", "10.80.0.5/24");
