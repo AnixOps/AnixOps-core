@@ -868,7 +868,8 @@ jobs:
           for script in build-mesh-node.sh mesh-device-certs.sh mesh-device-smoke-macos.sh mesh-device-privdrop-linux.sh; do
             shellcheck --shell=bash ".github/scripts/${script}"
           done
-          python3 -m py_compile .github/scripts/mesh-device-mock-control.py
+          python3 -m py_compile .github/scripts/mesh-device-mock-control.py \
+            .github/scripts/mesh-e2e/device-address-reassignment.py
           # The Windows installers and the smoke test must at least parse;
           # they run in the desktop build job.
           pwsh -NoProfile -NonInteractive -Command '
@@ -946,6 +947,12 @@ jobs:
           sudo bash .github/scripts/mesh-device-privdrop-linux.sh \
             "${PWD}/dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl" \
             "${RUNNER_TEMP}/mesh-privdrop"
+
+      - name: Device address conflict and reassignment (namespaces)
+        timeout-minutes: 7
+        run: |
+          sudo python3 .github/scripts/mesh-e2e/device-address-reassignment.py \
+            "${PWD}/dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl"
 
   mesh-node-desktop:
     name: Mesh node desktop build (${{ matrix.label }})

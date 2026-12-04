@@ -1594,6 +1594,13 @@ for d in /var/run/anixops-mesh/enroll.*; do
 	[ -d "${d}" ] && task_dir="${d}"
 done
 [ -n "${task_dir}" ] && [ -f "${task_dir}/STARTED" ] || fail "the running enrollment must have its task directory"
+task_dir="$(cd "${task_dir}" && pwd -P)"
+[ -f "${task_dir}/RC.tmp" ] && [ ! -e "${task_dir}/RC" ] || fail "the supervisor must reserve the result file before waiting for the child"
+for fd in /proc/"${slow_pid}"/fd/*; do
+	case "$(readlink "${fd}")" in
+		"${task_dir}/PID.tmp"|"${task_dir}/PID"|"${task_dir}/RC.tmp") fail "the enrollment program inherited a supervisor descriptor" ;;
+	esac
+done
 kill "$(pidof rpcd)"
 sleep 1
 date +%s > "${task_dir}/STARTED"
@@ -1632,7 +1639,44 @@ if [ "${native}" = 1 ]; then
 	echo ok > /tmp/stub/mode
 	slow_pid="$(cat /tmp/stub/slowpid)"
 	ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 || fail "the credential file must exist while the program runs"
-	poll_enroll 240
+	supervisor="$(proc_field "${slow_pid}" PPid)"
+	task_dir="$(readlink "/proc/${supervisor}/cwd")"
+	task_root="$(cd /var/run/anixops-mesh && pwd -P)"
+	case "${task_dir}" in
+		"${task_root}"/enroll.??????) ;;
+		*) fail "the enrollment supervisor must have its private task directory" ;;
+	esac
+	[ "$(readlink "/proc/${supervisor}/fd/9")" = "${task_dir}/RC.tmp" ] || fail "the enrollment supervisor must own the result descriptor"
+	resume_supervisor() {
+		case "$(readlink "/proc/${supervisor}/fd/9" 2>/dev/null)" in
+			"${task_dir}/RC.tmp"|"${task_dir}/RC.tmp (deleted)") kill -CONT "${supervisor}" || true ;;
+		esac
+	}
+	trap resume_supervisor EXIT
+	kill -STOP "${supervisor}"
+	while [ ! -f "${task_dir}/TIMEOUT" ]; do
+		timed_ok "${quick}" ubus call luci.anixops-mesh status '{}'
+		[ "$(json /tmp/quick.out '@.enroll_task.state')" = running ] || fail "timeout must stay busy until the stopped supervisor reaps the child"
+		[ "$(($(date +%s) - start))" -lt 240 ] || fail "timeout was not recorded"
+		[ -f "${task_dir}/TIMEOUT" ] || sleep 2
+	done
+	[ "$(cut -d ' ' -f 1 "${task_dir}/TIMEOUT")" = "${slow_pid}" ] || fail "timeout must record the actual enrollment process"
+	! ls /tmp/anixops-mesh-enroll.* > /dev/null 2>&1 || fail "the credential must be removed at timeout"
+	[ ! -e "${task_dir}/RC" ] || fail "the stopped supervisor has not published a result"
+	kill "$(pidof rpcd)"
+	sleep 1
+	rpcd &
+	tries=0
+	until ubus list luci.anixops-mesh > /dev/null 2>&1; do
+		tries=$((tries + 1))
+		[ "${tries}" -lt 20 ] || fail "rpcd did not come back during timeout"
+		sleep 1
+	done
+	timed_ok "${quick}" ubus call luci.anixops-mesh enroll "${enroll_args}"
+	[ "$(json /tmp/quick.out '@.result')" = busy ] || fail "a cancelled enrollment must stay busy after rpcd restarts while it is being reaped"
+	resume_supervisor
+	trap - EXIT
+	poll_enroll "$((240 - ($(date +%s) - start)))"
 	elapsed="$(($(date +%s) - start))"
 	[ "$(json /tmp/reply.json '@.result')" = timeout ] || fail "a run over the limit must be a timeout: $(cat /tmp/reply.json)"
 	[ "${elapsed}" -ge 175 ] || fail "the limit of 180 s must be waited for (took ${elapsed} s)"

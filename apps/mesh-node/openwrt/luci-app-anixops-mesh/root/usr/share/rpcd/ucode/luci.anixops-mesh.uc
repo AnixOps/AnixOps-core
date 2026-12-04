@@ -5,7 +5,7 @@
 
 'use strict';
 
-import { popen, writefile, readfile, unlink, rmdir, stat, lstat, lsdir } from 'fs';
+import { popen, writefile, readfile, readlink, realpath, unlink, rmdir, rename, stat, lstat, lsdir } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
@@ -99,7 +99,9 @@ function error_kind(output) {
 // `status` reports `enroll_task`: null, or { state: 'running' }, or
 // { state: 'done', result }. After an rpcd restart a task directory found
 // in RUN_DIR is taken over from its files.
-const TASK_FILES = [ 'CONTROL', 'TOKEN_PATH', 'STARTED', 'OUT', 'PID', 'PID.tmp', 'RC', 'RC.tmp' ];
+// Unlink each staging name before its final name. With an atomic rename,
+// either the staging file is unlinked or it has already become the final file.
+const TASK_FILES = [ 'CONTROL', 'TOKEN_PATH', 'STARTED', 'OUT', 'PID.tmp', 'PID', 'RC.tmp', 'RC', 'TIMEOUT.tmp', 'TIMEOUT' ];
 let enrolling = false;
 let enroll_task = null;
 let task = null;
@@ -127,23 +129,82 @@ function task_read(dir, name, limit) {
 	return readfile(`${dir}/${name}`, limit ?? 4096);
 }
 
-// Removes the credential file and the task directory, whatever its state.
-function task_cleanup(t) {
+function task_unlink_token(t) {
 	if (t.token != null && match(t.token, /^\/tmp\/anixops-mesh-enroll\.[A-Za-z0-9]{6}$/))
 		unlink(t.token);
-	for (let name in TASK_FILES)
-		unlink(`${t.dir}/${name}`);
-	rmdir(t.dir);
 }
 
-// Kills the program of the task, only while its command line is still ours.
-function task_kill(t) {
-	const pid = trim(task_read(t.dir, 'PID') ?? '');
-	if (!match(pid, /^[0-9]{1,9}$/))
-		return;
+// Removes the credential file and the task directory, whatever its state.
+function task_cleanup(t) {
+	task_unlink_token(t);
+	// An older supervisor left running across an upgrade may still create
+	// OUT, PID.tmp and RC.tmp by name, once each. Each unsuccessful removal
+	// due to a concurrent creation consumes one of those three writes.
+	for (let pass = 0; pass < 4; pass++) {
+		for (let name in TASK_FILES)
+			unlink(`${t.dir}/${name}`);
+		if (rmdir(t.dir) || !task_dir_ok(t.dir))
+			break;
+	}
+}
+
+// Read the state, parent, and start ticks (fields 3, 4 and 22 of /proc/PID/stat).
+// Start ticks distinguish a process awaiting reap from a replacement with its PID.
+function task_process(pid) {
+	if (!match(pid, /^[1-9][0-9]{0,8}$/))
+		return null;
+	const info = readfile(`/proc/${pid}/stat`, 4096) ?? '';
+	const fields = match(info, /^[0-9]+ \(.*\) ([A-Za-z]) ([0-9]+) ([^ ]+ ){17}([0-9]+) /);
+	return fields == null ? null : { pid, state: fields[1], parent: fields[2], start: fields[4] };
+}
+
+function task_exited(process) {
+	return process.state == 'Z' || process.state == 'X';
+}
+
+function task_command(t, pid) {
 	const cmdline = readfile(`/proc/${pid}/cmdline`, 65536);
-	if (cmdline != null && index(cmdline, `${PROGRAM}\0enroll\0`) >= 0)
-		system([ 'kill', '-KILL', pid ]);
+	return t.token != null && cmdline != null && index(cmdline, `${PROGRAM}\0enroll\0`) >= 0 &&
+		index(cmdline, `\0--token-file\0${t.token}\0`) >= 0;
+}
+
+// A zombie has no command line. Its root supervisor must still own this
+// task, via the result descriptor or the older shell's positional arguments.
+function task_supervised(t, process) {
+	const parent = `/proc/${process.parent}`;
+	if (lstat(parent)?.uid != 0)
+		return false;
+	const dir = realpath(t.dir);
+	if (dir != null && readlink(`${parent}/cwd`) == dir && readlink(`${parent}/fd/9`) == `${dir}/RC.tmp`)
+		return true;
+	const cmdline = readfile(`${parent}/cmdline`, 65536);
+	return t.token != null && cmdline != null && index(cmdline, `\0sh\0${t.dir}\0${t.token}\0${PROGRAM}\0enroll\0`) >= 0;
+}
+
+// Record the cancellation in the root-owned directory before signalling. A
+// later RC, even if successful, belongs to this timeout. A restarted rpcd
+// can continue waiting for this exact process to be reaped.
+function task_begin_timeout(t) {
+	const process = task_process(trim(task_read(t.dir, 'PID') ?? ''));
+	const owned = process != null && (task_exited(process) ? task_supervised(t, process) : task_command(t, process.pid));
+	const identity = owned
+		? `${process.pid} ${process.start}` : '-';
+	return writefile(`${t.dir}/TIMEOUT.tmp`, identity) == length(identity) && rename(`${t.dir}/TIMEOUT.tmp`, `${t.dir}/TIMEOUT`)
+		? identity : null;
+}
+
+function task_wait_timeout(t, identity, rc) {
+	if (rc != null)
+		return false; // the supervisor published RC after wait returned
+	const expected = match(identity, /^([1-9][0-9]{0,8}) ([0-9]+)$/);
+	if (expected == null)
+		return false;
+	const process = task_process(expected[1]);
+	if (process == null || process.start != expected[2])
+		return false;
+	if (!task_exited(process) && task_command(t, process.pid) && task_process(process.pid)?.start == process.start)
+		system([ 'kill', '-KILL', process.pid ]);
+	return true; // still present, possibly a zombie waiting for the supervisor
 }
 
 // The result of the enrollment from its exit code and output; the steps
@@ -214,7 +275,17 @@ function poll_enroll() {
 	const t = task;
 	let result = null;
 	const rc = task_read(t.dir, 'RC');
-	if (rc != null) {
+	let timeout = task_read(t.dir, 'TIMEOUT');
+	const now = uptime();
+	if (timeout != null || (rc == null && now != null && now - t.started > LIMIT_ENROLL)) {
+		if (timeout == null)
+			timeout = task_begin_timeout(t);
+		task_unlink_token(t);
+		if (timeout == null || task_wait_timeout(t, timeout, rc))
+			return;
+		result = { result: 'timeout' };
+	}
+	else if (rc != null) {
 		const output = task_read(t.dir, 'OUT', MAX_OUTPUT) ?? '';
 		try {
 			result = enroll_result(t.control, +trim(rc), output);
@@ -222,10 +293,6 @@ function poll_enroll() {
 		catch (e) {
 			result = { result: 'error' };
 		}
-	}
-	else if (uptime() != null && uptime() - t.started > LIMIT_ENROLL) {
-		task_kill(t);
-		result = { result: 'timeout' };
 	}
 	if (result == null)
 		return;
@@ -611,13 +678,20 @@ const methods = {
 
 			// One synchronous call that returns at once: a detached job runs
 			// the program (arguments are positional parameters, never part of
-			// a command line), then records its exit code atomically.
+			// the shell script), then records its exit code atomically. Open
+			// all the files in the foreground. The supervisor writes only to
+			// these descriptors, so cleanup can unlink them even if it has
+			// not yet reaped the child. Relative renames stay in this task's
+			// directory even if the original pathname is reused.
 			const argv = [ PROGRAM, 'enroll', '--control', control, '--token-file', path, '--state-dir', STATE_DIR ];
 			if (regions === true)
 				push(argv, '--regions');
-			const script = 'd=$1; t=$2; shift 2; ( umask 077; "$@" > "$d/OUT" 2>&1 < /dev/null & p=$!; ' +
-				'echo $p > "$d/PID.tmp" && mv "$d/PID.tmp" "$d/PID"; wait $p; rc=$?; rm -f "$t"; ' +
-				'echo $rc > "$d/RC.tmp" && mv "$d/RC.tmp" "$d/RC" ) > /dev/null 2>&1 < /dev/null &';
+			const script = 'cd "$1" || exit 1; t=$2; shift 2; umask 077; ' +
+				'exec 7>OUT 8>PID.tmp 9>RC.tmp || exit 1; ' +
+				'( ( cd / && exec "$@" ) 1>&7 2>&1 7>&- 8>&- 9>&- & p=$!; exec 7>&-; ' +
+				'printf "%s\\n" "$p" >&8; wrote=$?; exec 8>&-; [ "$wrote" -ne 0 ] || mv -f PID.tmp PID 9>&-; ' +
+				'wait "$p"; rc=$?; rm -f "$t" 9>&-; ' +
+				'if printf "%s\\n" "$rc" >&9; then exec 9>&-; mv -f RC.tmp RC; fi ) > /dev/null 2>&1 < /dev/null &';
 			const args = [ '/bin/sh', '-c', script, 'sh', dir, path ];
 			for (let a in argv)
 				push(args, a);

@@ -29,11 +29,13 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Room for the status line and headers on top of the body.
 const MAX_HEAD: usize = 64 * 1024;
 
-/// An answer: the status, `Retry-After` when given, and the body.
+/// An answer: the status, optional protocol metadata, and the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     pub retry_after: Option<String>,
+    /// A singleton `AnixOps-Mesh-Address-Reassignment: 1` header.
+    pub address_reassignment: bool,
     pub body: Vec<u8>,
 }
 
@@ -229,7 +231,7 @@ pub fn request_head(
     head
 }
 
-/// Parses a whole HTTP/1.1 answer: the status, `Retry-After`, and the
+/// Parses a whole HTTP/1.1 answer: the status, recognized headers, and the
 /// body by `Content-Length`, chunked transfer coding, or up to the end.
 pub fn parse_response(answer: &[u8]) -> Result<Response, &'static str> {
     let end = find(answer, b"\r\n\r\n").ok_or("answer has no complete head")?;
@@ -253,11 +255,12 @@ pub fn parse_response(answer: &[u8]) -> Result<Response, &'static str> {
     let mut length = None;
     let mut chunked = false;
     let mut retry_after = None;
+    let mut address_reassignment = None;
     for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
+        let Some((name, raw_value)) = line.split_once(':') else {
             return Err("answer header is malformed");
         };
-        let value = value.trim();
+        let value = raw_value.trim();
         if name.eq_ignore_ascii_case("content-length") {
             let parsed: usize = value.parse().map_err(|_| "answer length is invalid")?;
             if length.is_some_and(|known| known != parsed) {
@@ -274,6 +277,9 @@ pub fn parse_response(answer: &[u8]) -> Result<Response, &'static str> {
             }
         } else if name.eq_ignore_ascii_case("retry-after") {
             retry_after = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("anixops-mesh-address-reassignment") {
+            address_reassignment =
+                Some(address_reassignment.is_none() && raw_value.trim_matches([' ', '\t']) == "1");
         }
     }
     let body = if chunked {
@@ -294,6 +300,7 @@ pub fn parse_response(answer: &[u8]) -> Result<Response, &'static str> {
     Ok(Response {
         status,
         retry_after,
+        address_reassignment: address_reassignment.unwrap_or_default(),
         body,
     })
 }
@@ -393,6 +400,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(limited.retry_after.as_deref(), Some("120"));
+    }
+
+    #[test]
+    fn address_reassignment_requires_one_version_one_header() {
+        let supports = |headers| {
+            let answer = format!("HTTP/1.1 200 OK\r\n{headers}\r\n{{}}");
+            let parsed = parse_response(answer.as_bytes()).unwrap();
+            assert_eq!(parsed.body, b"{}");
+            parsed.address_reassignment
+        };
+        assert!(supports("aNIXoPS-mesh-address-reassignment: \t1 \r\n"));
+        for headers in [
+            "",
+            "AnixOps-Mesh-Address-Reassignment: 0\r\n",
+            "AnixOps-Mesh-Address-Reassignment: 2\r\n",
+            "AnixOps-Mesh-Address-Reassignment: 1, 1\r\n",
+            "AnixOps-Mesh-Address-Reassignment: 1\r\nAnixOps-Mesh-Address-Reassignment: 1\r\n",
+            "AnixOps-Mesh-Address-Reassignment: 0\r\nanixops-mesh-address-reassignment: 1\r\n",
+            "AnixOps-Mesh-Address-Reassignment: \u{a0}1\r\n",
+        ] {
+            assert!(!supports(headers));
+        }
     }
 
     #[test]

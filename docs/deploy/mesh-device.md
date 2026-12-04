@@ -2,7 +2,7 @@
 
 未安装 Agent 的机器（服务器、路由器、OpenWrt）由独立程序 `anixops-mesh` 直接接入面板。面板一侧的接口见 anix-control `docs/design/mesh-regions/agent-contract.md` §4，本页是程序一侧的约定。接管与导入见 [`mesh-node.md`](mesh-node.md)，状态字段见 [`mesh-status.md`](../architecture/mesh-status.md)。
 
-原则：设备只**读取**本机成员信息、只**上报**状态与时延，不接受面板的任何指令（R31）；不新增网络监听端口（R11）。网络运行与 Agent 路径共用同一套代码：面板下发的扁平网络按与 Agent 相同的方式转为分层的 `config_version: 1` 配置并加 `tag = mesh-<id>`，即本机管理 API `PUT /v1/mesh` 的请求体（`dns`、`dns.resolver_address` 按本机能力决定是否带上），交给同进程的受管组网（`ManagedMesh::apply`）；上报取同一受管组网的状态（与 `GET /v1/mesh` 应答同构）。准入（`native_keys`）、暂缓与失败码因此与 Agent 节点完全一致。
+原则：设备读取本机成员信息、上报状态与时延，按本机情况提出单独的申请（R31），不新增网络监听端口（R11）。网络运行与 Agent 路径共用同一套代码：面板下发的扁平网络按与 Agent 相同的方式转为分层的 `config_version: 1` 配置并加 `tag = mesh-<id>`，即本机管理 API `PUT /v1/mesh` 的请求体（`dns`、`dns.resolver_address` 按本机能力决定是否带上），交给同进程的受管组网（`ManagedMesh::apply`）；上报取同一受管组网的状态（与 `GET /v1/mesh` 应答同构）。准入（`native_keys`）、暂缓与失败码因此与 Agent 节点完全一致。
 
 ## 子命令
 
@@ -115,7 +115,8 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 
 - **读取配置**：每 60 秒（加 0–5 秒随机偏移）`GET {control}/api/v5/mesh/device/config?features=…`。通过校验的配置与当前不同时调用 `apply` 并写入 `config.json`（内容不变时不写，减少闪存写入）；`networks` 为空表示地区已停用，停止全部网络。校验不通过时保留现有配置，记录 `config_rejected`（只写字段名与规则，不写取值），下次照常读取。
 - **上报**：每 60 秒，以及受管组网状态变化时（至多每 10 秒一次），`POST {control}/api/v5/mesh/device/report`。请求体为 `{"instance_id","networks":[…],"features":[…]}`：`networks` 每项取受管组网状态中的一项，把 `tag` 换回地区代码作为 `id`，并按网络名附上 `static_key`（字段与 Agent 的 `mesh.status` 相同，见 agent-contract §3）。状态目录下 `takeover/takeover.json` 有未撤销的步骤时另带 `takeover: {"found","stopped","error"}`：`found` 为 true，`stopped` 为停止的服务、启动项与进程（`process <pid>`）名，去重排序，至多 64 项；记录无法读取时 `stopped` 为空、`error` 为 `takeover record unreadable`；没有记录或已全部回滚时不带。只认 204，应答体一律忽略。
-- **令牌失效**：读取配置或上报返回 401 时，停止全部网络、删除 `token`，以退出码 8 结束。服务单元把 8 设为不重启（systemd `RestartPreventExitStatus=8`，procd 由 init 脚本判断），等待管理员签发新凭据重新接入。面板吊销设备时已把它的公钥移出 `native_keys`，网络本来也会被其他成员拒绝。
+- **本机地址冲突（R29）**：在最近一次成功读取并应用的配置应答中，单个 `AnixOps-Mesh-Address-Reassignment: 1` 响应头表示面板支持更换设备地址。设备只在已运行的受管 `access` 网络报告与配置相符的本机 IPv4 冲突时，认证调用 `POST {control}/api/v5/mesh/device/address-reassignment`，请求体为 `{"region":"eu","address":"10.150.0.8"}`。面板按令牌与当前地址池分配判断是否可更换。204 后立即按正常校验流程重新读取配置，同一地址在配置更新前不再申请。409 保留当前配置，重试间隔逐步增加，最多 10 分钟。该能力不写入磁盘，自配置响应到达起 60 秒失效。
+- **令牌失效**：读取配置、上报或申请更换地址返回 401 时，停止全部网络、删除 `token`，以退出码 8 结束。服务单元把 8 设为不重启（systemd `RestartPreventExitStatus=8`，procd 由 init 脚本判断），等待管理员签发新凭据重新接入。面板吊销设备时已把它的公钥移出 `native_keys`，网络本来也会被其他成员拒绝。
 - **面板不可达**：超时、连接失败、5xx 时保留现有网络，按 60 秒、120 秒、240 秒直到 10 分钟的间隔退避，成功后恢复 60 秒。连续失联只记录，不停止网络。
 - **限流**：429 按 `Retry-After`（至多 10 分钟）推迟，未给出时按上面的退避。
 
@@ -192,6 +193,8 @@ Windows 服务没有控制台：由服务管理器启动时，`device` 把标准
 卸载：`install-device-macos.sh --uninstall [--purge]`、`install-device-windows.ps1 -Uninstall [-Purge]`：停止并删除服务与程序；状态目录（设备身份）默认保留，`--purge`/`-Purge` 一并删除。卸载不通知面板，管理员需在面板吊销该设备。
 
 CI（`mesh-node-desktop` 作业）在 macos-26 与 windows-latest 上以模拟面板（私有 CA）走完安装、接入、上报、重复安装、令牌吊销与卸载，并检查状态目录权限与状态接口（`.github/scripts/mesh-device-smoke-macos.sh`、`mesh-device-smoke-windows.ps1`）。
+
+Linux 的 `mesh-node-static` 作业另用两个网络命名空间里的真实设备验证 R29。接入端和独立配置的固定地址完整节点在同一区域报告相同的本机 IPv4 冲突。HTTPS 模拟面板随后接受接入端的认证申请并返回 204，设备在下一次常规轮询前读取新配置，保存替换地址并恢复双向组网连通。完整节点保持原地址，且没有申请换址。两个节点恢复后的报告均无地址冲突。Control 的实际地址池、租约和事务由其 API 与 PostgreSQL 测试另行覆盖。
 
 ## OpenWrt（R35，内核 0.5）
 

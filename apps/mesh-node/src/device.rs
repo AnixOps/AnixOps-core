@@ -1,8 +1,8 @@
 //! What a device without an Agent exchanges with Control
 //! (`docs/deploy/mesh-device.md`, anix-control `agent-contract.md` §4).
 //!
-//! The device only reads its own membership and only reports state and
-//! latency (requirement R31): an answer with any field beyond the fixed
+//! The device reads its own membership and reports state and latency
+//! (requirement R31). An answer with any field beyond the fixed
 //! set is refused as a whole, so Control can never send an instruction
 //! through it. The networks it accepts are turned into the same
 //! `PUT /v1/mesh` body an Agent sends to the kernel, and its report is the
@@ -15,9 +15,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use outbound_mesh::region::request::{RegionRequest, RequestState};
+use outbound_mesh::{
+    region::request::{RegionRequest, RequestState},
+    IpNet,
+};
 use serde_json::{json, Map, Value};
 
 use crate::takeover::{Action, Manifest, TakeoverError};
@@ -446,6 +450,18 @@ pub struct Network {
 impl Network {
     fn get(&self, key: &str) -> Option<&Value> {
         self.fields.get(key).filter(|value| !value.is_null())
+    }
+
+    /// The configured IPv4 interface of an explicit managed access node.
+    pub(crate) fn access_address(&self) -> Option<(Ipv4Addr, u8)> {
+        if self.get("kind")?.as_str()? != "managed" || self.get("role")?.as_str()? != "access" {
+            return None;
+        }
+        let address = IpNet::parse(self.get("address")?.as_str()?)?;
+        match address.address() {
+            IpAddr::V4(host) => Some((host, address.prefix())),
+            IpAddr::V6(_) => None,
+        }
     }
 }
 
