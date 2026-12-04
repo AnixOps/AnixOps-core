@@ -675,21 +675,43 @@ fn closed_from_list() -> io::Error {
 /// The original destination of an ordinary connection. A managed publication
 /// can invalidate it after the socket opened or while an I/O operation waits.
 #[derive(Clone)]
-struct OrdinaryRouteGuard {
+pub(crate) struct OrdinaryRouteGuard {
     #[cfg(feature = "mesh")]
-    capture: Option<(crate::mesh::TunnelRouteCapture, IpAddr)>,
+    fence: Option<engine_outbound::write_fence::WriteFence>,
 }
 
 impl OrdinaryRouteGuard {
-    fn poll<T>(&self, operation: impl FnOnce() -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+    pub(crate) fn is_armed(&self) -> bool {
         #[cfg(feature = "mesh")]
-        if let Some((capture, address)) = &self.capture {
-            return capture.poll_ordinary(*address, operation);
+        {
+            self.fence.is_some()
+        }
+        #[cfg(not(feature = "mesh"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn poll<T>(
+        &self,
+        operation: impl FnOnce() -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        #[cfg(feature = "mesh")]
+        if let Some(fence) = &self.fence {
+            return fence.try_scope(operation).unwrap_or_else(|| {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "destination now requires managed mesh routing",
+                )))
+            });
         }
         operation()
     }
 
-    async fn run<T>(&self, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    pub(crate) async fn run<T>(
+        &self,
+        operation: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
         tokio::pin!(operation);
         poll_fn(|cx| self.poll(|| operation.as_mut().poll(cx))).await
     }
@@ -1315,12 +1337,20 @@ impl Dispatcher {
         captured
     }
 
-    fn ordinary_route_guard(&self, original: Option<IpAddr>) -> OrdinaryRouteGuard {
+    pub(crate) fn ordinary_route_guard(&self, original: Option<IpAddr>) -> OrdinaryRouteGuard {
         #[cfg(not(feature = "mesh"))]
         let _ = original;
         OrdinaryRouteGuard {
             #[cfg(feature = "mesh")]
-            capture: self.mesh_route_capture.clone().zip(original),
+            fence: self
+                .mesh_route_capture
+                .clone()
+                .zip(original)
+                .map(|(capture, ip)| {
+                    engine_outbound::write_fence::WriteFence::new(move |operation| {
+                        capture.guard_ordinary(ip, operation)
+                    })
+                }),
         }
     }
 
@@ -1659,7 +1689,9 @@ impl Dispatcher {
         // With a LAN peer the name is resolved here, the way a Fake-IP flow's
         // is, so the address checked is the address dialed.
         let resolved = if unfaked.is_some() || lan_peer.is_some() {
-            self.direct_target(target, &*outbound, mode).await?
+            ordinary
+                .run(self.direct_target(target, &*outbound, mode))
+                .await?
         } else {
             None
         };
@@ -1795,13 +1827,33 @@ impl Dispatcher {
         host: Option<&str>,
         origin: FlowOrigin<'_>,
     ) -> io::Result<UdpFlow> {
+        self.open_selected_udp(target, host, origin, None)
+            .await
+            .map(|(flow, _)| flow)
+    }
+
+    pub(crate) async fn open_tunnel_udp_flow(
+        &self,
+        target: &TargetAddr,
+        origin: FlowOrigin<'_>,
+    ) -> io::Result<(UdpFlow, OrdinaryRouteGuard)> {
+        self.open_selected_udp(target, None, origin, None).await
+    }
+
+    async fn open_selected_udp(
+        &self,
+        target: &TargetAddr,
+        host: Option<&str>,
+        origin: FlowOrigin<'_>,
+        intercepted_destination: Option<IpAddr>,
+    ) -> io::Result<(UdpFlow, OrdinaryRouteGuard)> {
         // One mode for the whole flow, as for TCP.
         let mode = self.mode();
         let managed_mesh = self.managed_mesh_flow(target);
-        let original = match (target, managed_mesh.is_none()) {
+        let original = intercepted_destination.or(match (target, managed_mesh.is_none()) {
             (TargetAddr::Ip(address), true) => Some(address.ip()),
             _ => None,
-        };
+        });
         let ordinary = self.ordinary_route_guard(original);
         let unfaked = if managed_mesh.is_none() {
             self.unfake(target, host)?
@@ -1858,7 +1910,9 @@ impl Dispatcher {
             )
             .await?;
         let resolved = if unfaked.is_some() {
-            self.direct_target(target, &*outbound, mode).await?
+            ordinary
+                .run(self.direct_target(target, &*outbound, mode))
+                .await?
         } else {
             None
         };
@@ -1869,7 +1923,7 @@ impl Dispatcher {
             .run(outbound.open_udp(resolved.as_ref().unwrap_or(target)))
             .await?;
         guard.connected();
-        Ok(UdpFlow::new(
+        let flow = UdpFlow::new(
             Box::new(TrackedSend {
                 inner: flow.send,
                 guard: guard.clone(),
@@ -1878,9 +1932,10 @@ impl Dispatcher {
             Box::new(TrackedRecv {
                 inner: flow.recv,
                 guard,
-                ordinary,
+                ordinary: ordinary.clone(),
             }),
-        ))
+        );
+        Ok((flow, ordinary))
     }
 
     /// A [`TcpOutbound`] view that adds `host` to every connection, for a
@@ -2067,10 +2122,12 @@ impl TcpOutbound for HostedDispatcher<'_> {
             return Box::pin(async { Err(lan_guard::refused()) });
         }
         let (target, host) = self.flow(target);
-        Box::pin(
+        Box::pin(async move {
             self.dispatcher
-                .open_origin_udp_flow(target, host, self.origin),
-        )
+                .open_selected_udp(target, host, self.origin, self.intercepted_destination)
+                .await
+                .map(|(flow, _)| flow)
+        })
     }
 }
 
@@ -2084,10 +2141,17 @@ impl RequestRouter for HostedDispatcher<'_> {
         request: Option<&'a HttpRequestHead>,
     ) -> BoxFuture<'a, Option<String>> {
         let (target, host) = self.flow(target);
-        Box::pin(
+        Box::pin(async move {
+            if self
+                .intercepted_destination
+                .is_some_and(|ip| self.dispatcher.capture_has(ip))
+            {
+                return Some("REJECT".to_string());
+            }
             self.dispatcher
-                .request_route(target, host, self.origin, request.or(self.http)),
-        )
+                .request_route(target, host, self.origin, request.or(self.http))
+                .await
+        })
     }
 
     fn connect_request<'a>(
@@ -2096,10 +2160,14 @@ impl RequestRouter for HostedDispatcher<'_> {
         request: &'a HttpRequestHead,
     ) -> BoxFuture<'a, io::Result<BoxStream>> {
         let (target, host) = self.flow(target);
-        Box::pin(
-            self.dispatcher
-                .connect_origin_flow(target, host, self.origin, Some(request)),
-        )
+        Box::pin(self.dispatcher.connect_selected(
+            target,
+            host,
+            self.origin,
+            Some(request),
+            None,
+            self.intercepted_destination,
+        ))
     }
 }
 

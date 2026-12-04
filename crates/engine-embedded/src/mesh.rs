@@ -21,7 +21,6 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::task::Poll;
 
 use engine_outbound::registry::OutboundRegistry;
 use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpOutbound, UdpFlow};
@@ -81,25 +80,24 @@ impl TunnelRouteCapture {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[cfg(test)]
+    pub(crate) fn remember_for_test(&self, routes: &[IpNet]) {
+        assert!(self.write().remember(routes));
+    }
+
     pub(crate) fn protects(&self, address: IpAddr) -> bool {
         self.read().contains(address)
     }
 
-    /// Fence the nonblocking I/O poll itself, not only the check before it.
-    /// No lock is held while waiting on an I/O future.
-    pub(crate) fn poll_ordinary<T>(
-        &self,
-        address: IpAddr,
-        operation: impl FnOnce() -> Poll<io::Result<T>>,
-    ) -> Poll<io::Result<T>> {
+    /// Fence the nonblocking I/O operation itself. The caller must never
+    /// wait for progress while holding this read lock.
+    pub(crate) fn guard_ordinary(&self, address: IpAddr, operation: &mut dyn FnMut()) -> bool {
         let captured = self.read();
         if captured.contains(address) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "destination now requires managed mesh routing",
-            )));
+            return false;
         }
-        operation()
+        operation();
+        true
     }
 
     pub(crate) fn withdrawn_flow(
@@ -723,7 +721,7 @@ mod tests {
     #[tokio::test]
     async fn publishing_a_prefix_fences_pending_ordinary_io_at_its_original_destination() {
         use crate::connections::Dispatcher;
-        use engine_outbound::{DatagramRecv, DatagramSend};
+        use engine_outbound::{sniff::HttpRequestHead, DatagramRecv, DatagramSend, RequestRouter};
         use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
         use tokio::sync::mpsc;
 
@@ -836,6 +834,26 @@ mod tests {
         ] {
             assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
         }
+        let alternate = TargetAddr::Domain("intercepted.invalid".into(), 443);
+        let head = HttpRequestHead::default();
+        assert_eq!(
+            hosted
+                .request_route(&alternate, Some(&head))
+                .await
+                .as_deref(),
+            Some("REJECT")
+        );
+        let requested = hosted.connect_request(&alternate, &head).await;
+        assert_eq!(
+            requested.err().unwrap().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        let hosted_udp = hosted.open_udp(&alternate).await;
+        assert_eq!(
+            hosted_udp.err().unwrap().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert!(lock(&outbound.peers).is_empty());
         assert!(datagrams.try_recv().is_err());
         drop(tcp);
         drop(intercepted);

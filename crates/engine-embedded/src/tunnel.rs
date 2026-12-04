@@ -45,7 +45,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use crate::config::DnsVia;
-use crate::connections::{Dispatcher, FlowOrigin, Mode, ProcessInfo};
+use crate::connections::{Dispatcher, FlowOrigin, Mode, OrdinaryRouteGuard, ProcessInfo};
 use crate::dns::{self, OutboundFailure};
 use crate::dns_cache::{CacheKey, DnsCache, DnsPools, Lookup, Waiter};
 use crate::dns_policy::{DnsPolicy, Plan};
@@ -774,10 +774,25 @@ fn spawn_tasks(
     // The stack's UDP socket drops (and counts) a packet it cannot read or a
     // reply it cannot send and goes on, so both loops end with the tunnel.
     let (mut udp_rx, mut udp_tx) = udp_socket.split();
-    let (reply_tx, mut reply_rx) = mpsc::channel::<UdpMsg>(64);
+    let (reply_tx, mut reply_rx) = mpsc::channel::<UdpReply>(64);
+    let guarded_reply_sink = raw_sink.clone();
+    let reply_stats = stats.clone();
     tokio::spawn(async move {
         while let Some(reply) = reply_rx.recv().await {
-            if udp_tx.send(reply).await.is_err() {
+            let UdpReply { datagram, route } = reply;
+            if let Some((route, kind)) = route {
+                // Emit under the route fence rather than enqueueing another
+                // untagged packet that might survive a route publication.
+                if let Some(packet) = udp_tx.encode_reply(datagram) {
+                    write_guarded_udp_reply(
+                        &route,
+                        kind,
+                        &packet,
+                        guarded_reply_sink.as_ref(),
+                        &reply_stats,
+                    );
+                }
+            } else if udp_tx.send(datagram).await.is_err() {
                 break;
             }
         }
@@ -809,7 +824,7 @@ fn spawn_tasks(
             // sent anywhere (spec §15.9.2 item 8).
             if let Some(answer) = dispatcher.mesh_dns(&payload) {
                 bump(&stats.dns_queries);
-                if reply_tx.try_send((answer, dst, src)).is_err() {
+                if reply_tx.try_send((answer, dst, src).into()).is_err() {
                     bump(&stats.dns_failed);
                 }
                 continue;
@@ -830,7 +845,7 @@ fn spawn_tasks(
                     let _permit = permit;
                     let exchange = exchange_managed_dns(outbound, target, &payload);
                     let sent = match tokio::time::timeout(timeout, exchange).await {
-                        Ok(Ok(answer)) => replies.send((answer, dst, src)).await.is_ok(),
+                        Ok(Ok(answer)) => replies.send((answer, dst, src).into()).await.is_ok(),
                         _ => false,
                     };
                     if !sent {
@@ -839,13 +854,17 @@ fn spawn_tasks(
                 });
                 continue;
             }
+            let route = dispatcher.ordinary_route_guard(Some(dst.ip()));
             let rule_sets = dispatcher
                 .routed_outbound()
                 .map(|routed| routed.rule_sets().as_ref());
             let server = match settings.dns.plan(&payload, rule_sets) {
                 Plan::Local(response) => {
                     bump(&stats.dns_queries);
-                    if reply_tx.try_send((response, dst, src)).is_err() {
+                    if reply_tx
+                        .try_send(UdpReply::ordinary_dns((response, dst, src), &route))
+                        .is_err()
+                    {
                         bump(&stats.dns_failed);
                     }
                     continue;
@@ -859,7 +878,10 @@ fn spawn_tasks(
             {
                 bump(&stats.dns_queries);
                 bump(&stats.dns_fake);
-                if reply_tx.try_send((reply, dst, src)).is_err() {
+                if reply_tx
+                    .try_send(UdpReply::ordinary_dns((reply, dst, src), &route))
+                    .is_err()
+                {
                     bump(&stats.dns_failed);
                 }
                 continue;
@@ -877,6 +899,7 @@ fn spawn_tasks(
                 qtype: question.qtype,
                 server,
                 proxied,
+                resolver: route.is_armed().then(|| dst.ip().to_canonical()),
             });
             if let (Some(key), Some(question)) = (&key, &question) {
                 let mut state = dns_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -884,7 +907,10 @@ fn spawn_tasks(
                     Lookup::Fresh(reply) => {
                         drop(state);
                         bump(&stats.dns_cached);
-                        if reply_tx.try_send((reply, dst, src)).is_err() {
+                        if reply_tx
+                            .try_send(UdpReply::ordinary_dns((reply, dst, src), &route))
+                            .is_err()
+                        {
                             bump(&stats.dns_failed);
                         }
                         continue;
@@ -894,7 +920,10 @@ fn spawn_tasks(
                         let refresh = state.begin(key, None);
                         drop(state);
                         bump(&stats.dns_cached);
-                        if reply_tx.try_send((reply, dst, src)).is_err() {
+                        if reply_tx
+                            .try_send(UdpReply::ordinary_dns((reply, dst, src), &route))
+                            .is_err()
+                        {
                             bump(&stats.dns_failed);
                         }
                         if !refresh {
@@ -969,6 +998,60 @@ fn spawn_tasks(
     Ok(())
 }
 
+/// A reply queued for the TUN. Ordinary DNS keeps its original destination
+/// guard until it is handed to the platform writer.
+struct UdpReply {
+    datagram: UdpMsg,
+    route: Option<(OrdinaryRouteGuard, UdpReplyKind)>,
+}
+
+#[derive(Clone, Copy)]
+enum UdpReplyKind {
+    Dns,
+    Flow,
+}
+
+impl UdpReply {
+    fn ordinary_dns(datagram: UdpMsg, route: &OrdinaryRouteGuard) -> Self {
+        Self::guarded(datagram, route, UdpReplyKind::Dns)
+    }
+
+    fn guarded(datagram: UdpMsg, route: &OrdinaryRouteGuard, kind: UdpReplyKind) -> Self {
+        Self {
+            datagram,
+            route: route.is_armed().then(|| (route.clone(), kind)),
+        }
+    }
+}
+
+impl From<UdpMsg> for UdpReply {
+    fn from(datagram: UdpMsg) -> Self {
+        Self {
+            datagram,
+            route: None,
+        }
+    }
+}
+
+fn write_guarded_udp_reply(
+    route: &OrdinaryRouteGuard,
+    kind: UdpReplyKind,
+    packet: &[u8],
+    sink: &dyn PacketWriter,
+    stats: &TunnelStats,
+) {
+    if let Poll::Ready(Err(_)) = route.poll(|| {
+        bump(&stats.packets_out);
+        sink.write(packet);
+        Poll::Ready(Ok(()))
+    }) {
+        match kind {
+            UdpReplyKind::Dns => bump(&stats.dns_failed),
+            UdpReplyKind::Flow => bump(&stats.udp_dropped),
+        }
+    }
+}
+
 /// One query to send upstream and who gets the answer.
 struct DnsExchange {
     payload: Vec<u8>,
@@ -987,7 +1070,7 @@ struct DnsExchange {
     dispatcher: Arc<Dispatcher>,
     policy: Arc<DnsPolicy>,
     stats: Arc<TunnelStats>,
-    reply_tx: mpsc::Sender<UdpMsg>,
+    reply_tx: mpsc::Sender<UdpReply>,
     state: Arc<std::sync::Mutex<DnsCache>>,
     pool: Arc<DnsPools>,
 }
@@ -1051,8 +1134,18 @@ fn spawn_dns_exchange(job: DnsExchange) {
         // answer (a panic, or the task dropped): queries for the same name
         // would otherwise wait on it until the tunnel stops.
         let mut in_flight = InFlight(key.as_ref().map(|key| (state.clone(), key.clone())));
-        let result =
-            crate::dns_client::resolve(&policy, server, &payload, &outbound_for, &pool).await;
+        // The request may start or move to a fallback after this address
+        // becomes captured. Refuse even when using a cached upstream socket.
+        let route = dispatcher.ordinary_route_guard(Some(resolver.ip()));
+        let result = route
+            .run(async {
+                Ok(
+                    crate::dns_client::resolve(&policy, server, &payload, &outbound_for, &pool)
+                        .await,
+                )
+            })
+            .await
+            .unwrap_or(Err(OutboundFailure::ConnectRefused));
         in_flight.0 = None;
         let waiters = match &key {
             Some(key) => {
@@ -1081,12 +1174,19 @@ fn spawn_dns_exchange(job: DnsExchange) {
                         waiter.question_end,
                         None,
                     ) {
-                        let _ = reply_tx.send((reply, waiter.resolver, waiter.app)).await;
+                        let _ = reply_tx
+                            .send(UdpReply::ordinary_dns(
+                                (reply, waiter.resolver, waiter.app),
+                                &route,
+                            ))
+                            .await;
                     }
                 }
                 // The reply goes back from the address the app queried.
                 if let Some(app) = app {
-                    let _ = reply_tx.send((response, resolver, app)).await;
+                    let _ = reply_tx
+                        .send(UdpReply::ordinary_dns((response, resolver, app), &route))
+                        .await;
                 }
             }
             Err(failure) => {
@@ -1120,7 +1220,7 @@ impl UdpFlows {
         dispatcher: &Arc<Dispatcher>,
         interceptor: Option<&Arc<dyn FlowInterceptor>>,
         stats: &Arc<TunnelStats>,
-        replies: &mpsc::Sender<UdpMsg>,
+        replies: &mpsc::Sender<UdpReply>,
         raw: &Arc<dyn PacketWriter>,
         settings: &TunnelSettings,
     ) {
@@ -1441,7 +1541,7 @@ async fn run_udp_flow(
     dispatcher: Arc<Dispatcher>,
     interceptor: Option<Arc<dyn FlowInterceptor>>,
     stats: Arc<TunnelStats>,
-    replies: mpsc::Sender<UdpMsg>,
+    replies: mpsc::Sender<UdpReply>,
     raw: Arc<dyn PacketWriter>,
     connect_timeout: Duration,
 ) {
@@ -1469,7 +1569,7 @@ async fn run_udp_flow(
     }
     let process = flow_process(&dispatcher, move || flow_lookup::udp(app)).await;
     let opened = {
-        let open: BoxFuture<'_, io::Result<UdpFlow>> = Box::pin(async {
+        let open: BoxFuture<'_, io::Result<(UdpFlow, OrdinaryRouteGuard)>> = Box::pin(async {
             let target = TargetAddr::Ip(destination);
             let origin = FlowOrigin {
                 source: FlowSource {
@@ -1480,7 +1580,7 @@ async fn run_udp_flow(
                 ..FlowOrigin::default()
             }
             .with_process(process.as_ref());
-            dispatcher.open_origin_udp_flow(&target, None, origin).await
+            dispatcher.open_tunnel_udp_flow(&target, origin).await
         });
         tokio::time::timeout(connect_timeout, open).await
     };
@@ -1490,7 +1590,7 @@ async fn run_udp_flow(
         Ok(Err(error)) => Err(rejection(&error)),
         Err(_) => Err(None),
     };
-    let UdpFlow { mut send, recv } = match opened {
+    let (UdpFlow { mut send, recv }, route) = match opened {
         Ok(flow) => flow,
         Err(rejected) => {
             bump(&stats.udp_failed);
@@ -1529,7 +1629,11 @@ async fn run_udp_flow(
             (recv, reply) = &mut pending => {
                 let Ok(reply) = reply else { break };
                 stats.bytes_down.fetch_add(reply.len() as u64, Ordering::Relaxed);
-                if replies.send((reply, destination, app)).await.is_err() {
+                if replies
+                    .send(UdpReply::guarded((reply, destination, app), &route, UdpReplyKind::Flow))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 packets.touch();
@@ -2117,6 +2221,104 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "mesh")]
+    #[tokio::test]
+    async fn dns_exchange_and_queued_ordinary_reply_stop_at_publication() {
+        use outbound_mesh::IpNet;
+        use tokio::sync::Notify;
+
+        struct DeferredDns {
+            ready: Notify,
+            release: Notify,
+            sent: AtomicU64,
+        }
+
+        impl TcpOutbound for DeferredDns {
+            fn protocol(&self) -> &'static str {
+                "test-deferred-dns"
+            }
+
+            fn connect<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<BoxStream>> {
+                Box::pin(async {
+                    self.ready.notify_one();
+                    self.release.notified().await;
+                    self.sent.fetch_add(1, Ordering::Relaxed);
+                    Err(io::Error::other(
+                        "a captured resolver must never reach this poll",
+                    ))
+                })
+            }
+        }
+
+        let capture = crate::mesh::TunnelRouteCapture::default();
+        let outbound = Arc::new(DeferredDns {
+            ready: Notify::new(),
+            release: Notify::new(),
+            sent: AtomicU64::new(0),
+        });
+        let dispatcher = Arc::new(
+            Dispatcher::single(outbound.clone())
+                .with_direct(outbound.clone())
+                .with_mesh_route_capture(capture.clone()),
+        );
+        let resolver: SocketAddr = "10.82.0.53:53".parse().unwrap();
+        let app = "10.82.0.2:5353".parse().unwrap();
+        let old_route = dispatcher.ordinary_route_guard(Some(resolver.ip()));
+        let queued = UdpReply::ordinary_dns((vec![1], resolver, app), &old_route);
+        let (reply_tx, mut replies) = mpsc::channel(1);
+        let stats = Arc::new(TunnelStats::default());
+        spawn_dns_exchange(DnsExchange {
+            payload: dns::query(7, "example.com", dns::TYPE_A).unwrap(),
+            app: Some(app),
+            resolver,
+            key: None,
+            server: 0,
+            proxied: false,
+            permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            dispatcher: dispatcher.clone(),
+            policy: Arc::new(DnsPolicy::tcp(
+                "192.0.2.53:53".parse().unwrap(),
+                Duration::from_secs(5),
+            )),
+            stats: stats.clone(),
+            reply_tx,
+            state: Arc::default(),
+            pool: Arc::default(),
+        });
+        tokio::time::timeout(Duration::from_secs(5), outbound.ready.notified())
+            .await
+            .unwrap();
+        capture.remember_for_test(&[IpNet::parse("10.82.0.53/32").unwrap()]);
+        outbound.release.notify_one();
+        assert!(tokio::time::timeout(Duration::from_secs(5), replies.recv())
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(outbound.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.dns_failed.load(Ordering::Relaxed), 1);
+
+        let written = Arc::new(AtomicU64::new(0));
+        let counter = written.clone();
+        let sink = move |_: &[u8]| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        };
+        let (route, kind) = queued.route.unwrap();
+        write_guarded_udp_reply(&route, kind, &queued.datagram.0, &sink, &stats);
+        let queued_udp =
+            UdpReply::guarded((vec![2], resolver, app), &old_route, UdpReplyKind::Flow);
+        let (route, kind) = queued_udp.route.unwrap();
+        write_guarded_udp_reply(&route, kind, &queued_udp.datagram.0, &sink, &stats);
+        assert_eq!(written.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.dns_failed.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.udp_dropped.load(Ordering::Relaxed), 1);
+        let unrelated = dispatcher.ordinary_route_guard(Some("10.82.0.54".parse().unwrap()));
+        write_guarded_udp_reply(&unrelated, UdpReplyKind::Flow, &[1], &sink, &stats);
+        assert_eq!(written.load(Ordering::Relaxed), 1);
+    }
 
     #[cfg(feature = "mesh")]
     #[test]

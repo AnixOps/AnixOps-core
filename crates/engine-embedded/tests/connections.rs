@@ -1307,6 +1307,7 @@ fn reset_network_flushes_the_tunnel_dns_cache_and_pools() {
             qtype: TYPE_A,
             server: 0,
             proxied: true,
+            resolver: None,
         };
         let now = Instant::now();
         let before = {

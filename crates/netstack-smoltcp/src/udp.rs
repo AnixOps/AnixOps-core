@@ -150,6 +150,21 @@ fn build(data: &[u8], src: SocketAddr, dst: SocketAddr) -> Option<AnyIpPktFrame>
     }
 }
 
+impl WriteHalf {
+    /// Encodes one reply to inject at the TUN boundary, with the same rules
+    /// and drop accounting as the stack's UDP sink.
+    pub fn encode_reply(&self, (data, src, dst): UdpMsg) -> Option<Vec<u8>> {
+        if data.is_empty() {
+            return None;
+        }
+        let packet = build(&data, src, dst);
+        if packet.is_none() {
+            self.stats.count_udp_unsendable();
+        }
+        packet
+    }
+}
+
 impl Sink<UdpMsg> for WriteHalf {
     type Error = std::io::Error;
 
@@ -161,16 +176,8 @@ impl Sink<UdpMsg> for WriteHalf {
     }
 
     fn start_send(mut self: Pin<&mut Self>, item: UdpMsg) -> Result<(), Self::Error> {
-        let (data, src_addr, dst_addr) = item;
-
-        if data.is_empty() {
-            return Ok(());
-        }
-
-        // Dropped like a datagram lost on the way; the channel slot
-        // `poll_ready` reserved stays reserved for the next one.
-        let Some(packet) = build(&data, src_addr, dst_addr) else {
-            self.stats.count_udp_unsendable();
+        // A dropped packet leaves the reserved channel slot for the next one.
+        let Some(packet) = self.encode_reply(item) else {
             return Ok(());
         };
 

@@ -25,6 +25,8 @@ pub mod quic_sniff;
 pub mod registry;
 pub mod reject;
 pub mod sniff;
+#[doc(hidden)]
+pub mod write_fence;
 
 use std::fmt;
 use std::future::Future;

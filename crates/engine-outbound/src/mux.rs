@@ -40,7 +40,8 @@
 
 pub mod fair;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -52,7 +53,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use self::fair::{Discipline, FairQueue};
+use self::fair::{Discipline, FairQueue, QueuedFence};
+use crate::write_fence::WriteFence;
 use crate::{BoxFuture, BoxStream, TargetAddr, TcpOutbound, UdpFlow};
 
 /// The name a client connects to for a multiplexed connection.
@@ -314,7 +316,11 @@ impl MuxOutbound {
 
     async fn dial(&self) -> io::Result<Arc<Session>> {
         let target = TargetAddr::Domain(DESTINATION.to_string(), DESTINATION_PORT);
-        let stream = match self.inner.connect(&target).await {
+        // The pooled carrier can carry streams for several destinations. Its
+        // own setup must not inherit the first caller's logical stream fence.
+        let dial = WriteFence::without(|| self.inner.connect(&target));
+        tokio::pin!(dial);
+        let stream = match poll_fn(|cx| WriteFence::without(|| dial.as_mut().poll(cx))).await {
             Ok(stream) => stream,
             Err(error) => {
                 self.stats.session_failures.fetch_add(1, Ordering::Relaxed);
@@ -482,10 +488,10 @@ struct Times {
 }
 
 impl Session {
-    fn start(stream: BoxStream, settings: &MuxSettings, stats: Arc<MuxStats>) -> Arc<Self> {
+    fn new(discipline: Discipline) -> Self {
         let now = Instant::now();
-        let session = Arc::new(Self {
-            queue: FairQueue::new(settings.discipline),
+        Self {
+            queue: FairQueue::new(discipline),
             streams: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
             active: AtomicUsize::new(0),
@@ -497,7 +503,11 @@ impl Session {
                 idle_since: now,
                 ping_sent: None,
             }),
-        });
+        }
+    }
+
+    fn start(stream: BoxStream, settings: &MuxSettings, stats: Arc<MuxStats>) -> Arc<Self> {
+        let session = Arc::new(Self::new(settings.discipline));
         session
             .queue
             .push_control(vec![SESSION_VERSION, SESSION_YAMUX]);
@@ -536,12 +546,18 @@ impl Session {
         // SYN, then the request; both ahead of the stream's data.
         let mut opening = header(YAMUX_WINDOW_UPDATE, FLAG_SYN, id, 0).to_vec();
         opening.extend_from_slice(&data_frame(0, id, &request));
-        if !self.queue.push(id, opening) {
+        let fence = WriteFence::current();
+        let queued = fence.clone().map(|fence| QueuedFence {
+            fence,
+            shared_carrier: false,
+        });
+        if !self.queue.push_guarded(id, opening, queued) {
             let stream = MuxStream {
                 session: self.clone(),
                 id,
                 state,
                 reused,
+                fence,
             };
             drop(stream);
             return Err(io::ErrorKind::NotConnected.into());
@@ -551,6 +567,7 @@ impl Session {
             id,
             state,
             reused,
+            fence,
         })
     }
 
@@ -592,6 +609,17 @@ impl Session {
             state.reset = true;
         }
         state.wake();
+    }
+
+    fn reject_lane(&self, id: u32) {
+        if let Some(state) = self.stream(id) {
+            let mut state = lock(&state);
+            state.reset = true;
+            state.wake();
+        }
+        self.queue.discard(id);
+        self.queue
+            .push_control(header(YAMUX_WINDOW_UPDATE, FLAG_RST, id, 0).to_vec());
     }
 
     /// No new streams; closes once the last stream ends.
@@ -662,6 +690,85 @@ impl Session {
     }
 }
 
+/// Writes one guarded chunk and flushes it under the same fence. Before
+/// any bytes have left, revocation can drop just this lane. After a partial
+/// write, omitting its tail would corrupt the shared Yamux byte stream.
+async fn write_guarded(
+    writer: &mut (impl AsyncWrite + Unpin),
+    bytes: &[u8],
+    fence: &WriteFence,
+) -> io::Result<bool> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let step = poll_fn(|cx| {
+            fence
+                .try_scope(|| {
+                    Pin::new(&mut *writer)
+                        .poll_write(cx, &bytes[offset..])
+                        .map(|result| result.map(Some))
+                })
+                .unwrap_or(Poll::Ready(Ok(None)))
+        })
+        .await?;
+        let Some(step) = step else {
+            return if offset == 0 {
+                Ok(false)
+            } else {
+                Err(io::ErrorKind::ConnectionAborted.into())
+            };
+        };
+        if step == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        offset += step;
+    }
+    poll_fn(|cx| {
+        fence
+            .try_scope(|| Pin::new(&mut *writer).poll_flush(cx))
+            .unwrap_or(Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())))
+    })
+    .await?;
+    Ok(true)
+}
+
+async fn write_loop(
+    session: &Session,
+    mut writer: impl AsyncWrite + Unpin,
+    guarded_pending: &mut bool,
+) -> io::Result<()> {
+    while let Some(batch) = session.queue.next_chunks(BATCH).await {
+        let mut rejected = HashSet::new();
+        for chunk in batch.chunks {
+            if let Some((id, fence)) = chunk.guarded {
+                if rejected.contains(&id) {
+                    continue;
+                }
+                *guarded_pending = true;
+                let written = write_guarded(&mut writer, &chunk.bytes, &fence.fence).await?;
+                if !written && fence.shared_carrier {
+                    // This lane is itself a carrier. Dropping only this frame
+                    // would break that stream, and already coalesced plain
+                    // bytes may also belong to it.
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                *guarded_pending = false;
+                if !written {
+                    session.reject_lane(id);
+                    rejected.insert(id);
+                }
+            } else {
+                writer.write_all(&chunk.bytes).await?;
+                writer.flush().await?;
+            }
+        }
+        if !batch.trailing.is_empty() {
+            writer.write_all(&batch.trailing).await?;
+            writer.flush().await?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs a connection: its writer, its reader and its watchdog.
 async fn run(
     session: Arc<Session>,
@@ -670,13 +777,8 @@ async fn run(
     stats: Arc<MuxStats>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let write = async {
-        while let Some(batch) = session.queue.next_batch(BATCH).await {
-            if writer.write_all(&batch).await.is_err() || writer.flush().await.is_err() {
-                return;
-            }
-        }
-    };
+    let mut guarded_pending = false;
+    let write = write_loop(&session, &mut writer, &mut guarded_pending);
     let read = read_loop(&session, &mut reader);
     let watch = async {
         let mut ticker = tokio::time::interval(WATCH);
@@ -696,7 +798,11 @@ async fn run(
         _ = watch => {}
     }
     session.shutdown();
-    let _ = writer.shutdown().await;
+    // A graceful shutdown could flush a guarded frame after revocation or
+    // after the watchdog or reader cancelled a guarded write in progress.
+    if !guarded_pending {
+        let _ = writer.shutdown().await;
+    }
 }
 
 async fn read_loop<R: AsyncRead + Unpin>(session: &Session, reader: &mut R) -> io::Result<()> {
@@ -840,6 +946,7 @@ pub struct MuxStream {
     state: Arc<Mutex<StreamState>>,
     /// The connection carried a stream before this one.
     reused: bool,
+    fence: Option<WriteFence>,
 }
 
 impl MuxStream {
@@ -849,6 +956,15 @@ impl MuxStream {
                 .queue
                 .push_control(header(YAMUX_WINDOW_UPDATE, 0, self.id, credit).to_vec());
         }
+    }
+
+    fn queued_fence(&self) -> Option<QueuedFence> {
+        WriteFence::current()
+            .or_else(|| self.fence.clone())
+            .map(|fence| QueuedFence {
+                fence,
+                shared_carrier: self.fence.is_none(),
+            })
     }
 }
 
@@ -927,7 +1043,11 @@ impl AsyncWrite for MuxStream {
         if !this
             .session
             .queue
-            .push(this.id, data_frame(0, this.id, &buf[..n]))
+            .push_guarded(
+                this.id,
+                data_frame(0, this.id, &buf[..n]),
+                this.queued_fence(),
+            )
         {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -956,7 +1076,11 @@ impl AsyncWrite for MuxStream {
         }
         lock(&this.state).local_fin = true;
         let fin = header(YAMUX_WINDOW_UPDATE, FLAG_FIN, this.id, 0).to_vec();
-        if !this.session.queue.push(this.id, fin) {
+        if !this.session.queue.push_guarded(
+            this.id,
+            fin,
+            this.queued_fence(),
+        ) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         Poll::Ready(Ok(()))
@@ -985,6 +1109,125 @@ impl Drop for MuxStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refuses a fence after the writer's first guarded poll. In partial
+    /// mode that poll commits one byte; otherwise the carrier is still blocked.
+    struct RevokingWriter {
+        allowed: Arc<AtomicBool>,
+        partial: bool,
+        written: Vec<u8>,
+    }
+
+    impl AsyncWrite for RevokingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if WriteFence::current().is_none() {
+                self.written.extend_from_slice(bytes);
+                return Poll::Ready(Ok(bytes.len()));
+            }
+            self.allowed.store(false, Ordering::Relaxed);
+            if self.partial {
+                self.written.push(bytes[0]);
+                Poll::Ready(Ok(1))
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn fence(allowed: Arc<AtomicBool>) -> WriteFence {
+        WriteFence::new(move |run| {
+            if !allowed.load(Ordering::Relaxed) {
+                return false;
+            }
+            run();
+            true
+        })
+    }
+
+    #[tokio::test]
+    async fn opening_and_payload_of_a_revoked_lane_do_not_block_its_sibling() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let fence = fence(allowed.clone());
+        let session = Arc::new(Session::new(Discipline::Fifo));
+        let target = TargetAddr::Domain("guarded.example".to_owned(), 80);
+        let mut guarded = fence.scope(|| session.open(&target)).unwrap();
+        guarded.write_all(b"guarded payload").await.unwrap();
+
+        let sibling_target = TargetAddr::Domain("sibling.example".to_owned(), 80);
+        let mut sibling = session.open(&sibling_target).unwrap();
+        sibling.write_all(b"sibling payload").await.unwrap();
+
+        let mut carrier = RevokingWriter {
+            allowed,
+            partial: false,
+            written: Vec::new(),
+        };
+        let mut guarded_pending = false;
+        let mut drive = Box::pin(write_loop(&session, &mut carrier, &mut guarded_pending));
+        // Drive through the rejection and sibling frames until the writer is
+        // waiting for more work, without racing a separate writer task.
+        poll_fn(|cx| {
+            assert!(drive.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        poll_fn(|cx| {
+            assert!(drive.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(drive);
+
+        assert!(lock(&guarded.state).reset);
+        assert!(!lock(&sibling.state).reset);
+        assert!(!guarded_pending);
+        let mut expected = header(YAMUX_WINDOW_UPDATE, FLAG_SYN, sibling.id, 0).to_vec();
+        expected.extend_from_slice(&data_frame(
+            0,
+            sibling.id,
+            &stream_request(&sibling_target).unwrap(),
+        ));
+        expected.extend_from_slice(&data_frame(0, sibling.id, b"sibling payload"));
+        expected.extend_from_slice(&header(YAMUX_WINDOW_UPDATE, FLAG_RST, guarded.id, 0));
+        assert_eq!(carrier.written, expected);
+    }
+
+    #[tokio::test]
+    async fn revoking_a_partially_written_frame_stops_the_shared_writer() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let fence = fence(allowed.clone());
+        let session = Arc::new(Session::new(Discipline::Fifo));
+        let target = TargetAddr::Domain("guarded.example".to_owned(), 80);
+        let _guarded = fence.scope(|| session.open(&target)).unwrap();
+        let _sibling = session.open(&target).unwrap();
+
+        let mut carrier = RevokingWriter {
+            allowed,
+            partial: true,
+            written: Vec::new(),
+        };
+        let mut guarded_pending = false;
+        let error = write_loop(&session, &mut carrier, &mut guarded_pending)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(guarded_pending);
+        assert_eq!(carrier.written, vec![0]);
+    }
 
     #[test]
     fn settings_follow_sing_box() {
