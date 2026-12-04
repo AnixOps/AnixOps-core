@@ -6,6 +6,108 @@
 
 本节不直接编辑：未发布的条目以片段文件放在 [`changelog.d/`](changelog.d/README.md)，发布准备时编译进版本小节。
 
+## v0.4.0-rc.1 - 2026-12-04
+
+本候选版用于验收区域、边界节点、区域间骨干、宿主组、地址分配、大陆中继和外部网络桥接。公开构建兼容常见规则语法。
+
+### 从 0.3 升级
+
+- 嵌入式组网默认关闭，省略 `allow_mesh` 等同于设置 `"allow_mesh": false`。客户端按运行实例的 `capabilities.mesh` 判断组网是否可用。Apple C 接口保留 ABI 1 和配置 schema 1。能力集 8 提供同一次原生隧道内的运行实例替换接口，客户端随正式内核 pin 更新握手。
+- Agent 读取 `GET /v1/status` 的能力列表，再下发区域、迁区、宿主组、骨干或外部桥接配置。请求字段与拒绝行为见[组网状态接口](docs/architecture/mesh-status.md#节点-http-接口的当前实现)。
+- 启用区域或骨干前，核对节点构建、区域目录、边界节点和链路。Linux 完整节点升级和回退前，按[运维说明](docs/manual-intervention.md)核对主机锁、旧活动标记和转发状态。
+
+### 验收范围
+
+- P01–P03 待私有骨干实验床验证区域分区、跨区域绕行与回切。P04 宿主组、P09 外部桥接及 E14 旧网迁移授权与撤回待公开组网实验床验证。各项结论须附候选提交对应的 Actions 运行记录。
+- P05 旧网双模式互通和 P06 旧网经桥接迁移的兼容对端测试夹具及执行记录仍待补充。P11 OpenWrt 镜像入网随 0.5 验收。P07、P08 已在实验床登记为自定义路径回归用例。自定义路径交付、OpenWrt 软件包及 LuCI、无 Agent 安装器的发布验收在 0.5 进行。OpenWrt 的 ARMv5 和 MIPS 构建暂缓。
+- P10 验证独立节点的内网解析。嵌入式隧道的 TCP DNS 及 UDP 截断后的 TCP 重试仍走常规转发。原生客户端迁区操作还需运行实例声明申请能力，并接入受管设备的认证请求链路。
+
+### 正式版发布后的可选自测
+
+- 确认桥接节点同时加入外部组网和我方组网。
+- 在面板中仅授权指定成员或宿主组。
+- 手机只开启我方客户端，确认可以访问外部组网中的目标服务。
+- 确认未授权成员访问被拒。
+- 确认外部组网看不到我方组网网段。
+- 确认未导入默认路由。
+
+### 回退到 0.3
+
+- 升级前备份现有运行配置和状态目录。回退时停止 0.4 节点，以原版本和升级前的备份启动，再确认 Agent 下发的配置受旧版本支持。
+- Linux 主机使用外部网络桥接或子网转发时，停止 0.4 节点并确认主机规则已撤销。异常退出后，先按运维说明用 0.4 的 `restore-host` 清理，再启动旧版本。
+
+### Security
+
+- tokio 升级到 1.53.3，修复 RUSTSEC-2026-0386；组网节点的 TUN 设备随之改用 tokio 新的文件描述符注册接口，行为不变。
+- 组网、VLESS 入站与出站、TLS 外观模块改用 x25519-dalek 3（curve25519-dalek 5），不再经自有代码引入受 RUSTSEC-2026-0620 影响的 curve25519-dalek 4；X25519 计算结果不变。WireGuard 协议模块的依赖链仍使用 x25519-dalek 2，对应的审计忽略项保留。
+- 用户态 TCP/IP 协议栈升级到 smoltcp 0.13.1，使用修复了 RustSec 内存安全与并发问题的 heapless 0.9.4。保留原有的 IPv4 与 IPv6 ICMP 回显行为。
+
+### Fixed
+
+- 修复多个测试用“绑定后释放”的端口充当拒绝连接的目标，并行测试可能抢到该端口而偶发失败；改为保持绑定但不监听，直到测试结束。
+
+### Mesh
+
+- 外部网络桥接：桥接表名单读不出时活动标记记下 `lost` 并持续告警，需运维清除残留连接后手工删除标记；规范更正主机锁为重试约 2 秒；外部路由显示名不能只由不可见字符组成（#460 复审 L-B、L-C、N-2）。
+- 组网保活：节点收到自己 Ping 的回显（Pong 保持原包头，to 为对端）时不再当作中继包转发，此前保活只在双方 seq 碰巧一致时成立，seq 错开后连接会在约 10 秒后以超时关闭，不中继的节点收不到任何应答；保活延迟随之恢复为真实往返时间。已建立的连接关闭时在 stderr 输出 warning 及原因。
+- Linux 路由对宿主组地址段只转发、不做地址转换（需求 R21，规范 §15.7 第 3 条）：路由表的 `forward` 链仍放行全部承载网段（`routes_*`），`postrouting` 的 masquerade 只针对普通通告子网（新增 `nat_*` 集合），组地址段不再被源地址转换；连接跟踪清理按 `nat_*` 选择带转换标记的条目，崩溃清理与活动标记不变。
+- 宿主组网关在 macOS 上只转发、不再对组地址段做源地址转换（需求 R21，审计 L-6）：pf `nat` 规则只含普通通告子网，没有普通子网需要转换时只改转发开关，不要求 pf 的 `com.apple` 锚点，也不启用 pf、不取令牌；Windows 节点无法在不转换地址的前提下承载组地址段（WinNAT 不能排除目的地），让出全部组地址段并告警 `advertise_withdrawn`（每段只告警一次），该组须有另一平台的网关承载，普通子网行为不变；只担任组地址段、没有监听端口的 Windows 节点不改主机、不长期持主机锁：每个进程只做一次遗留改动回收（转发记录、防火墙规则、地址转换对象，不依赖转发记录是否存在，成功或失败都只试一次），只在回收期间持主机锁，随后释放并不带锁运行。macOS 与 Windows 受管网络的主机侧告警随 `host_groups` 的变化更新，已删除的组地址段不再出现在状态中（复审 F-L2）。
+- 无 Agent 设备地区测量的后续修正（#451 审计 L-1、L-3、L-5，#467 复核 L-1、L-2、N-1、N-2）：接入测量到 60 秒总时限时不再丢弃全部结果，已测完的边界节点照常计入（`outbound_mesh::region::round::measure_within`，新增 `RoundResult.skipped`、`timed_out`，记录 `measure_partial`）；一轮至多探测 384 个边界节点（`MAX_PROBE_TARGETS`，按地区轮流取、次序固定），并在选目标时再次排除广播、组播、未指定地址；非 `region-request` 的子命令带 `--region`、`--reason`、`--withdraw` 时以退出码 2 拒绝；补测试：地区被拒时不应用任何网络、传输错误与超时的降级、关闭地区测量时不发目录请求；`mesh-status.md` 改正设备模式的能力声明，`mesh-device.md` 改为五个命令。
+- 无 Agent 设备（Linux）：状态目录归非 root 用户时，root 启动的 `device`、`enroll`、`device-status`、`subnet-request`、`region-request` 先切换为该用户再打开状态目录（`setgroups(0)`、`setgid`、`setuid`，`PR_SET_NO_NEW_PRIVS`，切换后自检，任何一步失败即退出），`device` 只保留 `CAP_NET_ADMIN`（bounding 集一并收窄），其余子命令不保留能力；状态目录归 root 或不存在时行为不变；`enroll --token-file` 在切换前读入。`capabilities` 增加 `identity_switch` 与命令 `device-config`。新子命令 `device-config --state-dir DIR` 切换后经目录描述符读取 `config.json`（不跟随链接、只读普通文件、至多 1 MiB，以非阻塞方式打开，命名管道不再使读取挂住），只打印防火墙需要的 `role`、`listen`（`transport`、`port`）与 `subnets.advertise`。状态套接字交给 `anixops-mesh` 组时被系统拒绝（`EPERM`）改为保持进程自己的组、权限 0600。见 `docs/deploy/mesh-device.md`「运行身份」。
+- 骨干链路探测在定时器略早触发时仍保持每秒一次：此前距上次实际发送不足 1 秒（如 0.998 秒）的触发被跳过，实际间隔趋近 1.5–2 秒，30 个探测的窗口跨度约 45 秒，抖动要在恢复后 43–50 秒才清除，回切超过 72 秒上限。现按每秒一次的节拍推算发送时刻，早到不超过 250 毫秒照常发送，晚到或停顿后只补发一个，平均速率不超过每秒一个（规格 §17.3.4、附录 A.4）。
+- Linux 受管网络接入主机改动（需求 R10）：通告子网的完整节点在 `anixcore` 管理的网络里也装 nftables 路由表并开启 IPv4 转发（与 `anixops-mesh run` 同一套规则），同一进程的网络共用桥接用的主机锁、活动标记与转发开关，停止网络只删自己的表，进程退出时在持锁且标记存在时清理并写回转发原值；第一个需要路由器的网络才取主机锁（取不到时该进程直到重启都不做路由，不通告子网并告警 `subnet_router_lock_held`），不影响 `mesh_external_bridge` 能力是否列出。活动标记在路由器与桥接安装前都改为合并写入（记录 `ip_forward` 原值为 0 的标志只增不减，标记的读改写在进程内串行）；最后一个持有者把转发写回 0 后清除该标志，运维之后自己打开转发时，退出或崩溃清理不会再把它改回 0；启动清理失败后路由器清理成功时告警 `external_bridge_cleanup_failed` 随之消除；`subnet_router_lock_held` 在受管模式下只出现在各网络的 `alerts` 中，到该网络重启。承载网段（含宿主组地址段）变化时所有平台都重启该网络，宿主组的转发不再按 Linux 当前的转发开关热判断（IPv4 转发未开时受管 Linux 节点改为开启转发，而不是让出组地址段）。
+- 组网：骨干状态 `counters` 新增 `bad_message_reasons`，按 `unknown_link`、`link_not_secure`、`decode`、`not_member`、`region_mismatch`、`prefix_conflict`、`unknown_neighbor`、`seq_duplicate` 给出 `bad_message` 的原因分解（键固定、始终全部给出），`bad_message` 保持为各项之和。
+- OpenWrt：`anixops-mesh` 以非 root 服务用户 `anixops-mesh` 运行。软件包建用户与组，状态目录 `/etc/anixops-mesh` 为 0700 属该用户；init 脚本每次启动把 root 所有（或属主已不存在）的旧目录迁移给它，属其他现存用户时拒绝启动。防火墙脚本与 LuCI 不再直接读取状态目录中的文件，改经 `anixops-mesh device-config`（限时；`device-config` 新增顶层 `regions`）。`device` 的 `CAP_NET_ADMIN` 同时进入 inheritable 与 ambient 集，供 `nft` 子进程使用。
+- OpenWrt：init 脚本启动程序前以 root 预建主机目录（`anixops-mesh host-dir` 给出：有 `/run` 时在其下，OpenWrt 没有 `/run`，为 `/var/run/anixops-mesh-host/`）（0700，属服务用户；链接、其他属主、权限不符时拒绝启动），并对旧版本留下的旧锁与旧标记先执行 `anixops-mesh restore-host`，再删除无人持有的旧锁；卸载时一并清理。服务用户下通告子网的 full 节点因此照常建路由表、开启转发并通告。
+- 组网：骨干初次选路时，若到目的区域出口的直达链路已建立但仍在 10 秒稳定期内，且尚无健康直达路径，最多等待该稳定期再选路，不再先选区域内中转并被 60 秒切换间隔锁住；已有路由的路径消失时仍立即重选。
+- 组网主机目录在没有 `/run` 的主机（OpenWrt：`/var` 指向 `/tmp`，`/var/run` 在 tmpfs 上）上改用 `/var/run`：`/run` 是目录（跟随符号链接）时仍用 `/run/anixops-mesh-host/`，否则用 `/var/run/anixops-mesh-host/`；旧路径的锁 `anixops-mesh-host.lock` 与标记 `anixops-mesh-bridge-active` 同此规则。此前 OpenWrt 上目录无法创建，子网通告永远取不到主机锁（`subnet_router_lock_held`）。新增子命令 `anixops-mesh host-dir`：打印本机的主机目录路径（一行，退出码 0，仅 Linux），供 OpenWrt 的 init 脚本预建目录（规范 §15.12 第 9 条）。
+- OpenWrt：服务停止时以 root 手动执行 `anixops-mesh restore-host` 后，主机目录只含无人持有的 `host.lock` 时，init 脚本在启动时把它交给服务用户，不再拒绝启动；含活动标记 `bridge-active` 时仍拒绝，并提示先执行 `restore-host`。
+- OpenWrt：网页插件新增地区变更申请入口（开启地区测量后在设置页提交、查看与撤回申请）；`device-config` 新增当前地区代码 `region` 与各网络的申请状态 `region_requests`。
+- OpenWrt：网页插件的 `enroll`（最长约 120 秒）改为在后台运行：立即返回 `started`，由 `status` 的 `enroll_task` 报告结果（上限 180 秒，重复接入返回 `busy`），不依赖 rpcd 的延迟应答；其余调用仍为同步，受程序自身 30 秒请求限制约束。
+- OpenWrt：发布流程可把最新的正式版本发布为签名软件源（GitHub Pages）：opkg 的 `Packages` 用 usign 签名，apk 的 `packages.adb` 用 ECDSA P-256 签名，新增可选的 `anixops-mesh-keyring` 软件包用于安装与轮换公钥；由仓库变量 `OPENWRT_FEED=1` 开启，私钥只在受保护环境 `openwrt-feed` 的标签发布任务中使用。CI 用一次性密钥构建软件源，并在 OpenWrt 23.05、24.10、25.12 容器中从软件源安装（保持签名校验开启），同时检查无公钥、陌生公钥、被篡改的索引与软件包均被拒绝。
+- OpenWrt：提交签名软件源的公钥（usign 指纹 `6b603fedeeea8645`，apk 公钥 SHA-256 `e5953388…a1e6`），发布版本随附 `anixops-mesh-keyring` 软件包；部署文档列出完整指纹供首次安装核对。
+- 受管组网配置按代际应用和撤回。原生隧道更换内核运行实例时保留受管路由，避免已撤回流量走普通出站。受管路由发布后，按原始目的地址拒绝新的普通传输操作，并检查等待写回的数据报。
+- 向 Apple 客户端提供可选的组网设备编解码 C ABI，复用 Control 的接入和配置校验，并编码类型化的受管网络上报。接入和配置投影只接受允许的设备地区配置，并检查请求与运行时双方的原生密钥能力。
+- 组网地址来源（R29）：内核支持可选的 `mesh_address_allocations` 地区地址证据。有效证据给出快照的 `addressManaged`，节点程序对明确未分配的对端地址报告 `address_unmanaged`；缺省和过期均为未知。证据更新不重启网络。
+- 受管组网的虚拟地址冲突告警包含对端节点 ID。已知对端信息时，同时提供其成员实例 ID 和通告的主机名。
+- 共享 Control 设备接入、目录与配置编解码，保留独立设备程序的状态处理。嵌入式客户端可按内核声明接收地区显示信息。
+- 嵌入式配置按内核能力保护受管网络准入和地址分配信息，并避免错误日志泄露未知字段名。
+- 无 Agent 设备发现本机受管接入地址冲突时，可向支持此接口的面板申请更换 IPv4，并从新配置恢复网络。
+- 修复 OpenWrt LuCI 接入超时后，后台任务可能重新留下临时任务文件的问题。
+- 组网主机级锁与活动标记迁入主机目录（规范 §15.12 第 9 条）：锁为 `/run/anixops-mesh-host/host.lock`，标记为 `/run/anixops-mesh-host/bridge-active`，取代 `/run/anixops-mesh-host.lock` 与 `/run/anixops-mesh-bridge-active`。目录权限 0700：OpenWrt 的 init 脚本以 root 预先创建并交给服务用户，其他 Linux 上由 root 进程自行创建，非 root 进程从不创建（缺失按取不到锁处理）。打开目录带 `O_NOFOLLOW | O_DIRECTORY` 并校验：必须是目录、组和其他用户不可写、属主为当前有效用户（root 除外），否则按取不到锁处理，原因写进告警 `external_bridge_lock_held` 或 `subnet_router_lock_held` 的 `detail`；目录内的文件经目录描述符 `openat`/`unlinkat` 访问，带 `O_NOFOLLOW` 且必须是普通文件。目录内的文件还须硬链接数为 1、属主为当前有效用户或目录属主，打开时不带 `O_TRUNC`，核对通过后才 `ftruncate`（目录属主放入的硬链接不会让 root 截断别处的文件）；root 在属主不是 root 的目录中新建的文件用 `fchown` 交给目录属主，使服务用户仍能取到锁，任何取不到锁的原因（含锁文件 `EACCES`）都带原因告警。旧路径兼容（旧路径读取到 0.4.x，0.5.0 移除）：先取新锁再取旧锁，两把都取到才算持有（旧锁不存在时，root 在非 root 属主的目录中不创建、无权创建的降权进程也不创建，只用新锁；存在但打不开则取不到锁，原因写进告警）；旧标记按残留处理，清理成功后删除，无权删除（或读不出）时错误写进 `external_bridge_cleanup_failed` 的 `detail`，由 root 的 `restore-host`（OpenWrt 的 init 脚本在启动服务前执行）清理；新版本只写新标记。
+- Linux 完整节点可按明确授权在旧网和地区网络之间转发。内核核对实际接口、当前路由与网关身份，确认主机转发规则后才通告网段。撤回授权时先阻断旧路径，再撤回通告并清理本次迁移的连接状态。此功能默认关闭。
+- `external_routes`（#450 审计 M-1、L-1–L-4）：只改标注后旧 profile 的组网出站照常连接；`name` 拒绝空白与控制字符，`cidr` 拒绝默认路由与虚拟网段重叠；暂缓中的网络与桥接放行名单同时改动时也不因标注重建。
+- 外部网络桥接的启动清理（#347/#395 审计低危项）：有活动标记但清理没有完成时（找不到 `nft`、删表失败、删除连接跟踪条目失败、标记读不出），标记保留，并在顶层与每个网络的 `alerts` 中给出新告警 `external_bridge_cleanup_failed`，各网络省略 `externalBridge`；此前只写日志，找不到 `nft` 时还会删除标记。删表后未能删除的连接跟踪名单写入标记，下次启动一并删除。主机锁被占用时重试约 2 秒，避免与开关关闭进程的短暂清理撞上后整个生命周期都处于 `external_bridge_lock_held`。文档补充命名空间前提、持锁与清理失败的处理步骤和 Agent 状态文件的完整路径。
+- 边界节点不再把落在本网络某组地址段内（含相等）的其他区域汇总网段通告进本区，组变化时立即重算；本机承载网段变化（如热更新增组）后汇总网段按剩余名额重新裁剪，字段 5 合计不超过 256 条（本机设置的通告在前）。受管网络停机改为先撤回通告、等节点停止后再拆除外部网络桥接规则，撤回等待期间桥接路由不再被黑洞（规范 §15.7 第 6 条）。
+- 宿主组的组地址段不再能被拆开（需求 R25）：其他节点通告的、落在某组地址段内且前缀更长的网段（如组内单台虚拟机的 /32）记为冲突，列入 `overlaps`，不选路、不装系统路由，也不用于入站来源检查，以免任意成员截走或冒用组内单台虚拟机的流量。规范 §15.7 第 5、6 条改为与实现一致：备用网关只在网关不在线时通告；虚拟机发出的包须经当前通告者转出，部署层须让虚拟机的下一跳随通告切换。
+- 宿主组网关只通告本机承载的组地址段（需求 R10、R21），独立节点（`anixops-mesh run`）与受管网络（`anixcore`）相同：组地址段找不到承载它的本机接口、或该地址族不转发时，本节点不再充当该组的网关或备用网关（不通告、不代为通告、不接收该段流量），并告警 `advertise_withdrawn`（受管网络写在标准错误），由另一台网关接管。主机的转发设置在网络启动和组变化时读取，内核不修改它。此前 Linux 网关在 `ip_forward=0` 时仍通告组地址段，流量被丢弃，并压住备用网关。
+- 无 Agent 设备支持地区申请与撤回：打开地区测量（`enroll --regions`）时额外列出 `mesh_region_request_state`；配置中的网络可带 `region_request`（按内核校验，未打开时仍为多余字段使整份无效），保存在 `config.json` 但不交给内核网络配置；当前地区所在网络有待处理申请时地区对象的 `request_pending` 置位，不再给出迁区建议。新增子命令 `region-request --region CODE [--reason TEXT]` 与 `--withdraw`（`POST`/`DELETE /api/v5/mesh/device/region-change`），未打开地区测量时退出码 2（`regions_off`），其余退出码与 `subnet-request` 一致，面板拒绝（400、404、409、413）为 10。设备拒绝带 `responder` 的 `region`（整份配置不应用）；接入时除 401、409 外的目录问题（含 60 秒测量超时）记录 `directory_unavailable` 后不带时延继续，开始测量前输出 `measuring_regions`；接入应答中不合规的 `region` 丢弃并记录 `region_rejected`；关闭地区测量后遗留的 `region` 与 `region_request` 被忽略（`region_ignored`）。
+- 无 Agent 设备（Linux）：程序新建的状态目录在 `anixops-mesh` 组存在时为 0710、属组 `anixops-mesh`，组员可以使用 `device-status`（此前目录为 0700，只有 root 能穿过目录访问 0660 的 `status.sock`）；目录中的文件仍为 0600，组员不能列出目录。组不存在时仍为 0700，已存在的目录不改动。属组与权限经以 `O_NOFOLLOW` 打开的目录描述符修改。
+- 无 Agent 设备的上报带接管摘要：状态目录下 `takeover/takeover.json` 有未撤销的步骤时，`POST /api/v5/mesh/device/report` 另带 `takeover: {"found","stopped","error"}`，`stopped` 为停止的服务、启动项与进程名（去重排序，至多 64 项，每项至多 256 字节）；记录无法读取时只带固定文本 `takeover record unreadable`，不含路径与错误详情；没有记录或已全部回滚时不带。记录出现或变化也算上报内容的变化，随之提前上报。
+- 无 Agent 设备服务的停止有总时限：关闭运行时最多等 5 秒，主机改动的撤销卡住也不阻塞退出（未撤销的由下次启动放回）；macOS 守护进程定义设 `ExitTimeOut` 60 秒，Windows 停止等待提示改为 60 秒。
+- 无 Agent 设备的受管网络在 macOS、Windows 上接入主机改动（需求 R10，与 `anixops-mesh run` 共用 `start_host`）：Windows 上监听的完整节点加入站规则；完整节点通告子网时开转发与源地址转换，停止时撤销；只有需要主机改动的网络才做；上次异常退出留下的改动在 macOS 上于设备启动时、在 Windows 上于第一个需要主机改动的网络启动前放回，每个进程只成功放回一次；停止网络时最多等 30 秒撤销完成。本机不承载的通告网段不再通告，新增告警 `advertise_withdrawn`；Windows 主机锁被其他进程持有时告警 `subnet_router_lock_held`。设备卸载脚本停止服务后调用 `restore-host`。Linux 受管网络不变。
+- 组网端到端 P04 增加两项断言：网关主机 `ip_forward=0` 时网关不通告组地址段并告警 `advertise_withdrawn`、备用网关 10 秒内接管且流量经备用网关（开启转发并重启后网关重新通告、备用网关退出）；非网关成员通告组内 /32 时不被装为路由，流量仍经网关（需求 R10、R21、R25）。
+- 组网端到端启用宿主组（P04）、自定义路径与回落（P07、P08）、内网域名（P10）四个场景；`anixops-mesh run` 状态行新增 `advertising`、`standing_in` 与 `paths`（取值同 `GET /v1/mesh`），独立节点也能看到宿主组接管与路径回落（R9 要求报告不可达的途经点）。
+- 无 Agent 设备支持地区测量（默认关闭）：`enroll --regions` 在 `device.json` 记下 `regions`，设备列出 `mesh_region_probe`，接受配置（与接入应答）中的 `region` 并交给受管组网（先按内核的地区校验检查，不合规则整份不应用），每 6 小时测量一轮并在上报中带 `region_probe`；未打开时 `region` 仍使整份应答无效。接入时没有 `--latency` 且打开地区测量，用接入凭据读取 `GET /api/v5/mesh/device/directory` 并测一轮作为接入时延（404 则不带时延继续）。地区申请与撤回见前述设备子命令。
+- 外部网络地址的显示信息（内核 0.4，需求 R36，规范 §15.12）：组网配置接受 `external_routes: [{cidr, bridge, name?}]`（最多 256 项；`cidr` 须为规范文本且不重复，`bridge` 为设备实例 ID，`name` 为 1–64 个字符），不改变路由、通告与访问控制。嵌入式引擎的 `mesh_status` 新增 `subnets[].kind`（`host_group`、`external`、`lan`；`summary` 需成员角色，暂按 `lan` 给出）、`hostGroup`、`bridge`、`name` 与 `members[].bridgesExternal`；只改这一节时网络不重建。anixcore 不声明 `mesh_external_routes`（节点不提供成员快照），收到时照常接受、不重启网络。
+- 嵌入式引擎接入内网域名（0.3.1，用户批准的补丁版例外）：运行配置带 `allow_mesh: true` 的隧道（WireGuard 隧道除外）中，发往 53 端口的 UDP 查询里组网网络的内网域名（后缀、推算的反向区、本地区单标签主机名）由组网模块直接应答，先于 hosts、DNS 规则、Fake-IP 与上游；查不到返回 NXDOMAIN，读不懂的这类查询返回 FORMERR，都不外发。参与应答的是所有运行中且内网域名开启的网络，与 `tunnel.dns.matchDomains` 范围相同。快照 `tunnel.dns` 给出 `{"servers": ["198.18.0.2", "fd00::53"], "matchDomains": [...]}`（客户端须把这两个地址路由进隧道），`network.dnsSuffix`、`network.dnsEnabled` 给出实际取值；`tunnel.routesVersion` 也随 `matchDomains` 变化。多个网络有同一名字时合并全部地址（managed 网络在前，其余按网络加入引擎的顺序，重建后不变）。组网出站的内网域名目标改从同一名单取地址，不再交给系统解析器。只应答 UDP：经 TCP 的 DNS 查询（含 TC 后的重试）仍按规则转发；上游 DNS 服务器的出站选择不经组网分流（已知限制）。
+- 嵌入式引擎支持 `mesh_set_dns`（0.3.0 返回 `unsupported`）：可省的 `network`、`enabled`、可省的 `suffix`，本机覆盖网络配置的 `dns.enabled` 与 `suffix`；`network` 省略时作用于全部网络（含之后加入的）并清除按网络的覆盖；`suffix` 按配置同一规则校验，不合规返回 `invalid_argument`；运行中的网络不重启。覆盖在引擎停止后清除，没有引擎运行时返回 `not_found`。
+- 组网驱动启动前发出的 `dns` 变化不再被丢弃（独立节点与嵌入式引擎相同）。
+- 组网驱动启动前发出的 `native_keys`、`paths`、`host_groups` 热更新不再被丢弃：此前独立节点在启动窗口内（扫描网卡期间，最长约 10 秒）收到的这些更新会被丢掉，面板在节点启动后几秒内从 `native_keys` 撤下的密钥会一直被接纳，直到网络重启。
+- 嵌入式引擎的 `mesh_status` 快照给出名字视图 `names[]`、`refusedNames[]`（需求 R28，字段同节点管理 API）；隧道会把某个名字与其他运行中网络的地址合并应答时（全名、短名或单标签查询，不论后缀与地区），`duplicate` 为 `true`，新增可省字段 `duplicateNetworks` 按 id 字节序列出这些网络。
+- 节点程序（内核 0.4，`mesh_regions` 开启时）接受各网络配置中的 `region_request`（面板回送的迁区申请状态，附录 D.7 第 3 条），同时声明 `mesh_region_request_state`；当前区域网络的申请为 `pending` 时 `region_probe.suggestion` 为 `null`（D.9.2）。该字段不属于网络设置，只有它变化时网络不重启；`mesh_regions` 关闭时任一网络带该键（含 `null`）整份返回 400（`regions_disabled`）。
+- 嵌入式引擎的 `mesh_status` 快照据组网配置新增的 `region_info`（内核 0.4，能力 `mesh_region_info`，规范 §15.6 第 8 条）给出 `self.region`、边界成员的 `members[].role = border`、`subnets[].kind = summary` 与 `subnets[].region`（其他 `kind` 为本区域代码或 `null`）、顶层 `regions[]`（本地区在前，其余按代码字节序；`name` 恒为空串）与恒为空数组的 `links`；不给出 `self.backbone`。配置 `region_info: null | {code, directory[{code, subnet}] (≤256), border_addresses[] (≤64)}` 逐项校验（地区代码、规范化 CIDR、本地区网段须等于本网络虚拟网段、边界地址须在虚拟网段内且不重复），`kind = legacy` 的网络带非 `null` 值被拒；只显示，不改变路由、通告与访问控制，只改动这一节时运行中的网络不重建。控制命令 `capabilities` 新增 `capabilities.mesh_features`（`mesh` 为 `true` 时为 `["mesh_region_info"]`，否则为空数组），客户端只在列出 `mesh_region_info` 时注入 `region_info`。
+- 嵌入式引擎的 `subnets[].kind = summary` 判定增加条件：`cidr` 须被 `region_info.directory` 中其他地区的虚拟子网覆盖，否则按 `lan` 给出。边界节点同时担任旧网桥接时通告的旧网网段和业务网段不再被标成 `summary`（`region` 为 `null`）。规则见 `docs/architecture/mesh-status.md`（#468 审计 L-1）。
+- 宿主组网关不再静默超出路由信息字段 5 的上限（需求 R21，审计低危）：`subnets.advertise`（不含组地址段）与本机担任网关或备用网关的组数合计超过 256 时，配置被拒（独立节点）或整份 `PUT /v1/mesh` 返回 400（受管）；边界汇总网段放不下或合计被截断时，状态给出告警 `subnets_left_out`；`GET /v1/mesh` 的每个网络新增 `hostGroups[]`（`cidr`、`role`、`advertising`、`withheld`），部署层可据此跟随通告切换虚拟机的下一跳。受管拒绝的 `error` 以 `subnets_over_limit: networks[i] (tag): ` 开头；`external_bridge.routes` 与 `subnets.advertise` 一并计入上限。升级须知：原先 `subnets.advertise`、`external_bridge.routes` 与本机担任网关的组合计超过 256、靠截断仍能运行的配置，升级后会被整份拒绝（独立节点不再启动，受管 `PUT /v1/mesh` 返回 400，没有网络运行）；升级前请逐个网络核对这三项合计不超过 256。
+- 共享设备编解码提供受管客户端的类型化状态上报编码，供原生客户端登记网络公钥。
+- 嵌入式组网：网络重建时保留已启用的内网域名后缀和反向解析范围。新名单尚未就绪时，内核在本机回答暂时失败，避免把这些 UDP 查询交给上游 DNS。
+
+### 引擎
+
+- 新增控制命令 `path_latency`（`docs/architecture/connection-details.md` §5）：只在客户端发出请求时探测，不在后台探测、不写日志。对 `set_network` 给出的 `router` 发一次不需要特权的 ICMP Echo（Linux / macOS / iOS / Android 用 `SOCK_DGRAM` ICMP 套接字并经套接字保护离开物理网络，Windows 用 `IcmpSendEcho`；没有 `router` 时 `gateway` 为 `null`），对配置中前 4 个上游 DNS 服务器各发一次根域 `NS` 查询（按服务器平时的路径，不经缓存），返回 `{measured_at_ms, gateway, dns}`；失败用 `error`：`timeout`、`unreachable`、`not_permitted`（Linux 的 `ping_group_range` 不含本进程等）、`unsupported`。`timeout_ms` 默认 1000，超出 100–3000 时取边界值；同一时间只探测一次，距上次探测不到 2 秒的请求返回上次结果。
+- 连接列表（`connections`）新增可省字段（`docs/architecture/connection-details.md` §3、§4），旧字段不变，没有值时省略：`process_path`、`pid`（与 `process` 同一次进程查找得到；`PROCESS-NAME` 仍只匹配文件名）、`source`（`{"kind": "local"}`，或局域网共享设备 `{"kind": "lan", "address", "device"}`，`device` 取自 `set_devices`；`process` 对局域网设备仍写 `LAN <地址>`）、`remote_ip`（引擎已知的目标地址：IP 目标、为规则或直连解析出的地址、Fake-IP 还原后解析出的地址；经代理且未在本地解析的域名没有）、`remote_geo`（`remote_ip` 落在已加载的 `geoip-<cc>` / `asn-<number>` 规则集里的国家与 AS 号，确定地址时算一次；不做在线查询，不新增地址库）、`route_trace`（判定轨迹：试过未命中的规则最多保留最后 16 条与总数、被域名索引越过的规则数、命中的规则、策略组及选择原因、最终出口）。新增控制命令 `connection_details` / `set_connection_details`（`process`、`route_trace` 两个开关，默认都关闭，只影响之后新建的连接，到引擎停止为止有效）：`process` 打开后桌面端对每条连接都查进程，即使配置里没有 `PROCESS-NAME` 规则；`route_trace` 打开后每次规则判定才记录轨迹，关闭时不分配。开关关闭时进程查找与规则判定的行为和性能与之前相同。
+- 路径延迟的网关 ICMP 探测（`path_latency`）只接受来自被探测地址、且回显载荷与本次发送一致的应答：每次探测带独立的随机载荷并用 `recvfrom` 核对来源，修复 macOS 上无特权 ICMP 套接字会收到其他探测应答而给出错误延迟的问题。
+
 ## v0.3.0 - 2026-11-27
 
 内核 0.3 正式版，从维护分支 `release/0.3` 发布，随客户端 1.1 发布。代码与 `v0.3.0-rc.2` 相同，只改了版本号与发布说明。0.3 的组网范围：互通、TCP/UDP、前向保密、只走内网、成员与子网视图、内网域名。兼容性承诺见 [docs/compatibility-surface.md](docs/compatibility-surface.md)，补丁版 0.3.x 只含修复。以下为自 `v0.2.0` 以来的全部变更，由 `v0.3.0-rc.1`、`v0.3.0-rc.2` 两个候选版小节合并而成。
