@@ -153,7 +153,7 @@ impl Mesh {
             }
         }
         let request = parse(body).map_err(NodeError::Mesh)?;
-        if !request.legacy_forwarding.is_empty() {
+        if !request.legacy_forwarding.is_empty() && !features.contains(&forwarding_wire::FEATURE) {
             return Err(NodeError::Mesh(
                 "legacy_forwarding_disabled: forwarding is unavailable on this build".into(),
             ));
@@ -230,7 +230,11 @@ impl Mesh {
         }
         let status = self
             .control
-            .apply(request.networks, request.backbone)
+            .apply_with_legacy_forwarding(
+                request.networks,
+                request.backbone,
+                request.legacy_forwarding,
+            )
             .await
             .map_err(|error| match error {
                 ApplyError::Invalid(message) => NodeError::Mesh(message),
@@ -249,7 +253,10 @@ impl Mesh {
     pub(crate) async fn stop_all(&self) {
         let mut stopped = self.apply.lock().await;
         *stopped = true;
-        let _ = self.control.apply(Vec::new(), None).await;
+        let _ = self
+            .control
+            .apply_with_legacy_forwarding(Vec::new(), None, Vec::new())
+            .await;
         // The measurement task and the border responder end with the node.
         if self.features().contains(&REGION_FEATURE) {
             self.control.set_region(None).await;
@@ -323,8 +330,8 @@ pub struct MeshRequest {
     /// The index of the first network with a `region_request` key (`null`
     /// included); `None` when no network has one.
     pub region_request_at: Option<usize>,
-    /// Staged declarations only. Empty represents omission, null or an
-    /// explicit empty replacement. No peer status is consulted here.
+    /// Checked declarations for this full replacement. Empty represents
+    /// omission, null or an explicit empty replacement.
     pub legacy_forwarding: Vec<DecodedPair>,
 }
 

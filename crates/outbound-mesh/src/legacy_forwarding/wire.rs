@@ -17,7 +17,9 @@ use crate::status::{valid_tag, ManagedNetwork};
 use crate::IpNet;
 
 const VERSION: u32 = 1;
-const DIGEST_DOMAIN: &str = "mesh_legacy_forwarding_v1";
+/// Listed only when the managed runtime can enforce and revoke this contract.
+pub const FEATURE: &str = "mesh_legacy_forwarding_v1";
+const DIGEST_DOMAIN: &str = FEATURE;
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_PAIRS: usize = 32;
 const MAX_GRANTS: usize = 256;
