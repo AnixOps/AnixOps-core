@@ -13,15 +13,15 @@
 //! A [`Rejection`] names the field and the rule, never a value, because a
 //! value may be a network secret or a token.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use outbound_mesh::control_device::{
     self, ReplySections, REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE,
 };
 pub use outbound_mesh::control_device::{
-    config_file, device_token, enroll_request, enroll_token, kernel_body, region_request,
-    valid_region_code, valid_static_key, Config, Enrolled, Network, Rejection, Sections,
+    config_file, daemon_report_body as report_body, device_token, enroll_request, enroll_token,
+    kernel_body, region_request, valid_region_code, Config, Enrolled, Network, Rejection, Sections,
     MAX_ANSWER, MAX_LATENCIES, MAX_NETWORKS, MAX_REGION_REASON, MAX_TOKEN, NETWORK_FIELDS,
     TAG_PREFIX,
 };
@@ -54,17 +54,6 @@ pub const INTERVAL: Duration = Duration::from_secs(60);
 
 /// Longest wait after failures or a `Retry-After`.
 pub const MAX_WAIT: Duration = Duration::from_secs(600);
-
-/// A kernel instance id: 1-64 ASCII letters, digits or '-', starting with a
-/// letter or digit.
-pub fn valid_instance_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-}
 
 /// `--control`: `https://host[:port]`, nothing else. A trailing '/' is
 /// dropped; the answer has none.
@@ -349,71 +338,6 @@ fn truncate_name(name: &str, max: usize) -> &str {
     &name[..end]
 }
 
-/// The report body from the local managed mesh's state (the `GET /v1/mesh`
-/// answer): each network's `tag` becomes its region `id`, its static key is
-/// attached by network name, and the kernel's `features` go on top.
-/// Region requests are not reported: a device asks through its own
-/// endpoint (`region-request`). A network whose tag is not `mesh-<region code>` is left out.
-/// A non-null `region_probe` of the status (appendix D.9.2) goes on top
-/// verbatim: the panel refuses a malformed suggestion, so it is never
-/// rewritten here.
-pub fn report_body(status: &Value, features: &[&str], takeover: Option<&Value>) -> Value {
-    let mut keys = BTreeMap::new();
-    if let Some(list) = status.get("static_keys").and_then(Value::as_array) {
-        for item in list {
-            if let (Some(network), Some(key)) = (
-                item.get("network").and_then(Value::as_str),
-                item.get("static_key").and_then(Value::as_str),
-            ) {
-                if valid_static_key(key) {
-                    keys.insert(network.to_owned(), key.to_owned());
-                }
-            }
-        }
-    }
-    let mut networks = Vec::new();
-    if let Some(list) = status.get("networks").and_then(Value::as_array) {
-        for item in list {
-            let Value::Object(fields) = item else {
-                continue;
-            };
-            let Some(tag) = fields.get("tag").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(id) = tag
-                .strip_prefix(TAG_PREFIX)
-                .filter(|id| valid_region_code(id))
-            else {
-                continue;
-            };
-            let mut out = fields.clone();
-            out.remove("tag");
-            out.insert("id".to_owned(), json!(id));
-            if let Some(key) = keys.get(tag) {
-                out.insert("static_key".to_owned(), json!(key));
-            }
-            networks.push(Value::Object(out));
-        }
-    }
-    let mut body = Map::new();
-    if let Some(id) = status
-        .get("instance_id")
-        .and_then(Value::as_str)
-        .filter(|id| valid_instance_id(id))
-    {
-        body.insert("instance_id".to_owned(), json!(id));
-    }
-    body.insert("networks".to_owned(), Value::Array(networks));
-    body.insert("features".to_owned(), json!(features));
-    if let Some(probe) = status.get("region_probe").filter(|probe| !probe.is_null()) {
-        body.insert("region_probe".to_owned(), probe.clone());
-    }
-    if let Some(takeover) = takeover {
-        body.insert("takeover".to_owned(), takeover.clone());
-    }
-    Value::Object(body)
-}
-
 /// Waits between reads and reports: [`INTERVAL`] while Control answers,
 /// doubling after each failure up to [`MAX_WAIT`].
 #[derive(Debug, Clone, Default)]
@@ -449,6 +373,10 @@ pub fn retry_after(header: Option<&str>) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use outbound_mesh::control_device::valid_static_key;
+
     use super::*;
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";

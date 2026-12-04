@@ -49,7 +49,8 @@ int32_t networkcore_import_set_anx_license(const uint8_t *license, size_t licens
  * or transport. Check this codec's version independently of the import ABI.
  *
  * Both inputs are borrowed and may be NULL only at length zero. args is local
- * JSON (at most 16 KiB), body is unmodified Control reply bytes (at most 1 MiB).
+ * JSON (at most 16 KiB). body is at most 1 MiB and takes unmodified Control
+ * reply bytes for decoders or typed local evidence for REPORT_REQUEST.
  * out must be writable and disjoint from both inputs. Every call with non-NULL
  * out initializes it, including on failure, and it must be released with
  * networkcore_import_free_buffer. Failure returns only an IMPORT_ERR code and
@@ -81,6 +82,15 @@ int32_t networkcore_import_set_anx_license(const uint8_t *license, size_t licens
  */
 #define NETWORKCORE_MESH_DEVICE_ENROLLED 4u
 #define NETWORKCORE_MESH_DEVICE_CONFIG 5u
+/* args: {}. body: {"instance_id"?,"features":[...],"networks":[
+ * {"id","running","address"?,"static_key"?}]}.
+ * Provide current, applied managed network evidence. address is a canonical
+ * local interface address with its prefix. static_key is the public key and
+ * can be sent before admission (running=false).
+ * Supported features: mesh, mesh_address_allocations, mesh_native_keys,
+ * mesh_region_info. Output: the HTTP report request body.
+ */
+#define NETWORKCORE_MESH_DEVICE_REPORT_REQUEST 6u
 uint32_t networkcore_import_mesh_device_codec_version(void);
 int32_t networkcore_import_mesh_device_codec(uint32_t operation,
                                              const uint8_t *args, size_t args_len,

@@ -9,6 +9,12 @@ use serde_json::{json, Map, Value};
 use crate::region::directory::RegionSection;
 
 mod configuration;
+mod report;
+
+pub use report::{
+    daemon_report_body, native_report_body, NativeDeviceReport, NativeDeviceReportFeature,
+    NativeDeviceReportNetwork,
+};
 
 /// Capability for the top-level region measurement section.
 pub const REGION_PROBE_FEATURE: &str = "mesh_region_probe";

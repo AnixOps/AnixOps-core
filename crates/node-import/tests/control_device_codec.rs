@@ -69,6 +69,78 @@ fn endpoint_metadata_and_enrollment_encoding_use_control_contract() {
 }
 
 #[test]
+fn report_request_encodes_applied_native_evidence_for_control() {
+    let endpoint = call(
+        NETWORKCORE_MESH_DEVICE_ENDPOINT,
+        br#"{"endpoint":"report","status":204}"#,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint,
+        json!({
+            "method": "POST", "path": "/api/v5/mesh/device/report",
+            "sends_body": true, "outcome": "success"
+        })
+    );
+    let key = "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=";
+    let body = serde_json::to_vec(&json!({
+        "instance_id": "apple-1",
+        "features": ["mesh", "mesh_native_keys", "mesh_region_info", "mesh_address_allocations"],
+        "networks": [
+            {"id": "eu", "running": false, "address": null, "static_key": key},
+            {"id": "cn", "running": true, "address": "fd00::7/64"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        call(NETWORKCORE_MESH_DEVICE_REPORT_REQUEST, b"{}", &body).unwrap(),
+        json!({
+            "instance_id": "apple-1",
+            "features": ["mesh", "mesh_native_keys", "mesh_region_info", "mesh_address_allocations"],
+            "networks": [
+                {"id": "eu", "running": false, "static_key": key},
+                {"id": "cn", "running": true, "address": "fd00::7/64"}
+            ]
+        })
+    );
+    let empty = br#"{"instance_id":null,"networks":[],"features":[]}"#;
+    assert_eq!(
+        call(NETWORKCORE_MESH_DEVICE_REPORT_REQUEST, b"{}", empty).unwrap(),
+        json!({"networks": [], "features": []})
+    );
+}
+
+#[test]
+fn report_request_rejects_invalid_and_unreviewed_evidence_with_empty_output() {
+    let empty = br#"{"networks":[],"features":[]}"#;
+    for args in [
+        b"".as_slice(),
+        b"[]",
+        br#"{"device_token":"fixture-token"}"#,
+    ] {
+        assert_eq!(
+            call(NETWORKCORE_MESH_DEVICE_REPORT_REQUEST, args, empty),
+            Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)
+        );
+    }
+    for body in [
+        b"".as_slice(),
+        br#"{"networks":[],"features":[],"device_token":"fixture-token"}"#,
+        br#"{"networks":[],"features":["mesh","mesh"]}"#,
+        br#"{"networks":[],"features":["unknown"]}"#,
+        br#"{"networks":[{"id":"eu","running":true,"private_key":"fixture-private"}],"features":[]}"#,
+        br#"{"networks":[{"id":"eu","running":true,"address":"10.30.0.5"}],"features":[]}"#,
+        br#"{"networks":[{"id":"eu","running":true,"static_key":"fixture-key"}],"features":[]}"#,
+    ] {
+        assert_eq!(
+            call(NETWORKCORE_MESH_DEVICE_REPORT_REQUEST, b"{}", body),
+            Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)
+        );
+    }
+}
+
+#[test]
 fn enrollment_and_refresh_project_the_same_validated_inventory() {
     let networks = json!([{
         "id":"eu", "name":"mesh-eu", "kind":"managed", "secure_mode":true,

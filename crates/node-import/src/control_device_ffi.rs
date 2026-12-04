@@ -1,5 +1,5 @@
 //! Transport-free C adapter for the shared mesh device codec.
-//! Successful results contain configuration secrets or credentials. Failures
+//! Successful enrollment and configuration results can contain secrets. Failures
 //! return only an import error code and an empty buffer.
 
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use outbound_mesh::config::encode_key;
 use outbound_mesh::control_device::{
-    self as codec, Config, Endpoint, Reply, ReplySections, Sections,
+    self as codec, Config, Endpoint, NativeDeviceReport, Reply, ReplySections, Sections,
 };
 use outbound_mesh::region::directory::Directory;
 use serde::Deserialize;
@@ -26,6 +26,7 @@ pub const NETWORKCORE_MESH_DEVICE_ENROLL_REQUEST: u32 = 2;
 pub const NETWORKCORE_MESH_DEVICE_DIRECTORY: u32 = 3;
 pub const NETWORKCORE_MESH_DEVICE_ENROLLED: u32 = 4;
 pub const NETWORKCORE_MESH_DEVICE_CONFIG: u32 = 5;
+pub const NETWORKCORE_MESH_DEVICE_REPORT_REQUEST: u32 = 6;
 
 const MAX_ARGS: usize = 16 * 1024;
 const MAX_FEATURES: usize = 64;
@@ -39,7 +40,7 @@ pub extern "C" fn networkcore_import_mesh_device_codec_version() -> u32 {
 
 /// Encodes a request, inspects an endpoint or decodes a response as described
 /// in the C header. Raw response bytes go directly to the shared codec.
-/// The optional body is empty for operations that construct requests.
+/// The report request takes typed local evidence in the body.
 ///
 /// # Safety
 /// Nonempty input pointers must denote readable bytes for their corresponding
@@ -313,6 +314,15 @@ fn dispatch(operation: u32, args: &[u8], body: &[u8]) -> Result<Value, i32> {
                     .map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)?;
                 project(config, sections)
             }
+        }
+        NETWORKCORE_MESH_DEVICE_REPORT_REQUEST => {
+            let args: Value = arguments(args)?;
+            if !args.as_object().is_some_and(serde_json::Map::is_empty) {
+                return Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT);
+            }
+            let report: NativeDeviceReport =
+                serde_json::from_slice(body).map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)?;
+            codec::native_report_body(&report).map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)
         }
         _ => Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT),
     }
