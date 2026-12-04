@@ -320,8 +320,8 @@ fn dispatch(operation: u32, args: &[u8], body: &[u8]) -> Result<Value, i32> {
             if !args.as_object().is_some_and(serde_json::Map::is_empty) {
                 return Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT);
             }
-            let report: NativeDeviceReport =
-                serde_json::from_slice(body).map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)?;
+            let report: NativeDeviceReport = serde_json::from_slice(body)
+                .map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)?;
             codec::native_report_body(&report).map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)
         }
         _ => Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT),

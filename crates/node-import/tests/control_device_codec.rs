@@ -276,7 +276,10 @@ fn device_config_returns_only_checked_nested_directory_entries() {
     let allowed = json!({"name": "fra", "probe": "[2001:0db8::7]:11013", "key": key});
     let duplicate = json!({"name": "fra", "probe": "198.51.100.7:11013", "key": key});
     let refused = json!({"name": "loopback", "probe": "127.0.0.1:11013", "key": key});
-    for result in project_both(REGION_FEATURES, &config(vec![allowed, duplicate, refused.clone()])) {
+    for result in project_both(
+        REGION_FEATURES,
+        &config(vec![allowed, duplicate, refused.clone()]),
+    ) {
         assert_eq!(
             result.unwrap()["region"],
             json!({
