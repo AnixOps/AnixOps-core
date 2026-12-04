@@ -122,7 +122,7 @@ jobs:
           # A Linux full node that advertises subnets routes them through
           # its own nftables table (mesh_bridge::router).
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables
+          sudo apt-get install -y --no-install-recommends nftables strace
 
       - name: Verify managed switch defaults and individual opt-outs
         run: |

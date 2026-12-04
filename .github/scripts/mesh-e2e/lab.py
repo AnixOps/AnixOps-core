@@ -218,11 +218,16 @@ class ManagedNode:
         os.chmod(self.path, 0o600)
         self.process = None
 
-    def start(self, timeout=30):
+    def start(self, timeout=30, *, exec_trace=None):
+        command = [self.lab.anixcore, "run", "-c", self.path]
+        if exec_trace is not None:
+            # Keep wrappers and lab-side API/host checks outside the trace.
+            command = ["strace", "-ff", "-qq", "-e", "trace=execve,execveat", "-s", "512",
+                       "-o", str(exec_trace), "--", *command]
         stdout = open(self.stdout_path, "w", encoding="utf-8")
         stderr = open(self.stderr_path, "w", encoding="utf-8")
         self.process = subprocess.Popen(
-            self.machine.node_command([self.lab.anixcore, "run", "-c", self.path]),
+            self.machine.node_command(command),
             stdout=stdout, stderr=stderr, start_new_session=True)
         stdout.close()
         stderr.close()

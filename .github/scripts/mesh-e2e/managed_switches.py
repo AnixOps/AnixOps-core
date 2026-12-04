@@ -6,6 +6,7 @@ not data-plane reachability.
 """
 
 import argparse
+import re
 from pathlib import Path
 
 from lab import Lab, LabError, run
@@ -130,6 +131,45 @@ def check_shared_bridge_host(lab, machine):
         ordinary.stop()
 
 
+def check_startup_nft(lab, name, settings, *, expect_probe):
+    """Observe only this real node's descendants, never the lab's nft queries."""
+    machine = lab.machine(name)
+    # No prior node, marker, restored network or other consumer on this host.
+    if any(Path(machine.run_dir).iterdir()):
+        raise LabError(f"{name}: startup observation needs a fresh host directory")
+    node = lab.managed(machine, name, settings)
+    trace_base = Path(lab.workdir) / f"{name}-exec"
+    try:
+        node.start(exec_trace=trace_base)
+        status = node.call("GET", "/v1/status")
+        if status["status"] != 200 or node.mesh()["networks"]:
+            raise LabError(f"{name}: expected a ready management API with no networks")
+        ready = "mesh_external_bridge" in status["body"]["features"]
+        if ready != expect_probe:
+            raise LabError(f"{name}: bridge readiness {ready}, expected {expect_probe}")
+
+        # strace -ff keeps concurrent lines separate. Reading the trace before
+        # stopping the node excludes shutdown cleanup. Require a real startup
+        # sentinel even in the zero-call cases; an absent trace is not a pass.
+        calls = []
+        for trace in trace_base.parent.glob(trace_base.name + ".*"):
+            for line in trace.read_text(encoding="utf-8", errors="replace").splitlines():
+                match = re.match(r'^(?:execve\(|execveat\([^,]+, )"([^"]+)", (.*)', line)
+                if match:
+                    calls.append((match[1], match[2]))
+        if not any(path == lab.anixcore and args.rstrip().endswith("= 0") for path, args in calls):
+            raise LabError(f"{name}: real anixcore startup not found in the exec trace")
+        nft = [args for path, args in calls if Path(path).name == "nft"]
+        if expect_probe:
+            if not any('", "-f", "-"]' in args and args.rstrip().endswith("= 0") for args in nft):
+                raise LabError(f"{name}: no successful nft -f - exec for the advertised bridge")
+        elif nft:
+            raise LabError(f"{name}: empty ordinary node attempted {len(nft)} nft exec(s)")
+        print(f"{name}: node-tree startup nft execs={len(nft)}, bridge-ready={ready}")
+    finally:
+        node.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
@@ -148,6 +188,9 @@ def main():
         for key in CAPABILITIES:
             check(lab, machine, f"without-{key}", {**all_on, key: False}, CAPABILITIES.keys() - {key}, key)
         check_shared_bridge_host(lab, machine)
+        check_startup_nft(lab, "nft-omitted", {}, expect_probe=False)
+        check_startup_nft(lab, "nft-off", {"mesh_external_bridge": False}, expect_probe=False)
+        check_startup_nft(lab, "nft-on", {"mesh_external_bridge": True}, expect_probe=True)
         # Turning on a capability must not override real host availability.
         holder = machine.hold_host_lock()
         try:
