@@ -12,11 +12,12 @@
 //!
 //! This module talks ctnetlink directly (no `conntrack` program needed):
 //! one dump per address family, then one delete per selected entry, by the
-//! entry's own original tuple and zone as the dump gave them. The message
+//! entry's own original tuple, zone and ID as the dump gave them. The message
 //! encoding and parsing are plain functions, tested without a kernel.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU64;
 
 use outbound_mesh::IpNet;
 
@@ -31,6 +32,7 @@ const MSG_CT_DELETE: u16 = 2;
 
 pub(crate) const NLM_F_REQUEST: u16 = 0x1;
 pub(crate) const NLM_F_ACK: u16 = 0x4;
+const NLM_F_DUMP_INTR: u16 = 0x10;
 pub(crate) const NLM_F_DUMP: u16 = 0x300;
 pub(crate) const NLMSG_ERROR: u16 = 2;
 pub(crate) const NLMSG_DONE: u16 = 3;
@@ -43,7 +45,9 @@ const NLA_TYPE_MASK: u16 = 0x3fff;
 
 const CTA_TUPLE_ORIG: u16 = 1;
 const CTA_STATUS: u16 = 3;
+const CTA_ID: u16 = 12;
 const CTA_ZONE: u16 = 18;
+const CTA_LABELS: u16 = 22;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_IP_V4_SRC: u16 = 1;
 const CTA_IP_V4_DST: u16 = 2;
@@ -69,6 +73,10 @@ pub struct Flow {
     orig: Vec<u8>,
     /// The `CTA_ZONE` attribute as received, if any.
     zone: Option<Vec<u8>>,
+    /// The observed kernel identity. An entry with the same tuple and zone
+    /// can have been replaced between the dump and the delete.
+    id: Option<[u8; 4]>,
+    labels: Option<[u8; 16]>,
 }
 
 /// A flow for tests elsewhere in the crate.
@@ -81,6 +89,8 @@ pub(crate) fn test_flow(source: IpAddr, destination: IpAddr) -> Flow {
         source_nat: true,
         orig: Vec::new(),
         zone: None,
+        id: None,
+        labels: None,
     }
 }
 
@@ -133,6 +143,11 @@ pub fn delete_request(flow: &Flow, seq: u32) -> Vec<u8> {
     if let Some(zone) = &flow.zone {
         buf.extend_from_slice(zone);
         buf.resize(align4(buf.len()), 0);
+    }
+    if let Some(id) = flow.id {
+        buf.extend_from_slice(&((NLA_HDRLEN + id.len()) as u16).to_ne_bytes());
+        buf.extend_from_slice(&CTA_ID.to_ne_bytes());
+        buf.extend_from_slice(&id);
     }
     finish(buf)
 }
@@ -193,6 +208,8 @@ fn parse_flow(body: &[u8]) -> Option<Flow> {
     let source = address(find(ip, src_kind)?.0)?;
     let destination = address(find(ip, dst_kind)?.0)?;
     let zone = find(attrs, CTA_ZONE).map(|(_, whole)| whole.to_vec());
+    let id = find(attrs, CTA_ID).and_then(|(payload, _)| payload.try_into().ok());
+    let labels = find(attrs, CTA_LABELS).and_then(|(payload, _)| payload.try_into().ok());
     let source_nat = find(attrs, CTA_STATUS)
         .and_then(|(payload, _)| payload.get(..4))
         .is_some_and(|bytes| {
@@ -205,6 +222,8 @@ fn parse_flow(body: &[u8]) -> Option<Flow> {
         source_nat,
         orig: orig_whole.to_vec(),
         zone,
+        id,
+        labels,
     })
 }
 
@@ -231,9 +250,29 @@ pub fn parse_datagram(data: &[u8]) -> io::Result<Received> {
             ));
         }
         let kind = u16::from_ne_bytes([rest[4], rest[5]]);
+        let flags = u16::from_ne_bytes([rest[6], rest[7]]);
+        if flags & NLM_F_DUMP_INTR != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "connection dump was interrupted",
+            ));
+        }
         let body = &rest[NLMSG_HDRLEN..len];
         match kind {
-            NLMSG_DONE => received.done = true,
+            NLMSG_DONE => {
+                if let Some(code) = body.get(..4) {
+                    let code = i32::from_ne_bytes(code.try_into().expect("four bytes"));
+                    if code != 0 {
+                        received.errors.push(code);
+                    }
+                } else if !body.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated connection dump result",
+                    ));
+                }
+                received.done = true;
+            }
             NLMSG_ERROR => {
                 if body.len() >= 4 {
                     received
@@ -265,6 +304,50 @@ pub fn select<'a>(flows: &'a [Flow], sources: &[IpNet], destinations: &[IpNet]) 
             destinations
                 .iter()
                 .any(|net| net.contains(flow.destination))
+        })
+        .collect()
+}
+
+/// Select translated entries for one direction and family using an owner
+/// issued by the host, from the label bits reserved by the migration
+/// installer. Also require the bit set by the migration NAT rule itself.
+/// A tuple outside that owner's recorded scope is a conflict, not a flow
+/// this caller may delete.
+pub fn select_migration_nat<'a>(
+    flows: &'a [Flow],
+    owner: NonZeroU64,
+    family: u8,
+    sources: &[IpNet],
+    destinations: &[IpNet],
+) -> io::Result<Vec<&'a Flow>> {
+    if cfg!(target_endian = "big") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "migration connection labels require little-endian netlink",
+        ));
+    }
+    let owner_bytes = owner.get().to_le_bytes();
+    flows
+        .iter()
+        .filter(|flow| {
+            flow.labels
+                .is_some_and(|labels| labels[7] & 0x80 != 0 && labels[8..] == owner_bytes)
+        })
+        .map(|flow| {
+            if flow.id.is_none()
+                || flow.family != family
+                || !flow.source_nat
+                || !sources.iter().any(|prefix| prefix.contains(flow.source))
+                || !destinations
+                    .iter()
+                    .any(|prefix| prefix.contains(flow.destination))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "migration connection owner conflicts with its recorded direction",
+                ));
+            }
+            Ok(flow)
         })
         .collect()
 }
@@ -420,6 +503,12 @@ pub(crate) mod sys {
         if flows.is_empty() {
             return Ok(());
         }
+        if flows.iter().any(|flow| flow.id.is_none()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "connection dump omitted a flow identity",
+            ));
+        }
         let mut socket = Socket::open()?;
         let mut buffer = vec![0u8; 8 * 1024];
         for flow in flows {
@@ -481,7 +570,12 @@ mod tests {
         let proto = nested(2, &[attr(1, &[1]), attr(4, &7u16.to_be_bytes())]);
         let orig = nested(CTA_TUPLE_ORIG, &[ip.clone(), proto.clone()]);
         let reply = nested(2, &[ip, proto]);
-        let mut attrs = vec![orig, reply, attr(CTA_STATUS, &status.to_be_bytes())];
+        let mut attrs = vec![
+            orig,
+            reply,
+            attr(CTA_STATUS, &status.to_be_bytes()),
+            attr(CTA_ID, &19u32.to_be_bytes()),
+        ];
         if let Some(zone) = zone {
             attrs.push(attr(CTA_ZONE, &zone.to_be_bytes()));
         }
@@ -507,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dump_is_parsed_and_a_delete_carries_the_tuple_and_zone_back() {
+    fn a_dump_is_parsed_and_a_delete_carries_the_tuple_zone_and_id_back() {
         let mut datagram = v4_flow_message([10, 150, 0, 2], [100, 100, 0, 5], Some(3));
         datagram.extend(v4_flow_message([10, 150, 0, 9], [192, 168, 1, 1], None));
         let mut done = Vec::new();
@@ -533,11 +627,71 @@ mod tests {
         assert_eq!(u16::from_ne_bytes([delete[6], delete[7]]), 0x5);
         assert_eq!(delete[16], AF_INET);
         let attrs: Vec<u16> = attributes(&delete[20..]).map(|(k, _, _)| k).collect();
-        assert_eq!(attrs, [CTA_TUPLE_ORIG, CTA_ZONE]);
+        assert_eq!(attrs, [CTA_TUPLE_ORIG, CTA_ZONE, CTA_ID]);
+        assert_eq!(find(&delete[20..], CTA_ID).unwrap().0, &19u32.to_be_bytes());
         assert_eq!(&delete[20..20 + flow.orig.len()], flow.orig.as_slice());
         assert_eq!(
             u32::from_ne_bytes(delete[..4].try_into().unwrap()) as usize,
             delete.len()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deletion_refuses_an_unidentified_flow() {
+        let flow = test_flow(
+            "10.150.0.2".parse().unwrap(),
+            "100.100.0.5".parse().unwrap(),
+        );
+        assert_eq!(
+            sys::delete(&[&flow]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn a_partial_dump_cannot_confirm_completion() {
+        let mut interrupted = v4_flow_message([10, 150, 0, 2], [100, 100, 0, 5], None);
+        interrupted[6..8].copy_from_slice(&NLM_F_DUMP_INTR.to_ne_bytes());
+        assert_eq!(
+            parse_datagram(&interrupted).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        let mut done = Vec::new();
+        header(&mut done, NLMSG_DONE, 0, 7, 0);
+        done.truncate(NLMSG_HDRLEN);
+        done.extend_from_slice(&(-4i32).to_ne_bytes());
+        let result = parse_datagram(&finish(done)).unwrap();
+        assert_eq!(result.errors, [-4]);
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn migration_cleanup_requires_the_exact_owner_direction_and_kernel_id() {
+        let owner = NonZeroU64::new(0xa18e_d276_b43a_c821).unwrap();
+        let mut datagram = v4_flow_message([10, 150, 0, 2], [100, 100, 0, 5], None);
+        let mut labels = [0x15; 16];
+        labels[7] |= 0x80;
+        labels[8..].copy_from_slice(&owner.get().to_le_bytes());
+        datagram.extend(attr(CTA_LABELS, &labels));
+        let owned = parse_datagram(&finish(datagram)).unwrap().flows.remove(0);
+        let mut ordinary = owned.clone();
+        ordinary.labels = None;
+        let mut forward_stamp_only = owned.clone();
+        forward_stamp_only.labels.as_mut().unwrap()[7] &= 0x7f;
+        let sources = [net("10.150.0.0/24")];
+        let destinations = [net("100.100.0.0/24")];
+        let flows = [ordinary, owned, forward_stamp_only];
+        assert_eq!(
+            select_migration_nat(&flows, owner, AF_INET, &sources, &destinations).unwrap(),
+            [&flows[1]]
+        );
+        assert!(select_migration_nat(&flows, owner, AF_INET6, &sources, &destinations).is_err());
+        assert!(select_migration_nat(&flows, owner, AF_INET, &sources, &[]).is_err());
+        let mut unidentified = flows[1].clone();
+        unidentified.id = None;
+        assert!(
+            select_migration_nat(&[unidentified], owner, AF_INET, &sources, &destinations).is_err()
         );
     }
 

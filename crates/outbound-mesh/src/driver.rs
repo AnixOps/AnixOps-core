@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::config::{
@@ -339,12 +339,71 @@ pub struct Border {
     pub from_backbone: Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
 }
 
+/// An update from the local host forwarding owner of this exact driver.
+pub struct MigrationRoutes {
+    /// Strictly increasing mutation sequence for this driver's lifetime.
+    pub generation: u64,
+    /// Prefixes the host has actually made reachable. An empty set revokes
+    /// the existing migration advertisements and their source admission.
+    pub prefixes: Vec<IpNet>,
+    /// Completes after the driver has applied the update and published its
+    /// resulting snapshot, or returns the reason it rejected the update.
+    pub applied: oneshot::Sender<Result<(), &'static str>>,
+}
+
+/// The single mutation owner for a driver's migration routes.
+pub struct MigrationRouteSender {
+    sender: mpsc::Sender<MigrationRoutes>,
+    generation: u64,
+}
+
+impl MigrationRouteSender {
+    pub fn new(sender: mpsc::Sender<MigrationRoutes>) -> Self {
+        Self {
+            sender,
+            generation: 0,
+        }
+    }
+
+    /// Replace the complete installed set, or revoke it with an empty set.
+    /// Every attempt consumes a generation, including rejected or lost ones.
+    pub async fn replace(&mut self, prefixes: Vec<IpNet>) -> Result<(), &'static str> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or("migration generation exhausted")?;
+        let (applied, result) = oneshot::channel();
+        self.sender
+            .send(MigrationRoutes {
+                generation: self.generation,
+                prefixes,
+                applied,
+            })
+            .await
+            .map_err(|_| "migration driver closed")?;
+        result
+            .await
+            .map_err(|_| "migration update not acknowledged")?
+    }
+}
+
 /// Runs one network until `shutdown` turns true.
 pub async fn run(
     settings: MeshSettings,
     static_key: KeyPair,
     listeners: Listeners,
     channels: Channels,
+) -> io::Result<()> {
+    run_with_migration(settings, static_key, listeners, channels, None).await
+}
+
+/// Runs a network with an optional local channel for installed migration routes.
+pub async fn run_with_migration(
+    settings: MeshSettings,
+    static_key: KeyPair,
+    listeners: Listeners,
+    channels: Channels,
+    mut migration: Option<mpsc::Receiver<MigrationRoutes>>,
 ) -> io::Result<()> {
     let Channels {
         mut from_interface,
@@ -449,6 +508,7 @@ pub async fn run(
     // Set once the node withdrew its advertisements to stop: it closes
     // then (spec §15.7 rule 6).
     let mut closing_at: Option<Instant> = None;
+    let mut migration_generation = None;
 
     loop {
         // Relay handshakes due before the next tick (spec §9 retries).
@@ -473,6 +533,37 @@ pub async fn run(
                 let update = host_groups.borrow_and_update().clone();
                 node.set_host_groups(update.groups, update.withheld, Instant::now());
                 publish(&snapshots, snapshot(&node, local_read));
+            }
+            update = async {
+                match migration.as_mut() {
+                    Some(updates) => updates.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // A closed channel invalidates every queued grant, even if
+                // recv returned an item before reporting the closure.
+                if update.is_none() || migration.as_ref().is_some_and(mpsc::Receiver::is_closed) {
+                    migration = None;
+                    let _ = node.set_migration_subnets(Vec::new(), Instant::now());
+                    publish(&snapshots, snapshot(&node, local_read));
+                } else if let Some(update) = update {
+                    let result = if migration_generation.is_some_and(|last| update.generation <= last) {
+                        Err("stale migration generation")
+                    } else {
+                        // Consume failed mutations too: a delayed retry must
+                        // not overwrite a later replacement or revocation.
+                        migration_generation = Some(update.generation);
+                        if closing_at.is_some() && !update.prefixes.is_empty() {
+                            Err("network is shutting down")
+                        } else {
+                            node.set_migration_subnets(update.prefixes, Instant::now())
+                        }
+                    };
+                    if result.is_ok() {
+                        publish(&snapshots, snapshot(&node, local_read));
+                    }
+                    let _ = update.applied.send(result);
+                }
             }
             Ok(()) = local_networks.changed() => {
                 // Once read, a later `None` keeps the networks known.
@@ -1323,7 +1414,8 @@ mod tests {
         from_mesh: mpsc::Receiver<Vec<u8>>,
         snapshots: watch::Receiver<Snapshot>,
         local_networks: watch::Sender<Option<Vec<IpNet>>>,
-        _shutdown: watch::Sender<bool>,
+        shutdown: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<io::Result<()>>,
     }
 
     async fn start(settings: MeshSettings, listeners: Listeners) -> Running {
@@ -1347,6 +1439,17 @@ mod tests {
         paths: watch::Receiver<Vec<CustomPath>>,
         host_groups: watch::Receiver<HostGroupUpdate>,
     ) -> Running {
+        start_driver(settings, listeners, local, paths, host_groups, None)
+    }
+
+    fn start_driver(
+        settings: MeshSettings,
+        listeners: Listeners,
+        local: Option<Vec<IpNet>>,
+        paths: watch::Receiver<Vec<CustomPath>>,
+        host_groups: watch::Receiver<HostGroupUpdate>,
+        migration: Option<mpsc::Receiver<MigrationRoutes>>,
+    ) -> Running {
         let rng = SystemRandom::new();
         let static_key = KeyPair::generate(&rng).unwrap();
         let (to_mesh, from_interface) = mpsc::channel(16);
@@ -1358,7 +1461,7 @@ mod tests {
         let (_, dns) = watch::channel(DnsSettings::default());
         let (_, route_overrides) = watch::channel(Vec::new());
         let (_, foreign_routes) = watch::channel(Vec::new());
-        tokio::spawn(run(
+        let task = tokio::spawn(run_with_migration(
             settings,
             static_key,
             listeners,
@@ -1376,13 +1479,15 @@ mod tests {
                 shutdown,
                 border: None,
             },
+            migration,
         ));
         Running {
             to_mesh,
             from_mesh,
             snapshots,
             local_networks: local_tx,
-            _shutdown: shutdown_tx,
+            shutdown: shutdown_tx,
+            task,
         }
     }
 
@@ -1523,6 +1628,158 @@ mod tests {
         })
         .await
         .expect("the snapshot comes in time");
+    }
+
+    async fn start_migration_driver(
+        migration: mpsc::Receiver<MigrationRoutes>,
+        lan: IpNet,
+    ) -> Running {
+        let mut node = settings("10.144.0.1/24", "full");
+        node.relay = true;
+        node.peers.clear();
+        node.listen.clear();
+        node.advertise_subnets = vec![lan];
+        let listeners = Listeners::bind(&node).await.unwrap();
+        let (_, paths) = watch::channel(Vec::new());
+        let (_, host_groups) = watch::channel(HostGroupUpdate::default());
+        start_driver(
+            node,
+            listeners,
+            Some(Vec::new()),
+            paths,
+            host_groups,
+            Some(migration),
+        )
+    }
+
+    fn queue_migration(
+        sender: &mpsc::Sender<MigrationRoutes>,
+        generation: u64,
+        prefixes: Vec<IpNet>,
+    ) -> oneshot::Receiver<Result<(), &'static str>> {
+        let (applied, result) = oneshot::channel();
+        assert!(sender
+            .try_send(MigrationRoutes {
+                generation,
+                prefixes,
+                applied,
+            })
+            .is_ok());
+        result
+    }
+
+    async fn migration_ack(
+        result: oneshot::Receiver<Result<(), &'static str>>,
+    ) -> Result<(), &'static str> {
+        timeout(Duration::from_secs(5), result)
+            .await
+            .expect("the driver answers in time")
+            .expect("the driver acknowledges the update")
+    }
+
+    #[tokio::test]
+    async fn a_closed_migration_channel_discards_buffered_grants_and_withdraws_routes() {
+        let lan = IpNet::parse("192.168.30.0/24").unwrap();
+        let installed = IpNet::parse("10.230.0.0/24").unwrap();
+        let replacement = IpNet::parse("10.231.0.0/24").unwrap();
+        let (sender, migration) = mpsc::channel(1);
+        let running = start_migration_driver(migration, lan).await;
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 1, vec![installed])).await,
+            Ok(()),
+        );
+        assert!(running.snapshots.borrow().advertising.contains(&installed));
+
+        // On the current-thread runtime there is no yield between queuing
+        // the replacement and closing the channel.
+        let buffered = queue_migration(&sender, 2, vec![replacement]);
+        drop(sender);
+        assert!(timeout(Duration::from_secs(5), buffered)
+            .await
+            .expect("the discarded update is released")
+            .is_err());
+        assert_eq!(running.snapshots.borrow().advertising, [lan]);
+        running.task.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_migration_generations_cannot_change_published_routes() {
+        let lan = IpNet::parse("192.168.30.0/24").unwrap();
+        let migrated = IpNet::parse("10.230.0.0/24").unwrap();
+        let (sender, migration) = mpsc::channel(1);
+        let running = start_migration_driver(migration, lan).await;
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 1, vec![migrated])).await,
+            Ok(()),
+        );
+        let advertising = running.snapshots.borrow().advertising.clone();
+        assert!(advertising.contains(&migrated));
+
+        // Even a rejected mutation advances the generation. A delayed
+        // revocation must not overwrite the still-applied rules.
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 3, vec![lan])).await,
+            Err("invalid migration prefixes for this network"),
+        );
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 2, Vec::new())).await,
+            Err("stale migration generation"),
+        );
+        assert_eq!(running.snapshots.borrow().advertising, advertising);
+
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 4, Vec::new())).await,
+            Ok(()),
+        );
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 4, vec![migrated])).await,
+            Err("stale migration generation"),
+        );
+        assert_eq!(running.snapshots.borrow().advertising, [lan]);
+        running.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_withdrawing_driver_acknowledges_revocation_and_refuses_new_grants() {
+        let lan = IpNet::parse("192.168.30.0/24").unwrap();
+        let migrated = IpNet::parse("10.230.0.0/24").unwrap();
+        let (sender, migration) = mpsc::channel(1);
+        let running = start_migration_driver(migration, lan).await;
+        let mut owner = MigrationRouteSender::new(sender);
+        assert_eq!(
+            timeout(Duration::from_secs(5), owner.replace(vec![migrated]))
+                .await
+                .expect("the initial grant is answered in time"),
+            Ok(()),
+        );
+        assert!(running.snapshots.borrow().advertising.contains(&migrated));
+
+        running.shutdown.send(true).unwrap();
+        wait_for(&running, |snapshot| snapshot.withdrawing).await;
+        assert!(running.snapshots.borrow().advertising.is_empty());
+        assert_eq!(
+            timeout(Duration::from_secs(5), owner.replace(vec![migrated]))
+                .await
+                .expect("the late grant is answered in time"),
+            Err("network is shutting down"),
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(5), owner.replace(Vec::new()))
+                .await
+                .expect("the revocation is answered in time"),
+            Ok(()),
+        );
+        {
+            let snapshot = running.snapshots.borrow();
+            assert!(snapshot.withdrawing);
+            assert!(snapshot.advertising.is_empty());
+        }
+
+        timeout(Duration::from_secs(10), running.task)
+            .await
+            .expect("the node stops after withdrawal")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

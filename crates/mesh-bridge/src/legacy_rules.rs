@@ -1,0 +1,308 @@
+//! nftables rules for locally authorized legacy/managed network pairs.
+//!
+//! The caller supplies interfaces belonging to one live managed process
+//! and one generation of verified routes. No route is derived from a grant
+//! alone. The entire pair set is replaced in one transaction.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io;
+use std::num::{NonZeroU32, NonZeroU64};
+
+use outbound_mesh::routes::MAX_SUBNETS_PER_PEER;
+use outbound_mesh::scope::is_intranet_network;
+use outbound_mesh::status::MAX_MANAGED_NETWORKS;
+use outbound_mesh::IpNet;
+
+use crate::config::valid_interface;
+use crate::ruleset::{set, split};
+
+pub const TABLE: &str = "anixops_legacy_forwarding";
+
+const OWNER_MASK: u128 = u128::MAX << 64;
+// The low half otherwise belongs to other local policy. This reserved bit
+// records that our own NAT rule ran, not just that FORWARD saw the tuple.
+const NAT_COMMITTED: u128 = 1 << 63;
+const RESERVED_MASK: u128 = OWNER_MASK | NAT_COMMITTED;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Link<'a> {
+    pub index: NonZeroU32,
+    pub name: &'a str,
+}
+
+pub struct Direction<'a> {
+    pub ingress: Link<'a>,
+    pub egress: Link<'a>,
+    pub sources: &'a [IpNet],
+    pub destinations: &'a [IpNet],
+    /// Actual previously advertised destinations of this exact ingress
+    /// generation whose withdrawal has not yet been confirmed. Do not pass
+    /// raw configured aggregates or routes of another interface or claim.
+    pub protected: &'a [IpNet],
+    pub translated: &'a [IpNet],
+    /// Local owner IDs committed to recovery state before installing.
+    /// Each applies only to the translated destinations of its family.
+    pub nat_v4: Option<NonZeroU64>,
+    pub nat_v6: Option<NonZeroU64>,
+}
+
+pub fn replacement(directions: &[Direction<'_>]) -> io::Result<String> {
+    if directions.len() > MAX_MANAGED_NETWORKS * 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many migration directions",
+        ));
+    }
+    let mut links = BTreeMap::new();
+    let mut indexes = BTreeMap::new();
+    let mut paths = BTreeSet::new();
+    let mut nat_owners = BTreeSet::new();
+    let mut out = format!("table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
+    let mut allowed = String::new();
+    let mut protected = String::new();
+    let mut nat = String::new();
+    let mut translated_guard = String::new();
+
+    for (n, direction) in directions.iter().enumerate() {
+        let Direction {
+            ingress,
+            egress,
+            sources,
+            destinations,
+            protected: covers,
+            translated,
+            nat_v4,
+            nat_v6,
+        } = direction;
+        for link in [ingress, egress] {
+            if !valid_interface(link.name)
+                || links
+                    .insert(link.index, link.name)
+                    .is_some_and(|name| name != link.name)
+                || indexes
+                    .insert(link.name, link.index)
+                    .is_some_and(|index| index != link.index)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid migration interface identity",
+                ));
+            }
+        }
+        if ingress == egress
+            || !paths.insert((ingress.index, egress.index))
+            || [sources, destinations, covers, translated]
+                .into_iter()
+                .any(|prefixes| {
+                    prefixes.len() > MAX_SUBNETS_PER_PEER
+                        || prefixes.iter().any(|prefix| {
+                            prefix.address() != prefix.network() || !is_intranet_network(prefix)
+                        })
+                })
+            || translated
+                .iter()
+                .any(|target| !destinations.iter().any(|net| net.covers(target)))
+            || [(true, *nat_v4), (false, *nat_v6)]
+                .into_iter()
+                .any(|(ipv4, owner)| {
+                    let needs_nat = translated.iter().any(|net| net.is_ipv4() == ipv4);
+                    match owner {
+                        Some(owner) => {
+                            !needs_nat
+                                || cfg!(target_endian = "big")
+                                || !sources.iter().any(|source| source.is_ipv4() == ipv4)
+                                || !nat_owners.insert(owner)
+                        }
+                        None => needs_nat,
+                    }
+                })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid migration direction",
+            ));
+        }
+        let from = format!("meta iif {} iifname \"{}\"", ingress.index, ingress.name);
+        let output = format!("meta oif {} oifname \"{}\"", egress.index, egress.name);
+        let path = format!("{from} {output}");
+        let sources = split(sources);
+        let destinations = split(destinations);
+        let protected_ranges = split(covers);
+        let translated = split(translated);
+        for (family, sources, destinations, protected_ranges, translated, owner) in [
+            (
+                "ip",
+                &sources.0,
+                &destinations.0,
+                &protected_ranges.0,
+                &translated.0,
+                *nat_v4,
+            ),
+            (
+                "ip6",
+                &sources.1,
+                &destinations.1,
+                &protected_ranges.1,
+                &translated.1,
+                *nat_v6,
+            ),
+        ] {
+            let source_set = format!("source_{n}_{family}");
+            let destination_set = format!("destination_{n}_{family}");
+            let protected_set = format!("protected_{n}_{family}");
+            let translated_set = format!("translated_{n}_{family}");
+            if !destinations.is_empty() {
+                set(
+                    &mut out,
+                    &destination_set,
+                    family == "ip",
+                    true,
+                    destinations,
+                );
+                let _ = writeln!(
+                    protected,
+                    "\t\t{from} {family} daddr @{destination_set} drop"
+                );
+                if !sources.is_empty() {
+                    set(&mut out, &source_set, family == "ip", true, sources);
+                    let exact = format!("{path} {family} saddr @{source_set}");
+                    let mut exclude_translated = String::new();
+                    if let Some(owner) = owner {
+                        set(&mut out, &translated_set, family == "ip", true, translated);
+                        let owner_label = u128::from(owner.get()) << 64;
+                        let label = format!("ct label & {OWNER_MASK:#034x} == {owner_label:#034x}");
+                        let original = format!("ct direction original {label}");
+                        let translate = format!("{exact} {family} daddr @{translated_set}");
+                        let _ = writeln!(
+                            allowed,
+                            "\t\t{translate} ct direction original ct state new ct status & (confirmed | snat | dnat) == 0 ct label & {RESERVED_MASK:#034x} == 0 ct label set ct label | {owner_label:#034x}\n\t\t{translate} {original} accept"
+                        );
+                        let _ = writeln!(
+                            nat,
+                            "\t\t{output} {family} saddr @{source_set} {family} daddr @{translated_set} {original} ct label set ct label | {NAT_COMMITTED:#034x} masquerade"
+                        );
+                        let _ = writeln!(
+                            translated_guard,
+                            "\t\t{output} {family} daddr @{translated_set} {original} ct label & {NAT_COMMITTED:#034x} == {NAT_COMMITTED:#034x} ct status snat return\n\t\t{original} drop"
+                        );
+                        exclude_translated = format!(" {family} daddr != @{translated_set}");
+                    }
+                    let _ = writeln!(
+                        allowed,
+                        "\t\t{exact} {family} daddr @{destination_set}{exclude_translated} accept"
+                    );
+                }
+            }
+            if !protected_ranges.is_empty() {
+                set(
+                    &mut out,
+                    &protected_set,
+                    family == "ip",
+                    true,
+                    protected_ranges,
+                );
+                let _ = writeln!(protected, "\t\t{from} {family} daddr @{protected_set} drop");
+            }
+        }
+    }
+
+    if links.len() > MAX_MANAGED_NETWORKS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many migration interfaces",
+        ));
+    }
+    if !links.is_empty() {
+        let elements = links
+            .iter()
+            .map(|(index, name)| format!("{index} . \"{name}\""))
+            .collect::<Vec<_>>();
+        let _ = writeln!(
+            out,
+            "\tset participants {{\n\t\ttype iface_index . ifname\n\t\telements = {{ {} }}\n\t}}",
+            elements.join(", ")
+        );
+    }
+    out.push_str("\tchain forward {\n\t\ttype filter hook forward priority -5; policy accept;\n");
+    out.push_str(&allowed);
+    out.push_str(&protected);
+    if !links.is_empty() {
+        // Only authorized traffic may pass between distinct participating
+        // links, including across independent pairs. This does not govern
+        // forwarding wholly within one link or ordinary traffic to a LAN.
+        for (index, name) in &links {
+            let _ = writeln!(
+                out,
+                "\t\tmeta iif {index} iifname \"{name}\" meta oif {index} oifname \"{name}\" return"
+            );
+        }
+        out.push_str("\t\tmeta iif . meta iifname @participants meta oif . meta oifname @participants drop\n");
+    }
+    out.push_str("\t}\n");
+    if !nat.is_empty() {
+        out.push_str(
+            "\tchain postrouting {\n\t\ttype nat hook postrouting priority 95; policy accept;\n",
+        );
+        out.push_str(&nat);
+        out.push_str("\t}\n");
+        // A failed label assignment, a foreign preexisting NAT mapping or
+        // untracked traffic must not fall through and leave this host.
+        out.push_str(
+            "\tchain require_translation {\n\t\ttype filter hook postrouting priority 105; policy accept;\n",
+        );
+        out.push_str(&translated_guard);
+        out.push_str("\t}\n");
+    }
+    out.push_str("}\n");
+    Ok(out)
+}
+
+#[cfg(all(test, target_endian = "little"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translation_requires_a_reserved_direction_owner() {
+        let ingress = Link {
+            index: NonZeroU32::new(2).unwrap(),
+            name: "mesh0",
+        };
+        let egress = Link {
+            index: NonZeroU32::new(9).unwrap(),
+            name: "mesh1",
+        };
+        let sources = [IpNet::parse("10.80.0.0/24").unwrap()];
+        let destinations = [IpNet::parse("192.168.20.0/24").unwrap()];
+        let mut direction = Direction {
+            ingress,
+            egress,
+            sources: &sources,
+            destinations: &destinations,
+            protected: &[],
+            translated: &destinations,
+            nat_v4: None,
+            nat_v6: None,
+        };
+        assert!(replacement(std::slice::from_ref(&direction)).is_err());
+
+        direction.nat_v4 = NonZeroU64::new(42);
+        let script = replacement(std::slice::from_ref(&direction)).unwrap();
+        assert!(script.contains("ct label set ct label | 0x000000000000002a0000000000000000"));
+        assert!(script.contains("ct status & (confirmed | snat | dnat) == 0"));
+        assert!(script.contains("priority 105"));
+        assert!(script.contains("ct status snat return"));
+        assert!(script.contains("ip daddr != @translated_0_ip accept"));
+        let reverse = Direction {
+            ingress: egress,
+            egress: ingress,
+            sources: &destinations,
+            destinations: &sources,
+            protected: &[],
+            translated: &sources,
+            nat_v4: direction.nat_v4,
+            nat_v6: None,
+        };
+        assert!(replacement(&[direction, reverse]).is_err());
+    }
+}

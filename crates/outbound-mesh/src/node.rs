@@ -328,6 +328,8 @@ pub struct Node {
     resolver: Interceptor,
     /// What this node advertises now in field 5 (spec §15.2, §15.7).
     advertising: Vec<IpNet>,
+    /// Other mesh destinations actually carried by host migration rules.
+    migration_subnets: Vec<IpNet>,
     /// Host group ranges this node advertises as the standby gateway
     /// because no other reachable member does (spec §15.7 rule 5).
     standing_in: Vec<IpNet>,
@@ -664,6 +666,7 @@ impl Node {
             names,
             resolver,
             advertising: advertise,
+            migration_subnets: Vec::new(),
             standing_in: Vec::new(),
             neighbours_since: None,
             withdrawn: false,
@@ -829,12 +832,74 @@ impl Node {
                 .map(|group| group.cidr)
                 .collect(),
         );
-        self.routes.set_advertised(self.settings.carried_subnets());
+        let carried = self.settings.carried_subnets();
+        self.refit_migration_subnets(carried);
         let backups: Vec<IpNet> = self.backup_ranges();
         self.standing_in.retain(|cidr| backups.contains(cidr));
         self.update_advertising(now);
         self.refresh_routes_now();
         self.refresh_names();
+    }
+
+    /// Replace the prefixes whose migration rules are installed on this
+    /// exact live interface. This is a local driver update, not a new
+    /// configuration input. An empty update revokes the complete set.
+    pub fn set_migration_subnets(
+        &mut self,
+        mut prefixes: Vec<IpNet>,
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        let carried = self.settings.carried_subnets();
+        if !prefixes.is_empty()
+            && (self.withdrawn
+                || self.settings.role != crate::config::Role::Full
+                || !self.settings.relay
+                || !self.migration_subnets_fit(&prefixes, &carried))
+        {
+            return Err("invalid migration prefixes for this network");
+        }
+        if self.migration_subnets != prefixes {
+            self.migration_subnets = prefixes;
+            self.set_carried_routes(carried);
+            self.update_advertising(now);
+            self.refresh_routes_now();
+        }
+        Ok(())
+    }
+
+    fn migration_subnets_fit(&self, prefixes: &[IpNet], carried: &[IpNet]) -> bool {
+        let local = self.settings.virtual_subnets();
+        carried.len() + self.routes.border().len() + prefixes.len() <= routes::MAX_SUBNETS_PER_PEER
+            && prefixes.iter().enumerate().all(|(index, prefix)| {
+                prefix.address() == prefix.network()
+                    && crate::scope::is_intranet_network(prefix)
+                    && !local
+                        .iter()
+                        .chain(carried)
+                        .chain(self.routes.border())
+                        .chain(&prefixes[..index])
+                        .any(|other| other.overlaps(prefix))
+            })
+    }
+
+    fn refit_migration_subnets(&mut self, ordinary: Vec<IpNet>) {
+        // Restore the backbone's full allocation before considering migration.
+        self.routes.set_advertised(ordinary.clone());
+        if self.migration_subnets.is_empty() {
+            return;
+        }
+        if self.migration_subnets_fit(&self.migration_subnets, &ordinary) {
+            self.set_carried_routes(ordinary);
+        } else {
+            self.migration_subnets.clear();
+        }
+    }
+
+    fn set_carried_routes(&mut self, mut ordinary: Vec<IpNet>) {
+        ordinary.extend(self.migration_subnets.iter().copied());
+        self.routes.set_advertised(ordinary);
     }
 
     /// What this node advertises now (field 5).
@@ -933,6 +998,10 @@ impl Node {
     /// version goes up when that changes (spec §12.3).
     fn update_advertising(&mut self, now: Instant) {
         self.advertising = advertising(&self.settings, &self.standing_in, self.withdrawn);
+        if !self.withdrawn {
+            self.advertising
+                .extend(self.migration_subnets.iter().copied());
+        }
         self.announce(now);
     }
 
@@ -996,9 +1065,16 @@ impl Node {
         } else {
             &[]
         };
-        let left_out = self.routes.set_border(prefixes);
+        self.routes.set_border(prefixes);
+        if !self.migration_subnets.is_empty() {
+            self.refit_migration_subnets(self.settings.carried_subnets());
+            if self.migration_subnets.is_empty() {
+                self.update_advertising(now);
+                self.refresh_routes_now();
+            }
+        }
         self.announce(now);
-        left_out
+        self.routes.border_left_out()
     }
 
     /// An IP packet the backbone delivered for this network
@@ -2886,6 +2962,65 @@ mod tests {
         });
         let config: MeshConfig = serde_json::from_value(config).expect("config parses");
         config.validate().expect("config is valid")
+    }
+
+    #[test]
+    fn migration_routes_can_be_revoked_without_withdrawing_the_lan() {
+        let lan = IpNet::parse("192.168.30.0/24").unwrap();
+        let legacy = IpNet::parse("10.230.0.0/24").unwrap();
+        let mut settings = settings("10.144.0.1/24", true);
+        settings.advertise_subnets = vec![lan];
+        let mut net = Net::with(vec![settings]);
+        let node = &mut net.nodes[0];
+        assert_eq!(node.own_info().proxy_cidrs, vec![lan.to_string()]);
+        node.set_migration_subnets(vec![legacy], net.now).unwrap();
+        assert_eq!(
+            node.own_info().proxy_cidrs,
+            vec![lan.to_string(), legacy.to_string()]
+        );
+        let overlaps_lan = IpNet::parse("192.168.30.128/25").unwrap();
+        assert!(node
+            .set_migration_subnets(vec![overlaps_lan], net.now)
+            .is_err());
+        assert_eq!(
+            node.own_info().proxy_cidrs,
+            vec![lan.to_string(), legacy.to_string()]
+        );
+        node.set_migration_subnets(Vec::new(), net.now).unwrap();
+        assert_eq!(node.own_info().proxy_cidrs, vec![lan.to_string()]);
+    }
+
+    #[test]
+    fn migration_never_displaces_backbone_routes() {
+        let lan = IpNet::parse("192.168.30.0/24").unwrap();
+        let legacy = IpNet::parse("10.230.0.0/24").unwrap();
+        let overlapping_summary = IpNet::parse("10.230.0.0/16").unwrap();
+        let mut settings = settings("10.144.0.1/24", true);
+        settings.advertise_subnets = vec![lan];
+        let mut net = Net::with(vec![settings]);
+        let node = &mut net.nodes[0];
+
+        node.set_migration_subnets(vec![legacy], net.now).unwrap();
+        assert_eq!(node.set_border(&[overlapping_summary], net.now), 0);
+        assert!(node.set_migration_subnets(vec![legacy], net.now).is_err());
+        assert_eq!(
+            node.own_info().proxy_cidrs,
+            vec![lan.to_string(), overlapping_summary.to_string()]
+        );
+
+        node.set_border(&[], net.now);
+        assert_eq!(node.own_info().proxy_cidrs, vec![lan.to_string()]);
+        node.set_migration_subnets(vec![legacy], net.now).unwrap();
+        let full: Vec<IpNet> = (0..routes::MAX_SUBNETS_PER_PEER - 1)
+            .map(|index| IpNet::parse(&format!("10.30.{index}.0/24")).unwrap())
+            .collect();
+        assert_eq!(node.set_border(&full, net.now), 0);
+        let expected: Vec<String> = std::iter::once(&lan)
+            .chain(&full)
+            .map(IpNet::to_string)
+            .collect();
+        assert_eq!(node.own_info().proxy_cidrs, expected);
+        assert!(node.set_migration_subnets(vec![legacy], net.now).is_err());
     }
 
     struct Net {

@@ -544,6 +544,7 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
                 paths,
                 host_groups,
                 route_overrides,
+                migration_routes: None,
             },
             None,
             None,
@@ -1440,6 +1441,8 @@ pub(crate) struct Updates {
     pub host_groups: watch::Receiver<HostGroupUpdate>,
     /// New subnet route overrides (spec §15.4, `PUT /v1/mesh/subnet_route`).
     pub route_overrides: watch::Receiver<Vec<IpNet>>,
+    /// Locally installed migration routes. Standalone programs never receive these updates.
+    pub migration_routes: Option<mpsc::Receiver<driver::MigrationRoutes>>,
 }
 
 /// Runs one network over `device` until `until` resolves: moves packets
@@ -1468,6 +1471,7 @@ pub(crate) async fn serve_with(
         paths,
         host_groups,
         route_overrides,
+        migration_routes,
     } = updates;
     let mtu = usize::from(settings.mtu);
     let (to_node, from_interface) = mpsc::channel::<Vec<u8>>(QUEUE);
@@ -1549,7 +1553,7 @@ pub(crate) async fn serve_with(
     let mut wanted: Vec<IpNet> = Vec::new();
     tokio::pin!(until);
 
-    let node = tokio::spawn(driver::run(
+    let node = tokio::spawn(driver::run_with_migration(
         settings,
         static_key,
         listeners,
@@ -1567,6 +1571,7 @@ pub(crate) async fn serve_with(
             shutdown,
             border,
         },
+        migration_routes,
     ));
     let _abort = AbortOnDrop(node.abort_handle());
     let mut node = node;

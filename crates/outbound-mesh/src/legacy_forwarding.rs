@@ -507,12 +507,104 @@ pub struct RouteChanges {
     pub add: Vec<EffectiveRoute>,
 }
 
+/// One installable direction of an address-family pair. A destination is
+/// usable as a source for the reverse direction only while the reverse
+/// itself has verified virtual reachability. The installer still must
+/// confirm the complete pair on the host before publishing its routes.
+pub struct ForwardingDirection {
+    pub managed_tag: String,
+    pub legacy_tag: String,
+    pub direction: Direction,
+    pub ingress: Interface,
+    pub egress: Interface,
+    pub sources: Vec<IpNet>,
+    pub destinations: Vec<IpNet>,
+    pub translated: Vec<IpNet>,
+}
+
 impl RoutePlan {
     pub fn changes_since(&self, previous: &Self) -> RouteChanges {
         RouteChanges {
             withdraw: previous.routes.difference(&self.routes).cloned().collect(),
             add: self.routes.difference(&previous.routes).cloned().collect(),
         }
+    }
+
+    /// Produce matching source and destination sets from the same observed
+    /// generation. If either virtual direction is lost, both directions
+    /// of that family are withheld. Other families and pairs are independent.
+    pub fn forwarding_directions(&self) -> Vec<ForwardingDirection> {
+        let mut pairs = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
+        for route in &self.routes {
+            if Some(route.configuration_generation) != self.configuration_generation {
+                continue;
+            }
+            let pair = pairs
+                .entry((
+                    &route.managed_tag,
+                    &route.legacy_tag,
+                    route.prefix.is_ipv4(),
+                ))
+                .or_default();
+            match route.direction {
+                Direction::ToManaged => pair.0.push(route),
+                Direction::ToLegacy => pair.1.push(route),
+            }
+        }
+        let mut directions = Vec::new();
+        for ((managed_tag, legacy_tag, _), (to_managed, to_legacy)) in pairs {
+            let old = to_managed
+                .iter()
+                .find(|route| route.proof.class == RouteClass::LegacyVirtual);
+            let home = to_legacy
+                .iter()
+                .find(|route| route.proof.class == RouteClass::HomeVirtual);
+            let (Some(old), Some(home)) = (old, home) else {
+                continue;
+            };
+            if old.ingress != home.proof.owner
+                || home.ingress != old.proof.owner
+                || old.ingress.namespace != home.ingress.namespace
+                || old.ingress == home.ingress
+                || to_managed
+                    .iter()
+                    .any(|route| route.ingress != old.ingress || route.proof.owner != home.ingress)
+                || to_legacy
+                    .iter()
+                    .any(|route| route.ingress != home.ingress || route.proof.owner != old.ingress)
+            {
+                continue;
+            }
+            for (base, forward, reverse) in [
+                (old, &to_managed, &to_legacy),
+                (home, &to_legacy, &to_managed),
+            ] {
+                let prefixes = |routes: &[&EffectiveRoute]| {
+                    routes
+                        .iter()
+                        .map(|route| route.prefix)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                };
+                let translated_routes: Vec<_> = forward
+                    .iter()
+                    .copied()
+                    .filter(|route| route.proof.class == RouteClass::LegacyBusiness)
+                    .collect();
+                directions.push(ForwardingDirection {
+                    managed_tag: managed_tag.clone(),
+                    legacy_tag: legacy_tag.clone(),
+                    direction: base.direction,
+                    ingress: base.ingress,
+                    egress: base.proof.owner,
+                    sources: prefixes(reverse),
+                    destinations: prefixes(forward),
+                    translated: prefixes(&translated_routes),
+                });
+            }
+        }
+        directions
     }
 }
 
@@ -681,6 +773,25 @@ mod tests {
                 prefix("172.22.3.0/24")
             ])
         );
+        let directions = plan.forwarding_directions();
+        assert_eq!(directions.len(), 2);
+        let to_managed = &directions[0];
+        let to_legacy = &directions[1];
+        assert_eq!(to_managed.direction, Direction::ToManaged);
+        assert_eq!(to_legacy.direction, Direction::ToLegacy);
+        assert_eq!(to_managed.ingress, to_legacy.egress);
+        assert_eq!(to_legacy.ingress, to_managed.egress);
+        assert_eq!(to_managed.destinations, to_legacy.sources);
+        assert_eq!(to_legacy.destinations, to_managed.sources);
+        assert_eq!(to_managed.translated, vec![prefix("192.168.24.0/24")]);
+        assert!(to_legacy.translated.is_empty());
+
+        live.selected
+            .retain(|route| route.prefix != prefix("10.81.0.0/24"));
+        live.observation_generation = generation(2);
+        let after = checked(1).effective(&live, &plan);
+        assert!(!after.routes.is_empty());
+        assert!(after.forwarding_directions().is_empty());
     }
 
     #[test]

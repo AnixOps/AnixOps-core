@@ -84,6 +84,9 @@ use crate::serve::{self, AbortOnDrop, Failure, HostRoutes};
 use crate::tun::{self, Tun};
 use outbound_mesh::region::directory::RegionSection;
 
+#[cfg(target_os = "linux")]
+mod legacy_observation;
+
 /// Features this implementation adds to `GET /v1/status`. `mesh_dns` and
 /// `mesh_resolver_address`: each network's `dns` section, with the
 /// resolver address answered on the network's interface (spec §15.9.2).
@@ -580,6 +583,10 @@ enum State {
 
 struct Running {
     interface: String,
+    #[cfg(target_os = "linux")]
+    forwarding_interface: Option<outbound_mesh::legacy_forwarding::Interface>,
+    #[cfg(target_os = "linux")]
+    migration_updates: Option<outbound_mesh::driver::MigrationRouteSender>,
     /// Dropping or sending stops the network.
     stop: Option<oneshot::Sender<()>>,
     native_keys: watch::Sender<Option<Vec<[u8; 32]>>>,
@@ -1585,7 +1592,11 @@ async fn launch(
     let listeners = Listeners::bind(settings)
         .await
         .map_err(|error| refusal("listen", &error, FailureCode::PortInUse))?;
-    let device = Tun::create(&interface, address, address_v6, settings.mtu).map_err(|error| {
+    #[cfg(target_os = "linux")]
+    let device = Tun::create_managed(&interface, address, address_v6, settings.mtu);
+    #[cfg(not(target_os = "linux"))]
+    let device = Tun::create(&interface, address, address_v6, settings.mtu);
+    let device = device.map_err(|error| {
         refusal(
             &format!("interface {interface}"),
             &error,
@@ -1594,6 +1605,20 @@ async fn launch(
     })?;
 
     let name = device.name().to_owned();
+    #[cfg(target_os = "linux")]
+    let forwarding_interface = forwarding_interface(&device);
+    #[cfg(target_os = "linux")]
+    let (migration_updates, migration_routes) = if forwarding_interface.is_some() {
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        (
+            Some(outbound_mesh::driver::MigrationRouteSender::new(send)),
+            Some(receive),
+        )
+    } else {
+        (None, None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let migration_routes = None;
     // Ours from now on, so that the host side does not count it as another
     // program's interface; held until the network ends.
     let own = crate::host_routes::claim_own_interface(&name);
@@ -1648,6 +1673,7 @@ async fn launch(
                 paths: path_list,
                 host_groups: groups,
                 route_overrides: overrides,
+                migration_routes,
             },
             border,
             Some(host),
@@ -1682,6 +1708,10 @@ async fn launch(
     });
     Ok(Running {
         interface: name,
+        #[cfg(target_os = "linux")]
+        forwarding_interface,
+        #[cfg(target_os = "linux")]
+        migration_updates,
         stop: Some(stop),
         native_keys,
         dns,
@@ -1699,6 +1729,31 @@ async fn launch(
         withheld,
         withheld_listed,
         group_alert,
+    })
+}
+
+/// An R30 observer may use the open device's exact lifetime, never the
+/// interface name alone. Failing to observe the identity leaves ordinary
+/// networking available but cannot authorize a migration route.
+#[cfg(target_os = "linux")]
+fn forwarding_interface(device: &Tun) -> Option<outbound_mesh::legacy_forwarding::Interface> {
+    use std::num::NonZeroU64;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+    let namespace = NonZeroU64::new(std::fs::metadata("/proc/thread-self/ns/net").ok()?.ino())?;
+    let ifindex = device.forwarding_ifindex()?;
+    let generation = NEXT_GENERATION
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .ok()
+        .and_then(NonZeroU64::new)?;
+    Some(outbound_mesh::legacy_forwarding::Interface {
+        namespace,
+        ifindex,
+        generation,
     })
 }
 
@@ -3594,6 +3649,10 @@ mod tests {
             public: None,
             state: State::Running(Box::new(Running {
                 interface: "anixmesh-0".into(),
+                #[cfg(target_os = "linux")]
+                forwarding_interface: None,
+                #[cfg(target_os = "linux")]
+                migration_updates: None,
                 stop: Some(stop),
                 native_keys,
                 dns,
@@ -3656,6 +3715,10 @@ mod tests {
         let (_snapshots, snapshot) = watch::channel(Snapshot::default());
         let mut running = Running {
             interface: "anixmesh-0".into(),
+            #[cfg(target_os = "linux")]
+            forwarding_interface: None,
+            #[cfg(target_os = "linux")]
+            migration_updates: None,
             stop: Some(stop),
             native_keys,
             dns,
@@ -3759,6 +3822,10 @@ mod tests {
         // ranges at start (as on Linux and macOS).
         let mut running = Running {
             interface: "anixmesh-0".into(),
+            #[cfg(target_os = "linux")]
+            forwarding_interface: None,
+            #[cfg(target_os = "linux")]
+            migration_updates: None,
             stop: Some(stop),
             native_keys,
             dns,
