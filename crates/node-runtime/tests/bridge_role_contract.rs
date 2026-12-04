@@ -59,7 +59,10 @@ fn present_invalid_or_ambiguous_input_is_not_omission() {
         r#"{"mesh_external_bridge":true,"mesh_external_bridge":false}"#,
         r#"{"mesh_external_bridge":false,"mesh_external_bridge":true}"#,
     ] {
-        assert!(serde_json::from_str::<NodeConfig>(input).is_err(), "{input}");
+        assert!(
+            serde_json::from_str::<NodeConfig>(input).is_err(),
+            "{input}"
+        );
         assert!(
             serde_json::from_str::<BridgeIntent>(input).is_err(),
             "{input}"
