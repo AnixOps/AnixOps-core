@@ -680,6 +680,7 @@ impl Names {
         &self.query_scope.suffix
     }
 
+    #[cfg(feature = "outbound")]
     pub(crate) fn query_scope(&self) -> &QueryScope {
         &self.query_scope
     }

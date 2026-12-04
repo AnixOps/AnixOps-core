@@ -45,7 +45,7 @@ pub(super) struct PreparedAuthority {
 
 struct InstalledMigration {
     policy: Arc<HostPolicy>,
-    observation: LiveObservation,
+    observation: Arc<LiveObservation>,
     table: [u8; 32],
     _forwarding: ForwardingGuard,
 }
@@ -169,7 +169,7 @@ impl ManagedMesh {
             pending,
             &withdraw,
             &[],
-            async || true,
+            || std::future::ready(true),
             move || deny(bridge.as_ref(), &blocked),
         )
         .await
@@ -283,12 +283,7 @@ impl ManagedMesh {
         finish(pending).await?;
 
         if let Some(installed) = self
-            .activate_observed_legacy_forwarding(
-                accepted,
-                &bootstrap,
-                &verified,
-                protected.as_deref(),
-            )
+            .activate_observed_legacy_forwarding(accepted, &bootstrap, &verified, protected.clone())
             .await?
         {
             lock(&self.inner.legacy_forwarding).installed = Some(Arc::new(installed));
@@ -303,7 +298,7 @@ impl ManagedMesh {
         accepted: &AcceptedAuthority,
         bootstrap: &LiveObservation,
         verified: &BTreeSet<(Interface, Interface)>,
-        protected: Option<&HostPolicy>,
+        protected: Option<Arc<HostPolicy>>,
     ) -> io::Result<Option<InstalledMigration>> {
         let generation = lock(&self.inner.legacy_forwarding).next_observation()?;
         let Some(observation) = self
@@ -355,7 +350,7 @@ impl ManagedMesh {
         {
             return Ok(None);
         }
-        let observation = current;
+        let observation = Arc::new(current);
         let plan = accepted
             .authority
             .plan()
@@ -366,7 +361,7 @@ impl ManagedMesh {
             &accepted.authority,
             &interface_names(&observation),
             &paired_guards(&accepted.authority, &observation),
-            protected,
+            protected.as_deref(),
             new_migration_owner,
         )?);
         if policy.advertisements.is_empty()
@@ -398,12 +393,28 @@ impl ManagedMesh {
             pending,
             &[],
             &policy.advertisements,
-            async || {
-                self.legacy_observation_current(&accepted.authority, &observation)
-                    .await
-                    && verify(bridge.clone(), policy.clone())
-                        .await
-                        .is_ok_and(|current| current == table)
+            {
+                let inner = self.inner.clone();
+                let authority = accepted.authority.clone();
+                let observation = observation.clone();
+                let bridge = bridge.clone();
+                let policy = policy.clone();
+                move || {
+                    let mesh = ManagedMesh {
+                        inner: inner.clone(),
+                    };
+                    let authority = authority.clone();
+                    let observation = observation.clone();
+                    let bridge = bridge.clone();
+                    let policy = policy.clone();
+                    async move {
+                        mesh.legacy_observation_current(&authority, &observation)
+                            .await
+                            && verify(bridge, policy)
+                                .await
+                                .is_ok_and(|current| current == table)
+                    }
+                }
             },
             {
                 let bridge = bridge.clone();

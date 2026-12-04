@@ -21,7 +21,11 @@ fn main() -> ExitCode {
         Some("version") | Some("--version") => {
             println!("anixcore {}", env!("CARGO_PKG_VERSION"));
             println!("inbounds: {}", default_registry().type_names().join(", "));
-            println!("features: config-stdin");
+            if cfg!(target_os = "linux") {
+                println!("features: config-stdin, mesh-legacy-forwarding-config");
+            } else {
+                println!("features: config-stdin");
+            }
             Ok(())
         }
         Some(command @ ("run" | "check")) => match config_path(&args[1..]) {

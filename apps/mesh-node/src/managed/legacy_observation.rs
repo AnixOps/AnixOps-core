@@ -384,14 +384,17 @@ impl ManagedMesh {
     /// affected paths at the host, then withdraws their migration routes.
     /// A driver with uncertain state and no host denial is stopped.
     #[allow(dead_code)]
-    pub(super) async fn finalize_legacy_advertisements(
+    pub(super) async fn finalize_legacy_advertisements<F>(
         &self,
         pending: mesh_bridge::legacy_apply::PendingReplacement,
         withdraw: &[MigrationAdvertisement],
         publish: &[MigrationAdvertisement],
-        mut current: impl std::ops::AsyncFnMut() -> bool,
+        mut current: impl FnMut() -> F + Send,
         deny: impl FnOnce() -> std::io::Result<()> + Send + 'static,
-    ) -> Result<(), String> {
+    ) -> Result<(), String>
+    where
+        F: std::future::Future<Output = bool> + Send,
+    {
         let result = async {
             for update in withdraw {
                 self.set_legacy_advertisements(
