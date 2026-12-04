@@ -55,6 +55,7 @@ pub mod dns;
 #[cfg(feature = "runtime")]
 pub mod driver;
 pub mod legacy;
+pub mod legacy_forwarding;
 pub mod link;
 pub mod net;
 pub mod node;

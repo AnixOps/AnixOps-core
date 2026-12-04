@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::config::{
@@ -157,6 +157,8 @@ pub struct Snapshot {
     /// What this node advertises now (field 5), host group ranges
     /// included (spec §15.7).
     pub advertising: Vec<IpNet>,
+    /// Ordinary routes and backbone summaries sharing the migration budget.
+    pub other_advertisements: usize,
     /// Host group ranges this node advertises as the standby gateway
     /// because the gateway is not online (spec §15.7 rule 5).
     pub standing_in: Vec<IpNet>,
@@ -339,6 +341,138 @@ pub struct Border {
     pub from_backbone: Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
 }
 
+/// An update from the local host forwarding owner of this exact driver.
+pub struct MigrationRoutes {
+    /// Strictly increasing mutation sequence for this driver's lifetime.
+    pub generation: u64,
+    /// Prefixes the host has actually made reachable. An empty set revokes
+    /// the existing migration advertisements and their source admission.
+    pub prefixes: Vec<IpNet>,
+    /// Completes after the driver has applied the update and published its
+    /// resulting snapshot, or returns the reason it rejected the update.
+    pub applied: oneshot::Sender<Result<(), &'static str>>,
+}
+
+/// The single mutation owner for a driver's migration routes.
+pub struct MigrationRouteSender {
+    sender: mpsc::Sender<MigrationRoutes>,
+    generation: u64,
+}
+
+/// Read-only observations are provisional and must be explicitly rechecked
+/// immediately before and after host changes.
+#[derive(Clone)]
+pub struct LegacyWitnessHandle {
+    requests: mpsc::Sender<LegacyWitnessRequest>,
+    managed_requests: mpsc::Sender<ManagedWitnessRequest>,
+}
+
+pub struct LegacyWitnessServer {
+    requests: mpsc::Receiver<LegacyWitnessRequest>,
+    managed_requests: mpsc::Receiver<ManagedWitnessRequest>,
+}
+
+struct LegacyWitnessRequest {
+    prefixes: Vec<IpNet>,
+    reply: oneshot::Sender<Option<LegacyWitness>>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct LegacyWitness {
+    pub revision: u64,
+    pub paths: Vec<crate::node::LegacySubnetPath>,
+}
+
+struct ManagedWitnessRequest {
+    prefixes: Vec<IpNet>,
+    reply: oneshot::Sender<Option<ManagedWitness>>,
+}
+
+/// Facts from managed routing, not an authorization or signed binding of
+/// a route-info instance claim to the advertised key.
+#[derive(PartialEq, Eq)]
+pub struct ManagedWitness {
+    pub revision: u64,
+    pub paths: Vec<crate::node::ManagedSubnetPath>,
+}
+
+impl LegacyWitnessServer {
+    pub fn channel() -> (LegacyWitnessHandle, Self) {
+        let (requests, receiver) = mpsc::channel(1);
+        let (managed_requests, managed_receiver) = mpsc::channel(1);
+        (
+            LegacyWitnessHandle {
+                requests,
+                managed_requests,
+            },
+            Self {
+                requests: receiver,
+                managed_requests: managed_receiver,
+            },
+        )
+    }
+}
+
+impl LegacyWitnessHandle {
+    /// A revision compares successive observations; it is not a live
+    /// invalidation signal. Re-observe and compare the complete result.
+    pub async fn observe(&self, prefixes: Vec<IpNet>) -> Option<LegacyWitness> {
+        if prefixes.len() > crate::routes::MAX_SUBNETS_PER_PEER {
+            return None;
+        }
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .send(LegacyWitnessRequest { prefixes, reply })
+            .await
+            .ok()?;
+        result.await.ok()?
+    }
+
+    /// Re-observation compares selected and adjacent-link facts only. The
+    /// returned sequence cannot detect changes between observations.
+    pub async fn observe_managed(&self, prefixes: Vec<IpNet>) -> Option<ManagedWitness> {
+        if prefixes.len() > crate::routes::MAX_SUBNETS_PER_PEER {
+            return None;
+        }
+        let (reply, result) = oneshot::channel();
+        self.managed_requests
+            .send(ManagedWitnessRequest { prefixes, reply })
+            .await
+            .ok()?;
+        result.await.ok()?
+    }
+}
+
+impl MigrationRouteSender {
+    pub fn new(sender: mpsc::Sender<MigrationRoutes>) -> Self {
+        Self {
+            sender,
+            generation: 0,
+        }
+    }
+
+    /// Replace the complete installed set, or revoke it with an empty set.
+    /// Every attempt consumes a generation, including rejected or lost ones.
+    pub async fn replace(&mut self, prefixes: Vec<IpNet>) -> Result<(), &'static str> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or("migration generation exhausted")?;
+        let (applied, result) = oneshot::channel();
+        self.sender
+            .send(MigrationRoutes {
+                generation: self.generation,
+                prefixes,
+                applied,
+            })
+            .await
+            .map_err(|_| "migration driver closed")?;
+        result
+            .await
+            .map_err(|_| "migration update not acknowledged")?
+    }
+}
+
 /// Runs one network until `shutdown` turns true.
 pub async fn run(
     settings: MeshSettings,
@@ -346,6 +480,33 @@ pub async fn run(
     listeners: Listeners,
     channels: Channels,
 ) -> io::Result<()> {
+    run_with_migration(settings, static_key, listeners, channels, None).await
+}
+
+/// Runs a network with an optional local channel for installed migration routes.
+pub async fn run_with_migration(
+    settings: MeshSettings,
+    static_key: KeyPair,
+    listeners: Listeners,
+    channels: Channels,
+    migration: Option<mpsc::Receiver<MigrationRoutes>>,
+) -> io::Result<()> {
+    run_with_migration_and_witness(settings, static_key, listeners, channels, migration, None).await
+}
+
+/// The witness channel is optional and never changes routing or transport.
+pub async fn run_with_migration_and_witness(
+    settings: MeshSettings,
+    static_key: KeyPair,
+    listeners: Listeners,
+    channels: Channels,
+    mut migration: Option<mpsc::Receiver<MigrationRoutes>>,
+    witness: Option<LegacyWitnessServer>,
+) -> io::Result<()> {
+    let (mut witness_requests, mut managed_requests) = match witness {
+        Some(server) => (Some(server.requests), Some(server.managed_requests)),
+        None => (None, None),
+    };
     let Channels {
         mut from_interface,
         to_interface,
@@ -449,6 +610,14 @@ pub async fn run(
     // Set once the node withdrew its advertisements to stop: it closes
     // then (spec §15.7 rule 6).
     let mut closing_at: Option<Instant> = None;
+    let mut migration_generation = None;
+    let mut witness_revision = 0u64;
+    let mut last_witness: Option<(Vec<IpNet>, Option<Vec<crate::node::LegacySubnetPath>>)> = None;
+    let mut managed_revision = 0u64;
+    let mut last_managed_witness: Option<(
+        Vec<IpNet>,
+        Option<Vec<crate::node::ManagedSubnetPath>>,
+    )> = None;
 
     loop {
         // Relay handshakes due before the next tick (spec §9 retries).
@@ -458,6 +627,75 @@ pub async fn run(
             .chain(waiting.iter().map(|(_, at, _)| *at))
             .min();
         tokio::select! {
+            request = async {
+                match managed_requests.as_mut() {
+                    Some(requests) => requests.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(request) = request {
+                    let paths = if local_read && closing_at.is_none() {
+                        node.managed_subnet_paths(&request.prefixes).map(|paths| {
+                            paths.into_iter().filter(|path| {
+                                conns.get(&path.path.connection)
+                                    .is_some_and(|open| !open.writer.is_closed())
+                            }).collect()
+                        })
+                    } else {
+                        None
+                    };
+                    let current = (request.prefixes, paths);
+                    if last_managed_witness.as_ref() != Some(&current) {
+                        let Some(next) = managed_revision.checked_add(1) else {
+                            managed_requests = None;
+                            continue;
+                        };
+                        managed_revision = next;
+                        last_managed_witness = Some(current.clone());
+                    }
+                    let _ = request.reply.send(current.1.map(|paths| ManagedWitness {
+                        revision: managed_revision,
+                        paths,
+                    }));
+                } else {
+                    managed_requests = None;
+                }
+            }
+            request = async {
+                match witness_requests.as_mut() {
+                    Some(requests) => requests.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(request) = request {
+                    let paths = if local_read && closing_at.is_none() {
+                        node.legacy_subnet_paths(&request.prefixes).map(|paths| {
+                            paths.into_iter().filter(|path| {
+                                conns.get(&path.connection)
+                                    .is_some_and(|open| !open.writer.is_closed())
+                            }).collect()
+                        })
+                    } else {
+                        None
+                    };
+                    let current = (request.prefixes, paths);
+                    if last_witness.as_ref() != Some(&current) {
+                        let Some(next) = witness_revision.checked_add(1) else {
+                            // Never wrap and accidentally reuse an old observation.
+                            witness_requests = None;
+                            continue;
+                        };
+                        witness_revision = next;
+                        last_witness = Some(current.clone());
+                    }
+                    let _ = request.reply.send(current.1.map(|paths| LegacyWitness {
+                        revision: witness_revision,
+                        paths,
+                    }));
+                } else {
+                    witness_requests = None;
+                }
+            }
             changed = shutdown.changed(), if closing_at.is_none() => {
                 if changed.is_err() || *shutdown.borrow() {
                     let now = Instant::now();
@@ -473,6 +711,37 @@ pub async fn run(
                 let update = host_groups.borrow_and_update().clone();
                 node.set_host_groups(update.groups, update.withheld, Instant::now());
                 publish(&snapshots, snapshot(&node, local_read));
+            }
+            update = async {
+                match migration.as_mut() {
+                    Some(updates) => updates.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // A closed channel invalidates every queued grant, even if
+                // recv returned an item before reporting the closure.
+                if update.is_none() || migration.as_ref().is_some_and(mpsc::Receiver::is_closed) {
+                    migration = None;
+                    let _ = node.set_migration_subnets(Vec::new(), Instant::now());
+                    publish(&snapshots, snapshot(&node, local_read));
+                } else if let Some(update) = update {
+                    let result = if migration_generation.is_some_and(|last| update.generation <= last) {
+                        Err("stale migration generation")
+                    } else {
+                        // Consume failed mutations too: a delayed retry must
+                        // not overwrite a later replacement or revocation.
+                        migration_generation = Some(update.generation);
+                        if closing_at.is_some() && !update.prefixes.is_empty() {
+                            Err("network is shutting down")
+                        } else {
+                            node.set_migration_subnets(update.prefixes, Instant::now())
+                        }
+                    };
+                    if result.is_ok() {
+                        publish(&snapshots, snapshot(&node, local_read));
+                    }
+                    let _ = update.applied.send(result);
+                }
             }
             Ok(()) = local_networks.changed() => {
                 // Once read, a later `None` keeps the networks known.
@@ -686,6 +955,7 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
         names: Some(Arc::clone(node.names())),
         paths,
         advertising: node.advertising().to_vec(),
+        other_advertisements: node.non_migration_advertisement_count(),
         standing_in: node.standing_in().to_vec(),
         withdrawing: node.is_withdrawn(),
         border: node.route_table().border().to_vec(),
@@ -1323,7 +1593,8 @@ mod tests {
         from_mesh: mpsc::Receiver<Vec<u8>>,
         snapshots: watch::Receiver<Snapshot>,
         local_networks: watch::Sender<Option<Vec<IpNet>>>,
-        _shutdown: watch::Sender<bool>,
+        shutdown: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<io::Result<()>>,
     }
 
     async fn start(settings: MeshSettings, listeners: Listeners) -> Running {
@@ -1347,6 +1618,37 @@ mod tests {
         paths: watch::Receiver<Vec<CustomPath>>,
         host_groups: watch::Receiver<HostGroupUpdate>,
     ) -> Running {
+        start_driver(settings, listeners, local, paths, host_groups, None)
+    }
+
+    fn start_driver(
+        settings: MeshSettings,
+        listeners: Listeners,
+        local: Option<Vec<IpNet>>,
+        paths: watch::Receiver<Vec<CustomPath>>,
+        host_groups: watch::Receiver<HostGroupUpdate>,
+        migration: Option<mpsc::Receiver<MigrationRoutes>>,
+    ) -> Running {
+        start_driver_with_witness(
+            settings,
+            listeners,
+            local,
+            paths,
+            host_groups,
+            migration,
+            None,
+        )
+    }
+
+    fn start_driver_with_witness(
+        settings: MeshSettings,
+        listeners: Listeners,
+        local: Option<Vec<IpNet>>,
+        paths: watch::Receiver<Vec<CustomPath>>,
+        host_groups: watch::Receiver<HostGroupUpdate>,
+        migration: Option<mpsc::Receiver<MigrationRoutes>>,
+        witness: Option<LegacyWitnessServer>,
+    ) -> Running {
         let rng = SystemRandom::new();
         let static_key = KeyPair::generate(&rng).unwrap();
         let (to_mesh, from_interface) = mpsc::channel(16);
@@ -1358,7 +1660,7 @@ mod tests {
         let (_, dns) = watch::channel(DnsSettings::default());
         let (_, route_overrides) = watch::channel(Vec::new());
         let (_, foreign_routes) = watch::channel(Vec::new());
-        tokio::spawn(run(
+        let task = tokio::spawn(run_with_migration_and_witness(
             settings,
             static_key,
             listeners,
@@ -1376,13 +1678,16 @@ mod tests {
                 shutdown,
                 border: None,
             },
+            migration,
+            witness,
         ));
         Running {
             to_mesh,
             from_mesh,
             snapshots,
             local_networks: local_tx,
-            _shutdown: shutdown_tx,
+            shutdown: shutdown_tx,
+            task,
         }
     }
 
@@ -1523,6 +1828,224 @@ mod tests {
         })
         .await
         .expect("the snapshot comes in time");
+    }
+
+    #[tokio::test]
+    async fn witness_reobservation_tracks_writer_without_timer_churn() {
+        let subnet = IpNet::parse("192.168.40.0/24").unwrap();
+        let mut server = settings("10.144.0.1/24", "full");
+        server.relay = true;
+        server.advertise_subnets = vec![subnet];
+        server.peers.clear();
+        server.listen = vec![ListenConfig {
+            transport: Transport::Tcp,
+            port: 0,
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        }];
+        let listeners = Listeners::bind(&server).await.unwrap();
+        let port = listeners.local_addrs().unwrap()[0].1.port();
+        let mut client = settings("10.144.0.2/24", "full");
+        client.relay = true;
+        client.peers = vec![PeerEndpoint {
+            server: "127.0.0.1".into(),
+            port,
+            transport: Transport::Tcp,
+        }];
+        let client_listeners = Listeners::bind(&client).await.unwrap();
+        let server = start(server, listeners).await;
+        let (handle, witness) = LegacyWitnessServer::channel();
+        let (_, paths) = watch::channel(Vec::new());
+        let (_, groups) = watch::channel(HostGroupUpdate::default());
+        let client = start_driver_with_witness(
+            client,
+            client_listeners,
+            Some(Vec::new()),
+            paths,
+            groups,
+            None,
+            Some(witness),
+        );
+        wait_for(&client, |snapshot| snapshot.system_routes.contains(&subnet)).await;
+        let first = timeout(Duration::from_secs(5), handle.observe(vec![subnet]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.paths.len(), 1);
+        assert_eq!(first.paths[0].prefix, subnet);
+        assert_eq!(first.paths[0].advertiser, first.paths[0].next_hop);
+        assert!(handle
+            .observe(vec![subnet; crate::routes::MAX_SUBNETS_PER_PEER + 1])
+            .await
+            .is_none());
+
+        client
+            .to_mesh
+            .send(ipv4_packet([10, 144, 0, 2], [192, 168, 40, 1]))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(1200)).await;
+        let unchanged = handle.observe(vec![subnet]).await.unwrap();
+        assert_eq!(unchanged.revision, first.revision);
+        assert_eq!(unchanged.paths, first.paths);
+
+        server.task.abort();
+        wait_for(&client, |snapshot| snapshot.neighbours.is_empty()).await;
+        let after = handle.observe(vec![subnet]).await.unwrap();
+        assert!(after.revision > first.revision);
+        assert!(after.paths.is_empty());
+        client.task.abort();
+    }
+
+    async fn start_migration_driver(
+        migration: mpsc::Receiver<MigrationRoutes>,
+        lan: IpNet,
+    ) -> Running {
+        let mut node = settings("10.144.0.1/24", "full");
+        node.relay = true;
+        node.peers.clear();
+        node.listen.clear();
+        node.advertise_subnets = vec![lan];
+        let listeners = Listeners::bind(&node).await.unwrap();
+        let (_, paths) = watch::channel(Vec::new());
+        let (_, host_groups) = watch::channel(HostGroupUpdate::default());
+        start_driver(
+            node,
+            listeners,
+            Some(Vec::new()),
+            paths,
+            host_groups,
+            Some(migration),
+        )
+    }
+
+    fn queue_migration(
+        sender: &mpsc::Sender<MigrationRoutes>,
+        generation: u64,
+        prefixes: Vec<IpNet>,
+    ) -> oneshot::Receiver<Result<(), &'static str>> {
+        let (applied, result) = oneshot::channel();
+        assert!(sender
+            .try_send(MigrationRoutes {
+                generation,
+                prefixes,
+                applied,
+            })
+            .is_ok());
+        result
+    }
+
+    async fn migration_ack(
+        result: oneshot::Receiver<Result<(), &'static str>>,
+    ) -> Result<(), &'static str> {
+        timeout(Duration::from_secs(5), result)
+            .await
+            .expect("the driver answers in time")
+            .expect("the driver acknowledges the update")
+    }
+
+    #[tokio::test]
+    async fn a_closed_migration_channel_discards_buffered_grants_and_withdraws_routes() {
+        let lan = IpNet::parse("192.168.30.0/24").unwrap();
+        let installed = IpNet::parse("10.230.0.0/24").unwrap();
+        let replacement = IpNet::parse("10.231.0.0/24").unwrap();
+        let (sender, migration) = mpsc::channel(1);
+        let running = start_migration_driver(migration, lan).await;
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 1, vec![installed])).await,
+            Ok(()),
+        );
+        assert!(running.snapshots.borrow().advertising.contains(&installed));
+
+        // On the current-thread runtime there is no yield between queuing
+        // the replacement and closing the channel.
+        let buffered = queue_migration(&sender, 2, vec![replacement]);
+        drop(sender);
+        assert!(timeout(Duration::from_secs(5), buffered)
+            .await
+            .expect("the discarded update is released")
+            .is_err());
+        assert_eq!(running.snapshots.borrow().advertising, [lan]);
+        running.task.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_migration_generations_cannot_change_published_routes() {
+        let lan = IpNet::parse("192.168.30.0/24").unwrap();
+        let migrated = IpNet::parse("10.230.0.0/24").unwrap();
+        let (sender, migration) = mpsc::channel(1);
+        let running = start_migration_driver(migration, lan).await;
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 1, vec![migrated])).await,
+            Ok(()),
+        );
+        let advertising = running.snapshots.borrow().advertising.clone();
+        assert!(advertising.contains(&migrated));
+
+        // Even a rejected mutation advances the generation. A delayed
+        // revocation must not overwrite the still-applied rules.
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 3, vec![lan])).await,
+            Err("invalid migration prefixes for this network"),
+        );
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 2, Vec::new())).await,
+            Err("stale migration generation"),
+        );
+        assert_eq!(running.snapshots.borrow().advertising, advertising);
+
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 4, Vec::new())).await,
+            Ok(()),
+        );
+        assert_eq!(
+            migration_ack(queue_migration(&sender, 4, vec![migrated])).await,
+            Err("stale migration generation"),
+        );
+        assert_eq!(running.snapshots.borrow().advertising, [lan]);
+        running.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_withdrawing_driver_acknowledges_revocation_and_refuses_new_grants() {
+        let lan = IpNet::parse("192.168.30.0/24").unwrap();
+        let migrated = IpNet::parse("10.230.0.0/24").unwrap();
+        let (sender, migration) = mpsc::channel(1);
+        let running = start_migration_driver(migration, lan).await;
+        let mut owner = MigrationRouteSender::new(sender);
+        assert_eq!(
+            timeout(Duration::from_secs(5), owner.replace(vec![migrated]))
+                .await
+                .expect("the initial grant is answered in time"),
+            Ok(()),
+        );
+        assert!(running.snapshots.borrow().advertising.contains(&migrated));
+
+        running.shutdown.send(true).unwrap();
+        wait_for(&running, |snapshot| snapshot.withdrawing).await;
+        assert!(running.snapshots.borrow().advertising.is_empty());
+        assert_eq!(
+            timeout(Duration::from_secs(5), owner.replace(vec![migrated]))
+                .await
+                .expect("the late grant is answered in time"),
+            Err("network is shutting down"),
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(5), owner.replace(Vec::new()))
+                .await
+                .expect("the revocation is answered in time"),
+            Ok(()),
+        );
+        {
+            let snapshot = running.snapshots.borrow();
+            assert!(snapshot.withdrawing);
+            assert!(snapshot.advertising.is_empty());
+        }
+
+        timeout(Duration::from_secs(10), running.task)
+            .await
+            .expect("the node stops after withdrawal")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

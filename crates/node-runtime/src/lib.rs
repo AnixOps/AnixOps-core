@@ -498,13 +498,29 @@ impl Node {
             .ok_or(NodeError::MeshUnavailable)
     }
 
-    /// Replaces the managed mesh networks with a `PUT /v1/mesh` body.
+    /// Replaces ordinary managed mesh networks. Forwarding grants require
+    /// the authenticated management endpoint.
     pub async fn apply_mesh(
         &self,
         body: &[u8],
     ) -> Result<outbound_mesh::status::ManagedStatus, NodeError> {
+        self.apply_mesh_request(body, false).await
+    }
+
+    pub(crate) async fn apply_mesh_from_management(
+        &self,
+        body: &[u8],
+    ) -> Result<outbound_mesh::status::ManagedStatus, NodeError> {
+        self.apply_mesh_request(body, true).await
+    }
+
+    async fn apply_mesh_request(
+        &self,
+        body: &[u8],
+        management_authorized: bool,
+    ) -> Result<outbound_mesh::status::ManagedStatus, NodeError> {
         match &self.mesh {
-            Some(mesh) => mesh.apply(body).await,
+            Some(mesh) => mesh.apply(body, management_authorized).await,
             None => Err(NodeError::MeshUnavailable),
         }
     }

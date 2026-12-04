@@ -53,6 +53,20 @@ struct State {
     joins: u64,
 }
 
+/// One observation of all claims made under the shared host-route lock.
+/// These are driver claims; they do not prove the kernel FIB or the
+/// lifetime of an interface.
+pub struct ClaimSnapshot {
+    pub revision: u64,
+    pub owners: BTreeMap<String, ClaimedPrefixes>,
+}
+
+pub struct ClaimedPrefixes {
+    pub joined: u64,
+    pub virtual_ranges: Vec<IpNet>,
+    pub routes: Vec<IpNet>,
+}
+
 /// One entry of the lookup table: a network and its owner.
 type Entry = (IpNet, Arc<str>);
 
@@ -114,6 +128,29 @@ impl HostRoutes {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Observe ownership and its revision together. Consumers that also
+    /// read the host FIB must discard an observation when its revision or
+    /// any of its live interfaces changed during that read.
+    pub fn claim_snapshot(&self) -> ClaimSnapshot {
+        let state = self.state();
+        let revision = *self.inner.changed.borrow();
+        let owners = state
+            .holders
+            .iter()
+            .map(|(owner, holder)| {
+                (
+                    owner.clone(),
+                    ClaimedPrefixes {
+                        joined: holder.joined,
+                        virtual_ranges: holder.interface.clone(),
+                        routes: holder.routes.clone(),
+                    },
+                )
+            })
+            .collect();
+        ClaimSnapshot { revision, owners }
     }
 
     /// Rebuilds the lookup table from `state` and tells the networks.

@@ -24,11 +24,12 @@
 //! appears in an answer: refusals name the item or field and the rule, not
 //! the values.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use outbound_mesh::address_allocations::FEATURE as ADDRESS_ALLOCATIONS_FEATURE;
 use outbound_mesh::backbone::BackboneConfig;
+use outbound_mesh::legacy_forwarding::wire::{self as forwarding_wire, DecodedPair};
 use outbound_mesh::region::directory::RegionSection;
 use outbound_mesh::region::request::RegionRequest;
 use outbound_mesh::status::{
@@ -37,9 +38,12 @@ use outbound_mesh::status::{
 };
 use outbound_mesh::{IpNet, MeshConfig};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::NodeError;
+
+mod forwarding;
 
 /// The feature a mesh lists when it takes a `backbone` section.
 pub const BACKBONE_FEATURE: &str = "mesh_backbone";
@@ -124,7 +128,11 @@ impl Mesh {
     }
 
     /// Parses, validates and applies a `PUT /v1/mesh` body.
-    pub(crate) async fn apply(&self, body: &[u8]) -> Result<ManagedStatus, NodeError> {
+    pub(crate) async fn apply(
+        &self,
+        body: &[u8],
+        management_authorized: bool,
+    ) -> Result<ManagedStatus, NodeError> {
         // A node that does not list the backbone never becomes a border
         // node: the whole body is refused and nothing changes. This looks at
         // the raw body before `parse`, so an invalid backbone section is
@@ -137,10 +145,11 @@ impl Mesh {
         let features = self.features();
         let backbone_off = !features.contains(&BACKBONE_FEATURE);
         if backbone_off {
-            if let Ok(serde_json::Value::Object(object)) =
-                serde_json::from_slice::<serde_json::Value>(body)
-            {
-                if object.get("backbone").is_some_and(|value| !value.is_null()) {
+            if let Ok(object) = serde_json::from_slice::<BTreeMap<String, &RawValue>>(body) {
+                if object
+                    .get("backbone")
+                    .is_some_and(|value| value.get() != "null")
+                {
                     return Err(NodeError::Mesh(format!(
                         "{BACKBONE_DISABLED}: backbone: this node does not run a backbone ({BACKBONE_FEATURE} is not listed)"
                     )));
@@ -148,6 +157,18 @@ impl Mesh {
             }
         }
         let request = parse(body).map_err(NodeError::Mesh)?;
+        if !request.legacy_forwarding.is_empty() {
+            if !management_authorized {
+                return Err(NodeError::Mesh(
+                    "legacy_forwarding: authenticated management request required".into(),
+                ));
+            }
+            if !features.contains(&forwarding_wire::FEATURE) {
+                return Err(NodeError::Mesh(
+                    "legacy_forwarding_disabled: forwarding is unavailable on this build".into(),
+                ));
+            }
+        }
         // Defense in depth: the same refusal on the parsed request.
         if request.backbone.is_some() && backbone_off {
             return Err(NodeError::Mesh(format!(
@@ -220,7 +241,11 @@ impl Mesh {
         }
         let status = self
             .control
-            .apply(request.networks, request.backbone)
+            .apply_with_legacy_forwarding(
+                request.networks,
+                request.backbone,
+                request.legacy_forwarding,
+            )
             .await
             .map_err(|error| match error {
                 ApplyError::Invalid(message) => NodeError::Mesh(message),
@@ -239,7 +264,10 @@ impl Mesh {
     pub(crate) async fn stop_all(&self) {
         let mut stopped = self.apply.lock().await;
         *stopped = true;
-        let _ = self.control.apply(Vec::new(), None).await;
+        let _ = self
+            .control
+            .apply_with_legacy_forwarding(Vec::new(), None, Vec::new())
+            .await;
         // The measurement task and the border responder end with the node.
         if self.features().contains(&REGION_FEATURE) {
             self.control.set_region(None).await;
@@ -286,13 +314,15 @@ pub fn parse_subnet_route(body: &[u8]) -> Result<(String, IpNet, SubnetRoute), S
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PutBody {
+struct PutBody<'a> {
     networks: Vec<Map<String, Value>>,
     #[serde(default)]
     backbone: Option<Value>,
     /// `Some(Value::Null)` for `"region": null`, unlike a missing key.
     #[serde(default, deserialize_with = "present")]
     region: Option<Value>,
+    #[serde(borrow)]
+    legacy_forwarding: Option<&'a RawValue>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
@@ -311,14 +341,24 @@ pub struct MeshRequest {
     /// The index of the first network with a `region_request` key (`null`
     /// included); `None` when no network has one.
     pub region_request_at: Option<usize>,
+    /// Checked declarations for this full replacement. Empty represents
+    /// omission, null or an explicit empty replacement.
+    pub legacy_forwarding: Vec<DecodedPair>,
 }
 
 /// Validates a `PUT /v1/mesh` body: every item, unique tags and unique
 /// network names, and the `backbone` section with its region network.
 /// Error messages carry no values from the body.
 pub fn parse(body: &[u8]) -> Result<MeshRequest, String> {
-    let body: PutBody = serde_json::from_slice(body)
+    let raw = body;
+    let body: PutBody<'_> = serde_json::from_slice(raw)
         .map_err(|error| format!("invalid request body: {}", describe(&error)))?;
+    if body
+        .legacy_forwarding
+        .is_some_and(|section| section.get().len() > forwarding_wire::MAX_BYTES)
+    {
+        return Err("legacy_forwarding: section exceeds 64 KiB".into());
+    }
     if body.networks.len() > MAX_MANAGED_NETWORKS {
         return Err(format!(
             "at most {MAX_MANAGED_NETWORKS} mesh networks are allowed"
@@ -326,6 +366,7 @@ pub fn parse(body: &[u8]) -> Result<MeshRequest, String> {
     }
     let mut tags = BTreeSet::new();
     let mut names = BTreeSet::new();
+    let mut declared = BTreeMap::new();
     let mut networks = Vec::with_capacity(body.networks.len());
     let mut region_request_at = None;
     let mut pending = BTreeSet::new();
@@ -340,6 +381,11 @@ pub fn parse(body: &[u8]) -> Result<MeshRequest, String> {
         };
         if !tags.insert(tag.clone()) {
             return Err(format!("networks[{index}]: tag {tag} is used twice"));
+        }
+        if body.legacy_forwarding.is_some() {
+            if let Some(kind) = forwarding::declared_kind(&item) {
+                declared.insert(tag.clone(), kind);
+            }
         }
         // Not part of the network's configuration: it never changes how
         // the network runs.
@@ -383,11 +429,20 @@ pub fn parse(body: &[u8]) -> Result<MeshRequest, String> {
             Some(section)
         }
     };
+    let legacy_forwarding = match body.legacy_forwarding {
+        None => Vec::new(),
+        Some(section) => forwarding_wire::decode(section.get(), &networks, &declared)
+            .map_err(|reason| format!("legacy_forwarding: {reason}"))?,
+    };
+    if !legacy_forwarding.is_empty() {
+        forwarding::require_unique_network_keys(raw)?;
+    }
     Ok(MeshRequest {
         networks,
         backbone,
         region,
         region_request_at,
+        legacy_forwarding,
     })
 }
 

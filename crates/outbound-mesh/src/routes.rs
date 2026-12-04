@@ -38,6 +38,15 @@ pub const MAX_ADDRESSES_PER_PEER: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerId(pub u32);
 
+/// A whole advertised prefix currently selected by the ordinary lookup.
+/// This is a route-table fact, not an authorization or next-hop proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WholeSubnetSelection {
+    pub prefix: IpNet,
+    pub advertiser: PeerId,
+    pub hops: u32,
+}
+
 /// Where an outgoing packet goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outgoing {
@@ -539,6 +548,48 @@ impl RouteTable {
     /// [`lookup_by`](Self::lookup_by) with every peer at the same distance.
     pub fn lookup(&self, destination: IpAddr) -> Result<PeerId, Denied> {
         self.lookup_by(destination, |_| Some(0))
+    }
+
+    /// Observe a single, unshadowed advertised prefix under the same
+    /// admissibility and reachable-advertiser ordering as `lookup_by`.
+    /// Refuse all narrower advertised rows conservatively, even when their
+    /// advertiser is currently unreachable. The caller must separately
+    /// verify its grant, authenticated source, host route and actual path.
+    pub fn whole_subnet_selection(
+        &self,
+        prefix: IpNet,
+        hops: impl Fn(PeerId) -> Option<u32>,
+    ) -> Option<WholeSubnetSelection> {
+        if prefix.address() != prefix.network()
+            || !is_intranet_network(&prefix)
+            || !self.routable(&prefix)
+            || self.virtual_subnets.iter().any(|own| own.overlaps(&prefix))
+            || (!self.allowed.is_empty()
+                && !self.allowed.iter().any(|allowed| allowed.covers(&prefix)))
+            || self.peers.values().any(|peer| {
+                peer.subnets.iter().any(|other| {
+                    other.prefix() > prefix.prefix() && prefix.covers(other) && self.routable(other)
+                })
+            })
+        {
+            return None;
+        }
+        let distances: BTreeMap<_, _> = self
+            .peers
+            .keys()
+            .filter_map(|peer| hops(*peer).map(|distance| (*peer, distance)))
+            .collect();
+        let advertiser = self
+            .lookup_by(prefix.network(), |peer| distances.get(&peer).copied())
+            .ok()?;
+        if !self.peers.get(&advertiser)?.subnets.contains(&prefix) {
+            return None;
+        }
+        Some(WholeSubnetSelection {
+            prefix,
+            advertiser,
+            hops: *distances.get(&advertiser)?,
+        })
     }
 
     /// Destinations every direct neighbour gets a copy of (spec §15.3):
@@ -1359,5 +1410,39 @@ mod tests {
             table.check_outgoing_by(&packet, |_| None),
             Err(Denied::NoRoute)
         );
+    }
+
+    #[test]
+    fn whole_subnet_selection_is_conservative_and_uses_lookup_order() {
+        let mut table = RouteTable::new(&settings(json!({})));
+        let prefix = net("192.168.10.0/24");
+        table.set_peer(A, &[], &[prefix]);
+        table.set_peer(B, &[], &[prefix]);
+        let distances = |peer| Some(if peer == A { 3 } else { 1 });
+        assert_eq!(
+            table.whole_subnet_selection(prefix, distances),
+            Some(WholeSubnetSelection {
+                prefix,
+                advertiser: B,
+                hops: 1
+            })
+        );
+        assert_eq!(table.whole_subnet_selection(prefix, |_| None), None);
+        assert_eq!(
+            table.whole_subnet_selection(net("192.168.10.4/24"), distances),
+            None
+        );
+        assert_eq!(
+            table.whole_subnet_selection(net("192.168.10.0/25"), distances),
+            None
+        );
+        table.set_peer(A, &[], &[prefix, net("192.168.10.128/25")]);
+        assert_eq!(
+            table.whole_subnet_selection(prefix, |peer| (peer == B).then_some(1)),
+            None
+        );
+        table.set_peer(A, &[], &[prefix]);
+        table.set_local_networks(&[net("192.168.10.0/24")], &[]);
+        assert_eq!(table.whole_subnet_selection(prefix, distances), None);
     }
 }

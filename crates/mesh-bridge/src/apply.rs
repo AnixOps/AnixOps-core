@@ -29,6 +29,7 @@ use outbound_mesh::IpNet;
 use crate::config::{valid_interface, BridgeError, ExternalBridge};
 use crate::conntrack::{self, Flow};
 use crate::hostdir::HostDir;
+use crate::legacy_ownership::OwnerRecord;
 use crate::ruleset::{self, COUNTER_INBOUND_DENIED, COUNTER_SOURCE_DENIED};
 use crate::status::BridgeStatus;
 
@@ -60,6 +61,11 @@ pub trait Host: Send + Sync {
     fn conntrack_flows(&self) -> io::Result<Vec<Flow>>;
     /// Deletes these tracked connections; one already gone is not an error.
     fn conntrack_delete(&self, flows: &[&Flow]) -> io::Result<()>;
+    /// Migration owners covered by the same host lock as these tables.
+    /// Fakes and hosts without migration state have no protected owners.
+    fn migration_owners(&self) -> io::Result<Vec<OwnerRecord>> {
+        Ok(Vec::new())
+    }
 }
 
 /// The host itself.
@@ -133,6 +139,17 @@ impl Host for SystemHost {
     fn conntrack_delete(&self, _flows: &[&Flow]) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+
+    #[cfg(target_os = "linux")]
+    fn migration_owners(&self) -> io::Result<Vec<OwnerRecord>> {
+        let dir = HostDir::host();
+        if !crate::legacy_apply::may_need_recovery(&dir) {
+            return Ok(Vec::new());
+        }
+        Ok(crate::legacy_ownership::Journal::read(&dir)?
+            .records()
+            .to_vec())
+    }
 }
 
 /// Deletes the tracked connections from any of `pairs` (sources,
@@ -142,10 +159,21 @@ pub(crate) fn flush(host: &dyn Host, pairs: &[(Vec<IpNet>, Vec<IpNet>)]) -> io::
         return Ok(0);
     }
     let flows = host.conntrack_flows()?;
+    let owners = host.migration_owners()?;
+    let mut protected = std::collections::HashSet::new();
+    for owner in &owners {
+        protected.extend(
+            crate::legacy_apply::select(&flows, owner)?
+                .into_iter()
+                .map(std::ptr::from_ref),
+        );
+    }
     let mut selected: Vec<&Flow> = Vec::new();
     for (sources, destinations) in pairs {
         for flow in conntrack::select(&flows, sources, destinations) {
-            if !selected.iter().any(|seen| std::ptr::eq(*seen, flow)) {
+            if !protected.contains(&std::ptr::from_ref(flow))
+                && !selected.iter().any(|seen| std::ptr::eq(*seen, flow))
+            {
                 selected.push(flow);
             }
         }
@@ -787,6 +815,7 @@ pub(crate) mod tests {
         /// Tracked connections "in the kernel".
         pub(crate) flows: Mutex<Vec<Flow>>,
         pub(crate) fail_conntrack: Mutex<bool>,
+        pub(crate) migration_owners: Mutex<Vec<OwnerRecord>>,
     }
 
     impl FakeHost {
@@ -894,6 +923,9 @@ pub(crate) mod tests {
                 .retain(|flow| !flows.contains(&flow));
             Ok(())
         }
+        fn migration_owners(&self) -> io::Result<Vec<OwnerRecord>> {
+            Ok(self.migration_owners.lock().unwrap().clone())
+        }
     }
 
     /// `nft -j list table` for a table the fake created: its sets with the
@@ -933,6 +965,39 @@ pub(crate) mod tests {
 
     fn flow(src: &str, dst: &str) -> Flow {
         conntrack::test_flow(src.parse().unwrap(), dst.parse().unwrap())
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn ordinary_bridge_retirement_preserves_a_migration_flow_in_the_same_scope() {
+        use crate::legacy_ownership::{Direction, Family, Scope};
+        use std::num::NonZeroU64;
+
+        let host = FakeHost::default();
+        let ordinary = flow("10.150.0.2", "100.100.0.5");
+        let owner = NonZeroU64::new(7).unwrap();
+        let migration = conntrack::test_migration_flow(ordinary.clone(), owner);
+        *host.flows.lock().unwrap() = vec![ordinary, migration.clone()];
+        let sources = vec![IpNet::parse("10.150.0.0/24").unwrap()];
+        let destinations = vec![IpNet::parse("100.100.0.0/24").unwrap()];
+        host.migration_owners.lock().unwrap().push(OwnerRecord {
+            owner,
+            scope: Scope {
+                bridge_id: owner,
+                managed_id: NonZeroU64::MIN,
+                legacy_id: NonZeroU64::MIN,
+                managed_tag: "mesh-managed".into(),
+                legacy_tag: "mesh-legacy".into(),
+                direction: Direction::ToManaged,
+                family: Family::Ipv4,
+            },
+            sources: sources.clone(),
+            translated_destinations: destinations.clone(),
+            terminal_destinations: Vec::new(),
+        });
+
+        assert_eq!(flush(&host, &[(sources, destinations)]).unwrap(), 1);
+        assert_eq!(*host.flows.lock().unwrap(), [migration]);
     }
 
     fn flows(host: &FakeHost) -> Vec<(String, String)> {

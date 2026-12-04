@@ -23,6 +23,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lab import Lab, LabError, mesh_config  # noqa: E402
+from r30 import e14_r30  # noqa: E402
 
 NETWORK = "eu"
 # Underlay segments: documentation-free benchmarking space, outside the
@@ -901,6 +902,7 @@ ENABLED = {
     "E11": (e11_legacy_mode, "旧网（默认模式）中我方节点互访", ["R2"]),
     "E12": (e12_unencrypted, "未加密网络须显式选择，未选择的节点丢弃明文流量", ["R14"]),
     "E13": (e13_managed_subnet, "受管网络的完整节点通告局域网子网，远端节点经组网访问局域网主机", ["R10", "R17"]),
+    "E14": (e14_r30, "第一方旧网与受管网络按授权迁移转发并撤销", ["R30"]),
     "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R10", "R21", "R25"]),
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
