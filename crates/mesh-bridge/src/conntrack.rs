@@ -658,7 +658,8 @@ mod tests {
             io::ErrorKind::Interrupted
         );
         let mut done = Vec::new();
-        header(&mut done, NLMSG_DONE, 0, 7, 0);
+        header(&mut done, 0, 0, 7, 0);
+        done[4..6].copy_from_slice(&NLMSG_DONE.to_ne_bytes());
         done.truncate(NLMSG_HDRLEN);
         done.extend_from_slice(&(-4i32).to_ne_bytes());
         let result = parse_datagram(&finish(done)).unwrap();
