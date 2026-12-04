@@ -1,0 +1,69 @@
+name: Managed host-group rollback rehearsal
+
+# Reconstruct BOTH real anixcore binaries from fixed sources. The v0.3.0
+# releases contain no managed anixcore; do not treat this as a released
+# package, signed upgrade receipt, actual Agent process, or RC promotion.
+on:
+  pull_request:
+    paths:
+      - .github/scripts/mesh-e2e/managed-host-rollback.py
+      - .github/workflows/managed-host-rollback.yml
+
+permissions:
+  contents: read
+
+jobs:
+  managed-rollback:
+    name: Managed gateway identity, route ownership and traffic on rollback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      OLD_SRC: 6790d8675309d5d2cb719a5fcee4acca69735663
+      CANDIDATE_SRC: 6deac741369f31564da0ec3936dc972f390b21a8
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out the isolated test harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the old managed kernel source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.OLD_SRC }}
+          path: source-old
+          persist-credentials: false
+
+      - name: Check out the candidate managed kernel source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE_SRC }}
+          path: source-candidate
+          persist-credentials: false
+
+      - name: Build and record both source reconstructions
+        run: |
+          set -euo pipefail
+          test "$(git -C source-old rev-parse HEAD)" = "${OLD_SRC}"
+          test "$(git -C source-candidate rev-parse HEAD)" = "${CANDIDATE_SRC}"
+          echo "old source reconstruction: ${OLD_SRC}; candidate source reconstruction: ${CANDIDATE_SRC}"
+          rustup toolchain install stable --profile minimal
+          rustc +stable --version
+          # Separate outputs ensure the candidate cannot overwrite the old binary.
+          for source in source-old source-candidate; do
+            (cd "${source}" && cargo +stable build --locked --release -p anixcore --bin anixcore)
+            sha256sum "${source}/target/release/anixcore"
+          done
+
+      - name: Prepare hosted namespace tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping
+
+      - name: Observe real managed gateway through upgrade and rollback
+        run: |
+          set -euo pipefail
+          sudo python3 .github/scripts/mesh-e2e/managed-host-rollback.py \
+            --old source-old/target/release/anixcore \
+            --candidate source-candidate/target/release/anixcore
