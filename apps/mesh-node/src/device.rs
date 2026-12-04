@@ -14,98 +14,45 @@
 //! value may be a network secret or a token.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use outbound_mesh::{
-    region::request::{RegionRequest, RequestState},
-    IpNet,
+use outbound_mesh::control_device::{self, ReplySections};
+pub use outbound_mesh::control_device::{
+    config_file, device_token, enroll_request, enroll_token, kernel_body, region_request,
+    valid_region_code, valid_static_key, Config, Enrolled, Network, Rejection, Sections,
+    MAX_ANSWER, MAX_LATENCIES, MAX_NETWORKS, MAX_REGION_REASON, MAX_TOKEN, NETWORK_FIELDS,
+    TAG_PREFIX,
 };
+use outbound_mesh::region::request::RequestState;
 use serde_json::{json, Map, Value};
 
+use crate::managed::{REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE};
 use crate::takeover::{Action, Manifest, TakeoverError};
 
-/// Fields a network may have in a device answer (contract §4 item 3).
-/// `region_request` is allowed besides these only when regions are on.
-pub const NETWORK_FIELDS: &[&str] = &[
-    "id",
-    "name",
-    "kind",
-    "native_keys",
-    "secret",
-    "secure_mode",
-    "cipher",
-    "address",
-    "role",
-    "listen",
-    "peers",
-    "subnets",
-    "routing",
-    "dns",
-    "address_allocations",
-];
+fn reply_sections(regions: bool) -> ReplySections {
+    if regions {
+        ReplySections::from_features(&[REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE])
+    } else {
+        ReplySections::default()
+    }
+}
 
-/// Most networks in one answer, as for `PUT /v1/mesh`.
-pub const MAX_NETWORKS: usize = 64;
+pub fn parse_config(body: &[u8], regions: bool) -> Result<Config, Rejection> {
+    control_device::parse_config(body, reply_sections(regions))
+}
 
-/// Largest answer the device reads.
-pub const MAX_ANSWER: usize = 1 << 20;
-
-/// Longest enrolment or device token accepted.
-pub const MAX_TOKEN: usize = 256;
-
-/// Most region latencies sent on enrolment (contract §4 item 2).
-pub const MAX_LATENCIES: usize = 64;
+pub fn parse_enrolled(body: &[u8], regions: bool) -> Result<Enrolled, Rejection> {
+    control_device::parse_enrolled(body, reply_sections(regions))
+}
 
 /// Highest latency in milliseconds Control accepts.
 pub const MAX_LATENCY_MS: f64 = 600_000.0;
-
-/// Tag prefix of a mesh network in the kernel.
-pub const TAG_PREFIX: &str = "mesh-";
 
 /// Interval between two reads of the configuration and two reports.
 pub const INTERVAL: Duration = Duration::from_secs(60);
 
 /// Longest wait after failures or a `Retry-After`.
 pub const MAX_WAIT: Duration = Duration::from_secs(600);
-
-/// Why an answer or an argument was refused: the field and the rule, never
-/// the value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rejection {
-    pub field: String,
-    pub rule: &'static str,
-}
-
-impl Rejection {
-    pub(crate) fn new(field: impl Into<String>, rule: &'static str) -> Self {
-        Self {
-            field: field.into(),
-            rule,
-        }
-    }
-}
-
-impl fmt::Display for Rejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.field, self.rule)
-    }
-}
-
-impl std::error::Error for Rejection {}
-
-/// A region code: 2-16 lowercase letters, digits or '-', starting with a
-/// letter and not ending with '-' (the same rule as the kernel tag).
-pub fn valid_region_code(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    (2..=16).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && bytes[bytes.len() - 1] != b'-'
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
 
 /// A kernel instance id: 1-64 ASCII letters, digits or '-', starting with a
 /// letter or digit.
@@ -116,54 +63,6 @@ pub fn valid_instance_id(id: &str) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-}
-
-/// A static public key: 32 bytes in standard base64 with padding.
-pub fn valid_static_key(key: &str) -> bool {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = key.as_bytes();
-    if bytes.len() != 44 || bytes[43] != b'=' {
-        return false;
-    }
-    if !bytes[..43].iter().all(|b| ALPHABET.contains(b)) {
-        return false;
-    }
-    // 32 bytes leave two unused bits in the last character.
-    let last = ALPHABET.iter().position(|b| *b == bytes[42]).unwrap_or(1);
-    last & 0b11 == 0
-}
-
-fn valid_token(token: &str, prefix: &str) -> bool {
-    token.len() > prefix.len()
-        && token.len() <= MAX_TOKEN
-        && token.starts_with(prefix)
-        && token.bytes().all(|b| b.is_ascii_graphic())
-}
-
-/// The enrolment token from its file: surrounding whitespace is dropped.
-pub fn enroll_token(text: &str) -> Result<String, Rejection> {
-    let token = text.trim();
-    if valid_token(token, "mse_") {
-        Ok(token.to_owned())
-    } else {
-        Err(Rejection::new(
-            "token",
-            "must be one mse_ token of printable ASCII, at most 256 bytes",
-        ))
-    }
-}
-
-/// The device token as saved in the state directory.
-pub fn device_token(text: &str) -> Result<String, Rejection> {
-    let token = text.trim();
-    if valid_token(token, "msd_") {
-        Ok(token.to_owned())
-    } else {
-        Err(Rejection::new(
-            "device_token",
-            "must be one msd_ token of printable ASCII, at most 256 bytes",
-        ))
-    }
 }
 
 /// `--control`: `https://host[:port]`, nothing else. A trailing '/' is
@@ -236,26 +135,6 @@ pub fn latency(text: &str) -> Result<(String, f64), Rejection> {
     }
 }
 
-/// The enrolment request body. `static_key` is left out: the device has
-/// its network keys only once it has the configuration, and the first
-/// report gives them.
-pub fn enroll_request(
-    token: &str,
-    device_key: &str,
-    latencies: &BTreeMap<String, f64>,
-    features: &[&str],
-) -> Result<Value, Rejection> {
-    if latencies.len() > MAX_LATENCIES {
-        return Err(Rejection::new("latency", "at most 64 regions"));
-    }
-    Ok(json!({
-        "token": token,
-        "device_key": device_key,
-        "latencies": latencies,
-        "features": features,
-    }))
-}
-
 /// Most networks in one `subnet-request`.
 pub const MAX_SUBNET_REQUEST: usize = 16;
 
@@ -297,12 +176,8 @@ pub fn subnet_request(cidrs: &[String]) -> Result<Value, Rejection> {
 pub fn approved_advertise(networks: &[Network]) -> Vec<String> {
     let mut out = BTreeSet::new();
     for network in networks {
-        if let Some(list) = network
-            .get("subnets")
-            .and_then(|subnets| subnets.get("advertise"))
-            .and_then(Value::as_array)
-        {
-            out.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+        if let Some(subnets) = network.advertised_subnets() {
+            out.extend(subnets.map(str::to_string));
         }
     }
     out.into_iter().collect()
@@ -350,10 +225,7 @@ fn region_requests(config: &Config) -> Vec<Value> {
         .networks
         .iter()
         .filter_map(|network| {
-            let request = network.fields.get("region_request")?;
-            let request = RegionRequest::from_value(request, "region_request")
-                .ok()
-                .flatten()?;
+            let request = network.region_request()?;
             let state = match request.state {
                 RequestState::Pending => "pending",
                 RequestState::Rejected => "rejected",
@@ -380,10 +252,10 @@ pub fn firewall_view(config: &Config) -> Value {
         .iter()
         .map(|network| {
             let mut out = Map::new();
-            if let Some(role) = network.get("role").filter(|role| role.is_string()) {
-                out.insert("role".to_owned(), role.clone());
+            if let Some(role) = network.role() {
+                out.insert("role".to_owned(), json!(role));
             }
-            if let Some(listen) = network.get("listen").and_then(Value::as_array) {
+            if let Some(listen) = network.listen_entries() {
                 let entries: Vec<Value> = listen
                     .iter()
                     .filter_map(Value::as_object)
@@ -399,270 +271,14 @@ pub fn firewall_view(config: &Config) -> Value {
                     .collect();
                 out.insert("listen".to_owned(), Value::Array(entries));
             }
-            if let Some(advertise) = network
-                .get("subnets")
-                .and_then(|subnets| subnets.get("advertise"))
-                .and_then(Value::as_array)
-            {
-                let cidrs: Vec<Value> = advertise
-                    .iter()
-                    .filter(|cidr| cidr.is_string())
-                    .cloned()
-                    .collect();
+            if let Some(advertise) = network.advertised_subnets() {
+                let cidrs: Vec<&str> = advertise.collect();
                 out.insert("subnets".to_owned(), json!({ "advertise": cidrs }));
             }
             Value::Object(out)
         })
         .collect();
     json!({ "data": { "networks": networks } })
-}
-
-/// `config.json`: the accepted configuration written as a config answer, so
-/// that [`parse_config`] (with the region accepted) reads it back with the
-/// same checks. `region` is written only when there is one.
-/// Transient address evidence comes from Control again after a restart.
-pub fn config_file(config: &Config) -> Vec<u8> {
-    let list: Vec<Value> = config
-        .networks
-        .iter()
-        .map(|network| {
-            let mut fields = network.fields.clone();
-            fields.remove("address_allocations");
-            Value::Object(fields)
-        })
-        .collect();
-    let mut data = Map::new();
-    data.insert("networks".to_owned(), Value::Array(list));
-    if let Some(region) = &config.region {
-        data.insert("region".to_owned(), region.clone());
-    }
-    serde_json::to_vec(&json!({ "data": data })).unwrap_or_default()
-}
-
-/// One network of a device answer, checked against the fixed field set.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Network {
-    /// The region code.
-    pub id: String,
-    fields: Map<String, Value>,
-}
-
-impl Network {
-    fn get(&self, key: &str) -> Option<&Value> {
-        self.fields.get(key).filter(|value| !value.is_null())
-    }
-
-    /// The configured IPv4 interface of an explicit managed access node.
-    pub(crate) fn access_address(&self) -> Option<(Ipv4Addr, u8)> {
-        if self.get("kind")?.as_str()? != "managed" || self.get("role")?.as_str()? != "access" {
-            return None;
-        }
-        let address = IpNet::parse(self.get("address")?.as_str()?)?;
-        match address.address() {
-            IpAddr::V4(host) => Some((host, address.prefix())),
-            IpAddr::V6(_) => None,
-        }
-    }
-}
-
-/// The accepted configuration of a device answer: its networks and, when
-/// regions are on, the `region` object (appendix D.9.1). The region is kept
-/// as given; the kernel's `RegionSection` checks it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Config {
-    pub networks: Vec<Network>,
-    pub region: Option<Value>,
-}
-
-/// An accepted enrolment answer.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Enrolled {
-    pub device_id: u64,
-    pub device_token: String,
-    pub config: Config,
-}
-
-fn parse_json(body: &[u8]) -> Result<Value, Rejection> {
-    if body.len() > MAX_ANSWER {
-        return Err(Rejection::new("answer", "larger than 1 MiB"));
-    }
-    serde_json::from_slice(body).map_err(|_| Rejection::new("answer", "is not JSON"))
-}
-
-/// The object at `path` with exactly the keys `required` (plus any of
-/// `optional`).
-fn object<'a>(
-    value: &'a Value,
-    path: &str,
-    required: &[&str],
-    optional: &[&str],
-) -> Result<&'a Map<String, Value>, Rejection> {
-    let Value::Object(map) = value else {
-        return Err(Rejection::new(path, "must be an object"));
-    };
-    for key in map.keys() {
-        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
-            return Err(Rejection::new(format!("{path}.{key}"), "is not allowed"));
-        }
-    }
-    for key in required {
-        if !map.contains_key(*key) {
-            return Err(Rejection::new(format!("{path}.{key}"), "is missing"));
-        }
-    }
-    Ok(map)
-}
-
-/// The optional keys next to `networks`: `region` only when regions are on.
-fn config_optional(accept_region: bool) -> &'static [&'static str] {
-    if accept_region {
-        &["region"]
-    } else {
-        &[]
-    }
-}
-
-/// The `region` value: an object, or null (none).
-fn region(map: &Map<String, Value>, path: &str) -> Result<Option<Value>, Rejection> {
-    match map.get("region") {
-        None | Some(Value::Null) => Ok(None),
-        Some(value @ Value::Object(_)) => Ok(Some(value.clone())),
-        Some(_) => Err(Rejection::new(
-            format!("{path}.region"),
-            "must be an object or null",
-        )),
-    }
-}
-
-/// `GET /api/v5/mesh/device/config`: `{"data":{"networks":[…]}}`, plus
-/// `"region"` when `accept_region` (regions on); otherwise a `region` is an
-/// unknown field and the answer is refused as a whole.
-pub fn parse_config(body: &[u8], accept_region: bool) -> Result<Config, Rejection> {
-    let answer = parse_json(body)?;
-    let top = object(&answer, "answer", &["data"], &[])?;
-    let data = object(
-        &top["data"],
-        "data",
-        &["networks"],
-        config_optional(accept_region),
-    )?;
-    Ok(Config {
-        networks: networks(&data["networks"], "data.networks", accept_region)?,
-        region: region(data, "data")?,
-    })
-}
-
-/// `POST /api/v5/mesh/device/enroll` (201):
-/// `{"data":{"device_id","device_token","config":{"networks":[…]}}}`; the
-/// config takes `region` as in [`parse_config`].
-pub fn parse_enrolled(body: &[u8], accept_region: bool) -> Result<Enrolled, Rejection> {
-    let answer = parse_json(body)?;
-    let top = object(&answer, "answer", &["data"], &[])?;
-    let data = object(
-        &top["data"],
-        "data",
-        &["device_id", "device_token", "config"],
-        &[],
-    )?;
-    let device_id = data["device_id"]
-        .as_u64()
-        .filter(|id| *id > 0)
-        .ok_or_else(|| Rejection::new("data.device_id", "must be a positive integer"))?;
-    let device_token = data["device_token"]
-        .as_str()
-        .ok_or_else(|| Rejection::new("data.device_token", "must be a string"))
-        .and_then(device_token)?;
-    let config = object(
-        &data["config"],
-        "data.config",
-        &["networks"],
-        config_optional(accept_region),
-    )?;
-    let config = Config {
-        networks: networks(&config["networks"], "data.config.networks", accept_region)?,
-        region: region(config, "data.config")?,
-    };
-    Ok(Enrolled {
-        device_id,
-        device_token,
-        config,
-    })
-}
-
-/// The networks of an answer; with `accept_region` (regions on) each may
-/// carry a `region_request`, checked as the kernel checks it.
-fn networks(value: &Value, path: &str, accept_region: bool) -> Result<Vec<Network>, Rejection> {
-    let Value::Array(items) = value else {
-        return Err(Rejection::new(path, "must be a list"));
-    };
-    if items.len() > MAX_NETWORKS {
-        return Err(Rejection::new(path, "at most 64 networks"));
-    }
-    let mut optional = NETWORK_FIELDS.to_vec();
-    if accept_region {
-        optional.push("region_request");
-    }
-    let mut ids = BTreeSet::new();
-    let mut out = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let at = format!("{path}[{index}]");
-        let fields = object(
-            item,
-            &at,
-            &["id", "name", "kind", "secret", "secure_mode", "address"],
-            &optional,
-        )?;
-        let id = match fields["id"].as_str() {
-            Some(id) if valid_region_code(id) => id.to_owned(),
-            _ => return Err(Rejection::new(format!("{at}.id"), "must be a region code")),
-        };
-        if !ids.insert(id.clone()) {
-            return Err(Rejection::new(format!("{at}.id"), "is used twice"));
-        }
-        if fields["name"].as_str() != Some(format!("{TAG_PREFIX}{id}").as_str()) {
-            return Err(Rejection::new(format!("{at}.name"), "must be mesh-<id>"));
-        }
-        // Only managed region networks: a device never joins a legacy one.
-        if fields["kind"].as_str() != Some("managed") {
-            return Err(Rejection::new(format!("{at}.kind"), "must be managed"));
-        }
-        if !matches!(fields["secret"].as_str(), Some(secret) if !secret.is_empty()) {
-            return Err(Rejection::new(
-                format!("{at}.secret"),
-                "must be a non-empty string",
-            ));
-        }
-        if !fields["secure_mode"].is_boolean() {
-            return Err(Rejection::new(
-                format!("{at}.secure_mode"),
-                "must be true or false",
-            ));
-        }
-        if !fields["address"].is_string() {
-            return Err(Rejection::new(format!("{at}.address"), "must be a string"));
-        }
-        if let Some(keys) = fields.get("native_keys").filter(|v| !v.is_null()) {
-            let valid = keys.as_array().is_some_and(|keys| {
-                keys.iter()
-                    .all(|k| k.as_str().is_some_and(valid_static_key))
-            });
-            if !valid {
-                return Err(Rejection::new(
-                    format!("{at}.native_keys"),
-                    "must be a list of static public keys",
-                ));
-            }
-        }
-        if let Some(request) = fields.get("region_request") {
-            RegionRequest::from_value(request, &format!("{at}.region_request"))
-                .map_err(|invalid| Rejection::new(invalid.field, invalid.rule))?;
-        }
-        out.push(Network {
-            id,
-            fields: fields.clone(),
-        });
-    }
-    Ok(out)
 }
 
 /// Whether the network of the current region `current` (a region code)
@@ -673,133 +289,8 @@ pub fn request_pending(config: &Config, current: &str) -> bool {
         .networks
         .iter()
         .find(|network| network.id == current)
-        .and_then(|network| network.fields.get("region_request"))
-        .and_then(|request| RegionRequest::from_value(request, "region_request").ok())
-        .flatten()
+        .and_then(Network::region_request)
         .is_some_and(|request| request.state == RequestState::Pending)
-}
-
-/// The longest `--reason` of `region-request`, in characters.
-pub const MAX_REGION_REASON: usize = outbound_mesh::region::request::MAX_REASON_CHARS;
-
-/// The `POST /api/v5/mesh/device/region-change` body for `region-request`:
-/// `Some` to ask for `region` (with an optional `reason`), `None` to
-/// withdraw. The arguments are checked as usage errors.
-pub fn region_request(
-    region: Option<&str>,
-    reason: Option<&str>,
-    withdraw: bool,
-) -> Result<Option<Value>, Rejection> {
-    if withdraw {
-        if region.is_some() || reason.is_some() {
-            return Err(Rejection::new(
-                "withdraw",
-                "cannot be combined with region or reason",
-            ));
-        }
-        return Ok(None);
-    }
-    let Some(region) = region else {
-        return Err(Rejection::new("region", "or withdraw is required"));
-    };
-    if !valid_region_code(region) {
-        return Err(Rejection::new("region", "must be a region code"));
-    }
-    let mut body = Map::new();
-    body.insert("region".to_owned(), json!(region));
-    if let Some(reason) = reason {
-        if reason.chars().count() > MAX_REGION_REASON {
-            return Err(Rejection::new("reason", "at most 500 characters"));
-        }
-        body.insert("reason".to_owned(), json!(reason));
-    }
-    Ok(Some(Value::Object(body)))
-}
-
-/// Optional sections the local kernel takes (its own features).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Sections {
-    /// `mesh_dns`: the `dns` section.
-    pub dns: bool,
-    /// `mesh_resolver_address`: `dns.resolver_address`.
-    pub resolver_address: bool,
-}
-
-/// The `PUT /v1/mesh` body for accepted networks: each flat network in the
-/// kernel's layered `config_version` 1 form, tagged `mesh-<id>`, as the
-/// Agent builds it. Every network is managed and keeps its `native_keys`
-/// (an empty or missing list holds the network until Control lists this
-/// device's key).
-pub fn kernel_body(networks: &[Network], sections: Sections) -> Value {
-    let out: Vec<Value> = networks
-        .iter()
-        .map(|n| {
-            let mut network = Map::new();
-            for key in ["name", "secret", "secure_mode", "kind"] {
-                if let Some(value) = n.get(key) {
-                    network.insert(key.to_owned(), value.clone());
-                }
-            }
-            if let Some(cipher) = n.get("cipher").filter(|c| c.as_str() != Some("")) {
-                network.insert("cipher".to_owned(), cipher.clone());
-            }
-            if let Some(keys) = n.get("native_keys") {
-                network.insert("native_keys".to_owned(), keys.clone());
-            }
-            let mut node = Map::new();
-            if let Some(address) = n.get("address") {
-                node.insert("address".to_owned(), address.clone());
-            }
-            if let Some(role) = n.get("role").filter(|r| r.as_str() != Some("")) {
-                node.insert("role".to_owned(), role.clone());
-            }
-            if let Some(listen) = n.get("listen").filter(|l| !is_empty_list(l)) {
-                node.insert("listen".to_owned(), listen.clone());
-            }
-            let mut config = Map::new();
-            config.insert("tag".to_owned(), json!(format!("{TAG_PREFIX}{}", n.id)));
-            config.insert("type".to_owned(), json!("mesh"));
-            config.insert("config_version".to_owned(), json!(1));
-            config.insert("network".to_owned(), Value::Object(network));
-            config.insert("node".to_owned(), Value::Object(node));
-            config.insert(
-                "peers".to_owned(),
-                n.get("peers").cloned().unwrap_or_else(|| json!([])),
-            );
-            for key in ["subnets", "routing", "address_allocations"] {
-                if let Some(value) = n.get(key) {
-                    config.insert(key.to_owned(), value.clone());
-                }
-            }
-            if sections.dns {
-                if let Some(dns) = n.get("dns") {
-                    config.insert(
-                        "dns".to_owned(),
-                        dns_section(dns, sections.resolver_address),
-                    );
-                }
-            }
-            Value::Object(config)
-        })
-        .collect();
-    json!({ "networks": out })
-}
-
-fn is_empty_list(value: &Value) -> bool {
-    value.as_array().is_some_and(Vec::is_empty)
-}
-
-/// Without `mesh_resolver_address` the kernel refuses the field, and with
-/// it the whole configuration, so it is dropped.
-fn dns_section(dns: &Value, resolver_address: bool) -> Value {
-    match dns {
-        Value::Object(fields) if !resolver_address && fields.contains_key("resolver_address") => {
-            let mut fields = fields.clone();
-            fields.remove("resolver_address");
-            Value::Object(fields)
-        }
-        _ => dns.clone(),
-    }
 }
 
 /// Most names `takeover.stopped` lists.
@@ -1192,15 +683,12 @@ mod tests {
         node["address_allocations"] = allocations.clone();
         let accepted = parse_config(&config(vec![node]), false).expect("valid");
         let kept = parse_config(&config_file(&accepted), false).expect("valid");
-        assert!(kept.networks[0].get("address_allocations").is_none());
+        let kept_body = kernel_body(&kept.networks, Sections::default());
+        assert!(kept_body["networks"][0]
+            .get("address_allocations")
+            .is_none());
         let networks = accepted.networks;
-        let body = kernel_body(
-            &networks,
-            Sections {
-                dns: true,
-                resolver_address: false,
-            },
-        );
+        let body = kernel_body(&networks, Sections::from_features(&["mesh_dns"]));
         let item = &body["networks"][0];
         assert_eq!(item["tag"], "mesh-cn");
         assert_eq!(item["type"], "mesh");
@@ -1223,10 +711,7 @@ mod tests {
 
         let with_resolver = kernel_body(
             &networks,
-            Sections {
-                dns: true,
-                resolver_address: true,
-            },
+            Sections::from_features(&["mesh_dns", "mesh_resolver_address"]),
         );
         assert_eq!(
             with_resolver["networks"][0]["dns"]["resolver_address"],

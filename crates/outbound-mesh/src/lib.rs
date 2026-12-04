@@ -19,6 +19,8 @@
 //! - [`region`]: region auto-assignment: the directory, the authenticated
 //!   region probe, the measurement and the region change suggestion
 //!   (spec §15.8), without I/O.
+//! - [`control_device`]: the standalone device's HTTPS contract with Control,
+//!   without transport or credential storage.
 //! - [`wire`]: framing, the node header and the protobuf subset.
 //! - [`legacy`]: the default handshake mode: digest, static keys, payload
 //!   encryption and the handshake message.
@@ -51,6 +53,7 @@ pub mod bridge;
 #[cfg(feature = "runtime")]
 pub mod claims;
 pub mod config;
+pub mod control_device;
 pub mod dns;
 #[cfg(feature = "runtime")]
 pub mod driver;
