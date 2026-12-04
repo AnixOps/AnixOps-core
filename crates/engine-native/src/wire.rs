@@ -1130,7 +1130,7 @@ pub(crate) fn relay_socks5_outbound_connect_tcp_streams(
         ACCEPTED_CONNECTION_READ_TIMEOUT_MS,
     )));
     let _ = outbound_reader.set_read_timeout(Some(Duration::from_millis(
-        OUTBOUND_CONNECT_RESPONSE_READ_TIMEOUT_MS,
+        OUTBOUND_CONNECT_DATA_READ_TIMEOUT_MS,
     )));
     let _ = outbound_writer.set_write_timeout(Some(Duration::from_millis(
         OUTBOUND_CONNECT_REQUEST_WRITE_TIMEOUT_MS,
