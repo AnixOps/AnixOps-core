@@ -11,7 +11,10 @@ from lab import Lab, LabError
 
 # Independent release contract. Move a switch here only on the release line
 # where the default change and its independent audit are approved.
-DEFAULT_ON = frozenset()
+# Cumulative 0.5 candidate only: regions, groups and backbone belong to
+# the 0.4 contract; writable paths belong only to 0.5. Keep the bridge
+# independent of both sets until its local-role and host-safety gate clears.
+DEFAULT_ON = frozenset({"mesh_regions", "mesh_host_groups", "mesh_backbone", "mesh_paths"})
 CAPABILITIES = {
     "mesh_regions": {"mesh_region_probe", "mesh_region_request_state"},
     "mesh_host_groups": {"mesh_host_groups"},
@@ -90,6 +93,10 @@ def main():
         check(lab, machine, "all-off", dict.fromkeys(CAPABILITIES, False), ())
         for key in CAPABILITIES:
             check(lab, machine, f"without-{key}", {**all_on, key: False}, CAPABILITIES.keys() - {key}, key)
+        # Upgrade configs usually omit every other setting. A lone false must
+        # still disable exactly its own section and leave the other defaults on.
+        for key in sorted(DEFAULT_ON):
+            check(lab, machine, f"default-without-{key}", {key: False}, DEFAULT_ON - {key}, key)
         # Turning on a capability must not override real host availability.
         holder = machine.hold_host_lock()
         try:

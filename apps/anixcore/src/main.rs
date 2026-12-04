@@ -157,11 +157,11 @@ const MESH_STATE_DIR: &str = "/var/lib/anixcore/mesh";
 
 /// Installs the managed mesh networks of `PUT /v1/mesh` (Linux). Without
 /// its state directory the node runs without them: `GET /v1/status` does
-/// not list `mesh` and `/v1/mesh` answers 404. The inter-region backbone
-/// stays off unless the config sets `mesh_backbone`, custom paths unless
-/// it sets `mesh_paths`, regions unless it sets `mesh_regions`, host groups
-/// unless it sets `mesh_host_groups`. Old-network migration requires the
-/// separate opt-in with a loopback management endpoint.
+/// not list `mesh` and `/v1/mesh` answers 404. Backbone, custom paths,
+/// regions and host groups are available unless explicitly disabled, but
+/// none starts without the corresponding managed Mesh configuration.
+/// External bridges and old-network migration require separate opt-ins;
+/// the latter also requires a loopback management endpoint.
 #[cfg(target_os = "linux")]
 fn with_mesh(node: Node, config: &NodeConfig) -> Node {
     let dir = config
@@ -217,8 +217,8 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
 
-    /// The mesh features with every operator switch at its default.
-    const DEFAULT_MESH_FEATURES: &[&str] = &[
+    /// The baseline mesh features with the four optional capabilities off.
+    const BASE_MESH_FEATURES: &[&str] = &[
         "mesh",
         "mesh_dns",
         "mesh_resolver_address",
@@ -226,15 +226,44 @@ mod tests {
         "mesh_address_allocations",
     ];
 
+    const DEFAULT_ON_MESH_FEATURES: &[&str] = &[
+        "mesh_backbone",
+        "mesh_host_groups",
+        "mesh_region_probe",
+        "mesh_region_request_state",
+        "mesh_paths",
+    ];
+
     #[test]
-    fn a_node_with_the_default_switches_lists_the_default_features_only() {
-        let mut config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    fn omitted_switches_advertise_capabilities_without_starting_mesh() {
+        let mut config: NodeConfig = serde_json::from_str("{}").unwrap();
         let dir = std::env::temp_dir().join(format!("anixcore-features-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         config.mesh_state_dir = Some(dir.clone());
         let node = with_mesh(Node::new(default_registry(), false), &config);
         let mut expected = node_runtime::FEATURES.to_vec();
-        expected.extend_from_slice(DEFAULT_MESH_FEATURES);
+        expected.extend_from_slice(BASE_MESH_FEATURES);
+        expected.extend_from_slice(DEFAULT_ON_MESH_FEATURES);
+        assert_eq!(node.features(), expected);
+        let status = node.mesh_state().unwrap();
+        assert!(status.networks.is_empty());
+        assert!(status.static_keys.is_empty());
+        assert!(status.backbone.is_none());
+        assert!(status.region_probe.is_none());
+        drop(node);
+
+        let mut config: NodeConfig = serde_json::from_value(serde_json::json!({
+            "mesh_backbone": false,
+            "mesh_host_groups": false,
+            "mesh_regions": false,
+            "mesh_paths": false,
+            "mesh_external_bridge": false,
+        }))
+        .unwrap();
+        config.mesh_state_dir = Some(dir.clone());
+        let node = with_mesh(Node::new(default_registry(), false), &config);
+        let mut expected = node_runtime::FEATURES.to_vec();
+        expected.extend_from_slice(BASE_MESH_FEATURES);
         assert_eq!(node.features(), expected);
         drop(node);
 

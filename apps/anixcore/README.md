@@ -46,31 +46,36 @@ the config sets `"mesh_external_bridge": true`. Off, `anixcore` never runs
 bridge tables a node program left on this host (marked by
 `/run/anixops-mesh-host/bridge-active` while a bridge may be installed).
 
-The inter-region backbone of those networks (a border node's top-level
-`backbone` section) stays off unless the config sets
-`"mesh_backbone": true`. Off, `GET /v1/status` does not list
+On builds with these defaults, omitted `mesh_backbone`, `mesh_paths`,
+`mesh_regions` and `mesh_host_groups` make those capabilities available.
+They do not enroll this node or start a network, probe responder or
+backbone without a corresponding authenticated Mesh configuration.
+Use explicit `false` to retain the earlier disabled behavior on upgrade.
+
+For the inter-region backbone (a border node's top-level `backbone`
+section), `"mesh_backbone": false` means `GET /v1/status` does not list
 `mesh_backbone` and a `PUT /v1/mesh` body carrying a `backbone` section is
 refused as a whole with 400 (`backbone_disabled`), leaving the running
 networks as they are.
 
-Custom paths of those networks (`routing.paths`) likewise stay off unless
-the config sets `"mesh_paths": true`. Off, `GET /v1/status` does not list
+For custom paths of those networks (`routing.paths`),
+`"mesh_paths": false` means `GET /v1/status` does not list
 `mesh_paths` and a `PUT /v1/mesh` body whose networks carry
 `routing.paths` or `node.waypoint_relay: true` is refused as a whole with
 400 (`paths_disabled`), leaving the running networks as they are. The
 standalone `anixops-mesh run` does not follow this switch: it applies its
 config file as written.
 
-Regions (the top-level `region` object: the region measurement and a
-border node's probe responder) stay off unless the config sets
-`"mesh_regions": true`. Off, `GET /v1/status` does not list
-`mesh_region_probe`, a `PUT /v1/mesh` body carrying `region` (even `null`)
+For regions (the top-level `region` object: the region measurement and a
+border node's probe responder), `"mesh_regions": false` means
+`GET /v1/status` lists neither `mesh_region_probe` nor `mesh_region_request_state`.
+A `PUT /v1/mesh` body carrying `region` or `region_request` (even `null`)
 is refused as a whole with 400 (`regions_disabled`), leaving the running
 networks as they are, and `region_probe` is always `null`. The standalone
 `anixops-mesh run` has no `region` object to take.
 
-Host groups (a network's `host_groups`) stay off unless the config sets
-`"mesh_host_groups": true`. Off, `GET /v1/status` does not list
+For host groups (a network's `host_groups`), `"mesh_host_groups": false`
+means `GET /v1/status` does not list
 `mesh_host_groups` and a `PUT /v1/mesh` body any of whose networks carries
 a non-empty `host_groups` is refused as a whole with 400
 (`host_groups_disabled`), leaving the running networks as they are. The

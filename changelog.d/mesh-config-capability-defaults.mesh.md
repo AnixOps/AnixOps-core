@@ -1,0 +1,1 @@
+- 在 Linux `anixcore` 的受管组网配置中，省略 `mesh_backbone`、`mesh_paths`、`mesh_regions`、`mesh_host_groups` 时默认声明相应能力；显式 `false` 保留原拒绝行为。不会自动入网或启动区域监听；外部桥接和旧网迁移仍需显式开启。
