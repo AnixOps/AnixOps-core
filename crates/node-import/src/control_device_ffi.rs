@@ -1,0 +1,270 @@
+//! Transport-free C adapter for the shared mesh device codec.
+//! Successful results contain configuration secrets or credentials. Failures
+//! return only an import error code and an empty buffer.
+
+use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use outbound_mesh::config::encode_key;
+use outbound_mesh::control_device::{
+    self as codec, Config, Endpoint, Reply, ReplySections, Sections,
+};
+use outbound_mesh::region::directory::RegionSection;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{
+    NetworkCoreImportBuffer, NETWORKCORE_IMPORT_ERR_INTERNAL_ERROR,
+    NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT, NETWORKCORE_IMPORT_ERR_PANIC_CAUGHT,
+    NETWORKCORE_IMPORT_ERR_TOO_LARGE, NETWORKCORE_IMPORT_ERR_UNRECOGNIZED,
+    NETWORKCORE_IMPORT_ERR_UNSUPPORTED, NETWORKCORE_IMPORT_OK,
+};
+
+pub const NETWORKCORE_MESH_DEVICE_CODEC_VERSION: u32 = 1;
+pub const NETWORKCORE_MESH_DEVICE_ENDPOINT: u32 = 1;
+pub const NETWORKCORE_MESH_DEVICE_ENROLL_REQUEST: u32 = 2;
+pub const NETWORKCORE_MESH_DEVICE_DIRECTORY: u32 = 3;
+pub const NETWORKCORE_MESH_DEVICE_ENROLLED: u32 = 4;
+pub const NETWORKCORE_MESH_DEVICE_CONFIG: u32 = 5;
+
+const MAX_ARGS: usize = 16 * 1024;
+const MAX_FEATURES: usize = 64;
+const MAX_FEATURE_NAME: usize = 64;
+const MAX_LATENCY_MS: f64 = 600_000.0;
+
+#[no_mangle]
+pub extern "C" fn networkcore_import_mesh_device_codec_version() -> u32 {
+    NETWORKCORE_MESH_DEVICE_CODEC_VERSION
+}
+
+/// Encodes a request, inspects an endpoint or decodes a response as described
+/// in the C header. Raw response bytes go directly to the shared codec.
+/// The optional body is empty for operations that construct requests.
+///
+/// # Safety
+/// Nonempty input pointers must denote readable bytes for their corresponding
+/// lengths. `out` must be valid, writable storage for one buffer and must
+/// not overlap either input. The result, including an empty buffer on
+/// failure, is released once with `networkcore_import_free_buffer`.
+#[no_mangle]
+pub unsafe extern "C" fn networkcore_import_mesh_device_codec(
+    operation: u32,
+    args: *const u8,
+    args_len: usize,
+    body: *const u8,
+    body_len: usize,
+    out: *mut NetworkCoreImportBuffer,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out.is_null() {
+            return NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: the caller guarantees writable, disjoint storage.
+        unsafe { out.write(NetworkCoreImportBuffer::from_vec(Vec::new())) };
+        if args_len > MAX_ARGS || body_len > codec::MAX_ANSWER {
+            return NETWORKCORE_IMPORT_ERR_TOO_LARGE;
+        }
+        if (args.is_null() && args_len != 0) || (body.is_null() && body_len != 0) {
+            return NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT;
+        }
+        let args = if args_len == 0 {
+            &[]
+        } else {
+            // SAFETY: checked length and null; the caller guarantees readable bytes.
+            unsafe { std::slice::from_raw_parts(args, args_len) }
+        };
+        let body = if body_len == 0 {
+            &[]
+        } else {
+            // SAFETY: checked length and null; the caller guarantees readable bytes.
+            unsafe { std::slice::from_raw_parts(body, body_len) }
+        };
+        let value = match dispatch(operation, args, body) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let Ok(bytes) = serde_json::to_vec(&value) else {
+            return NETWORKCORE_IMPORT_ERR_INTERNAL_ERROR;
+        };
+        if bytes.len() > codec::MAX_ANSWER {
+            return NETWORKCORE_IMPORT_ERR_TOO_LARGE;
+        }
+        // SAFETY: the caller guarantees writable storage; the placeholder is empty.
+        unsafe { out.write(NetworkCoreImportBuffer::from_vec(bytes)) };
+        NETWORKCORE_IMPORT_OK
+    }))
+    .unwrap_or(NETWORKCORE_IMPORT_ERR_PANIC_CAUGHT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeviceEndpoint {
+    Directory,
+    Enroll,
+    Config,
+    Report,
+    AddressReassignment,
+    SubnetRequest,
+    RegionChange,
+    RegionWithdraw,
+}
+
+impl DeviceEndpoint {
+    fn spec(self) -> Endpoint {
+        match self {
+            Self::Directory => codec::DIRECTORY,
+            Self::Enroll => codec::ENROLL,
+            Self::Config => codec::CONFIG,
+            Self::Report => codec::REPORT,
+            Self::AddressReassignment => codec::ADDRESS_REASSIGNMENT,
+            Self::SubnetRequest => codec::SUBNET_REQUEST,
+            Self::RegionChange => codec::REGION_CHANGE,
+            Self::RegionWithdraw => codec::REGION_WITHDRAW,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndpointArgs {
+    endpoint: DeviceEndpoint,
+    status: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollArgs {
+    token: String,
+    device_key: String,
+    #[serde(default)]
+    latencies: BTreeMap<String, f64>,
+    features: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigurationArgs {
+    reply_features: Vec<String>,
+    runtime_features: Vec<String>,
+}
+
+fn arguments<T: serde::de::DeserializeOwned>(args: &[u8]) -> Result<T, i32> {
+    serde_json::from_slice(args).map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)
+}
+
+fn features(features: &[String]) -> Result<Vec<&str>, i32> {
+    if features.len() > MAX_FEATURES
+        || features.iter().any(|name| {
+            name.is_empty()
+                || name.len() > MAX_FEATURE_NAME
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        })
+    {
+        return Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT);
+    }
+    Ok(features.iter().map(String::as_str).collect())
+}
+
+fn project(config: Config, sections: Sections) -> Result<Value, i32> {
+    if let Some(region) = &config.region {
+        let tags: Vec<_> = config
+            .networks
+            .iter()
+            .map(|network| format!("{}{}", codec::TAG_PREFIX, network.id))
+            .collect();
+        let tags: Vec<_> = tags.iter().map(String::as_str).collect();
+        RegionSection::from_value(region, &tags)
+            .map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)?;
+    }
+    let networks = config
+        .networks
+        .into_iter()
+        .map(|network| {
+            let config = codec::kernel_config(&network, sections)
+                .map_err(|_| NETWORKCORE_IMPORT_ERR_UNSUPPORTED)?;
+            Ok(json!({ "id": network.id, "config": config }))
+        })
+        .collect::<Result<Vec<_>, i32>>()?;
+    Ok(json!({ "networks": networks, "region": config.region }))
+}
+
+fn dispatch(operation: u32, args: &[u8], body: &[u8]) -> Result<Value, i32> {
+    match operation {
+        NETWORKCORE_MESH_DEVICE_ENDPOINT if body.is_empty() => {
+            let args: EndpointArgs = arguments(args)?;
+            let spec = args.endpoint.spec();
+            let outcome = args.status.map(|status| match spec.reply(status) {
+                Reply::Success => "success",
+                Reply::CredentialRefused => "credential_refused",
+                Reply::Refused => "refused",
+                _ => "unexpected",
+            });
+            Ok(json!({
+                "method": spec.method, "path": spec.path,
+                "sends_body": spec.method == "POST", "outcome": outcome
+            }))
+        }
+        NETWORKCORE_MESH_DEVICE_ENROLL_REQUEST if body.is_empty() => {
+            let args: EnrollArgs = arguments(args)?;
+            let token = codec::enroll_token(&args.token)
+                .map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)?;
+            if !codec::valid_static_key(&args.device_key)
+                || args.latencies.iter().any(|(region, millis)| {
+                    !codec::valid_region_code(region) || !(0.0..=MAX_LATENCY_MS).contains(millis)
+                })
+            {
+                return Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT);
+            }
+            codec::enroll_request(
+                &token,
+                &args.device_key,
+                &args.latencies,
+                &features(&args.features)?,
+            )
+            .map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)
+        }
+        NETWORKCORE_MESH_DEVICE_DIRECTORY if args.is_empty() => {
+            let directory =
+                codec::parse_directory(body).map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)?;
+            let regions: Vec<_> = directory.regions.into_iter().map(|region| {
+                let borders: Vec<_> = region.borders.into_iter().map(|border| {
+                    json!({
+                        "name": border.name, "probe": border.probe.to_string(),
+                        "key": encode_key(&border.key)
+                    })
+                }).collect();
+                json!({ "code": region.code, "subnet": region.subnet.to_string(), "borders": borders })
+            }).collect();
+            Ok(json!({
+                "preferred": directory.preferred, "regions": regions, "rejected": directory.rejected
+            }))
+        }
+        NETWORKCORE_MESH_DEVICE_ENROLLED | NETWORKCORE_MESH_DEVICE_CONFIG => {
+            let args: ConfigurationArgs = arguments(args)?;
+            let reply = ReplySections::from_features(&features(&args.reply_features)?);
+            let runtime = features(&args.runtime_features)?;
+            if !runtime.contains(&"mesh_native_keys") {
+                // A server can answer an empty inventory when this feature is absent.
+                // Do not expose that reply as authority to withdraw an existing one.
+                return Err(NETWORKCORE_IMPORT_ERR_UNSUPPORTED);
+            }
+            let sections = Sections::from_features(&runtime);
+            if operation == NETWORKCORE_MESH_DEVICE_ENROLLED {
+                let enrolled = codec::parse_enrolled(body, reply)
+                    .map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)?;
+                Ok(json!({
+                    "device_id": enrolled.device_id,
+                    "device_token": enrolled.device_token,
+                    "config": project(enrolled.config, sections)?
+                }))
+            } else {
+                let config = codec::parse_config(body, reply)
+                    .map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)?;
+                project(config, sections)
+            }
+        }
+        _ => Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT),
+    }
+}

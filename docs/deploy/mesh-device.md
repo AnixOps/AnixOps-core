@@ -147,6 +147,15 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 ### 共享设备编解码
 
 `outbound_mesh::control_device` 是设备接口的方法、路径、状态码与应答解析的 Rust 实现。调用方负责 HTTPS、认证、轮询、退出和凭据存储。
+
+Apple 客户端可以通过 `crates/node-import/include/networkcore_import.h` 中的 `networkcore_import_mesh_device_codec` 使用同一实现。
+适配器提供 HTTP 端点和状态分类、接入请求编码、目录检查以及接入和配置应答的分层内核配置投影。设备接到的应答原样交给编解码器；
+`reply_features` 必须与发给 Control 的能力表一致，`runtime_features` 由接收配置的运行时报告。若运行时未报告 `mesh_native_keys`，
+编解码器拒绝配置，包括空清单。接入和配置结果含秘密，宿主不得记录，组网私钥和实例 ID 由接收配置的一方补入后再完整校验。
+
+编解码器版本独立于节点导入 ABI。它复用节点导入的缓冲区和释放函数，失败只返回错误码与空缓冲区。独立构建 `node-import`
+时启用 `control-device-codec` 可获得符号；默认的无运行时依赖不变。嵌入式引擎的 `mesh` 特性已包含适配器，Apple 现有
+静态库构建无需额外库。该入口不发起网络请求、不持有凭据状态，也不应用路由。
 首次接入和配置刷新使用同一份字段约定。`ReplySections::from_features` 按请求声明的能力接收地区测量、迁区状态与地区显示信息。
 `region_info` 只在声明 `mesh_region_info` 后接收。独立设备程序沿用原来的能力集。
 `kernel_config` 按接收内核的能力生成单网络配置，缺少 `mesh_native_keys` 时拒绝受管网络；只有声明 `mesh_address_allocations` 时才包含地址分配证据。调用方处理拒绝并加入设备身份与私钥。`kernel_body` 为独立程序添加标签并生成 `PUT /v1/mesh` 请求体。

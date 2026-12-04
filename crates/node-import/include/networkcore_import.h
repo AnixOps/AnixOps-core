@@ -43,6 +43,47 @@ int32_t networkcore_import_share_link(const uint8_t *node, size_t node_len, Netw
 /* license: JSON {"device_key", "device_alg", "license_cert_path"} (anx spec 2.4.1);
  * ANX outbounds imported afterwards carry it. An empty input clears it. */
 int32_t networkcore_import_set_anx_license(const uint8_t *license, size_t license_len);
+/*
+ * Optional mesh Control device codec (node-import feature control-device-codec,
+ * included by the embedded engine's mesh feature). No runtime handle, storage
+ * or transport. Check this codec's version independently of the import ABI.
+ *
+ * Both inputs are borrowed and may be NULL only at length zero. args is local
+ * JSON (at most 16 KiB), body is unmodified Control reply bytes (at most 1 MiB).
+ * out must be writable and disjoint from both inputs. Every call with non-NULL
+ * out initializes it, including on failure, and it must be released with
+ * networkcore_import_free_buffer. Failure returns only an IMPORT_ERR code and
+ * an empty output. Output is UTF-8 JSON, at most 1 MiB. Treat successful
+ * enrollment/config output and any credentials as secret.
+ */
+#define NETWORKCORE_MESH_DEVICE_CODEC_VERSION 1u
+/* args: {"endpoint": <name>, "status"?: HTTP code}; empty body.
+ * Names: directory, enroll, config, report, address_reassignment,
+ * subnet_request, region_change, region_withdraw.
+ * Output: {"method", "path", "sends_body", "outcome"}.
+ * Outcome: success, credential_refused, refused, unexpected, or null without status.
+ */
+#define NETWORKCORE_MESH_DEVICE_ENDPOINT 1u
+/* args: {"token","device_key","latencies"?: {<region>: milliseconds},"features":[...]};
+ * empty body. Output: the HTTP enrollment request body. */
+#define NETWORKCORE_MESH_DEVICE_ENROLL_REQUEST 2u
+/* Empty args. Output: {"preferred", "regions":[{"code","subnet","borders":
+ * [{"name","probe","key"}]}], "rejected"}. Only checked directory entries included. */
+#define NETWORKCORE_MESH_DEVICE_DIRECTORY 3u
+/* Both configuration decoders take {"reply_features":[...],"runtime_features":[...]}.
+ * Output CONFIG: {"networks":[{"id","config"}], "region"}; ENROLLED:
+ * {"device_id","device_token","config": <CONFIG result>}.
+ * Projected network configs are layered Core configs without local private keys.
+ * The receiving runtime must validate the complete config with its local keys.
+ */
+#define NETWORKCORE_MESH_DEVICE_ENROLLED 4u
+#define NETWORKCORE_MESH_DEVICE_CONFIG 5u
+uint32_t networkcore_import_mesh_device_codec_version(void);
+int32_t networkcore_import_mesh_device_codec(uint32_t operation,
+                                             const uint8_t *args, size_t args_len,
+                                             const uint8_t *body, size_t body_len,
+                                             NetworkCoreImportBuffer *out);
+
 void networkcore_import_free_buffer(NetworkCoreImportBuffer buffer);
 
 #ifdef __cplusplus

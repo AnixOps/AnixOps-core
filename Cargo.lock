@@ -2234,6 +2234,7 @@ version = "0.2.0"
 dependencies = [
  "config-core",
  "control-domain",
+ "outbound-mesh",
  "serde",
  "serde_json",
 ]
