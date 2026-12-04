@@ -71,6 +71,37 @@ use crate::wire::{flags, packet_type, NodeHeader, HEADER_LEN};
 /// The driver's name for one connection.
 pub type ConnId = u64;
 
+/// A point-in-time route-table selection and its live link. This does not
+/// authorize a prefix or prove the identity of its remote advertiser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegacySubnetPath {
+    pub prefix: IpNet,
+    pub advertiser: PeerId,
+    pub hops: u32,
+    pub connection: ConnId,
+    pub next_hop: PeerId,
+}
+
+/// Managed selection facts only. `claimed_instance` and the admitted key in
+/// route information are not a signed binding to a gateway or region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedSubnetPath {
+    pub path: LegacySubnetPath,
+    pub claimed_instance: String,
+    pub announced_admitted_key: [u8; LEN],
+    pub next_hop_admitted_key: [u8; LEN],
+    /// A currently installed end session, never a remembered ended binding
+    /// or an in-progress handshake. This does not authenticate route info.
+    pub end_session: Option<ManagedEndSession>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagedEndSession {
+    pub namespace: Namespace,
+    pub peer_static: [u8; LEN],
+    pub generation: u32,
+}
+
 /// Packets kept for one destination while its relay session is being set
 /// up (spec §9).
 pub const RELAY_QUEUE: usize = 32;
@@ -714,6 +745,159 @@ impl Node {
         &self.routes
     }
 
+    /// Observe only caller-supplied candidate prefixes. This follows the
+    /// ordinary advertiser ordering and, with custom paths absent, the same
+    /// next-hop selection as `send_data`. It is not a Control grant, a host
+    /// FIB proof, or a per-advertiser identity assertion: legacy membership
+    /// uses a network-wide secret. The driver must recheck the live socket
+    /// and invalidate this observation when routes or connections change.
+    pub fn legacy_subnet_paths(&self, prefixes: &[IpNet]) -> Option<Vec<LegacySubnetPath>> {
+        if prefixes.len() > routes::MAX_SUBNETS_PER_PEER
+            || self.settings.kind != NetworkKind::Legacy
+            || self.settings.role != Role::Full
+            || !self.settings.relay
+            || self.legacy.is_none()
+            || self.withdrawn
+            || !self.settings.paths.is_empty()
+            || !self.paths.paths().is_empty()
+        {
+            return None;
+        }
+        let hops = self.compute_routes(Metric::Hops);
+        let mut observed = Vec::new();
+        for &prefix in prefixes {
+            let Some(selection) = self
+                .routes
+                .whole_subnet_selection(prefix, |peer| hops.get(&peer.0).map(|route| route.hops))
+            else {
+                continue;
+            };
+            let Some(connection) = self.next_hop_conn(
+                selection.advertiser.0,
+                self.settings.route_policy == RoutePolicy::Latency,
+            ) else {
+                continue;
+            };
+            let Some(conn) = self.conns.get(&connection) else {
+                continue;
+            };
+            let Some(up) = conn.link.up() else {
+                continue;
+            };
+            if conn.peer != Some(up.peer_id) || up.security != SecurityMode::Default {
+                continue;
+            }
+            observed.push(LegacySubnetPath {
+                prefix,
+                advertiser: selection.advertiser,
+                hops: selection.hops,
+                connection,
+                next_hop: PeerId(up.peer_id),
+            });
+        }
+        Some(observed)
+    }
+
+    /// Observe managed route and authenticated adjacent-link facts. A
+    /// relayed route-info claim does not authenticate its instance ID or
+    /// authorize its prefix: those require an independent Control binding.
+    pub fn managed_subnet_paths(&self, prefixes: &[IpNet]) -> Option<Vec<ManagedSubnetPath>> {
+        if prefixes.len() > routes::MAX_SUBNETS_PER_PEER
+            || self.settings.kind != NetworkKind::Managed
+            || self.settings.security != SecurityMode::ForwardSecrecy
+            || self.settings.role != Role::Full
+            || !self.settings.relay
+            || self.waits_for_native_keys()
+            || self.withdrawn
+            || !self.settings.paths.is_empty()
+            || !self.paths.paths().is_empty()
+        {
+            return None;
+        }
+        let hops = self.compute_routes(Metric::Hops);
+        let mut observed = Vec::new();
+        for &prefix in prefixes {
+            let Some(selection) = self
+                .routes
+                .whole_subnet_selection(prefix, |peer| hops.get(&peer.0).map(|route| route.hops))
+            else {
+                continue;
+            };
+            let Some(info) = self.sync.info(selection.advertiser.0) else {
+                continue;
+            };
+            let Ok(announced) = <[u8; LEN]>::try_from(&info.noise_pubkey[..]) else {
+                continue;
+            };
+            if !self.settings.admits(&announced)
+                || self
+                    .bound_key(selection.advertiser.0)
+                    .is_some_and(|bound| bound != announced)
+            {
+                continue;
+            }
+            let Some(connection) = self.next_hop_conn(
+                selection.advertiser.0,
+                self.settings.route_policy == RoutePolicy::Latency,
+            ) else {
+                continue;
+            };
+            let Some(conn) = self.conns.get(&connection) else {
+                continue;
+            };
+            let Some(up) = conn.link.up() else { continue };
+            let Some(adjacent_key) = up.peer_static else {
+                continue;
+            };
+            if conn.peer != Some(up.peer_id)
+                || up.security != SecurityMode::ForwardSecrecy
+                || up.auth.is_none()
+                || !self.settings.admits(&adjacent_key)
+                || (up.peer_id == selection.advertiser.0 && adjacent_key != announced)
+            {
+                continue;
+            }
+            // `link::seal` uses Direct only when the selected advertiser is
+            // the next hop, and Relay otherwise. `get` excludes pending and
+            // grace-period ended sessions, unlike `bound_static`.
+            let session_namespace = if up.peer_id == selection.advertiser.0 {
+                Namespace::Direct
+            } else {
+                Namespace::Relay
+            };
+            let session_key = SessionKey {
+                namespace: session_namespace,
+                network: self.local.network_name.clone(),
+                peer_id: selection.advertiser.0,
+            };
+            let end_session = self.sessions.get(&session_key).and_then(|session| {
+                let key = session.peer_static();
+                (key == announced
+                    && self.settings.admits(&key)
+                    && (session_namespace != Namespace::Direct || session.connections() > 0))
+                    .then_some(ManagedEndSession {
+                        namespace: session_namespace,
+                        peer_static: key,
+                        generation: session.generation(),
+                    })
+            });
+            observed.push(ManagedSubnetPath {
+                path: LegacySubnetPath {
+                    prefix,
+                    advertiser: selection.advertiser,
+                    hops: selection.hops,
+                    connection,
+                    next_hop: PeerId(up.peer_id),
+                },
+                claimed_instance: info.inst_id.to_string(),
+                announced_admitted_key: announced,
+                next_hop_admitted_key: adjacent_key,
+                end_session,
+            });
+        }
+        Some(observed)
+    }
+
     /// The intranet name list as of the last [`tick`](Self::tick): what
     /// the engine's split DNS answers from, and what the status shows.
     pub fn names(&self) -> &Arc<Names> {
@@ -882,6 +1066,10 @@ impl Node {
                         .chain(&prefixes[..index])
                         .any(|other| other.overlaps(prefix))
             })
+    }
+
+    pub(crate) fn non_migration_advertisement_count(&self) -> usize {
+        self.settings.carried_subnets().len() + self.routes.border().len()
     }
 
     fn refit_migration_subnets(&mut self, ordinary: Vec<IpNet>) {
@@ -4420,6 +4608,21 @@ mod tests {
         for _ in 0..6 {
             net.tick(Duration::from_secs(1));
         }
+        let prefix = IpNet::parse("192.168.40.0/24").unwrap();
+        let initial = net.nodes[0].legacy_subnet_paths(&[prefix]).unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].advertiser, PeerId(103));
+        assert_eq!(initial[0].next_hop, PeerId(103));
+        assert_eq!(initial[0].connection, 50);
+        let legacy = net.nodes[0].legacy.take();
+        assert!(net.nodes[0].legacy_subnet_paths(&[prefix]).is_none());
+        net.nodes[0].legacy = legacy;
+        net.nodes[0].settings.role = Role::Access;
+        assert!(net.nodes[0].legacy_subnet_paths(&[prefix]).is_none());
+        net.nodes[0].settings.role = Role::Full;
+        assert!(net.nodes[0]
+            .legacy_subnet_paths(&vec![prefix; routes::MAX_SUBNETS_PER_PEER + 1])
+            .is_none());
         let packet = ipv4_packet([10, 144, 0, 1], [192, 168, 40, 9]);
         let now = net.now;
         net.nodes[0].send_ip(&packet, now).unwrap();
@@ -4430,11 +4633,102 @@ mod tests {
         for _ in 0..6 {
             net.tick(Duration::from_secs(1));
         }
+        let replacement = net.nodes[0].legacy_subnet_paths(&[prefix]).unwrap();
+        assert_eq!(replacement.len(), 1);
+        assert_eq!(replacement[0].advertiser, PeerId(102));
+        assert_eq!(replacement[0].next_hop, PeerId(101));
+        assert_eq!(replacement[0].connection, 10);
+        net.nodes[0].settings.relay = false;
+        assert!(net.nodes[0].legacy_subnet_paths(&[prefix]).is_none());
+        net.nodes[0].settings.relay = true;
+        let rng = SystemRandom::new();
+        net.nodes[0].set_paths(
+            vec![CustomPath {
+                target: crate::config::PathTarget::Subnet(prefix),
+                via: vec![IpAddr::from([10, 144, 0, 2])],
+            }],
+            &rng,
+            net.now,
+        );
+        assert!(net.nodes[0].legacy_subnet_paths(&[prefix]).is_none());
+        net.nodes[0].set_paths(Vec::new(), &rng, net.now);
         net.delivered.clear();
         let now = net.now;
         net.nodes[0].send_ip(&packet, now).unwrap();
         net.settle();
         assert_eq!(net.delivered, [(2, packet)]);
+    }
+
+    #[test]
+    fn managed_subnet_observation_reports_only_live_admitted_link_facts() {
+        let prefix = IpNet::parse("192.168.40.0/24").unwrap();
+        let first = settings("10.144.0.1/24", true);
+        let mut second = settings("10.144.0.2/24", true);
+        second.advertise_subnets = vec![prefix];
+        let mut net = Net::with(vec![first, second]);
+        net.link(0, 1);
+        net.settle();
+        for _ in 0..6 {
+            net.tick(Duration::from_secs(1));
+        }
+        let paths = net.nodes[0].managed_subnet_paths(&[prefix]).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].path.advertiser, PeerId(101));
+        assert_eq!(paths[0].path.next_hop, PeerId(101));
+        assert_eq!(paths[0].path.connection, 10);
+        assert_eq!(
+            paths[0].announced_admitted_key,
+            paths[0].next_hop_admitted_key
+        );
+        let end = paths[0]
+            .end_session
+            .expect("direct native session is established");
+        assert_eq!(end.namespace, Namespace::Direct);
+        assert_eq!(end.peer_static, paths[0].announced_admitted_key);
+        assert_eq!(
+            paths[0].claimed_instance,
+            net.nodes[1].own_info().inst_id.to_string()
+        );
+        unlink(&mut net, 0, 1);
+        for _ in 0..6 {
+            net.tick(Duration::from_secs(1));
+        }
+        assert!(net.nodes[0]
+            .managed_subnet_paths(&[prefix])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn managed_subnet_observation_distinguishes_relay_session_from_remembered_key() {
+        let prefix = IpNet::parse("192.168.40.0/24").unwrap();
+        let first = settings("10.144.0.1/24", true);
+        let middle = settings("10.144.0.2/24", true);
+        let mut last = settings("10.144.0.3/24", true);
+        last.advertise_subnets = vec![prefix];
+        let mut net = Net::with(vec![first, middle, last]);
+        net.link(0, 1);
+        net.link(1, 2);
+        net.settle();
+        for _ in 0..6 {
+            net.tick(Duration::from_secs(1));
+        }
+        without_relay_session(&mut net);
+        let before = net.nodes[0].managed_subnet_paths(&[prefix]).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(before[0].end_session.is_none());
+        let packet = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
+        send(&mut net, 0, &packet);
+        let after = net.nodes[0].managed_subnet_paths(&[prefix]).unwrap();
+        let session = after[0]
+            .end_session
+            .expect("end-to-end relay session established");
+        assert_eq!(session.namespace, Namespace::Relay);
+        assert_eq!(session.peer_static, after[0].announced_admitted_key);
+        without_relay_session(&mut net);
+        assert!(net.nodes[0].managed_subnet_paths(&[prefix]).unwrap()[0]
+            .end_session
+            .is_none());
     }
 
     /// A `to_subnet` path ends at a subnet proxy (spec §17.2.5, size, rule

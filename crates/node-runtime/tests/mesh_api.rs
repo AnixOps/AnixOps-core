@@ -210,6 +210,15 @@ async fn legacy_forwarding_requires_capability_and_replaces_with_the_networks() 
         legacy_forwarding: true,
         ..FakeMesh::default()
     });
+    let local = Node::new(default_registry(), false).with_mesh(enabled.clone());
+    let err = local
+        .apply_mesh(plan.to_string().as_bytes())
+        .await
+        .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("authenticated management request required"));
+    assert!(enabled.forwarding_pairs.lock().unwrap().is_empty());
     let api = start_api(Some(enabled.clone())).await;
     let (status, _, _) =
         call_with_token(api, "PUT", "/v1/mesh", Some(plan.clone()), "bad-token").await;

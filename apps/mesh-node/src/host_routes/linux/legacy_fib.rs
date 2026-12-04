@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use outbound_mesh::legacy_forwarding::{
@@ -126,7 +127,7 @@ pub fn paired_tun_local_route(
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FamilyFib {
     pub namespace: NonZeroU64,
     /// Feed the whole route map into overlap checks, including blockers.
@@ -135,6 +136,89 @@ pub struct FamilyFib {
     // A local entry and a main-table entry can share a prefix. Never erase
     // the latter when classifying the former as local delivery.
     main_prefixes: BTreeSet<IpNet>,
+}
+
+/// A subscription covering link, address, route and rule changes that can
+/// invalidate an observation, including a change followed by restoration.
+pub struct FibFence {
+    pub namespace: NonZeroU64,
+    socket: OwnedFd,
+    invalidated: AtomicBool,
+}
+
+impl FibFence {
+    pub fn open() -> io::Result<Self> {
+        let namespace = namespace()?;
+        let socket = route_socket()?;
+        // SAFETY: a zeroed sockaddr_nl is valid with the family set. The
+        // kernel allocates a socket port ID for the zero nl_pid.
+        let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        let result = unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                (&address as *const libc::sockaddr_nl).cast(),
+                std::mem::size_of_val(&address) as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for group in [
+            libc::RTNLGRP_LINK,
+            libc::RTNLGRP_IPV4_IFADDR,
+            libc::RTNLGRP_IPV4_ROUTE,
+            libc::RTNLGRP_IPV4_RULE,
+            libc::RTNLGRP_IPV6_IFADDR,
+            libc::RTNLGRP_IPV6_ROUTE,
+            libc::RTNLGRP_IPV6_RULE,
+            libc::RTNLGRP_IPV6_NETCONF,
+        ] {
+            // SAFETY: group is an initialized integer of the length passed.
+            let result = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_NETLINK,
+                    libc::NETLINK_ADD_MEMBERSHIP,
+                    (&group as *const libc::c_uint).cast(),
+                    std::mem::size_of_val(&group) as libc::socklen_t,
+                )
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            namespace,
+            socket,
+            invalidated: AtomicBool::new(false),
+        })
+    }
+
+    /// Leave an event queued so any later use of the observation also fails.
+    /// ENOBUFS, unexpected replies and all other errors invalidate it too.
+    pub fn unchanged(&self) -> bool {
+        if self.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut byte = 0u8;
+        // SAFETY: byte is a writable one-byte buffer and the socket is live.
+        let result = unsafe {
+            libc::recv(
+                self.socket.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_DONTWAIT | libc::MSG_PEEK,
+            )
+        };
+        let unchanged = result < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+            && namespace().is_ok_and(|current| current == self.namespace);
+        if !unchanged {
+            self.invalidated.store(true, Ordering::Release);
+        }
+        unchanged && !self.invalidated.load(Ordering::Acquire)
+    }
 }
 
 /// A route selected by the active driver, independently checked by the caller.
@@ -146,6 +230,39 @@ pub struct ActiveFibClaim {
     pub paired_address: Option<IpNet>,
     /// True only after the caller verifies the paired input filter policy.
     pub input_policy_verified: bool,
+}
+
+/// Exact local prefixes that would otherwise shadow the paired virtual FIB
+/// route. These can be guarded, then omitted only after live policy readback.
+pub fn paired_local_delivery(fib: &FamilyFib, claim: &ActiveFibClaim) -> Vec<IpNet> {
+    let Some(address) = claim.paired_address else {
+        return Vec::new();
+    };
+    if claim.proof.owner.namespace != fib.namespace
+        || fib.routes.get(&claim.prefix) != Some(&FibRoute::Owned(claim.proof.owner.ifindex))
+    {
+        return Vec::new();
+    }
+    fib.local
+        .iter()
+        .filter(|row| {
+            paired_tun_local_route(
+                row,
+                address,
+                claim.prefix,
+                claim.proof.owner,
+                claim.proof.class,
+                claim.proof,
+            ) && !fib.main_prefixes.contains(&row.prefix)
+                && fib
+                    .local
+                    .iter()
+                    .filter(|other| other.prefix == row.prefix)
+                    .count()
+                    == 1
+        })
+        .map(|row| row.prefix)
+        .collect()
 }
 
 /// Convert the qualified host FIB to planner evidence without changing it.
@@ -775,6 +892,17 @@ mod tests {
         .unwrap();
         let claims = BTreeMap::from([(claim.prefix, index(7))]);
         let fib = qualify(namespace, vec![main, own, foreign], &claims);
+        assert_eq!(paired_local_delivery(&fib, &claim), [net("10.80.0.5/32")]);
+        assert_eq!(
+            paired_local_delivery(
+                &fib,
+                &ActiveFibClaim {
+                    input_policy_verified: false,
+                    ..claim
+                }
+            ),
+            [net("10.80.0.5/32")]
+        );
         let result = selected_routes(&fib, &[claim]);
         assert!(result.iter().any(
             |row| row.prefix == claim.prefix && row.origin == RouteOrigin::Proven(claim.proof)
@@ -836,6 +964,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let fib = qualify(namespace, vec![main, own, collision], &claims);
+        assert!(paired_local_delivery(&fib, &claim).is_empty());
         assert!(selected_routes(&fib, &[claim])
             .iter()
             .any(|row| row.prefix == net("10.80.0.5/32") && row.origin == RouteOrigin::Blocked));

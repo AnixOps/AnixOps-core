@@ -128,7 +128,11 @@ impl Mesh {
     }
 
     /// Parses, validates and applies a `PUT /v1/mesh` body.
-    pub(crate) async fn apply(&self, body: &[u8]) -> Result<ManagedStatus, NodeError> {
+    pub(crate) async fn apply(
+        &self,
+        body: &[u8],
+        management_authorized: bool,
+    ) -> Result<ManagedStatus, NodeError> {
         // A node that does not list the backbone never becomes a border
         // node: the whole body is refused and nothing changes. This looks at
         // the raw body before `parse`, so an invalid backbone section is
@@ -153,10 +157,17 @@ impl Mesh {
             }
         }
         let request = parse(body).map_err(NodeError::Mesh)?;
-        if !request.legacy_forwarding.is_empty() && !features.contains(&forwarding_wire::FEATURE) {
-            return Err(NodeError::Mesh(
-                "legacy_forwarding_disabled: forwarding is unavailable on this build".into(),
-            ));
+        if !request.legacy_forwarding.is_empty() {
+            if !management_authorized {
+                return Err(NodeError::Mesh(
+                    "legacy_forwarding: authenticated management request required".into(),
+                ));
+            }
+            if !features.contains(&forwarding_wire::FEATURE) {
+                return Err(NodeError::Mesh(
+                    "legacy_forwarding_disabled: forwarding is unavailable on this build".into(),
+                ));
+            }
         }
         // Defense in depth: the same refusal on the parsed request.
         if request.backbone.is_some() && backbone_off {

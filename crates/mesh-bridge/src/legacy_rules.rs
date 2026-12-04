@@ -55,6 +55,10 @@ pub struct Direction<'a> {
     /// generation whose withdrawal has not yet been confirmed. Do not pass
     /// raw configured aggregates or routes of another interface or claim.
     pub protected: &'a [IpNet],
+    /// Exact addresses delivered locally by the opposite TUN's connected
+    /// route, including kernel IPv4 broadcast entries. The caller proves
+    /// these entries belong to the same exclusive interface generation.
+    pub local_delivery: &'a [IpNet],
     pub translated: &'a [IpNet],
     /// Local owner IDs committed to recovery state before installing.
     /// Each applies only to the translated destinations of its family.
@@ -76,6 +80,7 @@ pub fn replacement(directions: &[Direction<'_>]) -> io::Result<String> {
     let mut out = format!("table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
     let mut allowed = String::new();
     let mut protected = String::new();
+    let mut local_delivery_guard = String::new();
     let mut nat = String::new();
     let mut translated_guard = String::new();
 
@@ -86,6 +91,7 @@ pub fn replacement(directions: &[Direction<'_>]) -> io::Result<String> {
             sources,
             destinations,
             protected: covers,
+            local_delivery,
             translated,
             nat_v4,
             nat_v6,
@@ -118,6 +124,11 @@ pub fn replacement(directions: &[Direction<'_>]) -> io::Result<String> {
             || translated
                 .iter()
                 .any(|target| !destinations.iter().any(|net| net.covers(target)))
+            || local_delivery.len() > 4
+            || local_delivery.iter().any(|prefix| {
+                prefix.prefix() != if prefix.is_ipv4() { 32 } else { 128 }
+                    || !is_intranet_network(prefix)
+            })
             || [(true, *nat_v4), (false, *nat_v6)]
                 .into_iter()
                 .any(|(ipv4, owner)| {
@@ -141,6 +152,14 @@ pub fn replacement(directions: &[Direction<'_>]) -> io::Result<String> {
         let from = format!("meta iif {} iifname \"{}\"", ingress.index, ingress.name);
         let output = format!("meta oif {} oifname \"{}\"", egress.index, egress.name);
         let path = format!("{from} {output}");
+        for prefix in *local_delivery {
+            let family = if prefix.is_ipv4() { "ip" } else { "ip6" };
+            let _ = writeln!(
+                local_delivery_guard,
+                "\t\t{from} {family} daddr {} drop",
+                prefix.address()
+            );
+        }
         let sources = split(sources);
         let destinations = split(destinations);
         let protected_ranges = split(covers);
@@ -259,6 +278,13 @@ pub fn replacement(directions: &[Direction<'_>]) -> io::Result<String> {
         out.push_str("\t\tmeta iif . meta iifname @participants meta oif . meta oifname @participants drop\n");
     }
     out.push_str("\t}\n");
+    if !local_delivery_guard.is_empty() {
+        out.push_str(
+            "\tchain local_delivery {\n\t\ttype filter hook input priority -5; policy accept;\n",
+        );
+        out.push_str(&local_delivery_guard);
+        out.push_str("\t}\n");
+    }
     if !nat.is_empty() {
         out.push_str(
             "\tchain postrouting {\n\t\ttype nat hook postrouting priority 95; policy accept;\n",
@@ -299,6 +325,7 @@ mod tests {
             sources: &sources,
             destinations: &destinations,
             protected: &[],
+            local_delivery: &[],
             translated: &destinations,
             nat_v4: None,
             nat_v6: None,
@@ -329,6 +356,7 @@ mod tests {
             sources: &destinations,
             destinations: &sources,
             protected: &[],
+            local_delivery: &[],
             translated: &sources,
             nat_v4: direction.nat_v4,
             nat_v6: None,
@@ -346,5 +374,179 @@ mod tests {
             assert_eq!(reserved.contains(&token), bit >= 63);
         }
         assert_eq!(label_bits(0), "(\"63\" ^ \"63\")");
+    }
+}
+
+/// Verify the installed input guards before treating local FIB entries as
+/// guarded. Call while holding the same host lock that protects table updates;
+/// the caller must also revalidate interface identities and route generation.
+/// An empty request is rejected because it proves no local-delivery guard.
+pub fn verify_local_delivery_guards(
+    host: &dyn crate::Host,
+    directions: &[Direction<'_>],
+) -> io::Result<String> {
+    let mut expected = BTreeSet::new();
+    for direction in directions {
+        for prefix in direction.local_delivery {
+            if !valid_interface(direction.ingress.name)
+                || prefix.prefix() != if prefix.is_ipv4() { 32 } else { 128 }
+                || !is_intranet_network(prefix)
+                || !expected.insert((
+                    direction.ingress.index.get(),
+                    direction.ingress.name.to_owned(),
+                    prefix.address(),
+                ))
+            {
+                return Err(readback_error());
+            }
+        }
+    }
+    if expected.is_empty() {
+        return Err(readback_error());
+    }
+    let output = host.nft(&["-j", "-n", "list", "table", "inet", TABLE], None)?;
+    verify_local_delivery_json(&output, &expected)?;
+    Ok(output)
+}
+
+fn readback_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "migration local-delivery guard readback mismatch",
+    )
+}
+
+fn verify_local_delivery_json(
+    output: &str,
+    expected: &BTreeSet<(u32, String, std::net::IpAddr)>,
+) -> io::Result<()> {
+    let json: serde_json::Value = serde_json::from_str(output).map_err(|_| readback_error())?;
+    let items = json
+        .get("nftables")
+        .and_then(|v| v.as_array())
+        .ok_or_else(readback_error)?;
+    let mut table = 0;
+    let mut chain = 0;
+    let mut actual = BTreeSet::new();
+    for item in items {
+        if let Some(value) = item.get("table") {
+            if value["family"] == "inet" && value["name"] == TABLE {
+                table += 1;
+            } else {
+                return Err(readback_error());
+            }
+        }
+        if let Some(value) = item.get("chain") {
+            if value["name"] != "local_delivery" {
+                continue;
+            }
+            if value["family"] != "inet"
+                || value["table"] != TABLE
+                || value["type"] != "filter"
+                || value["hook"] != "input"
+                || value["prio"] != -5
+                || value["policy"] != "accept"
+            {
+                return Err(readback_error());
+            }
+            chain += 1;
+        }
+        if let Some(rule) = item.get("rule") {
+            if rule["chain"] != "local_delivery" {
+                continue;
+            }
+            if rule["family"] != "inet" || rule["table"] != TABLE {
+                return Err(readback_error());
+            }
+            let expr = rule["expr"].as_array().ok_or_else(readback_error)?;
+            if expr.len() != 4 {
+                return Err(readback_error());
+            }
+            let matches = |v: &serde_json::Value, left: serde_json::Value| -> bool {
+                v.as_object().is_some_and(|o| o.len() == 1)
+                    && v.get("match").is_some_and(|m| {
+                        m.as_object().is_some_and(|o| o.len() == 3)
+                            && m["op"] == "=="
+                            && m["left"] == left
+                    })
+            };
+            if !matches(&expr[0], serde_json::json!({"meta":{"key":"iif"}}))
+                || !matches(&expr[1], serde_json::json!({"meta":{"key":"iifname"}}))
+                || expr[3] != serde_json::json!({"drop":null})
+            {
+                return Err(readback_error());
+            }
+            let index = expr[0]["match"]["right"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n != 0)
+                .ok_or_else(readback_error)?;
+            let name = expr[1]["match"]["right"]
+                .as_str()
+                .filter(|n| valid_interface(n))
+                .ok_or_else(readback_error)?;
+            let address: std::net::IpAddr = expr[2]["match"]["right"]
+                .as_str()
+                .ok_or_else(readback_error)?
+                .parse()
+                .map_err(|_| readback_error())?;
+            let protocol = if address.is_ipv4() { "ip" } else { "ip6" };
+            if !matches(
+                &expr[2],
+                serde_json::json!({"payload":{"protocol":protocol,"field":"daddr"}}),
+            ) || !actual.insert((index, name.to_owned(), address))
+            {
+                return Err(readback_error());
+            }
+        }
+    }
+    if table != 1 || chain != 1 || &actual != expected {
+        return Err(readback_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod local_delivery_readback_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn fixture() -> (Value, BTreeSet<(u32, String, std::net::IpAddr)>) {
+        let rule = |address: &str, protocol: &str| {
+            json!({"rule":{"family":"inet","table":TABLE,"chain":"local_delivery","expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iif"}},"right":7}},
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"mesh0"}},
+                {"match":{"op":"==","left":{"payload":{"protocol":protocol,"field":"daddr"}},"right":address}},
+                {"drop":null}
+            ]}})
+        };
+        let expected = [
+            (7, "mesh0".to_owned(), "10.0.0.1".parse().unwrap()),
+            (7, "mesh0".to_owned(), "fd00::1".parse().unwrap()),
+        ]
+        .into_iter()
+        .collect();
+        (
+            json!({"nftables":[{"metainfo":{}},{"table":{"family":"inet","name":TABLE}},
+            {"chain":{"family":"inet","table":TABLE,"name":"local_delivery","type":"filter","hook":"input","prio":-5,"policy":"accept"}},
+            rule("10.0.0.1", "ip"), rule("fd00::1", "ip6")]}),
+            expected,
+        )
+    }
+
+    #[test]
+    fn exact_hosts_only_on_the_expected_input_chain() {
+        let (value, expected) = fixture();
+        assert!(verify_local_delivery_json(&value.to_string(), &expected).is_ok());
+        let mut wrong = value.clone();
+        wrong["nftables"][2]["chain"]["hook"] = json!("forward");
+        assert!(verify_local_delivery_json(&wrong.to_string(), &expected).is_err());
+        let mut wrong = value.clone();
+        wrong["nftables"][3]["rule"]["expr"][1]["match"]["right"] = json!("mesh1");
+        assert!(verify_local_delivery_json(&wrong.to_string(), &expected).is_err());
+        let mut wrong = value;
+        wrong["nftables"][3]["rule"]["expr"][2]["match"]["right"] =
+            json!({"prefix":{"addr":"10.0.0.0","len":24}});
+        assert!(verify_local_delivery_json(&wrong.to_string(), &expected).is_err());
     }
 }

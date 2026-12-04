@@ -73,12 +73,16 @@ pub struct OwnerRecord {
 /// Validated ownership records, sorted by owner. Older and newer owners can
 /// coexist for the same pair and scope during a replacement.
 #[derive(Debug, Eq, PartialEq)]
-pub struct Journal(Vec<OwnerRecord>);
+pub struct Journal {
+    namespace: NonZeroU64,
+    records: Vec<OwnerRecord>,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredJournal {
     version: u32,
+    namespace: NonZeroU64,
     records: Vec<StoredOwner>,
 }
 
@@ -95,7 +99,7 @@ struct StoredOwner {
 impl Journal {
     /// Validates the complete snapshot and sorts and deduplicates exact
     /// prefixes without coalescing ranges.
-    pub fn new(mut records: Vec<OwnerRecord>) -> io::Result<Self> {
+    pub fn new(namespace: NonZeroU64, mut records: Vec<OwnerRecord>) -> io::Result<Self> {
         if records.len() > MAX_OWNERS {
             return Err(invalid("too many migration ownership records"));
         }
@@ -134,11 +138,15 @@ impl Journal {
                 list.dedup();
             }
         }
-        Ok(Self(records))
+        Ok(Self { namespace, records })
+    }
+
+    pub fn namespace(&self) -> NonZeroU64 {
+        self.namespace
     }
 
     pub fn records(&self) -> &[OwnerRecord] {
-        &self.0
+        &self.records
     }
 
     /// Loads the committed journal. Missing state is `NotFound`; unreadable
@@ -147,20 +155,31 @@ impl Journal {
         let file = dir.open_file(JOURNAL_NAME, Access::Read)?;
         let mut contents = Vec::new();
         file.take(MAX_BYTES as u64 + 1).read_to_end(&mut contents)?;
-        Self::decode(&contents)
+        let journal = Self::decode(&contents)?;
+        if journal.namespace != network_namespace()? {
+            return Err(bad_data(
+                "migration journal belongs to another network namespace",
+            ));
+        }
+        Ok(journal)
     }
 
     /// Atomically replaces the committed journal while the host lock is
     /// held. A retained owner cannot be redefined. The caller must remove
     /// only records proven retired, and never recycle an old owner token.
     pub fn replace(&self, dir: &HostDir) -> io::Result<()> {
+        if self.namespace != network_namespace()? {
+            return Err(invalid(
+                "migration plan belongs to another network namespace",
+            ));
+        }
         match Self::read(dir) {
             Ok(previous) => {
-                for record in &self.0 {
+                for record in &self.records {
                     if previous
-                        .0
+                        .records
                         .binary_search_by_key(&record.owner, |old| old.owner)
-                        .is_ok_and(|index| &previous.0[index] != record)
+                        .is_ok_and(|index| &previous.records[index] != record)
                     {
                         return Err(invalid("migration owner cannot be redefined"));
                     }
@@ -176,8 +195,9 @@ impl Journal {
         let text = |prefixes: &[IpNet]| prefixes.iter().map(ToString::to_string).collect();
         let stored = StoredJournal {
             version: VERSION,
+            namespace: self.namespace,
             records: self
-                .0
+                .records
                 .iter()
                 .map(|record| StoredOwner {
                     owner: record.owner,
@@ -224,7 +244,8 @@ impl Journal {
                 })
             })
             .collect::<io::Result<_>>()?;
-        Self::new(records).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        Self::new(stored.namespace, records)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
 
@@ -239,6 +260,25 @@ fn decode_prefixes(list: &[String]) -> io::Result<Vec<IpNet>> {
                 .ok_or_else(|| bad_data("migration ownership prefix is not canonical"))
         })
         .collect()
+}
+
+/// Linux network namespace of the thread issuing nftables and conntrack
+/// operations. The host journal may be on a shared mount even when this
+/// process is not in the namespace that created it.
+#[cfg(target_os = "linux")]
+pub fn network_namespace() -> io::Result<NonZeroU64> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let inode = std::fs::metadata("/proc/thread-self/ns/net")?.ino();
+    NonZeroU64::new(inode).ok_or_else(|| bad_data("missing network namespace identity"))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn network_namespace() -> io::Result<NonZeroU64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "migration forwarding requires Linux",
+    ))
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -290,7 +330,8 @@ mod tests {
         ipv6.translated_destinations = vec![net("fd00:80::/48")];
         ipv6.terminal_destinations.clear();
 
-        let journal = Journal::new(vec![current.clone(), ipv6.clone(), old]).unwrap();
+        let journal =
+            Journal::new(NonZeroU64::MIN, vec![current.clone(), ipv6.clone(), old]).unwrap();
         let records = journal.records();
         assert_eq!(records.len(), 3);
         assert_eq!(
@@ -312,25 +353,34 @@ mod tests {
     #[test]
     fn journal_rejects_ambiguous_unbounded_or_invalid_records() {
         let good = record(1);
-        assert!(Journal::new(vec![good.clone(), good.clone()]).is_err());
-        assert!(Journal::new(vec![good.clone(); MAX_OWNERS + 1]).is_err());
+        assert!(Journal::new(NonZeroU64::MIN, vec![good.clone(), good.clone()]).is_err());
+        assert!(Journal::new(NonZeroU64::MIN, vec![good.clone(); MAX_OWNERS + 1]).is_err());
 
         let mut invalid = good.clone();
         invalid.sources = vec![net("10.80.0.0/24"); MAX_PREFIXES_PER_SET + 1];
-        assert!(Journal::new(vec![invalid]).is_err());
+        assert!(Journal::new(NonZeroU64::MIN, vec![invalid]).is_err());
         let mut invalid = good.clone();
         invalid.translated_destinations.clear();
-        assert!(Journal::new(vec![invalid]).is_err());
+        assert!(Journal::new(NonZeroU64::MIN, vec![invalid]).is_err());
         let mut invalid = good.clone();
         invalid.scope.legacy_tag = "../mesh-old".into();
-        assert!(Journal::new(vec![invalid]).is_err());
+        assert!(Journal::new(NonZeroU64::MIN, vec![invalid]).is_err());
         for cidr in ["0.0.0.0/0", "8.8.8.0/24", "10.80.0.5/24", "fd00::/48"] {
             let mut invalid = good.clone();
             invalid.sources = vec![net(cidr)];
-            assert!(Journal::new(vec![invalid]).is_err(), "{cidr}");
+            assert!(
+                Journal::new(NonZeroU64::MIN, vec![invalid]).is_err(),
+                "{cidr}"
+            );
         }
 
-        let valid = String::from_utf8(Journal::new(vec![good]).unwrap().encode().unwrap()).unwrap();
+        let valid = String::from_utf8(
+            Journal::new(NonZeroU64::MIN, vec![good])
+                .unwrap()
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
         for invalid in [
             valid.replace("\"version\":1", "\"version\":2"),
             valid.replace("\"version\":1", "\"version\":1,\"version\":1"),
@@ -382,8 +432,9 @@ mod tests {
     #[test]
     fn journal_reads_only_committed_records_and_replaces_a_stale_next_file() {
         with_host_dir("pending", |dir| {
-            let previous = Journal::new(vec![record(1)]).unwrap();
-            let next = Journal::new(vec![record(1), record(2)]).unwrap();
+            let previous = Journal::new(network_namespace().unwrap(), vec![record(1)]).unwrap();
+            let next =
+                Journal::new(network_namespace().unwrap(), vec![record(1), record(2)]).unwrap();
             let pending = dir.path().join(format!("{JOURNAL_NAME}.next"));
             std::fs::write(&pending, next.encode().unwrap()).unwrap();
             assert_eq!(
@@ -410,11 +461,11 @@ mod tests {
     #[test]
     fn journal_will_not_redefine_a_retained_owner_or_hide_corrupt_state() {
         with_host_dir("owner-reuse", |dir| {
-            let previous = Journal::new(vec![record(1)]).unwrap();
+            let previous = Journal::new(network_namespace().unwrap(), vec![record(1)]).unwrap();
             previous.replace(dir).unwrap();
             let mut redefined = record(1);
             redefined.translated_destinations = vec![net("10.151.5.0/24")];
-            let attempted = Journal::new(vec![redefined]).unwrap();
+            let attempted = Journal::new(network_namespace().unwrap(), vec![redefined]).unwrap();
             assert_eq!(
                 attempted.replace(dir).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
@@ -423,7 +474,7 @@ mod tests {
 
             // Explicitly recording a fully retired set is different from a
             // missing or unreadable recovery journal.
-            let empty = Journal::new(Vec::new()).unwrap();
+            let empty = Journal::new(network_namespace().unwrap(), Vec::new()).unwrap();
             empty.replace(dir).unwrap();
             assert_eq!(Journal::read(dir).unwrap(), empty);
             dir.replace_state_file(JOURNAL_NAME, b"corrupt state")
@@ -436,6 +487,34 @@ mod tests {
                 std::fs::read(dir.path().join(JOURNAL_NAME)).unwrap(),
                 b"corrupt state"
             );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_namespace_cannot_use_or_override_its_journal() {
+        with_host_dir("namespace", |dir| {
+            let current = network_namespace().unwrap();
+            let another = if current == NonZeroU64::MIN {
+                NonZeroU64::new(2).unwrap()
+            } else {
+                NonZeroU64::MIN
+            };
+            let foreign = Journal::new(another, vec![record(1)]).unwrap();
+            assert_eq!(
+                foreign.replace(dir).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            dir.replace_state_file(JOURNAL_NAME, &foreign.encode().unwrap())
+                .unwrap();
+            assert_eq!(
+                Journal::read(dir).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(Journal::new(current, Vec::new())
+                .unwrap()
+                .replace(dir)
+                .is_err());
         });
     }
 }

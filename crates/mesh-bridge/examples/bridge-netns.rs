@@ -94,8 +94,8 @@ fn main() -> ExitCode {
                 index: right.parse::<NonZeroU32>().expect("egress interface"),
             };
             match migration_rules(
-                host.as_ref(),
-                &HostDir::at(*dir),
+                Arc::clone(&host),
+                Arc::new(HostDir::at(*dir)),
                 ingress,
                 egress,
                 *operation == "migration-apply",
@@ -111,6 +111,16 @@ fn main() -> ExitCode {
             }
             Err(error) => fail(&error.to_string()),
         },
+        ["migration-recover", dir] => {
+            let dir = HostDir::at(*dir);
+            match mesh_bridge::lock::acquire_waiting(&dir)
+                .and_then(|_lock| mesh_bridge::legacy_apply::recover(host.as_ref(), &dir))
+            {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => fail("no migration recovery journal"),
+                Err(error) => fail(&error.to_string()),
+            }
+        }
         ["cleanup"] => match mesh_bridge::cleanup_all(host.as_ref()) {
             Ok(removed) => {
                 println!("{removed}");
@@ -125,16 +135,19 @@ fn main() -> ExitCode {
 const OWNER: NonZeroU64 = NonZeroU64::new(42).unwrap();
 
 fn migration_rules(
-    host: &dyn Host,
-    dir: &HostDir,
+    host: Arc<dyn Host>,
+    dir: Arc<HostDir>,
     ingress: Link<'_>,
     egress: Link<'_>,
     activate: bool,
 ) -> std::io::Result<()> {
-    let _lock = mesh_bridge::lock::acquire_waiting(dir)?;
+    let _lock = mesh_bridge::lock::acquire_waiting(&dir)?;
     let sources = [IpNet::parse("10.150.0.2/32").unwrap()];
     let destinations = [IpNet::parse("100.100.0.5/32").unwrap()];
+    let legacy_local = [IpNet::parse("100.100.0.1/32").unwrap()];
+    let managed_local = [IpNet::parse("10.150.0.1/32").unwrap()];
     let journal = Journal::new(
+        legacy_ownership::network_namespace()?,
         activate
             .then(|| OwnerRecord {
                 owner: OWNER,
@@ -161,6 +174,7 @@ fn migration_rules(
             sources: &sources,
             destinations: if activate { &destinations } else { &[] },
             protected: &destinations,
+            local_delivery: &legacy_local,
             translated: if activate { &destinations } else { &[] },
             nat_v4: activate.then_some(OWNER),
             nat_v6: None,
@@ -171,12 +185,27 @@ fn migration_rules(
             sources: &destinations,
             destinations: if activate { &sources } else { &[] },
             protected: &sources,
+            local_delivery: &managed_local,
             translated: &[],
             nat_v4: None,
             nat_v6: None,
         },
     ];
-    mesh_bridge::legacy_apply::replace(host, dir, &directions, &journal)
+    let pending = mesh_bridge::legacy_apply::install(
+        Arc::clone(&host),
+        Arc::clone(&dir),
+        &directions,
+        journal,
+    )?;
+    mesh_bridge::legacy_rules::verify_local_delivery_guards(host.as_ref(), &directions)?;
+    if !activate && Journal::read(&dir)?.records().is_empty() {
+        return Err(std::io::Error::other(
+            "retiring migration owner vanished before finalization",
+        ));
+    }
+    // This fixture has no overlay driver or advertised routes. The node
+    // runtime must receive the driver's withdrawal acknowledgment here.
+    pending.finish()
 }
 
 fn owned_migration_nat(host: &dyn Host) -> std::io::Result<usize> {

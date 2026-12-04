@@ -157,6 +157,8 @@ pub struct Snapshot {
     /// What this node advertises now (field 5), host group ranges
     /// included (spec §15.7).
     pub advertising: Vec<IpNet>,
+    /// Ordinary routes and backbone summaries sharing the migration budget.
+    pub other_advertisements: usize,
     /// Host group ranges this node advertises as the standby gateway
     /// because the gateway is not online (spec §15.7 rule 5).
     pub standing_in: Vec<IpNet>,
@@ -357,6 +359,90 @@ pub struct MigrationRouteSender {
     generation: u64,
 }
 
+/// Read-only observations are provisional and must be explicitly rechecked
+/// immediately before and after host changes.
+#[derive(Clone)]
+pub struct LegacyWitnessHandle {
+    requests: mpsc::Sender<LegacyWitnessRequest>,
+    managed_requests: mpsc::Sender<ManagedWitnessRequest>,
+}
+
+pub struct LegacyWitnessServer {
+    requests: mpsc::Receiver<LegacyWitnessRequest>,
+    managed_requests: mpsc::Receiver<ManagedWitnessRequest>,
+}
+
+struct LegacyWitnessRequest {
+    prefixes: Vec<IpNet>,
+    reply: oneshot::Sender<Option<LegacyWitness>>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct LegacyWitness {
+    pub revision: u64,
+    pub paths: Vec<crate::node::LegacySubnetPath>,
+}
+
+struct ManagedWitnessRequest {
+    prefixes: Vec<IpNet>,
+    reply: oneshot::Sender<Option<ManagedWitness>>,
+}
+
+/// Facts from managed routing, not an authorization or signed binding of
+/// a route-info instance claim to the advertised key.
+#[derive(PartialEq, Eq)]
+pub struct ManagedWitness {
+    pub revision: u64,
+    pub paths: Vec<crate::node::ManagedSubnetPath>,
+}
+
+impl LegacyWitnessServer {
+    pub fn channel() -> (LegacyWitnessHandle, Self) {
+        let (requests, receiver) = mpsc::channel(1);
+        let (managed_requests, managed_receiver) = mpsc::channel(1);
+        (
+            LegacyWitnessHandle {
+                requests,
+                managed_requests,
+            },
+            Self {
+                requests: receiver,
+                managed_requests: managed_receiver,
+            },
+        )
+    }
+}
+
+impl LegacyWitnessHandle {
+    /// A revision compares successive observations; it is not a live
+    /// invalidation signal. Re-observe and compare the complete result.
+    pub async fn observe(&self, prefixes: Vec<IpNet>) -> Option<LegacyWitness> {
+        if prefixes.len() > crate::routes::MAX_SUBNETS_PER_PEER {
+            return None;
+        }
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .send(LegacyWitnessRequest { prefixes, reply })
+            .await
+            .ok()?;
+        result.await.ok()?
+    }
+
+    /// Re-observation compares selected and adjacent-link facts only. The
+    /// returned sequence cannot detect changes between observations.
+    pub async fn observe_managed(&self, prefixes: Vec<IpNet>) -> Option<ManagedWitness> {
+        if prefixes.len() > crate::routes::MAX_SUBNETS_PER_PEER {
+            return None;
+        }
+        let (reply, result) = oneshot::channel();
+        self.managed_requests
+            .send(ManagedWitnessRequest { prefixes, reply })
+            .await
+            .ok()?;
+        result.await.ok()?
+    }
+}
+
 impl MigrationRouteSender {
     pub fn new(sender: mpsc::Sender<MigrationRoutes>) -> Self {
         Self {
@@ -403,8 +489,24 @@ pub async fn run_with_migration(
     static_key: KeyPair,
     listeners: Listeners,
     channels: Channels,
-    mut migration: Option<mpsc::Receiver<MigrationRoutes>>,
+    migration: Option<mpsc::Receiver<MigrationRoutes>>,
 ) -> io::Result<()> {
+    run_with_migration_and_witness(settings, static_key, listeners, channels, migration, None).await
+}
+
+/// The witness channel is optional and never changes routing or transport.
+pub async fn run_with_migration_and_witness(
+    settings: MeshSettings,
+    static_key: KeyPair,
+    listeners: Listeners,
+    channels: Channels,
+    mut migration: Option<mpsc::Receiver<MigrationRoutes>>,
+    witness: Option<LegacyWitnessServer>,
+) -> io::Result<()> {
+    let (mut witness_requests, mut managed_requests) = match witness {
+        Some(server) => (Some(server.requests), Some(server.managed_requests)),
+        None => (None, None),
+    };
     let Channels {
         mut from_interface,
         to_interface,
@@ -509,6 +611,13 @@ pub async fn run_with_migration(
     // then (spec §15.7 rule 6).
     let mut closing_at: Option<Instant> = None;
     let mut migration_generation = None;
+    let mut witness_revision = 0u64;
+    let mut last_witness: Option<(Vec<IpNet>, Option<Vec<crate::node::LegacySubnetPath>>)> = None;
+    let mut managed_revision = 0u64;
+    let mut last_managed_witness: Option<(
+        Vec<IpNet>,
+        Option<Vec<crate::node::ManagedSubnetPath>>,
+    )> = None;
 
     loop {
         // Relay handshakes due before the next tick (spec §9 retries).
@@ -518,6 +627,75 @@ pub async fn run_with_migration(
             .chain(waiting.iter().map(|(_, at, _)| *at))
             .min();
         tokio::select! {
+            request = async {
+                match managed_requests.as_mut() {
+                    Some(requests) => requests.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(request) = request {
+                    let paths = if local_read && closing_at.is_none() {
+                        node.managed_subnet_paths(&request.prefixes).map(|paths| {
+                            paths.into_iter().filter(|path| {
+                                conns.get(&path.path.connection)
+                                    .is_some_and(|open| !open.writer.is_closed())
+                            }).collect()
+                        })
+                    } else {
+                        None
+                    };
+                    let current = (request.prefixes, paths);
+                    if last_managed_witness.as_ref() != Some(&current) {
+                        let Some(next) = managed_revision.checked_add(1) else {
+                            managed_requests = None;
+                            continue;
+                        };
+                        managed_revision = next;
+                        last_managed_witness = Some(current.clone());
+                    }
+                    let _ = request.reply.send(current.1.map(|paths| ManagedWitness {
+                        revision: managed_revision,
+                        paths,
+                    }));
+                } else {
+                    managed_requests = None;
+                }
+            }
+            request = async {
+                match witness_requests.as_mut() {
+                    Some(requests) => requests.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(request) = request {
+                    let paths = if local_read && closing_at.is_none() {
+                        node.legacy_subnet_paths(&request.prefixes).map(|paths| {
+                            paths.into_iter().filter(|path| {
+                                conns.get(&path.connection)
+                                    .is_some_and(|open| !open.writer.is_closed())
+                            }).collect()
+                        })
+                    } else {
+                        None
+                    };
+                    let current = (request.prefixes, paths);
+                    if last_witness.as_ref() != Some(&current) {
+                        let Some(next) = witness_revision.checked_add(1) else {
+                            // Never wrap and accidentally reuse an old observation.
+                            witness_requests = None;
+                            continue;
+                        };
+                        witness_revision = next;
+                        last_witness = Some(current.clone());
+                    }
+                    let _ = request.reply.send(current.1.map(|paths| LegacyWitness {
+                        revision: witness_revision,
+                        paths,
+                    }));
+                } else {
+                    witness_requests = None;
+                }
+            }
             changed = shutdown.changed(), if closing_at.is_none() => {
                 if changed.is_err() || *shutdown.borrow() {
                     let now = Instant::now();
@@ -777,6 +955,7 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
         names: Some(Arc::clone(node.names())),
         paths,
         advertising: node.advertising().to_vec(),
+        other_advertisements: node.non_migration_advertisement_count(),
         standing_in: node.standing_in().to_vec(),
         withdrawing: node.is_withdrawn(),
         border: node.route_table().border().to_vec(),
@@ -1450,6 +1629,26 @@ mod tests {
         host_groups: watch::Receiver<HostGroupUpdate>,
         migration: Option<mpsc::Receiver<MigrationRoutes>>,
     ) -> Running {
+        start_driver_with_witness(
+            settings,
+            listeners,
+            local,
+            paths,
+            host_groups,
+            migration,
+            None,
+        )
+    }
+
+    fn start_driver_with_witness(
+        settings: MeshSettings,
+        listeners: Listeners,
+        local: Option<Vec<IpNet>>,
+        paths: watch::Receiver<Vec<CustomPath>>,
+        host_groups: watch::Receiver<HostGroupUpdate>,
+        migration: Option<mpsc::Receiver<MigrationRoutes>>,
+        witness: Option<LegacyWitnessServer>,
+    ) -> Running {
         let rng = SystemRandom::new();
         let static_key = KeyPair::generate(&rng).unwrap();
         let (to_mesh, from_interface) = mpsc::channel(16);
@@ -1461,7 +1660,7 @@ mod tests {
         let (_, dns) = watch::channel(DnsSettings::default());
         let (_, route_overrides) = watch::channel(Vec::new());
         let (_, foreign_routes) = watch::channel(Vec::new());
-        let task = tokio::spawn(run_with_migration(
+        let task = tokio::spawn(run_with_migration_and_witness(
             settings,
             static_key,
             listeners,
@@ -1480,6 +1679,7 @@ mod tests {
                 border: None,
             },
             migration,
+            witness,
         ));
         Running {
             to_mesh,
@@ -1628,6 +1828,72 @@ mod tests {
         })
         .await
         .expect("the snapshot comes in time");
+    }
+
+    #[tokio::test]
+    async fn witness_reobservation_tracks_writer_without_timer_churn() {
+        let subnet = IpNet::parse("192.168.40.0/24").unwrap();
+        let mut server = settings("10.144.0.1/24", "full");
+        server.relay = true;
+        server.advertise_subnets = vec![subnet];
+        server.peers.clear();
+        server.listen = vec![ListenConfig {
+            transport: Transport::Tcp,
+            port: 0,
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        }];
+        let listeners = Listeners::bind(&server).await.unwrap();
+        let port = listeners.local_addrs().unwrap()[0].1.port();
+        let mut client = settings("10.144.0.2/24", "full");
+        client.relay = true;
+        client.peers = vec![PeerEndpoint {
+            server: "127.0.0.1".into(),
+            port,
+            transport: Transport::Tcp,
+        }];
+        let client_listeners = Listeners::bind(&client).await.unwrap();
+        let server = start(server, listeners).await;
+        let (handle, witness) = LegacyWitnessServer::channel();
+        let (_, paths) = watch::channel(Vec::new());
+        let (_, groups) = watch::channel(HostGroupUpdate::default());
+        let client = start_driver_with_witness(
+            client,
+            client_listeners,
+            Some(Vec::new()),
+            paths,
+            groups,
+            None,
+            Some(witness),
+        );
+        wait_for(&client, |snapshot| snapshot.system_routes.contains(&subnet)).await;
+        let first = timeout(Duration::from_secs(5), handle.observe(vec![subnet]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.paths.len(), 1);
+        assert_eq!(first.paths[0].prefix, subnet);
+        assert_eq!(first.paths[0].advertiser, first.paths[0].next_hop);
+        assert!(handle
+            .observe(vec![subnet; crate::routes::MAX_SUBNETS_PER_PEER + 1])
+            .await
+            .is_none());
+
+        client
+            .to_mesh
+            .send(ipv4_packet([10, 144, 0, 2], [192, 168, 40, 1]))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(1200)).await;
+        let unchanged = handle.observe(vec![subnet]).await.unwrap();
+        assert_eq!(unchanged.revision, first.revision);
+        assert_eq!(unchanged.paths, first.paths);
+
+        server.task.abort();
+        wait_for(&client, |snapshot| snapshot.neighbours.is_empty()).await;
+        let after = handle.observe(vec![subnet]).await.unwrap();
+        assert!(after.revision > first.revision);
+        assert!(after.paths.is_empty());
+        client.task.abort();
     }
 
     async fn start_migration_driver(

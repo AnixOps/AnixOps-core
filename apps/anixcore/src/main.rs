@@ -78,21 +78,13 @@ fn start(config: NodeConfig, check_only: bool) -> Result<(), String> {
         management.check().map_err(|error| error.to_string())?;
     }
     runtime.block_on(async move {
-        let node = Node::new(default_registry(), config.allow_private_targets)
-            .with_default_outbound(config.default_outbound);
-        let node = Arc::new(if check_only {
+        let node = Node::new(default_registry(), config.allow_private_targets);
+        let node = if check_only {
             node
         } else {
-            with_mesh(
-                node,
-                config.mesh_state_dir.as_deref(),
-                config.mesh_external_bridge,
-                config.mesh_backbone,
-                config.mesh_paths,
-                config.mesh_regions,
-                config.mesh_host_groups,
-            )
-        });
+            with_mesh(node, &config)
+        };
+        let node = Arc::new(node.with_default_outbound(config.default_outbound));
         if let Some(bundle) = &config.tls_fingerprints {
             let status = node_runtime::apply_tls_fingerprints(bundle)
                 .map_err(|error| format!("tls_fingerprints: {error}"))?;
@@ -164,25 +156,26 @@ const MESH_STATE_DIR: &str = "/var/lib/anixcore/mesh";
 /// not list `mesh` and `/v1/mesh` answers 404. The inter-region backbone
 /// stays off unless the config sets `mesh_backbone`, custom paths unless
 /// it sets `mesh_paths`, regions unless it sets `mesh_regions`, host groups
-/// unless it sets `mesh_host_groups`.
+/// unless it sets `mesh_host_groups`. Old-network migration requires the
+/// separate opt-in with a loopback management endpoint.
 #[cfg(target_os = "linux")]
-fn with_mesh(
-    node: Node,
-    dir: Option<&std::path::Path>,
-    external_bridge: bool,
-    backbone: bool,
-    paths: bool,
-    regions: bool,
-    host_groups: bool,
-) -> Node {
-    let dir = dir.unwrap_or(std::path::Path::new(MESH_STATE_DIR));
-    match mesh_node::managed::ManagedMesh::open_with_options(dir, external_bridge) {
+fn with_mesh(node: Node, config: &NodeConfig) -> Node {
+    let dir = config
+        .mesh_state_dir
+        .as_deref()
+        .unwrap_or(std::path::Path::new(MESH_STATE_DIR));
+    let local_management = config
+        .management
+        .as_ref()
+        .is_some_and(|api| api.listen.ip().is_loopback());
+    match mesh_node::managed::ManagedMesh::open_with_options(dir, config.mesh_external_bridge) {
         Ok(mesh) => {
             let mesh = mesh
-                .with_backbone(backbone)
-                .with_paths(paths)
-                .with_regions(regions)
-                .with_host_groups(host_groups);
+                .with_backbone(config.mesh_backbone)
+                .with_paths(config.mesh_paths)
+                .with_regions(config.mesh_regions)
+                .with_host_groups(config.mesh_host_groups)
+                .with_legacy_forwarding(config.mesh_legacy_forwarding && local_management);
             println!("mesh: instance {}", mesh.instance_id());
             node.with_mesh(Arc::new(mesh))
         }
@@ -197,15 +190,7 @@ fn with_mesh(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn with_mesh(
-    node: Node,
-    _dir: Option<&std::path::Path>,
-    _external_bridge: bool,
-    _backbone: bool,
-    _paths: bool,
-    _regions: bool,
-    _host_groups: bool,
-) -> Node {
+fn with_mesh(node: Node, _config: &NodeConfig) -> Node {
     node
 }
 
@@ -239,21 +224,32 @@ mod tests {
 
     #[test]
     fn a_node_with_the_default_switches_lists_the_default_features_only() {
-        let config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        let mut config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         let dir = std::env::temp_dir().join(format!("anixcore-features-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let node = with_mesh(
-            Node::new(default_registry(), false),
-            Some(&dir),
-            config.mesh_external_bridge,
-            config.mesh_backbone,
-            config.mesh_paths,
-            config.mesh_regions,
-            config.mesh_host_groups,
-        );
+        config.mesh_state_dir = Some(dir.clone());
+        let node = with_mesh(Node::new(default_registry(), false), &config);
         let mut expected = node_runtime::FEATURES.to_vec();
         expected.extend_from_slice(DEFAULT_MESH_FEATURES);
         assert_eq!(node.features(), expected);
+        drop(node);
+
+        config.mesh_legacy_forwarding = true;
+        for (listen, expected) in [("127.0.0.1:10085", true), ("0.0.0.0:10085", false)] {
+            config.management = Some(
+                serde_json::from_value(serde_json::json!({
+                    "listen": listen,
+                    "token": "test-management-token",
+                    "insecure_public": !expected,
+                }))
+                .unwrap(),
+            );
+            let node = with_mesh(Node::new(default_registry(), false), &config);
+            assert_eq!(
+                node.features().contains(&"mesh_legacy_forwarding_v1"),
+                expected
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

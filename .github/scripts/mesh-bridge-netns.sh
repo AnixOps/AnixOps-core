@@ -109,6 +109,8 @@ expect_blocked member -I 10.150.0.2 -e 4244 100.100.0.5
 ip netns exec bridge nft delete table ip foreign_nat
 expect_blocked member -I 10.150.0.3 100.100.0.5
 expect_blocked member -I 10.150.0.2 100.100.0.6
+expect_blocked member -I 10.150.0.2 100.100.0.1
+expect_reach member -I 10.150.0.2 10.150.0.1
 expect_reach extnet 100.100.0.1
 n="$(ip netns exec bridge "${BIN}" migration-owned)"
 if (( n == 1 )); then pass "only the migration NAT connection is owned"; else fail "expected one migration-owned connection, observed ${n}"; fi
@@ -120,7 +122,16 @@ if (( n == 0 )); then pass "migration connections removed"; else fail "migration
 if foreign_nat; then pass "same-destination foreign NAT connection kept"; else fail "foreign NAT connection removed"; fi
 n="$(tracked 100.100.0.5 100.100.0.1)"
 if (( n > 0 )); then pass "unrelated connections survive migration revoke"; else fail "unrelated connections were removed"; fi
-ip netns exec bridge nft delete table inet anixops_legacy_forwarding
+ip netns exec bridge "${BIN}" migration-apply "${migration_state}" "${MESH_IF}" "${left}" ext0 "${right}"
+expect_reach member -I 10.150.0.2 -e 4245 100.100.0.5
+ip netns exec bridge "${BIN}" migration-recover "${migration_state}"
+if [[ -e "${migration_state}/legacy-forwarding-owners" ]]; then fail "recovery journal remains"; fi
+if ip netns exec bridge nft list table inet anixops_legacy_forwarding >/dev/null 2>&1; then
+  fail "migration table remains after recovery"
+fi
+n="$(ip netns exec bridge "${BIN}" migration-owned)"
+if (( n == 0 )); then pass "recovery removed migration connections"; else fail "recovery left migration connections"; fi
+if foreign_nat; then pass "same-destination foreign NAT connection survived recovery"; else fail "recovery removed foreign NAT connection"; fi
 ip netns exec bridge conntrack -D -p icmp -s 10.150.0.2 -d 100.100.0.5
 ip netns exec bridge sysctl -qw net.ipv4.ip_forward=0
 

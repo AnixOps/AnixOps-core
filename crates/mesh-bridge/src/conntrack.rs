@@ -94,6 +94,16 @@ pub(crate) fn test_flow(source: IpAddr, destination: IpAddr) -> Flow {
     }
 }
 
+#[cfg(all(test, target_endian = "little"))]
+pub(crate) fn test_migration_flow(mut flow: Flow, owner: NonZeroU64) -> Flow {
+    let mut labels = [0; 16];
+    labels[7] = 0x80;
+    labels[8..].copy_from_slice(&owner.get().to_le_bytes());
+    flow.labels = Some(labels);
+    flow.id = Some(1u32.to_be_bytes());
+    flow
+}
+
 fn align4(len: usize) -> usize {
     (len + 3) & !3
 }

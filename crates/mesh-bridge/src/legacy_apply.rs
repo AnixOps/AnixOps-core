@@ -4,27 +4,67 @@
 //! namespace, and rechecks its interface and route evidence before entering.
 //! It must install protective drops for retiring ingress routes in the same
 //! replacement and wait for the driver to withdraw those routes before
-//! removing the drops. No driver advertisement can precede a successful
-//! return from this transaction.
+//! finalizing the replacement. No new driver advertisement can precede
+//! finalization.
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::Arc;
 
 use crate::apply::Host;
 use crate::conntrack::{select_migration_nat, AF_INET, AF_INET6};
 use crate::hostdir::HostDir;
-use crate::legacy_ownership::{Family, Journal, OwnerRecord};
+use crate::legacy_ownership::{network_namespace, Family, Journal, OwnerRecord, JOURNAL_NAME};
 use crate::legacy_rules::{self, Direction};
 
-/// Replaces the complete nftables table and reaps the connection owners
-/// omitted from the new plan. If a host operation fails after staging the
-/// journal, recover from the committed union before reusing any interface.
-pub fn replace(
-    host: &dyn Host,
-    dir: &HostDir,
+/// Installed host rules, with the union of previous and new ownership
+/// saved for recovery. The runtime retains its host lock and withdraws old
+/// driver routes before calling finish.
+#[must_use = "the driver withdrawal and ownership retirement are pending"]
+pub struct PendingReplacement {
+    host: Arc<dyn Host>,
+    dir: Arc<HostDir>,
+    staged: Journal,
+    previous: Journal,
+    desired: Journal,
+}
+
+impl PendingReplacement {
+    /// Reap retired connections and commit the exact ownership set. On
+    /// failure the staged journal remains as the recovery source.
+    pub fn finish(self) -> io::Result<()> {
+        if Journal::read(&self.dir)? != self.staged {
+            return Err(invalid(
+                "migration replacement no longer owns the staged journal",
+            ));
+        }
+        let retired = self.previous.records().iter().filter(|record| {
+            !self
+                .desired
+                .records()
+                .iter()
+                .any(|fresh| fresh.owner == record.owner)
+        });
+        reap(self.host.as_ref(), retired)?;
+        self.desired.replace(&self.dir)
+    }
+}
+
+/// Replaces the complete nftables table, including protection of the old
+/// advertisements. The caller must withdraw those advertisements before
+/// finalizing the transaction.
+pub fn install(
+    host: Arc<dyn Host>,
+    dir: Arc<HostDir>,
     directions: &[Direction<'_>],
-    next: &Journal,
-) -> io::Result<()> {
+    next: Journal,
+) -> io::Result<PendingReplacement> {
+    let namespace = network_namespace()?;
+    if next.namespace() != namespace {
+        return Err(invalid(
+            "migration plan belongs to another network namespace",
+        ));
+    }
     let script = legacy_rules::replacement(directions)?;
     let retained = next
         .records()
@@ -66,9 +106,11 @@ pub fn replace(
         return Err(invalid("unused migration ownership record"));
     }
 
-    let previous = match Journal::read(dir) {
+    let previous = match Journal::read(&dir) {
         Ok(previous) => previous,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Journal::new(Vec::new())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Journal::new(namespace, Vec::new())?
+        }
         Err(error) => return Err(error),
     };
     let mut staged = previous
@@ -94,14 +136,43 @@ pub fn replace(
             }
         }
     }
-    Journal::new(staged.into_values().cloned().collect())?.replace(dir)?;
+    let staged = Journal::new(namespace, staged.into_values().cloned().collect())?;
+    staged.replace(&dir)?;
     host.nft(&["-f", "-"], Some(&script))?;
-    let retired = previous
-        .records()
-        .iter()
-        .filter(|record| !retained.contains_key(&record.owner));
-    reap(host, retired)?;
-    next.replace(dir)
+    Ok(PendingReplacement {
+        host,
+        dir,
+        staged,
+        previous,
+        desired: next,
+    })
+}
+
+/// Cleans up a prior process before any of its interface names can be
+/// reused. Caller holds the host lock, and confirms that no old driver is
+/// still running. A corrupt or foreign journal prevents cleanup; an
+/// error leaves a readable journal in place so it can be retried.
+pub fn recover(host: &dyn Host, dir: &HostDir) -> io::Result<bool> {
+    if !cfg!(target_os = "linux") {
+        return Ok(false);
+    }
+    let journal = match Journal::read(dir) {
+        Ok(journal) => journal,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let table = legacy_rules::TABLE;
+    let script = format!("table inet {table}\ndelete table inet {table}\n");
+    host.nft(&["-f", "-"], Some(&script))?;
+    reap(host, journal.records().iter())?;
+    dir.remove_file(JOURNAL_NAME)?;
+    Ok(true)
+}
+
+/// Whether startup should acquire the host lock to check recovery state.
+/// Presence alone conveys no authority to read or modify it.
+pub fn may_need_recovery(dir: &HostDir) -> bool {
+    cfg!(target_os = "linux") && std::fs::symlink_metadata(dir.path().join(JOURNAL_NAME)).is_ok()
 }
 
 fn reap<'a>(host: &dyn Host, records: impl Iterator<Item = &'a OwnerRecord>) -> io::Result<()> {
@@ -131,7 +202,7 @@ fn reap<'a>(host: &dyn Host, records: impl Iterator<Item = &'a OwnerRecord>) -> 
     Ok(())
 }
 
-fn select<'a>(
+pub(crate) fn select<'a>(
     flows: &'a [crate::conntrack::Flow],
     record: &OwnerRecord,
 ) -> io::Result<Vec<&'a crate::conntrack::Flow>> {

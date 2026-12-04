@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::{NonZeroU32, NonZeroU64};
 
-use crate::config::{NetworkKind, Role, MAX_SUBNETS};
+use crate::config::{MeshSettings, NetworkKind, Role, MAX_SUBNETS};
 use crate::net::IpNet;
 use crate::node::MAX_SYSTEM_ROUTES;
 use crate::routes::MAX_SUBNETS_PER_PEER;
@@ -28,6 +28,15 @@ pub enum NetworkOrigin {
 pub struct Network<'a> {
     pub network: &'a ManagedNetwork,
     pub origin: NetworkOrigin,
+}
+
+fn ordinary_advertises(settings: &MeshSettings, prefix: IpNet) -> bool {
+    settings
+        .advertise_subnets
+        .iter()
+        .copied()
+        .chain(settings.host_groups.iter().map(|group| group.cidr))
+        .any(|ordinary| ordinary.overlaps(&prefix))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,6 +74,7 @@ pub enum ValidationError {
     Pair,
     Prefix,
     Overlap,
+    OrdinaryAdvertisement,
     Capacity,
 }
 
@@ -74,6 +84,36 @@ pub struct CheckedPlan {
 }
 
 impl CheckedPlan {
+    pub fn generation(&self) -> NonZeroU64 {
+        self.generation
+    }
+
+    pub fn pairs(&self) -> &[PairGrant] {
+        &self.pairs
+    }
+
+    /// An ordinary replacement must not restore advertised ranges that are
+    /// still reserved by the old plan while its withdrawal is in flight.
+    pub fn ordinary_conflict(&self, networks: &[ManagedNetwork]) -> bool {
+        self.pairs.iter().any(|pair| {
+            [
+                (&pair.managed_tag, &pair.to_managed),
+                (&pair.legacy_tag, &pair.to_legacy),
+            ]
+            .into_iter()
+            .any(|(tag, grants)| {
+                networks
+                    .iter()
+                    .filter(|network| &network.tag == tag)
+                    .any(|network| {
+                        grants
+                            .iter()
+                            .any(|grant| ordinary_advertises(&network.settings, grant.prefix))
+                    })
+            })
+        })
+    }
+
     /// The configuration generation belongs to this entire authorized set.
     /// It must advance when the adapter accepts new authority, even if it
     /// will reuse existing interfaces. An empty pair list withdraws all grants.
@@ -162,9 +202,14 @@ impl CheckedPlan {
             {
                 return Err(Pair);
             }
-            for (tag, grants, direction) in [
-                (&pair.managed_tag, &pair.to_managed, Direction::ToManaged),
-                (&pair.legacy_tag, &pair.to_legacy, Direction::ToLegacy),
+            for (tag, settings, grants, direction) in [
+                (
+                    &pair.managed_tag,
+                    home,
+                    &pair.to_managed,
+                    Direction::ToManaged,
+                ),
+                (&pair.legacy_tag, old, &pair.to_legacy, Direction::ToLegacy),
             ] {
                 let total = totals.entry(tag).or_insert(0);
                 *total += grants.len();
@@ -191,6 +236,13 @@ impl CheckedPlan {
                         }
                     {
                         return Err(Prefix);
+                    }
+                    // Ordinary and external-bridge routes are published by
+                    // the driver independently of migration host rules.
+                    // Reserve both wider and narrower overlaps on this side.
+                    // Group failover may activate a configured group later.
+                    if ordinary_advertises(settings, prefix) {
+                        return Err(OrdinaryAdvertisement);
                     }
                     if grants[..index]
                         .iter()
@@ -450,11 +502,13 @@ pub enum RouteOrigin {
     Blocked,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct SelectedRoute {
     pub prefix: IpNet,
     pub origin: RouteOrigin,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct ActiveNetwork {
     pub interface: Interface,
     pub ipv4_ready: bool,
@@ -467,6 +521,7 @@ pub struct ActiveNetwork {
 /// competing routes. Mark a family incomplete if policy cannot be represented
 /// by the selected prefixes or anything was truncated. Control reachability
 /// does not affect a previously accepted configuration or its local routes.
+#[derive(PartialEq, Eq)]
 pub struct RouteSnapshot {
     pub configuration_generation: NonZeroU64,
     /// Advances for each complete observation or loss notification, captured
@@ -687,6 +742,194 @@ mod tests {
             vec![pair()],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ordinary_routes_cannot_advertise_the_migration_scope_on_the_same_network() {
+        let mut home = network(HOME, "managed", "10.81.0.5/24");
+        let mut old = network(OLD, "legacy", "10.80.0.5/24");
+        home.settings.advertise_subnets = vec![prefix("10.82.0.0/16"), prefix("172.30.1.0/24")];
+        old.settings.advertise_subnets = vec![prefix("172.28.1.0/24")];
+        let check = |home, old| {
+            CheckedPlan::check(
+                generation(1),
+                1,
+                true,
+                &[source(home), source(old)],
+                vec![pair()],
+            )
+        };
+        assert!(check(&home, &old).is_ok());
+
+        for incoming in ["192.168.24.0/24", "192.168.24.0/25", "192.168.24.0/23"] {
+            home.settings.advertise_subnets.push(prefix(incoming));
+            assert!(matches!(
+                check(&home, &old),
+                Err(ValidationError::OrdinaryAdvertisement)
+            ));
+            let _ = home.settings.advertise_subnets.pop();
+        }
+        old.settings.advertise_subnets.push(prefix("172.22.4.0/24"));
+        assert!(matches!(
+            check(&home, &old),
+            Err(ValidationError::OrdinaryAdvertisement)
+        ));
+        let _ = old.settings.advertise_subnets.pop();
+
+        home.settings.host_groups.push(crate::config::HostGroup {
+            cidr: prefix("192.168.24.16/28"),
+            gateway: "gateway-a".into(),
+            backup_gateway: Some("gateway-b".into()),
+        });
+        assert!(matches!(
+            check(&home, &old),
+            Err(ValidationError::OrdinaryAdvertisement)
+        ));
+    }
+
+    #[test]
+    fn host_pair_identity_follows_checked_origin_and_configuration_generation() {
+        let home = network(HOME, "managed", "10.81.0.5/24");
+        let old = network(OLD, "legacy", "10.80.0.5/24");
+        let decoded = |bridge| wire::DecodedPair {
+            bridge_id: wire::BridgeId(generation(bridge)),
+            managed_id: wire::RegionId(generation(4)),
+            legacy_id: wire::LegacyId(generation(7)),
+            grant: pair(),
+            managed_gateways: Vec::new(),
+            digest: [0x42; 32],
+        };
+        let retained = Network {
+            network: &old,
+            origin: NetworkOrigin::RetainedLocal,
+        };
+        assert!(matches!(
+            wire::Authority::bind(
+                generation(1),
+                true,
+                &[source(&home), retained],
+                vec![decoded(9)]
+            ),
+            Err(ValidationError::Pair)
+        ));
+        let networks = [source(&home), source(&old)];
+        let accepted =
+            wire::Authority::bind(generation(1), true, &networks, vec![decoded(9)]).unwrap();
+        let next =
+            wire::Authority::bind(generation(2), true, &networks, vec![decoded(10)]).unwrap();
+        assert!(next.identity(generation(1), HOME, OLD).is_none());
+        let old_identity = accepted.identity(generation(1), HOME, OLD).unwrap();
+        let next_identity = next.identity(generation(2), HOME, OLD).unwrap();
+        assert_ne!(old_identity.bridge_id, next_identity.bridge_id);
+        assert_eq!(old_identity.managed_id, next_identity.managed_id);
+        assert_eq!(old_identity.legacy_id, next_identity.legacy_id);
+    }
+
+    #[test]
+    fn managed_destination_requires_an_authorized_authenticated_gateway() {
+        use crate::node::{LegacySubnetPath, ManagedEndSession, ManagedSubnetPath};
+        use crate::routes::PeerId;
+        use crate::secure::session::Namespace;
+
+        let mut home = network(HOME, "managed", "10.81.0.5/24");
+        home.settings.native_keys = Some(vec![[5; 32]]);
+        let old = network(OLD, "legacy", "10.80.0.5/24");
+        let authority = wire::Authority::bind(
+            generation(1),
+            true,
+            &[source(&home), source(&old)],
+            vec![wire::DecodedPair {
+                bridge_id: wire::BridgeId(generation(9)),
+                managed_id: wire::RegionId(generation(4)),
+                legacy_id: wire::LegacyId(generation(7)),
+                grant: pair(),
+                managed_gateways: vec![
+                    wire::ManagedGateway {
+                        allocation: wire::ManagedAllocation::HostGroup(generation(6)),
+                        prefix: prefix("172.22.3.0/24"),
+                        key: [5; 32],
+                    },
+                    wire::ManagedGateway {
+                        allocation: wire::ManagedAllocation::RemoteRegion(wire::RegionId(
+                            generation(12),
+                        )),
+                        prefix: prefix("10.82.0.0/16"),
+                        key: [5; 32],
+                    },
+                ],
+                digest: [0x42; 32],
+            }],
+        )
+        .unwrap();
+        let mut grant = wire::ManagedGatewayGrant {
+            configuration_generation: generation(1),
+            pair: authority.identity(generation(1), HOME, OLD).unwrap(),
+            allocation: wire::ManagedAllocation::HostGroup(generation(6)),
+            prefix: prefix("172.22.3.0/24"),
+            admitted_gateway_key: [5; 32],
+        };
+        let mut witness = ManagedSubnetPath {
+            path: LegacySubnetPath {
+                prefix: grant.prefix,
+                advertiser: PeerId(5),
+                hops: 1,
+                connection: 8,
+                next_hop: PeerId(5),
+            },
+            claimed_instance: "display-only".to_owned(),
+            announced_admitted_key: [5; 32],
+            next_hop_admitted_key: [5; 32],
+            end_session: Some(ManagedEndSession {
+                namespace: Namespace::Direct,
+                peer_static: [5; 32],
+                generation: 1,
+            }),
+        };
+        let prove = |grant: &wire::ManagedGatewayGrant, witness: &ManagedSubnetPath| {
+            authority.prove_gateway(HOME, OLD, grant, witness, interface(2, 3), generation(4))
+        };
+        assert_eq!(
+            prove(&grant, &witness).unwrap().class,
+            RouteClass::HostGroup
+        );
+        grant.admitted_gateway_key = [6; 32];
+        witness.announced_admitted_key = [6; 32];
+        witness.next_hop_admitted_key = [6; 32];
+        witness.end_session.as_mut().unwrap().peer_static = [6; 32];
+        assert!(prove(&grant, &witness).is_none());
+        grant.admitted_gateway_key = [5; 32];
+        witness.announced_admitted_key = [5; 32];
+        witness.next_hop_admitted_key = [5; 32];
+        witness.end_session.as_mut().unwrap().peer_static = [5; 32];
+        witness.next_hop_admitted_key = [8; 32];
+        assert!(prove(&grant, &witness).is_none());
+        witness.next_hop_admitted_key = [5; 32];
+        witness.path.next_hop = PeerId(8);
+        assert!(prove(&grant, &witness).is_none());
+        witness.end_session = None;
+        assert!(prove(&grant, &witness).is_none());
+        witness.end_session = Some(ManagedEndSession {
+            namespace: Namespace::Relay,
+            peer_static: [8; 32],
+            generation: 2,
+        });
+        assert!(prove(&grant, &witness).is_none());
+        witness.end_session.as_mut().unwrap().peer_static = [5; 32];
+        assert_eq!(
+            prove(&grant, &witness).unwrap().class,
+            RouteClass::HostGroup
+        );
+        grant.configuration_generation = generation(9);
+        assert!(prove(&grant, &witness).is_none());
+        grant.configuration_generation = generation(1);
+        grant.allocation = wire::ManagedAllocation::RemoteRegion(wire::RegionId(generation(12)));
+        assert!(prove(&grant, &witness).is_none());
+        grant.prefix = prefix("10.82.0.0/16");
+        witness.path.prefix = grant.prefix;
+        assert_eq!(
+            prove(&grant, &witness).unwrap().class,
+            RouteClass::RemoteRegion
+        );
     }
 
     fn interface(index: u32, epoch: u64) -> Interface {

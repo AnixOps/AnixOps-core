@@ -85,6 +85,10 @@ use crate::tun::{self, Tun};
 use outbound_mesh::region::directory::RegionSection;
 
 #[cfg(target_os = "linux")]
+mod legacy_host;
+#[cfg(target_os = "linux")]
+mod legacy_lifecycle;
+#[cfg(target_os = "linux")]
 mod legacy_observation;
 
 /// Features this implementation adds to `GET /v1/status`. `mesh_dns` and
@@ -229,6 +233,10 @@ struct Inner {
     /// The operator's switch (`mesh_host_groups`, off by default): off, no
     /// network takes `host_groups`.
     host_groups_enabled: AtomicBool,
+    #[cfg(target_os = "linux")]
+    legacy_forwarding: Mutex<legacy_lifecycle::MigrationState>,
+    #[cfg(target_os = "linux")]
+    legacy_forwarding_enabled: AtomicBool,
     bridging: Arc<Bridging>,
     /// Held by the task that replaces the networks, not by the request:
     /// a request that times out does not let the next one start while
@@ -373,7 +381,7 @@ impl Bridging {
     /// that cannot be taken, with the reason as the alert detail.
     fn start(enabled: bool, host: Arc<dyn BridgeHost>, dir: Arc<HostDir>) -> Self {
         let mut bridging = Self::with_host(host);
-        let left = dir.has_mark();
+        let left = dir.has_mark() || mesh_bridge::legacy_apply::may_need_recovery(&dir);
         bridging.dir = Some(dir.clone());
         // Forwarding clears its record in the mark once it gave forwarding
         // back, so that a later cleanup does not write 0 over a value the
@@ -536,7 +544,10 @@ impl Bridging {
     /// connections are not known.
     fn cleanup(&self) -> io::Result<()> {
         let count = match &self.dir {
-            Some(dir) => mesh_bridge::mark::cleanup(self.host.as_ref(), dir)?,
+            Some(dir) => {
+                let recovered = mesh_bridge::legacy_apply::recover(self.host.as_ref(), dir)?;
+                mesh_bridge::mark::cleanup(self.host.as_ref(), dir)? + usize::from(recovered)
+            }
             None => mesh_bridge::cleanup_marked(self.host.as_ref(), &[])
                 .map_err(|failure| failure.error)?,
         };
@@ -554,7 +565,10 @@ impl Drop for Inner {
     /// lock and the mark is there.
     fn drop(&mut self) {
         lock(&self.networks).clear();
-        let marked = self.bridging.dir.as_ref().is_some_and(|dir| dir.has_mark());
+        let marked =
+            self.bridging.dir.as_ref().is_some_and(|dir| {
+                dir.has_mark() || mesh_bridge::legacy_apply::may_need_recovery(dir)
+            });
         if self.bridging.holds_lock() && marked {
             if let Err(error) = self.bridging.cleanup() {
                 eprintln!("mesh: bridge cleanup at exit: {error}");
@@ -586,7 +600,9 @@ struct Running {
     #[cfg(target_os = "linux")]
     forwarding_interface: Option<outbound_mesh::legacy_forwarding::Interface>,
     #[cfg(target_os = "linux")]
-    migration_updates: Option<outbound_mesh::driver::MigrationRouteSender>,
+    migration_updates: Option<Arc<tokio::sync::Mutex<outbound_mesh::driver::MigrationRouteSender>>>,
+    #[cfg(target_os = "linux")]
+    legacy_witness: Option<outbound_mesh::driver::LegacyWitnessHandle>,
     /// Dropping or sending stops the network.
     stop: Option<oneshot::Sender<()>>,
     native_keys: watch::Sender<Option<Vec<[u8; 32]>>>,
@@ -662,6 +678,10 @@ impl ManagedMesh {
                 paths_enabled: AtomicBool::new(false),
                 regions_enabled: AtomicBool::new(false),
                 host_groups_enabled: AtomicBool::new(false),
+                #[cfg(target_os = "linux")]
+                legacy_forwarding: Mutex::default(),
+                #[cfg(target_os = "linux")]
+                legacy_forwarding_enabled: AtomicBool::new(false),
                 bridging: Arc::new(bridging),
                 applying: tokio::sync::Mutex::new(()),
                 previous: Mutex::new(None),
@@ -726,6 +746,29 @@ impl ManagedMesh {
             .host_groups_enabled
             .store(enabled, Ordering::SeqCst);
         self
+    }
+
+    /// Enables the Linux migration endpoint on a node intentionally serving
+    /// as a migration bridge. Host and route qualification is still required
+    /// for every published direction.
+    #[cfg(target_os = "linux")]
+    pub fn with_legacy_forwarding(self, enabled: bool) -> Self {
+        self.inner
+            .legacy_forwarding_enabled
+            .store(enabled, Ordering::SeqCst);
+        self
+    }
+
+    fn legacy_forwarding_available(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.legacy_forwarding_enabled.load(Ordering::SeqCst)
+                && !lock(&self.inner.legacy_forwarding).faulted()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     fn host_groups_enabled(&self) -> bool {
@@ -1227,55 +1270,23 @@ fn bridge_failure(error: &BridgeApplyError) -> String {
     }
 }
 
-impl MeshControl for ManagedMesh {
-    fn features(&self) -> Vec<&'static str> {
-        let mut features = match (self.inner.bridging.available(), self.backbone_enabled()) {
-            (true, true) => FEATURES_WITH_BRIDGE_AND_BACKBONE,
-            (true, false) => FEATURES_WITH_BRIDGE,
-            (false, true) => FEATURES_WITH_BACKBONE,
-            (false, false) => FEATURES,
-        }
-        .to_vec();
-        if self.host_groups_enabled() {
-            features.push(HOST_GROUPS_FEATURE);
-        }
-        if self.regions_enabled() {
-            features.push(REGION_PROBE_FEATURE);
-            features.push(REGION_REQUEST_FEATURE);
-        }
-        if self.paths_enabled() {
-            features.push(PATHS_FEATURE);
-        }
-        features
-    }
-
-    /// Waits for a replacement in progress, so that the network is found
-    /// under its tag.
-    fn set_subnet_route(
-        &self,
-        tag: String,
-        subnet: IpNet,
-        route: SubnetRoute,
-    ) -> BoxFuture<'_, Result<(), OverrideError>> {
-        Box::pin(async move {
-            let _turn = self.inner.applying.lock().await;
-            self.inner.set_subnet_route(&tag, subnet, route)
-        })
-    }
-
-    /// While networks are being replaced: the status from before.
-    fn status(&self) -> ManagedStatus {
-        self.inner.status()
-    }
-
+impl ManagedMesh {
     /// Runs on a task of its own, so that a caller that goes away midway
     /// does not leave the networks half replaced; the task, not the
     /// caller, holds the turn, so replacements never overlap.
-    fn apply(
+    fn apply_managed_configuration(
         &self,
         mut networks: Vec<ManagedNetwork>,
         backbone: Option<ManagedBackbone>,
+        pairs: Vec<outbound_mesh::legacy_forwarding::wire::DecodedPair>,
     ) -> BoxFuture<'_, Result<ManagedStatus, ApplyError>> {
+        if !pairs.is_empty() && !self.legacy_forwarding_available() {
+            return Box::pin(async {
+                Err(ApplyError::Invalid(
+                    "legacy_forwarding_disabled: forwarding is unavailable on this node".into(),
+                ))
+            });
+        }
         if backbone.is_some() && !self.backbone_enabled() {
             return Box::pin(async { Err(backbone_disabled()) });
         }
@@ -1313,7 +1324,41 @@ impl MeshControl for ManagedMesh {
         Box::pin(async move {
             tokio::spawn(async move {
                 let _turn = inner.applying.lock().await;
-                inner.replace(networks, backbone).await
+                #[cfg(target_os = "linux")]
+                let prepared = {
+                    let state = lock(&inner.legacy_forwarding);
+                    if !pairs.is_empty() && state.faulted() {
+                        return Err(ApplyError::Failed(
+                            "migration host policy needs recovery".into(),
+                        ));
+                    }
+                    state.prepare(&networks, pairs)?
+                };
+                #[cfg(not(target_os = "linux"))]
+                drop(pairs);
+                #[cfg(target_os = "linux")]
+                let mesh = ManagedMesh {
+                    inner: inner.clone(),
+                };
+                #[cfg(target_os = "linux")]
+                {
+                    if let Err(error) = mesh.retire_legacy_forwarding().await {
+                        lock(&inner.legacy_forwarding).fault();
+                        return Err(ApplyError::Failed(error.to_string()));
+                    }
+                    lock(&inner.legacy_forwarding).suspend();
+                }
+                let status = inner.replace(networks, backbone).await;
+                #[cfg(target_os = "linux")]
+                {
+                    if let Err(error) = mesh.clear_stopped_migration_guards().await {
+                        lock(&inner.legacy_forwarding).fault();
+                        return Err(ApplyError::Failed(error.to_string()));
+                    }
+                    lock(&inner.legacy_forwarding).commit(prepared);
+                    mesh.watch_legacy_forwarding();
+                }
+                Ok(status)
             })
             .await
             .map_err(|error| {
@@ -1322,8 +1367,70 @@ impl MeshControl for ManagedMesh {
                 } else {
                     format!("mesh apply: {error}")
                 })
-            })
+            })?
         })
+    }
+}
+
+impl MeshControl for ManagedMesh {
+    fn features(&self) -> Vec<&'static str> {
+        let mut features = match (self.inner.bridging.available(), self.backbone_enabled()) {
+            (true, true) => FEATURES_WITH_BRIDGE_AND_BACKBONE,
+            (true, false) => FEATURES_WITH_BRIDGE,
+            (false, true) => FEATURES_WITH_BACKBONE,
+            (false, false) => FEATURES,
+        }
+        .to_vec();
+        if self.host_groups_enabled() {
+            features.push(HOST_GROUPS_FEATURE);
+        }
+        if self.regions_enabled() {
+            features.push(REGION_PROBE_FEATURE);
+            features.push(REGION_REQUEST_FEATURE);
+        }
+        if self.paths_enabled() {
+            features.push(PATHS_FEATURE);
+        }
+        if self.legacy_forwarding_available() {
+            features.push(outbound_mesh::legacy_forwarding::wire::FEATURE);
+        }
+        features
+    }
+
+    /// Waits for a replacement in progress, so that the network is found
+    /// under its tag.
+    fn set_subnet_route(
+        &self,
+        tag: String,
+        subnet: IpNet,
+        route: SubnetRoute,
+    ) -> BoxFuture<'_, Result<(), OverrideError>> {
+        Box::pin(async move {
+            let _turn = self.inner.applying.lock().await;
+            self.inner.set_subnet_route(&tag, subnet, route)
+        })
+    }
+
+    /// While networks are being replaced: the status from before.
+    fn status(&self) -> ManagedStatus {
+        self.inner.status()
+    }
+
+    fn apply(
+        &self,
+        networks: Vec<ManagedNetwork>,
+        backbone: Option<ManagedBackbone>,
+    ) -> BoxFuture<'_, Result<ManagedStatus, ApplyError>> {
+        self.apply_managed_configuration(networks, backbone, Vec::new())
+    }
+
+    fn apply_with_legacy_forwarding(
+        &self,
+        networks: Vec<ManagedNetwork>,
+        backbone: Option<ManagedBackbone>,
+        pairs: Vec<outbound_mesh::legacy_forwarding::wire::DecodedPair>,
+    ) -> BoxFuture<'_, Result<ManagedStatus, ApplyError>> {
+        self.apply_managed_configuration(networks, backbone, pairs)
     }
 
     /// Off (`mesh_regions`), the region is dropped: the management API
@@ -1611,7 +1718,9 @@ async fn launch(
     let (migration_updates, migration_routes) = if forwarding_interface.is_some() {
         let (send, receive) = tokio::sync::mpsc::channel(1);
         (
-            Some(outbound_mesh::driver::MigrationRouteSender::new(send)),
+            Some(Arc::new(tokio::sync::Mutex::new(
+                outbound_mesh::driver::MigrationRouteSender::new(send),
+            ))),
             Some(receive),
         )
     } else {
@@ -1619,6 +1728,18 @@ async fn launch(
     };
     #[cfg(not(target_os = "linux"))]
     let migration_routes = None;
+    #[cfg(target_os = "linux")]
+    let (legacy_witness, witness_server) = if forwarding_interface.is_some()
+        && settings.role == outbound_mesh::config::Role::Full
+        && settings.relay
+    {
+        let (handle, server) = outbound_mesh::driver::LegacyWitnessServer::channel();
+        (Some(handle), Some(server))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let witness_server = None;
     // Ours from now on, so that the host side does not count it as another
     // program's interface; held until the network ends.
     let own = crate::host_routes::claim_own_interface(&name);
@@ -1674,6 +1795,7 @@ async fn launch(
                 host_groups: groups,
                 route_overrides: overrides,
                 migration_routes,
+                legacy_witness: witness_server,
             },
             border,
             Some(host),
@@ -1712,6 +1834,8 @@ async fn launch(
         forwarding_interface,
         #[cfg(target_os = "linux")]
         migration_updates,
+        #[cfg(target_os = "linux")]
+        legacy_witness,
         stop: Some(stop),
         native_keys,
         dns,
@@ -3660,6 +3784,8 @@ mod tests {
                 forwarding_interface: None,
                 #[cfg(target_os = "linux")]
                 migration_updates: None,
+                #[cfg(target_os = "linux")]
+                legacy_witness: None,
                 stop: Some(stop),
                 native_keys,
                 dns,
@@ -3726,6 +3852,8 @@ mod tests {
             forwarding_interface: None,
             #[cfg(target_os = "linux")]
             migration_updates: None,
+            #[cfg(target_os = "linux")]
+            legacy_witness: None,
             stop: Some(stop),
             native_keys,
             dns,
@@ -3833,6 +3961,8 @@ mod tests {
             forwarding_interface: None,
             #[cfg(target_os = "linux")]
             migration_updates: None,
+            #[cfg(target_os = "linux")]
+            legacy_witness: None,
             stop: Some(stop),
             native_keys,
             dns,
