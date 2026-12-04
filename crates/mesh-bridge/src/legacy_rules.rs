@@ -25,6 +25,21 @@ const OWNER_MASK: u128 = u128::MAX << 64;
 const NAT_COMMITTED: u128 = 1 << 63;
 const RESERVED_MASK: u128 = OWNER_MASK | NAT_COMMITTED;
 
+// nft's ct_label datatype parses each numeric token as a bit index, not a
+// 128-bit integer. Use typed bit expressions; XOR of one bit with itself is
+// an actual zero value under nft's constant bitwise evaluator.
+fn label_bits(mask: u128) -> String {
+    let bits = (0..128)
+        .filter(|bit| mask & (1u128 << *bit) != 0)
+        .map(|bit| format!("\"{bit}\""))
+        .collect::<Vec<_>>();
+    if bits.is_empty() {
+        "(\"63\" ^ \"63\")".to_owned()
+    } else {
+        format!("({})", bits.join(" | "))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link<'a> {
     pub index: NonZeroU32,
@@ -170,21 +185,25 @@ pub fn replacement(directions: &[Direction<'_>]) -> io::Result<String> {
                     let mut exclude_translated = String::new();
                     if let Some(owner) = owner {
                         set(&mut out, &translated_set, family == "ip", true, translated);
-                        let owner_label = u128::from(owner.get()) << 64;
-                        let label = format!("ct label & {OWNER_MASK:#034x} == {owner_label:#034x}");
+                        let owner_mask = label_bits(OWNER_MASK);
+                        let reserved_mask = label_bits(RESERVED_MASK);
+                        let owner_label = label_bits(u128::from(owner.get()) << 64);
+                        let committed = label_bits(NAT_COMMITTED);
+                        let zero = label_bits(0);
+                        let label = format!("ct label & {owner_mask} == {owner_label}");
                         let original = format!("ct direction original {label}");
                         let translate = format!("{exact} {family} daddr @{translated_set}");
                         let _ = writeln!(
                             allowed,
-                            "\t\t{translate} ct direction original ct state new ct status & (confirmed | snat | dnat) == 0 ct label & {RESERVED_MASK:#034x} == 0 ct label set ct label | {owner_label:#034x}\n\t\t{translate} {original} accept"
+                            "\t\t{translate} ct direction original ct state new ct status & (confirmed | snat | dnat) == 0 ct label & {reserved_mask} == {zero} ct label set ct label | {owner_label}\n\t\t{translate} {original} accept"
                         );
                         let _ = writeln!(
                             nat,
-                            "\t\t{output} {family} saddr @{source_set} {family} daddr @{translated_set} {original} ct label set ct label | {NAT_COMMITTED:#034x} masquerade"
+                            "\t\t{output} {family} saddr @{source_set} {family} daddr @{translated_set} {original} ct label set ct label | {committed} masquerade"
                         );
                         let _ = writeln!(
                             translated_guard,
-                            "\t\t{output} {family} daddr @{translated_set} {original} ct label & {NAT_COMMITTED:#034x} == {NAT_COMMITTED:#034x} ct status snat return\n\t\t{original} drop"
+                            "\t\t{output} {family} daddr @{translated_set} {original} ct label & {committed} == {committed} ct status snat return\n\t\t{original} drop"
                         );
                         exclude_translated = format!(" {family} daddr != @{translated_set}");
                     }
@@ -288,7 +307,18 @@ mod tests {
 
         direction.nat_v4 = NonZeroU64::new(42);
         let script = replacement(std::slice::from_ref(&direction)).unwrap();
-        assert!(script.contains("ct label set ct label | 0x000000000000002a0000000000000000"));
+        assert!(script.contains("ct label set ct label | (\"65\" | \"67\" | \"69\")"));
+        assert!(script.contains(&format!(
+            "ct label & {} == {}",
+            label_bits(OWNER_MASK),
+            label_bits(42u128 << 64)
+        )));
+        assert!(script.contains(&format!(
+            "ct label & {} == {}",
+            label_bits(RESERVED_MASK),
+            label_bits(0)
+        )));
+        assert!(script.contains("ct label & (\"63\") == (\"63\") ct status snat return"));
         assert!(script.contains("ct status & (confirmed | snat | dnat) == 0"));
         assert!(script.contains("priority 105"));
         assert!(script.contains("ct status snat return"));
@@ -304,5 +334,17 @@ mod tests {
             nat_v6: None,
         };
         assert!(replacement(&[direction, reverse]).is_err());
+    }
+
+    #[test]
+    fn typed_label_expressions_cover_exact_reserved_bits() {
+        let owner = label_bits(OWNER_MASK);
+        let reserved = label_bits(RESERVED_MASK);
+        for bit in 0..128 {
+            let token = format!("\"{bit}\"");
+            assert_eq!(owner.contains(&token), bit >= 64);
+            assert_eq!(reserved.contains(&token), bit >= 63);
+        }
+        assert_eq!(label_bits(0), "(\"63\" ^ \"63\")");
     }
 }

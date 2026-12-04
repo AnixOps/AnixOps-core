@@ -1744,12 +1744,19 @@ fn forwarding_interface(device: &Tun) -> Option<outbound_mesh::legacy_forwarding
     static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
     let namespace = NonZeroU64::new(std::fs::metadata("/proc/thread-self/ns/net").ok()?.ino())?;
     let ifindex = device.forwarding_ifindex()?;
-    let generation = NEXT_GENERATION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-            value.checked_add(1)
-        })
-        .ok()
-        .and_then(NonZeroU64::new)?;
+    let mut current = NEXT_GENERATION.load(Ordering::Relaxed);
+    let generation = loop {
+        let next = current.checked_add(1)?;
+        match NEXT_GENERATION.compare_exchange_weak(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(value) => break NonZeroU64::new(value)?,
+            Err(actual) => current = actual,
+        }
+    };
     Some(outbound_mesh::legacy_forwarding::Interface {
         namespace,
         ifindex,
