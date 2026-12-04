@@ -1068,6 +1068,7 @@ impl Node {
             })
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn non_migration_advertisement_count(&self) -> usize {
         self.settings.carried_subnets().len() + self.routes.border().len()
     }

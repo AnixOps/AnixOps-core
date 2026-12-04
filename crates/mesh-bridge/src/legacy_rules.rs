@@ -405,7 +405,7 @@ pub fn verify_local_delivery_guards(
         return Err(readback_error());
     }
     let output = host.nft(&["-j", "-n", "list", "table", "inet", TABLE], None)?;
-    verify_local_delivery_json(&output, &expected)?;
+    verify_local_delivery_json(&output, &expected, registered_ifindex)?;
     Ok(output)
 }
 
@@ -419,6 +419,7 @@ fn readback_error() -> io::Error {
 fn verify_local_delivery_json(
     output: &str,
     expected: &BTreeSet<(u32, String, std::net::IpAddr)>,
+    lookup_index: impl Fn(&str) -> Option<u32>,
 ) -> io::Result<()> {
     let json: serde_json::Value = serde_json::from_str(output).map_err(|_| readback_error())?;
     let items = json
@@ -476,15 +477,28 @@ fn verify_local_delivery_json(
             {
                 return Err(readback_error());
             }
-            let index = expr[0]["match"]["right"]
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| *n != 0)
-                .ok_or_else(readback_error)?;
             let name = expr[1]["match"]["right"]
                 .as_str()
                 .filter(|n| valid_interface(n))
                 .ok_or_else(readback_error)?;
+            let selector = &expr[0]["match"]["right"];
+            let index = if let Some(number) = selector.as_u64() {
+                u32::try_from(number).ok()
+            } else {
+                selector.as_str().and_then(|text| {
+                    // nftables 1.1.6 prints iface_index through its text
+                    // renderer, resolving a live index to its device name.
+                    // Recheck the same name against the kernel in this
+                    // namespace and retain the exact expected index check.
+                    if text == name {
+                        lookup_index(text)
+                    } else {
+                        text.parse().ok()
+                    }
+                })
+            }
+            .filter(|index| *index != 0)
+            .ok_or_else(readback_error)?;
             let address: std::net::IpAddr = expr[2]["match"]["right"]
                 .as_str()
                 .ok_or_else(readback_error)?
@@ -504,6 +518,19 @@ fn verify_local_delivery_json(
         return Err(readback_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn registered_ifindex(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: name is a live NUL-terminated interface name.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn registered_ifindex(_: &str) -> Option<u32> {
+    None
 }
 
 #[cfg(test)]
@@ -537,16 +564,32 @@ mod local_delivery_readback_tests {
     #[test]
     fn exact_hosts_only_on_the_expected_input_chain() {
         let (value, expected) = fixture();
-        assert!(verify_local_delivery_json(&value.to_string(), &expected).is_ok());
+        let verify =
+            |value: &Value| verify_local_delivery_json(&value.to_string(), &expected, |_| None);
+        assert!(verify(&value).is_ok());
         let mut wrong = value.clone();
         wrong["nftables"][2]["chain"]["hook"] = json!("forward");
-        assert!(verify_local_delivery_json(&wrong.to_string(), &expected).is_err());
+        assert!(verify(&wrong).is_err());
         let mut wrong = value.clone();
         wrong["nftables"][3]["rule"]["expr"][1]["match"]["right"] = json!("mesh1");
-        assert!(verify_local_delivery_json(&wrong.to_string(), &expected).is_err());
+        assert!(verify(&wrong).is_err());
         let mut wrong = value;
         wrong["nftables"][3]["rule"]["expr"][2]["match"]["right"] =
             json!({"prefix":{"addr":"10.0.0.0","len":24}});
-        assert!(verify_local_delivery_json(&wrong.to_string(), &expected).is_err());
+        assert!(verify(&wrong).is_err());
+    }
+
+    #[test]
+    fn an_interface_name_readback_requires_its_current_exact_index() {
+        let (mut value, expected) = fixture();
+        value["nftables"][3]["rule"]["expr"][0]["match"]["right"] = json!("mesh0");
+        value["nftables"][4]["rule"]["expr"][0]["match"]["right"] = json!("7");
+        let value = value.to_string();
+        assert!(verify_local_delivery_json(&value, &expected, |name| {
+            (name == "mesh0").then_some(7)
+        })
+        .is_ok());
+        assert!(verify_local_delivery_json(&value, &expected, |_| Some(8)).is_err());
+        assert!(verify_local_delivery_json(&value, &expected, |_| None).is_err());
     }
 }

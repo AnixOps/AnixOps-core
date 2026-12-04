@@ -750,7 +750,10 @@ mod tests {
         let mut old = network(OLD, "legacy", "10.80.0.5/24");
         home.settings.advertise_subnets = vec![prefix("10.82.0.0/16"), prefix("172.30.1.0/24")];
         old.settings.advertise_subnets = vec![prefix("172.28.1.0/24")];
-        let check = |home, old| {
+        fn check(
+            home: &ManagedNetwork,
+            old: &ManagedNetwork,
+        ) -> Result<CheckedPlan, ValidationError> {
             CheckedPlan::check(
                 generation(1),
                 1,
@@ -758,7 +761,7 @@ mod tests {
                 &[source(home), source(old)],
                 vec![pair()],
             )
-        };
+        }
         assert!(check(&home, &old).is_ok());
 
         for incoming in ["192.168.24.0/24", "192.168.24.0/25", "192.168.24.0/23"] {
