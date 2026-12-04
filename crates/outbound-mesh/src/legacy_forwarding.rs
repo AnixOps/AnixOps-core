@@ -544,7 +544,7 @@ mod tests {
                 "secure_mode": kind == "managed",
                 "native_keys": (kind == "managed").then_some(["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]),
             },
-            "node": {"address": address, "role": "full"},
+            "node": {"address": address, "role": "full", "listen": [{"transport": "tcp"}]},
             "peers": [],
         }))
         .unwrap();

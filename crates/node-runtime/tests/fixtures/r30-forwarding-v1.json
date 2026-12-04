@@ -10,14 +10,14 @@
         "secure_mode": true,
         "native_keys": ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
       },
-      "node": {"address": "10.150.0.5/16", "role": "full"},
+      "node": {"address": "10.150.0.5/16", "role": "full", "listen": [{"transport": "tcp"}]},
       "peers": []
     },
     {
       "tag": "mesh-old",
       "config_version": 1,
       "network": {"name": "r30-old", "secret": "fixture-only", "kind": "legacy", "secure_mode": false},
-      "node": {"address": "10.80.0.5/24", "role": "full"},
+      "node": {"address": "10.80.0.5/24", "role": "full", "listen": [{"transport": "tcp"}]},
       "peers": []
     }
   ],
