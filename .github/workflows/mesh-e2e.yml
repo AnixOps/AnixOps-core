@@ -117,13 +117,17 @@ jobs:
           if-no-files-found: error
 
       - name: Install nftables
-        if: env.RC_FANOUT != 'true'
         run: |
           set -euo pipefail
           # A Linux full node that advertises subnets routes them through
           # its own nftables table (mesh_bridge::router).
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nftables
+
+      - name: Verify managed switch defaults and individual opt-outs
+        run: |
+          sudo python3 .github/scripts/mesh-e2e/managed_switches.py \
+            --binary target/release/anixops-mesh --anixcore target/release/anixcore
 
       - name: Run scenarios
         if: env.RC_FANOUT != 'true'
