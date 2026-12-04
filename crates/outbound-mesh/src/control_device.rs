@@ -8,6 +8,11 @@ use serde_json::{json, Map, Value};
 
 mod configuration;
 
+/// Capability for the top-level region measurement section.
+pub const REGION_PROBE_FEATURE: &str = "mesh_region_probe";
+/// Capability for a network's latest region change request.
+pub const REGION_REQUEST_FEATURE: &str = "mesh_region_request_state";
+
 pub use configuration::{
     config_file, device_token, enroll_token, kernel_body, kernel_config, parse_config,
     parse_directory, parse_enrolled, valid_static_key, Config, Enrolled, Network, ReplySections,

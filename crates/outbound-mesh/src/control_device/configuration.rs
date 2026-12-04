@@ -7,7 +7,9 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::{json, Map, Value};
 
-use super::{valid_region_code, Rejection, MAX_ANSWER};
+use super::{
+    valid_region_code, Rejection, MAX_ANSWER, REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE,
+};
 use crate::config::RegionInfoConfig;
 use crate::region::directory::Directory;
 use crate::region::request::RegionRequest;
@@ -222,8 +224,8 @@ impl ReplySections {
     /// Use the same capability names sent to Control for enrollment or a configuration read.
     pub fn from_features(features: &[&str]) -> Self {
         Self {
-            region: features.contains(&"mesh_region_probe"),
-            region_request: features.contains(&"mesh_region_request_state"),
+            region: features.contains(&REGION_PROBE_FEATURE),
+            region_request: features.contains(&REGION_REQUEST_FEATURE),
             region_info: features.contains(&"mesh_region_info"),
         }
     }
@@ -242,7 +244,17 @@ fn object<'a>(
     };
     for key in map.keys() {
         if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
-            return Err(Rejection::new(format!("{path}.{key}"), "is not allowed"));
+            // These documented fields can be disabled by capability negotiation.
+            // All other names are untrusted and must never enter diagnostics.
+            let field = match key.as_str() {
+                "region" => "region",
+                "region_request" => "region_request",
+                "region_info" => "region_info",
+                "host_groups" => "host_groups",
+                "takeover" => "takeover",
+                _ => "<unknown>",
+            };
+            return Err(Rejection::new(format!("{path}.{field}"), "is not allowed"));
         }
     }
     for key in required {
@@ -431,6 +443,8 @@ pub struct Sections {
     resolver_address: bool,
     /// `mesh_region_info`: the network's display metadata.
     region_info: bool,
+    address_allocations: bool,
+    native_keys: bool,
 }
 
 impl Sections {
@@ -440,6 +454,8 @@ impl Sections {
             dns: features.contains(&"mesh_dns"),
             resolver_address: features.contains(&"mesh_resolver_address"),
             region_info: features.contains(&"mesh_region_info"),
+            address_allocations: features.contains(&crate::address_allocations::FEATURE),
+            native_keys: features.contains(&"mesh_native_keys"),
         }
     }
 }
@@ -447,8 +463,19 @@ impl Sections {
 /// A Control network in the kernel's layered `config_version` 1 form,
 /// without the `type` and `tag` fields of the enclosing runtime.
 /// The output contains its secret. The caller supplies the local private key
-/// and instance ID when applying it to the embedded runtime.
-pub fn kernel_config(n: &Network, sections: Sections) -> Map<String, Value> {
+/// and instance ID when applying it to the embedded runtime. Managed networks
+/// are refused unless the kernel advertises native key admission.
+pub fn kernel_config(n: &Network, sections: Sections) -> Result<Map<String, Value>, Rejection> {
+    if !sections.native_keys {
+        return Err(Rejection::new(
+            "network.kind",
+            "managed networks require mesh_native_keys",
+        ));
+    }
+    Ok(project_kernel_config(n, sections))
+}
+
+fn project_kernel_config(n: &Network, sections: Sections) -> Map<String, Value> {
     let mut network = Map::new();
     for key in ["name", "secret", "secure_mode", "kind"] {
         if let Some(value) = n.get(key) {
@@ -479,9 +506,14 @@ pub fn kernel_config(n: &Network, sections: Sections) -> Map<String, Value> {
         "peers".to_owned(),
         n.get("peers").cloned().unwrap_or_else(|| json!([])),
     );
-    for key in ["subnets", "routing", "address_allocations"] {
+    for key in ["subnets", "routing"] {
         if let Some(value) = n.get(key) {
             config.insert(key.to_owned(), value.clone());
+        }
+    }
+    if sections.address_allocations {
+        if let Some(value) = n.get("address_allocations") {
+            config.insert("address_allocations".to_owned(), value.clone());
         }
     }
     if sections.dns {
@@ -504,10 +536,15 @@ pub fn kernel_config(n: &Network, sections: Sections) -> Map<String, Value> {
 /// Each configuration is tagged `mesh-<id>` and keeps its `native_keys`.
 /// The projected body contains the network secrets.
 pub fn kernel_body(networks: &[Network], sections: Sections) -> Value {
+    // The standalone managed implementation always supports allocation evidence.
+    let sections = Sections {
+        address_allocations: true,
+        ..sections
+    };
     let out: Vec<Value> = networks
         .iter()
         .map(|network| {
-            let mut config = kernel_config(network, sections);
+            let mut config = project_kernel_config(network, sections);
             config.insert(
                 "tag".to_owned(),
                 json!(format!("{TAG_PREFIX}{}", network.id)),
@@ -539,6 +576,79 @@ fn dns_section(dns: &Value, resolver_address: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejection_does_not_expose_unknown_names_or_enum_values() {
+        let secret = "fixture-token\nforged-log";
+        let network = json!({
+            "id": "eu", "name": "mesh-eu", "kind": "managed",
+            "secret": "network-secret", "secure_mode": true,
+            "address": "10.150.128.9/16",
+        });
+        for (body, field) in [
+            (
+                json!({"data": {"networks": []}, (secret): true}),
+                "answer.<unknown>",
+            ),
+            (
+                json!({"data": {"networks": [], (secret): true}}),
+                "data.<unknown>",
+            ),
+            (
+                json!({"data": {"networks": [{
+                    "id": "eu", "name": "mesh-eu", "kind": "managed",
+                    "secret": "network-secret", "secure_mode": true,
+                    "address": "10.150.128.9/16", (secret): true,
+                }]}}),
+                "data.networks[0].<unknown>",
+            ),
+        ] {
+            let error =
+                parse_config(body.to_string().as_bytes(), ReplySections::default()).unwrap_err();
+            assert_eq!(error.field, field);
+            assert!(!error.to_string().contains(secret));
+            assert!(!format!("{error:?}").contains(secret));
+        }
+
+        let mut with_request = network;
+        with_request["region_request"] = json!({
+            "id": "request-1", "region": "eu", "state": secret,
+            "reason": "", "reject_reason": null,
+        });
+        let body = json!({"data": {"networks": [with_request]}}).to_string();
+        let sections = ReplySections::from_features(&[REGION_REQUEST_FEATURE]);
+        let error = parse_config(body.as_bytes(), sections).unwrap_err();
+        assert_eq!(error.field, "data.networks[0].region_request.state");
+        assert!(!error.to_string().contains(secret));
+        assert!(!format!("{error:?}").contains(secret));
+    }
+
+    #[test]
+    fn embedded_projection_requires_admission_and_gates_allocations() {
+        let body = json!({"data": {"networks": [{
+            "id": "eu", "name": "mesh-eu", "kind": "managed",
+            "secret": "network-secret", "secure_mode": true,
+            "address": "10.150.128.9/16", "address_allocations": {"entries": []},
+        }]}})
+        .to_string();
+        let config = parse_config(body.as_bytes(), ReplySections::default()).unwrap();
+        let network = &config.networks[0];
+        assert!(kernel_config(network, Sections::default()).is_err());
+        let native = Sections::from_features(&["mesh_native_keys"]);
+        assert!(!kernel_config(network, native)
+            .unwrap()
+            .contains_key("address_allocations"));
+        let enabled = Sections::from_features(&["mesh_native_keys", "mesh_address_allocations"]);
+        assert_eq!(
+            kernel_config(network, enabled).unwrap()["address_allocations"],
+            json!({"entries": []})
+        );
+        assert_eq!(
+            kernel_body(&config.networks, Sections::default())["networks"][0]
+                ["address_allocations"],
+            json!({"entries": []})
+        );
+    }
 
     #[test]
     fn accepted_configuration_debug_omits_sensitive_reply_data() {
@@ -616,11 +726,14 @@ mod tests {
             refreshed
         );
         let network = &refreshed.networks[0];
-        assert!(kernel_config(network, Sections::default())
+        assert!(kernel_config(network, Sections::default()).is_err());
+        let native = Sections::from_features(&["mesh_native_keys"]);
+        assert!(kernel_config(network, native)
+            .unwrap()
             .get("region_info")
             .is_none());
-        let sections = Sections::from_features(&["mesh_region_info"]);
-        let embedded = kernel_config(network, sections);
+        let sections = Sections::from_features(&["mesh_native_keys", "mesh_region_info"]);
+        let embedded = kernel_config(network, sections).unwrap();
         assert_eq!(embedded["region_info"], info);
         assert!(embedded.get("tag").is_none());
         assert!(embedded.get("type").is_none());

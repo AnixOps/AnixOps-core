@@ -16,7 +16,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use outbound_mesh::control_device::{self, ReplySections};
+use outbound_mesh::control_device::{
+    self, ReplySections, REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE,
+};
 pub use outbound_mesh::control_device::{
     config_file, device_token, enroll_request, enroll_token, kernel_body, region_request,
     valid_region_code, valid_static_key, Config, Enrolled, Network, Rejection, Sections,
@@ -26,7 +28,6 @@ pub use outbound_mesh::control_device::{
 use outbound_mesh::region::request::RequestState;
 use serde_json::{json, Map, Value};
 
-use crate::managed::{REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE};
 use crate::takeover::{Action, Manifest, TakeoverError};
 
 fn reply_sections(regions: bool) -> ReplySections {

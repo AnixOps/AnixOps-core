@@ -121,13 +121,13 @@ pub const HOST_GROUPS_DISABLED: &str = "host_groups_disabled";
 /// responder, and `GET /v1/mesh` gives `region_probe` (appendix D.9). Off,
 /// the management API refuses the object (`regions_disabled`), a region
 /// handed over anyway is dropped and no `region_probe` is given.
-pub const REGION_PROBE_FEATURE: &str = "mesh_region_probe";
+pub use outbound_mesh::control_device::REGION_PROBE_FEATURE;
 
 /// Listed with [`REGION_PROBE_FEATURE`], under the same switch: a network's
 /// `region_request` (appendix D.7 item 3) is then taken, and a pending one
 /// holds back the region change suggestion (D.9.2). Off, the management
 /// API refuses it (`regions_disabled`).
-pub const REGION_REQUEST_FEATURE: &str = "mesh_region_request_state";
+pub use outbound_mesh::control_device::REGION_REQUEST_FEATURE;
 
 /// The refusal of a network whose advertised prefixes (`subnets.advertise`
 /// with `external_bridge.routes`) and host group ranges exceed field 5.

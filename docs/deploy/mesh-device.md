@@ -149,7 +149,7 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 `outbound_mesh::control_device` 是设备接口的方法、路径、状态码与应答解析的 Rust 实现。调用方负责 HTTPS、认证、轮询、退出和凭据存储。
 首次接入和配置刷新使用同一份字段约定。`ReplySections::from_features` 按请求声明的能力接收地区测量、迁区状态与地区显示信息。
 `region_info` 只在声明 `mesh_region_info` 后接收。独立设备程序沿用原来的能力集。
-`kernel_config` 生成嵌入式内核接受的单网络配置，调用方加入设备身份与私钥。`kernel_body` 为独立程序添加标签并生成 `PUT /v1/mesh` 请求体。
+`kernel_config` 按接收内核的能力生成单网络配置，缺少 `mesh_native_keys` 时拒绝受管网络；只有声明 `mesh_address_allocations` 时才包含地址分配证据。调用方处理拒绝并加入设备身份与私钥。`kernel_body` 为独立程序添加标签并生成 `PUT /v1/mesh` 请求体。
 Rust 辅助接口随固定的内核提交使用。公开协议范围以 Control 设备合同及 Core 兼容性清单为准。
 
 ## 传输
