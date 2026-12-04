@@ -1,12 +1,14 @@
 """Black-box startup policy for the Linux anixcore management API.
 
 This check runs once per workflow, separately from the numbered RC rounds.
-Only capability negotiation and refusal are under test, not data-plane proof.
+Capability negotiation, refusal and clean host-lock ownership are tested,
+not data-plane reachability.
 """
 
 import argparse
+from pathlib import Path
 
-from lab import Lab, LabError
+from lab import Lab, LabError, run
 
 
 # Independent release contract. Move a switch here only on the release line
@@ -46,9 +48,26 @@ def rejected_bodies(key):
     # on the host lock and nftables; it does not promise a '*_disabled' 400.
 
 
-def check(lab, machine, name, settings, expected, denied=None):
-    node = lab.managed(machine, name, settings).start()
+def check_host_lock(machine, node, *, available):
+    # This is the same inode anixcore sees in the lab's private /run mount.
+    # Unlike hold_host_lock(), a one-shot flock reports its own acquisition.
+    lock = Path(machine.run_dir) / "anixops-mesh-host" / "host.lock"
+    lock.parent.mkdir(mode=0o700, exist_ok=True)
+    conflict = 73  # distinguish a busy lock from other errors from flock
+    result = run(["flock", "-n", "-E", str(conflict), str(lock), "true"], check=False, timeout=5)
+    wanted = 0 if available else conflict
+    if node.process.poll() is not None:
+        raise LabError(f"{node.name}: anixcore exited before the host-lock assertion")
+    if result.returncode != wanted:
+        raise LabError(f"{node.name}: while anixcore is running, independent host flock "
+                       f"must return {wanted}, got {result.returncode}: {result.stderr.strip()}")
+    print(f"{node.name}: independent host lock {'available' if available else 'busy'}")
+
+
+def check(lab, machine, name, settings, expected, denied=None, *, host_lock_available=None):
+    node = lab.managed(machine, name, settings)
     try:
+        node.start()
         reply = node.call("GET", "/v1/status")
         if reply["status"] != 200:
             raise LabError(f"{name}: GET /v1/status returned {reply['status']}")
@@ -70,6 +89,8 @@ def check(lab, machine, name, settings, expected, denied=None):
                     raise LabError(f"{name}: rejected request installed a network")
         if machine.nft_tables() or machine.read_sysctl("net.ipv4.ip_forward") != "0":
             raise LabError(f"{name}: empty mesh left firewall tables or enabled IPv4 forwarding")
+        if host_lock_available is not None:
+            check_host_lock(machine, node, available=host_lock_available)
     finally:
         node.stop()
 
@@ -85,9 +106,10 @@ def main():
         machine = lab.machine("managed")
         machine.sysctl("net.ipv4.ip_forward", 0)
         all_on = dict.fromkeys(CAPABILITIES, True)
-        check(lab, machine, "omitted", {}, DEFAULT_ON)
-        check(lab, machine, "all-on", all_on, CAPABILITIES)
-        check(lab, machine, "all-off", dict.fromkeys(CAPABILITIES, False), ())
+        check(lab, machine, "omitted", {}, DEFAULT_ON, host_lock_available=True)
+        # Negative control: existing explicit bridge opt-in must hold the same lock.
+        check(lab, machine, "all-on", all_on, CAPABILITIES, host_lock_available=False)
+        check(lab, machine, "all-off", dict.fromkeys(CAPABILITIES, False), (), host_lock_available=True)
         for key in CAPABILITIES:
             check(lab, machine, f"without-{key}", {**all_on, key: False}, CAPABILITIES.keys() - {key}, key)
         # Turning on a capability must not override real host availability.
