@@ -209,7 +209,12 @@ impl FairQueue {
         self.push_guarded(lane, frame, None)
     }
 
-    pub(super) fn push_guarded(&self, lane: u32, frame: Vec<u8>, fence: Option<QueuedFence>) -> bool {
+    pub(super) fn push_guarded(
+        &self,
+        lane: u32,
+        frame: Vec<u8>,
+        fence: Option<QueuedFence>,
+    ) -> bool {
         let mut state = self.lock();
         if state.closed {
             return false;

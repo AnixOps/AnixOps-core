@@ -1040,15 +1040,11 @@ impl AsyncWrite for MuxStream {
         }
         let n = buf.len().min(window).min(MAX_FRAME);
         lock(&this.state).send_window -= n as u32;
-        if !this
-            .session
-            .queue
-            .push_guarded(
-                this.id,
-                data_frame(0, this.id, &buf[..n]),
-                this.queued_fence(),
-            )
-        {
+        if !this.session.queue.push_guarded(
+            this.id,
+            data_frame(0, this.id, &buf[..n]),
+            this.queued_fence(),
+        ) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         Poll::Ready(Ok(n))
@@ -1076,11 +1072,11 @@ impl AsyncWrite for MuxStream {
         }
         lock(&this.state).local_fin = true;
         let fin = header(YAMUX_WINDOW_UPDATE, FLAG_FIN, this.id, 0).to_vec();
-        if !this.session.queue.push_guarded(
-            this.id,
-            fin,
-            this.queued_fence(),
-        ) {
+        if !this
+            .session
+            .queue
+            .push_guarded(this.id, fin, this.queued_fence())
+        {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         Poll::Ready(Ok(()))

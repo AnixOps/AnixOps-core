@@ -115,6 +115,91 @@ fn replacing_runtime_borrows_a_live_predecessor_and_creates_a_new_handle() {
     unsafe { networkcore_ios_runtime_free_handle(next) };
 }
 
+#[cfg(feature = "mesh")]
+#[test]
+fn a_managed_only_tunnel_can_start_empty_enroll_and_withdraw() {
+    use serde_json::json;
+
+    struct LiveHandle(*mut NetworkCoreRuntime);
+    impl Drop for LiveHandle {
+        fn drop(&mut self) {
+            unsafe { networkcore_ios_runtime_free_handle(self.0) };
+        }
+    }
+
+    // Routing requires an outbound at construction, but the final rule
+    // refuses ordinary traffic. No mesh networks come from the profile.
+    let (code, handle) = init(
+        r#"{"schema_version":1,"profile_id":"managed-only","allow_mesh":true,"routing":{"outbounds":{"bootstrap":{"type":"direct"}},"rules":["FINAL,REJECT"],"groups":[]}}"#,
+    );
+    assert_eq!(code, NETWORKCORE_IOS_OK);
+    let received = AtomicUsize::new(0);
+    let handle = LiveHandle(handle);
+    let query = |request: &str| {
+        let (code, answer) = control(handle.0, request);
+        assert_eq!(code, NETWORKCORE_IOS_OK);
+        answer.unwrap()
+    };
+    let generation = r#"{"cmd":"mesh_managed_generation"}"#;
+    assert_eq!(query(generation)["error"]["code"], "unsupported");
+
+    let context = (&received as *const AtomicUsize)
+        .cast_mut()
+        .cast::<c_void>();
+    assert_eq!(
+        unsafe { networkcore_ios_runtime_start_tunnel(handle.0, Some(count_packets), context) },
+        NETWORKCORE_IOS_OK
+    );
+    let snapshot = || query(r#"{"cmd":"mesh_status"}"#);
+    assert_eq!(snapshot()["tunnel"]["routes"], json!([]));
+    let read = query(generation);
+    let epoch = read["epoch"].as_str().unwrap();
+    assert_eq!(read["revision"], 0);
+    let apply = |revision, request, networks, retire| {
+        let command = json!({
+            "cmd": "mesh_apply_managed_generation",
+            "epoch": epoch,
+            "owner": "test-device-session",
+            "expected_revision": revision,
+            "request_id": request,
+            "networks": networks,
+            "retire": retire
+        });
+        query(&command.to_string())
+    };
+    let enrolled = json!([{
+        "id": "region-1",
+        "config": {
+            "config_version": 1,
+            "network": {"name": "office", "secret": "test-secret", "kind": "managed", "native_keys": []},
+            "node": {
+                "address": "10.88.0.2/24", "role": "access", "instance_id": "test-device",
+                "private_key": outbound_mesh::config::encode_key(&[9; 32])
+            },
+            "peers": [{"server":"127.0.0.1", "port":1}]
+        }
+    }]);
+    assert_eq!(
+        apply(0, "enroll", enrolled, false),
+        json!({"ok":true,"revision":1})
+    );
+    assert_eq!(snapshot()["tunnel"]["routes"], json!(["10.88.0.0/24"]));
+    assert_eq!(
+        apply(0, "stale", json!([]), true)["error"]["code"],
+        "managed_revision_conflict"
+    );
+    assert_eq!(snapshot()["tunnel"]["routes"], json!(["10.88.0.0/24"]));
+    assert_eq!(
+        apply(1, "withdraw", json!([]), true),
+        json!({"ok":true,"revision":2})
+    );
+    assert_eq!(snapshot()["tunnel"]["routes"], json!([]));
+    assert_eq!(
+        unsafe { networkcore_ios_runtime_stop_tunnel(handle.0) },
+        NETWORKCORE_IOS_OK
+    );
+}
+
 #[cfg(all(feature = "mesh", feature = "wireguard"))]
 #[test]
 fn a_packet_only_runtime_requires_a_fresh_native_tunnel() {
