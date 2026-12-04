@@ -17,11 +17,13 @@
 //! network saved while only the proxy runs keeps running.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use engine_outbound::registry::OutboundRegistry;
+use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpOutbound, UdpFlow};
 use outbound_mesh::dns::message::Transport;
 use outbound_mesh::outbound::control;
 use outbound_mesh::outbound::engine::{EngineHold, EngineSlot, MeshEngine, GRACE};
@@ -56,6 +58,62 @@ pub(crate) struct MeshBinding {
     stopped: AtomicBool,
     /// The runtime's tunnel answers the intranet names ([`Self::dns`]).
     answers_dns: AtomicBool,
+    /// Prefixes a still-live tunnel may have installed from a status reply.
+    captured: Arc<Mutex<CapturedMeshRoutes>>,
+}
+
+const MAX_CAPTURED_MESH_ROUTES: usize = 4096;
+
+#[derive(Default)]
+struct CapturedMeshRoutes(Vec<IpNet>);
+
+impl CapturedMeshRoutes {
+    fn remember(&mut self, routes: &[IpNet]) -> bool {
+        if routes.is_empty() {
+            return true;
+        }
+        let mut next = self.0.clone();
+        for range in routes {
+            if next.iter().any(|existing| existing.covers(range)) {
+                continue;
+            }
+            next.retain(|existing| !range.covers(existing));
+            next.push(*range);
+        }
+        if next.len() > MAX_CAPTURED_MESH_ROUTES {
+            return false;
+        }
+        self.0 = next;
+        true
+    }
+
+    fn contains(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
+        self.0.iter().any(|net| net.contains(address))
+    }
+}
+
+struct WithdrawnMeshRoute;
+
+impl TcpOutbound for WithdrawnMeshRoute {
+    fn protocol(&self) -> &'static str {
+        TYPE_NAME
+    }
+
+    fn connect<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
+        Box::pin(async { Err(withdrawn_mesh_route()) })
+    }
+
+    fn open_udp<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, io::Result<UdpFlow>> {
+        Box::pin(async { Err(withdrawn_mesh_route()) })
+    }
+}
+
+fn withdrawn_mesh_route() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        "captured mesh route was withdrawn",
+    )
 }
 
 /// The registry of an engine a runtime looked up for a command.
@@ -145,12 +203,19 @@ impl MeshBinding {
         outbounds: &BTreeMap<String, OutboundConfig>,
     ) {
         let tags = mesh_tags(outbounds);
+        let captured = self.captured.clone();
         routed.set_resolved_mesh_routes(Arc::new(move |address: IpAddr| {
-            let engine = SLOT.current()?;
-            let (network, managed) = engine.registry().route_for(address)?;
-            match managed {
-                Some(node) => Some(MeshRoute::Managed(network, Arc::new(node))),
-                None => tags.get(&network).cloned().map(MeshRoute::Profile),
+            let route = SLOT
+                .current()
+                .and_then(|engine| engine.registry().route_for(address));
+            match route {
+                Some((network, Some(node))) => Some(MeshRoute::Managed(network, Arc::new(node))),
+                _ if lock(&captured).contains(address) => Some(MeshRoute::Managed(
+                    "mesh-withdrawn".to_owned(),
+                    Arc::new(WithdrawnMeshRoute),
+                )),
+                Some((network, None)) => tags.get(&network).cloned().map(MeshRoute::Profile),
+                None => None,
             }
         }));
     }
@@ -236,22 +301,26 @@ impl MeshBinding {
         let request = control::parse(request)?;
         // The engine is looked up once the arguments are checked: a
         // malformed `mesh_save_network` starts nothing.
-        let answer = control::answer_with(request, |starts| {
-            if !starts {
-                return SLOT.current().map(Engine);
-            }
-            // The engine this runtime held stopped meanwhile (the user
-            // closed the VPN through another runtime): start a new one,
-            // once.
-            let engine = match self.engine() {
-                Some(engine) if engine.is_stopped() => {
-                    lock(&self.hold).take();
-                    self.engine()
+        let answer = control::answer_with_managed_routes(
+            request,
+            |starts| {
+                if !starts {
+                    return SLOT.current().map(Engine);
                 }
-                engine => engine,
-            };
-            engine.map(Engine)
-        });
+                // The engine this runtime held stopped meanwhile (the user
+                // closed the VPN through another runtime): start a new one,
+                // once.
+                let engine = match self.engine() {
+                    Some(engine) if engine.is_stopped() => {
+                        lock(&self.hold).take();
+                        self.engine()
+                    }
+                    engine => engine,
+                };
+                engine.map(Engine)
+            },
+            |routes| lock(&self.captured).remember(routes),
+        );
         Some(encode(&self.without_unanswered_dns(answer)))
     }
 
@@ -719,11 +788,22 @@ mod tests {
         let (flow, outbound) = routed.mesh_flow(&inside_managed).unwrap();
         assert_eq!(flow.outbound, "managed-office");
         assert_eq!(outbound.protocol(), TYPE_NAME);
+        // Pretend the platform still has the last status reply installed.
+        // The registry test verifies that published advertisements, as
+        // well as virtual subnets, are included in this capture set.
+        let advertised = IpNet::parse("172.16.80.0/24").unwrap();
+        assert!(lock(&first.captured).remember(&[advertised]));
         assert_eq!(
             apply("retire", json!([]), true),
             json!({"ok": true, "revision": 2})
         );
         assert!(routed.mesh_flow(&inside_managed).is_none());
+        let still_captured = TargetAddr::Ip("172.16.80.5:443".parse().unwrap());
+        let (blocked, outbound) = routed.mesh_flow(&still_captured).unwrap();
+        assert_eq!(blocked.rule, crate::routing::MESH_RULE);
+        assert_eq!(blocked.outbound, "mesh-withdrawn");
+        assert_eq!(outbound.protocol(), TYPE_NAME);
+        assert!(routed.mesh_flow(&outside).is_none());
 
         // The next profile keeps the network as it is, whichever runtime
         // stops first.
@@ -828,6 +908,10 @@ mod tests {
         assert!(engine.is_stopped());
         assert!(instance.is_retired());
         assert!(SLOT.current().is_none());
+        assert_eq!(
+            routed.mesh_flow(&still_captured).unwrap().0.outbound,
+            "mesh-withdrawn"
+        );
 
         // Saving a network starts the engine; the runtime that answered
         // holds it until it lets go.

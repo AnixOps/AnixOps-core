@@ -263,6 +263,19 @@ pub fn answer_with<E>(request: Request, engine: impl FnOnce(bool) -> Option<E>) 
 where
     E: std::ops::Deref<Target = Registry>,
 {
+    answer_with_managed_routes(request, engine, |_| true)
+}
+
+/// Captures the managed routes of the same publication before a platform can
+/// install the returned routes. Returning false refuses the status snapshot.
+pub fn answer_with_managed_routes<E>(
+    request: Request,
+    engine: impl FnOnce(bool) -> Option<E>,
+    capture: impl FnOnce(&[IpNet]) -> bool,
+) -> Value
+where
+    E: std::ops::Deref<Target = Registry>,
+{
     let command = match request {
         Request::Unsupported(name) => {
             return error("unsupported", &format!("{name} is not supported"))
@@ -273,9 +286,9 @@ where
     if let Command::Status { network } = &command {
         let registry = engine(false);
         return match registry.as_deref() {
-            Some(registry) => status(registry, network.as_deref()),
+            Some(registry) => status(registry, network.as_deref(), capture),
             None if network.is_some() => refused(RegistryError::NotFound),
-            None => empty_status(),
+            None => empty_status(0),
         };
     }
     let starts = command.starts_engine();
@@ -433,7 +446,7 @@ fn refused(refusal: RegistryError) -> Value {
 }
 
 /// The snapshot when the engine holds no network.
-fn empty_status() -> Value {
+fn empty_status(routes_version: u64) -> Value {
     json!({
         "statusVersion": snapshot::STATUS_VERSION,
         "networks": [],
@@ -444,7 +457,7 @@ fn empty_status() -> Value {
         "refusedAdvertisements": 0,
         "names": [],
         "refusedNames": [],
-        "tunnel": {"routes": [], "routesVersion": 0, "dns": Value::Null},
+        "tunnel": {"routes": [], "routesVersion": routes_version, "dns": Value::Null},
     })
 }
 
@@ -486,13 +499,17 @@ fn collect(state: NetworkState) -> Collected {
 /// running network, else of the first joined one not stopped for its
 /// device ID, else of the first saved one. Which network that is changes
 /// as networks start and stop: a client shows a chosen network by name.
-fn status(registry: &Registry, network: Option<&str>) -> Value {
+fn status(
+    registry: &Registry,
+    network: Option<&str>,
+    capture: impl FnOnce(&[IpNet]) -> bool,
+) -> Value {
     let _read = registry.published();
     let collected: Vec<Collected> = registry.networks().into_iter().map(collect).collect();
     if collected.is_empty() {
         return match network {
             Some(_) => refused(RegistryError::NotFound),
-            None => empty_status(),
+            None => empty_status(registry.routes_version(&[], &[])),
         };
     }
     let views: Vec<NetworkView<'_>> = collected
@@ -532,7 +549,10 @@ fn status(registry: &Registry, network: Option<&str>) -> Value {
     let Some(chosen) = chosen else {
         return refused(RegistryError::NotFound);
     };
-    let routes = registry.tunnel_routes();
+    let (routes, managed) = registry.tunnel_routes_with_managed();
+    if !capture(&managed) {
+        return error("resource_exhausted", "managed tunnel route history is full");
+    }
     let domains = registry.dns_domains_locked();
     let routes_version = registry.routes_version(&routes, &domains);
     drop(_read);
@@ -551,6 +571,55 @@ fn status(registry: &Registry, network: Option<&str>) -> Value {
 mod tests {
     use super::*;
     use crate::config::encode_key;
+
+    #[test]
+    fn empty_live_registry_advances_the_tunnel_routes_version() {
+        let (_runtime, registry) = registry();
+        let status = || run(Some(&registry), json!({"cmd": "mesh_status"}));
+        assert_eq!(
+            run(None, json!({"cmd": "mesh_status"}))["tunnel"]["routesVersion"],
+            0
+        );
+        let epoch =
+            run(Some(&registry), json!({"cmd": "mesh_managed_generation"}))["epoch"].clone();
+        let mut managed = config("office", "10.82.0.2/24", "managed");
+        let key = crate::secure::noise::KeyPair::from_private_ref(&[7; 32]);
+        managed["node"]["private_key"] = json!(encode_key(&[7; 32]));
+        managed["network"]["native_keys"] = json!([encode_key(&key.public())]);
+        let apply = |epoch: &Value, expected_revision, request_id: &str, networks, retire| {
+            run(
+                Some(&registry),
+                json!({
+                    "cmd": "mesh_apply_managed_generation", "epoch": epoch, "owner": "owner",
+                    "expected_revision": expected_revision, "request_id": request_id,
+                    "networks": networks, "retire": retire,
+                }),
+            )
+        };
+        let included = json!([{"id":"office-id", "config":managed}]);
+        assert_eq!(apply(&epoch, 0, "enroll", &included, false)["ok"], true);
+        let before = status();
+        assert_eq!(before["tunnel"]["routes"], json!(["10.82.0.0/24"]));
+        assert_eq!(apply(&epoch, 1, "retire", &json!([]), true)["ok"], true);
+        let empty = status();
+        assert_eq!(empty["tunnel"]["routes"], json!([]));
+        let epoch =
+            run(Some(&registry), json!({"cmd": "mesh_managed_generation"}))["epoch"].clone();
+        assert_eq!(
+            apply(&epoch, 2, "enroll-again", &included, false)["ok"],
+            true
+        );
+        let after = status();
+        assert_eq!(after["tunnel"]["routes"], before["tunnel"]["routes"]);
+        assert_eq!(
+            empty["tunnel"]["routesVersion"].as_u64().unwrap(),
+            before["tunnel"]["routesVersion"].as_u64().unwrap() + 1
+        );
+        assert_eq!(
+            after["tunnel"]["routesVersion"].as_u64().unwrap(),
+            empty["tunnel"]["routesVersion"].as_u64().unwrap() + 1
+        );
+    }
 
     #[test]
     fn managed_generation_validates_then_replaces_only_owned_networks() {

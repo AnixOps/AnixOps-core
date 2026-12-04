@@ -387,10 +387,27 @@ impl Registry {
         }) {
             return Err(RegistryError::ManagedOwnerConflict);
         }
-        let mut listed: Vec<String> = Vec::new();
         let profile_id = profile
             .first()
             .and_then(|settings| settings.instance_id.clone());
+        if let Some(id) = profile_id.as_deref() {
+            // A profile can also restart a saved network it does not list.
+            // Check those implicit additions before adopting any settings.
+            let restores_overlap = inner.networks.iter().any(|(name, row)| {
+                row.saved
+                    && row.joined
+                    && row.failure == Some(Failure::InstanceIdChanged)
+                    && row.settings.instance_id.as_deref() == Some(id)
+                    && !profile
+                        .iter()
+                        .any(|settings| &settings.network_name == name)
+                    && overlapping_managed(&inner, &row.settings)
+            });
+            if restores_overlap {
+                return Err(RegistryError::ManagedOwnerConflict);
+            }
+        }
+        let mut listed: Vec<String> = Vec::new();
         for settings in profile {
             // The same network twice in one profile: the first counts, so
             // that the second does not replace it at once.
@@ -574,9 +591,8 @@ impl Registry {
         let omitted: Vec<_> = inner
             .networks
             .iter()
-            .filter_map(|(name, row)| {
-                (row.managed_id.is_some() && !wanted.contains(name)).then(|| name.clone())
-            })
+            .filter(|(name, row)| row.managed_id.is_some() && !wanted.contains(*name))
+            .map(|(name, _)| name.clone())
             .collect();
         for (id, settings) in apply.networks {
             self.put(&mut inner, settings, false, Some(id));
@@ -838,9 +854,14 @@ impl Registry {
     /// `tunnel.routes`: every joined network's virtual subnets, then the
     /// advertised subnets it holds, in network order and without repeats.
     pub fn tunnel_routes(&self) -> Vec<IpNet> {
+        self.tunnel_routes_with_managed().0
+    }
+
+    pub(super) fn tunnel_routes_with_managed(&self) -> (Vec<IpNet>, Vec<IpNet>) {
         let inner = self.lock();
         let mut seen = HashSet::new();
         let mut routes = Vec::new();
+        let mut managed = Vec::new();
         for network in inner.networks.values() {
             let live = network.joined
                 && network
@@ -852,12 +873,15 @@ impl Registry {
             }
             let subnets = network.settings.virtual_subnets();
             for net in subnets.into_iter().chain(self.claims.held(&network.owner)) {
+                if network.managed_id.is_some() {
+                    managed.push(net);
+                }
                 if seen.insert(net) {
                     routes.push(net);
                 }
             }
         }
-        routes
+        (routes, managed)
     }
 
     /// The virtual addresses of every network: the tunnel interface that
@@ -1320,6 +1344,111 @@ mod tests {
             .into_iter()
             .find(|network| network.settings.network_name == name)
             .expect("the registry knows the network")
+    }
+
+    #[test]
+    fn platform_route_capture_includes_managed_advertisements_before_replacement() {
+        use super::super::control;
+        let (_runtime, registry) = registry();
+        let mut managed = settings("managed", "10.147.0.2/24", "managed");
+        managed.instance_id = Some("device-1".into());
+        managed.private_key = Some(Box::new(zeroize::Zeroizing::new([7; 32])));
+        managed.native_keys = Some(Vec::new());
+        let (epoch, _) = registry.managed_generation().unwrap();
+        let apply = |revision, request_id: &str, settings: MeshSettings| {
+            registry
+                .apply_managed(ManagedApply {
+                    epoch: epoch.clone(),
+                    expected_revision: revision,
+                    owner: "owner".into(),
+                    request_id: request_id.into(),
+                    retire: false,
+                    networks: vec![("managed-id".into(), settings)],
+                })
+                .unwrap();
+        };
+        apply(0, "initial", managed.clone());
+        let advertised = IpNet::parse("172.16.80.0/24").unwrap();
+        {
+            let inner = registry.lock();
+            let owner = &inner.networks.get("managed").unwrap().owner;
+            assert_eq!(
+                registry.claims.claim(owner, &[advertised]),
+                vec![advertised]
+            );
+        }
+        let destination = "172.16.80.5".parse().unwrap();
+        assert!(registry.route_for(destination).unwrap().1.is_some());
+
+        let mut installed = Vec::new();
+        let status = control::answer_with_managed_routes(
+            control::parse(br#"{"cmd":"mesh_status"}"#).unwrap(),
+            |_| Some(&registry),
+            |managed| {
+                installed.extend_from_slice(managed);
+                true
+            },
+        );
+        assert_eq!(
+            status["tunnel"]["routes"],
+            json!(["10.147.0.0/24", "172.16.80.0/24"])
+        );
+        assert!(installed.contains(&advertised));
+
+        managed.address = IpNet::parse("10.149.0.2/24").unwrap();
+        apply(1, "replace", managed);
+        assert!(registry.route_for(destination).is_none());
+        assert!(installed.iter().any(|prefix| prefix.contains(destination)));
+    }
+
+    #[test]
+    fn a_profile_cannot_restore_a_saved_network_over_a_managed_range() {
+        let (_runtime, registry) = registry();
+        let saved = with_id("saved", "10.147.0.2/24", "device-1");
+        registry.save(saved.clone()).unwrap();
+        let previous = with_id("prior-profile", "10.148.0.2/24", "device-2");
+        registry.commit(vec![previous.clone()]).unwrap();
+        assert_eq!(
+            state(&registry, "saved").failure,
+            Some(Failure::InstanceIdChanged)
+        );
+        registry.commit(Vec::new()).unwrap();
+
+        let mut managed = settings("managed", "10.147.0.3/24", "managed");
+        managed.instance_id = Some("device-1".into());
+        managed.private_key = Some(Box::new(zeroize::Zeroizing::new([7; 32])));
+        managed.native_keys = Some(Vec::new());
+        let (epoch, expected_revision) = registry.managed_generation().unwrap();
+        registry
+            .apply_managed(ManagedApply {
+                epoch,
+                expected_revision,
+                owner: "owner".into(),
+                request_id: "first".into(),
+                retire: false,
+                networks: vec![("managed-id".into(), managed)],
+            })
+            .unwrap();
+
+        let restores_saved = with_id("new-profile", "10.149.0.2/24", "device-1");
+        assert_eq!(
+            registry.commit(vec![restores_saved]),
+            Err(RegistryError::ManagedOwnerConflict)
+        );
+        assert_eq!(
+            state(&registry, "saved").failure,
+            Some(Failure::InstanceIdChanged)
+        );
+        assert!(!registry
+            .networks()
+            .iter()
+            .any(|row| row.settings.network_name == "new-profile"));
+        assert_eq!(
+            registry
+                .network_for("10.147.0.4".parse().unwrap())
+                .as_deref(),
+            Some("managed")
+        );
     }
 
     #[test]

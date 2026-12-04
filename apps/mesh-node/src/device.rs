@@ -588,7 +588,7 @@ mod tests {
             serde_json::to_vec(&json!({ "data": { "networks": [], "run": true } })).expect("json");
         assert_eq!(
             parse_config(&data, false).expect_err("refused").field,
-            "data.run"
+            "data.<unknown>"
         );
     }
 
@@ -603,8 +603,9 @@ mod tests {
             assert!(!rejection.to_string().contains("s3cret-value"));
             assert!(!rejection.to_string().contains("42"));
         }
-        // A field name is shown; the secret itself is never a key Control sends.
-        assert!(parse_config(&config(vec![unknown]), false).is_err());
+        let refusal = parse_config(&config(vec![unknown]), false).expect_err("refused");
+        assert_eq!(refusal.field, "data.networks[0].<unknown>");
+        assert!(!refusal.to_string().contains("s3cret-value"));
     }
 
     #[test]
