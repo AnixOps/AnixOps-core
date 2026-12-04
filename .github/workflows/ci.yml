@@ -195,6 +195,9 @@ jobs:
       - name: Release version check self-test
         run: bash .github/scripts/release-version-check.sh --self-test
 
+      - name: Test Core 0.5 baseline verification policy (offline)
+        run: python3 .github/scripts/mesh-e2e/test_core05_baseline.py
+
       - name: Release source and tag guards
         run: |
           bash .github/scripts/test-release-source.sh
@@ -815,6 +818,9 @@ jobs:
     name: Mesh node static build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      attestations: read
     env:
       CARGO_INCREMENTAL: "0"
       MESH_UPGRADE_04: >-
@@ -903,6 +909,21 @@ jobs:
               '{candidate_sha: $candidate_sha, run_id: $run_id, run_attempt: $run_attempt, binary_sha256: $binary_sha256}' \
               > "${RUNNER_TEMP}/mesh-upgrade-build.json"
           fi
+
+      # release-ci-gate.sh accepts only push/dispatch on this maintenance branch.
+      # Ordinary PRs and the 0.4 release line run the offline policy tests instead.
+      - name: Verify the published Core 0.4.0 mesh baseline
+        if: >-
+          github.repository == 'AnixOps/AnixOps-core' && github.ref == 'refs/heads/release/0.5' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+          python3 .github/scripts/mesh-e2e/core05_baseline.py "${RUNNER_TEMP}/core05-baseline"
 
       - name: Rehearse Core 0.4 mesh upgrade and rollback
         if: env.MESH_UPGRADE_04 == 'true'
