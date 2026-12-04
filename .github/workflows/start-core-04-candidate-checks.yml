@@ -55,3 +55,4 @@ jobs:
           }
           dispatch ci.yml
           dispatch mesh-e2e.yml -f 'inputs[repeat]=10' -f 'inputs[only]='
+          dispatch openwrt.yml
