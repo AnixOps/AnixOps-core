@@ -1,0 +1,54 @@
+name: Start Core 0.4 release tag dry run
+
+on:
+  push:
+    branches: [codex/core-04-validation-dispatch]
+    paths: [.github/workflows/start-core-04-tag-dry-run.yml]
+
+permissions: {}
+
+concurrency:
+  group: core-04-tag-dry-run-803138557b585c315fb747a662edc9ebc4c61507
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    if: github.repository == 'AnixOps/AnixOps-core'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Start the official Release tag read-only preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/${GITHUB_REPOSITORY}"
+          branch=release/0.4
+          sha=803138557b585c315fb747a662edc9ebc4c61507
+          version=v0.4.0-rc.1
+          check_run() {
+            local run="$1" workflow="$2"
+            gh api "${api}/actions/runs/${run}" | jq -e --arg sha "${sha}" \
+              --arg branch "${branch}" --arg path ".github/workflows/${workflow}" \
+              '.path == $path and .head_sha == $sha and .head_branch == $branch
+                and .event == "workflow_dispatch" and .status == "completed"
+                and .conclusion == "success"' >/dev/null
+          }
+          check_run 47291366018 ci.yml
+          check_run 47291370460 mesh-e2e.yml
+          check_run 47291588866 openwrt.yml
+          check_run 47293720092 release.yml
+          tip="$(gh api "${api}/git/ref/heads/${branch}" --jq '.object.sha')"
+          if [[ "${tip}" != "${sha}" ]]; then
+            echo '::error::The maintenance branch no longer points to the frozen candidate.'
+            exit 1
+          fi
+          response="$(gh api --method POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "${api}/actions/workflows/release-tag.yml/dispatches" -f ref=main \
+            -f "inputs[version]=${version}" -f "inputs[expected_sha]=${sha}" -F 'inputs[dry_run]=true')"
+          url="$(jq -r '.html_url // empty' <<< "${response}")"
+          printf 'Read-only Release tag preflight requested for `%s@%s` (%s).\n' "${version}" "${sha}" \
+            "${url:-${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/release-tag.yml}" >> "${GITHUB_STEP_SUMMARY}"
