@@ -1654,6 +1654,7 @@ mod tests {
             .build()
             .unwrap();
         let claims = HostRoutes::reclaiming();
+        let publication = Arc::new(Publication::default());
         let (machine, _) = watch::channel(None);
         let book = NameBook::default();
         let settings = settings("office", "10.157.0.2/24", "legacy");
@@ -1665,6 +1666,7 @@ mod tests {
             "3/office".to_owned(),
             claims.clone(),
             machine.subscribe(),
+            publication.clone(),
             Published {
                 book: book.clone(),
                 place: Place::new(false, 0),
@@ -1778,6 +1780,7 @@ mod tests {
             .build()
             .unwrap();
         let claims = HostRoutes::reclaiming();
+        let publication = Arc::new(Publication::default());
         let (machine, _) = watch::channel(None);
         let net = |text: &str| IpNet::parse(text).unwrap();
         let address = |text: &str| text.parse::<IpAddr>().unwrap();
@@ -1795,6 +1798,7 @@ mod tests {
                 name.to_owned(),
                 claims.clone(),
                 machine.subscribe(),
+                publication.clone(),
                 Published {
                     book: NameBook::default(),
                     place: Place::new(false, 0),
@@ -1863,6 +1867,7 @@ mod tests {
                 "hq".to_owned(),
                 claims.clone(),
                 machine.subscribe(),
+                publication.clone(),
                 Published {
                     book: NameBook::default(),
                     place: Place::new(false, 0),
