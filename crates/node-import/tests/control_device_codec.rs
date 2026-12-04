@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 const FEATURES: &[u8] =
     br#"{"reply_features":["mesh_native_keys"],"runtime_features":["mesh_native_keys"]}"#;
 const NO_NATIVE_KEYS: &[u8] = br#"{"reply_features":[],"runtime_features":[]}"#;
+const REGION_FEATURES: &[u8] = br#"{
+    "reply_features":["mesh_native_keys","mesh_region_probe"],
+    "runtime_features":["mesh_native_keys"]
+}"#;
 
 fn call(op: u32, args: &[u8], body: &[u8]) -> Result<Value, i32> {
     let mut out = MaybeUninit::uninit();
@@ -130,11 +134,94 @@ fn directory_and_empty_inventory_are_valid_but_unnegotiated_data_is_not() {
     assert_eq!(
         call(
             NETWORKCORE_MESH_DEVICE_CONFIG,
-            br#"{"reply_features":["mesh_region_probe"],"runtime_features":["mesh_native_keys"]}"#,
+            REGION_FEATURES,
             br#"{"data":{"networks":[],"region":{"current":"cn","basis":"admin"}}}"#
         ),
         Err(NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)
     );
+}
+
+fn project_both(args: &[u8], config: &Value) -> [Result<Value, i32>; 2] {
+    let enrolled = json!({
+        "data": {"device_id": 77, "device_token": "msd_fixture", "config": config}
+    });
+    let refreshed = json!({"data": config});
+    [
+        call(
+            NETWORKCORE_MESH_DEVICE_ENROLLED,
+            args,
+            &serde_json::to_vec(&enrolled).unwrap(),
+        )
+        .map(|result| result["config"].clone()),
+        call(
+            NETWORKCORE_MESH_DEVICE_CONFIG,
+            args,
+            &serde_json::to_vec(&refreshed).unwrap(),
+        ),
+    ]
+}
+
+#[test]
+fn empty_inventories_require_native_keys_in_both_feature_lists() {
+    let config = json!({"networks": []});
+    for args in [
+        NO_NATIVE_KEYS,
+        &br#"{"reply_features":[],"runtime_features":["mesh_native_keys"]}"#[..],
+        &br#"{"reply_features":["mesh_native_keys"],"runtime_features":[]}"#[..],
+    ] {
+        for result in project_both(args, &config) {
+            assert_eq!(result, Err(NETWORKCORE_IMPORT_ERR_UNSUPPORTED));
+        }
+    }
+}
+
+#[test]
+fn device_config_rejects_a_responder_for_enrollment_and_refresh() {
+    let config = json!({
+        "networks": [],
+        "region": {"current": null, "basis": null, "responder": {"listen": ["0.0.0.0:11013"]}}
+    });
+    for result in project_both(REGION_FEATURES, &config) {
+        assert_eq!(result, Err(NETWORKCORE_IMPORT_ERR_UNRECOGNIZED));
+    }
+}
+
+#[test]
+fn device_config_returns_only_checked_nested_directory_entries() {
+    let key = "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=";
+    let config = |borders| {
+        json!({
+            "networks": [],
+            "region": {
+                "current": null, "basis": null, "responder": null,
+                "directory": {
+                    "version": 1, "preferred": "eu",
+                    "regions": [{"code": "eu", "subnet": "10.130.0.0/16", "borders": borders}]
+                }
+            }
+        })
+    };
+    let allowed = json!({"name": "fra", "probe": "[2001:0db8::7]:11013", "key": key});
+    let duplicate = json!({"name": "fra", "probe": "198.51.100.7:11013", "key": key});
+    let refused = json!({"name": "loopback", "probe": "127.0.0.1:11013", "key": key});
+    for result in project_both(REGION_FEATURES, &config(vec![allowed, duplicate, refused.clone()])) {
+        assert_eq!(
+            result.unwrap()["region"],
+            json!({
+                "current": null, "basis": null,
+                "directory": {
+                    "version": 1, "preferred": "eu",
+                    "regions": [{
+                        "code": "eu", "subnet": "10.130.0.0/16",
+                        "borders": [{"name": "fra", "probe": "[2001:db8::7]:11013", "key": key}]
+                    }]
+                }
+            })
+        );
+    }
+    for result in project_both(REGION_FEATURES, &config(vec![refused])) {
+        assert_eq!(result, Err(NETWORKCORE_IMPORT_ERR_UNRECOGNIZED));
+    }
 }
 
 #[test]

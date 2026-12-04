@@ -150,8 +150,10 @@ Linux 的默认目录与同机 anixcore 的 `/var/lib/anixcore/mesh` 分开，�
 
 Apple 客户端可以通过 `crates/node-import/include/networkcore_import.h` 中的 `networkcore_import_mesh_device_codec` 使用同一实现。
 适配器提供 HTTP 端点和状态分类、接入请求编码、目录检查以及接入和配置应答的分层内核配置投影。设备接到的应答原样交给编解码器；
-`reply_features` 必须与发给 Control 的能力表一致，`runtime_features` 由接收配置的运行时报告。若运行时未报告 `mesh_native_keys`，
-编解码器拒绝配置，包括空清单。接入和配置结果含秘密，宿主不得记录，组网私钥和实例 ID 由接收配置的一方补入后再完整校验。
+`reply_features` 必须与发给 Control 的能力表一致，`runtime_features` 由接收配置的运行时报告。两份能力表都必须含 `mesh_native_keys`，
+空清单也遵守此要求。地区配置拒绝设备探测响应器，去掉无效或重复的目录节点；若有地区不再有可用节点，则拒绝整份配置。
+`request_pending` 由独立设备或管理端在应用时计算，地区配置的 JSON 不含此字段。接入和配置结果含秘密，宿主不得记录，组网私钥和
+实例 ID 由接收配置的一方补入后再完整校验。
 
 编解码器版本独立于节点导入 ABI。它复用节点导入的缓冲区和释放函数，失败只返回错误码与空缓冲区。独立构建 `node-import`
 时启用 `control-device-codec` 可获得符号；默认的无运行时依赖不变。嵌入式引擎的 `mesh` 特性已包含适配器，Apple 现有

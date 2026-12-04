@@ -9,7 +9,7 @@ use outbound_mesh::config::encode_key;
 use outbound_mesh::control_device::{
     self as codec, Config, Endpoint, Reply, ReplySections, Sections,
 };
-use outbound_mesh::region::directory::RegionSection;
+use outbound_mesh::region::directory::Directory;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -167,17 +167,73 @@ fn features(features: &[String]) -> Result<Vec<&str>, i32> {
     Ok(features.iter().map(String::as_str).collect())
 }
 
-fn project(config: Config, sections: Sections) -> Result<Value, i32> {
-    if let Some(region) = &config.region {
-        let tags: Vec<_> = config
-            .networks
+fn directory_regions(directory: &Directory) -> Vec<Value> {
+    directory
+        .regions
+        .iter()
+        .map(|region| {
+            let borders: Vec<_> = region
+                .borders
+                .iter()
+                .map(|border| {
+                    json!({
+                        "name": border.name,
+                        "probe": border.probe.to_string(),
+                        "key": encode_key(&border.key)
+                    })
+                })
+                .collect();
+            json!({
+                "code": region.code, "subnet": region.subnet.to_string(), "borders": borders
+            })
+        })
+        .collect()
+}
+
+fn project_region(config: &Config) -> Result<Value, i32> {
+    let Some(region) = &config.region else {
+        return Ok(Value::Null);
+    };
+    let tags: Vec<_> = config
+        .networks
+        .iter()
+        .map(|network| format!("{}{}", codec::TAG_PREFIX, network.id))
+        .collect();
+    let tags: Vec<_> = tags.iter().map(String::as_str).collect();
+    let Some(region) = codec::device_region_section(region, &tags)
+        .map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)?
+    else {
+        return Ok(Value::Null);
+    };
+    let directory = if let Some(directory) = region.directory {
+        // The standing directory operation can show a region with no usable
+        // borders, but an actionable region config must pass the kernel's
+        // directory parser again. The wire requires at least one border.
+        if directory
+            .regions
             .iter()
-            .map(|network| format!("{}{}", codec::TAG_PREFIX, network.id))
-            .collect();
-        let tags: Vec<_> = tags.iter().map(String::as_str).collect();
-        RegionSection::from_value(region, &tags)
-            .map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)?;
-    }
+            .any(|region| region.borders.is_empty())
+        {
+            return Err(NETWORKCORE_IMPORT_ERR_UNRECOGNIZED);
+        }
+        let mut wire = json!({"version": 1, "regions": directory_regions(&directory)});
+        if let Some(preferred) = directory.preferred {
+            wire["preferred"] = json!(preferred);
+        }
+        wire
+    } else {
+        Value::Null
+    };
+    // request_pending is derived by the daemon/management apply path and
+    // is not a field in the kernel's wire region object.
+    Ok(json!({
+        "current": region.current, "basis": region.basis.map(|basis| basis.as_str()),
+        "directory": directory
+    }))
+}
+
+fn project(config: Config, sections: Sections) -> Result<Value, i32> {
+    let region = project_region(&config)?;
     let networks = config
         .networks
         .into_iter()
@@ -187,7 +243,7 @@ fn project(config: Config, sections: Sections) -> Result<Value, i32> {
             Ok(json!({ "id": network.id, "config": config }))
         })
         .collect::<Result<Vec<_>, i32>>()?;
-    Ok(json!({ "networks": networks, "region": config.region }))
+    Ok(json!({ "networks": networks, "region": region }))
 }
 
 fn dispatch(operation: u32, args: &[u8], body: &[u8]) -> Result<Value, i32> {
@@ -228,28 +284,21 @@ fn dispatch(operation: u32, args: &[u8], body: &[u8]) -> Result<Value, i32> {
         NETWORKCORE_MESH_DEVICE_DIRECTORY if args.is_empty() => {
             let directory =
                 codec::parse_directory(body).map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)?;
-            let regions: Vec<_> = directory.regions.into_iter().map(|region| {
-                let borders: Vec<_> = region.borders.into_iter().map(|border| {
-                    json!({
-                        "name": border.name, "probe": border.probe.to_string(),
-                        "key": encode_key(&border.key)
-                    })
-                }).collect();
-                json!({ "code": region.code, "subnet": region.subnet.to_string(), "borders": borders })
-            }).collect();
             Ok(json!({
-                "preferred": directory.preferred, "regions": regions, "rejected": directory.rejected
+                "preferred": directory.preferred, "regions": directory_regions(&directory),
+                "rejected": directory.rejected
             }))
         }
         NETWORKCORE_MESH_DEVICE_ENROLLED | NETWORKCORE_MESH_DEVICE_CONFIG => {
             let args: ConfigurationArgs = arguments(args)?;
-            let reply = ReplySections::from_features(&features(&args.reply_features)?);
+            let reply = features(&args.reply_features)?;
             let runtime = features(&args.runtime_features)?;
-            if !runtime.contains(&"mesh_native_keys") {
-                // A server can answer an empty inventory when this feature is absent.
-                // Do not expose that reply as authority to withdraw an existing one.
+            if !reply.contains(&"mesh_native_keys") || !runtime.contains(&"mesh_native_keys") {
+                // Without a negotiated feature and runtime support, an empty
+                // inventory is not authority to withdraw an existing one.
                 return Err(NETWORKCORE_IMPORT_ERR_UNSUPPORTED);
             }
+            let reply = ReplySections::from_features(&reply);
             let sections = Sections::from_features(&runtime);
             if operation == NETWORKCORE_MESH_DEVICE_ENROLLED {
                 let enrolled = codec::parse_enrolled(body, reply)

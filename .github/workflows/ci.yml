@@ -1517,6 +1517,12 @@ jobs:
           test -s target/aarch64-apple-ios/release/libnode_import.a
           test -f crates/engine-embedded/include/networkcore_ios_runtime.h
           test -f crates/node-import/include/networkcore_import.h
+          for archive in libengine_embedded.a libnode_import.a; do
+            symbols="${RUNNER_TEMP}/${archive}.symbols.txt"
+            xcrun nm -gjU "target/aarch64-apple-ios/release/${archive}" > "${symbols}"
+            grep -Fxq '_networkcore_import_mesh_device_codec_version' "${symbols}"
+            grep -Fxq '_networkcore_import_mesh_device_codec' "${symbols}"
+          done
 
   ci-summary:
     name: CI summary

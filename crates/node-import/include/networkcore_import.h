@@ -71,9 +71,12 @@ int32_t networkcore_import_set_anx_license(const uint8_t *license, size_t licens
  * [{"name","probe","key"}]}], "rejected"}. Only checked directory entries included. */
 #define NETWORKCORE_MESH_DEVICE_DIRECTORY 3u
 /* Both configuration decoders take {"reply_features":[...],"runtime_features":[...]}.
+ * Both lists must include "mesh_native_keys", even for an empty inventory.
  * Output CONFIG: {"networks":[{"id","config"}], "region"}; ENROLLED:
  * {"device_id","device_token","config": <CONFIG result>}.
  * Projected network configs are layered Core configs without local private keys.
+ * Region configuration has only checked directory entries and no responder.
+ * request_pending is apply-time state, outside the region wire object.
  * The receiving runtime must validate the complete config with its local keys.
  */
 #define NETWORKCORE_MESH_DEVICE_ENROLLED 4u

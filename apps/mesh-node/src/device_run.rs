@@ -21,8 +21,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use outbound_mesh::control_device::refusal_code;
 use outbound_mesh::control_device::{
-    parse_directory, request_id, Endpoint, Reply, ADDRESS_REASSIGNMENT, CONFIG, DIRECTORY, ENROLL,
-    REGION_CHANGE, REGION_WITHDRAW, REPORT, SUBNET_REQUEST,
+    device_region_section, parse_directory, request_id, Endpoint, Reply, ADDRESS_REASSIGNMENT,
+    CONFIG, DIRECTORY, ENROLL, REGION_CHANGE, REGION_WITHDRAW, REPORT, SUBNET_REQUEST,
 };
 use outbound_mesh::region::directory::{Directory, RegionSection};
 use outbound_mesh::status::{
@@ -404,24 +404,6 @@ pub fn managed_networks(body: &Value) -> Result<Vec<ManagedNetwork>, String> {
         out.push(ManagedNetwork { tag, settings });
     }
     Ok(out)
-}
-
-/// The kernel's check of a `region` object, plus the device's own rule: a
-/// device never runs a probe responder (D.9.3 gives it to border nodes
-/// only), so a `responder` refuses the whole object.
-pub fn device_region_section(
-    value: &Value,
-    tags: &[&str],
-) -> Result<Option<RegionSection>, Rejection> {
-    let section = RegionSection::from_value(value, tags)
-        .map_err(|invalid| Rejection::new(invalid.field, invalid.rule))?;
-    if section.as_ref().is_some_and(|s| s.responder.is_some()) {
-        return Err(Rejection::new(
-            "region.responder",
-            "not accepted on a device",
-        ));
-    }
-    Ok(section)
 }
 
 /// The `region` of `config` after the kernel's and the device's checks, or
