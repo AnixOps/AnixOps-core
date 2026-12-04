@@ -216,7 +216,13 @@ async fn legacy_forwarding_requires_capability_and_replaces_with_the_networks() 
     assert_eq!(status, 401);
     assert!(enabled.forwarding_pairs.lock().unwrap().is_empty());
     let ids = &plan["legacy_forwarding"]["pairs"][0]["bridge_id"];
-    let id = ids.as_str().unwrap().parse::<u64>().unwrap();
+    let id = ids
+        .as_str()
+        .unwrap()
+        .strip_prefix("bridge-")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
     let (status, response, _) = call(api, "PUT", "/v1/mesh", Some(plan)).await;
     assert_eq!(status, 200, "{response}");
     let (status, response, _) = call(api, "PUT", "/v1/mesh", Some(json!({"networks": []}))).await;
