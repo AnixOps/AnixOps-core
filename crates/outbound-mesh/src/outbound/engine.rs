@@ -458,7 +458,10 @@ mod tests {
             "peers": [{"server": "127.0.0.1", "port": 1}],
         }))
         .unwrap();
-        engine.registry().commit(vec![config.validate().unwrap()]);
+        engine
+            .registry()
+            .commit(vec![config.validate().unwrap()])
+            .unwrap();
         assert!(engine.read_local_networks_with(read.clone(), timing));
         wait_for(|| calls.load(Ordering::SeqCst) == 1);
         // The reader is told the virtual addresses, so that it leaves out

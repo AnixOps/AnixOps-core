@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 
 use crate::config::OutboundConfig;
 use crate::connections::MeshDns;
-use crate::routing::RoutedOutbound;
+use crate::routing::{MeshRoute, RoutedOutbound};
 use crate::{RuntimeError, RuntimeErrorCode};
 
 /// The mesh engine of this process.
@@ -91,7 +91,7 @@ impl MeshBinding {
     /// list, and saved networks that carry another device ID than its
     /// own (saved networks without an ID keep running). Today only the
     /// iOS bridge creates runtimes, one per profile.
-    pub(crate) fn commit(&self) {
+    pub(crate) fn commit(&self) -> Result<(), RuntimeError> {
         // The tunnel runs (again): a runtime started after a stop may hold
         // the engine once more.
         self.stopped.store(false, Ordering::SeqCst);
@@ -101,24 +101,31 @@ impl MeshBinding {
         // stop.
         if networks.is_empty() {
             if let Some(engine) = SLOT.current() {
-                engine.registry().commit(Vec::new());
+                engine
+                    .registry()
+                    .commit(Vec::new())
+                    .map_err(profile_conflict)?;
             }
-            return;
+            return Ok(());
         }
-        let mut hold = lock(&self.hold);
-        if hold.is_none() {
+        let mut hold_guard = lock(&self.hold);
+        if hold_guard.is_none() {
             // Without a thread for the engine the mesh outbounds report
             // that it is not running; the tunnel runs regardless.
-            *hold = SLOT.acquire().ok();
+            *hold_guard = SLOT.acquire().ok();
         }
-        if let Some(hold) = &*hold {
+        if let Some(hold) = &*hold_guard {
             let engine = hold.engine();
-            engine.registry().commit(networks);
+            if let Err(error) = engine.registry().commit(networks) {
+                hold_guard.take();
+                return Err(profile_conflict(error));
+            }
             // The tunnel started: this machine's networks are read again.
             if !engine.read_local_networks(Arc::new(local_networks)) {
                 engine.reread_local_networks();
             }
         }
+        Ok(())
     }
 
     /// Lets go of the engine when the tunnel stops: it stops after the
@@ -130,21 +137,21 @@ impl MeshBinding {
 
     /// Sends the flows to every address a joined mesh network routes
     /// (its `tunnel.routes`) to that network's node of `outbounds`, ahead
-    /// of the rules and of every mode. A network the profile has no node
-    /// for is left to the rules.
+    /// of the rules and of every mode. Managed networks resolve directly
+    /// from the registry. Other networks require a node in the profile.
     pub(crate) fn route(
         &self,
         routed: &RoutedOutbound,
         outbounds: &BTreeMap<String, OutboundConfig>,
     ) {
         let tags = mesh_tags(outbounds);
-        if tags.is_empty() {
-            return;
-        }
-        routed.set_mesh_routes(Arc::new(move |address: IpAddr| {
+        routed.set_resolved_mesh_routes(Arc::new(move |address: IpAddr| {
             let engine = SLOT.current()?;
-            let network = engine.registry().network_for(address)?;
-            tags.get(&network).cloned()
+            let (network, managed) = engine.registry().route_for(address)?;
+            match managed {
+                Some(node) => Some(MeshRoute::Managed(network, Arc::new(node))),
+                None => tags.get(&network).cloned().map(MeshRoute::Profile),
+            }
         }));
     }
 
@@ -184,7 +191,11 @@ impl MeshBinding {
     /// `{"cmd": "mesh_engine_stop"}`: the user closed the VPN; lets go of
     /// the engine and stops it at once unless another runtime holds it
     /// (`stopped` says whether it stopped).
-    pub(crate) fn control(&self, request: &[u8]) -> Option<Result<Vec<u8>, RuntimeError>> {
+    pub(crate) fn control(
+        &self,
+        request: &[u8],
+        managed_routing: bool,
+    ) -> Option<Result<Vec<u8>, RuntimeError>> {
         // The client reports a network change: the interface networks are
         // read again, and the request goes on to the engine's own handler.
         // Cheap test before parsing: both commands end in `_network`; a
@@ -210,6 +221,17 @@ impl MeshBinding {
             }
             let stopped = SLOT.current().is_none();
             return Some(encode(&json!({"ok": true, "stopped": stopped})));
+        }
+        if !managed_routing
+            && matches!(
+                name.as_str(),
+                "mesh_managed_generation" | "mesh_apply_managed_generation"
+            )
+        {
+            return Some(encode(&json!({
+                "ok": false,
+                "error": {"code": "unsupported", "detail": "managed generation requires a running routed mesh tunnel"}
+            })));
         }
         let request = control::parse(request)?;
         // The engine is looked up once the arguments are checked: a
@@ -261,6 +283,10 @@ impl MeshBinding {
         engine.read_local_networks(Arc::new(local_networks));
         Some(engine)
     }
+}
+
+fn profile_conflict(error: outbound_mesh::outbound::registry::RegistryError) -> RuntimeError {
+    RuntimeError::new(RuntimeErrorCode::InvalidArgument, error.answer().1)
 }
 
 /// The node id of each mesh network in `outbounds`, by `network.name`;
@@ -460,7 +486,9 @@ mod tests {
         let length = crate::control::MAX_RELOAD_REQUEST_LEN + 1;
         let request = format!("{head}{}\"}}", "x".repeat(length - head.len() - 2));
         assert_eq!(request.len(), length);
-        assert!(MeshBinding::default().control(request.as_bytes()).is_none());
+        assert!(MeshBinding::default()
+            .control(request.as_bytes(), false)
+            .is_none());
     }
 
     #[test]
@@ -587,7 +615,7 @@ mod tests {
             .unwrap();
         // Built, not adopted.
         assert!(SLOT.current().is_none());
-        first.commit();
+        first.commit().unwrap();
         let engine = SLOT.current().expect("the engine runs");
         // A network change asks the engine for a read of this machine's
         // networks and goes on to the engine's own handler.
@@ -598,7 +626,7 @@ mod tests {
         let before = engine.local_reads();
         assert!(before > 0, "the tunnel's start reads them");
         assert!(first
-            .control(br#"{"cmd":"set_network","type":"wifi"}"#)
+            .control(br#"{"cmd":"set_network","type":"wifi"}"#, false)
             .is_none());
         while engine.local_reads() == before && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -637,6 +665,66 @@ mod tests {
             .clone()
             .expect("the network runs");
 
+        // Managed networks route even with no matching profile outbound.
+        let managed = |request: Value, supported| -> Value {
+            let result = first
+                .control(request.to_string().as_bytes(), supported)
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice(&result).unwrap()
+        };
+        let read_generation = json!({"cmd":"mesh_managed_generation"});
+        assert_eq!(
+            managed(read_generation.clone(), false)["error"]["code"],
+            "unsupported"
+        );
+        let generation = managed(read_generation, true);
+        let apply = |request_id: &str, networks: Value, retire| {
+            managed(
+                json!({
+                    "cmd": "mesh_apply_managed_generation",
+                    "epoch": generation["epoch"],
+                    "owner": "device-session",
+                    "expected_revision": if retire { 1 } else { 0 },
+                    "request_id": request_id,
+                    "networks": networks,
+                    "retire": retire,
+                }),
+                true,
+            )
+        };
+        let network = json!({
+            "id": "managed-net-1",
+            "config": {
+                "config_version": 1,
+                "network": {
+                    "name": "managed-office",
+                    "secret": "s3cr3t",
+                    "native_keys": [],
+                },
+                "node": {
+                    "address": "10.173.0.2/24",
+                    "role": "access",
+                    "private_key": outbound_mesh::config::encode_key(&[9; 32]),
+                    "instance_id": "device-1",
+                },
+                "peers": [{"server": "127.0.0.1", "port": 1}],
+            },
+        });
+        assert_eq!(
+            apply("add", json!([network]), false),
+            json!({"ok": true, "revision": 1})
+        );
+        let inside_managed = TargetAddr::Ip("10.173.0.9:443".parse().unwrap());
+        let (flow, outbound) = routed.mesh_flow(&inside_managed).unwrap();
+        assert_eq!(flow.outbound, "managed-office");
+        assert_eq!(outbound.protocol(), TYPE_NAME);
+        assert_eq!(
+            apply("retire", json!([]), true),
+            json!({"ok": true, "revision": 2})
+        );
+        assert!(routed.mesh_flow(&inside_managed).is_none());
+
         // The next profile keeps the network as it is, whichever runtime
         // stops first.
         let second = MeshBinding::default();
@@ -649,7 +737,7 @@ mod tests {
             )
             .unwrap();
         first.release();
-        second.commit();
+        second.commit().unwrap();
         // A stopped runtime does not hold the engine again.
         let refused: Value = serde_json::from_slice(
             &first
@@ -657,6 +745,7 @@ mod tests {
                     json!({"cmd": "mesh_join", "network": "embedded-office"})
                         .to_string()
                         .as_bytes(),
+                    false,
                 )
                 .expect("a mesh command")
                 .unwrap(),
@@ -664,7 +753,7 @@ mod tests {
         .unwrap();
         assert_eq!(refused["error"]["code"], "engine_unavailable");
         assert!(lock(&first.hold).is_none());
-        assert!(first.control(br#"["mesh_engine_stop"]"#).is_none());
+        assert!(first.control(br#"["mesh_engine_stop"]"#, false).is_none());
         assert!(!instance.is_retired());
         assert!(Arc::ptr_eq(
             &instance,
@@ -672,12 +761,12 @@ mod tests {
         ));
 
         // A request for another command is not the mesh's.
-        assert!(second.control(br#"{"cmd":"traffic"}"#).is_none());
+        assert!(second.control(br#"{"cmd":"traffic"}"#, false).is_none());
 
         // The mesh commands reach the engine through any runtime.
         let ask = |binding: &MeshBinding, request: Value| -> Value {
             let answer = binding
-                .control(request.to_string().as_bytes())
+                .control(request.to_string().as_bytes(), false)
                 .expect("a mesh command")
                 .unwrap();
             serde_json::from_slice(&answer).unwrap()
@@ -691,7 +780,7 @@ mod tests {
         assert_eq!(left, json!({"ok": true}));
         assert!(instance.is_retired());
         // A later profile does not join it again.
-        second.commit();
+        second.commit().unwrap();
         let status = ask(&second, json!({"cmd": "mesh_status"}));
         assert_eq!(status["network"]["state"], "not_joined");
         let joined = ask(
@@ -731,7 +820,9 @@ mod tests {
             .is_err());
         lock(&third.built).clear();
         // The user closes the VPN: the engine stops at once.
-        let answer = second.control(br#"{"cmd":"mesh_engine_stop"}"#).unwrap();
+        let answer = second
+            .control(br#"{"cmd":"mesh_engine_stop"}"#, false)
+            .unwrap();
         let answer: Value = serde_json::from_slice(&answer.unwrap()).unwrap();
         assert_eq!(answer, json!({"ok": true, "stopped": true}));
         assert!(engine.is_stopped());
@@ -781,13 +872,13 @@ mod tests {
                 )
                 .unwrap();
         }
-        fourth.commit();
+        fourth.commit().unwrap();
         let engine = SLOT.current().expect("the engine runs");
         let instance = engine.registry().networks()[0]
             .instance
             .clone()
             .expect("the network runs");
-        fifth.commit();
+        fifth.commit().unwrap();
         fourth.release();
         assert!(!instance.is_retired());
         assert!(Arc::ptr_eq(
@@ -798,7 +889,7 @@ mod tests {
         // A profile without mesh outbounds stops the networks it does not
         // list, without holding the engine.
         let proxy_only = MeshBinding::default();
-        proxy_only.commit();
+        proxy_only.commit().unwrap();
         assert!(instance.is_retired());
         assert!(engine.registry().networks().is_empty());
         assert!(lock(&proxy_only.hold).is_none());
@@ -806,7 +897,7 @@ mod tests {
 
         // A runtime whose tunnel starts again after a stop holds the
         // engine again, and its commands may start networks.
-        fourth.commit();
+        fourth.commit().unwrap();
         assert!(lock(&fourth.hold).is_some());
         let left = ask(
             &fourth,

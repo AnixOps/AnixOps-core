@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
-use ring::rand::SystemRandom;
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
@@ -23,7 +23,7 @@ use super::name_book::{NameBook, Place};
 use super::same_but_labels;
 use super::stack::{Failure, Instance};
 use crate::claims::HostRoutes;
-use crate::config::NetworkKind;
+use crate::config::{valid_instance_id, NetworkKind, Role};
 use crate::dns::message::Transport;
 use crate::dns::DnsSettings;
 use crate::secure::noise::KeyPair;
@@ -44,6 +44,8 @@ struct Network {
     joined: bool,
     /// Kept by `mesh_save_network` although no profile lists it.
     saved: bool,
+    /// Stable control-plane ID when this row belongs to the managed owner.
+    managed_id: Option<String>,
     /// Subnets the user routes through the mesh although they overlap a
     /// network of this machine (`mesh_set_subnet_route`).
     route_overrides: Vec<IpNet>,
@@ -102,6 +104,7 @@ impl Network {
 #[derive(Default)]
 struct Inner {
     networks: BTreeMap<String, Network>,
+    managed: ManagedState,
     /// Static keys made for networks configured without
     /// `node.private_key` (`legacy` only), one per network for as long as
     /// the registry knows the network: a restart of the network keeps its
@@ -171,6 +174,10 @@ pub enum RegistryError {
     InstanceIdMismatch,
     /// `mesh_set_subnet_route` beyond [`MAX_ROUTE_OVERRIDES`].
     TooManyOverrides,
+    ManagedOwnerConflict,
+    ManagedRevisionConflict,
+    InvalidManagedInventory,
+    NativeKeysRequired,
 }
 
 /// Most `mesh_set_subnet_route` overrides kept for one network.
@@ -191,6 +198,22 @@ impl RegistryError {
                 "invalid_argument",
                 "node.instance_id differs from that of another mesh network",
             ),
+            Self::ManagedOwnerConflict => (
+                "managed_owner_conflict",
+                "a mesh owner or network conflicts with the managed inventory",
+            ),
+            Self::ManagedRevisionConflict => (
+                "managed_revision_conflict",
+                "the managed inventory epoch, revision or request does not match",
+            ),
+            Self::InvalidManagedInventory => (
+                "invalid_argument",
+                "invalid managed access network inventory",
+            ),
+            Self::NativeKeysRequired => (
+                "invalid_argument",
+                "managed inventory requires network.native_keys",
+            ),
             Self::TooManyOverrides => (
                 "invalid_argument",
                 "the network already has 256 subnet route overrides",
@@ -199,9 +222,116 @@ impl RegistryError {
     }
 }
 
+/// Commit takes this gate first, then the registry and leaf locks.
+/// Followers hold a shared guard through a publish round, acquiring it
+/// before borrowing watches, and release it before waiting on watches.
+#[derive(Default)]
+pub(super) struct Publication(RwLock<()>);
+
+impl Publication {
+    pub(super) fn read(&self) -> RwLockReadGuard<'_, ()> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, ()> {
+        self.0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[derive(Default)]
+struct ManagedState {
+    epoch: Option<String>,
+    owner: Option<String>,
+    revision: u64,
+    receipt: Option<Receipt>,
+}
+
+struct Receipt {
+    epoch: String,
+    owner: String,
+    request_id: String,
+    expected_revision: u64,
+    retire: bool,
+}
+
+pub(super) const MAX_MANAGED_NETWORKS: usize = 256;
+
+pub(super) struct ManagedApply {
+    pub epoch: String,
+    pub owner: String,
+    pub request_id: String,
+    pub expected_revision: u64,
+    pub retire: bool,
+    pub networks: Vec<(String, MeshSettings)>,
+}
+
+impl ManagedApply {
+    pub(super) fn validate(&self) -> Result<(), RegistryError> {
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        if !valid_instance_id(&self.owner)
+            || !valid_instance_id(&self.request_id)
+            || self.epoch.len() != 32
+            || !self.epoch.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || self.networks.len() > MAX_MANAGED_NETWORKS
+            || (self.retire && !self.networks.is_empty())
+        {
+            return Err(RegistryError::InvalidManagedInventory);
+        }
+        for (id, settings) in &self.networks {
+            if !valid_instance_id(id)
+                || !ids.insert(id)
+                || !names.insert(&settings.network_name)
+                || settings.kind != NetworkKind::Managed
+                || settings.role != Role::Access
+            {
+                return Err(RegistryError::InvalidManagedInventory);
+            }
+            if !settings
+                .instance_id
+                .as_deref()
+                .is_some_and(valid_instance_id)
+            {
+                return Err(RegistryError::InstanceIdMismatch);
+            }
+            if settings.private_key.is_none() {
+                return Err(RegistryError::PrivateKeyRequired);
+            }
+            // A supplied list may omit the local key during enrollment.
+            // The ordinary driver reports NativeKeysPending in that case.
+            if settings.native_keys.is_none() {
+                return Err(RegistryError::NativeKeysRequired);
+            }
+        }
+        if let Some((_, first)) = self.networks.first() {
+            if self
+                .networks
+                .iter()
+                .any(|(_, settings)| settings.instance_id != first.instance_id)
+            {
+                return Err(RegistryError::InstanceIdMismatch);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn managed_epoch() -> Result<String, RegistryError> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| RegistryError::Closed)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 pub struct Registry {
     runtime: Handle,
     inner: Mutex<Inner>,
+    publication: Arc<Publication>,
     /// What each running network routes, shared by all (spec §15.4, 同一
     /// 进程中的多个网络): flows are routed by it ([`Self::network_for`]).
     claims: HostRoutes,
@@ -217,13 +347,15 @@ pub struct Registry {
 impl Registry {
     /// An empty registry whose networks run on `runtime`.
     pub fn new(runtime: Handle) -> Self {
+        let publication = Arc::new(Publication::default());
         Self {
             runtime,
+            publication: publication.clone(),
             inner: Mutex::new(Inner::default()),
             claims: HostRoutes::reclaiming(),
             machine: watch::channel(None).0,
             owners: AtomicU64::new(0),
-            names: NameBook::for_registry(),
+            names: NameBook::for_registry(publication),
         }
     }
 
@@ -237,12 +369,23 @@ impl Registry {
     /// whose settings did not change keeps running with its sessions; a
     /// changed one is replaced; one the profile no longer lists stops,
     /// unless `mesh_save_network` kept it. A network the user left stays
-    /// left. Never fails: a network that cannot start records why, and the
-    /// profile stays adopted.
-    pub fn commit(&self, profile: Vec<MeshSettings>) {
+    /// left. Rejects a profile that collides with managed ownership.
+    /// Ordinary startup failures are reported on the affected network.
+    pub fn commit(&self, profile: Vec<MeshSettings>) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
         let mut inner = self.lock();
         if inner.closed {
-            return;
+            return Err(RegistryError::Closed);
+        }
+        if profile.iter().any(|settings| {
+            is_managed(&inner, &settings.network_name)
+                || inner.networks.values().any(|network| {
+                    network.managed_id.is_some()
+                        && (different_instance_id(settings, network)
+                            || overlapping_virtual(settings, network))
+                })
+        }) {
+            return Err(RegistryError::ManagedOwnerConflict);
         }
         let mut listed: Vec<String> = Vec::new();
         let profile_id = profile
@@ -255,7 +398,7 @@ impl Registry {
                 continue;
             }
             listed.push(settings.network_name.clone());
-            self.put(&mut inner, settings, false);
+            self.put(&mut inner, settings, false, None);
         }
         // The profile names this device's instance ID: a saved network the
         // profile does not list and that carries another one (saved before
@@ -267,7 +410,11 @@ impl Registry {
         if let Some(id) = profile_id {
             let Inner { networks, keys, .. } = &mut *inner;
             for (name, network) in networks.iter_mut() {
-                if !network.saved || listed.contains(name) || !network.joined {
+                if network.managed_id.is_some()
+                    || !network.saved
+                    || listed.contains(name)
+                    || !network.joined
+                {
                     continue;
                 }
                 // A network without an ID runs under none of the device's:
@@ -286,7 +433,9 @@ impl Registry {
         let gone: Vec<String> = inner
             .networks
             .iter()
-            .filter(|(name, network)| !network.saved && !listed.contains(name))
+            .filter(|(name, network)| {
+                network.managed_id.is_none() && !network.saved && !listed.contains(name)
+            })
             .map(|(name, _)| name.clone())
             .collect();
         for name in gone {
@@ -296,23 +445,159 @@ impl Registry {
                 network.stop(&self.claims, &self.names);
             }
         }
+        Ok(())
     }
 
     /// `mesh_save_network`: adopts `settings` as a profile would, and keeps
     /// the network although later profiles do not list it.
     pub fn save(&self, settings: MeshSettings) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
         let mut inner = self.lock();
         if inner.closed {
             return Err(RegistryError::Closed);
         }
+        if is_managed(&inner, &settings.network_name) {
+            return Err(RegistryError::ManagedOwnerConflict);
+        }
         if settings.kind == NetworkKind::Managed && settings.private_key.is_none() {
             return Err(RegistryError::PrivateKeyRequired);
+        }
+        if overlapping_managed(&inner, &settings) {
+            return Err(RegistryError::ManagedOwnerConflict);
         }
         if conflicting_instance_id(&inner, &settings) {
             return Err(RegistryError::InstanceIdMismatch);
         }
-        self.put(&mut inner, settings, true);
+        self.put(&mut inner, settings, true, None);
         Ok(())
+    }
+
+    /// Opens or reads the managed publisher's epoch, even before enrollment.
+    pub(super) fn managed_generation(&self) -> Result<(String, u64), RegistryError> {
+        let mut inner = self.lock();
+        if inner.closed {
+            return Err(RegistryError::Closed);
+        }
+        if inner.managed.epoch.is_none() {
+            inner.managed.epoch = Some(managed_epoch()?);
+        }
+        Ok((inner.managed.epoch.clone().unwrap(), inner.managed.revision))
+    }
+
+    /// Replaces exactly the managed owner's inventory, after validating the
+    /// entire request and all conflicts with the current registry.
+    pub(super) fn apply_managed(&self, apply: ManagedApply) -> Result<u64, RegistryError> {
+        apply.validate()?;
+        let _write = self.publication.write();
+        let mut inner = self.lock();
+        if inner.closed {
+            return Err(RegistryError::Closed);
+        }
+        let managed = &inner.managed;
+        if let Some(last) = &managed.receipt {
+            if last.epoch == apply.epoch
+                && last.owner == apply.owner
+                && last.request_id == apply.request_id
+            {
+                let same = last.expected_revision == apply.expected_revision
+                    && last.retire == apply.retire
+                    && inner
+                        .networks
+                        .values()
+                        .filter(|row| row.managed_id.is_some())
+                        .count()
+                        == apply.networks.len()
+                    && apply.networks.iter().all(|(id, settings)| {
+                        inner
+                            .networks
+                            .get(&settings.network_name)
+                            .is_some_and(|row| {
+                                row.managed_id.as_ref() == Some(id) && row.settings == *settings
+                            })
+                    });
+                return same
+                    .then_some(managed.revision)
+                    .ok_or(RegistryError::ManagedRevisionConflict);
+            }
+        }
+        if managed.epoch.as_ref() != Some(&apply.epoch)
+            || managed.revision != apply.expected_revision
+        {
+            return Err(RegistryError::ManagedRevisionConflict);
+        }
+        if managed
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner != &apply.owner)
+        {
+            return Err(RegistryError::ManagedOwnerConflict);
+        }
+        let revision = managed
+            .revision
+            .checked_add(1)
+            .ok_or(RegistryError::ManagedRevisionConflict)?;
+        for (id, settings) in &apply.networks {
+            if inner
+                .networks
+                .get(&settings.network_name)
+                .is_some_and(|row| row.managed_id.as_ref() != Some(id))
+            {
+                return Err(RegistryError::ManagedOwnerConflict);
+            }
+            if inner
+                .networks
+                .values()
+                .any(|row| row.managed_id.is_none() && overlapping_virtual(settings, row))
+            {
+                return Err(RegistryError::ManagedOwnerConflict);
+            }
+        }
+        if let Some((_, first)) = apply.networks.first() {
+            if inner
+                .networks
+                .values()
+                .any(|row| row.managed_id.is_none() && different_instance_id(first, row))
+            {
+                return Err(RegistryError::InstanceIdMismatch);
+            }
+        }
+        let next_epoch = if apply.retire {
+            Some(managed_epoch()?)
+        } else {
+            None
+        };
+        let wanted: HashSet<_> = apply
+            .networks
+            .iter()
+            .map(|(_, settings)| &settings.network_name)
+            .collect();
+        let omitted: Vec<_> = inner
+            .networks
+            .iter()
+            .filter_map(|(name, row)| {
+                (row.managed_id.is_some() && !wanted.contains(name)).then(|| name.clone())
+            })
+            .collect();
+        for (id, settings) in apply.networks {
+            self.put(&mut inner, settings, false, Some(id));
+        }
+        for name in omitted {
+            remove(&mut inner, &self.claims, &self.names, &name);
+        }
+        let managed = &mut inner.managed;
+        managed.revision = revision;
+        managed.owner = (!apply.retire).then(|| apply.owner.clone());
+        if let Some(epoch) = next_epoch {
+            managed.epoch = Some(epoch);
+        }
+        managed.receipt = Some(Receipt {
+            epoch: apply.epoch,
+            owner: apply.owner,
+            request_id: apply.request_id,
+            expected_revision: apply.expected_revision,
+            retire: apply.retire,
+        });
+        Ok(revision)
     }
 
     /// The `routesVersion` of `routes` and the split DNS `domains`
@@ -333,15 +618,22 @@ impl Registry {
     /// `mesh_join`: starts a network the user left, or one that could not
     /// start before.
     pub fn join(&self, name: &str) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
         let mut inner = self.lock();
         if inner.closed {
             return Err(RegistryError::Closed);
+        }
+        if is_managed(&inner, name) {
+            return Err(RegistryError::ManagedOwnerConflict);
         }
         let settings = &inner
             .networks
             .get(name)
             .ok_or(RegistryError::NotFound)?
             .settings;
+        if overlapping_managed(&inner, settings) {
+            return Err(RegistryError::ManagedOwnerConflict);
+        }
         if conflicting_instance_id(&inner, settings) {
             return Err(RegistryError::InstanceIdMismatch);
         }
@@ -364,9 +656,13 @@ impl Registry {
     /// `mesh_leave`: stops the network and keeps it stopped until
     /// `mesh_join`, however often a profile lists it again.
     pub fn leave(&self, name: &str) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
         let mut inner = self.lock();
         if inner.closed {
             return Err(RegistryError::Closed);
+        }
+        if is_managed(&inner, name) {
+            return Err(RegistryError::ManagedOwnerConflict);
         }
         let network = inner
             .networks
@@ -381,9 +677,13 @@ impl Registry {
     /// `mesh_remove_network`: stops the network and forgets it, its key
     /// included.
     pub fn remove(&self, name: &str) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
         let mut inner = self.lock();
         if inner.closed {
             return Err(RegistryError::Closed);
+        }
+        if is_managed(&inner, name) {
+            return Err(RegistryError::ManagedOwnerConflict);
         }
         if !inner.networks.contains_key(name) {
             return Err(RegistryError::NotFound);
@@ -403,9 +703,13 @@ impl Registry {
         cidr: IpNet,
         mesh: bool,
     ) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
         let mut inner = self.lock();
         if inner.closed {
             return Err(RegistryError::Closed);
+        }
+        if is_managed(&inner, name) {
+            return Err(RegistryError::ManagedOwnerConflict);
         }
         let network = inner
             .networks
@@ -431,16 +735,24 @@ impl Registry {
     /// networks, and applies to networks added later). A running network
     /// takes it without a restart.
     pub fn set_dns(&self, name: Option<&str>, dns: DnsOverride) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
         let mut inner = self.lock();
         if inner.closed {
             return Err(RegistryError::Closed);
         }
         let networks: Vec<&mut Network> = match name {
+            Some(name) if is_managed(&inner, name) => {
+                return Err(RegistryError::ManagedOwnerConflict)
+            }
             Some(name) => vec![inner
                 .networks
                 .get_mut(name)
                 .ok_or(RegistryError::NotFound)?],
-            None => inner.networks.values_mut().collect(),
+            None => inner
+                .networks
+                .values_mut()
+                .filter(|row| row.managed_id.is_none())
+                .collect(),
         };
         for network in networks {
             network.dns_override = Some(dns.clone());
@@ -466,17 +778,47 @@ impl Registry {
     /// driver does not run thus still goes to that network, and fails
     /// there, rather than on to the rules. The embedded engine sends such
     /// flows to that network ahead of the profile's rules
-    /// (`mesh-status.md`). Takes no registry lock.
+    /// (`mesh-status.md`).
     pub fn network_for(&self, address: IpAddr) -> Option<String> {
+        let _read = self.publication.read();
+        self.network_for_locked(address)
+    }
+
+    fn network_for_locked(&self, address: IpAddr) -> Option<String> {
         let owner = self.claims.lookup(address)?;
         Some(network_of(&owner).to_owned())
+    }
+
+    /// Resolves a route and captures its managed outbound in one publication.
+    /// Profile routes have a name and use the profile's outbound table.
+    pub fn route_for(&self, address: IpAddr) -> Option<(String, Option<super::MeshOutbound>)> {
+        let _read = self.publication.read();
+        let name = self.network_for_locked(address)?;
+        let inner = self.lock();
+        let row = inner.networks.get(&name)?;
+        let outbound = row.managed_id.as_ref().map(|_| super::MeshOutbound {
+            instance: row
+                .instance
+                .as_ref()
+                .expect("managed route has an instance")
+                .clone(),
+            names: Some(self.names.clone()),
+        });
+        Some((name, outbound))
+    }
+
+    pub(super) fn published(&self) -> RwLockReadGuard<'_, ()> {
+        self.publication.read()
+    }
+
+    pub(super) fn dns_domains_locked(&self) -> Vec<String> {
+        self.names.match_domains_locked()
     }
 
     /// Answers `message` when it asks for an intranet name of a running
     /// network (spec §15.9.2 item 8, the engine's split DNS): every domain
     /// of [`Self::dns_domains`] is answered here. `None` leaves it to the
     /// other resolvers. A network whose names are off answers nothing.
-    /// Takes no registry lock.
     pub fn answer_dns(&self, message: &[u8], transport: Transport) -> Option<Vec<u8>> {
         self.names.answer(message, transport)
     }
@@ -602,6 +944,7 @@ impl Registry {
     /// Stops every network for good and forgets them; later commits and
     /// commands change nothing.
     pub fn shutdown(&self) {
+        let _write = self.publication.write();
         let mut inner = self.lock();
         inner.closed = true;
         for (_, mut network) in std::mem::take(&mut inner.networks) {
@@ -613,7 +956,13 @@ impl Registry {
 
     /// Adopts `settings` for its network (the later writer wins) and starts
     /// it if it is joined and changed.
-    fn put(&self, inner: &mut Inner, mut settings: MeshSettings, saved: bool) {
+    fn put(
+        &self,
+        inner: &mut Inner,
+        mut settings: MeshSettings,
+        saved: bool,
+        managed_id: Option<String>,
+    ) {
         let name = settings.network_name.clone();
         let Inner {
             networks,
@@ -666,10 +1015,15 @@ impl Registry {
                     failure: None,
                     joined: true,
                     saved,
+                    dns_override: if managed_id.is_none() {
+                        dns_all.clone()
+                    } else {
+                        None
+                    },
+                    managed_id,
                     route_overrides: Vec::new(),
                     order: *next_order,
                     name_generation: None,
-                    dns_override: dns_all.clone(),
                     owner: String::new(),
                 };
                 *next_order += 1;
@@ -725,6 +1079,7 @@ impl Registry {
             owner.clone(),
             self.claims.clone(),
             self.machine.subscribe(),
+            self.publication.clone(),
             Published {
                 book: self.names.clone(),
                 place,
@@ -745,6 +1100,7 @@ fn network_of(owner: &str) -> &str {
 /// Releases an owner's claims, and takes its names out of the book,
 /// however its task ends.
 struct Release {
+    publication: Arc<Publication>,
     claims: HostRoutes,
     owner: String,
     names: Published,
@@ -752,6 +1108,7 @@ struct Release {
 
 impl Drop for Release {
     fn drop(&mut self) {
+        let _read = self.publication.read();
         self.claims.release(&self.owner);
         self.names
             .book
@@ -780,9 +1137,11 @@ async fn follow_claims(
     owner: String,
     claims: HostRoutes,
     mut machine: watch::Receiver<Option<Vec<IpNet>>>,
+    publication: Arc<Publication>,
     names: Published,
 ) {
     let _release = Release {
+        publication: publication.clone(),
         claims: claims.clone(),
         owner: owner.clone(),
         names: names.clone(),
@@ -800,6 +1159,7 @@ async fn follow_claims(
     let mut look = true;
     loop {
         {
+            let _read = publication.read();
             let Some(instance) = instance.upgrade() else {
                 return;
             };
@@ -848,26 +1208,53 @@ async fn follow_claims(
     }
 }
 
+fn is_managed(inner: &Inner, name: &str) -> bool {
+    inner
+        .networks
+        .get(name)
+        .is_some_and(|row| row.managed_id.is_some())
+}
+
+fn overlapping_managed(inner: &Inner, settings: &MeshSettings) -> bool {
+    inner
+        .networks
+        .values()
+        .any(|network| network.managed_id.is_some() && overlapping_virtual(settings, network))
+}
+
+fn overlapping_virtual(settings: &MeshSettings, network: &Network) -> bool {
+    network.instance.is_some()
+        && settings.virtual_subnets().iter().any(|subnet| {
+            network
+                .settings
+                .virtual_subnets()
+                .iter()
+                .any(|other| subnet.overlaps(other))
+        })
+}
+
+/// Left networks and networks without an explicit device identity do not
+/// constrain the identity of a newly adopted network.
+fn different_instance_id(settings: &MeshSettings, network: &Network) -> bool {
+    network
+        .instance
+        .as_ref()
+        .is_some_and(|instance| !instance.is_retired())
+        && settings
+            .instance_id
+            .as_ref()
+            .zip(network.settings.instance_id.as_ref())
+            .is_some_and(|(wanted, current)| wanted != current)
+}
+
 /// Whether another network that has an instance now carries another
 /// device ID than `settings`. A network that is left, or stopped for its
 /// ID, does not count: it runs under no identity. A network configured
 /// without an ID, of either kind, conflicts with none: the node then has
 /// a random one for that network only.
 fn conflicting_instance_id(inner: &Inner, settings: &MeshSettings) -> bool {
-    let Some(id) = settings.instance_id.as_deref() else {
-        return false;
-    };
     inner.networks.iter().any(|(name, network)| {
-        *name != settings.network_name
-            && network
-                .instance
-                .as_ref()
-                .is_some_and(|instance| !instance.is_retired())
-            && network
-                .settings
-                .instance_id
-                .as_deref()
-                .is_some_and(|other| other != id)
+        *name != settings.network_name && different_instance_id(settings, network)
     })
 }
 
@@ -945,7 +1332,7 @@ mod tests {
         let old = found(&registry, &saved);
         let old_home = found(&registry, &home);
         let office = with_id("office", "10.146.0.2/24", "device-2");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         // Both kept, neither run under a second identity, and told apart
         // from a network the user left.
         assert!(old.is_retired() && old_home.is_retired());
@@ -966,11 +1353,13 @@ mod tests {
         registry.join("lab").unwrap();
         // A saved network of the same ID is not touched by a commit.
         let lab = found(&registry, &saved);
-        registry.commit(vec![office]);
+        registry.commit(vec![office]).unwrap();
         assert!(!lab.is_retired());
         // A profile of the old ID again: the network of that ID runs again,
         // the other one stops.
-        registry.commit(vec![with_id("office", "10.146.0.2/24", "device-1")]);
+        registry
+            .commit(vec![with_id("office", "10.146.0.2/24", "device-1")])
+            .unwrap();
         found(&registry, &home);
         assert!(lab.is_retired());
         assert_eq!(
@@ -984,9 +1373,11 @@ mod tests {
         let (_runtime, registry) = registry();
         let lab = with_id("lab", "10.147.0.2/24", "device-1");
         registry.save(lab.clone()).unwrap();
-        registry.commit(vec![with_id("office", "10.146.0.2/24", "device-2")]);
+        registry
+            .commit(vec![with_id("office", "10.146.0.2/24", "device-2")])
+            .unwrap();
         assert!(registry.instance("lab", &lab).is_err());
-        registry.commit(vec![lab.clone()]);
+        registry.commit(vec![lab.clone()]).unwrap();
         found(&registry, &lab);
     }
 
@@ -996,9 +1387,11 @@ mod tests {
         let lab = with_id("lab", "10.147.0.2/24", "device-1");
         registry.save(lab.clone()).unwrap();
         let running = found(&registry, &lab);
-        registry.commit(vec![settings("office", "10.146.0.2/24", "legacy")]);
+        registry
+            .commit(vec![settings("office", "10.146.0.2/24", "legacy")])
+            .unwrap();
         assert!(!running.is_retired());
-        registry.commit(Vec::new());
+        registry.commit(Vec::new()).unwrap();
         assert!(!running.is_retired());
     }
 
@@ -1008,7 +1401,7 @@ mod tests {
         let lab = with_id("lab", "10.147.0.2/24", "device-1");
         registry.save(lab.clone()).unwrap();
         let office = settings("office", "10.146.0.2/24", "legacy");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         found(&registry, &lab);
         found(&registry, &office);
         // Both run: commands on either, and a new network of either kind,
@@ -1033,10 +1426,14 @@ mod tests {
         let home = settings("home", "10.147.1.2/24", "legacy");
         registry.save(home.clone()).unwrap();
         let running = found(&registry, &home);
-        registry.commit(vec![with_id("office", "10.146.0.2/24", "device-2")]);
+        registry
+            .commit(vec![with_id("office", "10.146.0.2/24", "device-2")])
+            .unwrap();
         assert!(!running.is_retired());
         assert_eq!(state(&registry, "home").failure, None);
-        registry.commit(vec![with_id("office", "10.146.0.2/24", "device-3")]);
+        registry
+            .commit(vec![with_id("office", "10.146.0.2/24", "device-3")])
+            .unwrap();
         assert!(Arc::ptr_eq(&running, &found(&registry, &home)));
     }
 
@@ -1065,7 +1462,7 @@ mod tests {
         let lab = settings("lab", "10.157.0.130/25", "legacy");
         let address = |text: &str| text.parse::<IpAddr>().unwrap();
         assert_eq!(registry.network_for(address("10.157.0.9")), None);
-        registry.commit(vec![office.clone(), lab.clone()]);
+        registry.commit(vec![office.clone(), lab.clone()]).unwrap();
         assert_eq!(
             registry.network_for(address("10.157.0.9")).as_deref(),
             Some("office")
@@ -1092,17 +1489,21 @@ mod tests {
     #[test]
     fn a_network_keeps_its_place_among_the_names_when_it_starts_again() {
         let (_runtime, registry) = registry();
-        registry.commit(vec![
-            settings("office", "10.157.0.2/24", "legacy"),
-            settings("lab", "10.158.0.2/24", "legacy"),
-        ]);
+        registry
+            .commit(vec![
+                settings("office", "10.157.0.2/24", "legacy"),
+                settings("lab", "10.158.0.2/24", "legacy"),
+            ])
+            .unwrap();
         let order = |name: &str| registry.lock().networks[name].order;
         assert_eq!((order("office"), order("lab")), (0, 1));
         // Changed settings start a new instance; so do a leave and a join.
-        registry.commit(vec![
-            settings("office", "10.157.0.3/24", "legacy"),
-            settings("lab", "10.158.0.2/24", "legacy"),
-        ]);
+        registry
+            .commit(vec![
+                settings("office", "10.157.0.3/24", "legacy"),
+                settings("lab", "10.158.0.2/24", "legacy"),
+            ])
+            .unwrap();
         registry.leave("lab").unwrap();
         registry.join("lab").unwrap();
         assert_eq!((order("office"), order("lab")), (0, 1));
@@ -1209,7 +1610,9 @@ mod tests {
         assert!(registry.dns_domains().is_empty());
         registry.join("office").unwrap();
         assert_eq!(registry.dns_domains()[0], "office.internal");
-        registry.commit(vec![with_id("other", "10.158.0.2/24", "device-2")]);
+        registry
+            .commit(vec![with_id("other", "10.158.0.2/24", "device-2")])
+            .unwrap();
         assert!(registry.dns_domains().is_empty());
 
         office.instance_id = Some("device-2".into());
@@ -1225,10 +1628,10 @@ mod tests {
         let mut office = settings("office", "10.157.0.2/24", "legacy");
         office.dns.enabled = true;
         office.dns.suffix = "office.internal".into();
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         assert_eq!(registry.dns_domains()[0], "office.internal");
         office.kind = NetworkKind::Managed;
-        registry.commit(vec![office]);
+        registry.commit(vec![office]).unwrap();
         assert_eq!(
             state(&registry, "office").failure,
             Some(Failure::PrivateKeyRequired)
@@ -1407,9 +1810,9 @@ mod tests {
     fn the_same_settings_keep_the_running_network() {
         let (_runtime, registry) = registry();
         let office = settings("office", "10.146.0.2/24", "legacy");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         let first = found(&registry, &office);
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         assert!(Arc::ptr_eq(&first, &found(&registry, &office)));
         assert!(!first.is_retired());
     }
@@ -1418,7 +1821,7 @@ mod tests {
     fn new_external_route_labels_keep_the_running_network() {
         let (_runtime, registry) = registry();
         let office = settings("office", "10.146.1.2/24", "legacy");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         let first = found(&registry, &office);
         let mut labelled = office.clone();
         labelled.external_routes = vec![crate::config::ExternalRoute {
@@ -1426,7 +1829,7 @@ mod tests {
             bridge: "bridge-1".into(),
             name: Some("外部网络".into()),
         }];
-        registry.commit(vec![labelled.clone()]);
+        registry.commit(vec![labelled.clone()]).unwrap();
         // The same instance serves the new labels, and the snapshot reads
         // them from the network's settings.
         assert!(Arc::ptr_eq(&first, &found(&registry, &labelled)));
@@ -1438,7 +1841,7 @@ mod tests {
         // Any other change still builds the network again.
         let mut moved = labelled.clone();
         moved.mtu -= 1;
-        registry.commit(vec![moved.clone()]);
+        registry.commit(vec![moved.clone()]).unwrap();
         assert!(first.is_retired());
         assert!(!Arc::ptr_eq(&first, &found(&registry, &moved)));
     }
@@ -1447,7 +1850,7 @@ mod tests {
     fn outbounds_of_the_old_labels_keep_their_network_after_a_save() {
         let (_runtime, registry) = registry();
         let a = settings("office", "10.146.2.2/24", "legacy");
-        registry.commit(vec![a.clone()]);
+        registry.commit(vec![a.clone()]).unwrap();
         let first = found(&registry, &a);
         let mut b = a.clone();
         b.external_routes = vec![crate::config::ExternalRoute {
@@ -1473,7 +1876,7 @@ mod tests {
     fn new_region_info_keeps_the_running_network() {
         let (_runtime, registry) = registry();
         let office = settings("office", "10.146.2.2/24", "legacy");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         let first = found(&registry, &office);
         let mut labelled = office.clone();
         labelled.region_info = Some(crate::config::RegionInfo {
@@ -1484,7 +1887,7 @@ mod tests {
             }],
             border_addresses: vec!["10.146.2.1".parse().unwrap()],
         });
-        registry.commit(vec![labelled.clone()]);
+        registry.commit(vec![labelled.clone()]).unwrap();
         assert!(Arc::ptr_eq(&first, &found(&registry, &labelled)));
         assert!(!first.is_retired());
         assert_eq!(
@@ -1494,7 +1897,7 @@ mod tests {
         // Any other change still builds the network again.
         let mut moved = labelled.clone();
         moved.mtu -= 1;
-        registry.commit(vec![moved.clone()]);
+        registry.commit(vec![moved.clone()]).unwrap();
         assert!(first.is_retired());
     }
 
@@ -1524,7 +1927,7 @@ mod tests {
             ));
             settings
         };
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         let first = found(&registry, &office);
         let routes = registry.tunnel_routes();
         let accepted = with_evidence(at(600));
@@ -1533,7 +1936,7 @@ mod tests {
             with_evidence(at(610)),
             with_evidence(at(701)),
         ] {
-            registry.commit(vec![settings.clone()]);
+            registry.commit(vec![settings.clone()]).unwrap();
             assert!(Arc::ptr_eq(&first, &found(&registry, &settings)));
             assert!(!first.is_retired());
             assert_eq!(registry.tunnel_routes(), routes);
@@ -1546,7 +1949,7 @@ mod tests {
         let evidence = accepted.address_allocations.as_ref().unwrap();
         assert_eq!(evidence.allocated(office.address.address(), at(701)), None);
         assert_eq!(evidence.allocated(office.address.address(), at(699)), None);
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         assert!(Arc::ptr_eq(&first, &found(&registry, &office)));
         assert_eq!(registry.tunnel_routes(), routes);
         assert!(state(&registry, "office")
@@ -1560,9 +1963,9 @@ mod tests {
         let (_runtime, registry) = registry();
         let old = settings("office", "10.147.0.2/24", "legacy");
         let new = settings("office", "10.147.0.3/24", "legacy");
-        registry.commit(vec![old.clone()]);
+        registry.commit(vec![old.clone()]).unwrap();
         let first = found(&registry, &old);
-        registry.commit(vec![new.clone()]);
+        registry.commit(vec![new.clone()]).unwrap();
         let second = found(&registry, &new);
         assert!(first.is_retired());
         assert_eq!(first.state(), (false, Some(Failure::Replaced)));
@@ -1576,7 +1979,7 @@ mod tests {
     fn building_a_draft_starts_nothing() {
         let (_runtime, registry) = registry();
         let office = settings("office", "10.148.0.2/24", "legacy");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         let running = found(&registry, &office);
         let draft = settings("office", "10.148.0.9/24", "legacy");
         let error = registry
@@ -1593,23 +1996,23 @@ mod tests {
         let (_runtime, registry) = registry();
         let office = settings("office", "10.149.0.2/24", "legacy");
         let home = settings("home", "10.150.0.2/24", "legacy");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         registry.save(home.clone()).unwrap();
         let first = found(&registry, &office);
-        registry.commit(Vec::new());
+        registry.commit(Vec::new()).unwrap();
         assert!(first.is_retired());
         assert!(registry.instance("office", &office).is_err());
         // Kept by mesh_save_network.
         assert!(registry.instance("home", &home).is_ok());
         // A network that comes back keeps its key.
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         assert_eq!(
             first.static_public_key(),
             found(&registry, &office).static_public_key()
         );
         // Removed with mesh_remove_network, it gets a new one.
         registry.remove("office").unwrap();
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         assert_ne!(
             first.static_public_key(),
             found(&registry, &office).static_public_key()
@@ -1621,7 +2024,9 @@ mod tests {
         let (_runtime, registry) = registry();
         let first = settings("office", "10.155.0.2/24", "legacy");
         let second = settings("office", "10.155.0.3/24", "legacy");
-        registry.commit(vec![first.clone(), second.clone()]);
+        registry
+            .commit(vec![first.clone(), second.clone()])
+            .unwrap();
         let running = found(&registry, &first);
         assert!(!running.is_retired());
         assert!(registry.instance("office", &second).is_err());
@@ -1631,11 +2036,11 @@ mod tests {
     fn a_left_network_stays_left_until_joined() {
         let (_runtime, registry) = registry();
         let office = settings("office", "10.151.0.2/24", "legacy");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         let first = found(&registry, &office);
         registry.leave("office").unwrap();
         assert!(first.is_retired());
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         assert!(registry.instance("office", &office).is_err());
         assert!(!registry.networks()[0].joined);
         registry.join("office").unwrap();
@@ -1649,11 +2054,11 @@ mod tests {
         let (_runtime, registry) = registry();
         let profile = settings("office", "10.152.0.2/24", "legacy");
         let saved = settings("office", "10.152.0.3/24", "legacy");
-        registry.commit(vec![profile.clone()]);
+        registry.commit(vec![profile.clone()]).unwrap();
         registry.save(saved.clone()).unwrap();
         assert!(registry.instance("office", &profile).is_err());
         assert!(registry.instance("office", &saved).is_ok());
-        registry.commit(vec![profile.clone()]);
+        registry.commit(vec![profile.clone()]).unwrap();
         assert!(registry.instance("office", &profile).is_ok());
         assert!(registry.instance("office", &saved).is_err());
     }
@@ -1662,7 +2067,7 @@ mod tests {
     fn a_managed_network_without_its_key_does_not_start() {
         let (_runtime, registry) = registry();
         let office = settings("office", "10.153.0.2/24", "managed");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         let state = &registry.networks()[0];
         assert!(state.instance.is_none());
         assert_eq!(state.failure, Some(Failure::PrivateKeyRequired));
@@ -1679,7 +2084,7 @@ mod tests {
         let (_runtime, registry) = registry();
         let mut office = settings("office", "10.156.0.2/24", "legacy");
         office.private_key = Some(Box::new(zeroize::Zeroizing::new([7; 32])));
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         assert!(registry.networks()[0].settings.private_key.is_none());
         assert!(registry.instance("office", &office).is_ok());
     }
@@ -1688,12 +2093,12 @@ mod tests {
     fn a_shut_down_registry_stops_everything() {
         let (_runtime, registry) = registry();
         let office = settings("office", "10.154.0.2/24", "legacy");
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         let first = found(&registry, &office);
         registry.shutdown();
         assert!(first.is_retired());
         assert!(registry.networks().is_empty());
-        registry.commit(vec![office.clone()]);
+        registry.commit(vec![office.clone()]).unwrap();
         assert!(registry.networks().is_empty());
         assert_eq!(registry.join("office"), Err(RegistryError::Closed));
     }

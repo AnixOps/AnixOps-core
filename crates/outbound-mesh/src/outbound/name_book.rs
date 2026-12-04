@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
+use super::registry::Publication;
+
 use crate::dns::message::Transport;
 use crate::dns::{self, Names, Outcome, QueryScope};
 
@@ -49,7 +51,7 @@ struct Entry {
 #[derive(Clone, Default)]
 pub struct NameBook {
     inner: Arc<Book>,
-    registry_owned: bool,
+    publication: Option<Arc<Publication>>,
 }
 
 #[derive(Default)]
@@ -109,9 +111,9 @@ impl Book {
 }
 
 impl NameBook {
-    pub(super) fn for_registry() -> Self {
+    pub(super) fn for_registry(publication: Arc<Publication>) -> Self {
         Self {
-            registry_owned: true,
+            publication: Some(publication),
             ..Self::default()
         }
     }
@@ -119,7 +121,7 @@ impl NameBook {
     /// Publishes or clears an independent name list. A registry-owned book
     /// uses its registry's generation-tracked publishers instead.
     pub fn set(&self, place: Place, instance: u64, names: Option<Arc<Names>>) {
-        if self.registry_owned {
+        if self.publication.is_some() {
             return;
         }
         let mut entries = self
@@ -260,7 +262,7 @@ impl NameBook {
     /// the book (see [`dns::answer_from`]); `None` leaves it to the other
     /// resolvers.
     pub fn answer(&self, message: &[u8], transport: Transport) -> Option<Vec<u8>> {
-        let table = self.inner.table();
+        let table = self.published_table();
         let lists: Vec<&Names> = table.names.iter().map(Arc::as_ref).collect();
         let pending: Vec<&QueryScope> = table.pending.iter().map(Arc::as_ref).collect();
         match dns::answer_from_scopes(&lists, &pending, message, transport) {
@@ -273,7 +275,7 @@ impl NameBook {
     /// the book, found or not (see [`dns::lookup`]); `None` for any other
     /// name.
     pub fn lookup(&self, host: &str) -> Option<Vec<IpAddr>> {
-        let table = self.inner.table();
+        let table = self.published_table();
         let lists: Vec<&Names> = table.names.iter().map(Arc::as_ref).collect();
         let pending: Vec<&QueryScope> = table.pending.iter().map(Arc::as_ref).collect();
         dns::lookup_with_scopes(&lists, &pending, host)
@@ -284,7 +286,17 @@ impl NameBook {
     /// network has its names enabled. Every domain listed is answered by
     /// [`Self::answer`].
     pub fn match_domains(&self) -> Vec<String> {
+        self.published_table().domains.to_vec()
+    }
+
+    /// Used by a caller holding the publication guard for a compound read.
+    pub(super) fn match_domains_locked(&self) -> Vec<String> {
         self.inner.table().domains.to_vec()
+    }
+
+    fn published_table(&self) -> Arc<Table> {
+        let _read = self.publication.as_ref().map(|gate| gate.read());
+        self.inner.table()
     }
 }
 
@@ -460,7 +472,7 @@ mod tests {
 
     #[test]
     fn replacement_reserves_dns_scope_and_ignores_late_publications() {
-        let book = NameBook::for_registry();
+        let book = NameBook::for_registry(Arc::new(Publication::default()));
         let printer = |address: &str| {
             names(
                 "office.internal",
@@ -526,7 +538,7 @@ mod tests {
 
     #[test]
     fn names_that_are_off_or_taken_out_answer_nothing() {
-        let book = NameBook::for_registry();
+        let book = NameBook::for_registry(Arc::new(Publication::default()));
         let place = Place::new(false, 0);
         let names = names(
             "office.internal",

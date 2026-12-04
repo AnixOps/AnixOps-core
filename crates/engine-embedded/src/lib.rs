@@ -252,8 +252,10 @@ impl EmbeddedRuntime {
         let routed =
             config.build_routed_with_plugin_rules(registry, dialer.clone(), &plugin_rules)?;
         #[cfg(feature = "mesh")]
-        if let (Some(routed), Some(routing)) = (&routed, &config.routing) {
-            mesh.route(routed, &routing.outbounds);
+        if config.allow_mesh {
+            if let (Some(routed), Some(routing)) = (&routed, &config.routing) {
+                mesh.route(routed, &routing.outbounds);
+            }
         }
         // The intranet names of the mesh networks, answered in the tunnel
         // of a stack engine (a WireGuard tunnel takes no such answers).
@@ -350,11 +352,14 @@ impl EmbeddedRuntime {
         match started {
             Ok(tunnel) => {
                 self.tunnel = Some(tunnel);
-                self.state = RuntimeState::Running;
                 // The profile is adopted now: its mesh networks are
                 // committed only after the tunnel runs.
                 #[cfg(feature = "mesh")]
-                self.mesh.commit();
+                if let Err(error) = self.mesh.commit() {
+                    self.stop();
+                    return Err(self.fail(error));
+                }
+                self.state = RuntimeState::Running;
                 Ok(())
             }
             Err(_) => Err(self.fail(RuntimeError::new(
@@ -446,7 +451,10 @@ impl EmbeddedRuntime {
         }
         #[cfg(feature = "mesh")]
         if mesh {
-            if let Some(answer) = self.mesh.control(request) {
+            if let Some(answer) = self
+                .mesh
+                .control(request, self.routed.is_some() && self.tunnel.is_some())
+            {
                 return answer;
             }
         }

@@ -11,7 +11,9 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::registry::{DnsOverride, NetworkState, Registry, RegistryError};
+use super::registry::{
+    DnsOverride, ManagedApply, NetworkState, Registry, RegistryError, MAX_MANAGED_NETWORKS,
+};
 use super::snapshot::{self, Joined, NetworkView, Tunnel};
 use crate::driver::Snapshot;
 use crate::{IpNet, MeshConfig, MeshSettings};
@@ -37,6 +39,8 @@ pub enum Command {
     Save {
         config: Box<MeshConfig>,
     },
+    ManagedGeneration,
+    ApplyManaged(Box<ManagedArgs>),
     SetSubnetRoute {
         network: String,
         cidr: String,
@@ -80,6 +84,34 @@ struct SaveArgs {
     #[allow(dead_code)]
     cmd: IgnoredAny,
     config: Box<MeshConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedGenerationArgs {
+    #[allow(dead_code)]
+    cmd: IgnoredAny,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedArgs {
+    #[allow(dead_code)]
+    cmd: IgnoredAny,
+    epoch: String,
+    owner: String,
+    expected_revision: u64,
+    request_id: String,
+    #[serde(default)]
+    retire: bool,
+    networks: Vec<ManagedNetworkArgs>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedNetworkArgs {
+    id: String,
+    config: MeshConfig,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +210,10 @@ pub fn parse(request: &[u8]) -> Option<Request> {
                 config: args.config,
             })
         }
+        "mesh_managed_generation" => serde_json::from_slice::<ManagedGenerationArgs>(request)
+            .map(|_| Command::ManagedGeneration),
+        "mesh_apply_managed_generation" => serde_json::from_slice::<ManagedArgs>(request)
+            .map(|args| Command::ApplyManaged(Box::new(args))),
         "mesh_set_subnet_route" => {
             serde_json::from_slice::<SubnetRouteArgs>(request).map(|args| Command::SetSubnetRoute {
                 network: args.network,
@@ -206,7 +242,10 @@ impl Command {
     /// Whether the command adds a network or starts one, so that the caller
     /// starts the engine for it; the others need a running engine.
     pub fn starts_engine(&self) -> bool {
-        matches!(self, Self::Save { .. } | Self::Join { .. })
+        matches!(
+            self,
+            Self::Save { .. } | Self::Join { .. } | Self::ManagedGeneration
+        )
     }
 }
 
@@ -256,6 +295,8 @@ enum Checked {
     Join(String),
     Leave(String),
     Remove(String),
+    ManagedGeneration,
+    ApplyManaged(ManagedApply),
     Save(Box<MeshSettings>),
     SetSubnetRoute(String, IpNet, Route),
     SetDns(Option<String>, DnsOverride),
@@ -271,6 +312,40 @@ fn check(command: Command) -> Result<Checked, Value> {
             Ok(settings) => Checked::Save(Box::new(settings)),
             Err(detail) => return Err(error("invalid_argument", detail)),
         },
+        Command::ManagedGeneration => Checked::ManagedGeneration,
+        Command::ApplyManaged(args) => {
+            let ManagedArgs {
+                epoch,
+                owner,
+                expected_revision,
+                request_id,
+                retire,
+                networks,
+                ..
+            } = *args;
+            if networks.len() > MAX_MANAGED_NETWORKS {
+                return Err(refused(RegistryError::InvalidManagedInventory));
+            }
+            let networks = networks
+                .into_iter()
+                .map(|row| {
+                    row.config
+                        .validate()
+                        .map(|settings| (row.id, settings))
+                        .map_err(|detail| error("invalid_argument", detail))
+                })
+                .collect::<Result<_, _>>()?;
+            let apply = ManagedApply {
+                epoch,
+                owner,
+                expected_revision,
+                request_id,
+                retire,
+                networks,
+            };
+            apply.validate().map_err(refused)?;
+            Checked::ApplyManaged(apply)
+        }
         Command::SetSubnetRoute {
             network,
             cidr,
@@ -319,6 +394,18 @@ fn execute(command: Checked, starts: bool, registry: Option<&Registry>) -> Value
         });
     };
     let result = match command {
+        Checked::ManagedGeneration => {
+            return match registry.managed_generation() {
+                Ok((epoch, revision)) => json!({"ok": true, "epoch": epoch, "revision": revision}),
+                Err(error) => refused(error),
+            }
+        }
+        Checked::ApplyManaged(apply) => {
+            return match registry.apply_managed(apply) {
+                Ok(revision) => json!({"ok": true, "revision": revision}),
+                Err(error) => refused(error),
+            }
+        }
         Checked::Join(network) => registry.join(&network),
         Checked::Leave(network) => registry.leave(&network),
         Checked::Remove(network) => registry.remove(&network),
@@ -400,6 +487,7 @@ fn collect(state: NetworkState) -> Collected {
 /// device ID, else of the first saved one. Which network that is changes
 /// as networks start and stop: a client shows a chosen network by name.
 fn status(registry: &Registry, network: Option<&str>) -> Value {
+    let _read = registry.published();
     let collected: Vec<Collected> = registry.networks().into_iter().map(collect).collect();
     if collected.is_empty() {
         return match network {
@@ -445,8 +533,9 @@ fn status(registry: &Registry, network: Option<&str>) -> Value {
         return refused(RegistryError::NotFound);
     };
     let routes = registry.tunnel_routes();
-    let domains = registry.dns_domains();
+    let domains = registry.dns_domains_locked();
     let routes_version = registry.routes_version(&routes, &domains);
+    drop(_read);
     snapshot::snapshot(
         &views[chosen],
         &views,
@@ -462,6 +551,158 @@ fn status(registry: &Registry, network: Option<&str>) -> Value {
 mod tests {
     use super::*;
     use crate::config::encode_key;
+
+    #[test]
+    fn managed_generation_validates_then_replaces_only_owned_networks() {
+        let (_runtime, registry) = registry();
+        let registry = &registry;
+        let run = |registry, request| run(Some(registry), request);
+        let manual = config("manual", "10.81.0.2/24", "legacy");
+        assert_eq!(
+            run(
+                registry,
+                json!({"cmd": "mesh_save_network", "config": manual})
+            ),
+            json!({"ok": true})
+        );
+
+        let generation = run(registry, json!({"cmd": "mesh_managed_generation"}));
+        let epoch = generation["epoch"].as_str().unwrap();
+        let item = |id: &str, name: &str, address: &str| {
+            let mut managed = config(name, address, "managed");
+            managed["node"]["private_key"] = json!(encode_key(&[7; 32]));
+            managed["network"]["native_keys"] = json!([]);
+            json!({"id": id, "config": managed})
+        };
+        let a = item("id-a", "office", "10.82.0.2/24");
+        let b = item("id-b", "lab", "10.83.0.2/24");
+        let apply = |revision, request_id: &str, retire, networks: Value| {
+            json!({
+                "cmd": "mesh_apply_managed_generation",
+                "epoch": epoch,
+                "expected_revision": revision,
+                "owner": "owner-1",
+                "request_id": request_id,
+                "retire": retire,
+                "networks": networks,
+            })
+        };
+        let start = apply(0, "apply-1", false, json!([a, b]));
+        assert_eq!(
+            run(registry, start.clone()),
+            json!({"ok": true, "revision": 1})
+        );
+        assert_eq!(run(registry, start), json!({"ok": true, "revision": 1}));
+        let instance = |name: &str| {
+            registry
+                .networks()
+                .into_iter()
+                .find(|row| row.settings.network_name == name)
+                .unwrap()
+                .instance
+                .unwrap()
+        };
+        let old = instance("office");
+        assert!(registry
+            .route_for("10.82.0.3".parse().unwrap())
+            .unwrap()
+            .1
+            .is_some());
+        assert_eq!(
+            old.state().1,
+            Some(crate::outbound::Failure::NativeKeysPending)
+        );
+        let manual_old = instance("manual");
+        assert_eq!(
+            run(registry, apply(0, "stale", false, json!([])))["error"]["code"],
+            "managed_revision_conflict"
+        );
+        assert_eq!(
+            run(
+                registry,
+                apply(
+                    1,
+                    "duplicate-id",
+                    false,
+                    json!([a, item("id-a", "other", "10.84.0.2/24")])
+                )
+            )["error"]["code"],
+            "invalid_argument"
+        );
+        assert_eq!(
+            run(
+                registry,
+                apply(
+                    1,
+                    "duplicate-name",
+                    false,
+                    json!([a, item("id-x", "office", "10.84.0.2/24")])
+                )
+            )["error"]["code"],
+            "invalid_argument"
+        );
+        let mut invalid = item("id-x", "other", "10.84.0.2/24");
+        for (section, key) in [
+            ("network", "native_keys"),
+            ("node", "private_key"),
+            ("node", "instance_id"),
+        ] {
+            let value = invalid[section]
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap();
+            assert_eq!(
+                run(registry, apply(1, "invalid", false, json!([a, invalid])))["error"]["code"],
+                "invalid_argument"
+            );
+            invalid[section][key] = value;
+        }
+        assert_eq!(
+            run(
+                registry,
+                apply(
+                    1,
+                    "overlap",
+                    false,
+                    json!([a, item("id-m", "manual", "10.81.0.2/24")])
+                )
+            )["error"]["code"],
+            "managed_owner_conflict"
+        );
+        assert_eq!(
+            run(
+                registry,
+                json!({"cmd":"mesh_remove_network", "network":"office"})
+            )["error"]["code"],
+            "managed_owner_conflict"
+        );
+        let profile: MeshConfig =
+            serde_json::from_value(config("office", "10.82.0.2/24", "legacy")).unwrap();
+        assert_eq!(
+            registry.commit(vec![profile.validate().unwrap()]),
+            Err(RegistryError::ManagedOwnerConflict)
+        );
+
+        assert_eq!(
+            run(registry, apply(1, "apply-2", false, json!([a]))),
+            json!({"ok": true, "revision": 2})
+        );
+        assert!(std::sync::Arc::ptr_eq(&old, &instance("office")));
+        assert!(registry.network_for("10.83.0.3".parse().unwrap()).is_none());
+        let retire = apply(2, "retire", true, json!([]));
+        assert_eq!(
+            run(registry, retire.clone()),
+            json!({"ok": true, "revision": 3})
+        );
+        assert_eq!(run(registry, retire), json!({"ok": true, "revision": 3}));
+        assert!(old.is_retired());
+        assert!(std::sync::Arc::ptr_eq(&manual_old, &instance("manual")));
+        assert_eq!(
+            run(registry, apply(3, "late", false, json!([a])))["error"]["code"],
+            "managed_revision_conflict"
+        );
+    }
 
     fn config(name: &str, address: &str, kind: &str) -> Value {
         json!({
@@ -712,7 +953,7 @@ mod tests {
         let mut current: MeshConfig =
             serde_json::from_value(config("b-new", "10.145.0.2/24", "legacy")).unwrap();
         current.node.instance_id = Some("device-2".into());
-        registry.commit(vec![current.validate().unwrap()]);
+        registry.commit(vec![current.validate().unwrap()]).unwrap();
         let status = run(Some(&registry), json!({"cmd": "mesh_status"}));
         assert_eq!(status["network"]["id"], "b-new");
         assert_eq!(status["self"]["id"], "device-2");
@@ -736,7 +977,7 @@ mod tests {
         // Joined but not running: a managed network without its key.
         let failed = adopt(config("a-failed", "10.144.0.2/24", "managed"));
         let running = adopt(config("b-running", "10.145.0.2/24", "legacy"));
-        registry.commit(vec![failed, running]);
+        registry.commit(vec![failed, running]).unwrap();
         let status = run(Some(&registry), json!({"cmd": "mesh_status"}));
         assert_eq!(status["network"]["id"], "b-running");
         let named = run(

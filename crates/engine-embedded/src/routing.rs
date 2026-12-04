@@ -150,12 +150,20 @@ pub struct RoutedOutbound {
     scripts: Arc<RuleScripts>,
     /// The node of the mesh network that routes an address, if any
     /// ([`RoutedOutbound::set_mesh_routes`]).
-    mesh_routes: RwLock<Option<MeshRoutes>>,
+    mesh_routes: RwLock<Option<ResolvedMeshRoutes>>,
 }
 
 /// Gives the node id (a key of `routing.outbounds`) of the mesh network
 /// whose `tunnel.routes` hold an address (`mesh-status.md`).
 pub type MeshRoutes = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
+
+pub(crate) enum MeshRoute {
+    Profile(String),
+    #[cfg(feature = "mesh")]
+    Managed(String, Arc<dyn TcpOutbound>),
+}
+
+pub(crate) type ResolvedMeshRoutes = Arc<dyn Fn(IpAddr) -> Option<MeshRoute> + Send + Sync>;
 
 /// The `rule` of a flow that went to a mesh network ahead of the rules.
 pub const MESH_RULE: &str = "MESH";
@@ -1737,6 +1745,12 @@ impl RoutedOutbound {
     /// (`mesh-status.md`, `tunnel.routes`): the user's rules cannot keep
     /// an intranet address off the mesh.
     pub fn set_mesh_routes(&self, routes: MeshRoutes) {
+        self.set_resolved_mesh_routes(Arc::new(move |address| {
+            routes(address).map(MeshRoute::Profile)
+        }));
+    }
+
+    pub(crate) fn set_resolved_mesh_routes(&self, routes: ResolvedMeshRoutes) {
         *self
             .mesh_routes
             .write()
@@ -1755,8 +1769,14 @@ impl RoutedOutbound {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()?;
-        let id = routes(address.ip())?;
-        let node = self.nodes.get(&id)?.clone();
+        let (id, node) = match routes(address.ip())? {
+            MeshRoute::Profile(id) => {
+                let node = self.nodes.get(&id)?.clone();
+                (id, node)
+            }
+            #[cfg(feature = "mesh")]
+            MeshRoute::Managed(id, node) => (id, node),
+        };
         Some((
             RouteInfo {
                 rule: MESH_RULE.to_string(),
