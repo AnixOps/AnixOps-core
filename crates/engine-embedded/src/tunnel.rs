@@ -8,8 +8,9 @@
 //! burst at a time and one call at a time. TCP flows are relayed through the
 //! [`Dispatcher`], which routes and tracks them; the host name sniffed from a
 //! flow's first bytes (TLS SNI or HTTP `Host`) goes along for domain rules.
-//! UDP/53 is answered from the DNS hosts, from the Fake-IP table when it is on
-//! (see [`crate::fake_ip`]), from the DNS cache, or forwarded to
+//! UDP/53 to a managed mesh peer uses that peer after checking for a local mesh answer.
+//! Other UDP/53 is answered from the DNS hosts, from the Fake-IP table when it
+//! is on (see [`crate::fake_ip`]), from the DNS cache, or forwarded to
 //! the upstream the DNS policy picks (over TCP, TLS or HTTPS, on kept
 //! connections; see [`crate::dns_cache`]), and other UDP goes through the
 //! outbound's UDP flows, one per app socket and destination. A UDP datagram
@@ -482,9 +483,9 @@ impl Tunnel {
         Self::start_with_dispatcher(settings, dispatcher, interceptor, None, sink)
     }
 
-    /// Starts the tunnel with flows through `dispatcher`, offering each new
-    /// TCP flow to `interceptor` first and running `background` (such as
-    /// policy group health checks) on the tunnel's runtime until it stops.
+    /// Starts the tunnel with flows through `dispatcher`, offering new TCP
+    /// flows outside managed mesh routes to `interceptor` first. Runs
+    /// `background` (such as policy group health checks) until the tunnel stops.
     pub fn start_with_dispatcher(
         settings: TunnelSettings,
         dispatcher: Arc<Dispatcher>,
@@ -813,6 +814,31 @@ fn spawn_tasks(
                 }
                 continue;
             }
+            let target = TargetAddr::Ip(dst);
+            if let Some((_, outbound)) = dispatcher.managed_mesh_flow(&target) {
+                // Keep the selected peer (or withdrawal guard) through the exchange.
+                // The request has no fallback to the tunnel's configured resolvers.
+                bump(&stats.dns_queries);
+                let Ok(permit) = dns_permits.clone().try_acquire_owned() else {
+                    bump(&stats.dns_failed);
+                    continue;
+                };
+                let stats = stats.clone();
+                let replies = reply_tx.clone();
+                let timeout = settings.connect_timeout;
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let exchange = exchange_managed_dns(outbound, target, &payload);
+                    let sent = match tokio::time::timeout(timeout, exchange).await {
+                        Ok(Ok(answer)) => replies.send((answer, dst, src)).await.is_ok(),
+                        _ => false,
+                    };
+                    if !sent {
+                        bump(&stats.dns_failed);
+                    }
+                });
+                continue;
+            }
             let rule_sets = dispatcher
                 .routed_outbound()
                 .map(|routed| routed.rule_sets().as_ref());
@@ -976,6 +1002,16 @@ impl Drop for InFlight {
             state.lock().unwrap_or_else(|e| e.into_inner()).finish(&key);
         }
     }
+}
+
+async fn exchange_managed_dns(
+    outbound: Arc<dyn TcpOutbound>,
+    target: TargetAddr,
+    payload: &[u8],
+) -> io::Result<Vec<u8>> {
+    let UdpFlow { mut send, mut recv } = outbound.open_udp(&target).await?;
+    send.send(payload).await?;
+    recv.recv().await
 }
 
 fn spawn_dns_exchange(job: DnsExchange) {
@@ -1808,7 +1844,9 @@ async fn handle_tcp(
         }
     }
 
-    if let Some(interceptor) = interceptor {
+    let destination = TargetAddr::Ip(target);
+    let managed_mesh = interceptor.and_then(|_| dispatcher.managed_mesh_flow(&destination));
+    if let Some(interceptor) = interceptor.filter(|_| managed_mesh.is_none()) {
         if let Some(host) = interceptor.claim(&first, target) {
             // The interceptor closes the flows it serves itself.
             reset.disarm();
@@ -1834,13 +1872,18 @@ async fn handle_tcp(
     let host = sniff::host(&first);
     let http = sniff::http_request_head(&first);
     let process = flow_process(dispatcher, move || flow_lookup::tcp(inbound_app, target)).await;
-    let target = TargetAddr::Ip(target);
     let origin = FlowOrigin {
         source,
         ..FlowOrigin::default()
     }
     .with_process(process.as_ref());
-    let connect = dispatcher.connect_origin_flow(&target, host.as_deref(), origin, http.as_ref());
+    let connect = dispatcher.connect_with_managed_route(
+        &destination,
+        host.as_deref(),
+        origin,
+        http.as_ref(),
+        managed_mesh,
+    );
     let mut remote = match tokio::time::timeout(settings.connect_timeout, connect).await {
         Ok(Ok(remote)) => remote,
         Ok(Err(err)) => {
@@ -2039,6 +2082,111 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn tun_dns_uses_the_managed_destination_after_local_mesh_answers() {
+        use std::collections::BTreeMap;
+        use std::net::{IpAddr, UdpSocket};
+        use std::sync::mpsc::channel;
+
+        use config_core::routing::RoutingSpec;
+        use engine_outbound::TcpDialer;
+        use etherparse::{PacketBuilder, SlicedPacket, TransportSlice};
+
+        use crate::routing::{MeshRoute, RoutedOutbound};
+
+        struct DnsPeer(SocketAddr);
+
+        impl TcpOutbound for DnsPeer {
+            fn protocol(&self) -> &'static str {
+                "test-managed-dns"
+            }
+
+            fn connect<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
+                Box::pin(async { Err(io::Error::other("managed test peer only carries UDP")) })
+            }
+
+            fn open_udp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<UdpFlow>> {
+                Box::pin(async move {
+                    assert_eq!(target.to_string(), "10.0.0.53:53");
+                    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+                    socket.connect(self.0).await?;
+                    Ok(UdpFlow::connected_socket(Arc::new(socket)))
+                })
+            }
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let outbound = Arc::new(DnsPeer(peer.local_addr().unwrap()));
+        let direct = Arc::new(crate::direct::DirectOutbound::new(Arc::new(TcpDialer)));
+        let routed = Arc::new(
+            RoutedOutbound::new(
+                &RoutingSpec {
+                    rules: vec!["FINAL,REJECT".to_owned()],
+                    groups: Vec::new(),
+                },
+                direct,
+                BTreeMap::new(),
+            )
+            .unwrap(),
+        );
+        routed.set_resolved_mesh_routes(Arc::new(move |address: IpAddr| {
+            (address == IpAddr::from([10, 0, 0, 53]))
+                .then(|| MeshRoute::Managed("managed-peer".to_owned(), outbound.clone()))
+        }));
+        let local_dns =
+            Arc::new(|request: &[u8]| (request == b"local").then(|| b"local reply".to_vec()));
+        let dispatcher = Arc::new(Dispatcher::routed(routed).with_mesh_dns(Some(local_dns)));
+        let config = crate::config::RuntimeConfig::from_json(
+            br#"{"schema_version":1,"profile_id":"test-managed-dns","outbound":{"type":"direct"}}"#,
+        )
+        .unwrap();
+        let (output, packets) = channel();
+        let mut tunnel = Tunnel::start_with_dispatcher(
+            crate::tunnel_settings(&config).unwrap(),
+            dispatcher,
+            None,
+            None,
+            move |packet: &[u8]| {
+                let _ = output.send(packet.to_vec());
+            },
+        )
+        .unwrap();
+
+        let send = |payload: &[u8]| {
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4([10, 0, 0, 2], [10, 0, 0, 53], 64)
+                .udp(5353, 53)
+                .write(&mut packet, payload)
+                .unwrap();
+            assert!(tunnel.input_packet(&packet));
+        };
+        let expect = |payload: &[u8]| {
+            let packet = packets.recv_timeout(Duration::from_secs(5)).unwrap();
+            let sliced = SlicedPacket::from_ip(&packet).unwrap();
+            let Some(TransportSlice::Udp(reply)) = sliced.transport else {
+                panic!("expected a UDP reply");
+            };
+            assert_eq!(reply.source_port(), 53);
+            assert_eq!(reply.destination_port(), 5353);
+            assert_eq!(reply.payload(), payload);
+        };
+
+        send(b"local");
+        expect(b"local reply");
+        let query =
+            b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+        send(query);
+        let mut buf = [0; 64];
+        let (read, client) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..read], query);
+        peer.send_to(b"managed reply", client).unwrap();
+        expect(b"managed reply");
+        assert_eq!(tunnel.stats().dns_queries, 2);
+        tunnel.stop();
+    }
 
     #[tokio::test]
     async fn a_client_hello_in_pieces_is_read_whole() {

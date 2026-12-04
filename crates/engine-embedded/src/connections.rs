@@ -823,6 +823,8 @@ pub struct Dispatcher {
 /// network; `None` for any other query (`mesh-status.md`, `tunnel.dns`).
 pub type MeshDns = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
 
+pub(crate) type ManagedMeshFlow = (RouteInfo, Arc<dyn TcpOutbound>);
+
 /// A running tunnel's DNS cache and upstream connection pools.
 type TunnelDns = (Weak<Mutex<DnsCache>>, Weak<DnsPools>);
 
@@ -1264,7 +1266,7 @@ impl Dispatcher {
         }
     }
 
-    fn managed_mesh_flow(&self, target: &TargetAddr) -> Option<(RouteInfo, Arc<dyn TcpOutbound>)> {
+    pub(crate) fn managed_mesh_flow(&self, target: &TargetAddr) -> Option<ManagedMeshFlow> {
         let route = self
             .routed
             .as_ref()
@@ -1497,10 +1499,22 @@ impl Dispatcher {
         origin: FlowOrigin<'_>,
         http: Option<&HttpRequestHead>,
     ) -> io::Result<BoxStream> {
+        self.connect_with_managed_route(target, host, origin, http, None)
+            .await
+    }
+
+    pub(crate) async fn connect_with_managed_route(
+        &self,
+        target: &TargetAddr,
+        host: Option<&str>,
+        origin: FlowOrigin<'_>,
+        http: Option<&HttpRequestHead>,
+        managed_mesh: Option<ManagedMeshFlow>,
+    ) -> io::Result<BoxStream> {
         // One mode for the whole flow: a `set_mode` meanwhile cannot route
         // it in one mode and resolve its name in another.
         let mode = self.mode();
-        let managed_mesh = self.managed_mesh_flow(target);
+        let managed_mesh = managed_mesh.or_else(|| self.managed_mesh_flow(target));
         let unfaked = if managed_mesh.is_none() {
             self.unfake(target, host)?
         } else {
