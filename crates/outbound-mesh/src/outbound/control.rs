@@ -586,16 +586,17 @@ mod tests {
         let key = crate::secure::noise::KeyPair::from_private_ref(&[7; 32]);
         managed["node"]["private_key"] = json!(encode_key(&[7; 32]));
         managed["network"]["native_keys"] = json!([encode_key(&key.public())]);
-        let apply = |epoch: &Value, expected_revision, request_id: &str, networks, retire| {
-            run(
-                Some(&registry),
-                json!({
-                    "cmd": "mesh_apply_managed_generation", "epoch": epoch, "owner": "owner",
-                    "expected_revision": expected_revision, "request_id": request_id,
-                    "networks": networks, "retire": retire,
-                }),
-            )
-        };
+        let apply =
+            |epoch: &Value, expected_revision, request_id: &str, networks: &Value, retire| {
+                run(
+                    Some(&registry),
+                    json!({
+                        "cmd": "mesh_apply_managed_generation", "epoch": epoch, "owner": "owner",
+                        "expected_revision": expected_revision, "request_id": request_id,
+                        "networks": networks, "retire": retire,
+                    }),
+                )
+            };
         let included = json!([{"id":"office-id", "config":managed}]);
         assert_eq!(apply(&epoch, 0, "enroll", &included, false)["ok"], true);
         let before = status();

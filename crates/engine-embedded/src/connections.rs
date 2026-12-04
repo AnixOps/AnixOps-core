@@ -975,7 +975,8 @@ impl Dispatcher {
 
     /// Rewrites the destination of every matching flow before it is routed;
     /// see [`config_core::redirect`]. The rules then route the new
-    /// destination alone: the sniffed host no longer applies to it.
+    /// destination alone: the sniffed host no longer applies to it. Managed
+    /// mesh destinations retain their original address.
     pub fn with_redirects(mut self, redirects: RedirectTable) -> Self {
         self.redirects = Arc::new(redirects);
         self
@@ -1248,6 +1249,10 @@ impl Dispatcher {
         }
     }
 
+    fn managed_mesh_flow(&self, target: &TargetAddr) -> Option<(RouteInfo, Arc<dyn TcpOutbound>)> {
+        self.routed.as_ref()?.managed_mesh_flow(target)
+    }
+
     /// Picks the outbound for one flow in `mode` and records the decision.
     /// Returns the route too, so a failed connect can ask its groups to
     /// retest.
@@ -1261,12 +1266,13 @@ impl Dispatcher {
         network: RouteNetwork,
         http: Option<&HttpRequestHead>,
         guard: &ConnectionGuard,
+        managed_mesh: Option<(RouteInfo, Arc<dyn TcpOutbound>)>,
     ) -> io::Result<(Arc<dyn TcpOutbound>, RouteInfo)> {
         // Mesh networks come ahead of every mode, not only of the rules.
-        let mesh = match (mode, &self.routed) {
+        let mesh = managed_mesh.or_else(|| match (mode, &self.routed) {
             (Mode::Direct | Mode::Global, Some(routed)) => routed.mesh_flow(target),
             _ => None,
-        };
+        });
         let trace = self.detail_route_trace.load(Ordering::Relaxed);
         let (route, outbound, details) = if let Some((route, node)) = mesh {
             (route, Some(node), FlowDetails::default())
@@ -1365,6 +1371,9 @@ impl Dispatcher {
             .routed
             .as_ref()
             .filter(|routed| routed.uses_request())?;
+        if let Some((route, _)) = routed.managed_mesh_flow(target) {
+            return Some(route.outbound);
+        }
         let unfaked = self.unfake(target, host).ok()?;
         let (target, host) = match &unfaked {
             Some(named) => (named, None),
@@ -1470,7 +1479,12 @@ impl Dispatcher {
         // One mode for the whole flow: a `set_mode` meanwhile cannot route
         // it in one mode and resolve its name in another.
         let mode = self.mode();
-        let unfaked = self.unfake(target, host)?;
+        let managed_mesh = self.managed_mesh_flow(target);
+        let unfaked = if managed_mesh.is_none() {
+            self.unfake(target, host)?
+        } else {
+            None
+        };
         let (target, host) = match &unfaked {
             Some(named) => (named, None),
             None => (target, host),
@@ -1483,7 +1497,11 @@ impl Dispatcher {
             // HTTPS decryption files its HTTP messages under this connection.
             capture::note_flow(&self.tracker.capture, guard.entry.id);
         }
-        let redirected = self.redirect(target, host, origin, RouteNetwork::Tcp, http);
+        let redirected = if managed_mesh.is_none() {
+            self.redirect(target, host, origin, RouteNetwork::Tcp, http)
+        } else {
+            None
+        };
         let (target, host) = match &redirected {
             Some((new, rule, _)) => {
                 guard.set_redirect(RedirectSnapshot {
@@ -1497,8 +1515,18 @@ impl Dispatcher {
         if let TargetAddr::Ip(address) = target {
             self.note_remote(&guard, address.ip());
         }
+        let managed_target = managed_mesh.is_some();
         let (outbound, route) = self
-            .route(mode, target, host, origin, RouteNetwork::Tcp, http, &guard)
+            .route(
+                mode,
+                target,
+                host,
+                origin,
+                RouteNetwork::Tcp,
+                http,
+                &guard,
+                managed_mesh,
+            )
             .await?;
         // A device using the LAN share may not reach this computer itself
         // through DIRECT (see `crate::lan_guard`), unless a `redirects` line
@@ -1527,7 +1555,11 @@ impl Dispatcher {
         if let Some(TargetAddr::Ip(address)) = &resolved {
             self.note_remote(&guard, address.ip());
         }
-        let named = resolved.or_else(|| proxied_name(target, host, &*outbound));
+        let named = if managed_target {
+            None
+        } else {
+            resolved.or_else(|| proxied_name(target, host, &*outbound))
+        };
         let dial = named.as_ref().unwrap_or(target);
         let connected = match lan_peer {
             Some(peer) => self.connect_lan_peer(peer, &*outbound, dial, &guard).await,
@@ -1649,7 +1681,12 @@ impl Dispatcher {
     ) -> io::Result<UdpFlow> {
         // One mode for the whole flow, as for TCP.
         let mode = self.mode();
-        let unfaked = self.unfake(target, host)?;
+        let managed_mesh = self.managed_mesh_flow(target);
+        let unfaked = if managed_mesh.is_none() {
+            self.unfake(target, host)?
+        } else {
+            None
+        };
         let (target, host) = match &unfaked {
             Some(named) => (named, None),
             None => (target, host),
@@ -1667,7 +1704,11 @@ impl Dispatcher {
                 "QUIC blocked by block_quic",
             ));
         }
-        let redirected = self.redirect(target, host, origin, RouteNetwork::Udp, None);
+        let redirected = if managed_mesh.is_none() {
+            self.redirect(target, host, origin, RouteNetwork::Udp, None)
+        } else {
+            None
+        };
         let (target, host) = match &redirected {
             Some((new, rule, _)) => {
                 guard.set_redirect(RedirectSnapshot {
@@ -1684,7 +1725,16 @@ impl Dispatcher {
         // UDP failures do not retest: a node without UDP relay still passes
         // the (TCP) health check, so a retest would only cost a dial.
         let (outbound, _) = self
-            .route(mode, target, host, origin, RouteNetwork::Udp, None, &guard)
+            .route(
+                mode,
+                target,
+                host,
+                origin,
+                RouteNetwork::Udp,
+                None,
+                &guard,
+                managed_mesh,
+            )
             .await?;
         let resolved = if unfaked.is_some() {
             self.direct_target(target, &*outbound, mode).await?

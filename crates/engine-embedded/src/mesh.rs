@@ -707,17 +707,22 @@ mod tests {
         // The profile's mesh node takes the network's addresses ahead of
         // the rules; other addresses stay with the rules.
         let spec = config_core::routing::RoutingSpec {
-            rules: vec!["FINAL,DIRECT".to_string()],
+            rules: vec![
+                "USER-AGENT,example*,REJECT".to_string(),
+                "FINAL,DIRECT".to_string(),
+            ],
             groups: Vec::new(),
         };
         let direct: Arc<dyn engine_outbound::TcpOutbound> =
             Arc::new(crate::direct::DirectOutbound::new(Arc::new(TcpDialer)));
-        let routed = RoutedOutbound::new(
-            &spec,
-            direct.clone(),
-            BTreeMap::from([("mesh-office".to_string(), direct)]),
-        )
-        .unwrap();
+        let routed = Arc::new(
+            RoutedOutbound::new(
+                &spec,
+                direct.clone(),
+                BTreeMap::from([("mesh-office".to_string(), direct)]),
+            )
+            .unwrap(),
+        );
         let outbounds: BTreeMap<String, OutboundConfig> = serde_json::from_value(json!({
             "mesh-office": {"type": "mesh", "network": {"name": "embedded-office"}},
         }))
@@ -804,6 +809,34 @@ mod tests {
         assert_eq!(blocked.outbound, "mesh-withdrawn");
         assert_eq!(outbound.protocol(), TYPE_NAME);
         assert!(routed.mesh_flow(&outside).is_none());
+
+        use crate::connections::{Dispatcher, FlowOrigin, Mode};
+
+        let dispatcher = Dispatcher::routed(routed).with_redirects(
+            config_core::redirect::RedirectTable::parse(&["IP-CIDR,172.16.80.0/24,127.0.0.1:9"])
+                .unwrap(),
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for mode in [Mode::Rule, Mode::Direct] {
+                    dispatcher.set_mode(mode);
+                    let tcp = dispatcher.connect_flow(&still_captured, None).await;
+                    assert_eq!(tcp.err().unwrap().kind(), io::ErrorKind::NotConnected);
+                    let udp = dispatcher.open_udp_flow(&still_captured, None).await;
+                    assert_eq!(udp.err().unwrap().kind(), io::ErrorKind::NotConnected);
+                }
+                dispatcher.set_mode(Mode::Rule);
+                assert_eq!(
+                    dispatcher
+                        .request_route(&still_captured, None, FlowOrigin::default(), None)
+                        .await
+                        .as_deref(),
+                    Some("mesh-withdrawn")
+                );
+            });
 
         // The next profile keeps the network as it is, whichever runtime
         // stops first.

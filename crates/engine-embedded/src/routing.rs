@@ -168,6 +168,15 @@ pub(crate) type ResolvedMeshRoutes = Arc<dyn Fn(IpAddr) -> Option<MeshRoute> + S
 /// The `rule` of a flow that went to a mesh network ahead of the rules.
 pub const MESH_RULE: &str = "MESH";
 
+fn mesh_route_info(id: String) -> RouteInfo {
+    RouteInfo {
+        rule: MESH_RULE.to_string(),
+        chain: vec![id.clone()],
+        outbound: id,
+        reject: None,
+    }
+}
+
 /// Probing one member gives up after this long.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1761,6 +1770,34 @@ impl RoutedOutbound {
     /// network routes and the profile has that network's node. A name is
     /// left to the rules: intranet names come with the mesh DNS.
     pub fn mesh_flow(&self, target: &TargetAddr) -> Option<(RouteInfo, Arc<dyn TcpOutbound>)> {
+        let route = self.resolved_mesh_route(target)?;
+        let (id, node) = match route {
+            MeshRoute::Profile(id) => {
+                let node = self.nodes.get(&id)?.clone();
+                (id, node)
+            }
+            #[cfg(feature = "mesh")]
+            MeshRoute::Managed(id, node) => (id, node),
+        };
+        Some((mesh_route_info(id), node))
+    }
+
+    /// Managed destinations must retain the original address through dispatch,
+    /// including routes withdrawn since the platform installed its snapshot.
+    pub(crate) fn managed_mesh_flow(
+        &self,
+        target: &TargetAddr,
+    ) -> Option<(RouteInfo, Arc<dyn TcpOutbound>)> {
+        #[cfg(feature = "mesh")]
+        if let Some(MeshRoute::Managed(id, node)) = self.resolved_mesh_route(target) {
+            return Some((mesh_route_info(id), node));
+        }
+        #[cfg(not(feature = "mesh"))]
+        let _ = target;
+        None
+    }
+
+    fn resolved_mesh_route(&self, target: &TargetAddr) -> Option<MeshRoute> {
         let TargetAddr::Ip(address) = target else {
             return None;
         };
@@ -1769,23 +1806,7 @@ impl RoutedOutbound {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()?;
-        let (id, node) = match routes(address.ip())? {
-            MeshRoute::Profile(id) => {
-                let node = self.nodes.get(&id)?.clone();
-                (id, node)
-            }
-            #[cfg(feature = "mesh")]
-            MeshRoute::Managed(id, node) => (id, node),
-        };
-        Some((
-            RouteInfo {
-                rule: MESH_RULE.to_string(),
-                chain: vec![id.clone()],
-                outbound: id,
-                reject: None,
-            },
-            node,
-        ))
+        routes(address.ip())
     }
 
     /// Names devices by the address their connections come from, for

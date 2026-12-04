@@ -284,7 +284,8 @@ async fn building_an_outbound_starts_nothing_until_the_engine_commits() {
     let engine = hold.engine().clone();
     engine
         .registry()
-        .commit(std::mem::take(&mut *built.lock().unwrap()));
+        .commit(std::mem::take(&mut *built.lock().unwrap()))
+        .expect("adopt the built network");
     let networks = engine.registry().networks();
     assert_eq!(networks.len(), 1);
     let instance = networks[0].instance.clone().unwrap();
