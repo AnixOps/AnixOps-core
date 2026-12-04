@@ -1,0 +1,57 @@
+name: Start Core 0.4 candidate checks
+
+on:
+  push:
+    branches: [codex/core-04-validation-dispatch]
+    paths: [.github/workflows/start-core-04-candidate-checks.yml]
+
+permissions: {}
+
+concurrency:
+  group: core-04-validation-dispatch-803138557b585c315fb747a662edc9ebc4c61507
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    if: github.repository == 'AnixOps/AnixOps-core'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Start existing validation at the frozen release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/${GITHUB_REPOSITORY}"
+          branch=release/0.4
+          sha=803138557b585c315fb747a662edc9ebc4c61507
+          dispatch() {
+            local workflow="$1" filter existing tip response url
+            shift
+            filter='.workflow_runs[0].html_url // empty'
+            if [[ "${workflow}" == mesh-e2e.yml ]]; then
+              filter='[.workflow_runs[] | select(.display_title == "Mesh end-to-end (10 rounds, all scenarios)")][0].html_url // empty'
+            fi
+            existing="$(gh api --method GET "${api}/actions/workflows/${workflow}/runs" \
+              -f branch="${branch}" -f head_sha="${sha}" -f event=workflow_dispatch \
+              -F per_page=30 --jq "${filter}")"
+            if [[ -n "${existing}" ]]; then
+              printf -- '- %s already started at `%s` (%s)\n' "${workflow}" "${sha}" "${existing}" >> "${GITHUB_STEP_SUMMARY}"
+              return
+            fi
+            tip="$(gh api "${api}/git/ref/heads/${branch}" --jq '.object.sha')"
+            if [[ "${tip}" != "${sha}" ]]; then
+              echo '::error::The maintenance branch no longer points to the frozen candidate.'
+              return 1
+            fi
+            response="$(gh api --method POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+              "${api}/actions/workflows/${workflow}/dispatches" -f ref="${branch}" "$@")"
+            url="$(jq -r '.html_url // empty' <<< "${response}")"
+            printf -- '- %s requested at `%s` (%s)\n' "${workflow}" "${sha}" \
+              "${url:-${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/${workflow}}" >> "${GITHUB_STEP_SUMMARY}"
+          }
+          dispatch ci.yml
+          dispatch mesh-e2e.yml -f 'inputs[repeat]=10' -f 'inputs[only]='
