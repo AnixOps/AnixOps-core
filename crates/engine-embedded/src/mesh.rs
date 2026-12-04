@@ -812,7 +812,7 @@ mod tests {
 
         use crate::connections::{Dispatcher, FlowOrigin, Mode};
 
-        let dispatcher = Dispatcher::routed(routed).with_redirects(
+        let dispatcher = Dispatcher::routed(routed.clone()).with_redirects(
             config_core::redirect::RedirectTable::parse(&["IP-CIDR,172.16.80.0/24,127.0.0.1:9"])
                 .unwrap(),
         );
