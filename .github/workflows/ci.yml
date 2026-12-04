@@ -1492,6 +1492,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-apple-ios
+          rustup component add llvm-tools
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1517,9 +1518,14 @@ jobs:
           test -s target/aarch64-apple-ios/release/libnode_import.a
           test -f crates/engine-embedded/include/networkcore_ios_runtime.h
           test -f crates/node-import/include/networkcore_import.h
+          # Rust archives can contain LLVM bitcode newer than Xcode's nm supports.
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          nm="$(rustc --print sysroot)/lib/rustlib/${host}/bin/llvm-nm"
+          test -x "${nm}"
           for archive in libengine_embedded.a libnode_import.a; do
             symbols="${RUNNER_TEMP}/${archive}.symbols.txt"
-            xcrun nm -gjU "target/aarch64-apple-ios/release/${archive}" > "${symbols}"
+            "${nm}" --defined-only --extern-only --format=just-symbols \
+              "target/aarch64-apple-ios/release/${archive}" > "${symbols}"
             grep -Fxq '_networkcore_import_mesh_device_codec_version' "${symbols}"
             grep -Fxq '_networkcore_import_mesh_device_codec' "${symbols}"
           done
