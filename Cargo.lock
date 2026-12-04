@@ -2097,6 +2097,7 @@ dependencies = [
  "engine-outbound",
  "libc",
  "mesh-bridge",
+ "node-runtime",
  "outbound-mesh",
  "platform-windows",
  "ring",

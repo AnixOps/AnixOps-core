@@ -2824,14 +2824,17 @@ mod tests {
     use serde_json::json;
 
     /// A managed network of the secure mode, without a native key list.
-    fn settings() -> MeshSettings {
-        let config = json!({
+    fn network_config() -> serde_json::Value {
+        json!({
             "config_version": 1,
             "network": {"name": "office", "secret": "s3cret"},
             "node": {"address": "10.150.0.5/16", "role": "full"},
             "peers": [{"server": "203.0.113.10", "port": 11010}],
-        });
-        serde_json::from_value::<MeshConfig>(config)
+        })
+    }
+
+    fn settings() -> MeshSettings {
+        serde_json::from_value::<MeshConfig>(network_config())
             .unwrap()
             .validate()
             .unwrap()
@@ -2982,21 +2985,42 @@ mod tests {
 
     #[tokio::test]
     async fn bridges_off_and_unmarked_never_reach_the_host() {
+        use node_runtime::{default_registry, Node};
+
         let dir = temp_dir("bridge-off");
         remove_beside(&dir);
         let host = Arc::new(CountingHost::default());
-        let mesh = open_on(&dir, false, &host);
-        assert_eq!(mesh.features(), FEATURES);
-        let status = mesh
-            .apply(vec![waiting("mesh-cn", "office")], None)
-            .await
-            .unwrap();
+        let mesh = Arc::new(open_on(&dir, false, &host));
+        let node = Node::new(default_registry(), false).with_mesh(mesh.clone());
+        let assert_unavailable = || {
+            assert_eq!(mesh.features(), FEATURES);
+            let features = node.features();
+            assert!(features.contains(&"mesh"));
+            assert!(!features.contains(&mesh_bridge::FEATURE));
+            assert_eq!(host.calls(), 0);
+        };
+        assert_unavailable();
+
+        // Exercise the management parser and real mesh replacement. This
+        // network waits for native keys; it needs neither a socket nor a TUN.
+        let mut network = network_config();
+        network["tag"] = json!("mesh-cn");
+        let body = serde_json::to_vec(&json!({ "networks": [network] })).unwrap();
+        let status = node.apply_mesh(&body).await.unwrap();
+        assert_eq!(status.networks.len(), 1);
+        assert_eq!(status.networks[0].tag, "mesh-cn");
+        assert!(!status.networks[0].running);
         assert!(status.alerts.is_empty());
-        mesh.apply(Vec::new(), None).await.unwrap();
+        assert_unavailable();
+
+        let cleared = node.apply_mesh(br#"{"networks":[]}"#).await.unwrap();
+        assert!(cleared.networks.is_empty());
+        assert_unavailable();
+        drop(node);
         drop(mesh);
         assert_eq!(host.calls(), 0);
-        // Not even the host lock is taken.
-        assert!(!dir.with_extension("lock").exists());
+        // Not even the host lock file was created in the private host directory.
+        assert!(!dir.with_extension("host").join("host.lock").exists());
         remove_beside(&dir);
     }
 

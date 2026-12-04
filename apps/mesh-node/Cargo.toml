@@ -56,6 +56,10 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Threading",
 ] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+# Exercise the real management parser with the mesh tests' isolated, counted host.
+node-runtime = { path = "../../crates/node-runtime", default-features = false }
+
 [dev-dependencies]
 # `region::round::measure_accepting`: a round against loopback responders.
 outbound-mesh = { path = "../../crates/outbound-mesh", features = ["test-support"] }
