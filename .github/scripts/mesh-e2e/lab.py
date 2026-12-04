@@ -210,7 +210,8 @@ class ManagedNode:
         self.stderr_path = os.path.join(lab.workdir, f"{name}.stderr")
         config = {"management": {"listen": f"127.0.0.1:{self.PORT}", "token": self.TOKEN},
                   "mesh_state_dir": self.state}
-        config.update({switch: True for switch in switches})
+        # A list enables named switches; a mapping can also explicitly opt out.
+        config.update(switches if isinstance(switches, dict) else dict.fromkeys(switches, True))
         with open(self.path, "w", encoding="utf-8") as handle:
             json.dump(config, handle)
         os.chmod(self.path, 0o600)
