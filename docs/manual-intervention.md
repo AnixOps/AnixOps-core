@@ -2,6 +2,10 @@
 
 本文件记录当前无法由本地自动化完成、需要人工处理的事项。
 
+## 0.4 三项能力默认值演练（禁止直接发布）
+
+此演练仅覆盖区域、宿主组和骨干。升级时希望保持原行为的节点应显式设为 `false`。当前公开候选并未更改默认值。发版前在最终提交独立复核适用的审计项、验证升级与回退及公私有十轮结果；此清单和普通 PR CI 均不表示已通过。自定义路径和外部桥接继续要求显式开启。
+
 ## 0.4 路径与宿主组独立审计
 
 路线 #438 的 R8、R21、R25 在默认启用前仍须通过独立审计。
@@ -512,17 +516,17 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 - 活动标记在 `/run`（挂载命名空间），桥接表在网络命名空间：在容器或独立网络命名空间中运行节点程序时，同一网络命名空间里的所有节点程序必须看到同一个 `/run`，各命名空间之间也不要共享 `/run`，否则一个命名空间的标记会让另一个命名空间的进程去清理（或漏掉清理）（#395 审计 R6）。
 - 开发构建：#347 至 #395 之间（未发布）的节点程序崩溃时不写标记，留下的 `anixops_bridge_` 表不会被新内核自动清除，需按上文手工删除（#395 审计 L4）。正式发布的内核 0.3.0 起都写标记。
 
-## 组网区域间骨干默认关闭（运维）
+## 组网区域间骨干开关（运维）
 
-- 区域间骨干（规范 §17.3，内核 0.4）在审计通过前默认关闭。边界节点需由运维在 `anixcore` 配置中写 `"mesh_backbone": true` 才开启；面板只有在节点声明 `mesh_backbone` 后才能下发 `backbone` 节。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 区域间骨干（规范 §17.3，内核 0.4）在已发布候选中默认关闭。本演练构建默认开启，可在 `anixcore` 配置中写 `"mesh_backbone": false` 退出；面板只有在节点声明 `mesh_backbone` 后才能下发 `backbone` 节。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## 组网自定义路径默认关闭（运维）
 
 - 自定义路径（`routing.paths`，规范 §17.2）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_paths": true` 才开启；未开启时节点不声明 `mesh_paths`，带 `routing.paths` 或 `node.waypoint_relay: true` 的 `PUT /v1/mesh` 整份返回 400（`paths_disabled`），运行中的网络不变。独立运行的 `anixops-mesh run` 不受该开关约束。面板与 Agent 只在节点声明 `mesh_paths` 后下发路径。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
 
-## 组网宿主组默认关闭（运维）
+## 组网宿主组开关（运维）
 
-- 宿主组（`host_groups`，规范 §15.7，内核 0.4）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_host_groups": true` 才开启；未开启时节点不声明 `mesh_host_groups`，任一网络带非空 `host_groups` 的 `PUT /v1/mesh` 整份返回 400（`host_groups_disabled`），运行中的网络不变，组地址段不通告、不进入 DNS 应答与反向区。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_host_groups` 后下发 `host_groups`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 宿主组（`host_groups`，规范 §15.7，内核 0.4）在已发布候选中默认关闭。本演练构建默认开启，可在 `anixcore` 配置中写 `"mesh_host_groups": false` 退出；未开启时节点不声明 `mesh_host_groups`，任一网络带非空 `host_groups` 的 `PUT /v1/mesh` 整份返回 400（`host_groups_disabled`），运行中的网络不变，组地址段不通告、不进入 DNS 应答与反向区。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_host_groups` 后下发 `host_groups`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## 组网宿主组的部署要求（面板与机主）
 
@@ -532,9 +536,9 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 - 本机当前是否在通告某组可从状态读出（机主）：`GET /v1/mesh` 的 `networks[].hostGroups[]` 给出每个组的 `role`、`advertising` 与 `withheld`。部署工具（例如 keepalived 的 track 脚本）可据 `advertising` 切换虚拟机的下一跳，不必只靠观察路由。独立节点状态行仍不含该字段。升级前核对（运维，需求 R21）：每个网络的 `subnets.advertise`、`external_bridge.routes` 与本机担任网关或备用网关的宿主组数合计须不超过 256；原先超限、靠截断运行的配置，升级后独立节点不会启动，受管 `PUT /v1/mesh` 返回 `Invalid`（400，`subnets_over_limit`）。
 - macOS 网关对宿主组只转发、不做地址转换，Windows 节点不能担任宿主组网关（机主与面板，需求 R21，审计 L-6）：macOS 的 pf `nat` 规则只针对普通通告子网，组地址段只开转发，所以组内虚拟机或主机必须把区域虚拟子网的路由指回该网关（通常就是它们的默认网关），否则回程到不了。Windows 的 WinNAT 按内部前缀转换、不能排除目的地，Windows 节点无法在不转换地址的前提下承载组地址段，因此让出全部组地址段（告警 `advertise_withdrawn`：Windows cannot carry host group ranges without address translation; this node does not advertise them, so the group needs a gateway on another platform），该组须有另一平台的网关承载；普通通告子网的 WinNAT 行为不变。macOS 与 Windows 的主机侧告警随 `host_groups` 的变化更新，已从组中删除的地址段不再列出。面板后续：不要选 Windows 节点作为宿主组的网关或备用网关；Windows 网关会在状态 `hostGroups[].withheld = true` 中显示该组地址段，并带告警 `advertise_withdrawn`，面板可据此提示。
 
-## 组网区域测量默认关闭（运维）
+## 组网区域测量开关（运维）
 
-- 区域归属与迁区测量（实现附录 D.9，内核 0.4）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_regions": true` 才开启；未开启时节点不声明 `mesh_region_probe` 与 `mesh_region_request_state`，带顶层 `region` 或任一网络带 `region_request`（均含 `null`）的 `PUT /v1/mesh` 整份返回 400（`regions_disabled`），运行中的网络不变，不启动区域测量与边界探测应答器，`region_probe` 恒为 `null`。无 Agent 设备模式在 `enroll --regions` 之后声明 `mesh_region_probe` 与 `mesh_region_request_state`（设备自行启用，不读 `anixcore` 配置）。面板与 Agent 只在节点声明 `mesh_region_probe` 后下发 `region`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 区域归属与迁区测量（实现附录 D.9，内核 0.4）在已发布候选中默认关闭。本演练构建默认开启，可在 `anixcore` 配置中写 `"mesh_regions": false` 退出；未开启时节点不声明 `mesh_region_probe` 与 `mesh_region_request_state`，带顶层 `region` 或任一网络带 `region_request`（均含 `null`）的 `PUT /v1/mesh` 整份返回 400（`regions_disabled`），运行中的网络不变，不启动区域测量与边界探测应答器，`region_probe` 恒为 `null`。无 Agent 设备模式在 `enroll --regions` 之后声明 `mesh_region_probe` 与 `mesh_region_request_state`（设备自行启用，不读 `anixcore` 配置）。面板与 Agent 只在节点声明 `mesh_region_probe` 后下发 `region`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## Windows 组网主机锁跨会话互斥（维护者实机确认）
 
