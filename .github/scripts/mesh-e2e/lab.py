@@ -193,22 +193,30 @@ class Node:
 class ManagedNode:
     """An `anixcore` process driven through `PUT /v1/mesh`, as an Agent does.
 
-    The management API listens on the namespace's own loopback, so every
-    managed node uses the same port without clashing.
+    The management API listens on the namespace's own loopback. Nodes on
+    different machines may reuse the default port; co-located nodes must not.
+
+    `kernel_defaults=True` runs the node with the configuration an upgraded
+    0.3.x node has, that is without any capability switch, so that it gets
+    the kernel's release defaults (0.4.0 final: all five on). Without it the
+    five switches are written as false first, the pre-0.4.0 setup, and only
+    the named ones are turned on. Data-plane scenarios that prove the
+    release configuration pass it.
     """
 
     PORT = 10085
     TOKEN = "mesh-e2e"
 
-    def __init__(self, lab, machine, name, switches, kernel_defaults=False):
+    def __init__(self, lab, machine, name, switches, kernel_defaults=False, *, port=PORT):
         self.lab = lab
         self.machine = machine
         self.name = name
+        self.port = port
         self.state = os.path.join(lab.workdir, f"{name}-state")
         self.path = os.path.join(lab.workdir, f"{name}-anixcore.json")
         self.stdout_path = os.path.join(lab.workdir, f"{name}.stdout")
         self.stderr_path = os.path.join(lab.workdir, f"{name}.stderr")
-        config = {"management": {"listen": f"127.0.0.1:{self.PORT}", "token": self.TOKEN},
+        config = {"management": {"listen": f"127.0.0.1:{self.port}", "token": self.TOKEN},
                   "mesh_state_dir": self.state}
         if not kernel_defaults:
             # Kernel 0.4.0 ships these five on when omitted. Scenarios that
@@ -243,7 +251,7 @@ class ManagedNode:
 
     def call(self, method, path, body=None):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mgmt.py")
-        args = ["python3", "-I", script, method, path, self.TOKEN, str(self.PORT)]
+        args = ["python3", "-I", script, method, path, self.TOKEN, str(self.port)]
         if body is not None:
             body_path = os.path.join(self.lab.workdir, f"{self.name}-body.json")
             with open(body_path, "w", encoding="utf-8") as handle:
@@ -647,10 +655,10 @@ class Lab:
             self.keys[name] = x25519_keypair(self.workdir, name)
         return self.keys[name]
 
-    def managed(self, machine, name, switches=(), *, kernel_defaults=False):
+    def managed(self, machine, name, switches=(), *, kernel_defaults=False, port=ManagedNode.PORT):
         if not self.anixcore:
             raise LabError("this scenario needs --anixcore")
-        node = ManagedNode(self, machine, name, switches, kernel_defaults)
+        node = ManagedNode(self, machine, name, switches, kernel_defaults, port=port)
         self.nodes.append(node)
         return node
 
