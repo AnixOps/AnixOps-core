@@ -986,9 +986,20 @@ fn member_path_state(paths: &[PathStatus], addresses: &[IpAddr]) -> (&'static st
     }
 }
 
+/// The latency of a member: the direct link's RTT, and only when the shown
+/// path has no relay (`mesh-status.md`, `members[].latency_ms`).
+fn shown_latency(path_len: usize, rtt: Option<Duration>) -> Option<u32> {
+    if path_len == 1 {
+        rtt.map(|rtt| u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX))
+    } else {
+        None
+    }
+}
+
 fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
     let table = node.route_table();
     let fewest = node.fewest_hops();
+    let custom = node.custom_routes();
     node.paths()
         .into_iter()
         .map(|(peer, route)| {
@@ -999,19 +1010,16 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
             // A member with an `active` or `first_hop_only` custom path
             // shows the route it is expected to take (`mesh-status.md`,
             // `members[].path`).
-            let path = node
-                .custom_route(peer)
+            let path = custom
+                .get(&peer)
+                .cloned()
                 .unwrap_or_else(|| route.path.clone());
             let via = match path.split_last() {
                 Some((_, relays)) => relays.to_vec(),
                 None => Vec::new(),
             };
-            let rtt = if route.hops == 1 {
-                node.latency(peer)
-            } else {
-                None
-            };
-            let latency_ms = rtt.map(|rtt| u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX));
+            // Only a member shown as directly connected has a latency.
+            let latency_ms = shown_latency(path.len(), node.latency(peer));
             let (path_state, unreachable) = member_path_state(paths, &addresses);
             let info = node.peer_info(peer);
             Member {
@@ -1535,6 +1543,16 @@ async fn serve_udp(socket: UdpSocket, shared: Shared) {
 mod tests {
     use super::*;
     use crate::config::{HostGroup, ListenConfig, MeshConfig};
+
+    #[test]
+    fn latency_is_only_shown_for_a_direct_path() {
+        let rtt = Some(Duration::from_millis(12));
+        assert_eq!(shown_latency(1, rtt), Some(12));
+        assert_eq!(shown_latency(1, None), None);
+        // A direct neighbour shown through a custom path's waypoint.
+        assert_eq!(shown_latency(2, rtt), None);
+        assert_eq!(shown_latency(0, rtt), None);
+    }
 
     fn settings(address: &str, role: &str) -> MeshSettings {
         let config = serde_json::json!({
