@@ -47,7 +47,7 @@
 | R4 | 采纳：各客户端平台共用内核实现，无 Agent 部署另含 OpenWrt。 | `crates/engine-embedded/`、`crates/outbound-mesh/`、`apps/mesh-node/`；多平台构建在 CI，OpenWrt 为 R32/R35。 | 规范与实现均待独立审计；须以同一候选提交的各平台 CI 与实际客户端验收补证。 |
 | R5 | 采纳：组网仅承载虚拟网段与已接受通告子网，不作为公网出口。 | `crates/outbound-mesh/`；E06、E07。 | 规范与实现均待独立审计。 |
 | R7 | 采纳：默认按延迟或跳数选路。 | `crates/outbound-mesh/src/`；E03。 | 规范与实现均待独立审计。 |
-| R8、R9 | 暂缓纳入 0.4 正式承诺；属于 0.5 范围。 | `crates/outbound-mesh/`；P07/P08 已启用，覆盖独立 `anixops-mesh` 的严格路径、不可达回落与报告；不覆盖 managed 开关、Agent 或 UI。 | 0.5 独立审计待完成；场景结果不代表 managed/Agent/UI 验收。 |
+| R8、R9 | 暂缓纳入 0.4 正式承诺；属于 0.5 范围。 | `crates/outbound-mesh/`；P07/P08 已启用，覆盖独立 `anixops-mesh` 的严格路径、不可达回落与报告；不覆盖 managed 开关、Agent 或 UI。内核 0.4.0 起运维开关 `mesh_paths` 默认开启（2026-12-04 维护者决定，配置写 `false` 关闭），这只改默认值，不改变本项暂缓与审计状态；`managed_switches.py` 覆盖省略与逐项关闭。 | 0.5 独立审计待完成，审计是 0.4.0 打 tag 的阻断条件之一（见 [manual-intervention.md](manual-intervention.md)）；场景结果不代表 managed/Agent/UI 验收。 |
 | R10 | 采纳：桌面/服务器完整节点，iOS/Android 接入端。 | `apps/mesh-node/`、`crates/outbound-mesh/`；E03–E06、P04、P09；客户端实现见 `anixops-net`。 | 规范与实现均待独立审计；跨平台与客户端 RC 验收待补。 |
 | R11 | 采纳：不新增本机或远程管理监听，使用现有内核控制接口。 | `docs/architecture/mesh-status.md`、`crates/engine-embedded/`；各场景通过现有控制接口下发/读取。 | 规范与实现均待独立审计；需复核所有目标平台无新增监听。 |
 | R12（内核部分） | 采纳：启动前检测端口、网卡/路由冲突及重复身份。 | `apps/mesh-node/`；E10；启动冲突合同与测试。 | 规范与实现均待独立审计；真实宿主冲突情况待现场验收。 |
@@ -60,10 +60,10 @@
 | R28 | 采纳：内网域名由内核本机应答，重名时返回全部地址并标出。 | `crates/outbound-mesh/src/dns/`、`docs/architecture/mesh-status.md`；P10 已启用。 | DNS 与快照实现按独立审计记录核验；跨网络短名重名修复见 PR #439，0.3.1 回挑状态按发布记录核验。 |
 | R29 | 采纳：基础节点固定地址，个人设备地址按身份粘滞分配；固定地址冲突不让位。 | `crates/outbound-mesh/src/address_allocations.rs`、`claims.rs` 与地址冲突状态/测试；客户端、面板分配职责见相应仓库。 | 内核分配与冲突处理按独立审计记录核验；面板地址分配见对应项目记录。 |
 | R32、R35 | 采纳：OpenWrt 仅交付独立组网包、UCI/procd 与 LuCI；ARMv5/MIPS 按本次范围推迟。 | `docs/deploy/openwrt.md`、`docs/deploy/mesh-device.md`；P11 待启用。 | 包构建与设备安装验收分开记录；P11、真机安装/回滚和签名 feed 回执待补。 |
-| R36（后续需求） | 采纳：受管场景外部桥接只允许指定来源访问指定地址。 | `docs/architecture/mesh-bridge.md`、`CHANGELOG.md`；P09 已启用，覆盖受管节点、白名单与入站限制；默认开关仍关闭。 | 公开候选十轮 run 中 P09 为 10/10；真实部署防火墙及 IPv6 转发配置须另附现场证据。PR #549 的宿主路由测试修复已合入 main，不属于 `v0.4.0-rc.1`。 |
+| R36（后续需求） | 采纳：受管场景外部桥接只允许指定来源访问指定地址。 | `docs/architecture/mesh-bridge.md`、`CHANGELOG.md`；P09 已启用，覆盖受管节点、白名单与入站限制；外部桥接开关 `mesh_external_bridge` 自内核 0.4.0 起默认开启（2026-12-04 维护者决定，写 `false` 关闭），进程只在装入带 `external_bridge` 的网络时取主机锁；`managed_switches.py`、E15、`anixcore-upgrade-rollback.py` 覆盖。 | 公开候选十轮 run 中 P09 为 10/10；真实部署防火墙及 IPv6 转发配置须另附现场证据。PR #549 的宿主路由测试修复已合入 main，不属于 `v0.4.0-rc.1`。 |
 | 0.3.1 R28 N-7 | 采纳：本地区没有可应答记录时，同一网络内合并其他地区的短名应标重名。 | 嵌入式引擎和独立节点共用名字表（`crates/outbound-mesh/src/dns/mod.rs`）及 DNS 与快照回归；PR #439。 | 待独立审计；回挑与 RC 验收见 [0.3.x 路线](roadmap-0.5.md#32-03x-剩余补丁版只收修复)。 |
 
-注：本文原始编号为 R1–R35；R36 是后续路线与 E2E 场景引用的外部网络桥接需求，单独列出以避免遗漏。R8/R9 属于后续 0.5 目标而非 0.4 完成项。所有「待独立审计」均须由未参与实现的评审人分别评审规范和实现后再更新，不得仅以 PR CI 或演练结果改为通过。
+注：本文原始编号为 R1–R35；R36 是后续路线与 E2E 场景引用的外部网络桥接需求，单独列出以避免遗漏。R8/R9 属于后续 0.5 目标而非 0.4 完成项（其运维开关 `mesh_paths` 自内核 0.4.0 起默认开启，仅为默认值，不改变此项范围与审计状态）。所有「待独立审计」均须由未参与实现的评审人分别评审规范和实现后再更新，不得仅以 PR CI 或演练结果改为通过。
 
 ## 范围索引：跨仓需求
 
