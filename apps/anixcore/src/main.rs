@@ -245,10 +245,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         config.mesh_state_dir = Some(dir.clone());
         // `mesh_external_bridge` is on by default too, but it is listed only
-        // when the host lock and nftables probe succeed, which a unit test
-        // must not depend on or take the host lock for: it is switched off
-        // here and the default itself is asserted in `node-runtime`'s
-        // config tests and the managed_switches e2e check.
+        // when the nftables probe succeeds and the host directory is fit,
+        // which a unit test must not depend on or create the host directory
+        // for: it is switched off here. The default itself is asserted in
+        // `node-runtime`'s config tests, the bridge's lock behaviour in
+        // `mesh-node`'s managed tests, and the listing in the
+        // managed_switches e2e check.
         assert!(config.mesh_external_bridge);
         config.mesh_external_bridge = false;
         let node = with_mesh(Node::new(default_registry(), false), &config);
