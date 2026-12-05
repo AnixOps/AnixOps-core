@@ -49,9 +49,14 @@ or bridge is active without the matching section in a `PUT /v1/mesh` body.
 Old-network migration (`mesh_legacy_forwarding`) stays an explicit opt-in.
 
 External network bridges of those networks (spec §15.12) are on by
-default. On Linux `anixcore` then takes the host lock when it starts,
-probes nftables and lists `mesh_external_bridge`, holding the lock until it
-exits; it installs no rule until a network carries `external_bridge`. With
+default. On Linux `anixcore` then probes nftables (one transaction, no
+lock) and checks the host directory when it starts, and lists
+`mesh_external_bridge` if both work. It holds no host lock and installs no
+rule until an authenticated `PUT /v1/mesh` carries a network with
+`external_bridge`: it takes the lock then, for those networks only (busy: only
+they are refused, with `external_bridge_lock_held`), and lets go when no
+network bridges any more, so an `anixops-mesh run` subnet router on the same
+host keeps working. With
 `"mesh_external_bridge": false`, `anixcore` never runs
 `nft` or touches conntrack, except to remove, under the host lock, the
 bridge tables a node program left on this host (marked by

@@ -4,10 +4,16 @@
 
 ## 0.4 路径与宿主组独立审计
 
-路线 #438 的 R8、R21、R25 在默认启用前仍须通过独立审计。
-#435 L-1 的启动前热更新回归须合入并通过 GitHub Actions 的 `CI summary`，
-覆盖路径状态与宿主组网段通告。`mesh_paths` 与 `mesh_host_groups` 原定须同时满足这两项条件才默认启用；
-2026-12-04 维护者决定内核 0.4.0 正式版五项开关（`mesh_regions`、`mesh_host_groups`、`mesh_backbone`、`mesh_external_bridge`、`mesh_paths`）一律默认开启，这一决定取代上述门槛。独立审计与回归的结论仍须在发布前补录；审计未通过时运维可在配置中把对应开关写为 `false`。
+路线 #438 的 R8、R21、R25 以及外部桥接默认值（`mesh_external_bridge`）在打内核 0.4.0 正式版 tag 之前须通过独立审计，**这是阻断条件**：审计未通过不得打 tag、不得发布。
+2026-12-04 维护者决定内核 0.4.0 正式版五项开关（`mesh_regions`、`mesh_host_groups`、`mesh_backbone`、`mesh_external_bridge`、`mesh_paths`）一律默认开启；这只决定默认值，不取代审计。运维可在配置中把某项写为 `false`，但这是运维的选择，不能当作审计不通过的补救，也不能代替审计签字。
+
+打 tag 前必须完成：
+
+- R8（#452 路径整改）、R21 与 R25（#454 宿主组整改）的独立审计，并汇总 #454 复审 6 项低危的处置。审计记录放在 `/mnt/project-files/mesh/audits/`（R8 目前没有任何审计）。
+- 外部桥接默认值的独立审计与启用前条件（证据与决策边界见 [mesh-bridge-default-audit-evidence.md](architecture/mesh-bridge-default-audit-evidence.md)）：同宿主并发与共存（`managed_switches.py`、E15）、nftables 探测、升级回退演练（`anixcore-upgrade-rollback.py`），以及在同一候选提交上运行完整 `Mesh end-to-end`（含 P04、P07、E13、P09 的 RC 十轮）。
+- 同一候选提交的完整 CI（`CI summary` 为 success）。
+
+已满足的条件：#435 L-1 的启动前热更新回归已由 #442（`5bdd067f`）合入，`crates/outbound-mesh/src/driver.rs` 的单测 `routing_changes_sent_before_the_driver_runs_are_applied` 覆盖路径与宿主组网段通告，在 `release/0.4` 上存在；该项不再是未决门槛。
 
 ## v0.2.0 Release Acceptance Gate
 
@@ -503,8 +509,8 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 
 - 主机上另有防火墙在 forward 方向默认丢弃时（例如某些容器运行时把 forward 默认策略设为丢弃，或主机防火墙未放行转发），需要管理员在该防火墙中放行「组网网卡 → 外部网卡」及其回程，否则桥接流量被它丢弃。内核不替其他防火墙改配置。
 - 内核只在需要时打开 IPv4 转发，并在最后一个桥接拆除后恢复原值；IPv6 转发从不修改（打开后 Linux 会在默认设置的网卡上忽略路由通告）。桥接带 IPv6 外部地址时，状态中出现告警 `external_bridge_ipv6_forwarding_off`，需要管理员确认主机 IPv6 地址来自静态配置或已设置 `accept_ra = 2` 后，手工打开 `net.ipv6.conf.all.forwarding`。
-- 外部网络桥接（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）：省略 `mesh_external_bridge` 时，Linux 上的 `anixcore` 启动即取主机锁并探测 nftables，成功后声明 `mesh_external_bridge`，锁持有到进程退出；没有网络带 `external_bridge` 节时不安装任何规则。需要保持旧行为（不取锁、不声明）的运维在 `anixcore` 配置中写 `"mesh_external_bridge": false`。面板只有在节点声明 `mesh_external_bridge` 后才能下发 `external_bridge`。
-- 把 `mesh_external_bridge` 从开改回关后，内核在下次启动时按标记清除桥接表，但不再声明能力，Agent 观察不到这次清理，该网络在 Agent 一侧会一直带着 `external_bridge_downgrade_residue`，面板也不释放地址保留（#395 审计 M1）。确认 `nft list tables` 中已没有 `anixops_bridge_` 开头的 `inet` 表后，由运维删除 Agent 状态目录中 `/var/lib/anixops-agent/mesh/bridged.json` 里对应的记录（只有这一个网络时可删除整个文件）。另外，旧版内核的配置拒绝未知字段，遇到 `mesh_external_bridge` 会拒绝整份配置；写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段（#395 审计 I2）。
+- 外部网络桥接（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）：省略 `mesh_external_bridge` 时，Linux 上的 `anixcore` 启动只探测 nftables（不取主机锁）并检查主机目录，成功后声明 `mesh_external_bridge`；主机锁只在经认证的 `PUT /v1/mesh` 装入带 `external_bridge` 的网络时才取，没有桥接时放开，所以同一主机上的 `anixops-mesh run` 子网路由或第二个节点程序不受影响，不必为此写 `false`。锁被占时只有带 `external_bridge` 的网络被拒绝并带 `external_bridge_lock_held`，其余网络与节点状态不变。非 root 或主机目录不存在时不声明能力，不给网络加告警；没有 `nft` 的主机启动时打印一行说明。需要保持旧行为（不探测、不声明）的运维在 `anixcore` 配置中写 `"mesh_external_bridge": false`。面板只有在节点声明 `mesh_external_bridge` 后才能下发 `external_bridge`。
+- 把 `mesh_external_bridge` 从开改回关后，内核在下次启动时按标记清除桥接表，但不再声明能力，Agent 观察不到这次清理，该网络在 Agent 一侧会一直带着 `external_bridge_downgrade_residue`，面板也不释放地址保留（#395 审计 M1）。确认 `nft list tables` 中已没有 `anixops_bridge_` 开头的 `inet` 表后，由运维删除 Agent 状态目录中 `/var/lib/anixops-agent/mesh/bridged.json` 里对应的记录（只有这一个网络时可删除整个文件）。另外，v0.3.0 起内核的配置已认识 `mesh_external_bridge` 等五个开关字段，回退到 0.3.x 不会因这些字段拒绝配置；回退的风险是 0.3.x 与 0.4.0-rc.1 默认关闭，没有写 `true` 时能力消失，Agent 重写 `anixcore` 配置时要保留已写的开关（#395 审计 I2，#559 审计 M-4）。
 - 节点程序崩溃后，下次启动会清除残留的桥接规则（规范 §15.12 第 9 条；依据主机级标记 `/run/anixops-mesh-host/bridge-active`（没有 `/run` 的主机如 OpenWrt 上为 `/var/run/anixops-mesh-host/bridge-active`，`anixops-mesh host-dir` 打印主机目录；旧标记同理），任何节点程序启动时持锁清理，与开关无关），但不改 IPv4 转发：它无法判断主机原先是否打开。若主机原本不转发，且该节点不再承担桥接，由管理员把 `net.ipv4.ip_forward` 改回 0。内核降级到不声明 `mesh_external_bridge` 的版本前，应先停掉旧内核（退出时清除规则），否则由运维删除名称以 `anixops_bridge_` 开头的 `inet` 表；删表前先用 `nft list table inet <表名>` 记下其中的 `allow`、`routes` 名单，删表后按来源和目的删除经桥接的连接跟踪条目（如对每对网段执行 `conntrack -D -s <来源> -d <目的>`），否则已建立的连接会继续通信直到超时（规范 §15.12，#357 复核 Y3）。
 - 桥接节点需要安装 nftables（`nft` 位于 `/usr/sbin`、`/sbin` 或 `/usr/bin`），内核版本需支持 `inet` 表的源地址转换（Linux 5.2 及以上）。缺少时应用失败，告警 `external_bridge_apply_failed`。
 - 状态中出现 `external_bridge_lock_held`：同一主机上另有节点程序持有 `/run/anixops-mesh-host/host.lock`。内核启动时会等约 2 秒，之后不再重试，告警保留到进程退出。用 `fuser -v /run/anixops-mesh-host/host.lock`（或 `lsof`）找出持锁进程（旧版本的节点程序持有旧锁 `/run/anixops-mesh-host.lock`，0.5.0 移除，同样检查）；`detail` 若是主机目录 `/run/anixops-mesh-host/` 的问题（目录缺失而节点不是 root、是符号链接、组或其他用户可写、属主不符），按 `detail` 修正：目录应为 0700，属主为节点运行的用户；它是多余的实例时停掉它，然后重启本节点程序。同一主机只应有一个承担桥接的节点程序。`detail` 若指出锁文件（`host.lock` 或旧锁 `/run/anixops-mesh-host.lock`）属于其他用户、无法打开：在目录属主不是 root 的主机（OpenWrt）上，新版的 root 进程会把自己建的锁文件交给目录属主，所以这通常是旧版本或手工操作留下的 root 属主文件；以 root 删除该文件后重启节点程序。`detail` 若指出文件有多个硬链接或属主不符，同样检查是谁放入的，删除后重启。
@@ -515,15 +521,15 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 
 ## 组网区域间骨干默认开启（运维，内核 0.4.0）
 
-- 区域间骨干（规范 §17.3，内核 0.4）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_backbone` 时节点声明该能力，但只有收到含 `backbone` 节的 `PUT /v1/mesh` 才成为边界节点；写 `"mesh_backbone": false` 则不声明并拒绝该节。面板只有在节点声明 `mesh_backbone` 后才能下发 `backbone` 节。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 区域间骨干（规范 §17.3，内核 0.4）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_backbone` 时节点声明该能力，但只有收到含 `backbone` 节的 `PUT /v1/mesh` 才成为边界节点；写 `"mesh_backbone": false` 则不声明并拒绝该节。面板只有在节点声明 `mesh_backbone` 后才能下发 `backbone` 节。v0.3.0 起的内核已认识该字段（回退到 0.3.x 不会拒绝配置），但 0.3.x 与 0.4.0-rc.1 省略时默认关闭、不声明该能力；Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## 组网自定义路径默认开启（运维，内核 0.4.0）
 
-- 自定义路径（`routing.paths`，规范 §17.2）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_paths` 时节点声明该能力，仍只有收到 `routing.paths` 才应用路径；写 `"mesh_paths": false` 时节点不声明 `mesh_paths`，带 `routing.paths` 或 `node.waypoint_relay: true` 的 `PUT /v1/mesh` 整份返回 400（`paths_disabled`），运行中的网络不变。独立运行的 `anixops-mesh run` 不受该开关约束。面板与 Agent 只在节点声明 `mesh_paths` 后下发路径。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 自定义路径（`routing.paths`，规范 §17.2）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_paths` 时节点声明该能力，仍只有收到 `routing.paths` 才应用路径；写 `"mesh_paths": false` 时节点不声明 `mesh_paths`，带 `routing.paths` 或 `node.waypoint_relay: true` 的 `PUT /v1/mesh` 整份返回 400（`paths_disabled`），运行中的网络不变。独立运行的 `anixops-mesh run` 不受该开关约束。面板与 Agent 只在节点声明 `mesh_paths` 后下发路径。v0.3.0 起的内核已认识该字段（回退到 0.3.x 不会拒绝配置），但 0.3.x 与 0.4.0-rc.1 省略时默认关闭、不声明该能力；Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## 组网宿主组默认开启（运维，内核 0.4.0）
 
-- 宿主组（`host_groups`，规范 §15.7，内核 0.4）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_host_groups` 时节点声明该能力；写 `"mesh_host_groups": false` 时节点不声明 `mesh_host_groups`，任一网络带非空 `host_groups` 的 `PUT /v1/mesh` 整份返回 400（`host_groups_disabled`），运行中的网络不变，组地址段不通告、不进入 DNS 应答与反向区。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_host_groups` 后下发 `host_groups`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 宿主组（`host_groups`，规范 §15.7，内核 0.4）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_host_groups` 时节点声明该能力；写 `"mesh_host_groups": false` 时节点不声明 `mesh_host_groups`，任一网络带非空 `host_groups` 的 `PUT /v1/mesh` 整份返回 400（`host_groups_disabled`），运行中的网络不变，组地址段不通告、不进入 DNS 应答与反向区。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_host_groups` 后下发 `host_groups`。v0.3.0 起的内核已认识该字段（回退到 0.3.x 不会拒绝配置），但 0.3.x 与 0.4.0-rc.1 省略时默认关闭、不声明该能力；Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## 组网宿主组的部署要求（面板与机主）
 
@@ -535,7 +541,7 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 
 ## 组网区域测量默认开启（运维，内核 0.4.0）
 
-- 区域归属与迁区测量（实现附录 D.9，内核 0.4）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_regions` 时节点声明该能力，仍只有收到 `region` 才启动测量；写 `"mesh_regions": false` 时节点不声明 `mesh_region_probe` 与 `mesh_region_request_state`，带顶层 `region` 或任一网络带 `region_request`（均含 `null`）的 `PUT /v1/mesh` 整份返回 400（`regions_disabled`），运行中的网络不变，不启动区域测量与边界探测应答器，`region_probe` 恒为 `null`。无 Agent 设备模式在 `enroll --regions` 之后声明 `mesh_region_probe` 与 `mesh_region_request_state`（设备自行启用，不读 `anixcore` 配置）。面板与 Agent 只在节点声明 `mesh_region_probe` 后下发 `region`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 区域归属与迁区测量（实现附录 D.9，内核 0.4）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_regions` 时节点声明该能力，仍只有收到 `region` 才启动测量；写 `"mesh_regions": false` 时节点不声明 `mesh_region_probe` 与 `mesh_region_request_state`，带顶层 `region` 或任一网络带 `region_request`（均含 `null`）的 `PUT /v1/mesh` 整份返回 400（`regions_disabled`），运行中的网络不变，不启动区域测量与边界探测应答器，`region_probe` 恒为 `null`。无 Agent 设备模式在 `enroll --regions` 之后声明 `mesh_region_probe` 与 `mesh_region_request_state`（设备自行启用，不读 `anixcore` 配置）。面板与 Agent 只在节点声明 `mesh_region_probe` 后下发 `region`。v0.3.0 起的内核已认识该字段（回退到 0.3.x 不会拒绝配置），但 0.3.x 与 0.4.0-rc.1 省略时默认关闭、不声明该能力；Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## Windows 组网主机锁跨会话互斥（维护者实机确认）
 
