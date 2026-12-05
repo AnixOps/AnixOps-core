@@ -1,7 +1,7 @@
 """Black-box startup policy for the Linux anixcore management API.
 
 This check runs once per workflow, separately from the numbered RC rounds.
-Only capability negotiation and refusal are under test, not data-plane proof.
+Only capability negotiation and refusal are under test (kernel 0.4.0 defaults: all five on), not data-plane proof.
 """
 
 import argparse
@@ -9,9 +9,9 @@ import argparse
 from lab import Lab, LabError
 
 
-# Independent release contract. Move a switch here only on the release line
-# where the default change and its independent audit are approved.
-DEFAULT_ON = frozenset()
+# Independent release contract: kernel 0.4.0 final ships all five switches
+# on when the config omits them (maintainer decision of 2026-12-04). Writing
+# a switch as false still turns exactly that capability off.
 CAPABILITIES = {
     "mesh_regions": {"mesh_region_probe", "mesh_region_request_state"},
     "mesh_host_groups": {"mesh_host_groups"},
@@ -19,6 +19,7 @@ CAPABILITIES = {
     "mesh_external_bridge": {"mesh_external_bridge"},
     "mesh_paths": {"mesh_paths"},
 }
+DEFAULT_ON = frozenset(CAPABILITIES)
 TRACKED = set().union(*CAPABILITIES.values())
 
 
@@ -47,7 +48,7 @@ def rejected_bodies(key):
 
 
 def check(lab, machine, name, settings, expected, denied=None):
-    node = lab.managed(machine, name, settings).start()
+    node = lab.managed(machine, name, settings, kernel_defaults=True).start()
     try:
         reply = node.call("GET", "/v1/status")
         if reply["status"] != 200:
@@ -90,10 +91,16 @@ def main():
         check(lab, machine, "all-off", dict.fromkeys(CAPABILITIES, False), ())
         for key in CAPABILITIES:
             check(lab, machine, f"without-{key}", {**all_on, key: False}, CAPABILITIES.keys() - {key}, key)
+        # Upgrade configs usually omit every other setting: a lone false must
+        # disable exactly its own capability and leave the other four on.
+        for key in CAPABILITIES:
+            check(lab, machine, f"default-without-{key}", {key: False}, DEFAULT_ON - {key}, key)
         # Turning on a capability must not override real host availability.
         holder = machine.hold_host_lock()
         try:
             check(lab, machine, "bridge-lock-busy", all_on, CAPABILITIES.keys() - {"mesh_external_bridge"})
+            # The omitted default must not override host availability either.
+            check(lab, machine, "bridge-lock-busy-omitted", {}, DEFAULT_ON - {"mesh_external_bridge"})
         finally:
             machine.release_host_lock(holder)
         failed = False

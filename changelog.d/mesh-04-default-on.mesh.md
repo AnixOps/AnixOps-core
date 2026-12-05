@@ -1,0 +1,2 @@
+- 内核 0.4.0 正式版把受管组网的五项开关 `mesh_regions`、`mesh_host_groups`、`mesh_backbone`、`mesh_external_bridge`、`mesh_paths` 全部改为默认开启（2026-12-04 维护者决定；0.3 与 0.4.0-rc.1 默认关闭）。`anixcore` 配置省略这些字段时声明对应能力并接受对应配置段，写 `false` 可逐项关闭，关闭时的拒绝行为（`*_disabled`）不变。开启只表示能力可用：没有区域、骨干、宿主组、`routing.paths` 或 `external_bridge` 配置段时不启动任何东西，旧网转发（`mesh_legacy_forwarding`）与 `node.waypoint_relay` 仍须显式开启。
+- 升级须知：Linux 上省略 `mesh_external_bridge` 的 `anixcore` 现在启动即取主机锁并探测 nftables，成功后声明 `mesh_external_bridge`，锁持有到进程退出；同一主机上不想占用主机锁的节点须写 `"mesh_external_bridge": false`。回退到旧版内核前，旧版配置不认识的字段处理见运维说明。

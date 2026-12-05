@@ -40,21 +40,31 @@ networks' static keys in `"mesh_state_dir"` (default
 `/var/lib/anixcore/mesh`); if that directory cannot be created the mesh is
 left out and `GET /v1/status` does not list `mesh`.
 
-External network bridges of those networks (spec §15.12) stay off unless
-the config sets `"mesh_external_bridge": true`. Off, `anixcore` never runs
+Since kernel 0.4.0 the five managed-mesh capability switches
+(`mesh_regions`, `mesh_host_groups`, `mesh_backbone`,
+`mesh_external_bridge`, `mesh_paths`) are on when the config omits them;
+write `false` to turn one off. On means the capability is advertised and
+accepted, not that anything starts: no region, backbone, host group, path
+or bridge is active without the matching section in a `PUT /v1/mesh` body.
+Old-network migration (`mesh_legacy_forwarding`) stays an explicit opt-in.
+
+External network bridges of those networks (spec §15.12) are on by
+default. On Linux `anixcore` then takes the host lock when it starts,
+probes nftables and lists `mesh_external_bridge`, holding the lock until it
+exits; it installs no rule until a network carries `external_bridge`. With
+`"mesh_external_bridge": false`, `anixcore` never runs
 `nft` or touches conntrack, except to remove, under the host lock, the
 bridge tables a node program left on this host (marked by
 `/run/anixops-mesh-host/bridge-active` while a bridge may be installed).
 
 The inter-region backbone of those networks (a border node's top-level
-`backbone` section) stays off unless the config sets
-`"mesh_backbone": true`. Off, `GET /v1/status` does not list
+`backbone` section) is on by default. With `"mesh_backbone": false`, `GET /v1/status` does not list
 `mesh_backbone` and a `PUT /v1/mesh` body carrying a `backbone` section is
 refused as a whole with 400 (`backbone_disabled`), leaving the running
 networks as they are.
 
-Custom paths of those networks (`routing.paths`) likewise stay off unless
-the config sets `"mesh_paths": true`. Off, `GET /v1/status` does not list
+Custom paths of those networks (`routing.paths`) are likewise on by
+default. With `"mesh_paths": false`, `GET /v1/status` does not list
 `mesh_paths` and a `PUT /v1/mesh` body whose networks carry
 `routing.paths` or `node.waypoint_relay: true` is refused as a whole with
 400 (`paths_disabled`), leaving the running networks as they are. The
@@ -62,15 +72,15 @@ standalone `anixops-mesh run` does not follow this switch: it applies its
 config file as written.
 
 Regions (the top-level `region` object: the region measurement and a
-border node's probe responder) stay off unless the config sets
-`"mesh_regions": true`. Off, `GET /v1/status` does not list
+border node's probe responder) are on by default. With
+`"mesh_regions": false`, `GET /v1/status` does not list
 `mesh_region_probe`, a `PUT /v1/mesh` body carrying `region` (even `null`)
 is refused as a whole with 400 (`regions_disabled`), leaving the running
 networks as they are, and `region_probe` is always `null`. The standalone
 `anixops-mesh run` has no `region` object to take.
 
-Host groups (a network's `host_groups`) stay off unless the config sets
-`"mesh_host_groups": true`. Off, `GET /v1/status` does not list
+Host groups (a network's `host_groups`) are on by default. With
+`"mesh_host_groups": false`, `GET /v1/status` does not list
 `mesh_host_groups` and a `PUT /v1/mesh` body any of whose networks carries
 a non-empty `host_groups` is refused as a whole with 400
 (`host_groups_disabled`), leaving the running networks as they are. The

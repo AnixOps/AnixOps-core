@@ -68,7 +68,7 @@
 
 1. 配置：`external_bridge` 的类型与校验在 `outbound_mesh::bridge`（`mesh_bridge::config` 为其别名，避免两个 crate 互相依赖）。网络配置 `MeshConfig.external_bridge` 为顶层可选字段；只有 `role = full` 的 Linux 节点接受，其他情况整份配置以 `external_bridge_not_supported` 拒绝；其余原因码见上表。
 2. 通告：校验通过后 `routes` 与 `subnets.advertise` 合并去重，作为本节点路由信息字段 5，并照常检查不与虚拟子网重叠；`MeshSettings.external_bridge` 保存校验后的结果。
-3. 开关：外部网络桥接默认关闭，内核 0.3 发布时未经审计，默认配置下不可达。运维在 `anixcore` 配置中写 `"mesh_external_bridge": true`（`ManagedMesh::open_with_options(dir, true)`）才开启。关闭时不探测、不调用 `nft`、不读写转发开关与连接跟踪，不列出 `mesh_external_bridge`，带 `external_bridge` 的网络以 `start_refused`（`external_bridge_unsupported`）失败。开关只决定是否探测与声明能力：`HostLock` 同时保护 Linux 子网通告（#379 的 `anixops_router_` 表），由子网通告按自己的条件获取，与桥接开关无关；同一进程内桥接与子网通告须共用同一把锁（`flock` 按打开的文件计，同进程再开一次也会取不到）。
+3. 开关：外部网络桥接自内核 0.4.0 起默认开启（2026-12-04 维护者决定；0.3 与 0.4.0-rc.1 默认关闭）：`anixcore` 省略 `mesh_external_bridge` 即等同 `true`（`ManagedMesh::open_with_options(dir, true)`）。开启不等于生效：没有网络带 `external_bridge` 节时不安装任何规则，但 Linux 上进程启动即取主机锁并探测 nftables，锁持有到进程退出（见下文启动）。运维写 `"mesh_external_bridge": false` 可恢复旧行为。关闭时不探测、不调用 `nft`、不读写转发开关与连接跟踪，不列出 `mesh_external_bridge`，带 `external_bridge` 的网络以 `start_refused`（`external_bridge_unsupported`）失败。开关只决定是否探测与声明能力：`HostLock` 同时保护 Linux 子网通告（#379 的 `anixops_router_` 表），由子网通告按自己的条件获取，与桥接开关无关；同一进程内桥接与子网通告须共用同一把锁（`flock` 按打开的文件计，同进程再开一次也会取不到）。
 4. 启动：主机级标记文件 `/run/anixops-mesh-host/bridge-active`（`mesh_bridge::lock::ACTIVE_MARK_PATH`）表示本机可能装有桥接表。它与 nftables 表同样在重启后消失；任何节点程序在第一次安装桥接之前写入并落盘（0600，不跟随链接），只在 `cleanup_all` 成功后删除，所以可能留表时标记一定存在。节点程序启动时：
    - 没有标记且开关关闭：不取锁，不碰主机。
    - 有标记（无论开关）：先取 `HostLock`，取到后调用 `cleanup_all` 并删除标记，再建立任何组网网卡。这样上一个进程（可能用另一个状态目录）崩溃留下的表，不会按旧名单桥接本进程同名网卡上的流量。取不到锁时不清理、不删标记，并给出 `external_bridge_lock_held`。

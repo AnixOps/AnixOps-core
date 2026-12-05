@@ -200,7 +200,7 @@ class ManagedNode:
     PORT = 10085
     TOKEN = "mesh-e2e"
 
-    def __init__(self, lab, machine, name, switches):
+    def __init__(self, lab, machine, name, switches, kernel_defaults=False):
         self.lab = lab
         self.machine = machine
         self.name = name
@@ -210,6 +210,13 @@ class ManagedNode:
         self.stderr_path = os.path.join(lab.workdir, f"{name}.stderr")
         config = {"management": {"listen": f"127.0.0.1:{self.PORT}", "token": self.TOKEN},
                   "mesh_state_dir": self.state}
+        if not kernel_defaults:
+            # Kernel 0.4.0 ships these five on when omitted. Scenarios that
+            # are not about the defaults keep the explicit pre-0.4.0 setup
+            # (all off, then the named switches on); only managed_switches.py
+            # passes kernel_defaults=True to see the shipped defaults.
+            config.update(dict.fromkeys(("mesh_regions", "mesh_host_groups", "mesh_backbone",
+                                         "mesh_external_bridge", "mesh_paths"), False))
         # A list enables named switches; a mapping can also explicitly opt out.
         config.update(switches if isinstance(switches, dict) else dict.fromkeys(switches, True))
         with open(self.path, "w", encoding="utf-8") as handle:
@@ -640,10 +647,10 @@ class Lab:
             self.keys[name] = x25519_keypair(self.workdir, name)
         return self.keys[name]
 
-    def managed(self, machine, name, switches=()):
+    def managed(self, machine, name, switches=(), *, kernel_defaults=False):
         if not self.anixcore:
             raise LabError("this scenario needs --anixcore")
-        node = ManagedNode(self, machine, name, switches)
+        node = ManagedNode(self, machine, name, switches, kernel_defaults)
         self.nodes.append(node)
         return node
 
