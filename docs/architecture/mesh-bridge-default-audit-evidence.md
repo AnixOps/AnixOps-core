@@ -17,8 +17,8 @@ P04、P07、E13、P09 各通过一轮，未运行 RC 十轮。规则表为空不
 | `false`，没有残留标记 | 不探测、不取锁、不碰宿主，不声明能力 | 不取 | 无；带 `external_bridge` 的网络以 `external_bridge_unsupported` 失败 |
 | 缺省或 `true`，没有标记 | 一次 nftables 探测（单个事务，用自己的探测表）和主机目录可用性检查（取一次锁并立刻放开，不等待）；成功才声明 `mesh_external_bridge` | 启动后不持有 | 无 |
 | 缺省或 `true`，主机目录不可用（非 root 或目录缺失等）或 `nft` 缺失 | 不声明能力，只打印一行说明 | 不持有 | 没有网络告警；带 `external_bridge` 的网络失败（目录问题给 `external_bridge_lock_held`） |
-| 缺省或 `true`，装入至少一个桥接网络 | — | 装桥接时取（不等待）；本进程的子网通告已持锁时共用；新取到锁且有标记时先清理 | 无 |
-| 缺省或 `true`，锁被另一进程占着 | 启动照常，声明能力 | 取不到 | 只有桥接网络：`start_refused`（`external_bridge_lock_held`），其 `alerts` 含 `external_bridge_lock_held`，`externalBridge` 省略；没有桥接的网络与顶层 `alerts` 不带；下一次 `PUT` 重试，取到后告警消除 |
+| 缺省或 `true`，装入至少一个桥接网络 | — | 装桥接时取（锁忙时等约 1 秒，6 次×约 200 毫秒，不占异步线程）；本进程的子网通告已持锁时共用；新取到锁且有标记时先清理 | 无 |
+| 缺省或 `true`，锁被另一进程占着 | 启动照常，声明能力 | 取不到 | 只有桥接网络：`start_refused`（`external_bridge_lock_held`），其 `alerts` 含 `external_bridge_lock_held`，`externalBridge` 省略；没有桥接的网络与顶层 `alerts` 不带；装入时已等约 1 秒；内核不再自行重试，下一次 `PUT` 再试，取到后告警消除 |
 | 一次替换后没有桥接网络 | — | 放开（先清理标记；子网通告仍在用锁时不放） | — |
 | 有残留标记（任何开关值） | 先取锁（等待最多约 2 秒）清理再继续；取不到则不清理，标记保留 | 清理完放开 | 取不到锁：顶层与每个网络 `external_bridge_lock_held`；清理失败：`external_bridge_cleanup_failed` |
 

@@ -205,6 +205,10 @@ const INTERFACE_PREFIX: &str = "anixmesh-";
 
 /// How long a stopped network may take to close before it is cut off: more
 /// than the wait after withdrawing its advertisements (spec §15.7 rule 6).
+/// Tries to take the host lock for a network that carries a bridge before
+/// it is refused: five waits of [`mesh_bridge::lock::LOCK_RETRY`], about a
+/// second.
+const BRIDGE_LOCK_ATTEMPTS: u32 = 6;
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const _: () = assert!(STOP_TIMEOUT.as_secs() > outbound_mesh::node::WITHDRAW_WAIT.as_secs());
 
@@ -492,7 +496,8 @@ impl Bridging {
     }
 
     /// Takes the host lock for a network that carries an
-    /// `external_bridge`, once per apply and without waiting, when this
+    /// `external_bridge`, with one try and no waiting (the install path
+    /// waits first, [`Bridging::take_bridge_lock_waiting`]), when this
     /// process does not hold it yet; the lock a router holds is shared. With
     /// the lock new to this process, a mark that is there is cleaned up
     /// first: no bridge of this process exists, so what it names is left
@@ -501,16 +506,43 @@ impl Bridging {
     /// a bridge ([`Bridging::denied`]). Blocks: call it off the async
     /// threads where it matters.
     fn take_bridge_lock(&self) -> Result<(), String> {
-        let mut held = lock(&self.held);
-        if held.lock.is_some() {
-            held.bridges = true;
-            *lock(&self.lock_denied) = None;
-            return Ok(());
+        self.take_bridge_lock_within(1)
+    }
+
+    /// [`Bridging::take_bridge_lock`] that waits for a holder about to let
+    /// go (another process in its start-up cleanup, a subnet router that
+    /// is starting): up to [`BRIDGE_LOCK_ATTEMPTS`] tries,
+    /// [`mesh_bridge::lock::LOCK_RETRY`] apart, only while the lock is busy,
+    /// about one second at most. Sleeps: call it off the async threads.
+    fn take_bridge_lock_waiting(&self) -> Result<(), String> {
+        self.take_bridge_lock_within(BRIDGE_LOCK_ATTEMPTS)
+    }
+
+    fn take_bridge_lock_within(&self, attempts: u32) -> Result<(), String> {
+        {
+            let mut held = lock(&self.held);
+            if held.lock.is_some() {
+                held.bridges = true;
+                *lock(&self.lock_denied) = None;
+                return Ok(());
+            }
         }
         let Some(dir) = self.dir.as_deref() else {
             return Err("external_bridge_unsupported".to_owned());
         };
-        let taken = match HostLock::acquire(dir) {
+        // The wait is not under `held`: the routers and the status take it.
+        let mut attempt = 1;
+        let acquired = loop {
+            match HostLock::acquire(dir) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < attempts => {
+                    attempt += 1;
+                    std::thread::sleep(mesh_bridge::lock::LOCK_RETRY);
+                }
+                result => break result,
+            }
+        };
+        let mut held = lock(&self.held);
+        let taken = match acquired {
             Ok(taken) => taken,
             Err(error) if mesh_bridge::hostdir::cannot_take(&error) => {
                 *lock(&self.lock_denied) = Some(error.to_string());
@@ -549,9 +581,10 @@ impl Bridging {
         if held.routers {
             return;
         }
-        let marked = self.dir.as_ref().is_some_and(|dir| {
-            dir.has_mark() || mesh_bridge::legacy_apply::may_need_recovery(dir)
-        });
+        let marked = self
+            .dir
+            .as_ref()
+            .is_some_and(|dir| dir.has_mark() || mesh_bridge::legacy_apply::may_need_recovery(dir));
         if marked {
             if let Err(error) = self.cleanup() {
                 eprintln!("mesh: bridge cleanup: {error}");
@@ -1251,6 +1284,18 @@ impl Inner {
         match launch(&settings, key, taken, self, &tag, hub, overrides).await {
             Ok(mut running) => {
                 if let Some(section) = &settings.external_bridge {
+                    // A busy lock is usually brief (another process in its
+                    // start-up cleanup, a router starting): wait for it off
+                    // the async threads, so the network does not stay
+                    // refused until the next PUT. A refusal is then final
+                    // for this apply, and `bridge_up` reports it.
+                    if self.bridging.available() && !self.bridging.holds_lock() {
+                        let bridging = Arc::clone(&self.bridging);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            bridging.take_bridge_lock_waiting()
+                        })
+                        .await;
+                    }
                     if let Err(detail) = self.bridge_up(&mut running, section, &settings) {
                         stop_running(running).await;
                         return instance(
@@ -1275,19 +1320,21 @@ impl Inner {
         settings: &MeshSettings,
     ) -> Result<(), String> {
         if !self.bridging.available() {
-            return Err(if self.bridging.lock_held || self.bridging.denied().is_some() {
-                "external_bridge_lock_held".to_owned()
-            } else if lock(&self.bridging.cleanup_failed).is_some() {
-                "external_bridge_cleanup_failed".to_owned()
-            } else if self
-                .bridging
-                .cleaned_later
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                "external_bridge_unsupported: the start-up cleanup failed and a later one succeeded; restart the node program to bridge".to_owned()
-            } else {
-                "external_bridge_unsupported".to_owned()
-            });
+            return Err(
+                if self.bridging.lock_held || self.bridging.denied().is_some() {
+                    "external_bridge_lock_held".to_owned()
+                } else if lock(&self.bridging.cleanup_failed).is_some() {
+                    "external_bridge_cleanup_failed".to_owned()
+                } else if self
+                    .bridging
+                    .cleaned_later
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    "external_bridge_unsupported: the start-up cleanup failed and a later one succeeded; restart the node program to bridge".to_owned()
+                } else {
+                    "external_bridge_unsupported".to_owned()
+                },
+            );
         }
         // The host lock is taken now, for the networks that carry a bridge
         // only, and released when none does.
@@ -1337,8 +1384,7 @@ impl Inner {
                         status.external_bridge = None;
                         status.alerts.push(lock_held_alert(lock_detail));
                     }
-                    if let (Some(detail), Some(_)) = (&denied, &instance.settings.external_bridge)
-                    {
+                    if let (Some(detail), Some(_)) = (&denied, &instance.settings.external_bridge) {
                         // Unknown here: another process may bridge for it.
                         status.external_bridge = None;
                         status.alerts.push(lock_held_alert(detail));
@@ -3197,9 +3243,10 @@ mod tests {
         let status = mesh.status();
         assert!(status.alerts.is_empty());
         // A network that carries a bridge says why; one that does not, not.
-        let status = mesh
-            .inner
-            .describe(&[refused_with_bridge("with"), refused_without_bridge("without")]);
+        let status = mesh.inner.describe(&[
+            refused_with_bridge("with"),
+            refused_without_bridge("without"),
+        ]);
         assert!(status.alerts.is_empty());
         let with = &status.networks[0];
         assert_eq!(with.external_bridge, None);
@@ -3508,9 +3555,10 @@ mod tests {
         assert_eq!(mesh.features(), FEATURES_WITH_BRIDGE);
         let status = mesh.inner.describe(&[refused_without_bridge("plain")]);
         assert!(status.alerts.is_empty());
-        assert!(status.networks[0].alerts.iter().all(|alert| {
-            alert.code != AlertCode::ExternalBridgeLockHeld
-        }));
+        assert!(status.networks[0]
+            .alerts
+            .iter()
+            .all(|alert| { alert.code != AlertCode::ExternalBridgeLockHeld }));
         assert_eq!(status.networks[0].external_bridge, Some(None));
         // The first network that carries a bridge is refused, fail closed,
         // and says so; the host was not touched for it.
@@ -3520,9 +3568,10 @@ mod tests {
             "external_bridge_lock_held"
         );
         assert_eq!(host.calls(), calls);
-        let status = mesh
-            .inner
-            .describe(&[refused_with_bridge("bridged"), refused_without_bridge("plain")]);
+        let status = mesh.inner.describe(&[
+            refused_with_bridge("bridged"),
+            refused_without_bridge("plain"),
+        ]);
         assert!(status.alerts.is_empty(), "no node-wide alert");
         assert_eq!(status.networks[0].external_bridge, None);
         assert!(status.networks[0]
@@ -3544,6 +3593,43 @@ mod tests {
             .alerts
             .iter()
             .all(|alert| alert.code != AlertCode::ExternalBridgeLockHeld));
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    /// A lock another program lets go of within the wait is taken; one it
+    /// keeps is refused after about a second, not longer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_install_path_waits_a_little_for_a_busy_lock() {
+        let dir = temp_dir("bridge-lock-wait");
+        remove_beside(&dir);
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, true, &host);
+        let other = HostLock::acquire(&host_of(&dir)).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(LOCK_RETRY + LOCK_RETRY / 2);
+            drop(other);
+        });
+        mesh.inner
+            .bridging
+            .take_bridge_lock_waiting()
+            .expect("the holder let go within the wait");
+        release.join().unwrap();
+        assert!(mesh.inner.bridging.holds_lock());
+        mesh.inner.bridging.release_bridge_lock();
+        // A holder that stays: refused, fail closed, after the bound.
+        let other = HostLock::acquire(&host_of(&dir)).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            mesh.inner.bridging.take_bridge_lock_waiting().unwrap_err(),
+            "external_bridge_lock_held"
+        );
+        let waited = started.elapsed();
+        assert!(waited >= LOCK_RETRY * 4, "waited {waited:?}");
+        assert!(waited < Duration::from_secs(3), "waited {waited:?}");
+        assert!(!mesh.inner.bridging.holds_lock());
+        drop(other);
         drop(mesh);
         remove_beside(&dir);
     }

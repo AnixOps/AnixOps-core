@@ -108,7 +108,7 @@ def drill(lab, machine, tag, previous, candidate):
 
     # 2. This build, same config bytes and state directory.
     machine.exec(["ip", "link", "add", "ext0", "type", "dummy"], check=False)
-    machine.exec(["ip", "addr", "add", "192.0.2.1/24", "dev", "ext0"], check=False)
+    machine.exec(["ip", "addr", "add", "192.168.77.1/24", "dev", "ext0"], check=False)
     machine.exec(["ip", "link", "set", "ext0", "up"])
     node = phase(lab, machine, candidate, name)
     require(digest(node.path) == config_sha, f"{tag} upgrade: the config bytes changed")

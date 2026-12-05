@@ -110,7 +110,7 @@ def bridge_net(tag, name, subnet, bridge, allow=()):
                     "listen": [{"transport": "tcp", "port": 11010 if bridge else 11011}]},
            "peers": [], "subnets": {"accept": [], "advertise": []}}
     if bridge:
-        net["external_bridge"] = {"interface": "ext0", "routes": ["192.0.2.0/24"],
+        net["external_bridge"] = {"interface": "ext0", "routes": ["192.168.77.0/24"],
                                  "allow": list(allow)}
     return net
 
