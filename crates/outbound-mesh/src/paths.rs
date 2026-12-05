@@ -1250,7 +1250,7 @@ impl PathRuntime {
             matches!(entry.path.target, PathTarget::Peer(_))
                 && entry.destination == Some(destination)
         })?;
-        Self::kept(entry)
+        Self::kept_plan(entry)
     }
 
     /// [`PathRuntime::kept_waypoints`] for every `to_peer` path at once, as
@@ -1259,11 +1259,11 @@ impl PathRuntime {
         self.entries
             .iter()
             .filter(|entry| matches!(entry.path.target, PathTarget::Peer(_)))
-            .filter_map(|entry| Some((entry.destination?, Self::kept(entry)?)))
+            .filter_map(|entry| Some((entry.destination?, Self::kept_plan(entry)?)))
             .collect()
     }
 
-    fn kept(entry: &Entry) -> Option<Vec<u32>> {
+    fn kept_plan(entry: &Entry) -> Option<Vec<u32>> {
         match &entry.plan {
             Plan::Strict(waypoints) | Plan::Prefix { waypoints, .. } => Some(waypoints.clone()),
             Plan::FirstHop { neighbour, .. } => Some(vec![*neighbour]),
