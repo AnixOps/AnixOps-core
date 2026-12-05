@@ -1472,7 +1472,10 @@ mod native {
         for row in &stale {
             let result = unsafe { DeleteUnicastIpAddressEntry(row) };
             if result != 0 && result != ERROR_NOT_FOUND {
-                return win32(result, "a link-local TUN adapter address could not be removed");
+                return win32(
+                    result,
+                    "a link-local TUN adapter address could not be removed",
+                );
             }
         }
         Ok(())
