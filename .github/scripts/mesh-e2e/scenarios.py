@@ -275,6 +275,12 @@ def e08_wrong_secret(lab):
     status = nb.last_status()
     if status and status.get("neighbours"):
         raise LabError(f"B has neighbours with a wrong network secret: {status}")
+    # B knows why it stays alone: the peer's proof (secure mode) or digest
+    # (default mode) does not match its secret (spec §5.2 rule 6).
+    status = nb.wait_status(lambda s: (s.get("refused") or {}).get("code") == "secret_mismatch",
+                            REACH, "refused.code secret_mismatch")
+    if "another-secret" in json.dumps(status):
+        raise LabError(f"B's status carries the network secret: {status}")
 
 
 def e09_not_native(lab):

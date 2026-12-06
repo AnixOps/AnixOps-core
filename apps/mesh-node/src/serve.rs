@@ -317,6 +317,13 @@ fn status_line(snapshot: &Snapshot, interface: &str) -> String {
         "duplicate_id": snapshot.duplicate_id,
         "static_key": snapshot.static_key.as_ref().map(encode_key),
         "not_native": snapshot.not_native,
+        // The last handshake that did not complete, or unencrypted traffic
+        // refused: `null` or `{"code", "address"}` (mesh-status.md,
+        // "握手阶段被拒的记录"). Never carries the network secret.
+        "refused": snapshot.refusal.map(|info| serde_json::json!({
+            "code": info.kind.code(),
+            "address": info.remote.map(|address| address.to_string()),
+        })),
         "system_routes": snapshot
             .system_routes
             .iter()
@@ -1924,7 +1931,22 @@ mod tests {
             serde_json::from_str(&status_line(&secure, "anixmesh0")).expect("json");
         assert_eq!(line["static_key"], encode_key(&[7; 32]));
         assert_eq!(line["not_native"], 12);
+        assert_eq!(line["refused"], serde_json::Value::Null);
         assert_eq!(line["sync_oversize"]["received"], serde_json::Value::Null);
+
+        let refused = Snapshot {
+            refusal: Some(outbound_mesh::node::RefusalInfo {
+                kind: outbound_mesh::link::Refusal::SecretMismatch,
+                remote: Some("192.0.2.5:40000".parse().unwrap()),
+            }),
+            ..Snapshot::default()
+        };
+        let line: serde_json::Value =
+            serde_json::from_str(&status_line(&refused, "anixmesh0")).expect("json");
+        assert_eq!(
+            line["refused"],
+            serde_json::json!({"code": "secret_mismatch", "address": "192.0.2.5:40000"})
+        );
 
         let mut oversize = Snapshot::default();
         oversize.sync_oversize.received = Some((9, 8_400_000));

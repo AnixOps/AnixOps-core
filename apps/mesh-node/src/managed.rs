@@ -2891,20 +2891,26 @@ fn fill_running(
             reason: path.reason.map(Reason::as_str),
         })
         .collect();
-    // One reason, the more pressing first: no configured peer reached,
-    // then a refused member (docs/architecture/mesh-status.md).
+    // One reason, the more pressing first: a handshake that did not
+    // complete while no peer is up, then no configured peer reached, then
+    // a refused member, then unencrypted traffic
+    // (docs/architecture/mesh-status.md).
     let unreachable =
         !settings.peers.is_empty() && snapshot.neighbours.is_empty() && up >= UNREACHABLE_AFTER;
-    status.failure = if unreachable {
+    status.failure = if let Some(info) = snapshot.join_refusal() {
+        Some(NetworkFailure::refused(info))
+    } else if unreachable {
         Some(NetworkFailure {
             code: FailureCode::UnreachablePeers,
             detail: settings.peers.len().to_string(),
         })
-    } else {
-        snapshot.not_native.map(|peer| NetworkFailure {
+    } else if let Some(peer) = snapshot.not_native {
+        Some(NetworkFailure {
             code: FailureCode::PeerNotNative,
             detail: peer.to_string(),
         })
+    } else {
+        snapshot.unencrypted_refusal().map(NetworkFailure::refused)
     };
     status.rejected_advertisements = snapshot.rejected_advertisements;
     status.overlaps.clone_from(&snapshot.overlaps);
@@ -5810,6 +5816,75 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(failure(UNREACHABLE_AFTER, &quiet), None);
+    }
+
+    #[test]
+    fn a_refused_handshake_comes_before_no_peer_reached() {
+        use outbound_mesh::link::Refusal;
+        use outbound_mesh::node::RefusalInfo;
+        let base = settings();
+        let refusal = |kind, remote: Option<&str>| {
+            Some(RefusalInfo {
+                kind,
+                remote: remote.map(|text| text.parse().unwrap()),
+            })
+        };
+        let failure = |up, snapshot: &Snapshot| {
+            let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+            fill_running(&mut status, &base, snapshot, up, &[]);
+            status.failure
+        };
+        let refused = Snapshot {
+            refusal: refusal(Refusal::SecurityMismatch, Some("192.0.2.5:40000")),
+            not_native: Some(44),
+            ..Snapshot::default()
+        };
+        // At once, not only after `unreachable_peers` would apply, and
+        // ahead of both it and `peer_not_native`.
+        for up in [Duration::from_secs(1), UNREACHABLE_AFTER] {
+            let failure = failure(up, &refused).expect("a failure");
+            assert_eq!(failure.code, FailureCode::SecurityMismatch);
+            assert_eq!(failure.detail, "192.0.2.5:40000");
+        }
+        for (kind, code) in [
+            (Refusal::SecretMismatch, FailureCode::SecretMismatch),
+            (Refusal::HandshakeRefused, FailureCode::HandshakeRefused),
+        ] {
+            let snapshot = Snapshot {
+                refusal: refusal(kind, None),
+                ..Snapshot::default()
+            };
+            let failure = failure(Duration::ZERO, &snapshot).expect("a failure");
+            assert_eq!(failure.code, code);
+            assert_eq!(failure.detail, "");
+        }
+        // A network with a neighbour works: the refusal is only a warning.
+        let connected = Snapshot {
+            neighbours: vec![3],
+            ..refused.clone()
+        };
+        assert_eq!(
+            failure(UNREACHABLE_AFTER, &connected).map(|failure| failure.code),
+            Some(FailureCode::PeerNotNative)
+        );
+        // Unencrypted traffic is reported even then, after the others.
+        let unencrypted = Snapshot {
+            neighbours: vec![3],
+            refusal: refusal(Refusal::UnencryptedRefused, Some("192.0.2.6:1")),
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            failure(UNREACHABLE_AFTER, &unencrypted).map(|failure| failure.code),
+            Some(FailureCode::UnencryptedRefused)
+        );
+        let both = Snapshot {
+            not_native: Some(44),
+            ..unencrypted
+        };
+        assert_eq!(
+            failure(UNREACHABLE_AFTER, &both).map(|failure| failure.code),
+            Some(FailureCode::PeerNotNative)
+        );
     }
 
     #[test]

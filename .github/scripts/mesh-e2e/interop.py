@@ -405,11 +405,14 @@ def i10_explicit_unencrypted(lab):
 # Management API: the failure codes docs/architecture/mesh-status.md lists.
 MODE_CODES = {"security_mismatch"}
 SECRET_CODES = {"secret_mismatch"}
-# The dialing side only sees its connection closed, so the one reason that
-# status gives it today for a refusal it cannot attribute is that no
-# configured peer was reached.
-DIALER_MODE_CODES = MODE_CODES | {"unreachable_peers"}
-DIALER_SECRET_CODES = SECRET_CODES | {"unreachable_peers"}
+# The dialing side of a mode mismatch only sees its connection closed (spec
+# §5.2: the server closes without an answer), so the most specific reason it
+# can give is that the handshake did not complete. A wrong secret in the
+# default mode is answered with an all-zero digest and then the connection
+# is closed (spec §6.2): ours reports it exactly. Never `unreachable_peers`:
+# the connection was made.
+DIALER_MODE_CODES = MODE_CODES | {"handshake_refused"}
+DIALER_SECRET_CODES = SECRET_CODES
 
 
 def managed_ours(lab, machine, name, address, *, network, secure, secret, peers=(), listen=True):
