@@ -779,12 +779,7 @@ mod tests {
     #[test]
     fn the_fence_is_evaluated_again_on_every_poll() {
         use std::future::Future;
-        use std::task::{Context, Wake, Waker};
-
-        struct Noop;
-        impl Wake for Noop {
-            fn wake(self: Arc<Self>) {}
-        }
+        use std::task::{Context, Waker};
 
         let capture = TunnelRouteCapture::default();
         let address: IpAddr = "10.9.0.5".parse().unwrap();
@@ -804,8 +799,7 @@ mod tests {
                 Poll::Ready(Ok(()))
             }
         })));
-        let waker = Waker::from(Arc::new(Noop));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         assert!(future.as_mut().poll(&mut cx).is_pending());
         assert!(nested_ready.load(std::sync::atomic::Ordering::Relaxed));
         // Published between two polls: the next poll must be refused and the
