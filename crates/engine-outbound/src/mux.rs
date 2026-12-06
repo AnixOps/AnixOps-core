@@ -1232,6 +1232,9 @@ mod tests {
         allowed: Arc<AtomicBool>,
         flip_after: usize,
         guarded: usize,
+        /// Revoke on the first guarded flush instead: that frame is still
+        /// delivered whole, and the next guarded frame is refused.
+        flip_on_flush: bool,
         written: Vec<u8>,
     }
 
@@ -1241,7 +1244,15 @@ mod tests {
                 allowed: allowed.clone(),
                 flip_after,
                 guarded: 0,
+                flip_on_flush: false,
                 written: Vec::new(),
+            }
+        }
+
+        fn revoking_after_first_frame(allowed: &Arc<AtomicBool>) -> Self {
+            Self {
+                flip_on_flush: true,
+                ..Self::new(allowed, usize::MAX)
             }
         }
     }
@@ -1255,7 +1266,7 @@ mod tests {
             self.written.extend_from_slice(bytes);
             if WriteFence::current().is_some() {
                 self.guarded += 1;
-                if self.guarded >= self.flip_after {
+                if !self.flip_on_flush && self.guarded >= self.flip_after {
                     self.allowed.store(false, Ordering::Relaxed);
                 }
             }
@@ -1263,6 +1274,9 @@ mod tests {
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.flip_on_flush && WriteFence::current().is_some() {
+                self.allowed.store(false, Ordering::Relaxed);
+            }
             Poll::Ready(Ok(()))
         }
 
@@ -1443,8 +1457,11 @@ mod tests {
         // Closed outside any scope: only the lane's own fence guards the FIN.
         lane.shutdown().await.unwrap();
 
-        // The opening goes out, then the fence is revoked before the FIN.
-        let mut carrier = ScriptedWriter::new(&allowed, 1);
+        // The opening goes out whole (written and flushed), and only then is
+        // the fence revoked, so the FIN is the first frame refused. Revoking
+        // on the opening's write would instead abort the carrier at its
+        // flush and the driver would finish instead of waiting for work.
+        let mut carrier = ScriptedWriter::revoking_after_first_frame(&allowed);
         let mut guarded_pending = false;
         let mut drive: Pin<Box<dyn Future<Output = io::Result<()>> + '_>> =
             Box::pin(write_loop(&session, &mut carrier, &mut guarded_pending));
