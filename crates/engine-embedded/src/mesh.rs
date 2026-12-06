@@ -616,6 +616,7 @@ fn encode(answer: &Value) -> Result<Vec<u8>, RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connections::OrdinaryRouteGuard;
     use engine_outbound::TcpDialer;
 
     fn outbound_settings(address: &str) -> engine_outbound::registry::Settings {
@@ -628,6 +629,50 @@ mod tests {
         .as_object()
         .unwrap()
         .clone()
+    }
+
+    fn ordinary_guard(capture: &TunnelRouteCapture, ip: IpAddr) -> OrdinaryRouteGuard {
+        let capture = capture.clone();
+        OrdinaryRouteGuard::with_fence(engine_outbound::write_fence::WriteFence::new(
+            move |operation| capture.guard_ordinary(ip, operation),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_future_polled_for_an_ordinary_flow_holds_no_capture_lock() {
+        let capture = TunnelRouteCapture::default();
+        let address: IpAddr = "10.9.0.5".parse().unwrap();
+        let guard = ordinary_guard(&capture, address);
+        let probe = capture.clone();
+        // A pending writer must be able to take the table while the future is
+        // polled, and the future may read the table itself.
+        let (writable, protects) = guard
+            .run(async move {
+                let writable = probe.0.try_write().is_ok();
+                Ok((writable, probe.protects(address)))
+            })
+            .await
+            .unwrap();
+        assert!(writable);
+        assert!(!protects);
+    }
+
+    #[tokio::test]
+    async fn a_future_for_a_captured_destination_is_refused_before_it_is_polled() {
+        let capture = TunnelRouteCapture::default();
+        let address: IpAddr = "10.9.0.5".parse().unwrap();
+        let guard = ordinary_guard(&capture, address);
+        capture.remember_for_test(&[IpNet::parse("10.9.0.0/24").unwrap()]);
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let error = guard
+            .run(async {
+                polled.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(!polled.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

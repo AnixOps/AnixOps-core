@@ -800,6 +800,178 @@ mod tests {
         );
     }
 
+    /// Everything a refused generation must leave alone: the generation
+    /// counter, each network's flags and running instance, the routing
+    /// table, and the stored receipt (probed by replaying the last request).
+    fn managed_state(registry: &Registry) -> (Value, Vec<(String, bool, bool, usize)>, Vec<bool>) {
+        let mut networks: Vec<_> = registry
+            .networks()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.settings.network_name.clone(),
+                    row.joined,
+                    row.saved,
+                    row.instance
+                        .as_ref()
+                        .map_or(0, |instance| std::sync::Arc::as_ptr(instance) as usize),
+                )
+            })
+            .collect();
+        networks.sort();
+        let routed = ["10.81.0.3", "10.82.0.3", "10.83.0.3"]
+            .map(|address| registry.network_for(address.parse().unwrap()).is_some())
+            .to_vec();
+        (
+            run(Some(registry), json!({"cmd": "mesh_managed_generation"})),
+            networks,
+            routed,
+        )
+    }
+
+    #[test]
+    fn a_refused_managed_generation_leaves_the_registry_untouched() {
+        let (_runtime, registry) = registry();
+        let registry = &registry;
+        let manual = config("manual", "10.81.0.2/24", "legacy");
+        assert_eq!(
+            run(
+                registry,
+                json!({"cmd": "mesh_save_network", "config": manual})
+            ),
+            json!({"ok": true})
+        );
+        let epoch = run(registry, json!({"cmd": "mesh_managed_generation"}))["epoch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let item = |id: &str, name: &str, address: &str| {
+            let mut managed = config(name, address, "managed");
+            managed["node"]["private_key"] = json!(encode_key(&[7; 32]));
+            managed["network"]["native_keys"] = json!([]);
+            json!({"id": id, "config": managed})
+        };
+        let a = item("id-a", "office", "10.82.0.2/24");
+        let b = item("id-b", "lab", "10.83.0.2/24");
+        let apply = |epoch: &str, owner: &str, revision: u64, request_id: &str, networks: Value| {
+            json!({
+                "cmd": "mesh_apply_managed_generation",
+                "epoch": epoch,
+                "expected_revision": revision,
+                "owner": owner,
+                "request_id": request_id,
+                "retire": false,
+                "networks": networks,
+            })
+        };
+        // Sends a request, reporting how often and with which ranges the
+        // route capture was asked.
+        let send = |request: Value, capture: Result<(), ManagedRouteCaptureError>| {
+            let mut captured = Vec::new();
+            let answer = answer_with_managed_routes(
+                parse(request.to_string().as_bytes()).expect("a mesh command"),
+                |_| Some(registry),
+                |ranges| {
+                    captured.push(ranges.len());
+                    capture
+                },
+            );
+            (answer, captured)
+        };
+        let first = apply(&epoch, "owner-1", 0, "apply-1", json!([a]));
+        let (answer, captured) = send(first.clone(), Ok(()));
+        assert_eq!(answer, json!({"ok": true, "revision": 1}));
+        assert_eq!(captured, vec![1]);
+        let before = managed_state(registry);
+        assert!(before.2[1] && !before.2[2]);
+
+        // Refused before the route capture is consulted.
+        let zeros = "0".repeat(32);
+        let refusals = [
+            (
+                "another owner at the right epoch and revision",
+                apply(&epoch, "owner-2", 1, "other-owner", json!([a])),
+                "managed_owner_conflict",
+            ),
+            (
+                "an epoch of the right form that is not the current one",
+                apply(&zeros, "owner-1", 1, "wrong-epoch", json!([a])),
+                "managed_revision_conflict",
+            ),
+            (
+                "an epoch of the wrong form",
+                apply("not-hex", "owner-1", 1, "bad-epoch", json!([a])),
+                "invalid_argument",
+            ),
+            (
+                "a stale revision",
+                apply(&epoch, "owner-1", 0, "stale", json!([a])),
+                "managed_revision_conflict",
+            ),
+            (
+                "a revision from the future",
+                apply(&epoch, "owner-1", 9, "future", json!([a])),
+                "managed_revision_conflict",
+            ),
+            (
+                "the request id of the last request with other content",
+                apply(&epoch, "owner-1", 0, "apply-1", json!([a, b])),
+                "managed_revision_conflict",
+            ),
+            (
+                "a range of a network the owner does not manage",
+                apply(
+                    &epoch,
+                    "owner-1",
+                    1,
+                    "overlap",
+                    json!([a, item("id-m", "manual", "10.81.0.2/24")]),
+                ),
+                "managed_owner_conflict",
+            ),
+            (
+                "an invalid inventory",
+                apply(
+                    &epoch,
+                    "owner-1",
+                    1,
+                    "invalid",
+                    json!([a, item("id-a", "other", "10.84.0.2/24")]),
+                ),
+                "invalid_argument",
+            ),
+        ];
+        for (why, request, expected) in refusals {
+            let (answer, captured) = send(request, Ok(()));
+            assert_eq!(code(&answer), expected, "{why}");
+            assert!(captured.is_empty(), "{why}: the capture ran");
+            assert!(managed_state(registry) == before, "{why}: state changed");
+        }
+        // The capture is the last step that can fail: its failures leave the
+        // registry as it was, and the refused request leaves no receipt.
+        let adding = apply(&epoch, "owner-1", 1, "add-lab", json!([a, b]));
+        for (capture, expected) in [
+            (ManagedRouteCaptureError::HistoryFull, "resource_exhausted"),
+            (ManagedRouteCaptureError::UnroutedTunnel, "unsupported"),
+        ] {
+            let (answer, captured) = send(adding.clone(), Err(capture));
+            assert_eq!(code(&answer), expected);
+            assert_eq!(captured, vec![2]);
+            assert!(managed_state(registry) == before);
+            assert!(registry.network_for("10.83.0.3".parse().unwrap()).is_none());
+        }
+        // The last applied request still replays as itself.
+        let (answer, captured) = send(first, Ok(()));
+        assert_eq!(answer, json!({"ok": true, "revision": 1}));
+        assert!(captured.is_empty());
+        assert!(managed_state(registry) == before);
+
+        // And the same request is accepted once the capture can succeed.
+        let (answer, _) = send(adding, Ok(()));
+        assert_eq!(answer, json!({"ok": true, "revision": 2}));
+        assert!(registry.network_for("10.83.0.3".parse().unwrap()).is_some());
+    }
+
     fn config(name: &str, address: &str, kind: &str) -> Value {
         json!({
             "config_version": 1,
