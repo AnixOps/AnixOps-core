@@ -233,6 +233,17 @@ impl MeshOutbound {
         })
     }
 
+    /// An outbound for an instance the registry runs, with the network's
+    /// own names; for tests that drive a [`registry::Registry`] through the
+    /// control commands and send traffic through the instance it runs.
+    #[doc(hidden)]
+    pub fn from_instance(instance: Arc<Instance>) -> Self {
+        Self {
+            instance,
+            names: None,
+        }
+    }
+
     /// Accepts one TCP connection to `port` of this node's virtual
     /// address. A client only dials out in normal use; this serves tests
     /// that pass traffic between two nodes.
