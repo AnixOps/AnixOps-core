@@ -69,6 +69,12 @@ jobs:
       - name: Scenario table matches docs
         run: python3 .github/scripts/mesh-e2e/interop.py --check-docs docs/mesh-interop.md
 
+      - name: Restore the reference peer archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/peer-download
+          key: mesh-interop-peer-${{ vars.MESH_PEER_SHA256 || 'unset' }}
+
       - name: Fetch and verify the reference peer
         id: peer
         env:
@@ -90,10 +96,15 @@ jobs:
             echo "::error::MESH_PEER_SHA256 is not a SHA-256 (64 hex digits); see docs/manual-intervention.md"
             exit 1
           fi
-          download="$(mktemp -d "${RUNNER_TEMP}/peer-download.XXXXXX")"
+          download="${RUNNER_TEMP}/peer-download"
+          mkdir -p "${download}"
           extract="$(mktemp -d "${RUNNER_TEMP}/peer-extract.XXXXXX")"
-          curl --fail --silent --show-error --location --retry 3 --retry-delay 5 \
-            --output "${download}/peer.zip" -- "${PEER_URL}"
+          # The cache is keyed on the pinned SHA-256 and is verified like a
+          # fresh download, so a stale or tampered cache entry fails closed.
+          if [[ ! -s "${download}/peer.zip" ]]; then
+            curl --fail --silent --show-error --location --retry 3 --retry-delay 5 \
+              --output "${download}/peer.zip" -- "${PEER_URL}"
+          fi
           echo "${PEER_SHA256,,}  ${download}/peer.zip" | sha256sum -c -
           unzip -q -d "${extract}" "${download}/peer.zip"
           mapfile -t found < <(find "${extract}" -type f -name "${PEER_EXE}")
