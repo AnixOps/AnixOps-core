@@ -129,6 +129,28 @@ jobs:
           sudo python3 .github/scripts/mesh-e2e/managed_switches.py \
             --binary target/release/anixops-mesh --anixcore target/release/anixcore
 
+      - name: Build the previous anixcore releases for the upgrade rehearsal
+        run: |
+          set -euo pipefail
+          # anixcore has no published release asset: build the earlier
+          # tags from source, in worktrees of their own, into one target
+          # directory outside the checkout.
+          for tag in v0.3.0 v0.4.0-rc.1; do
+            git fetch --no-tags --depth=1 origin "refs/tags/${tag}:refs/tags/${tag}"
+            git worktree add --detach "${RUNNER_TEMP}/prev-${tag}" "refs/tags/${tag}"
+            (cd "${RUNNER_TEMP}/prev-${tag}" \
+              && CARGO_TARGET_DIR="${RUNNER_TEMP}/prev-target" \
+                cargo build --locked --release -p anixcore --bin anixcore)
+            cp "${RUNNER_TEMP}/prev-target/release/anixcore" "${RUNNER_TEMP}/anixcore-${tag}"
+          done
+
+      - name: Rehearse the anixcore upgrade and rollback
+        run: |
+          sudo python3 .github/scripts/mesh-e2e/anixcore-upgrade-rollback.py \
+            --binary target/release/anixops-mesh --candidate target/release/anixcore \
+            --previous "v0.3.0=${RUNNER_TEMP}/anixcore-v0.3.0" \
+            --previous "v0.4.0-rc.1=${RUNNER_TEMP}/anixcore-v0.4.0-rc.1"
+
       - name: Run scenarios
         if: env.RC_FANOUT != 'true'
         run: |

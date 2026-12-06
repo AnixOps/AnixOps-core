@@ -1,1 +1,0 @@
-- 用户态 TCP/IP 协议栈升级到 smoltcp 0.13.1，使用修复了 RustSec 内存安全与并发问题的 heapless 0.9.4。保留原有的 IPv4 与 IPv6 ICMP 回显行为。

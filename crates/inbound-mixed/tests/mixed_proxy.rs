@@ -85,10 +85,12 @@ async fn echo_server() -> SocketAddr {
     addr
 }
 
-/// An unused port: bound once, then released.
-async fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap()
+/// Keep the loopback port bound but not listening so no parallel test can reuse it.
+fn refused_addr() -> (tokio::net::TcpSocket, SocketAddr) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    (socket, addr)
 }
 
 async fn proxy(credentials: Option<Credentials>) -> (SocketAddr, Arc<MixedStats>) {
@@ -222,7 +224,7 @@ async fn socks5_udp_associate_is_not_supported() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socks5_connect_failure_is_reported() {
-    let target = closed_port().await;
+    let (_reserved, target) = refused_addr();
     let (proxy, stats) = proxy(None).await;
     let mut client = TcpStream::connect(proxy).await.unwrap();
     client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
@@ -316,7 +318,7 @@ async fn malformed_http_gets_400_and_connect_failure_gets_502() {
         .unwrap();
     assert!(read_to_end(&mut client).await.starts_with("HTTP/1.1 400 "));
 
-    let target = closed_port().await;
+    let (_reserved, target) = refused_addr();
     let mut client = TcpStream::connect(proxy).await.unwrap();
     let request = format!("CONNECT {target} HTTP/1.1\r\n\r\n");
     client.write_all(request.as_bytes()).await.unwrap();
@@ -468,7 +470,7 @@ const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interceptor_takes_claimed_tunnels_before_any_outbound_connection() {
     // Nothing listens on the target: a claimed tunnel never dials it.
-    let target = closed_port().await;
+    let (_reserved, target) = refused_addr();
     let (proxy, stats) = intercepted_proxy().await;
 
     let mut client = TcpStream::connect(proxy).await.unwrap();
@@ -521,7 +523,7 @@ async fn interceptor_leaves_other_tunnels_to_the_relay() {
     assert_echo(&mut client).await;
 
     // An unreachable target can only be reported by closing the tunnel.
-    let target = closed_port().await;
+    let (_reserved, target) = refused_addr();
     let mut client = TcpStream::connect(proxy).await.unwrap();
     let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
     client.write_all(request.as_bytes()).await.unwrap();
@@ -533,7 +535,7 @@ async fn interceptor_leaves_other_tunnels_to_the_relay() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interceptor_is_offered_plain_http_requests() {
-    let target = closed_port().await;
+    let (_reserved, target) = refused_addr();
     let (proxy, _) = intercepted_proxy().await;
     let mut client = TcpStream::connect(proxy).await.unwrap();
     // The interceptor sees the origin-form head, which starts with the method.

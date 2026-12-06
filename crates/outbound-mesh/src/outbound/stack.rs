@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use crate::dns::DnsSettings;
 use crate::driver::{self, Channels, Listeners, Snapshot};
 use crate::secure::noise::KeyPair;
-use crate::{IpNet, MeshSettings};
+use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
 
 /// The longest the pump sleeps without a packet or a socket change.
 const MAX_SLEEP: Duration = Duration::from_millis(250);
@@ -281,6 +281,12 @@ struct Core {
     /// The `dns` settings in force: the settings' section with the local
     /// override (`mesh_set_dns`) applied, changed without a restart.
     dns: watch::Sender<DnsSettings>,
+    /// The custom paths in force: the settings' list or the local override
+    /// (`mesh_set_paths`), changed without a restart.
+    paths: watch::Sender<Vec<CustomPath>>,
+    /// The route policy in force: the settings' or the local override
+    /// (`mesh_set_policy`), changed without a restart.
+    route_policy: watch::Sender<RoutePolicy>,
     next_port: u16,
     /// Stopped for good: newer settings replaced the network.
     retired: bool,
@@ -328,6 +334,8 @@ impl Instance {
         let (route_overrides, _) = watch::channel(Vec::new());
         let (native_keys, _) = watch::channel(settings.native_keys.clone());
         let (dns, _) = watch::channel(settings.dns.clone());
+        let (paths, _) = watch::channel(settings.paths.clone());
+        let (route_policy, _) = watch::channel(settings.route_policy);
         let (snapshot, _) = watch::channel(Snapshot::default());
         Arc::new(Self {
             settings,
@@ -343,6 +351,8 @@ impl Instance {
                 route_overrides,
                 native_keys,
                 dns,
+                paths,
+                route_policy,
                 next_port,
                 retired: false,
             }),
@@ -454,6 +464,42 @@ impl Instance {
     #[cfg(test)]
     pub(crate) fn dns(&self) -> DnsSettings {
         self.lock().dns.borrow().clone()
+    }
+
+    /// The custom paths in force, `mesh_set_paths` applied (already
+    /// validated): a running driver replaces its list without a restart
+    /// (spec §17.2.8), a later one starts with it.
+    pub fn set_paths(&self, paths: Vec<CustomPath>) {
+        self.lock().paths.send_if_modified(|current| {
+            let changed = *current != paths;
+            if changed {
+                *current = paths;
+            }
+            changed
+        });
+    }
+
+    /// The custom paths in force.
+    pub fn paths(&self) -> Vec<CustomPath> {
+        self.lock().paths.borrow().clone()
+    }
+
+    /// The route policy in force, `mesh_set_policy` applied: a running
+    /// driver works its routes out again without a restart, a later one
+    /// starts with it.
+    pub fn set_route_policy(&self, policy: RoutePolicy) {
+        self.lock().route_policy.send_if_modified(|current| {
+            let changed = *current != policy;
+            if changed {
+                *current = policy;
+            }
+            changed
+        });
+    }
+
+    /// The route policy in force.
+    pub fn route_policy(&self) -> RoutePolicy {
+        *self.lock().route_policy.borrow()
     }
 
     /// Starts the network if it does not run; needs a Tokio runtime unless
@@ -709,8 +755,6 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
         groups: settings.host_groups.clone(),
         withheld: settings.withheld_groups.clone(),
     });
-    // Custom paths likewise come with the settings.
-    let (paths_tx, paths) = watch::channel(Vec::new());
     let channels = {
         let mut core = instance.lock();
         if core.run != run || !core.running {
@@ -723,6 +767,12 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
         // later `set_dns` is a change the driver applies once it runs.
         let dns = core.dns.subscribe();
         settings.dns = dns.borrow().clone();
+        // The custom paths and the route policy the same way
+        // (`mesh_set_paths`, `mesh_set_policy`).
+        let paths = core.paths.subscribe();
+        settings.paths = paths.borrow().clone();
+        let route_policy = core.route_policy.subscribe();
+        settings.route_policy = *route_policy.borrow();
         Channels {
             from_interface,
             to_interface,
@@ -731,6 +781,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
             native_keys: core.native_keys.subscribe(),
             dns,
             paths,
+            route_policy,
             host_groups,
             route_overrides: core.route_overrides.subscribe(),
             foreign_routes,
@@ -744,7 +795,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     drop(instance);
     tokio::spawn(pump(weak.clone(), wake, run, from_driver));
     let result = driver::run(settings, key, listeners, channels).await;
-    drop((foreign_routes_tx, host_groups_tx, paths_tx));
+    drop((foreign_routes_tx, host_groups_tx));
     // The driver only ends on its own after an error: a shutdown comes from
     // dropping the instance, and then nobody is left to tell.
     let _ = result;
@@ -1008,6 +1059,50 @@ mod tests {
         let mut socket = udp::Socket::new(buffer(), buffer());
         socket.bind(port).unwrap();
         socket
+    }
+
+    fn settings() -> MeshSettings {
+        let config: crate::MeshConfig = serde_json::from_value(serde_json::json!({
+            "config_version": 1,
+            "network": {"name": "office", "secret": "s3cr3t", "kind": "legacy"},
+            "node": {"address": "10.144.0.2/24", "role": "access"},
+            "peers": [{"server": "127.0.0.1", "port": 1}],
+        }))
+        .unwrap();
+        config.validate().unwrap()
+    }
+
+    /// The values in force start as the settings' and change while the
+    /// instance exists, as `mesh_set_paths` and `mesh_set_policy` need; a
+    /// driver subscribes to them under the lock and so starts with the
+    /// latest (`start_driver`).
+    #[test]
+    fn paths_and_policy_in_force_change_without_a_restart() {
+        let instance = Instance::new(settings()).unwrap();
+        assert!(instance.paths().is_empty());
+        assert_eq!(instance.route_policy(), RoutePolicy::Hops);
+        let path = CustomPath {
+            target: crate::PathTarget::Peer("10.144.0.7".parse().unwrap()),
+            via: vec!["10.144.0.3".parse().unwrap()],
+        };
+        let mut paths = instance.lock().paths.subscribe();
+        let mut policy = instance.lock().route_policy.subscribe();
+        instance.set_paths(vec![path.clone()]);
+        instance.set_route_policy(RoutePolicy::Latency);
+        assert_eq!(instance.paths(), vec![path.clone()]);
+        assert_eq!(instance.route_policy(), RoutePolicy::Latency);
+        assert!(paths.has_changed().unwrap());
+        assert!(policy.has_changed().unwrap());
+        // The same values again wake nobody.
+        paths.borrow_and_update();
+        policy.borrow_and_update();
+        instance.set_paths(vec![path]);
+        instance.set_route_policy(RoutePolicy::Latency);
+        assert!(!paths.has_changed().unwrap());
+        assert!(!policy.has_changed().unwrap());
+        instance.set_paths(Vec::new());
+        assert!(paths.has_changed().unwrap());
+        assert!(instance.paths().is_empty());
     }
 
     #[test]

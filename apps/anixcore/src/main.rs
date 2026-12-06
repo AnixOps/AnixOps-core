@@ -157,11 +157,13 @@ const MESH_STATE_DIR: &str = "/var/lib/anixcore/mesh";
 
 /// Installs the managed mesh networks of `PUT /v1/mesh` (Linux). Without
 /// its state directory the node runs without them: `GET /v1/status` does
-/// not list `mesh` and `/v1/mesh` answers 404. The inter-region backbone
-/// stays off unless the config sets `mesh_backbone`, custom paths unless
-/// it sets `mesh_paths`, regions unless it sets `mesh_regions`, host groups
-/// unless it sets `mesh_host_groups`. Old-network migration requires the
-/// separate opt-in with a loopback management endpoint.
+/// not list `mesh` and `/v1/mesh` answers 404. Since kernel 0.4.0 the
+/// inter-region backbone (`mesh_backbone`), custom paths (`mesh_paths`),
+/// regions (`mesh_regions`), host groups (`mesh_host_groups`) and external
+/// bridges (`mesh_external_bridge`) are on unless the config sets the switch
+/// to false; none of them starts without the matching section in a
+/// `PUT /v1/mesh` body. Old-network migration requires the separate opt-in
+/// with a loopback management endpoint.
 #[cfg(target_os = "linux")]
 fn with_mesh(node: Node, config: &NodeConfig) -> Node {
     let dir = config
@@ -217,8 +219,8 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
 
-    /// The mesh features with every operator switch at its default.
-    const DEFAULT_MESH_FEATURES: &[&str] = &[
+    /// The mesh features of a node whose five capability switches are off.
+    const BASE_MESH_FEATURES: &[&str] = &[
         "mesh",
         "mesh_dns",
         "mesh_resolver_address",
@@ -226,15 +228,55 @@ mod tests {
         "mesh_address_allocations",
     ];
 
+    /// What the default-on switches add, other than the external bridge, in
+    /// the order the node lists them.
+    const DEFAULT_ON_MESH_FEATURES: &[&str] = &[
+        "mesh_backbone",
+        "mesh_host_groups",
+        "mesh_region_probe",
+        "mesh_region_request_state",
+        "mesh_paths",
+    ];
+
     #[test]
-    fn a_node_with_the_default_switches_lists_the_default_features_only() {
+    fn a_node_with_the_default_switches_lists_every_default_on_feature() {
         let mut config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         let dir = std::env::temp_dir().join(format!("anixcore-features-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         config.mesh_state_dir = Some(dir.clone());
+        // `mesh_external_bridge` is on by default too, but it is listed only
+        // when the nftables probe succeeds and the host directory is fit,
+        // which a unit test must not depend on or create the host directory
+        // for: it is switched off here. The default itself is asserted in
+        // `node-runtime`'s config tests, the bridge's lock behaviour in
+        // `mesh-node`'s managed tests, and the listing in the
+        // managed_switches e2e check.
+        assert!(config.mesh_external_bridge);
+        config.mesh_external_bridge = false;
         let node = with_mesh(Node::new(default_registry(), false), &config);
         let mut expected = node_runtime::FEATURES.to_vec();
-        expected.extend_from_slice(DEFAULT_MESH_FEATURES);
+        expected.extend_from_slice(BASE_MESH_FEATURES);
+        expected.extend_from_slice(DEFAULT_ON_MESH_FEATURES);
+        assert_eq!(node.features(), expected);
+        let status = node.mesh_state().unwrap();
+        assert!(status.networks.is_empty());
+        assert!(status.backbone.is_none());
+        assert!(status.region_probe.is_none());
+        drop(node);
+
+        // The old behaviour stays reachable: every switch explicitly off.
+        let mut config: NodeConfig = serde_json::from_value(serde_json::json!({
+            "mesh_regions": false,
+            "mesh_host_groups": false,
+            "mesh_backbone": false,
+            "mesh_external_bridge": false,
+            "mesh_paths": false,
+        }))
+        .unwrap();
+        config.mesh_state_dir = Some(dir.clone());
+        let node = with_mesh(Node::new(default_registry(), false), &config);
+        let mut expected = node_runtime::FEATURES.to_vec();
+        expected.extend_from_slice(BASE_MESH_FEATURES);
         assert_eq!(node.features(), expected);
         drop(node);
 

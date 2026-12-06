@@ -76,7 +76,7 @@ LinkCost：
 - 接收方收到 LinkProbe 后，立即以相同的 16 字节回 LinkProbeAck。长度不是 16 的探测丢弃。
 - 发送方只接受 seq 在最近 30 个已发探测内、且尚未应答过的 Ack；其他 Ack 丢弃。超过 3 秒未应答的探测计为丢失。
 - 每个方向各自探测，互不依赖。
-- 发送时刻按每秒一次的节拍推算，而不是按上一次实际发送的时刻：定时器比节拍早到不超过 250 毫秒时照常发送，晚到时只补发一个，平均速率不超过每秒一个。
+- 发送时刻按每秒一次的节拍推算，而不是按上一次实际发送的时刻：定时器比节拍早到不超过 250 毫秒时照常发送，晚到时只补发一个，平均速率不超过每秒一个，相邻两次发送的间隔不小于 0.5 秒。
 
 ### A.5 RelayUnreachable（type 5）
 
@@ -149,7 +149,7 @@ LinkCost：
 
 ## B. 边界节点配置 `backbone` 节
 
-`backbone` 是 `PUT /v1/mesh` 请求体中与 `networks` **同级的顶层对象**，每台边界节点一份；普通完整节点与接入端的请求体没有此节。它随请求体整体替换：省略或为 `null` 表示本节点不是边界节点，已运行的骨干全部停止。内核在 `GET /v1/status` 的 `features` 中列出 `mesh_backbone` 时才接受此节（`anixcore` 运维开关 `mesh_backbone` 开启才列出，默认关闭；未列出时带此节的请求体整份返回 400，错误以 `backbone_disabled` 开头，运行中的网络不变）；未列出时 Agent 不下发（请求体拒绝未知字段）。详见 [mesh-status.md](../architecture/mesh-status.md)「节点程序管理 API」。
+`backbone` 是 `PUT /v1/mesh` 请求体中与 `networks` **同级的顶层对象**，每台边界节点一份；普通完整节点与接入端的请求体没有此节。它随请求体整体替换：省略或为 `null` 表示本节点不是边界节点，已运行的骨干全部停止。内核在 `GET /v1/status` 的 `features` 中列出 `mesh_backbone` 时才接受此节（`anixcore` 运维开关 `mesh_backbone` 自内核 0.4.0 起默认开启、写 `false` 才不列出，0.3 与 0.4.0-rc.1 默认关闭；未列出时带此节的请求体整份返回 400，错误以 `backbone_disabled` 开头，运行中的网络不变）；未列出时 Agent 不下发（请求体拒绝未知字段）。详见 [mesh-status.md](../architecture/mesh-status.md)「节点程序管理 API」。
 
 ```json
 {
@@ -517,7 +517,7 @@ D.9.1 的 `region` 对象另有可选字段 `responder`，只下发给边界节�
 
 #### D.9.5 能力与命令
 
-- 能力 `mesh_region_probe`（内核 0.4）：接受 D.9.1 的 `region`（含 D.9.3 的 `responder`），给出 D.9.2、`regionProbe`、`self.regionBasis`、`self.regionSuggestion`。内核未列出时 Agent 与面板不下发 `region`。`anixcore` 只在运维开关 `mesh_regions` 开启（默认关闭）时列出，未列出时带 `region` 的请求体返回 400（`regions_disabled`）。
+- 能力 `mesh_region_probe`（内核 0.4）：接受 D.9.1 的 `region`（含 D.9.3 的 `responder`），给出 D.9.2、`regionProbe`、`self.regionBasis`、`self.regionSuggestion`。内核未列出时 Agent 与面板不下发 `region`。`anixcore` 在运维开关 `mesh_regions` 开启时列出（自内核 0.4.0 起默认开启，写 `false` 才不列出；0.3 与 0.4.0-rc.1 默认关闭），未列出时带 `region` 的请求体返回 400（`regions_disabled`）。
 - 迁区申请状态与撤回属于能力 `mesh_region_request_state`（mesh-status.md）。节点程序只在列出 `mesh_region_probe` 时同时列出它（同一运维开关），因为它在节点程序上唯一的作用是 D.9.2 的隐藏建议：`region.current` 对应网络（`tag` 为 `mesh-<current>`）的 `region_request.state` 为 `pending` 时 `suggestion` 为 `null`，已保存的各轮记录不变，申请被拒或撤回后建议照常给出。
 
 ### D.10 入网凭据只用一次（节点侧）

@@ -22,8 +22,8 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::config::{
-    CustomPath, HostGroupUpdate, MeshSettings, PathTarget, PeerEndpoint, Role, SecurityMode,
-    Transport,
+    CustomPath, HostGroupUpdate, MeshSettings, PathTarget, PeerEndpoint, Role, RoutePolicy,
+    SecurityMode, Transport,
 };
 use crate::dns::{DnsSettings, Names};
 use crate::link::{self, Admission, CloseReason, HandshakeBudget, Ticket};
@@ -179,6 +179,9 @@ pub struct Snapshot {
     pub refused_key_changes: Vec<u32>,
     /// This node's instance ID in the network, as a UUID text.
     pub instance: String,
+    /// The route policy in force (`routing.policy`, `mesh_set_policy`
+    /// applied).
+    pub route_policy: RoutePolicy,
 }
 
 /// One reachable member, as [`Snapshot::members`] lists it.
@@ -308,6 +311,10 @@ pub struct Channels {
     /// current one at once (spec §17.2.8). The settings carry the value at
     /// start; a value not seen yet is applied at once.
     pub paths: watch::Receiver<Vec<CustomPath>>,
+    /// A new route policy (`mesh_set_policy`), applied without a restart:
+    /// the routes are worked out again. The settings carry the value at
+    /// start; a value not seen yet is applied at once.
+    pub route_policy: watch::Receiver<RoutePolicy>,
     /// New `host_groups` and the ranges among them this machine cannot
     /// carry, applied without a restart (spec §15.7). The settings carry
     /// the value at start; a value not seen yet is applied at once.
@@ -515,6 +522,7 @@ pub async fn run_with_migration_and_witness(
         mut native_keys,
         mut dns,
         mut paths,
+        mut route_policy,
         mut host_groups,
         mut route_overrides,
         mut foreign_routes,
@@ -782,6 +790,11 @@ pub async fn run_with_migration_and_witness(
                 node.set_paths(list, &rng, Instant::now());
                 publish(&snapshots, snapshot(&node, local_read));
             }
+            Ok(()) = route_policy.changed() => {
+                let policy = *route_policy.borrow_and_update();
+                node.set_route_policy(policy, Instant::now());
+                publish(&snapshots, snapshot(&node, local_read));
+            }
             event = event_rx.recv() => {
                 let Some(event) = event else { break };
                 let now = Instant::now();
@@ -916,6 +929,7 @@ async fn until(at: Option<Instant>) {
 fn snapshot(node: &Node, local_read: bool) -> Snapshot {
     let paths = node.path_status(Instant::now());
     Snapshot {
+        route_policy: node.settings().route_policy,
         peer_id: node.id(),
         neighbours: node.neighbours(),
         routes: node
@@ -986,9 +1000,20 @@ fn member_path_state(paths: &[PathStatus], addresses: &[IpAddr]) -> (&'static st
     }
 }
 
+/// The latency of a member: the direct link's RTT, and only when the shown
+/// path has no relay (`mesh-status.md`, `members[].latency_ms`).
+fn shown_latency(path_len: usize, rtt: Option<Duration>) -> Option<u32> {
+    if path_len == 1 {
+        rtt.map(|rtt| u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX))
+    } else {
+        None
+    }
+}
+
 fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
     let table = node.route_table();
     let fewest = node.fewest_hops();
+    let custom = node.custom_routes();
     node.paths()
         .into_iter()
         .map(|(peer, route)| {
@@ -999,19 +1024,16 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
             // A member with an `active` or `first_hop_only` custom path
             // shows the route it is expected to take (`mesh-status.md`,
             // `members[].path`).
-            let path = node
-                .custom_route(peer)
+            let path = custom
+                .get(&peer)
+                .cloned()
                 .unwrap_or_else(|| route.path.clone());
             let via = match path.split_last() {
                 Some((_, relays)) => relays.to_vec(),
                 None => Vec::new(),
             };
-            let rtt = if route.hops == 1 {
-                node.latency(peer)
-            } else {
-                None
-            };
-            let latency_ms = rtt.map(|rtt| u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX));
+            // Only a member shown as directly connected has a latency.
+            let latency_ms = shown_latency(path.len(), node.latency(peer));
             let (path_state, unreachable) = member_path_state(paths, &addresses);
             let info = node.peer_info(peer);
             Member {
@@ -1536,6 +1558,16 @@ mod tests {
     use super::*;
     use crate::config::{HostGroup, ListenConfig, MeshConfig};
 
+    #[test]
+    fn latency_is_only_shown_for_a_direct_path() {
+        let rtt = Some(Duration::from_millis(12));
+        assert_eq!(shown_latency(1, rtt), Some(12));
+        assert_eq!(shown_latency(1, None), None);
+        // A direct neighbour shown through a custom path's waypoint.
+        assert_eq!(shown_latency(2, rtt), None);
+        assert_eq!(shown_latency(0, rtt), None);
+    }
+
     fn settings(address: &str, role: &str) -> MeshSettings {
         let config = serde_json::json!({
             "config_version": 1,
@@ -1672,6 +1704,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,
@@ -2136,6 +2169,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,
@@ -2204,6 +2238,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,
@@ -2226,6 +2261,88 @@ mod tests {
         })
         .await
         .expect("the change is applied");
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn a_route_policy_sent_while_the_driver_runs_is_applied_and_published() {
+        // The driver harness has no peers with latencies to tell the routes
+        // of the two policies apart; this proves the select branch runs: the
+        // new policy reaches the node and the snapshot it publishes. The
+        // per-policy next-hop change is covered by `node.rs`
+        // `set_route_policy_changes_the_routes_in_force` (square topology,
+        // next hops 101 and 103 swap); keep both: this test catches a
+        // missing select branch, that one a policy that does not invalidate
+        // the routes. Real traffic across a policy change is covered by
+        // `tests/hot_paths.rs`.
+        let mut node = settings("10.144.0.1/24", "full");
+        node.peers.clear();
+        node.listen = vec![ListenConfig {
+            transport: Transport::Tcp,
+            port: 0,
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        }];
+        assert_eq!(node.route_policy, RoutePolicy::Hops);
+        let listeners = Listeners::bind(&node).await.unwrap();
+        let rng = SystemRandom::new();
+        let (_to_mesh, from_interface) = mpsc::channel(16);
+        let (to_interface, _from_mesh) = mpsc::channel(16);
+        let (snapshot_tx, mut snapshots) = watch::channel(Snapshot::default());
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (_local, local_networks) = watch::channel(Some(Vec::new()));
+        let (_keys, native_keys) = watch::channel(None);
+        let (_dns, dns) = watch::channel(node.dns.clone());
+        let (_groups, host_groups) = watch::channel(HostGroupUpdate::default());
+        let (_paths, paths) = watch::channel(Vec::new());
+        let (policy_tx, route_policy) = watch::channel(node.route_policy);
+        let (_overrides, route_overrides) = watch::channel(Vec::new());
+        let (_foreign, foreign_routes) = watch::channel(Vec::new());
+        let task = tokio::spawn(run(
+            node,
+            KeyPair::generate(&rng).unwrap(),
+            listeners,
+            Channels {
+                from_interface,
+                to_interface,
+                snapshots: snapshot_tx,
+                local_networks,
+                native_keys,
+                dns,
+                paths,
+                route_policy,
+                host_groups,
+                route_overrides,
+                foreign_routes,
+                shutdown,
+                border: None,
+            },
+        ));
+        // Running, on the configured policy.
+        timeout(Duration::from_secs(5), async {
+            while snapshots.borrow().peer_id == 0 {
+                snapshots.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("started");
+        assert_eq!(snapshots.borrow().route_policy, RoutePolicy::Hops);
+        policy_tx.send_replace(RoutePolicy::Latency);
+        timeout(Duration::from_secs(5), async {
+            while snapshots.borrow_and_update().route_policy != RoutePolicy::Latency {
+                snapshots.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the policy is applied");
+        policy_tx.send_replace(RoutePolicy::Hops);
+        timeout(Duration::from_secs(5), async {
+            while snapshots.borrow_and_update().route_policy != RoutePolicy::Hops {
+                snapshots.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("and back");
         task.abort();
         let _ = task.await;
     }
@@ -2271,6 +2388,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,
@@ -2438,6 +2556,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,

@@ -465,6 +465,12 @@ impl Facts for NodeFacts<'_> {
         self.direct.contains(&id)
     }
 
+    fn relays(&self, id: u32) -> bool {
+        self.sync
+            .info(id)
+            .is_some_and(|info| !info.features.avoid_relay_data)
+    }
+
     fn hops(&self, from: u32, to: u32) -> Option<u32> {
         if from == to {
             return Some(0);
@@ -2337,6 +2343,20 @@ impl Node {
         self.path_round(rng, now);
     }
 
+    /// Replaces the route policy (`mesh_set_policy`) without a restart:
+    /// the cached routes of both metrics are dropped, so that the next
+    /// lookup works them out again, and the custom paths are evaluated
+    /// against the routes the new policy gives.
+    pub fn set_route_policy(&mut self, policy: RoutePolicy, now: Instant) {
+        if self.settings.route_policy == policy {
+            return;
+        }
+        self.settings.route_policy = policy;
+        self.invalidate_routes();
+        let facts = facts!(self);
+        self.paths.evaluate(&facts, now);
+    }
+
     /// The expected route to member `peer` while its `to_peer` path is
     /// `active` or `first_hop_only`, first hop first and `peer` last
     /// (`mesh-status.md`, `members[].path` and `hops`): through each
@@ -2345,6 +2365,31 @@ impl Node {
     /// a path, or when a segment has no route in the topology.
     pub fn custom_route(&self, peer: u32) -> Option<Vec<u32>> {
         let waypoints = self.paths.kept_waypoints(peer)?;
+        self.expand_custom_route(peer, &waypoints, &mut BTreeMap::new())
+    }
+
+    /// [`Node::custom_route`] for every member with such a path at once,
+    /// computing the routes from each source node only once.
+    pub fn custom_routes(&self) -> BTreeMap<u32, Vec<u32>> {
+        let mut cache = BTreeMap::new();
+        self.paths
+            .kept_routes()
+            .into_iter()
+            .filter_map(|(peer, waypoints)| {
+                let route = self.expand_custom_route(peer, &waypoints, &mut cache)?;
+                Some((peer, route))
+            })
+            .collect()
+    }
+
+    /// The route through `waypoints` to `peer`; `cache` holds the routes
+    /// computed so far, by source node.
+    fn expand_custom_route(
+        &self,
+        peer: u32,
+        waypoints: &[u32],
+        cache: &mut BTreeMap<u32, BTreeMap<u32, Route>>,
+    ) -> Option<Vec<u32>> {
         let metric = self.policy_metric();
         let mut route = Vec::new();
         let mut from = self.local.id;
@@ -2352,11 +2397,13 @@ impl Node {
             if next == from {
                 continue;
             }
-            let routes = if from == self.local.id {
-                self.compute_routes(metric)
-            } else {
-                routes_from(&self.sync, &self.peer_map, from, metric)
-            };
+            let routes = cache.entry(from).or_insert_with(|| {
+                if from == self.local.id {
+                    self.compute_routes(metric)
+                } else {
+                    routes_from(&self.sync, &self.peer_map, from, metric)
+                }
+            });
             route.extend_from_slice(&routes.get(&next)?.path);
             from = next;
         }
@@ -3656,6 +3703,11 @@ mod tests {
         // The status shows the route through the waypoint.
         assert_eq!(net.nodes[0].custom_route(102), Some(vec![103, 102]));
         assert_eq!(net.nodes[0].custom_route(101), None);
+        assert_eq!(
+            net.nodes[0].custom_routes().get(&102),
+            Some(&vec![103, 102])
+        );
+        assert_eq!(net.nodes[0].custom_routes().len(), 1);
 
         // The first packet may set up the end-to-end session first.
         let warm = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
@@ -3869,6 +3921,71 @@ mod tests {
         assert_eq!(net.nodes[3].path_counters().dropped, dropped);
     }
 
+    /// Review of the R8 audit, M-1: a direct neighbour with `relay: false`
+    /// and no paths of its own answers the capability query with Error 3
+    /// (recorded as "unsupported"), yet drops what it would pass on. It
+    /// must not be the first hop: the path falls back, names it, and the
+    /// traffic keeps the default route (spec §17.2.3 (b), R9).
+    fn a_non_relaying_neighbour_is_no_first_hop(secure: bool) {
+        let addresses = [
+            "10.144.0.1/24",
+            "10.144.0.2/24",
+            "10.144.0.3/24",
+            "10.144.0.4/24",
+        ];
+        let mut all: Vec<MeshSettings> = addresses
+            .iter()
+            .map(|address| settings(address, secure))
+            .collect();
+        all[3].relay = false;
+        all[3].waypoint_relay = false;
+        let mut net = Net::with(all);
+        net.link(0, 1);
+        net.link(1, 2);
+        net.link(0, 3);
+        net.link(3, 2);
+        net.settle();
+        for _ in 0..6 {
+            net.tick(Duration::from_secs(1));
+        }
+        path_through_node_3(&mut net);
+        for _ in 0..3 {
+            net.tick(Duration::from_secs(1));
+        }
+        // It answered like an implementation without the service.
+        assert_eq!(
+            net.nodes[0].paths.capability(103),
+            crate::waypoint::Capability::Unsupported
+        );
+        let status = net.nodes[0].path_status(net.now);
+        assert_eq!(status[0].state, "fallback");
+        assert_eq!(status[0].reason, Some(crate::waypoint::Reason::NotRelay));
+        assert_eq!(status[0].unreachable, Some(IpAddr::from([10, 144, 0, 4])));
+        assert_eq!(net.nodes[0].custom_route(102), None);
+
+        // The traffic reaches node 2 by the default route, not through
+        // node 3.
+        let packet = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
+        send(&mut net, 0, &packet);
+        net.delivered.clear();
+        let through_1 = net.nodes[1].counters().relayed;
+        let unroutable = net.nodes[3].counters().unroutable;
+        send(&mut net, 0, &packet);
+        assert_eq!(net.delivered, vec![(2, packet)]);
+        assert_eq!(net.nodes[1].counters().relayed, through_1 + 1);
+        assert_eq!(net.nodes[3].counters().unroutable, unroutable);
+    }
+
+    #[test]
+    fn a_non_relaying_neighbour_is_no_first_hop_in_the_default_mode() {
+        a_non_relaying_neighbour_is_no_first_hop(false);
+    }
+
+    #[test]
+    fn a_non_relaying_neighbour_is_no_first_hop_in_the_secure_mode() {
+        a_non_relaying_neighbour_is_no_first_hop(true);
+    }
+
     #[test]
     fn the_first_hop_policy_carries_data_through_a_relaying_neighbour() {
         first_hop_policy_end_to_end(false);
@@ -3940,8 +4057,11 @@ mod tests {
     }
 
     /// In a managed network a peer off the native key list never gets a
-    /// connection, so its type-40 packets are not even read (review of
-    /// #376, L4; spec §8.3.1, §17.2.5).
+    /// connection (no neighbour, `last_not_native` set). The effective
+    /// check here is that: the packet injected afterwards is unencrypted
+    /// and would be dropped anyway, and it arrives on a connection that
+    /// was never authenticated, so it is not processed (review of #376,
+    /// L4; spec §8.3.1, §17.2.5).
     #[test]
     fn type_40_from_a_peer_off_the_native_key_list_is_not_read() {
         let mut net = Net::new(&["10.144.0.1/24", "10.144.0.2/24"], true);
@@ -4023,6 +4143,39 @@ mod tests {
             .route_table()
             .lookup("10.20.1.1".parse().unwrap())
             .is_err());
+    }
+
+    /// `mesh_set_policy`: the cached routes are dropped and the next lookup
+    /// follows the new policy. Node 0 reaches node 2 through node 1 or
+    /// node 3, two hops either way; the measured latencies favour node 3.
+    #[test]
+    fn set_route_policy_changes_the_routes_in_force() {
+        let mut net = square(false);
+        let now = net.now;
+        let node = &mut net.nodes[0];
+        assert_eq!(node.policy_metric(), Metric::Hops);
+        assert_eq!(node.paths()[&102].next_hop, 101);
+        // Fills the latency cache while no latency is known: still node 1.
+        assert_eq!(node.compute_routes(Metric::Latency)[&102].next_hop, 101);
+        let edge = |map: &mut GlobalPeerMap, a: u32, b: u32, ms: i32| {
+            map.map.entry(a).or_default().insert(b, ms);
+            map.map.entry(b).or_default().insert(a, ms);
+        };
+        let mut map = GlobalPeerMap::default();
+        edge(&mut map, 100, 101, 50);
+        edge(&mut map, 101, 102, 50);
+        edge(&mut map, 100, 103, 5);
+        edge(&mut map, 103, 102, 5);
+        node.peer_map = map;
+        // Same policy: nothing changes.
+        node.set_route_policy(RoutePolicy::Hops, now);
+        assert_eq!(node.paths()[&102].next_hop, 101);
+        node.set_route_policy(RoutePolicy::Latency, now);
+        assert_eq!(node.settings().route_policy, RoutePolicy::Latency);
+        assert_eq!(node.policy_metric(), Metric::Latency);
+        assert_eq!(node.paths()[&102].next_hop, 103);
+        node.set_route_policy(RoutePolicy::Hops, now);
+        assert_eq!(node.paths()[&102].next_hop, 101);
     }
 
     #[test]

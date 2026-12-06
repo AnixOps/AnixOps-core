@@ -1,1 +1,0 @@
-- 无 Agent 设备（Linux）：程序新建的状态目录在 `anixops-mesh` 组存在时为 0710、属组 `anixops-mesh`，组员可以使用 `device-status`（此前目录为 0700，只有 root 能穿过目录访问 0660 的 `status.sock`）；目录中的文件仍为 0600，组员不能列出目录。组不存在时仍为 0700，已存在的目录不改动。属组与权限经以 `O_NOFOLLOW` 打开的目录描述符修改。
