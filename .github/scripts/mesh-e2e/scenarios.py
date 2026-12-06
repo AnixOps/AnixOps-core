@@ -929,8 +929,18 @@ def p13_hot_paths_same_connection(lab):
         net_a.update(managed_path_to(VB))
         node_a.put_mesh({"networks": [net_a]})
         wait_via_c(True, "the stream to cross C after the path to B arrived")
-        if managed_path_states(node_a) != ["active"]:
-            raise LabError(f"path to B via C not active: {managed_path_states(node_a)}")
+        # The reported state follows the probe round that confirms the
+        # waypoint, which can land after the first records cross C (as P12
+        # waits for both): it must reach `active` while the stream runs.
+        deadline = time.monotonic() + 30
+        states = managed_path_states(node_a)
+        while states != ["active"] and time.monotonic() < deadline:
+            if client.poll() is not None:
+                raise LabError(f"the stream ended while waiting for the path state: {last_result()}")
+            time.sleep(0.5)
+            states = managed_path_states(node_a)
+        if states != ["active"]:
+            raise LabError(f"path to B via C not active: {states}")
         # Hot PUT 2: the path now names D; B's stream leaves C, same connection.
         net_a.update(managed_path_to(VD))
         node_a.put_mesh({"networks": [net_a]})
