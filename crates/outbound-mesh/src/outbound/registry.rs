@@ -175,6 +175,8 @@ pub struct NetworkState {
     pub failure: Option<Failure>,
     /// `mesh_set_subnet_route` overrides.
     pub route_overrides: Vec<IpNet>,
+    /// Owned by `mesh_apply_managed_generation`.
+    pub device_managed: bool,
 }
 
 /// Why a command could not change the registry.
@@ -1059,6 +1061,7 @@ impl Registry {
                     instance: network.instance.clone(),
                     failure: network.failure,
                     route_overrides: network.route_overrides.clone(),
+                    device_managed: network.managed_id.is_some(),
                 }
             })
             .collect()
@@ -1098,14 +1101,31 @@ impl Registry {
             Some(network) => {
                 network.saved |= saved;
                 settings.retain_address_allocations_from(&network.settings);
+                // A new configured value for the paths or the policy
+                // replaces the local override; the same value keeps it.
+                let paths_changed = network.settings.paths != settings.paths;
+                let policy_changed = network.settings.route_policy != settings.route_policy;
                 // A network stopped for its device ID starts again once a
                 // profile or `mesh_save_network` adopts it as it is. The
-                // The snapshot reads display-only settings from here.
-                // Changing them alone keeps the running network.
+                // snapshot reads display-only settings from here.
+                // Changing them, the paths or the policy alone keeps the
+                // running network, which takes the latter two hot.
                 if same_but_labels(&network.settings, &settings)
                     && network.failure != Some(Failure::InstanceIdChanged)
                 {
                     network.settings.copy_display_settings_from(&settings);
+                    network.settings.paths.clone_from(&settings.paths);
+                    network.settings.route_policy = settings.route_policy;
+                    if paths_changed {
+                        network.paths_override = None;
+                    }
+                    if policy_changed {
+                        network.policy_override = None;
+                    }
+                    if let Some(instance) = &network.instance {
+                        instance.set_paths(network.paths());
+                        instance.set_route_policy(network.route_policy());
+                    }
                     return;
                 }
                 // The old instance gives way once the new one has joined
@@ -1119,14 +1139,20 @@ impl Registry {
                     keys.remove(&name);
                 }
                 network.settings = settings;
-                // The local paths stay while the new settings still accept
-                // them; the local policy always stays.
-                if network
-                    .paths_override
-                    .as_ref()
-                    .is_some_and(|paths| !crate::config::paths_fit(paths, &network.settings))
+                // The local paths stay while the configured list is
+                // unchanged and the new settings still accept them; the
+                // local policy stays while the configured policy is
+                // unchanged.
+                if paths_changed
+                    || network
+                        .paths_override
+                        .as_ref()
+                        .is_some_and(|paths| !crate::config::paths_fit(paths, &network.settings))
                 {
                     network.paths_override = None;
+                }
+                if policy_changed {
+                    network.policy_override = None;
                 }
                 network.failure = None;
                 if network.joined {
