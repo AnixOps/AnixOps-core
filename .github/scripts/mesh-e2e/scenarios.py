@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -793,11 +794,12 @@ def wait_managed_path_active(a, c, c_wan, node, target):
                    f"states {managed_path_states(node)}")
 
 
-def p12_managed_paths(lab):
-    """Release defaults (kernel 0.4.0): A and C are anixcore nodes with no
-    switch in their config. `routing.paths` on A and `node.waypoint_relay`
-    on C arrive through authenticated `PUT /v1/mesh`; a second PUT moves the
-    path to another target without restarting anything by hand."""
+def managed_path_topology(lab, first_target):
+    """A and C are anixcore nodes with no switch in their config (release
+    defaults); B and D are plain nodes. `routing.paths` on A (to `first_target`
+    via C, or none when it is None) and `node.waypoint_relay` on C arrive
+    through authenticated `PUT /v1/mesh`. Returns machines, both managed
+    nodes, A's network config and C's uplink."""
     a, b, c, d = (lab.machine(n) for n in ("a", "b", "c", "d"))
     lab.segment("wan1", WAN1)
     _, wa = lab.attach(a, "wan1", 1)
@@ -811,10 +813,8 @@ def p12_managed_paths(lab):
         if "mesh_paths" not in features:
             raise LabError(f"{node.name}: mesh_paths is not on by default: {features}")
 
-    def path_to(target):
-        return {"routing": {"paths": [{"to_peer": target, "via": [VC]}]}}
-
-    net_a = mesh_config(lab, "A", NETWORK, va(VA), members=["B", "D"], top=path_to(VB))
+    net_a = mesh_config(lab, "A", NETWORK, va(VA), members=["B", "D"],
+                        top=managed_path_to(first_target))
     net_c = mesh_config(lab, "C", NETWORK, va(VC), members=["B", "D"], peers=[(wa, "tcp")],
                         node_extra={"waypoint_relay": True})
     for node, net in ((node_a, net_a), (node_c, net_c)):
@@ -832,18 +832,118 @@ def p12_managed_paths(lab):
                                  peers=[(wa, "tcp")])).start()
     a.reach(VB, REACH)
     a.reach(VD, REACH)
+    return a, b, c, d, node_a, node_c, net_a, c_wan
+
+
+def managed_path_to(target):
+    """The `routing` section: one path to `target` via C, or none."""
+    paths = [] if target is None else [{"to_peer": target, "via": [VC]}]
+    return {"routing": {"paths": paths}}
+
+
+def p12_managed_paths(lab):
+    """Release defaults (kernel 0.4.0): A and C are anixcore nodes with no
+    switch in their config. `routing.paths` on A and `node.waypoint_relay`
+    on C arrive through authenticated `PUT /v1/mesh`; a second PUT moves the
+    path to another target without restarting anything by hand."""
+    a, b, c, d, node_a, node_c, net_a, c_wan = managed_path_topology(lab, VB)
     wait_managed_path_active(a, c, c_wan, node_a, VB)
     # The first PUT's path is the only one: traffic to D does not cross C.
     to_d = bytes_during(c, c_wan, lambda: a.flood(VD, 20, 1000), direction=0)
     if to_d > 5000:
         raise LabError(f"traffic A -> D crossed the waypoint before D had a path ({to_d} bytes)")
     # Hot change: a second PUT names D instead of B.
-    net_a.update(path_to(VD))
+    net_a.update(managed_path_to(VD))
     node_a.put_mesh({"networks": [net_a]})
     wait_managed_path_active(a, c, c_wan, node_a, VD)
     to_b = bytes_during(c, c_wan, lambda: a.flood(VB, 20, 1000), direction=0)
     if to_b > 5000:
         raise LabError(f"traffic A -> B still crossed the waypoint after the change ({to_b} bytes)")
+
+
+def p13_hot_paths_same_connection(lab):
+    """The same TCP connection A -> B (one connect, numbered records echoed by
+    B) lives through hot `PUT /v1/mesh` changes of `routing.paths` on the
+    anixcore node A: no path, then A -> B via C, then A -> D via C. It is
+    never reset and never stalls; its bytes cross C's uplink only while a path
+    to B names C. The node takes custom paths hot (`same_but_hot`); a change
+    of `routing.policy` restarts the managed network, so it is not part of
+    this scenario (the embedded engine's `mesh_set_policy` is not reachable
+    from the testbed)."""
+    a, b, c, d, node_a, node_c, net_a, c_wan = managed_path_topology(lab, None)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tcp_stream.py")
+    stop = os.path.join(lab.workdir, "stream.stop")
+    result = os.path.join(lab.workdir, "stream.json")
+    port = "9090"
+    server = subprocess.Popen(["ip", "netns", "exec", b.ns, "python3", "-I", script, "serve", port],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    client = None
+
+    def via_c(seconds=2):
+        return bytes_during(c, c_wan, lambda: time.sleep(seconds), direction=0)
+
+    def wait_via_c(wanted, what):
+        deadline = time.monotonic() + 60
+        last = 0
+        while time.monotonic() < deadline:
+            last = via_c()
+            if client.poll() is not None:
+                raise LabError(f"the stream ended while waiting for {what}: {last_result()}")
+            if (last >= 20 * 1000) == wanted and (wanted or last < 5000):
+                return
+        raise LabError(f"{what}: {last} bytes crossed C in the last 2 s")
+
+    def last_result():
+        try:
+            with open(result, encoding="utf-8") as handle:
+                return handle.read()
+        except OSError:
+            return "no result"
+
+    try:
+        time.sleep(1)
+        client = subprocess.Popen(["ip", "netns", "exec", a.ns, "python3", "-I", script,
+                                   "client", VB, port, stop, result],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # No path yet: the stream goes direct, not through C.
+        time.sleep(3)
+        if client.poll() is not None:
+            raise LabError(f"the stream did not start: {last_result()}")
+        direct = via_c(3)
+        if direct > 5000:
+            raise LabError(f"the stream crossed the waypoint before any path ({direct} bytes)")
+        # Hot PUT 1: a path to B via C. The same connection now crosses C.
+        net_a.update(managed_path_to(VB))
+        node_a.put_mesh({"networks": [net_a]})
+        wait_via_c(True, "the stream to cross C after the path to B arrived")
+        if managed_path_states(node_a) != ["active"]:
+            raise LabError(f"path to B via C not active: {managed_path_states(node_a)}")
+        # Hot PUT 2: the path now names D; B's stream leaves C, same connection.
+        net_a.update(managed_path_to(VD))
+        node_a.put_mesh({"networks": [net_a]})
+        wait_via_c(False, "the stream to leave C after the path moved to D")
+        if client.poll() is not None:
+            raise LabError(f"the stream ended after the path changes: {last_result()}")
+    finally:
+        with open(stop, "w", encoding="utf-8"):
+            pass
+        if client is not None:
+            try:
+                client.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                client.kill()
+        server.kill()
+    with open(result, encoding="utf-8") as handle:
+        outcome = json.load(handle)
+    if outcome["error"] is not None or client.returncode != 0:
+        raise LabError(f"the connection broke across the hot changes: {outcome}")
+    # 50 ms pacing: it must have kept sending through all three phases; a
+    # restart of the network would show as a gap of seconds.
+    if outcome["records"] < 100:
+        raise LabError(f"the stream carried only {outcome['records']} records: {outcome}")
+    if outcome["max_gap_s"] > 5:
+        raise LabError(f"the stream stalled for {outcome['max_gap_s']} s across the changes")
+    print(f"hot paths, same connection: {outcome}", flush=True)
 
 
 def p10_dns(lab):
@@ -1066,6 +1166,7 @@ ENABLED = {
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
     "P12": (p12_managed_paths, "受管节点经认证的 PUT 下发自定义路径与途经点开关，热更换路径后经途经点转发", ["R8"]),
+    "P13": (p13_hot_paths_same_connection, "受管节点运行中热更换自定义路径，同一 TCP 连接不断且流量随路径改道", ["R8"]),
     "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
     "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
 }
