@@ -195,6 +195,12 @@ jobs:
       - name: Release version check self-test
         run: bash .github/scripts/release-version-check.sh --self-test
 
+      - name: Test Core 0.5 baseline verification policy (offline)
+        run: python3 .github/scripts/mesh-e2e/test_core05_baseline.py
+
+      - name: Test Core 0.5 upgrade receipt input binding (offline)
+        run: python3 .github/scripts/mesh-e2e/test_core05_upgrade.py
+
       - name: Release source and tag guards
         run: |
           bash .github/scripts/test-release-source.sh
@@ -814,9 +820,15 @@ jobs:
   mesh-node-static:
     name: Mesh node static build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ github.ref == 'refs/heads/release/0.5' && 45 || 30 }}
+    permissions:
+      contents: read
+      attestations: read
     env:
       CARGO_INCREMENTAL: "0"
+      MESH_UPGRADE_05: >-
+        ${{ github.repository == 'AnixOps/AnixOps-core' && github.ref == 'refs/heads/release/0.5'
+          && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
       MESH_UPGRADE_04: >-
         ${{ github.ref == 'refs/heads/release/0.4'
           || github.ref == 'refs/tags/v0.4.0'
@@ -895,6 +907,11 @@ jobs:
             .github/scripts/build-mesh-node.sh "${target}" ci dist/mesh-node
             echo "::endgroup::"
           done
+          if [[ "${MESH_UPGRADE_05}" == true ]]; then
+            test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+            checksum="$(sha256sum dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl)"
+            printf '%s\n' "${checksum%% *}" > "${RUNNER_TEMP}/core05-static-sha256"
+          fi
           if [[ "${MESH_UPGRADE_04}" == true ]]; then
             test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
             checksum="$(sha256sum dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl)"
@@ -903,6 +920,61 @@ jobs:
               '{candidate_sha: $candidate_sha, run_id: $run_id, run_attempt: $run_attempt, binary_sha256: $binary_sha256}' \
               > "${RUNNER_TEMP}/mesh-upgrade-build.json"
           fi
+
+      # release-ci-gate.sh accepts only push/dispatch on this maintenance branch.
+      # Ordinary PRs and the 0.4 release line run the offline policy tests instead.
+      - name: Verify the published Core 0.4.0 mesh baseline
+        if: env.MESH_UPGRADE_05 == 'true'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+          python3 .github/scripts/mesh-e2e/core05_baseline.py "${RUNNER_TEMP}/core05-baseline"
+
+      - name: Build the exact candidate anixcore for default path checks
+        if: env.MESH_UPGRADE_05 == 'true'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+          cargo build --locked --release -p anixcore --bin anixcore
+          mesh_sha="$(cat "${RUNNER_TEMP}/core05-static-sha256")"
+          core_sha="$(sha256sum target/release/anixcore)"
+          jq -n --arg candidate_sha "${GITHUB_SHA}" --arg run_id "${GITHUB_RUN_ID}" \
+            --arg run_attempt "${GITHUB_RUN_ATTEMPT}" --arg mesh_sha256 "${mesh_sha}" \
+            --arg anixcore_sha256 "${core_sha%% *}" \
+            '{candidate_sha: $candidate_sha, run_id: $run_id, run_attempt: $run_attempt,
+              mesh_sha256: $mesh_sha256, anixcore_sha256: $anixcore_sha256}' \
+            > "${RUNNER_TEMP}/core05-candidate-build.json"
+
+      - name: Verify Core 0.5 mesh upgrade and rollback
+        if: env.MESH_UPGRADE_05 == 'true'
+        timeout-minutes: 14
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=GITHUB_ACTIONS,GITHUB_REPOSITORY,GITHUB_REF,GITHUB_EVENT_NAME,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT \
+            python3 .github/scripts/mesh-e2e/core05_upgrade.py \
+            --baseline "${RUNNER_TEMP}/core05-baseline" \
+            --mesh "${PWD}/dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl" \
+            --anixcore "${PWD}/target/release/anixcore" \
+            --candidate-sha "${GITHUB_SHA}" --build-receipt "${RUNNER_TEMP}/core05-candidate-build.json" \
+            --results "${RUNNER_TEMP}/core05-upgrade-rollback.json"
+
+      - name: Upload Core 0.5 upgrade and rollback evidence
+        if: env.MESH_UPGRADE_05 == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core05-mesh-upgrade-rollback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/core05-upgrade-rollback.json
+            ${{ runner.temp }}/core05-baseline/*.verified.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Rehearse Core 0.4 mesh upgrade and rollback
         if: env.MESH_UPGRADE_04 == 'true'
