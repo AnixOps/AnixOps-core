@@ -1593,7 +1593,6 @@ mod tests {
         };
         let failure_of = |snapshot: &Snapshot| {
             failure(&NetworkView {
-                device_managed: false,
                 settings: &settings,
                 joined: Some(Joined {
                     running: true,
