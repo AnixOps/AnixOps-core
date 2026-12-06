@@ -35,7 +35,7 @@
 - 其余 crate（协议出入站、传输、`node-runtime`、`outbound-mesh` 等）是内部实现，不对外承诺，任何版本都可以调整。
 - 客户端仓库的 CI 是这一承诺的实际检验：内核小版本或补丁版发布前，客户端把固定提交改到候选提交后必须能通过构建。
 
-0.x 期间仍可能变化：`engine-embedded` 中组网相关的 Rust 接口（多网络、地区、骨干、自定义路径将在 0.4、0.5 中加入）。
+0.x 期间仍可能变化：`engine-embedded` 中组网相关的 Rust 接口（多网络、地区、骨干、自定义路径自 0.4.0 起可用，0.5 完成其余验收）。
 
 ## 2. Apple 平台使用的 C ABI
 
@@ -58,7 +58,7 @@
 - **运行配置 `allow_mesh`**（0.3.0-rc.2 起接受，0.3 承诺面）：布尔，缺省 `false`（失败时关闭：调用方漏发时组网配置直接报错）。为 `false` 或缺省时，配置中任何 `"type": "mesh"` 出站（顶层 `outbound`、`routing.outbounds`、内联 `via` 链的任一层）都使整个配置被拒绝，错误码 `config_rejected`，消息固定为 `mesh outbounds are not allowed by this config`（`engine_embedded::config::MESH_NOT_ALLOWED`）；该运行实例的 `capabilities.mesh` 为 `false`，所有 `mesh_*` 命令（含 `mesh_save_network`、`mesh_join`）返回 `unsupported`。未编入 `mesh` feature 的构建同样接受该字段并按同样规则拒绝。C ABI 初始化只返回 `NETWORKCORE_IOS_ERR_CONFIG_REJECTED`，不带消息。能力集 7 的过渡提交（main 上 cbb3c844，未发布）不认识该字段，调用方以 0.3.0-rc.2 为下限。缺省值与语义在 0.3.x 内不变。
 - **`mesh_status` 快照的内网域名字段**（嵌入式引擎 0.3.1 起，字段与取值见 `docs/architecture/mesh-status.md`）：`tunnel.dns`、顶层 `names[]` 与 `refusedNames[]`（0.3.0 不给出，客户端须把缺失当作空列表）。`names[]` 的可省字段 `duplicateNetworks`（0.3.1 新增登记）：隧道会把该条目与其他运行中网络的地址合并应答时（全名、短名或单标签查询），按 `id` 字节序给出这些网络的 `id`，此时 `duplicate` 为 `true`；不出现时省略该字段。
 
-0.x 期间仍可能变化：组网相关的控制命令与状态字段（0.4、0.5 的地区、骨干、自定义路径）；`networkcore_import_set_anx_license` 的入参格式随 ANX 规格定稿可能调整。
+0.x 期间仍可能变化：组网相关的控制命令与状态字段（0.4.0 起的地区、骨干、自定义路径；0.5 完成其余验收）；`networkcore_import_set_anx_license` 的入参格式随 ANX 规格定稿可能调整。
 
 ## 3. Linux CLI（`networkcore-linux`）
 
@@ -82,7 +82,7 @@
 - `run` 的标准输出与标准错误是逐行 JSON 对象：只新增对象种类与字段，调用方忽略不认识的对象和字段（见 `docs/deploy/mesh-node.md`「`run` 的输出」）。
 - 接管与回滚的报告文件、状态目录的格式向后可读：新版本能回滚旧版本做的接管。
 
-0.x 期间仍可能变化：组网配置格式、地区与骨干相关的参数（0.4、0.5）；无 Agent 设备注册流程（R31）在 0.5 定稿前可能调整。
+0.x 期间仍可能变化：组网配置格式、地区与骨干相关的参数（0.4.0 起可用，0.5 仍可能调整）；无 Agent 设备注册流程（R31）在 0.5 定稿前可能调整。
 
 ## 5. `anixcore`（节点内核）与管理接口
 
@@ -94,9 +94,9 @@
 - 新功能以 `GET /v1/status` 中的能力名公布，Agent 按能力名决定是否下发，不按版本号推断。
 - `/v1/mesh` 的请求体随组网规格演进，规格变更先改 `docs/architecture/mesh-module.md`，再改代码。
 
-当前实现中，Agent 以 `GET /v1/status` 实际列出的能力为准。默认关闭的骨干、区域探测、主机组和自定义路径不声明对应能力。向缺少对应能力的内核发送受限配置会整份返回 HTTP 400，既有网络保持原状。读取状态时，`backbone` 和 `region_probe` 可以是 `null`，`networks[].paths` 可以是空数组，这些字段的存在不能作为能力判断依据。字段形态和拒绝条件见[节点 HTTP 接口的当前实现](architecture/mesh-status.md#节点-http-接口的当前实现)。这些是当前源码行为，0.4 发布线的稳定承诺留待发布审计确认。
+当前实现中，Agent 以 `GET /v1/status` 实际列出的能力为准。骨干、区域探测、主机组、外部桥接和自定义路径自内核 0.4.0 起默认声明对应能力（2026-12-04 维护者决定），运维在 `anixcore` 配置中写 `false` 的开关不声明对应能力；外部桥接另须 nftables 探测成功且主机目录可用才声明（不因此持有主机锁，只在装入带 `external_bridge` 的网络时取）。向缺少对应能力的内核发送受限配置会整份返回 HTTP 400，既有网络保持原状。读取状态时，`backbone` 和 `region_probe` 可以是 `null`，`networks[].paths` 可以是空数组，这些字段的存在不能作为能力判断依据。字段形态和拒绝条件见[节点 HTTP 接口的当前实现](architecture/mesh-status.md#节点-http-接口的当前实现)。这些是当前源码行为，0.4 发布线的稳定承诺留待发布审计确认。
 
-0.x 期间仍可能变化：`/v1/mesh` 的配置体与状态体（0.4 多网络、地区、骨干，0.5 自定义路径）。
+0.x 期间仍可能变化：`/v1/mesh` 的配置体与状态体（0.4 多网络、地区、骨干、自定义路径，0.5 其余验收）。
 
 ## 6. 配置文件与升级行为
 
@@ -104,7 +104,7 @@
 | --- | --- | --- |
 | `config-core` 配置文档 | `schema_version`（当前 1，缺省按当前版本处理） | 同一 schema 版本内只新增可选字段；schema 版本递增只在小版本中发生，且加载旧版本时自动迁移 |
 | `engine-embedded` 运行配置（客户端经 C ABI 或 Rust 传入） | `schema_version`（当前 1） | 同上；schema 不一致时拒绝并返回 `NETWORKCORE_IOS_ERR_SCHEMA_MISMATCH`，不做猜测 |
-| `anixcore` 配置文件 | 无单独版本号 | 已有字段不删除、不改义；新字段带默认值，不写即保持原行为 |
+| `anixcore` 配置文件 | 无单独版本号 | 已有字段不删除、不改义；新字段带默认值，不写即保持原行为。**0.4.0 的例外**：`mesh_regions`、`mesh_host_groups`、`mesh_backbone`、`mesh_external_bridge`、`mesh_paths` 五个自 0.3.0 起已存在的字段，省略时的默认值由 `false` 改为 `true`（2026-12-04 维护者决定，小版本允许改默认值，登记于此；见 0.4.0 发布说明「从上一个小版本升级」）。升级后，Agent 与面板此前因节点未声明能力而扣下的配置段会自动下发并生效；回退到 0.3.x 或 0.4.0-rc.1 时这些能力消失（旧版认识这些字段，不会拒绝配置）。写 `false` 逐项关闭 |
 | `anixops-mesh` 配置与状态目录 | 随组网规格 | 新版本能读取并回滚旧版本写入的状态 |
 | `networkcore-linux` profile 目录中的持久化文件 | 随 CLI | 新版本能读旧版本写入的文件；写入新格式前保留旧文件备份 |
 

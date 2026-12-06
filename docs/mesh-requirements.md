@@ -60,10 +60,10 @@
 | R28 | 采纳：内网域名由内核本机应答，重名时返回全部地址并标出。 | `crates/outbound-mesh/src/dns/`、`docs/architecture/mesh-status.md`；P10 已启用。 | DNS 实现的独立审计见项目审计记录 `2026-11-26-dns-350.md`、`2026-11-27-dns-434.md`；跨网络短名重名修复见 PR #439，0.3.1 回挑状态按发布记录核验。 |
 | R29 | 采纳：基础节点固定地址，个人设备地址按身份粘滞分配；固定地址冲突不让位。 | `crates/outbound-mesh/src/address_allocations.rs`、`claims.rs` 与地址冲突状态/测试；客户端、面板分配职责见相应仓库。 | 内核部分（PR #522、#530、#531）的独立审计为项目审计记录 `2026-12-05/core-mesh-b.md`（通过，附 N-1、N-6）；此前没有 R29 审计记录。规范审计待补；面板地址分配见对应项目记录。 |
 | R32、R35 | 采纳：OpenWrt 仅交付独立组网包、UCI/procd 与 LuCI；ARMv5/MIPS 按本次范围推迟。 | `docs/deploy/openwrt.md`、`docs/deploy/mesh-device.md`；P11 待启用。 | 包构建与设备安装验收分开记录；P11、真机安装/回滚和签名 feed 回执待补。 |
-| R36（后续需求） | 采纳：受管场景外部桥接只允许指定来源访问指定地址。 | `docs/architecture/mesh-bridge.md`、`CHANGELOG.md`；P09 已启用，覆盖受管节点、白名单与入站限制；0.4.0 起 `mesh_external_bridge` 默认开启（决定见下注）。`managed_switches.py` 中 PR #544、#549 的桥接宿主锁回归（空配置不占锁；同宿主双节点只有显式开启的一方声明就绪并持锁）已合入 main，不属于 `v0.4.0-rc.1`。 | 公开候选十轮 run 中 P09 为 10/10；真实部署防火墙及 IPv6 转发配置须另附现场证据。 |
+| R36（后续需求） | 采纳：受管场景外部桥接只允许指定来源访问指定地址。 | `docs/architecture/mesh-bridge.md`、`CHANGELOG.md`；P09 已启用，覆盖受管节点、白名单与入站限制；外部桥接开关 `mesh_external_bridge` 自内核 0.4.0 起默认开启（决定见下注，写 `false` 关闭），进程只在装入带 `external_bridge` 的网络时取主机锁；`managed_switches.py`（含 PR #544、#549 的桥接宿主锁回归：空配置不占锁；同宿主双节点只有显式开启的一方声明就绪并持锁）、E15、`anixcore-upgrade-rollback.py` 覆盖。#544、#549 不属于 `v0.4.0-rc.1`。 | 公开候选十轮 run 中 P09 为 10/10；真实部署防火墙及 IPv6 转发配置须另附现场证据。 |
 | 0.3.1 R28 N-7 | 采纳：本地区没有可应答记录时，同一网络内合并其他地区的短名应标重名。 | 嵌入式引擎和独立节点共用名字表（`crates/outbound-mesh/src/dns/mod.rs`）及 DNS 与快照回归；PR #439。 | 待独立审计；回挑与 RC 验收见 [0.3.x 路线](roadmap-0.5.md#32-03x-剩余补丁版只收修复)。 |
 
-注：本文原始编号为 R1–R35；R36 是后续路线与 E2E 场景引用的外部网络桥接需求，单独列出，台账范围为 R1–R36。用户 2026-12-04 决定：0.4.0 正式版的五项 `mesh_*` 开关（`mesh_backbone`、`mesh_paths`、`mesh_regions`、`mesh_host_groups`、`mesh_external_bridge`）默认开启，因此 R8/R9 属于 0.4、R36 默认开启。该默认值由 core #559 在 `release/0.4` 实现（需先发 rc.2），main 同步前，main 源码与 `mesh-bridge.md`、`compatibility-surface.md`、`mesh-status.md` 仍写默认关闭，以源码和发布分支为准。所有「待独立审计」均须由未参与实现的评审人分别评审规范和实现后再更新，不得仅以 PR CI 或演练结果改为通过。
+注：本文原始编号为 R1–R35；R36 是后续路线与 E2E 场景引用的外部网络桥接需求，单独列出，台账范围为 R1–R36。用户 2026-12-04 决定：0.4.0 正式版的五项 `mesh_*` 开关（`mesh_backbone`、`mesh_paths`、`mesh_regions`、`mesh_host_groups`、`mesh_external_bridge`）默认开启，因此 R8/R9 属于 0.4、R36 默认开启。该默认值由 core #559 在 `release/0.4` 实现、#567 同步到 main。所有「待独立审计」均须由未参与实现的评审人分别评审规范和实现后再更新，不得仅以 PR CI 或演练结果改为通过。
 
 ## 范围索引：跨仓需求
 

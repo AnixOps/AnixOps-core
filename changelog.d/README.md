@@ -9,6 +9,7 @@
 
   | category | 小节 |
   | --- | --- |
+  | `upgrade` | 从上一个小版本升级 |
   | `security` | Security |
   | `added` | Added |
   | `changed` | Changed |

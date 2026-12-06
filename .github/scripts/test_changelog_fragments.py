@@ -164,6 +164,18 @@ class CompileTest(unittest.TestCase):
         self.assertIn(expected, text)
         self.assertEqual(sorted(os.listdir(self.dir)), ["README.md"])
 
+    def test_upgrade_notes_come_first_under_their_own_heading(self):
+        write(self.root, "changelog.d/5.mesh.md", "- mesh\n")
+        write(self.root, "changelog.d/6.upgrade.md", "- migrate\n")
+        write(self.root, "changelog.d/7.security.md", "- sec\n")
+        self.assertEqual(self.compile(), ["6.upgrade.md", "7.security.md", "5.mesh.md"])
+        with open(self.changelog, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn(
+            "## v0.3.1 - 2026-12-01\n\n### 从上一个小版本升级\n\n- migrate\n\n### Security\n\n- sec\n\n### Mesh\n\n- mesh\n",
+            text,
+        )
+
     def test_refuses_without_fragments_or_duplicate_version_or_bad_input(self):
         with self.assertRaises(ValueError):
             self.compile()
