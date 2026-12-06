@@ -62,7 +62,7 @@ fn config(address: &str, listen: Option<u16>, peers: &[u16]) -> Value {
             "role": "full",
             "relay": true,
             "waypoint_relay": true,
-            "instance_id": format!("device-{address}"),
+            "instance_id": format!("device-{}", address.replace('.', "-")),
             "listen": listen,
         },
         "peers": peers,
