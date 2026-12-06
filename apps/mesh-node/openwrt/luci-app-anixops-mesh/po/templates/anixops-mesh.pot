@@ -91,6 +91,9 @@ msgstr ""
 msgid "Forward secrecy"
 msgstr ""
 
+msgid "Handshake not completed by the peer"
+msgstr ""
+
 msgid "Hops"
 msgstr ""
 

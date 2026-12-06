@@ -94,6 +94,9 @@ msgstr "可能残留早期版本的外部网络桥接规则"
 msgid "Forward secrecy"
 msgstr "前向保密"
 
+msgid "Handshake not completed by the peer"
+msgstr "对端未完成握手"
+
 msgid "Hops"
 msgstr "跳数"
 

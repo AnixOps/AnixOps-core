@@ -57,7 +57,7 @@
 | `self.addressManaged`、`members[].addressManaged` | 用快照当前显示的 IPv4 地址查本网络未过期的 `address_allocations.entries`。明确分配为 `true`，明确未分配为 `false`。缺少证据、已过期、无对应地址或显示 IPv6 时省略该字段。此值表示地址在面板分配表中的分类，不证明某成员拥有该地址。原始证据不出现在状态中 |
 | `network.limitations` | 字符串列表，空列表表示没有限制；只在安全模式网络上给出，旧模式网络为空列表（旧模式另由 `security` 标出）。`reference_peers`：`network.kind` 为 `legacy` 且为安全模式（旧网本来就由原版节点组成）；与原版节点之间的会话保密性以参考实现为上限（规范 §19.2 第 5 条），界面显示「含原版节点，保密性受限」。`managed` 网络按规范 §8.3.1 只接纳 `native_keys` 中的我方节点，不会出现该值。`unverified_peers`：保留值，当前不再产生（原用于 `managed` 网络中实现无法判定的成员）；客户端仍应能显示它，提示「无法确认对端实现」 |
 | `members[].implementation` | `native`（我方节点程序）、`reference`（原版实现）、`unknown`（尚不能判断）。判定用的是**经握手认证**的对端静态公钥：直连邻居取 Noise XX 握手中认证的静态公钥，经中继的成员取已建立的中继会话（Noise IK）中认证的静态公钥；还没有会话的成员只有路由信息字段 18 中的自报公钥，一律为 `unknown`。认证后的公钥与配置 `network.native_keys`（面板经 Agent 下发的我方节点静态公钥清单，见 `mesh-module.md`）比较：在清单中为 `native`；清单存在但不在其中为 `reference`；配置没有该清单时为 `unknown`。`managed` 网络必须有清单，且不在清单中的对端握手被拒（规范 §8.3.1），所以已有会话的成员一律为 `native`，`reference` 只出现在带清单的 `legacy` 网络中。旧模式网络没有静态公钥认证，一律为 `unknown` |
-| `network.failure` | `null` 或 `{ "code", "detail" }`，`code` 见下表；`detail` 只给人看。只有一个值，按优先级取：使网络无法运行的原因（`native_keys_pending`、`instance_id_changed`、`port_in_use`、`tun_in_use`、`route_overlap`、`address_in_use`、`identity_online`、`permission_denied` 等）优先，其次 `unreachable_peers`，最后 `peer_not_native`。`peer_not_native` 在以下情况清除：被拒对端此后握手成功（中继握手以会话实际生效为准，应答方的待定会话要等第一个数据包）；10 分钟内没有新的被拒；`native_keys` 更新（新清单使被拒退避复位并立即重拨，对端仍不在清单中时几秒内重新报告，告警会短暂消失一次） |
+| `network.failure` | `null` 或 `{ "code", "detail" }`，`code` 见下表；`detail` 只给人看。只有一个值，按优先级取：使网络无法运行的原因（`native_keys_pending`、`instance_id_changed`、`port_in_use`、`tun_in_use`、`route_overlap`、`address_in_use`、`identity_online`、`permission_denied` 等）优先，其次网络没有邻居时的握手阶段被拒（`security_mismatch`、`secret_mismatch`、`handshake_refused`），再其次 `unreachable_peers`，然后 `peer_not_native`，最后 `unencrypted_refused`（见下文「握手阶段被拒的记录」）。`peer_not_native` 在以下情况清除：被拒对端此后握手成功（中继握手以会话实际生效为准，应答方的待定会话要等第一个数据包）；10 分钟内没有新的被拒；`native_keys` 更新（新清单使被拒退避复位并立即重拨，对端仍不在清单中时几秒内重新报告，告警会短暂消失一次） |
 | `network.joining` | `null` 或 `{ "stage": "connecting" \| "assigning_address" \| "measuring_regions", "peersConnected" }` |
 | `network.deviceManaged` | 布尔，恒有：网络由设备受管（`mesh_apply_managed_generation`）时为 `true`，否则为 `false`；只读，与 `kind: managed`（前向保密类型）无关 |
 | `routingPolicy` | `hops`、`latency` |
@@ -115,9 +115,9 @@
 
 | code | 含义 |
 |---|---|
-| `secret_mismatch` | 对端的网络名或密钥与本机不一致 |
-| `security_mismatch` | 对端的安全模式与本网络不一致（规范 §5.2，不回退） |
-| `unencrypted_refused` | 对端不加密而本机未显式选择 `none` |
+| `secret_mismatch` | 握手阶段识别出对端的网络名或密钥与本机不一致，`detail` 为对端的底层地址（`IP:端口`，来源地址不可知时为空串；不含任何密钥材料）。默认模式：作服务端时，对端的网络名不同，或同名而摘要不同（规范 §6.2 第 2、3 条）；作拨号方时，应答的网络名与本机不同，或应答同名网络但摘要全零而本机摘要不为零（规范 §6.2 第 2 条；凭据节点同样回全零，§6.4，所以单凭应答不下结论），随后连接在没有收到对端任何包时被关闭或 Ping 连续无应答。安全模式：只有校验证明的一方能识别（规范 §8.2）：拨号方在 msg2 中校验服务端的证明，服务端在 msg3 中校验客户端的证明；拨号方发现不符即关闭、不发 msg3，所以服务端一方看到的是 `handshake_refused`，不是本码。只在网络没有邻居时给出，对端之后成功收发包即清除；见下文「握手阶段被拒的记录」 |
+| `security_mismatch` | 对端的安全模式与本网络不一致（规范 §5.2，不回退），`detail` 同上。只有作服务端的一方能确认：按收到的第一个包的类型判定（旧握手 2 或安全 msg1 13，规范 §5.2 第 2 条）。拨号方只会看到对端直接关闭连接，不知道原因，报 `handshake_refused`；仅当对端真的回了另一种模式的握手包（规范 §5.2 第 1 段，旧模式服务端收到 13、安全模式服务端收到 2 时都不应答，所以原版对端不会这样）才在拨号方确认为本码。给出条件与清除同 `secret_mismatch` |
+| `unencrypted_refused` | 对端不加密而本机未显式选择 `none`：本机丢弃了该对端发来的未加密 Data 或 RPC（规范 §7.1、§7.6，对端能完成握手，所以此时可以有邻居），`detail` 为对端的底层地址。该对端 60 秒内没有再发未加密包即清除；不要求没有邻居 |
 | `port_in_use` | 监听端口被占用，`detail` 为传输与端口 |
 | `tun_in_use` | 虚拟网卡名称已被占用 |
 | `native_keys_pending` | `managed` 网络暂缓：`network.native_keys` 缺省、为空或不含本机在该网络的静态公钥（规范 §8.3.1 第 1 条）。`detail` 为 `empty`（缺省或为空）或 `self_missing`（不含本机公钥）。此时 `network.state` 为 `not_joined`，不建链路、不启动虚拟网卡；`self.staticKey` 与 `static_keys` 照常给出，供 Agent 上报。只影响该网络，不使 `anixops-mesh run` 退出；面板下发含本机公钥的清单后自动启动 |
@@ -135,6 +135,15 @@
 | `ipv6_forwarding_off` | 告警（Linux 上 `anixops-mesh run` 给出；受管模式只写日志，这些网段随 `advertise_withdrawn` 告警一起列出；macOS 同名）：Linux 完整节点配置了 IPv6 通告子网，而系统 IPv6 转发未开启。内核不改 IPv6 转发设置，这些 IPv6 子网不通告，IPv4 子网照常；`detail` 列出未通告的网段。运维开启 IPv6 转发后，须重启节点才开始通告，节点启动后不再重新检查 |
 | `reverse_zones_truncated` | 告警，不是网络失败：该网络推算出的反向解析区超过 256 个，超出部分不推算、不应答，`detail` 为未推算的区数，`address`、`peer` 为空串（规范 §15.9.2 第 1 条） |
 | `subnets_left_out` | 告警，不是网络失败：边界汇总网段在路由信息字段 5 里放不下，超出部分不通告，`detail` 为 `N advertised prefixes are not sent: route information has no room left for them`，`address`、`peer` 为空串。边界汇总网段的余量是 256 减去本机通告的网段数（`subnets.advertise` 含 `external_bridge.routes`）与本机担任网关或备用网关的全部组的地址段数，备用组即使当前没有接替通告也占位，所以字段 5 不足 256 条时也可能有汇总网段未发送；本机通告的网段与担任网关或备用网关的组合计超过 256 的配置在加载时即被拒，`PUT /v1/mesh` 整份返回 400，`error` 以 `subnets_over_limit: networks[i] (tag): ` 开头 |
+
+#### 握手阶段被拒的记录
+
+`secret_mismatch`、`security_mismatch`、`handshake_refused` 与 `unencrypted_refused` 来自内核对每个网络保存的一条记录：最近一次握手没有完成的原因、对端的底层地址与时间，不含密钥材料。它只用来说明为什么网络一直是「正在加入」，不改变 `network.state`，也不是 `anixops-mesh run` 的退出原因。
+
+- 前三个码只在网络没有邻居时报告；本机有邻居时网络已经可用，记录只写入 stderr 告警（`mesh: warning: network N: refused ADDR: CODE …`，同一来源同一原因 30 秒内最多一条）。`unencrypted_refused` 不受此限。
+- 在 `unreachable_peers`（所有初始对端都连不上）与前三个码同时成立时，报告前三个码；只有连接根本没有建立才报 `unreachable_peers`。`peer_not_native` 的优先级不变（排在 `unreachable_peers` 之后）；`unencrypted_refused` 排在最后。
+- 清除：任一对端之后完成握手（拨号方收到的应答带全零摘要时不算，要等到收到它的包），或在已建立的连接上收到第一个包，前三个码立即清除（记录是「最近一次尚未解决的拒绝」，所以别的对端正常工作也会清除它；持续配错的对端会在下次尝试时重新写入）；否则保留 10 分钟（对端仍在重试时随每次尝试刷新）。`unencrypted_refused` 保留 60 秒。
+- 每个网络只保留最近一条。`anixops-mesh run` 的状态行用 `refused` 字段给出同一内容：`null`，或 `{"code": 码, "address": 对端地址或 null}`；状态行不受「没有邻居」限制。
 
 新增取值属于兼容变更。表中不是告警的取值（`network.failure.code`）遇到未知取值按失败处理；告警码（上表标明「告警」的取值，以及 `alerts[].code`）遇到未知取值原样显示其码，不当作网络失败。
 
