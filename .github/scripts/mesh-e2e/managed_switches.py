@@ -82,6 +82,8 @@ def check(lab, machine, name, settings, expected, denied=None, *, host_lock_avai
                            f"forwarding; got {sorted(features)}")
         if node.mesh()["networks"]:
             raise LabError(f"{name}: no networks were configured")
+        if node.mesh().get("alerts"):
+            raise LabError(f"{name}: no alert was due: {node.mesh().get('alerts')}")
         if denied:
             for body, code in rejected_bodies(denied):
                 reply = node.call("PUT", "/v1/mesh", body)
@@ -275,6 +277,13 @@ def main():
         finally:
             machine.release_host_lock(holder)
         check_busy_lock_scopes_the_alert(lab, machine)
+        # The holder also keeps the active mark, as a running subnet router
+        # does: it is the holder's, not crash residue (recheck of #559, N-1).
+        holder = machine.hold_host_lock(mark=True)
+        try:
+            check(lab, machine, "bridge-lock-and-mark-busy", {}, DEFAULT_ON)
+        finally:
+            machine.release_host_lock(holder)
         failed = False
     finally:
         lab.close(failed)
