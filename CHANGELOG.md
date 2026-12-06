@@ -6,6 +6,20 @@
 
 本节不直接编辑：未发布的条目以片段文件放在 [`changelog.d/`](changelog.d/README.md)，发布准备时编译进版本小节。
 
+## v0.4.1-rc.1 - 2026-12-06
+
+内核 0.4.1 的第一个候选版，从维护分支 `release/0.4` 发布；补丁版只含修复，相对 `v0.4.0` 没有新功能，也没有配置或接口的不兼容变更。变化：
+
+- 握手阶段被拒时，`network.failure` 给出具体原因（`secret_mismatch`、`security_mismatch`、`handshake_refused`、`unencrypted_refused`），`detail` 为对端底层地址；其中 `unencrypted_refused` 只在网络没有邻居时作为失败上报，有邻居时在受管节点上降为告警 `networks[].alerts[]`。
+- 新增独立的原版节点互通工作流 `mesh-interop`（不是必需检查，不挡合并），不影响内核代码。
+
+升级与回退：无需改配置；回退到 0.4.0 时，客户端遇到不认识的失败码按失败处理，新取值属于兼容变更。验收计划：候选提交 CI 全绿、同一提交 Mesh end-to-end 成功。
+
+### Mesh
+
+- 组网：握手阶段被拒不再沉默。加密模式不一致、网络名或密钥不一致、对端没有完成握手就关闭连接，节点现在为每个网络记录最近一次的原因与对端底层地址（不含密钥材料）：`GET /v1/mesh` 与嵌入式引擎 `mesh_status` 的 `network.failure.code` 给出 `security_mismatch`、`secret_mismatch`、新增的 `handshake_refused`（拨号方只看到对端直接关闭连接，无法区分模式不一致与其他原因时的最具体取值，第一次被拒后立即给出，不再等 30 秒的 `unreachable_peers`）与 `unencrypted_refused`，`detail` 为对端地址；网络没有邻居时优先于 `unreachable_peers`，对端之后完成握手并收发包即清除。`anixops-mesh run` 的状态行新增 `refused` 字段，stderr 写限频告警（`mesh: warning: network N: refused ADDR: CODE: …`，同一来源同一原因 30 秒一条）。客户端遇到未知的失败码按失败处理，新取值属于兼容变更。
+- 组网：有邻居、网络正常时，`unencrypted_refused` 不再作为 `network.failure` 上报，客户端不会再把已加入且在工作的网络显示成「已拒绝加入」。该码现在与其他被拒原因一致，只在网络没有邻居时进入 `network.failure`；有邻居时，受管节点在 `networks[].alerts[]` 给出同名告警 `unencrypted_refused`（`detail` 为对端地址），嵌入式引擎只写 stderr 告警。`anixops-mesh run` 状态行的 `refused` 仍是记录，不受影响。
+
 ## v0.4.0 - 2026-12-06
 
 内核 0.4 正式版，从维护分支 `release/0.4` 发布，随客户端 1.2.0 发布。代码与 `v0.4.0-rc.3` 相同，只改了版本号与发布说明；本节合并 `v0.4.0-rc.1`、`v0.4.0-rc.2`、`v0.4.0-rc.3` 的发布说明。0.4 的范围：区域、边界节点、区域间骨干、宿主组、地址分配、大陆中继、自定义路径与外部网络桥接。兼容性承诺见 [docs/compatibility-surface.md](docs/compatibility-surface.md)。
