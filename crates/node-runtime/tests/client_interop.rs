@@ -41,7 +41,7 @@ use std::time::Duration;
 use node_runtime::{default_registry, InboundConfig, Node};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const SS_METHOD: &str = "2022-blake3-aes-128-gcm";
@@ -970,6 +970,7 @@ impl Client {
         case: &Case,
         server: SocketAddr,
         socks: u16,
+        ready: u16,
     ) -> (String, Vec<&'static str>) {
         match self {
             Client::Xray => (
@@ -985,7 +986,8 @@ impl Client {
                 vec!["client", "-c"],
             ),
             Client::Mihomo => (
-                serde_json::to_string_pretty(&mihomo_config(env, case, server, socks)).unwrap(),
+                serde_json::to_string_pretty(&mihomo_config(env, case, server, socks, ready))
+                    .unwrap(),
                 vec!["-f"],
             ),
         }
@@ -1298,7 +1300,7 @@ fn hysteria_config(env: &Env, case: &Case, server: SocketAddr, socks: u16) -> St
 
 /// mihomo: one proxy that takes everything from the SOCKS5 port. The server
 /// certificate is pinned by its fingerprint.
-fn mihomo_config(env: &Env, case: &Case, server: SocketAddr, socks: u16) -> Value {
+fn mihomo_config(env: &Env, case: &Case, server: SocketAddr, socks: u16, ready: u16) -> Value {
     let mut proxy = json!({
         "name": "proxy",
         "server": server.ip().to_string(),
@@ -1444,7 +1446,9 @@ fn mihomo_config(env: &Env, case: &Case, server: SocketAddr, socks: u16) -> Valu
         "log-level": "debug",
         "ipv6": false,
         "proxies": [proxy],
-        "rules": ["MATCH,proxy"],
+        // The readiness probe's port goes direct, so the probe never reaches
+        // the inbound under test (see `wait_for_relay`).
+        "rules": [format!("DST-PORT,{ready},DIRECT"), "MATCH,proxy".to_owned()],
     })
 }
 
@@ -1551,6 +1555,59 @@ async fn wait_for_port(port: u16) -> bool {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     false
+}
+
+/// Waits until the client relays connections, not only accepts them.
+///
+/// mihomo opens its SOCKS listener before its tunnel runs: until then it
+/// answers the SOCKS handshake and closes the connection (core merge queue run
+/// 47641308275: `read: early eof` on the first mihomo case, whose log ends
+/// right after "SOCKS proxy listening"). The probe goes DIRECT to a local echo
+/// listener, so it checks the client only and never exercises the inbound
+/// under test; a failure of the inbound still fails the case.
+async fn wait_for_relay(socks: u16, ready: SocketAddr) -> bool {
+    for _ in 0..100 {
+        let probe = async {
+            let mut stream = socks_connect(socks, ready).await.ok()?;
+            stream.write_all(&[1]).await.ok()?;
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).await.ok()?;
+            (byte == [1]).then_some(())
+        };
+        if let Ok(Some(())) = tokio::time::timeout(Duration::from_secs(1), probe).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A local echo listener for [`wait_for_relay`], stopped when dropped.
+struct ReadyEcho {
+    addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ReadyEcho {
+    async fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = stream.split();
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                });
+            }
+        });
+        Ok(Self { addr, task })
+    }
+}
+
+impl Drop for ReadyEcho {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// SOCKS5 CONNECT to `target` through the client on `socks`.
@@ -1727,7 +1784,10 @@ async fn run_client(
 ) -> Result<(), String> {
     let binary = env.bin.join(client.binary());
     let socks = free_port();
-    let (config, args) = client.config(env, case, server, socks);
+    let ready = ReadyEcho::start()
+        .await
+        .map_err(|error| format!("readiness listener: {error}"))?;
+    let (config, args) = client.config(env, case, server, socks, ready.addr.port());
     let name = format!("{}-{}", client.binary(), case.tag);
     // The clients pick the config format from the extension.
     let path = dir.join(format!("{name}.{}", client.config_extension()));
@@ -1739,6 +1799,9 @@ async fn run_client(
     let result = async {
         if !wait_for_port(socks).await {
             return Err("client socks port did not open".to_owned());
+        }
+        if client == Client::Mihomo && !wait_for_relay(socks, ready.addr).await {
+            return Err("client accepted SOCKS but did not start relaying".to_owned());
         }
         echo(socks, env.echo, &payload).await?;
         echo(socks, env.echo, b"second connection").await?;
