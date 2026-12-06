@@ -681,6 +681,11 @@ pub(crate) struct OrdinaryRouteGuard {
 }
 
 impl OrdinaryRouteGuard {
+    #[cfg(all(test, feature = "mesh"))]
+    pub(crate) fn with_fence(fence: engine_outbound::write_fence::WriteFence) -> Self {
+        Self { fence: Some(fence) }
+    }
+
     pub(crate) fn is_armed(&self) -> bool {
         #[cfg(feature = "mesh")]
         {
@@ -713,7 +718,32 @@ impl OrdinaryRouteGuard {
         operation: impl Future<Output = io::Result<T>>,
     ) -> io::Result<T> {
         tokio::pin!(operation);
-        poll_fn(|cx| self.poll(|| operation.as_mut().poll(cx))).await
+        poll_fn(|cx| self.poll_unlocked(|| operation.as_mut().poll(cx))).await
+    }
+
+    /// Polls an arbitrary future (connect, resolve, open) without holding the
+    /// capture table's read lock. Such a future may call back into the capture
+    /// table (`protects`, the route closure), and a second read lock on the
+    /// same thread blocks behind a waiting writer. So the check takes the lock
+    /// only for the check itself and releases it before the poll. The fence is
+    /// still the ambient one during the poll, so a queued write keeps it and
+    /// is checked again under the lock when the queue writes to the carrier.
+    /// Bytes a leaf socket accepts inside this poll are not re-checked.
+    fn poll_unlocked<T>(
+        &self,
+        operation: impl FnOnce() -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        #[cfg(feature = "mesh")]
+        if let Some(fence) = &self.fence {
+            if fence.try_scope(|| ()).is_none() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "destination now requires managed mesh routing",
+                )));
+            }
+            return fence.scope(operation);
+        }
+        operation()
     }
 }
 
