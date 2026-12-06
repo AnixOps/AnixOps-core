@@ -39,7 +39,7 @@
 | E12 | 未加密网络须显式选择，未选择的节点丢弃明文流量 | R14 | 启用 | 显式 `cipher: none` 的两节点互通；未选择的第三个节点 15 秒无应答 |
 | E13 | 受管网络的完整节点通告局域网子网，远端节点经组网访问局域网主机 | R10、R17 | 启用 | 同 E06，网关改为 anixcore 受管节点（经 `PUT /v1/mesh` 下发，先取本机静态公钥再下发含本机的成员清单）：网关起始 `ip_forward` 为 0，局域网主机没有回程路由；到达后断言表 `anixops_router_<anixmesh-0 的十六进制>` 存在、`ip_forward` 为 1、活动标记 `anixops-mesh-host/bridge-active` 记录原值为关；`PUT` 空网络列表后表已删、`ip_forward` 回到 0；anixcore 退出后标记已删 |
 | E14 | 第一方旧网与受管网络按授权迁移转发并撤销 | R30 | 启用 | 第一方旧模式节点和安全受管节点分别连接双网络桥；无授权时不互通，显式配对后双向可达，撤销后仍保持两个网络与普通 LAN 且阻断跨网流量。旧版黑盒场景另见 P05、P06 |
-| E15 | 默认开关的 anixcore 与独立子网路由同宿主共存，路由不被撤销 | R10、R17、R36 | 启用 | 同 E06 的拓扑，网关主机上先启动一个不配置任何网络、不写任何开关的 anixcore（声明 `mesh_external_bridge`、不持有主机锁）；之后启动独立 `anixops-mesh run` 子网路由：远端经组网到达局域网主机，表 `anixops_router_<网卡名十六进制>` 存在、`ip_forward` 为 1，anixcore 的 `GET /v1/mesh` 没有网络也没有告警；路由停止后表删除、`ip_forward` 回到 0，重启后路由再次建立；anixcore 全程存活 |
+| E15 | 默认开关的 anixcore 与独立子网路由同宿主共存，路由不被撤销 | R10、R17、R36 | 启用 | 同 E06 的拓扑，网关主机上先启动一个不配置任何网络、不写任何开关的 anixcore（声明 `mesh_external_bridge`、不持有主机锁）；之后启动独立 `anixops-mesh run` 子网路由：远端经组网到达局域网主机，表 `anixops_router_<网卡名十六进制>` 存在、`ip_forward` 为 1，anixcore 的 `GET /v1/mesh` 没有网络也没有告警；路由停止后表删除、`ip_forward` 回到 0，重启后路由再次建立；anixcore 全程存活。反向顺序（复审 N-1）：路由运行期间（持主机锁并保留活动标记）停止并重新启动 anixcore 两次：启动不被阻塞（不超过 10 秒）、`features` 列出 `mesh_external_bridge`、`GET /v1/mesh` 没有网络也没有任何告警（尤其没有 `external_bridge_lock_held`），路由表仍在、`ip_forward` 仍为 1、局域网主机仍可达 |
 | P01 | 两地区各两台边界节点经骨干互联，跨地区互访 | R18、R19、R22 | 待启用 | 骨干逻辑已合并（#342），但开源构建没有骨干链路实现（`engine-outbound` 只有注册接口），实际链路场景在闭源构建中运行；边界节点只能由 anixcore 受管模式启动 |
 | P02 | 一台边界节点下线后跨地区流量改走同区另一台边界节点 | R19 | 待启用 | 同 P01 |
 | P03 | 地区间直连劣化时经第三地区绕行，恢复后切回 | R19 | 待启用 | 同 P01，另需第三地区；netem 制造劣化 |

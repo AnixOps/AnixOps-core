@@ -350,9 +350,11 @@ class Machine:
         return ["ip", "netns", "exec", self.ns, "unshare", "--mount", "--propagation", "private",
                 "sh", "-c", script, "sh", self.run_dir, *args]
 
-    def hold_host_lock(self):
+    def hold_host_lock(self, mark=False):
         """Holds this machine's host lock from outside, as another process of
-        the host would, and returns the holder.
+        the host would, and returns the holder. With `mark`, the holder also
+        keeps the active mark (`bridge-active`) while it holds the lock, as a
+        running subnet router does (recheck of #559, N-1).
 
         The holder runs on the lab host, not in the namespace: the lock file
         is the one the node sees as /run/anixops-mesh-host/host.lock. Returns once
@@ -379,6 +381,12 @@ class Machine:
                 raise LabError(f"{self.name}: the lock holder exited {holder.returncode}")
             # A second non-blocking flock fails only while the holder has it.
             if subprocess.run(["flock", "-n", path, "true"]).returncode != 0:
+                holder.mark_path = None
+                if mark:
+                    holder.mark_path = os.path.join(host_dir, "bridge-active")
+                    with open(holder.mark_path, "w", encoding="utf-8"):
+                        pass
+                    os.chmod(holder.mark_path, 0o600)
                 return holder
             time.sleep(0.1)
         raise LabError(f"{self.name}: the host lock is not held within 5 s")
@@ -386,6 +394,10 @@ class Machine:
     def release_host_lock(self, holder):
         os.killpg(holder.pid, signal.SIGTERM)
         holder.wait(timeout=5)
+        # The mark goes with the lock, as the holder's own exit would.
+        mark_path = getattr(holder, "mark_path", None)
+        if mark_path and os.path.exists(mark_path):
+            os.remove(mark_path)
         if holder in self.lock_holders:
             self.lock_holders.remove(holder)
 

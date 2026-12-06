@@ -898,7 +898,9 @@ def e15_router_beside_default_node(lab):
     """E06 with an idle anixcore of the release defaults on the gateway host:
     it advertises the bridge capability but holds no host lock, so the
     standalone `run` subnet router takes the lock, installs its table and is
-    not withdrawn (`subnet_router_lock_held`)."""
+    not withdrawn (`subnet_router_lock_held`). Then the other order: with the
+    router running (lock held, mark kept), anixcore starts and restarts
+    without alerts and still lists the capability."""
     g, h, b = lab.machine("g"), lab.machine("h"), lab.machine("b")
     lab.segment("wan1", WAN1)
     _, wg = lab.attach(g, "wan1", 1)
@@ -945,6 +947,31 @@ def e15_router_beside_default_node(lab):
         raise LabError("the restarted router has no table beside the default node")
     if idle.process.poll() is not None or idle.call("GET", "/v1/status")["status"] != 200:
         raise LabError("the default node did not survive the router")
+    # The other order (recheck of #559, N-1): the router runs first, holding
+    # the host lock and keeping the active mark, and anixcore starts (and
+    # restarts, as an upgrade does) beside it. The mark is the router's, not
+    # crash residue: no wait, no cleanup, no alert, capability listed, and
+    # the router is not disturbed.
+    for attempt in ("started", "restarted"):
+        idle.stop()
+        began = time.monotonic()
+        idle.start()
+        took = time.monotonic() - began
+        if took > 10:
+            raise LabError(f"anixcore {attempt} beside the router took {took:.1f}s")
+        features = idle.call("GET", "/v1/status")["body"]["features"]
+        if "mesh_external_bridge" not in features:
+            raise LabError(f"anixcore {attempt} beside the router lost the bridge capability: {features}")
+        status = idle.mesh()
+        if status["networks"] or status.get("alerts"):
+            raise LabError(f"anixcore {attempt} beside the router raised {status}")
+        if "external_bridge_lock_held" in json.dumps(status):
+            raise LabError(f"anixcore {attempt} beside the router says the lock is held: {status}")
+        if table not in router_tables():
+            raise LabError(f"the router lost its table when anixcore {attempt}")
+        if g.read_sysctl("net.ipv4.ip_forward") != "1":
+            raise LabError(f"anixcore {attempt} beside the router changed ip_forward")
+        b.reach(host, REACH)
 
 
 def p09_external_bridge(lab):

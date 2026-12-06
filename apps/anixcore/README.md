@@ -56,7 +56,10 @@ rule until an authenticated `PUT /v1/mesh` carries a network with
 `external_bridge`: it takes the lock then, for those networks only (busy: only
 they are refused, with `external_bridge_lock_held`), and lets go when no
 network bridges any more, so an `anixops-mesh run` subnet router on the same
-host keeps working. With
+host keeps working. A mark found at start-up while another live process
+holds the lock is that process's own (a running subnet router keeps it):
+`anixcore` then neither waits nor cleans up nor alerts, and still lists the
+capability. With
 `"mesh_external_bridge": false`, `anixcore` never runs
 `nft` or touches conntrack, except to remove, under the host lock, the
 bridge tables a node program left on this host (marked by
