@@ -169,7 +169,7 @@ CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 ru
     版本、相关 `CARGO_*` 环境变量、`Cargo.lock`、`Cargo.toml`、`.cargo/config.toml` 与 `rust-toolchain` 决定。
     只有成功的 run 保存缓存。Rust 验证 job 设置 `CARGO_INCREMENTAL=0`。
   - Rust 缓存只由 `main` 的 push run 写入（`save-if`），pull request 只恢复不保存，避免各 PR 分支在仓库缓存配额内
-    互相驱逐。Windows 的 `rust-build-test` 使用 `shared-key: windows-gnu`。
+    互相驱逐。Windows 的 `rust-build-test` 使用 `shared-key: windows-gnu`；格式与 clippy 在并行的 `rust-lint` 作业里运行，使用独立的缓存键（`windows-gnu-lint` / `lint`），不再串在 `rust-build-test` 之前。`rust-build-test` 设置 `CARGO_PROFILE_DEV_DEBUG=0`（只去掉调试符号，测试集、debug assertions 与溢出检查不变），降低 Windows GNU 逐个测试二进制链接的耗时。
   - CI 工具：`cargo-audit` 通过 `taiki-e/install-action` 安装预编译二进制。
   - Go：`setup-go` 的模块缓存。
 - 禁止的缓存：
