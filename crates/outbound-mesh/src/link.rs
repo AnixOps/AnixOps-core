@@ -368,8 +368,8 @@ impl Link {
             Phase::ClientLegacy => match kind {
                 packet_type::HANDSHAKE => {
                     let step = legacy_client(local, payload);
-                    self.zero_digest_reply = matches!(step, Step::Up(..))
-                        && answered_with_zero_digest(local, payload);
+                    self.zero_digest_reply =
+                        matches!(step, Step::Up(..)) && answered_with_zero_digest(local, payload);
                     step
                 }
                 packet_type::SECURE_MSG2 => Step::Close(Vec::new(), CloseReason::ModeMismatch),

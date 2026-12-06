@@ -1008,9 +1008,10 @@ impl RefusalWarnings {
 
 /// The warning line for a refusal; never carries the network secret.
 fn refusal_warning(network: &str, info: &RefusalInfo) -> String {
-    let remote = info
-        .remote
-        .map_or_else(|| "an unknown address".to_owned(), |address| address.to_string());
+    let remote = info.remote.map_or_else(
+        || "an unknown address".to_owned(),
+        |address| address.to_string(),
+    );
     format!(
         "mesh: warning: network {network}: refused {remote}: {}: {}",
         info.kind.code(),
@@ -2673,8 +2674,14 @@ mod tests {
         let again = refused(Refusal::SecurityMismatch, Some("192.0.2.5:40001"));
         assert!(!warned.due(&again, start + Duration::from_secs(29)));
         // Another reason or another host is news.
-        assert!(warned.due(&refused(Refusal::SecretMismatch, Some("192.0.2.5:1")), start));
-        assert!(warned.due(&refused(Refusal::SecurityMismatch, Some("192.0.2.6:1")), start));
+        assert!(warned.due(
+            &refused(Refusal::SecretMismatch, Some("192.0.2.5:1")),
+            start
+        ));
+        assert!(warned.due(
+            &refused(Refusal::SecurityMismatch, Some("192.0.2.6:1")),
+            start
+        ));
         assert!(warned.due(&again, start + REFUSAL_WARN_EVERY));
     }
 
