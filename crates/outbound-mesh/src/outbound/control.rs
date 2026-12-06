@@ -800,12 +800,12 @@ mod tests {
         );
     }
 
-    /// Everything a refused generation must leave alone: the generation
-    /// counter, each network's flags and running instance, the routing
-    /// table, and the stored receipt (probed by replaying the last request).
     /// Each network's name, flags and running instance count.
     type NetworkState = Vec<(String, bool, bool, usize)>;
 
+    /// Everything a refused generation must leave alone: the generation
+    /// counter, each network's flags and running instance, the routing
+    /// table, and the stored receipt (probed by replaying the last request).
     fn managed_state(registry: &Registry) -> (Value, NetworkState, Vec<bool>) {
         let mut networks: Vec<_> = registry
             .networks()
