@@ -2343,6 +2343,20 @@ impl Node {
         self.path_round(rng, now);
     }
 
+    /// Replaces the route policy (`mesh_set_policy`) without a restart:
+    /// the cached routes of both metrics are dropped, so that the next
+    /// lookup works them out again, and the custom paths are evaluated
+    /// against the routes the new policy gives.
+    pub fn set_route_policy(&mut self, policy: RoutePolicy, now: Instant) {
+        if self.settings.route_policy == policy {
+            return;
+        }
+        self.settings.route_policy = policy;
+        self.invalidate_routes();
+        let facts = facts!(self);
+        self.paths.evaluate(&facts, now);
+    }
+
     /// The expected route to member `peer` while its `to_peer` path is
     /// `active` or `first_hop_only`, first hop first and `peer` last
     /// (`mesh-status.md`, `members[].path` and `hops`): through each
@@ -4129,6 +4143,39 @@ mod tests {
             .route_table()
             .lookup("10.20.1.1".parse().unwrap())
             .is_err());
+    }
+
+    /// `mesh_set_policy`: the cached routes are dropped and the next lookup
+    /// follows the new policy. Node 0 reaches node 2 through node 1 or
+    /// node 3, two hops either way; the measured latencies favour node 3.
+    #[test]
+    fn set_route_policy_changes_the_routes_in_force() {
+        let mut net = square(false);
+        let now = net.now;
+        let node = &mut net.nodes[0];
+        assert_eq!(node.policy_metric(), Metric::Hops);
+        assert_eq!(node.paths()[&102].next_hop, 101);
+        // Fills the latency cache while no latency is known: still node 1.
+        assert_eq!(node.compute_routes(Metric::Latency)[&102].next_hop, 101);
+        let edge = |map: &mut GlobalPeerMap, a: u32, b: u32, ms: i32| {
+            map.map.entry(a).or_default().insert(b, ms);
+            map.map.entry(b).or_default().insert(a, ms);
+        };
+        let mut map = GlobalPeerMap::default();
+        edge(&mut map, 100, 101, 50);
+        edge(&mut map, 101, 102, 50);
+        edge(&mut map, 100, 103, 5);
+        edge(&mut map, 103, 102, 5);
+        node.peer_map = map;
+        // Same policy: nothing changes.
+        node.set_route_policy(RoutePolicy::Hops, now);
+        assert_eq!(node.paths()[&102].next_hop, 101);
+        node.set_route_policy(RoutePolicy::Latency, now);
+        assert_eq!(node.settings().route_policy, RoutePolicy::Latency);
+        assert_eq!(node.policy_metric(), Metric::Latency);
+        assert_eq!(node.paths()[&102].next_hop, 103);
+        node.set_route_policy(RoutePolicy::Hops, now);
+        assert_eq!(node.paths()[&102].next_hop, 101);
     }
 
     #[test]

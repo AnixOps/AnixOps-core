@@ -1363,7 +1363,36 @@ mod tests {
             .instance
             .clone()
             .expect("the network runs again");
-        let unsupported = ask(&second, json!({"cmd": "mesh_set_paths", "network": "x"}));
+        // The 0.5 commands change the running network without a restart.
+        let path = json!([{"to_peer": "10.160.0.7", "via": ["10.160.0.3"]}]);
+        let set = ask(
+            &second,
+            json!({"cmd": "mesh_set_paths", "network": "embedded-office", "paths": path}),
+        );
+        assert_eq!(set, json!({"ok": true}));
+        let set = ask(
+            &second,
+            json!({"cmd": "mesh_set_policy", "network": "embedded-office", "policy": "latency"}),
+        );
+        assert_eq!(set, json!({"ok": true}));
+        assert!(!instance.is_retired());
+        assert_eq!(instance.paths().len(), 1);
+        assert_eq!(instance.route_policy(), outbound_mesh::RoutePolicy::Latency);
+        let status = ask(&second, json!({"cmd": "mesh_status"}));
+        assert_eq!(status["network"]["routingPolicy"], "latency");
+        let refused = ask(
+            &second,
+            json!({"cmd": "mesh_set_paths", "network": "embedded-office", "paths": [{"to_peer": "10.160.0.7", "via": []}]}),
+        );
+        assert_eq!(refused["error"]["code"], "invalid_argument");
+        assert_eq!(instance.paths().len(), 1);
+        let unknown = ask(
+            &second,
+            json!({"cmd": "mesh_set_policy", "network": "x", "policy": "hops"}),
+        );
+        assert_eq!(unknown["error"]["code"], "not_found");
+        // Others of the table stay unsupported.
+        let unsupported = ask(&second, json!({"cmd": "mesh_set_relay", "network": "x"}));
         assert_eq!(unsupported["error"]["code"], "unsupported");
 
         // A profile whose networks name different device IDs is refused

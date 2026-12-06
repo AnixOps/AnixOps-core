@@ -676,14 +676,22 @@ pub const MESH_CONFIG_FEATURES: &[&str] = &[
     "mesh_address_allocations",
 ];
 
+/// Mesh commands this engine answers that older engines answered
+/// `unsupported`, listed so that a client shows their controls only when
+/// they are there (`mesh-status.md`): `mesh_set_paths` edits a network's
+/// custom paths and `mesh_set_policy` its route policy, both without a
+/// restart. Listed after [`MESH_CONFIG_FEATURES`] in `mesh_features`; they
+/// are not config sections, so no config check reads this list.
+pub const MESH_COMMAND_FEATURES: &[&str] = &["mesh_set_paths", "mesh_set_policy"];
+
 /// `{"cmd": "capabilities"}`: what this runtime runs,
 /// `{"capabilities": {"mesh": bool, "mesh_features": [..]}}`
 /// (`mesh-status.md`). `mesh` says whether this runtime answers `mesh_*`
 /// commands: the VPN runtime does when the engine is built with the `mesh`
 /// feature and its config sets `allow_mesh`, the desktop local proxy never
 /// does. When it does not, every `mesh_*` command answers `unsupported` here.
-/// `mesh_features` is [`MESH_CONFIG_FEATURES`] when `mesh` is true and empty
-/// otherwise. `None` for any other request.
+/// `mesh_features` is [`MESH_CONFIG_FEATURES`] followed by
+/// [`MESH_COMMAND_FEATURES`] when `mesh` is true and empty otherwise. `None` for any other request.
 ///
 /// `capabilities` is answered up to [`control::MAX_REQUEST_LEN`] bytes, like
 /// the other short commands; a `mesh_*` command up to
@@ -701,7 +709,15 @@ pub(crate) fn feature_control(request: &[u8], mesh: bool) -> Option<Result<Vec<u
         if request.len() > control::MAX_REQUEST_LEN {
             return None;
         }
-        let mesh_features: &[&str] = if mesh { MESH_CONFIG_FEATURES } else { &[] };
+        let mesh_features: Vec<&str> = if mesh {
+            MESH_CONFIG_FEATURES
+                .iter()
+                .chain(MESH_COMMAND_FEATURES)
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
         serde_json::json!({"capabilities": {"mesh": mesh, "mesh_features": mesh_features}})
     } else if !mesh && name.starts_with("mesh_") {
         serde_json::json!({
@@ -737,6 +753,8 @@ mod feature_control_tests {
                     "mesh_region_info",
                     "mesh_native_keys",
                     "mesh_address_allocations",
+                    "mesh_set_paths",
+                    "mesh_set_policy",
                 ]
             } else {
                 vec![]
@@ -758,7 +776,9 @@ mod feature_control_tests {
             json!([
                 "mesh_region_info",
                 "mesh_native_keys",
-                "mesh_address_allocations"
+                "mesh_address_allocations",
+                "mesh_set_paths",
+                "mesh_set_policy"
             ])
         );
         assert_eq!(
@@ -766,7 +786,7 @@ mod feature_control_tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            3
+            MESH_CONFIG_FEATURES.len() + MESH_COMMAND_FEATURES.len()
         );
         let off = ask(r#"{"cmd":"capabilities"}"#, false).unwrap();
         assert_eq!(off["capabilities"]["mesh_features"], json!([]));

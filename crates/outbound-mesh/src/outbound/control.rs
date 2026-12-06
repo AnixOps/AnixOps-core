@@ -15,8 +15,9 @@ use super::registry::{
     DnsOverride, ManagedApply, NetworkState, Registry, RegistryError, MAX_MANAGED_NETWORKS,
 };
 use super::snapshot::{self, Joined, NetworkView, Tunnel};
+use crate::config::PathConfig;
 use crate::driver::Snapshot;
-use crate::{IpNet, MeshConfig, MeshSettings};
+use crate::{IpNet, MeshConfig, MeshSettings, RoutePolicy};
 
 /// The commands of kernel 0.3 this module answers. Every other `mesh_*`
 /// command answers `unsupported`.
@@ -51,6 +52,18 @@ pub enum Command {
         network: Option<String>,
         enabled: bool,
         suffix: Option<String>,
+    },
+    /// `mesh_set_paths`: the list of custom paths of one network, in the
+    /// form of `routing.paths`; checked against that network's settings
+    /// when it is applied.
+    SetPaths {
+        network: String,
+        paths: Vec<PathConfig>,
+    },
+    /// `mesh_set_policy`: the route policy of one network.
+    SetPolicy {
+        network: String,
+        policy: RoutePolicy,
     },
 }
 
@@ -136,6 +149,24 @@ struct DnsArgs {
     suffix: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathsArgs {
+    #[allow(dead_code)]
+    cmd: IgnoredAny,
+    network: String,
+    paths: Vec<PathConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyArgs {
+    #[allow(dead_code)]
+    cmd: IgnoredAny,
+    network: String,
+    policy: RoutePolicy,
+}
+
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Route {
@@ -162,8 +193,6 @@ const UNSUPPORTED: &[&str] = &[
     "mesh_withdraw",
     "mesh_request_region",
     "mesh_withdraw_region_request",
-    "mesh_set_policy",
-    "mesh_set_paths",
     "mesh_join_credential",
 ];
 
@@ -226,6 +255,18 @@ pub fn parse(request: &[u8]) -> Option<Request> {
             enabled: args.enabled,
             suffix: args.suffix,
         }),
+        "mesh_set_paths" => {
+            serde_json::from_slice::<PathsArgs>(request).map(|args| Command::SetPaths {
+                network: args.network,
+                paths: args.paths,
+            })
+        }
+        "mesh_set_policy" => {
+            serde_json::from_slice::<PolicyArgs>(request).map(|args| Command::SetPolicy {
+                network: args.network,
+                policy: args.policy,
+            })
+        }
         _ => return Some(Request::Unsupported(name)),
     };
     Some(match command {
@@ -319,6 +360,10 @@ enum Checked {
     Save(Box<MeshSettings>),
     SetSubnetRoute(String, IpNet, Route),
     SetDns(Option<String>, DnsOverride),
+    /// Checked against the network's settings by the registry, which holds
+    /// them.
+    SetPaths(String, Vec<PathConfig>),
+    SetPolicy(String, RoutePolicy),
 }
 
 fn check(command: Command) -> Result<Checked, Value> {
@@ -400,6 +445,8 @@ fn check(command: Command) -> Result<Checked, Value> {
                 .transpose()?;
             Checked::SetDns(network, DnsOverride { enabled, suffix })
         }
+        Command::SetPaths { network, paths } => Checked::SetPaths(network, paths),
+        Command::SetPolicy { network, policy } => Checked::SetPolicy(network, policy),
     })
 }
 
@@ -445,6 +492,8 @@ fn execute(
             registry.set_route_override(&network, cidr, route == Route::Mesh)
         }
         Checked::SetDns(network, dns) => registry.set_dns(network.as_deref(), dns),
+        Checked::SetPaths(network, paths) => registry.set_paths(&network, paths),
+        Checked::SetPolicy(network, policy) => registry.set_route_policy(&network, policy),
     };
     match result {
         Ok(()) => json!({"ok": true}),
@@ -1038,7 +1087,11 @@ mod tests {
             "mesh_".repeat(100_000)
         );
         assert!(parse(large.as_bytes()).is_none());
-        for name in ["mesh_set_relay", "mesh_set_paths", "mesh_something_later"] {
+        for name in [
+            "mesh_set_relay",
+            "mesh_join_credential",
+            "mesh_something_later",
+        ] {
             let answer = run(None, json!({"cmd": name}));
             assert_eq!(code(&answer), "unsupported", "{name}");
         }
@@ -1051,6 +1104,18 @@ mod tests {
             json!({"cmd": "mesh_set_dns", "enabled": "yes"}),
             json!({"cmd": "mesh_set_dns", "enabled": true, "suffix": 1}),
             json!({"cmd": "mesh_set_dns", "enabled": true, "region": "eu"}),
+            json!({"cmd": "mesh_set_paths"}),
+            json!({"cmd": "mesh_set_paths", "paths": []}),
+            json!({"cmd": "mesh_set_paths", "network": "a"}),
+            json!({"cmd": "mesh_set_paths", "network": "a", "paths": {}}),
+            json!({"cmd": "mesh_set_paths", "network": "a", "paths": [{"via": 1}]}),
+            json!({"cmd": "mesh_set_paths", "network": "a", "paths": [], "extra": 1}),
+            json!({"cmd": "mesh_set_policy"}),
+            json!({"cmd": "mesh_set_policy", "policy": "hops"}),
+            json!({"cmd": "mesh_set_policy", "network": "a"}),
+            json!({"cmd": "mesh_set_policy", "network": "a", "policy": "fastest"}),
+            json!({"cmd": "mesh_set_policy", "network": "a", "policy": 1}),
+            json!({"cmd": "mesh_set_policy", "network": "a", "policy": "Hops"}),
         ] {
             assert_eq!(
                 code(&run(None, request.clone())),
@@ -1301,6 +1366,181 @@ mod tests {
         assert_eq!(set("local", "10.200.0.0/24"), json!({"ok": true}));
         assert_eq!(set("mesh", "10.201.0.0/24"), json!({"ok": true}));
         assert_eq!(overrides(&registry).len(), 256);
+    }
+
+    /// A saved network `office` (10.144.0.2/24) and the settings the
+    /// commands below read back: the paths and the policy as reported, and
+    /// as the running instance has them.
+    fn paths_and_policy(registry: &Registry, name: &str) -> (usize, RoutePolicy) {
+        let state = registry
+            .networks()
+            .into_iter()
+            .find(|state| state.settings.network_name == name)
+            .expect("a network of that name");
+        let instance = state.instance.as_ref().expect("running");
+        assert_eq!(instance.paths(), state.settings.paths, "{name}");
+        assert_eq!(
+            instance.route_policy(),
+            state.settings.route_policy,
+            "{name}"
+        );
+        (state.settings.paths.len(), state.settings.route_policy)
+    }
+
+    #[test]
+    fn a_path_list_is_checked_and_kept_for_one_network() {
+        let (_runtime, registry) = registry();
+        for (name, address) in [("lab", "10.145.0.2/24"), ("office", "10.144.0.2/24")] {
+            let saved = run(
+                Some(&registry),
+                json!({"cmd": "mesh_save_network", "config": config(name, address, "legacy")}),
+            );
+            assert_eq!(saved, json!({"ok": true}));
+        }
+        let set = |network: &str, paths: Value| {
+            run(
+                Some(&registry),
+                json!({"cmd": "mesh_set_paths", "network": network, "paths": paths}),
+            )
+        };
+        let one = json!([{"to_peer": "10.144.0.7", "via": ["10.144.0.3"]}]);
+        assert_eq!(paths_and_policy(&registry, "office").0, 0);
+        assert_eq!(set("office", one.clone()), json!({"ok": true}));
+        assert_eq!(paths_and_policy(&registry, "office").0, 1);
+        // Another network is not touched.
+        assert_eq!(paths_and_policy(&registry, "lab").0, 0);
+        // Refused lists keep the old one: an overlap with the virtual
+        // subnet, an empty `via`, a node that is this one, two paths to one
+        // target.
+        for bad in [
+            json!([{"to_subnet": "10.144.0.0/24", "via": ["10.144.0.3"]}]),
+            json!([{"to_peer": "10.144.0.7", "via": []}]),
+            json!([{"to_peer": "10.144.0.2", "via": ["10.144.0.3"]}]),
+            json!([{"to_peer": "10.144.0.7"}]),
+            json!([
+                {"to_peer": "10.144.0.7", "via": ["10.144.0.3"]},
+                {"to_peer": "10.144.0.7", "via": ["10.144.0.4"]},
+            ]),
+        ] {
+            let answer = set("office", bad.clone());
+            assert_eq!(code(&answer), "invalid_argument", "{bad}");
+            assert_eq!(paths_and_policy(&registry, "office").0, 1, "{bad}");
+        }
+        assert_eq!(
+            set("office", json!([{"to_peer": "10.144.0.7", "via": []}]))["error"]["detail"],
+            "mesh path via is empty"
+        );
+        assert_eq!(code(&set("branch", one.clone())), "not_found");
+        // Replaced as a whole, and `[]` removes every custom path.
+        let two = json!([
+            {"to_peer": "10.144.0.7", "via": ["10.144.0.3"]},
+            {"to_subnet": "192.168.50.0/24", "via": ["10.144.0.4"]},
+        ]);
+        assert_eq!(set("office", two), json!({"ok": true}));
+        assert_eq!(paths_and_policy(&registry, "office").0, 2);
+        assert_eq!(set("office", json!([])), json!({"ok": true}));
+        assert_eq!(paths_and_policy(&registry, "office").0, 0);
+        // The override stays when the same network is saved again with the
+        // same settings, and goes with the network.
+        assert_eq!(set("office", one), json!({"ok": true}));
+        let saved = run(
+            Some(&registry),
+            json!({"cmd": "mesh_save_network", "config": config("office", "10.144.0.2/24", "legacy")}),
+        );
+        assert_eq!(saved, json!({"ok": true}));
+        assert_eq!(paths_and_policy(&registry, "office").0, 1);
+        let removed = run(
+            Some(&registry),
+            json!({"cmd": "mesh_remove_network", "network": "office"}),
+        );
+        assert_eq!(removed, json!({"ok": true}));
+        let saved = run(
+            Some(&registry),
+            json!({"cmd": "mesh_save_network", "config": config("office", "10.144.0.2/24", "legacy")}),
+        );
+        assert_eq!(saved, json!({"ok": true}));
+        assert_eq!(paths_and_policy(&registry, "office").0, 0);
+        // Without an engine, or without the network, nothing is found.
+        let none = run(
+            None,
+            json!({"cmd": "mesh_set_paths", "network": "office", "paths": []}),
+        );
+        assert_eq!(code(&none), "not_found");
+    }
+
+    #[test]
+    fn a_saved_path_list_that_the_new_settings_refuse_is_dropped() {
+        let (_runtime, registry) = registry();
+        let saved = |address: &str| {
+            run(
+                Some(&registry),
+                json!({"cmd": "mesh_save_network", "config": config("office", address, "legacy")}),
+            )
+        };
+        assert_eq!(saved("10.144.0.2/24"), json!({"ok": true}));
+        let set = run(
+            Some(&registry),
+            json!({"cmd": "mesh_set_paths", "network": "office", "paths": [
+                {"to_peer": "10.144.0.7", "via": ["10.144.0.3"]}
+            ]}),
+        );
+        assert_eq!(set, json!({"ok": true}));
+        // The network moves to another virtual subnet: the old target is
+        // no node of it any more.
+        assert_eq!(saved("10.150.0.2/24"), json!({"ok": true}));
+        assert_eq!(paths_and_policy(&registry, "office").0, 0);
+    }
+
+    #[test]
+    fn a_route_policy_is_kept_for_one_network_and_reported() {
+        let (_runtime, registry) = registry();
+        for (name, address) in [("lab", "10.145.0.2/24"), ("office", "10.144.0.2/24")] {
+            let saved = run(
+                Some(&registry),
+                json!({"cmd": "mesh_save_network", "config": config(name, address, "legacy")}),
+            );
+            assert_eq!(saved, json!({"ok": true}));
+        }
+        let set = |network: &str, policy: &str| {
+            run(
+                Some(&registry),
+                json!({"cmd": "mesh_set_policy", "network": network, "policy": policy}),
+            )
+        };
+        let reported = |network: &str| {
+            run(
+                Some(&registry),
+                json!({"cmd": "mesh_status", "network": network}),
+            )["network"]["routingPolicy"]
+                .clone()
+        };
+        assert_eq!(paths_and_policy(&registry, "office").1, RoutePolicy::Hops);
+        assert_eq!(reported("office"), "hops");
+        assert_eq!(set("office", "latency"), json!({"ok": true}));
+        assert_eq!(
+            paths_and_policy(&registry, "office").1,
+            RoutePolicy::Latency
+        );
+        assert_eq!(reported("office"), "latency");
+        // Not another network.
+        assert_eq!(paths_and_policy(&registry, "lab").1, RoutePolicy::Hops);
+        assert_eq!(reported("lab"), "hops");
+        assert_eq!(code(&set("branch", "hops")), "not_found");
+        assert_eq!(set("office", "hops"), json!({"ok": true}));
+        assert_eq!(reported("office"), "hops");
+        // Kept across a save of the same settings.
+        assert_eq!(set("office", "latency"), json!({"ok": true}));
+        let saved = run(
+            Some(&registry),
+            json!({"cmd": "mesh_save_network", "config": config("office", "10.144.0.2/24", "legacy")}),
+        );
+        assert_eq!(saved, json!({"ok": true}));
+        assert_eq!(reported("office"), "latency");
+        let none = run(
+            None,
+            json!({"cmd": "mesh_set_policy", "network": "office", "policy": "hops"}),
+        );
+        assert_eq!(code(&none), "not_found");
     }
 
     #[test]

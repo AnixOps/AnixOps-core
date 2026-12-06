@@ -292,7 +292,7 @@ fn a_wireguard_tunnel_answers_the_capabilities() {
     runtime.start(sink).unwrap();
     assert_eq!(
         control(&runtime, r#"{"cmd":"capabilities"}"#),
-        serde_json::json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info", "mesh_native_keys", "mesh_address_allocations"] } else { vec![] }}})
+        serde_json::json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info", "mesh_native_keys", "mesh_address_allocations", "mesh_set_paths", "mesh_set_policy"] } else { vec![] }}})
     );
     if !cfg!(feature = "mesh") {
         let refused = control(&runtime, r#"{"cmd":"mesh_status"}"#);

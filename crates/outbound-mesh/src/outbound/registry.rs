@@ -23,11 +23,11 @@ use super::name_book::{NameBook, Place};
 use super::same_but_labels;
 use super::stack::{Failure, Instance};
 use crate::claims::HostRoutes;
-use crate::config::{valid_instance_id, NetworkKind, Role};
+use crate::config::{valid_instance_id, NetworkKind, PathConfig, Role};
 use crate::dns::message::Transport;
 use crate::dns::DnsSettings;
 use crate::secure::noise::KeyPair;
-use crate::{IpNet, MeshSettings};
+use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
 
 /// One network the engine knows.
 struct Network {
@@ -57,6 +57,12 @@ struct Network {
     /// The local `dns` override in force for this network
     /// (`mesh_set_dns`), whether set for it or for every network.
     dns_override: Option<DnsOverride>,
+    /// The local list of custom paths in force for this network
+    /// (`mesh_set_paths`), already validated against its settings.
+    paths_override: Option<Vec<CustomPath>>,
+    /// The local route policy in force for this network
+    /// (`mesh_set_policy`).
+    policy_override: Option<RoutePolicy>,
     /// The instance's name in the shared [`HostRoutes`]: one per instance,
     /// so that a replaced instance cannot release its successor's claim.
     owner: String,
@@ -70,6 +76,18 @@ impl Network {
             Some(dns) => dns.apply(&self.settings.dns),
             None => self.settings.dns.clone(),
         }
+    }
+
+    /// The custom paths in force: the local override, else the settings'.
+    fn paths(&self) -> Vec<CustomPath> {
+        self.paths_override
+            .clone()
+            .unwrap_or_else(|| self.settings.paths.clone())
+    }
+
+    /// The route policy in force: the local override, else the settings'.
+    fn route_policy(&self) -> RoutePolicy {
+        self.policy_override.unwrap_or(self.settings.route_policy)
     }
 
     fn name_place(&self) -> Place {
@@ -174,6 +192,9 @@ pub enum RegistryError {
     InstanceIdMismatch,
     /// `mesh_set_subnet_route` beyond [`MAX_ROUTE_OVERRIDES`].
     TooManyOverrides,
+    /// `mesh_set_paths` with a list the network's rules refuse: the
+    /// reason, as the configuration gives it.
+    InvalidPaths(&'static str),
     ManagedOwnerConflict,
     ManagedRevisionConflict,
     InvalidManagedInventory,
@@ -223,6 +244,7 @@ impl RegistryError {
             Self::ManagedRouteHistoryFull => {
                 ("resource_exhausted", "managed tunnel route history is full")
             }
+            Self::InvalidPaths(reason) => ("invalid_argument", reason),
             Self::TooManyOverrides => (
                 "invalid_argument",
                 "the network already has 256 subnet route overrides",
@@ -811,6 +833,57 @@ impl Registry {
         Ok(())
     }
 
+    /// `mesh_set_paths`: the local list of custom paths of `name`, checked
+    /// against its settings with the rules of `routing.paths` (virtual
+    /// subnets, host groups, limits). A list the rules refuse changes
+    /// nothing. An empty list means no custom paths. A running network
+    /// takes the list without a restart (spec §17.2.8). Kept while the
+    /// engine runs and the network is known, like the `mesh_set_dns`
+    /// override.
+    pub fn set_paths(&self, name: &str, paths: Vec<PathConfig>) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
+        let mut inner = self.lock();
+        if inner.closed {
+            return Err(RegistryError::Closed);
+        }
+        if is_managed(&inner, name) {
+            return Err(RegistryError::ManagedOwnerConflict);
+        }
+        let network = inner
+            .networks
+            .get_mut(name)
+            .ok_or(RegistryError::NotFound)?;
+        let paths = crate::config::validate_paths(paths, &network.settings)
+            .map_err(RegistryError::InvalidPaths)?;
+        if let Some(instance) = &network.instance {
+            instance.set_paths(paths.clone());
+        }
+        network.paths_override = Some(paths);
+        Ok(())
+    }
+
+    /// `mesh_set_policy`: the local route policy of `name`. A running
+    /// network takes it without a restart.
+    pub fn set_route_policy(&self, name: &str, policy: RoutePolicy) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
+        let mut inner = self.lock();
+        if inner.closed {
+            return Err(RegistryError::Closed);
+        }
+        if is_managed(&inner, name) {
+            return Err(RegistryError::ManagedOwnerConflict);
+        }
+        let network = inner
+            .networks
+            .get_mut(name)
+            .ok_or(RegistryError::NotFound)?;
+        if let Some(instance) = &network.instance {
+            instance.set_route_policy(policy);
+        }
+        network.policy_override = Some(policy);
+        Ok(())
+    }
+
     /// The joined network that routes `address`: the most specific of
     /// every joined network's virtual subnets, running or not, and the
     /// advertised subnets each running network holds (spec §15.4: a
@@ -977,6 +1050,8 @@ impl Registry {
             .map(|network| {
                 let mut settings = without_private_key(&mut network.settings);
                 settings.dns = network.dns();
+                settings.paths = network.paths();
+                settings.route_policy = network.route_policy();
                 NetworkState {
                     settings,
                     joined: network.joined,
@@ -1044,6 +1119,15 @@ impl Registry {
                     keys.remove(&name);
                 }
                 network.settings = settings;
+                // The local paths stay while the new settings still accept
+                // them; the local policy always stays.
+                if network
+                    .paths_override
+                    .as_ref()
+                    .is_some_and(|paths| !crate::config::paths_fit(paths, &network.settings))
+                {
+                    network.paths_override = None;
+                }
                 network.failure = None;
                 if network.joined {
                     self.start(keys, network);
@@ -1068,6 +1152,8 @@ impl Registry {
                     } else {
                         None
                     },
+                    paths_override: None,
+                    policy_override: None,
                     managed_id,
                     route_overrides: Vec::new(),
                     order: *next_order,
@@ -1118,6 +1204,8 @@ impl Registry {
         let dns = network.dns();
         let scope = network.dns_scope(&dns);
         instance.set_dns(dns);
+        instance.set_paths(network.paths());
+        instance.set_route_policy(network.route_policy());
         instance.start();
         let place = network.name_place();
         self.names.register(place, order, instance.state().0, scope);
