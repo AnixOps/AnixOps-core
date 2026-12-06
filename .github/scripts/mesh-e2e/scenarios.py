@@ -197,7 +197,8 @@ def e13_managed_subnet(lab):
     # source address translation, and the gateway's forwarding starts off.
     h.exec(["ip", "route", "del", "default"])
     g.sysctl("net.ipv4.ip_forward", 0)
-    gateway = lab.managed(g, "G").start()
+    # No switch in the config: the release defaults (kernel 0.4.0 final).
+    gateway = lab.managed(g, "G", kernel_defaults=True).start()
     network = mesh_config(lab, "G", NETWORK, va(VA), members=["B"], advertise=[f"{LAN}.0/24"])
     del network["node"]["private_key"]  # the managed node keeps its own key
     network["tag"] = f"mesh-{NETWORK}"
@@ -771,6 +772,80 @@ def p08_path_fallback(lab):
         90, f"path fallback naming {VC}")
 
 
+def managed_path_states(node):
+    """The `state` of every custom path in the first network of a managed
+    node's `GET /v1/mesh`."""
+    networks = node.mesh().get("networks") or []
+    return [path.get("state") for path in (networks[0].get("paths") or [])] if networks else []
+
+
+def wait_managed_path_active(a, c, c_wan, node, target):
+    """Traffic A -> `target` crosses C's uplink and A's managed network
+    reports its one path active."""
+    deadline = time.monotonic() + 90
+    last = 0
+    while time.monotonic() < deadline:
+        last = bytes_during(c, c_wan, lambda: a.flood(target, 20, 1000), direction=0)
+        if last >= 20 * 1000 and managed_path_states(node) == ["active"]:
+            return
+        time.sleep(1)
+    raise LabError(f"path A -> {target} via C not active: {last} bytes on C, "
+                   f"states {managed_path_states(node)}")
+
+
+def p12_managed_paths(lab):
+    """Release defaults (kernel 0.4.0): A and C are anixcore nodes with no
+    switch in their config. `routing.paths` on A and `node.waypoint_relay`
+    on C arrive through authenticated `PUT /v1/mesh`; a second PUT moves the
+    path to another target without restarting anything by hand."""
+    a, b, c, d = (lab.machine(n) for n in ("a", "b", "c", "d"))
+    lab.segment("wan1", WAN1)
+    _, wa = lab.attach(a, "wan1", 1)
+    lab.attach(b, "wan1", 2)
+    c_wan, _ = lab.attach(c, "wan1", 3)
+    lab.attach(d, "wan1", 4)
+    node_a = lab.managed(a, "A", kernel_defaults=True).start()
+    node_c = lab.managed(c, "C", kernel_defaults=True).start()
+    for node in (node_a, node_c):
+        features = node.call("GET", "/v1/status")["body"]["features"]
+        if "mesh_paths" not in features:
+            raise LabError(f"{node.name}: mesh_paths is not on by default: {features}")
+
+    def path_to(target):
+        return {"routing": {"paths": [{"to_peer": target, "via": [VC]}]}}
+
+    net_a = mesh_config(lab, "A", NETWORK, va(VA), members=["B", "D"], top=path_to(VB))
+    net_c = mesh_config(lab, "C", NETWORK, va(VC), members=["B", "D"], peers=[(wa, "tcp")],
+                        node_extra={"waypoint_relay": True})
+    for node, net in ((node_a, net_a), (node_c, net_c)):
+        del net["node"]["private_key"]  # the managed node keeps its own key
+        net["tag"] = f"mesh-{NETWORK}"
+        node.put_mesh({"networks": [net]})
+        lab.keys[node.name] = (None, node.static_key(NETWORK))
+    members = ["A", "B", "C", "D"]
+    for node, net in ((node_a, net_a), (node_c, net_c)):
+        net["network"]["native_keys"] = [lab.key(member)[1] for member in members]
+        node.put_mesh({"networks": [net]})
+    lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), members=members,
+                                 peers=[(wa, "tcp")])).start()
+    lab.node(d, "D", mesh_config(lab, "D", NETWORK, va(VD), members=members,
+                                 peers=[(wa, "tcp")])).start()
+    a.reach(VB, REACH)
+    a.reach(VD, REACH)
+    wait_managed_path_active(a, c, c_wan, node_a, VB)
+    # The first PUT's path is the only one: traffic to D does not cross C.
+    to_d = bytes_during(c, c_wan, lambda: a.flood(VD, 20, 1000), direction=0)
+    if to_d > 5000:
+        raise LabError(f"traffic A -> D crossed the waypoint before D had a path ({to_d} bytes)")
+    # Hot change: a second PUT names D instead of B.
+    net_a.update(path_to(VD))
+    node_a.put_mesh({"networks": [net_a]})
+    wait_managed_path_active(a, c, c_wan, node_a, VD)
+    to_b = bytes_during(c, c_wan, lambda: a.flood(VB, 20, 1000), direction=0)
+    if to_b > 5000:
+        raise LabError(f"traffic A -> B still crossed the waypoint after the change ({to_b} bytes)")
+
+
 def p10_dns(lab):
     a, b, c, d = (lab.machine(n) for n in ("a", "b", "c", "d"))
     lab.segment("wan1", WAN1)
@@ -819,6 +894,86 @@ def p10_dns(lab):
 EXTERNAL = "172.30.0"
 
 
+def e15_router_beside_default_node(lab):
+    """E06 with an idle anixcore of the release defaults on the gateway host:
+    it advertises the bridge capability but holds no host lock, so the
+    standalone `run` subnet router takes the lock, installs its table and is
+    not withdrawn (`subnet_router_lock_held`). Then the other order: with the
+    router running (lock held, mark kept), anixcore starts and restarts
+    without alerts and still lists the capability."""
+    g, h, b = lab.machine("g"), lab.machine("h"), lab.machine("b")
+    lab.segment("wan1", WAN1)
+    _, wg = lab.attach(g, "wan1", 1)
+    lab.attach(b, "wan1", 2)
+    host = lab.lan(g, h, LAN)
+    h.exec(["ip", "route", "del", "default"])
+    g.sysctl("net.ipv4.ip_forward", 0)
+    # Started first, with no network: the order that used to take the lock.
+    idle = lab.managed(g, "D", kernel_defaults=True).start()
+    features = idle.call("GET", "/v1/status")["body"]["features"]
+    if "mesh_external_bridge" not in features:
+        raise LabError(f"the default node does not list the bridge capability: {features}")
+    members = ["G", "B"]
+    ng = lab.node(g, "G", mesh_config(lab, "G", NETWORK, va(VA), members=members,
+                                      advertise=[f"{LAN}.0/24"])).start()
+    nb = lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), members=members,
+                                      peers=[(wg, "tcp")])).start()
+    nb.wait_status(lambda s: f"{LAN}.0/24" in s.get("system_routes", []), REACH,
+                   f"system route {LAN}.0/24")
+    b.reach(host, REACH)
+    table = "anixops_router_" + ng.interface.encode().hex()
+
+    def router_tables():
+        return [name for _, name in g.nft_tables() if name.startswith("anixops_router_")]
+
+    if table not in router_tables():
+        raise LabError(f"G has no table {table} beside the default node: {g.nft_tables()}")
+    if g.read_sysctl("net.ipv4.ip_forward") != "1":
+        raise LabError("G did not switch net.ipv4.ip_forward on beside the default node")
+    # The idle node saw nothing wrong and raised nothing.
+    status = idle.mesh()
+    if status["networks"] or status.get("alerts"):
+        raise LabError(f"the idle default node raised {status}")
+    # A clean stop of the router leaves the default node running, and the
+    # lock is free again: a restarted router takes it again.
+    ng.stop()
+    if router_tables() or g.read_sysctl("net.ipv4.ip_forward") != "0":
+        raise LabError("G left router state after a stop")
+    ng.start()
+    nb.wait_status(lambda s: f"{LAN}.0/24" in s.get("system_routes", []), REACH,
+                   f"system route {LAN}.0/24 after the router restarted")
+    b.reach(host, REACH)
+    if table not in router_tables():
+        raise LabError("the restarted router has no table beside the default node")
+    if idle.process.poll() is not None or idle.call("GET", "/v1/status")["status"] != 200:
+        raise LabError("the default node did not survive the router")
+    # The other order (recheck of #559, N-1): the router runs first, holding
+    # the host lock and keeping the active mark, and anixcore starts (and
+    # restarts, as an upgrade does) beside it. The mark is the router's, not
+    # crash residue: no wait, no cleanup, no alert, capability listed, and
+    # the router is not disturbed.
+    for attempt in ("started", "restarted"):
+        idle.stop()
+        began = time.monotonic()
+        idle.start()
+        took = time.monotonic() - began
+        if took > 10:
+            raise LabError(f"anixcore {attempt} beside the router took {took:.1f}s")
+        features = idle.call("GET", "/v1/status")["body"]["features"]
+        if "mesh_external_bridge" not in features:
+            raise LabError(f"anixcore {attempt} beside the router lost the bridge capability: {features}")
+        status = idle.mesh()
+        if status["networks"] or status.get("alerts"):
+            raise LabError(f"anixcore {attempt} beside the router raised {status}")
+        if "external_bridge_lock_held" in json.dumps(status):
+            raise LabError(f"anixcore {attempt} beside the router says the lock is held: {status}")
+        if table not in router_tables():
+            raise LabError(f"the router lost its table when anixcore {attempt}")
+        if g.read_sysctl("net.ipv4.ip_forward") != "1":
+            raise LabError(f"anixcore {attempt} beside the router changed ip_forward")
+        b.reach(host, REACH)
+
+
 def p09_external_bridge(lab):
     br, m, x, e = (lab.machine(n) for n in ("br", "m", "x", "e"))
     lab.segment("wan1", WAN1)
@@ -830,7 +985,10 @@ def p09_external_bridge(lab):
     lab.link(br, e, f"{EXTERNAL}.1/24", f"{EXTERNAL}.10/24", first_name="ext0")
     host = f"{EXTERNAL}.10"
 
-    bridge = lab.managed(br, "BR", ["mesh_external_bridge"]).start()
+    # No switch in the config: the default-on external bridge of kernel
+    # 0.4.0 final is what is proven here (the node holds the host lock only
+    # while this network carries the bridge).
+    bridge = lab.managed(br, "BR", kernel_defaults=True).start()
     network = mesh_config(lab, "BR", NETWORK, va(VA), members=["M", "X"])
     del network["node"]["private_key"]  # the managed node keeps its own key
     network["tag"] = f"mesh-{NETWORK}"
@@ -903,9 +1061,11 @@ ENABLED = {
     "E12": (e12_unencrypted, "未加密网络须显式选择，未选择的节点丢弃明文流量", ["R14"]),
     "E13": (e13_managed_subnet, "受管网络的完整节点通告局域网子网，远端节点经组网访问局域网主机", ["R10", "R17"]),
     "E14": (e14_r30, "第一方旧网与受管网络按授权迁移转发并撤销", ["R30"]),
+    "E15": (e15_router_beside_default_node, "默认开关的 anixcore 与独立子网路由同宿主共存，路由不被撤销", ["R10", "R17", "R36"]),
     "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R10", "R21", "R25"]),
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
+    "P12": (p12_managed_paths, "受管节点经认证的 PUT 下发自定义路径与途经点开关，热更换路径后经途经点转发", ["R8"]),
     "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
     "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
 }

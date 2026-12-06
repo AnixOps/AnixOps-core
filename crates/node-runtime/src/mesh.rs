@@ -64,16 +64,16 @@ pub fn waypoint_field(settings: &outbound_mesh::MeshSettings) -> Option<&'static
     }
 }
 
-/// Listed only when the operator turned host groups on (`mesh_host_groups`
-/// in the node configuration, off by default).
+/// Listed only while host groups are enabled (`mesh_host_groups` in the node
+/// configuration, on by default since kernel 0.4.0).
 pub const HOST_GROUPS_FEATURE: &str = "mesh_host_groups";
 
 /// The refusal of a body whose networks carry `host_groups` while host
 /// groups are off.
 pub const HOST_GROUPS_DISABLED: &str = "host_groups_disabled";
 
-/// Listed only when the operator turned custom paths on (`mesh_paths` in
-/// the node configuration, off by default).
+/// Listed only while custom paths are enabled (`mesh_paths` in the node
+/// configuration, on by default since kernel 0.4.0).
 pub const PATHS_FEATURE: &str = "mesh_paths";
 
 /// The refusal of a body with `routing.paths` while custom paths are off.
@@ -276,8 +276,8 @@ impl Mesh {
 }
 
 /// The feature that makes the top-level `region` object acceptable. Listed
-/// only when the operator turned regions on (`mesh_regions` in the node
-/// configuration, off by default).
+/// only while regions are enabled (`mesh_regions` in the node
+/// configuration, on by default since kernel 0.4.0).
 pub use outbound_mesh::control_device::REGION_PROBE_FEATURE as REGION_FEATURE;
 
 /// The feature that makes a network's `region_request` acceptable

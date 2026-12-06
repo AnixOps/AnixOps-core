@@ -24,6 +24,7 @@ README = "README.md"
 
 # File-name category -> CHANGELOG.md "###" heading; the order is the order inside a version section.
 CATEGORIES = [
+    ("upgrade", "从上一个小版本升级"),
     ("security", "Security"),
     ("added", "Added"),
     ("changed", "Changed"),
