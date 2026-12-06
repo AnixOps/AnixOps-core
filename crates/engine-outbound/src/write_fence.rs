@@ -65,3 +65,100 @@ fn scoped<T>(fence: Option<WriteFence>, operation: impl FnOnce() -> T) -> T {
     let _restore = Restore(CURRENT.with(|current| current.replace(fence)));
     operation()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn allowing(allowed: &Arc<AtomicBool>) -> WriteFence {
+        let allowed = allowed.clone();
+        WriteFence::new(move |run| {
+            if !allowed.load(Ordering::Relaxed) {
+                return false;
+            }
+            run();
+            true
+        })
+    }
+
+    fn is_current(fence: &WriteFence) -> bool {
+        WriteFence::current().is_some_and(|current| Arc::ptr_eq(&current.0, &fence.0))
+    }
+
+    #[test]
+    fn scopes_nest_and_restore_the_outer_fence() {
+        let outer = allowing(&Arc::new(AtomicBool::new(true)));
+        let inner = allowing(&Arc::new(AtomicBool::new(true)));
+        assert!(WriteFence::current().is_none());
+        outer.scope(|| {
+            assert!(is_current(&outer));
+            inner.scope(|| assert!(is_current(&inner)));
+            assert!(is_current(&outer));
+            WriteFence::without(|| assert!(WriteFence::current().is_none()));
+            assert!(is_current(&outer));
+        });
+        assert!(WriteFence::current().is_none());
+    }
+
+    #[test]
+    fn a_panic_inside_a_scope_restores_the_previous_fence() {
+        let outer = allowing(&Arc::new(AtomicBool::new(true)));
+        let inner = allowing(&Arc::new(AtomicBool::new(true)));
+        outer.scope(|| {
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                inner.scope(|| panic!("poll failed"));
+            }));
+            assert!(panicked.is_err());
+            assert!(is_current(&outer));
+        });
+        assert!(WriteFence::current().is_none());
+    }
+
+    #[test]
+    fn try_scope_runs_the_operation_under_the_fence_when_allowed() {
+        let fence = allowing(&Arc::new(AtomicBool::new(true)));
+        let ran = fence.try_scope(|| is_current(&fence));
+        assert_eq!(ran, Some(true));
+        assert!(WriteFence::current().is_none());
+    }
+
+    #[test]
+    fn try_scope_does_not_run_a_refused_operation() {
+        let fence = allowing(&Arc::new(AtomicBool::new(false)));
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            fence.try_scope(|| calls.fetch_add(1, Ordering::Relaxed)),
+            None
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn try_scope_reports_nothing_when_the_fence_never_invokes_the_operation() {
+        // `run` claims success without executing anything: no result exists.
+        let fence = WriteFence::new(|_| true);
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            fence.try_scope(|| calls.fetch_add(1, Ordering::Relaxed)),
+            None
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn try_scope_runs_the_operation_at_most_once() {
+        let fence = WriteFence::new(|run| {
+            run();
+            run();
+            true
+        });
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            fence.try_scope(|| calls.fetch_add(1, Ordering::Relaxed)),
+            Some(0)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+}
