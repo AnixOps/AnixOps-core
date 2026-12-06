@@ -2345,6 +2345,31 @@ impl Node {
     /// a path, or when a segment has no route in the topology.
     pub fn custom_route(&self, peer: u32) -> Option<Vec<u32>> {
         let waypoints = self.paths.kept_waypoints(peer)?;
+        self.expand_custom_route(peer, &waypoints, &mut BTreeMap::new())
+    }
+
+    /// [`Node::custom_route`] for every member with such a path at once,
+    /// computing the routes from each source node only once.
+    pub fn custom_routes(&self) -> BTreeMap<u32, Vec<u32>> {
+        let mut cache = BTreeMap::new();
+        self.paths
+            .kept_routes()
+            .into_iter()
+            .filter_map(|(peer, waypoints)| {
+                let route = self.expand_custom_route(peer, &waypoints, &mut cache)?;
+                Some((peer, route))
+            })
+            .collect()
+    }
+
+    /// The route through `waypoints` to `peer`; `cache` holds the routes
+    /// computed so far, by source node.
+    fn expand_custom_route(
+        &self,
+        peer: u32,
+        waypoints: &[u32],
+        cache: &mut BTreeMap<u32, BTreeMap<u32, Route>>,
+    ) -> Option<Vec<u32>> {
         let metric = self.policy_metric();
         let mut route = Vec::new();
         let mut from = self.local.id;
@@ -2352,11 +2377,13 @@ impl Node {
             if next == from {
                 continue;
             }
-            let routes = if from == self.local.id {
-                self.compute_routes(metric)
-            } else {
-                routes_from(&self.sync, &self.peer_map, from, metric)
-            };
+            let routes = cache.entry(from).or_insert_with(|| {
+                if from == self.local.id {
+                    self.compute_routes(metric)
+                } else {
+                    routes_from(&self.sync, &self.peer_map, from, metric)
+                }
+            });
             route.extend_from_slice(&routes.get(&next)?.path);
             from = next;
         }
@@ -3656,6 +3683,11 @@ mod tests {
         // The status shows the route through the waypoint.
         assert_eq!(net.nodes[0].custom_route(102), Some(vec![103, 102]));
         assert_eq!(net.nodes[0].custom_route(101), None);
+        assert_eq!(
+            net.nodes[0].custom_routes().get(&102),
+            Some(&vec![103, 102])
+        );
+        assert_eq!(net.nodes[0].custom_routes().len(), 1);
 
         // The first packet may set up the end-to-end session first.
         let warm = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
@@ -3940,8 +3972,11 @@ mod tests {
     }
 
     /// In a managed network a peer off the native key list never gets a
-    /// connection, so its type-40 packets are not even read (review of
-    /// #376, L4; spec §8.3.1, §17.2.5).
+    /// connection (no neighbour, `last_not_native` set). The effective
+    /// check here is that: the packet injected afterwards is unencrypted
+    /// and would be dropped anyway, and it arrives on a connection that
+    /// was never authenticated, so it is not processed (review of #376,
+    /// L4; spec §8.3.1, §17.2.5).
     #[test]
     fn type_40_from_a_peer_off_the_native_key_list_is_not_read() {
         let mut net = Net::new(&["10.144.0.1/24", "10.144.0.2/24"], true);
