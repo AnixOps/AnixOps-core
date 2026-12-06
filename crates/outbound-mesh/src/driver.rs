@@ -179,6 +179,9 @@ pub struct Snapshot {
     pub refused_key_changes: Vec<u32>,
     /// This node's instance ID in the network, as a UUID text.
     pub instance: String,
+    /// The route policy in force (`routing.policy`, `mesh_set_policy`
+    /// applied).
+    pub route_policy: RoutePolicy,
 }
 
 /// One reachable member, as [`Snapshot::members`] lists it.
@@ -926,6 +929,7 @@ async fn until(at: Option<Instant>) {
 fn snapshot(node: &Node, local_read: bool) -> Snapshot {
     let paths = node.path_status(Instant::now());
     Snapshot {
+        route_policy: node.settings().route_policy,
         peer_id: node.id(),
         neighbours: node.neighbours(),
         routes: node
@@ -2257,6 +2261,83 @@ mod tests {
         })
         .await
         .expect("the change is applied");
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn a_route_policy_sent_while_the_driver_runs_is_applied_and_published() {
+        // The driver harness has no peers with latencies to tell the routes
+        // of the two policies apart (`node::set_route_policy_changes_the_routes_in_force`
+        // does that); this proves the select branch runs: the new policy
+        // reaches the node and the snapshot it publishes.
+        let mut node = settings("10.144.0.1/24", "full");
+        node.peers.clear();
+        node.listen = vec![ListenConfig {
+            transport: Transport::Tcp,
+            port: 0,
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        }];
+        assert_eq!(node.route_policy, RoutePolicy::Hops);
+        let listeners = Listeners::bind(&node).await.unwrap();
+        let rng = SystemRandom::new();
+        let (_to_mesh, from_interface) = mpsc::channel(16);
+        let (to_interface, _from_mesh) = mpsc::channel(16);
+        let (snapshot_tx, mut snapshots) = watch::channel(Snapshot::default());
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (_local, local_networks) = watch::channel(Some(Vec::new()));
+        let (_keys, native_keys) = watch::channel(None);
+        let (_dns, dns) = watch::channel(node.dns.clone());
+        let (_groups, host_groups) = watch::channel(HostGroupUpdate::default());
+        let (_paths, paths) = watch::channel(Vec::new());
+        let (policy_tx, route_policy) = watch::channel(node.route_policy);
+        let (_overrides, route_overrides) = watch::channel(Vec::new());
+        let (_foreign, foreign_routes) = watch::channel(Vec::new());
+        let task = tokio::spawn(run(
+            node,
+            KeyPair::generate(&rng).unwrap(),
+            listeners,
+            Channels {
+                from_interface,
+                to_interface,
+                snapshots: snapshot_tx,
+                local_networks,
+                native_keys,
+                dns,
+                paths,
+                route_policy,
+                host_groups,
+                route_overrides,
+                foreign_routes,
+                shutdown,
+                border: None,
+            },
+        ));
+        // Running, on the configured policy.
+        timeout(Duration::from_secs(5), async {
+            while snapshots.borrow().peer_id == 0 {
+                snapshots.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("started");
+        assert_eq!(snapshots.borrow().route_policy, RoutePolicy::Hops);
+        policy_tx.send_replace(RoutePolicy::Latency);
+        timeout(Duration::from_secs(5), async {
+            while snapshots.borrow_and_update().route_policy != RoutePolicy::Latency {
+                snapshots.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the policy is applied");
+        policy_tx.send_replace(RoutePolicy::Hops);
+        timeout(Duration::from_secs(5), async {
+            while snapshots.borrow_and_update().route_policy != RoutePolicy::Hops {
+                snapshots.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("and back");
         task.abort();
         let _ = task.await;
     }

@@ -613,6 +613,7 @@ fn status(
                     snapshot,
                 }),
             static_key: network.static_key,
+            device_managed: network.state.device_managed,
         })
         .collect();
     let chosen = match network {
@@ -793,6 +794,15 @@ mod tests {
             Some(crate::outbound::Failure::NativeKeysPending)
         );
         let manual_old = instance("manual");
+        // `deviceManaged` tells the owned networks from the saved one.
+        let device_managed = |name: &str| {
+            run(registry, json!({"cmd": "mesh_status", "network": name}))["network"]
+                ["deviceManaged"]
+                .clone()
+        };
+        assert!(device_managed("office").as_bool().unwrap());
+        assert!(device_managed("lab").as_bool().unwrap());
+        assert!(!device_managed("manual").as_bool().unwrap());
         assert_eq!(
             run(registry, apply(0, "stale", false, json!([])))["error"]["code"],
             "managed_revision_conflict"
@@ -1503,6 +1513,123 @@ mod tests {
         assert_eq!(code(&none), "not_found");
     }
 
+    /// `config` with a `routing` section.
+    fn routed_config(name: &str, address: &str, routing: Value) -> Value {
+        let mut config = config(name, address, "legacy");
+        config["routing"] = routing;
+        config
+    }
+
+    #[test]
+    fn a_save_that_changes_only_paths_or_policy_applies_without_a_restart() {
+        let (_runtime, registry) = registry();
+        let save = |routing: Value| {
+            run(
+                Some(&registry),
+                json!({"cmd": "mesh_save_network", "config": routed_config("office", "10.144.0.2/24", routing)}),
+            )
+        };
+        let instance = || {
+            registry
+                .networks()
+                .into_iter()
+                .find(|state| state.settings.network_name == "office")
+                .and_then(|state| state.instance)
+                .expect("running")
+        };
+        let one = json!([{"to_peer": "10.144.0.7", "via": ["10.144.0.3"]}]);
+        let other = json!([{"to_peer": "10.144.0.8", "via": ["10.144.0.3"]}]);
+        assert_eq!(save(json!({})), json!({"ok": true}));
+        let first = instance();
+        // Paths and policy changed: the same instance takes both.
+        assert_eq!(
+            save(json!({"policy": "latency", "paths": one})),
+            json!({"ok": true})
+        );
+        assert!(std::sync::Arc::ptr_eq(&first, &instance()));
+        assert!(!first.is_retired());
+        assert_eq!(
+            paths_and_policy(&registry, "office"),
+            (1, RoutePolicy::Latency)
+        );
+        // A local override survives a save of the same configured values.
+        let set = |request: Value| run(Some(&registry), request);
+        assert_eq!(
+            set(json!({"cmd": "mesh_set_paths", "network": "office", "paths": []})),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            set(json!({"cmd": "mesh_set_policy", "network": "office", "policy": "hops"})),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            paths_and_policy(&registry, "office"),
+            (0, RoutePolicy::Hops)
+        );
+        assert_eq!(
+            save(json!({"policy": "latency", "paths": one})),
+            json!({"ok": true})
+        );
+        assert!(std::sync::Arc::ptr_eq(&first, &instance()));
+        assert_eq!(
+            paths_and_policy(&registry, "office"),
+            (0, RoutePolicy::Hops)
+        );
+        // A new configured paths value replaces the local list only; the
+        // policy override stays.
+        assert_eq!(
+            save(json!({"policy": "latency", "paths": other.clone()})),
+            json!({"ok": true})
+        );
+        assert!(std::sync::Arc::ptr_eq(&first, &instance()));
+        assert_eq!(
+            paths_and_policy(&registry, "office"),
+            (1, RoutePolicy::Hops)
+        );
+        assert_eq!(first.paths().len(), 1);
+        // A new configured policy replaces the local policy only.
+        assert_eq!(
+            set(json!({"cmd": "mesh_set_paths", "network": "office", "paths": []})),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            save(json!({"policy": "hops", "paths": other})),
+            json!({"ok": true})
+        );
+        assert!(std::sync::Arc::ptr_eq(&first, &instance()));
+        assert_eq!(
+            paths_and_policy(&registry, "office"),
+            (0, RoutePolicy::Hops)
+        );
+        // Both configured values changed again: both overrides go, with no
+        // restart.
+        assert_eq!(
+            set(json!({"cmd": "mesh_set_policy", "network": "office", "policy": "latency"})),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            save(json!({"policy": "latency", "paths": []})),
+            json!({"ok": true})
+        );
+        assert!(std::sync::Arc::ptr_eq(&first, &instance()));
+        assert_eq!(
+            paths_and_policy(&registry, "office"),
+            (0, RoutePolicy::Latency)
+        );
+        assert_eq!(
+            run(
+                Some(&registry),
+                json!({"cmd": "mesh_save_network", "config": routed_config("office", "10.144.0.9/24", json!({"policy": "hops"}))}),
+            ),
+            json!({"ok": true})
+        );
+        assert!(first.is_retired());
+        assert_eq!(
+            paths_and_policy(&registry, "office"),
+            (0, RoutePolicy::Hops)
+        );
+    }
+
     #[test]
     fn a_saved_path_list_that_the_new_settings_refuse_is_dropped() {
         let (_runtime, registry) = registry();
@@ -1551,6 +1678,13 @@ mod tests {
         };
         assert_eq!(paths_and_policy(&registry, "office").1, RoutePolicy::Hops);
         assert_eq!(reported("office"), "hops");
+        assert_eq!(
+            run(
+                Some(&registry),
+                json!({"cmd": "mesh_status", "network": "office"}),
+            )["network"]["deviceManaged"],
+            false
+        );
         assert_eq!(set("office", "latency"), json!({"ok": true}));
         assert_eq!(
             paths_and_policy(&registry, "office").1,

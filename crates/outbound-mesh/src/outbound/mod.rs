@@ -56,10 +56,14 @@ fn same_settings(running: &MeshSettings, wanted: &MeshSettings) -> bool {
 }
 
 /// [`same_settings`] apart from the `external_routes` labels and
-/// `region_info` and `address_allocations`, which only affect the snapshot.
+/// `region_info` and `address_allocations`, which only affect the snapshot,
+/// and from `routing.paths` and `routing.policy`, which a running network
+/// takes without a restart.
 fn same_but_labels(running: &MeshSettings, wanted: &MeshSettings) -> bool {
     let mut running = running.clone();
     running.copy_display_settings_from(wanted);
+    running.paths.clone_from(&wanted.paths);
+    running.route_policy = wanted.route_policy;
     same_settings(&running, wanted)
 }
 

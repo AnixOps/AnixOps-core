@@ -38,6 +38,9 @@ pub struct NetworkView<'a> {
     /// The node's static public key in the network; `None` in the default
     /// mode.
     pub static_key: Option<[u8; 32]>,
+    /// Owned by the device-managed generation (`mesh_apply_managed_generation`):
+    /// the local paths and policy commands refuse it.
+    pub device_managed: bool,
 }
 
 /// A joined network: whether its driver runs, why it stopped, and its
@@ -222,6 +225,9 @@ fn network(view: &NetworkView<'_>) -> Value {
         "limitations": limitations,
         "failure": failure(view),
         "joining": joining(view),
+        // Read-only: `true` for a network of the device-managed generation,
+        // which `mesh_set_paths` and `mesh_set_policy` refuse.
+        "deviceManaged": view.device_managed,
         "routingPolicy": match settings.route_policy {
             crate::config::RoutePolicy::Hops => "hops",
             crate::config::RoutePolicy::Latency => "latency",
@@ -742,6 +748,7 @@ mod tests {
         };
         let read = |settings: &MeshSettings, now| {
             let view = NetworkView {
+                device_managed: false,
                 settings,
                 joined: Some(Joined {
                     running: true,
@@ -827,6 +834,7 @@ mod tests {
             running: bool,
         ) -> NetworkView<'a> {
             NetworkView {
+                device_managed: false,
                 settings,
                 joined: Some(Joined {
                     running,
@@ -1022,6 +1030,7 @@ mod tests {
     fn a_saved_network_not_joined() {
         let settings = settings("legacy", false);
         let view = NetworkView {
+            device_managed: false,
             settings: &settings,
             joined: None,
             static_key: None,
@@ -1066,6 +1075,7 @@ mod tests {
             ..Snapshot::default()
         };
         let view = NetworkView {
+            device_managed: false,
             settings: &settings,
             joined: Some(Joined {
                 running: true,
@@ -1123,6 +1133,7 @@ mod tests {
             ..Snapshot::default()
         };
         let view = NetworkView {
+            device_managed: false,
             settings: &settings,
             joined: Some(Joined {
                 running: true,
@@ -1188,6 +1199,7 @@ mod tests {
             ..Snapshot::default()
         };
         let view = NetworkView {
+            device_managed: false,
             settings: &settings,
             joined: Some(Joined {
                 running: true,
@@ -1329,6 +1341,7 @@ mod tests {
         };
         let build = |settings: &MeshSettings| {
             let view = NetworkView {
+                device_managed: false,
                 settings,
                 joined: Some(Joined {
                     running: true,
@@ -1461,6 +1474,7 @@ mod tests {
             ..Snapshot::default()
         };
         let view = NetworkView {
+            device_managed: false,
             settings: &settings,
             joined: Some(Joined {
                 running: true,
@@ -1540,6 +1554,7 @@ mod tests {
             ..Snapshot::default()
         };
         let view = |failure, running| NetworkView {
+            device_managed: false,
             settings: &settings,
             joined: Some(Joined {
                 running,
@@ -1569,6 +1584,7 @@ mod tests {
         let mut settings = settings("managed", true);
         settings.private_key = Some(Box::new(zeroize::Zeroizing::new([7; 32])));
         let view = NetworkView {
+            device_managed: false,
             settings: &settings,
             joined: None,
             static_key: Some([2; 32]),
