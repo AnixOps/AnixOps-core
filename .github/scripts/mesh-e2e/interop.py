@@ -415,6 +415,12 @@ DIALER_MODE_CODES = MODE_CODES | {"handshake_refused"}
 DIALER_SECRET_CODES = SECRET_CODES
 
 
+def tag_of(network):
+    """The management API's network tag: mesh-<code>, 2-16 lowercase letters,
+    digits or '-', starting with a letter."""
+    return f"mesh-{network}"
+
+
 def managed_ours(lab, machine, name, address, *, network, secure, secret, peers=(), listen=True):
     """An anixcore managed node holding one legacy network, which it
     reports on through `GET /v1/mesh`."""
@@ -424,7 +430,7 @@ def managed_ours(lab, machine, name, address, *, network, secure, secret, peers=
                          listen=listen)
     # The managed node keeps its own key (as in E13).
     config["node"].pop("private_key", None)
-    config["tag"] = network
+    config["tag"] = tag_of(network)
     node.put_mesh({"networks": [config]})
     return node
 
@@ -436,7 +442,7 @@ def expect_reason(node, tag, codes, secret, what):
     last = None
     while time.monotonic() < deadline:
         for network in node.mesh().get("networks", []):
-            if network.get("tag") == tag:
+            if network.get("tag") == tag_of(tag):
                 last = {"running": network.get("running"), "failure": network.get("failure")}
                 failure = network.get("failure") or {}
                 if failure.get("code") in codes:
