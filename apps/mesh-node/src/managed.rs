@@ -2081,6 +2081,9 @@ async fn launch(
     let (native_keys, keys) = watch::channel(settings.native_keys.clone());
     let (dns, dns_settings) = watch::channel(settings.dns.clone());
     let (paths, path_list) = watch::channel(settings.paths.clone());
+    // The policy never changes while the network runs (a new configuration
+    // restarts it); the sender only keeps the receiver open.
+    let (policy_keep, route_policy) = watch::channel(settings.route_policy);
     let (host_groups, groups) = watch::channel(HostGroupUpdate {
         groups: served.host_groups.clone(),
         withheld: served.withheld_groups.clone(),
@@ -2100,6 +2103,7 @@ async fn launch(
     let host = (inner.routes.clone(), tag.to_owned());
     let task = tokio::spawn(async move {
         let _own = own;
+        let _policy_keep = policy_keep;
         let until = async {
             let _ = stopped.await;
         };
@@ -2116,6 +2120,7 @@ async fn launch(
                 native_keys: keys,
                 dns: dns_settings,
                 paths: path_list,
+                route_policy,
                 host_groups: groups,
                 route_overrides: overrides,
                 migration_routes,

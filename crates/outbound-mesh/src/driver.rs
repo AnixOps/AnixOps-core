@@ -22,8 +22,8 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::config::{
-    CustomPath, HostGroupUpdate, MeshSettings, PathTarget, PeerEndpoint, Role, SecurityMode,
-    Transport,
+    CustomPath, HostGroupUpdate, MeshSettings, PathTarget, PeerEndpoint, Role, RoutePolicy,
+    SecurityMode, Transport,
 };
 use crate::dns::{DnsSettings, Names};
 use crate::link::{self, Admission, CloseReason, HandshakeBudget, Ticket};
@@ -308,6 +308,10 @@ pub struct Channels {
     /// current one at once (spec §17.2.8). The settings carry the value at
     /// start; a value not seen yet is applied at once.
     pub paths: watch::Receiver<Vec<CustomPath>>,
+    /// A new route policy (`mesh_set_policy`), applied without a restart:
+    /// the routes are worked out again. The settings carry the value at
+    /// start; a value not seen yet is applied at once.
+    pub route_policy: watch::Receiver<RoutePolicy>,
     /// New `host_groups` and the ranges among them this machine cannot
     /// carry, applied without a restart (spec §15.7). The settings carry
     /// the value at start; a value not seen yet is applied at once.
@@ -515,6 +519,7 @@ pub async fn run_with_migration_and_witness(
         mut native_keys,
         mut dns,
         mut paths,
+        mut route_policy,
         mut host_groups,
         mut route_overrides,
         mut foreign_routes,
@@ -780,6 +785,11 @@ pub async fn run_with_migration_and_witness(
             Ok(()) = paths.changed() => {
                 let list = paths.borrow_and_update().clone();
                 node.set_paths(list, &rng, Instant::now());
+                publish(&snapshots, snapshot(&node, local_read));
+            }
+            Ok(()) = route_policy.changed() => {
+                let policy = *route_policy.borrow_and_update();
+                node.set_route_policy(policy, Instant::now());
                 publish(&snapshots, snapshot(&node, local_read));
             }
             event = event_rx.recv() => {
@@ -1690,6 +1700,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,
@@ -2154,6 +2165,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,
@@ -2222,6 +2234,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,
@@ -2289,6 +2302,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,
@@ -2456,6 +2470,7 @@ mod tests {
                 native_keys,
                 dns,
                 paths,
+                route_policy: watch::channel(RoutePolicy::default()).1,
                 host_groups,
                 route_overrides,
                 foreign_routes,
