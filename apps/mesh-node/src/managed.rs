@@ -3686,7 +3686,11 @@ mod tests {
             let status = mesh.inner.describe(&[refused_without_bridge("plain")]);
             assert!(status.alerts.is_empty());
             assert_eq!(status.networks[0].external_bridge, Some(None));
-            assert!(status.networks[0].alerts.is_empty());
+            // The network's own `start_refused` stays; no lock alert joins it.
+            assert!(status.networks[0]
+                .alerts
+                .iter()
+                .all(|alert| alert.code != AlertCode::ExternalBridgeLockHeld));
             if enabled {
                 // A bridge of this process is refused while the router holds
                 // the lock, and only then is a network told.
