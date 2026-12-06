@@ -76,6 +76,70 @@ pub enum CloseReason {
     Secure(HandshakeError),
 }
 
+impl CloseReason {
+    /// The refusal this reason is, when it is one the operator should be
+    /// told about (docs/architecture/mesh-status.md, "握手阶段被拒的记录").
+    /// A network name or secret that differs is the same refusal in the
+    /// default mode (spec §6.2) and a wrong proof in the secure mode
+    /// (spec §8.2).
+    pub fn refusal(self) -> Option<Refusal> {
+        match self {
+            CloseReason::ModeMismatch => Some(Refusal::SecurityMismatch),
+            CloseReason::ForeignNetwork | CloseReason::Secure(HandshakeError::BadProof) => {
+                Some(Refusal::SecretMismatch)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Why a peer did not get a working connection, as far as this node can
+/// tell from what the peer put on the wire (spec §5.2 rule 6). The codes are
+/// the `network.failure.code` values of the same names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// The peer uses the other security mode (spec §5.2).
+    SecurityMismatch,
+    /// The peer's network name or secret differs.
+    SecretMismatch,
+    /// The handshake ended before the peer answered, or before it finished
+    /// it, for a reason this node cannot see.
+    HandshakeRefused,
+    /// Data arrived without encryption although this network has not chosen
+    /// to go without (spec §7.6).
+    UnencryptedRefused,
+}
+
+impl Refusal {
+    /// The status code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Refusal::SecurityMismatch => "security_mismatch",
+            Refusal::SecretMismatch => "secret_mismatch",
+            Refusal::HandshakeRefused => "handshake_refused",
+            Refusal::UnencryptedRefused => "unencrypted_refused",
+        }
+    }
+
+    /// Whether the handshake did not complete, as against traffic that was
+    /// dropped on a connection that is up.
+    pub fn is_handshake(self) -> bool {
+        !matches!(self, Refusal::UnencryptedRefused)
+    }
+
+    /// A short explanation for the warning on stderr.
+    pub fn explain(self) -> &'static str {
+        match self {
+            Refusal::SecurityMismatch => "the peer uses the other encryption mode",
+            Refusal::SecretMismatch => "the peer's network name or secret differs",
+            Refusal::HandshakeRefused => {
+                "the handshake did not complete (an encryption mode mismatch is the usual cause)"
+            }
+            Refusal::UnencryptedRefused => "the peer sends traffic without encryption",
+        }
+    }
+}
+
 /// What the handshake settled on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Up {
@@ -123,6 +187,11 @@ enum Phase {
 pub struct Link {
     phase: Phase,
     deadline: Instant,
+    /// A client in the default mode was answered with an all-zero digest
+    /// for its own network name although it sent a digest: the answer to a
+    /// digest that does not match (spec §6.2 rule 2), which a credential
+    /// node gives too (spec §6.4).
+    zero_digest_reply: bool,
 }
 
 /// Encodes a node packet; `len` is the payload's length.
@@ -161,6 +230,7 @@ impl Link {
                     Self {
                         phase: Phase::ClientLegacy,
                         deadline,
+                        zero_digest_reply: false,
                     },
                     first,
                 ))
@@ -174,6 +244,7 @@ impl Link {
                     Self {
                         phase: Phase::ClientSecure(Box::new(client)),
                         deadline,
+                        zero_digest_reply: false,
                     },
                     first,
                 ))
@@ -186,7 +257,31 @@ impl Link {
         Self {
             phase: Phase::ServerWaiting,
             deadline: now + HANDSHAKE_TIMEOUT,
+            zero_digest_reply: false,
         }
+    }
+
+    /// The peer has been written to and has not finished the handshake:
+    /// this node is a client waiting for the answer, or a server that sent
+    /// its secure msg2 and waits for msg3. A peer that closes now, or says
+    /// nothing, refused or abandoned the handshake.
+    pub fn awaiting_peer(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::ClientLegacy | Phase::ClientSecure(_) | Phase::ServerSecure(_)
+        )
+    }
+
+    /// Whether this node is the client, still waiting for the answer to its
+    /// first packet.
+    pub fn is_dialing(&self) -> bool {
+        matches!(self.phase, Phase::ClientLegacy | Phase::ClientSecure(_))
+    }
+
+    /// See the field: set once a default-mode client was answered with an
+    /// all-zero digest.
+    pub fn zero_digest_reply(&self) -> bool {
+        self.zero_digest_reply
     }
 
     /// The handshake result once the connection is up.
@@ -271,7 +366,12 @@ impl Link {
                 _ => Step::Close(Vec::new(), CloseReason::Unexpected),
             },
             Phase::ClientLegacy => match kind {
-                packet_type::HANDSHAKE => legacy_client(local, payload),
+                packet_type::HANDSHAKE => {
+                    let step = legacy_client(local, payload);
+                    self.zero_digest_reply =
+                        matches!(step, Step::Up(..)) && answered_with_zero_digest(local, payload);
+                    step
+                }
                 packet_type::SECURE_MSG2 => Step::Close(Vec::new(), CloseReason::ModeMismatch),
                 _ => Step::Close(Vec::new(), CloseReason::Unexpected),
             },
@@ -363,6 +463,15 @@ fn legacy_server(hs: &Handshaking<'_>, from: u32, payload: &[u8]) -> Step {
             auth: None,
         },
     )
+}
+
+/// The server answered this client's own network name with an all-zero
+/// digest while the client sent a real one (spec §6.2 rule 2).
+fn answered_with_zero_digest(local: &Local, payload: &[u8]) -> bool {
+    let own = legacy_hello(local);
+    own.digest != [0; DIGEST_LEN]
+        && HandshakeMessage::decode(payload)
+            .is_ok_and(|reply| reply.network_name == own.network_name && reply.has_zero_digest())
 }
 
 fn legacy_client(local: &Local, payload: &[u8]) -> Step {
@@ -1191,6 +1300,116 @@ mod tests {
             at_server,
             Step::Close(Vec::new(), CloseReason::ModeMismatch)
         );
+    }
+
+    #[test]
+    fn a_close_names_a_refusal_only_when_it_proves_one() {
+        assert_eq!(
+            CloseReason::ModeMismatch.refusal(),
+            Some(Refusal::SecurityMismatch)
+        );
+        assert_eq!(
+            CloseReason::ForeignNetwork.refusal(),
+            Some(Refusal::SecretMismatch)
+        );
+        assert_eq!(
+            CloseReason::Secure(HandshakeError::BadProof).refusal(),
+            Some(Refusal::SecretMismatch)
+        );
+        for reason in [
+            CloseReason::Timeout,
+            CloseReason::Unexpected,
+            CloseReason::SameNodeId,
+            CloseReason::NotNative(7),
+            CloseReason::Evicted,
+            CloseReason::Secure(HandshakeError::Unauthenticated),
+        ] {
+            assert_eq!(reason.refusal(), None, "{reason:?}");
+        }
+        let codes: Vec<&str> = [
+            Refusal::SecurityMismatch,
+            Refusal::SecretMismatch,
+            Refusal::HandshakeRefused,
+            Refusal::UnencryptedRefused,
+        ]
+        .into_iter()
+        .map(Refusal::code)
+        .collect();
+        assert_eq!(
+            codes,
+            [
+                "security_mismatch",
+                "secret_mismatch",
+                "handshake_refused",
+                "unencrypted_refused"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_waits_for_the_peer_once_it_has_written() {
+        let mut client = Side::new(1, b"s3cr3t", SecurityMode::ForwardSecrecy);
+        let mut server = Side::new(2, b"s3cr3t", SecurityMode::ForwardSecrecy);
+        let (mut at_client, msg1) = with(&mut client, |hs| Link::client(hs, None)).unwrap();
+        assert!(at_client.is_dialing() && at_client.awaiting_peer());
+        // A server that has not heard anything has nothing to blame.
+        let mut at_server = Link::server(Instant::now());
+        assert!(!at_server.awaiting_peer() && !at_server.is_dialing());
+        let step = with(&mut server, |hs| at_server.handshake(hs, &msg1));
+        let Step::Send(msg2) = step else {
+            panic!("msg2 expected, got {step:?}");
+        };
+        // After msg2 the server waits for msg3, as a refusal if it never
+        // comes; it is not a dialer.
+        assert!(at_server.awaiting_peer() && !at_server.is_dialing());
+        let step = with(&mut client, |hs| at_client.handshake(hs, &msg2[0]));
+        assert!(matches!(step, Step::Up(..)));
+        assert!(!at_client.awaiting_peer());
+        assert!(!at_client.zero_digest_reply());
+    }
+
+    #[test]
+    fn a_default_client_notes_the_all_zero_answer_to_its_digest() {
+        // Another secret: the server answers with zeros and closes.
+        let mut client = Side::new(1, b"s3cr3t", SecurityMode::Default);
+        let mut server = Side::new(2, b"other", SecurityMode::Default);
+        let (mut at_client, hello) = with(&mut client, |hs| Link::client(hs, None)).unwrap();
+        let mut at_server = Link::server(Instant::now());
+        let step = with(&mut server, |hs| at_server.handshake(hs, &hello));
+        let Step::Close(reply, CloseReason::ForeignNetwork) = step else {
+            panic!("a foreign network was expected, got {step:?}");
+        };
+        let step = with(&mut client, |hs| at_client.handshake(hs, &reply[0]));
+        // Spec §6.4: zeros count as a credential node, so it is up.
+        assert!(is_up(&step, 2, SecurityMode::Default));
+        assert!(at_client.zero_digest_reply());
+
+        // The same secret: the server answers with its digest.
+        let mut client = Side::new(1, b"s3cr3t", SecurityMode::Default);
+        let mut server = Side::new(2, b"s3cr3t", SecurityMode::Default);
+        let (mut at_client, hello) = with(&mut client, |hs| Link::client(hs, None)).unwrap();
+        let mut at_server = Link::server(Instant::now());
+        let step = with(&mut server, |hs| at_server.handshake(hs, &hello));
+        let Step::Up(reply, _) = step else {
+            panic!("the server should be up, got {step:?}");
+        };
+        let step = with(&mut client, |hs| at_client.handshake(hs, &reply[0]));
+        assert!(is_up(&step, 2, SecurityMode::Default));
+        assert!(!at_client.zero_digest_reply());
+    }
+
+    #[test]
+    fn a_secure_client_that_cannot_prove_the_secret_is_a_secret_mismatch() {
+        let mut client = Side::new(1, b"s3cr3t", SecurityMode::ForwardSecrecy);
+        let mut server = Side::new(2, b"other", SecurityMode::ForwardSecrecy);
+        let (at_client, at_server) = connect(&mut client, &mut server);
+        // The client checks the server's proof in msg2 and stops there.
+        let Step::Close(_, reason) = &at_client else {
+            panic!("the client should close, got {at_client:?}");
+        };
+        assert_eq!(reason.refusal(), Some(Refusal::SecretMismatch));
+        // The server never gets msg3: it only waits.
+        assert!(matches!(at_server, Step::Send(_)), "{at_server:?}");
     }
 
     #[test]

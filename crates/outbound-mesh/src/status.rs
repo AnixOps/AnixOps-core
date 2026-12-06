@@ -22,7 +22,9 @@ use crate::backbone::BackboneId;
 use crate::config::MeshSettings;
 use crate::dns::{NameStatus, RefusedName};
 use crate::legacy_forwarding::wire::DecodedPair;
+use crate::link::Refusal;
 use crate::net::IpNet;
+use crate::node::RefusalInfo;
 
 /// Most networks one `PUT /v1/mesh` may carry. A border node joins one
 /// network per enabled region (requirements R18, R19).
@@ -211,6 +213,27 @@ pub struct NetworkFailure {
     pub detail: String,
 }
 
+impl NetworkFailure {
+    /// A handshake that did not complete, or unencrypted traffic, as the
+    /// failure of the same name; `detail` is the peer's address, empty when
+    /// unknown (`docs/architecture/mesh-status.md`, "握手阶段被拒的记录").
+    pub fn refused(info: RefusalInfo) -> Self {
+        let code = match info.kind {
+            Refusal::SecurityMismatch => FailureCode::SecurityMismatch,
+            Refusal::SecretMismatch => FailureCode::SecretMismatch,
+            Refusal::HandshakeRefused => FailureCode::HandshakeRefused,
+            Refusal::UnencryptedRefused => FailureCode::UnencryptedRefused,
+        };
+        Self {
+            code,
+            detail: info
+                .remote
+                .map(|address| address.to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+
 /// The `network.failure.code` values the management API gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,6 +253,16 @@ pub enum FailureCode {
     /// None of the configured peers has been reached since the network
     /// started.
     UnreachablePeers,
+    /// The peer's network name or secret differs (`detail`: its address).
+    SecretMismatch,
+    /// The peer uses the other security mode (spec §5.2; `detail`: its
+    /// address).
+    SecurityMismatch,
+    /// The peer sends traffic without encryption (`detail`: its address).
+    UnencryptedRefused,
+    /// The handshake ended before the peer finished it, for a reason this
+    /// node cannot see (`detail`: the peer's address).
+    HandshakeRefused,
     PermissionDenied,
     /// Any other reason the network could not start.
     StartRefused,
@@ -642,6 +675,32 @@ mod tests {
         ] {
             assert!(!valid_tag(tag), "{tag}");
         }
+    }
+
+    #[test]
+    fn a_refusal_is_a_failure_of_the_same_name_with_the_peer_address() {
+        let known = RefusalInfo {
+            kind: Refusal::SecretMismatch,
+            remote: Some("192.0.2.5:40000".parse().unwrap()),
+        };
+        let unknown = RefusalInfo {
+            kind: Refusal::HandshakeRefused,
+            remote: None,
+        };
+        let failures = [
+            Refusal::SecurityMismatch,
+            Refusal::SecretMismatch,
+            Refusal::HandshakeRefused,
+            Refusal::UnencryptedRefused,
+        ]
+        .map(|kind| {
+            let failure = NetworkFailure::refused(RefusalInfo { kind, ..known });
+            // The status code is the refusal's own code.
+            assert_eq!(serde_json::to_value(failure.code).unwrap(), kind.code());
+            failure
+        });
+        assert_eq!(failures[1].detail, "192.0.2.5:40000");
+        assert_eq!(NetworkFailure::refused(unknown).detail, "");
     }
 
     #[test]

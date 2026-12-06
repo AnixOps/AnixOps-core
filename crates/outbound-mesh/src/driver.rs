@@ -26,9 +26,9 @@ use crate::config::{
     Transport,
 };
 use crate::dns::{DnsSettings, Names};
-use crate::link::{self, Admission, CloseReason, HandshakeBudget, Ticket};
+use crate::link::{self, Admission, CloseReason, HandshakeBudget, Refusal, Ticket};
 use crate::net::IpNet;
-use crate::node::{Action, ConnId, Counters, Node, SyncOversize, WITHDRAW_WAIT};
+use crate::node::{Action, ConnId, Counters, Node, RefusalInfo, SyncOversize, WITHDRAW_WAIT};
 use crate::paths::PathStatus;
 use crate::routes::PeerId;
 use crate::secure::noise::KeyPair;
@@ -136,6 +136,9 @@ pub struct Snapshot {
     pub waiting_for_native_keys: bool,
     /// The last peer refused for a key off the native key list.
     pub not_native: Option<u32>,
+    /// The last handshake that did not complete, or unencrypted traffic
+    /// refused, with the peer's address (spec §5.2 rule 6).
+    pub refusal: Option<RefusalInfo>,
     /// Every reachable member, by node ID (requirement R16).
     pub members: Vec<Member>,
     /// Subnets refused from the members' current advertisements (R16, R17).
@@ -225,6 +228,9 @@ enum Event {
         /// For a connection a dial task opened: set when the node refuses
         /// the peer as not native, so that the task backs off.
         refused: Option<Arc<AtomicBool>>,
+        /// The peer's underlay address, for the refusal records and their
+        /// warnings.
+        remote: Option<SocketAddr>,
     },
     /// The address the dial task of `peer` (its place in the peer list)
     /// connects to: a known member address for the handshake budget.
@@ -246,6 +252,7 @@ struct Open {
     closer: Arc<Notify>,
     ticket: Option<Ticket>,
     refused: Option<Arc<AtomicBool>>,
+    remote: Option<SocketAddr>,
 }
 
 #[derive(Clone)]
@@ -607,6 +614,7 @@ pub async fn run_with_migration_and_witness(
     let mut waiting: Vec<(ConnId, Instant, u32)> = Vec::new();
     let mut ticks = interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut warned = RefusalWarnings::default();
     // Set once the node withdrew its advertisements to stop: it closes
     // then (spec §15.7 rule 6).
     let mut closing_at: Option<Instant> = None;
@@ -786,8 +794,8 @@ pub async fn run_with_migration_and_witness(
                 let Some(event) = event else { break };
                 let now = Instant::now();
                 match event {
-                    Event::Opened { conn, writer, closer, inbound, refused } => {
-                        let mut open = Open { writer, closer, ticket: None, refused };
+                    Event::Opened { conn, writer, closer, inbound, refused, remote } => {
+                        let mut open = Open { writer, closer, ticket: None, refused, remote };
                         match inbound {
                             Some((address, transport)) => {
                                 let member = dialed.values().any(|known| *known == address.ip());
@@ -810,12 +818,19 @@ pub async fn run_with_migration_and_witness(
                                     }
                                 }
                                 node.accept(conn, now);
+                                if let Some(remote) = open.remote {
+                                    node.set_remote(conn, remote);
+                                }
                                 conns.insert(conn, open);
                             }
                             None => {
                                 conns.insert(conn, open);
                                 match node.connect(conn, None, &rng, now) {
-                                    Ok(()) => {}
+                                    Ok(()) => {
+                                        if let Some(remote) = remote {
+                                            node.set_remote(conn, remote);
+                                        }
+                                    }
                                     // Tried again shortly, without holding up the node.
                                     Err(CloseReason::WaitForSession) => {
                                         waiting.push((conn, now + WAIT_FOR_SESSION_RETRY, 1));
@@ -850,7 +865,7 @@ pub async fn run_with_migration_and_witness(
                                     node.settings().network_name
                                 );
                             }
-                            node.disconnected(conn, now);
+                            node.peer_closed(conn, now);
                         }
                     }
                 }
@@ -876,7 +891,11 @@ pub async fn run_with_migration_and_witness(
                         continue;
                     }
                     match node.connect(conn, None, &rng, now) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if let Some(remote) = conns.get(&conn).and_then(|open| open.remote) {
+                                node.set_remote(conn, remote);
+                            }
+                        }
                         Err(CloseReason::WaitForSession) if tries < WAIT_FOR_SESSION_TRIES => {
                             waiting.push((conn, now + WAIT_FOR_SESSION_RETRY, tries + 1));
                         }
@@ -896,6 +915,7 @@ pub async fn run_with_migration_and_witness(
             &to_interface,
             to_backbone.as_ref(),
         );
+        warned.report(&node, Instant::now());
     }
 
     for open in conns.values() {
@@ -911,6 +931,79 @@ async fn until(at: Option<Instant>) {
         Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
         None => std::future::pending().await,
     }
+}
+
+impl Snapshot {
+    /// The refusal that explains why the network has no peer: a handshake
+    /// that did not complete, while no neighbour is up (a network with a
+    /// neighbour works, and the refusal is only a warning on stderr).
+    /// `docs/architecture/mesh-status.md`, "握手阶段被拒的记录".
+    pub fn join_refusal(&self) -> Option<RefusalInfo> {
+        self.refusal
+            .filter(|info| info.kind.is_handshake() && self.neighbours.is_empty())
+    }
+
+    /// Unencrypted traffic refused from a peer that is up.
+    pub fn unencrypted_refusal(&self) -> Option<RefusalInfo> {
+        self.refusal.filter(|info| !info.kind.is_handshake())
+    }
+}
+
+/// A warning for the same peer address and reason is written at most this
+/// often.
+const REFUSAL_WARN_EVERY: Duration = Duration::from_secs(30);
+
+/// Writes a warning on stderr for a new refusal (spec §5.2 rule 6), at most
+/// one per peer address and reason in [`REFUSAL_WARN_EVERY`], so that a
+/// peer that keeps dialing does not fill the log.
+#[derive(Default)]
+struct RefusalWarnings {
+    seen: u64,
+    last: HashMap<(Refusal, Option<IpAddr>), Instant>,
+}
+
+impl RefusalWarnings {
+    fn report(&mut self, node: &Node, now: Instant) {
+        let count = node.refusal_count();
+        if count == self.seen {
+            return;
+        }
+        self.seen = count;
+        let Some(info) = node.last_refusal() else {
+            return;
+        };
+        if self.due(&info, now) {
+            eprintln!("{}", refusal_warning(&node.settings().network_name, &info));
+        }
+    }
+
+    /// Whether `info` is worth a line now, and notes that it got one.
+    fn due(&mut self, info: &RefusalInfo, now: Instant) -> bool {
+        let key = (info.kind, info.remote.map(|address| address.ip()));
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < REFUSAL_WARN_EVERY;
+        if self.last.get(&key).is_some_and(recent) {
+            return false;
+        }
+        self.last.retain(|_, at| recent(at));
+        if self.last.len() >= 256 {
+            self.last.clear();
+        }
+        self.last.insert(key, now);
+        true
+    }
+}
+
+/// The warning line for a refusal; never carries the network secret.
+fn refusal_warning(network: &str, info: &RefusalInfo) -> String {
+    let remote = info.remote.map_or_else(
+        || "an unknown address".to_owned(),
+        |address| address.to_string(),
+    );
+    format!(
+        "mesh: warning: network {network}: refused {remote}: {}: {}",
+        info.kind.code(),
+        info.kind.explain()
+    )
 }
 
 fn snapshot(node: &Node, local_read: bool) -> Snapshot {
@@ -942,6 +1035,7 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
             .then(|| node.static_public()),
         waiting_for_native_keys: node.waits_for_native_keys(),
         not_native: node.last_not_native(),
+        refusal: node.last_refusal(),
         members: members(node, &paths),
         rejected_advertisements: node.route_table().refused_subnet_count(),
         overlaps: overlaps(node),
@@ -1157,6 +1251,11 @@ async fn run_tcp(
     let opened = Instant::now();
     let _ = stream.set_nodelay(true);
     let conn = shared.conn_id();
+    // The dialed address, or the source of the connection a peer opened.
+    let remote = inbound
+        .as_ref()
+        .map(|(address, _)| *address)
+        .or_else(|| stream.peer_addr().ok());
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CONN_QUEUE);
     let closer = Arc::new(Notify::new());
@@ -1168,6 +1267,7 @@ async fn run_tcp(
             closer: closer.clone(),
             inbound,
             refused,
+            remote,
         })
         .await
         .is_err()
@@ -1401,6 +1501,7 @@ async fn dial_udp(
             closer: closer.clone(),
             inbound: None,
             refused: Some(refused),
+            remote: Some(address),
         })
         .await
         .is_err()
@@ -1494,6 +1595,7 @@ async fn serve_udp(socket: UdpSocket, shared: Shared) {
                         closer: closer.clone(),
                         inbound: Some((from, link::Transport::Udp)),
                         refused: None,
+                        remote: Some(from),
                     })
                     .await
                     .is_err()
@@ -2415,6 +2517,72 @@ mod tests {
         sleep(Duration::from_millis(100)).await;
         assert!(event_rx.try_recv().is_err(), "one session only");
         server.abort();
+    }
+
+    fn refused(kind: Refusal, remote: Option<&str>) -> RefusalInfo {
+        RefusalInfo {
+            kind,
+            remote: remote.map(|text| text.parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_handshake_refusal_explains_only_a_network_without_neighbours() {
+        let mismatch = refused(Refusal::SecurityMismatch, Some("192.0.2.5:40000"));
+        let alone = Snapshot {
+            refusal: Some(mismatch),
+            ..Snapshot::default()
+        };
+        assert_eq!(alone.join_refusal(), Some(mismatch));
+        assert_eq!(alone.unencrypted_refusal(), None);
+        let joined = Snapshot {
+            neighbours: vec![7],
+            ..alone
+        };
+        assert_eq!(joined.join_refusal(), None);
+        // Unencrypted traffic comes from a peer that is up.
+        let plain = refused(Refusal::UnencryptedRefused, None);
+        let joined = Snapshot {
+            neighbours: vec![7],
+            refusal: Some(plain),
+            ..Snapshot::default()
+        };
+        assert_eq!(joined.join_refusal(), None);
+        assert_eq!(joined.unencrypted_refusal(), Some(plain));
+        assert_eq!(Snapshot::default().join_refusal(), None);
+    }
+
+    #[test]
+    fn the_refusal_warning_names_the_network_the_peer_and_the_code() {
+        let line = refusal_warning(
+            "office",
+            &refused(Refusal::SecretMismatch, Some("192.0.2.5:40000")),
+        );
+        assert!(line.starts_with("mesh: warning: network office: refused 192.0.2.5:40000: "));
+        assert!(line.contains(": secret_mismatch: "), "{line}");
+        let line = refusal_warning("office", &refused(Refusal::HandshakeRefused, None));
+        assert!(line.contains("refused an unknown address: handshake_refused: "));
+    }
+
+    #[test]
+    fn a_refusal_is_warned_about_once_per_peer_address_and_reason() {
+        let start = Instant::now();
+        let mut warned = RefusalWarnings::default();
+        let from_a = refused(Refusal::SecurityMismatch, Some("192.0.2.5:40000"));
+        assert!(warned.due(&from_a, start));
+        // Another source port of the same host is the same peer.
+        let again = refused(Refusal::SecurityMismatch, Some("192.0.2.5:40001"));
+        assert!(!warned.due(&again, start + Duration::from_secs(29)));
+        // Another reason or another host is news.
+        assert!(warned.due(
+            &refused(Refusal::SecretMismatch, Some("192.0.2.5:1")),
+            start
+        ));
+        assert!(warned.due(
+            &refused(Refusal::SecurityMismatch, Some("192.0.2.6:1")),
+            start
+        ));
+        assert!(warned.due(&again, start + REFUSAL_WARN_EVERY));
     }
 
     /// Runs a listening hub until shutdown and says how long it took to

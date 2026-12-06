@@ -30,6 +30,7 @@ const FAILURES = {
 	address_in_use: _('Virtual address used by another interface'),
 	identity_online: _('Device identity online elsewhere'),
 	permission_denied: _('Insufficient permission'),
+	handshake_refused: _('Handshake not completed by the peer'),
 	unreachable_peers: _('No peer reachable')
 };
 

@@ -274,6 +274,12 @@ def e08_wrong_secret(lab):
     status = nb.last_status()
     if status and status.get("neighbours"):
         raise LabError(f"B has neighbours with a wrong network secret: {status}")
+    # B knows why it stays alone: the peer's proof (secure mode) or digest
+    # (default mode) does not match its secret (spec §5.2 rule 6).
+    status = nb.wait_status(lambda s: (s.get("refused") or {}).get("code") == "secret_mismatch",
+                            REACH, "refused.code secret_mismatch")
+    if "another-secret" in json.dumps(status):
+        raise LabError(f"B's status carries the network secret: {status}")
 
 
 def e09_not_native(lab):
@@ -1079,7 +1085,7 @@ PENDING = {
     "P03": ("地区间直连劣化时经第三地区绕行，恢复后切回", ["R19"],
             "同 P01；另需第三地区"),
     "P05": ("旧版节点与我方节点黑盒互通（两种模式）", ["R1", "R2"],
-            "M3 黑盒互通：仓库变量 MESH_PEER_URL、MESH_PEER_SHA256（docs/manual-intervention.md）"),
+            "已在独立的互通工作流中运行（docs/mesh-interop.md 的 I01–I04），不进入本工作流的必过项；变量见 docs/manual-intervention.md"),
     "P06": ("旧版节点留在旧网，经我方桥接节点访问区域网络", ["R1", "R30"],
             "P05 与桥接迁移（规范 §15.11）"),
     "P11": ("OpenWrt 设备（QEMU）安装软件包后入网并通告局域网", ["R32", "R35"],

@@ -24,6 +24,7 @@ use crate::config::{
 use crate::dns::Names;
 use crate::driver::{Member, Snapshot};
 use crate::net::IpNet;
+use crate::node::RefusalInfo;
 
 use super::Failure;
 
@@ -252,11 +253,26 @@ fn failure(view: &NetworkView<'_>) -> Value {
             "detail": listen_text(view.settings),
         }),
         Some(failure) => json!({"code": failure.code(), "detail": ""}),
-        None => match joined.snapshot.not_native {
-            Some(peer) => json!({"code": "peer_not_native", "detail": peer.to_string()}),
-            None => Value::Null,
-        },
+        None => {
+            let snapshot = joined.snapshot;
+            if let Some(info) = snapshot.join_refusal() {
+                refused(info)
+            } else if let Some(peer) = snapshot.not_native {
+                json!({"code": "peer_not_native", "detail": peer.to_string()})
+            } else {
+                snapshot.unencrypted_refusal().map_or(Value::Null, refused)
+            }
+        }
     }
+}
+
+/// A handshake that did not complete, or unencrypted traffic, as
+/// `network.failure`: `detail` is the peer's address (empty when unknown).
+fn refused(info: RefusalInfo) -> Value {
+    json!({
+        "code": info.kind.code(),
+        "detail": info.remote.map(|address| address.to_string()).unwrap_or_default(),
+    })
 }
 
 fn listen_text(settings: &MeshSettings) -> String {

@@ -27,7 +27,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,7 @@ use crate::dns::intercept::Interceptor;
 use crate::dns::{DnsSettings, MemberNames, Names, NetworkView};
 use crate::legacy::keys::digest;
 use crate::legacy::LegacyCipher;
-use crate::link::{self, CloseReason, Crypto, Dropped, Handshaking, Link, Step, Up};
+use crate::link::{self, CloseReason, Crypto, Dropped, Handshaking, Link, Refusal, Step, Up};
 use crate::net::IpNet;
 use crate::paths::{
     Answer, Facts, Outer, PathCounters, PathRuntime, PathStatus, Route as PathRoute,
@@ -132,6 +132,13 @@ pub const MAX_RPC_BODY: usize = 4 * 1024 * 1024;
 /// A refusal for a key off the native key list is reported for this long
 /// unless another follows (docs/architecture/mesh-status.md).
 pub const NOT_NATIVE_HOLD: Duration = Duration::from_secs(10 * 60);
+
+/// A handshake that did not complete is reported for this long unless
+/// another follows (docs/architecture/mesh-status.md, "握手阶段被拒的记录").
+pub const REFUSAL_HOLD: Duration = Duration::from_secs(10 * 60);
+
+/// Unencrypted traffic is reported for this long after the last packet.
+pub const UNENCRYPTED_HOLD: Duration = Duration::from_secs(60);
 
 /// Most subnets installed as system routes for one network: as many as
 /// [`routes::MAX_SUBNETS_PER_PEER`] for sixteen advertising members; any
@@ -267,6 +274,46 @@ struct Conn {
     peer: Option<u32>,
     ping: Ping,
     rtt: Option<Duration>,
+    /// The peer's underlay address, when the driver told it
+    /// ([`Node::set_remote`]).
+    remote: Option<SocketAddr>,
+    /// A packet arrived on this connection after the handshake.
+    heard: bool,
+}
+
+impl Conn {
+    /// What the peer's side of this connection amounts to when it ends
+    /// now, without having worked.
+    fn abandoned(&self) -> Option<Refusal> {
+        if self.peer.is_none() {
+            if self.link.awaiting_peer() {
+                return Some(Refusal::HandshakeRefused);
+            }
+            return None;
+        }
+        // A default-mode server that does not know this node's digest
+        // answers with zeros and closes; a credential node answers with
+        // zeros too (spec §6.4) but goes on talking, so the answer counts
+        // only together with the silence after it.
+        if self.link.zero_digest_reply() && !self.heard {
+            return Some(Refusal::SecretMismatch);
+        }
+        None
+    }
+}
+
+/// The last handshake this node refused or that was refused to it, and
+/// where it came from (spec §5.2 rule 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusalInfo {
+    pub kind: Refusal,
+    /// The peer's underlay address, when known.
+    pub remote: Option<SocketAddr>,
+}
+
+struct RefusalRecord {
+    info: RefusalInfo,
+    at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,6 +395,12 @@ pub struct Node {
     /// The last peer refused for a static key off the native key list
     /// (spec §8.3.1 rule 5), and when.
     not_native: Option<(u32, Instant)>,
+    /// The last handshake that did not complete, or unencrypted traffic
+    /// refused (spec §5.2 rule 6, §7.6).
+    refusal: Option<RefusalRecord>,
+    /// How many refusals were recorded, so that the driver can tell a new
+    /// one from the one it already reported.
+    refusals: u64,
     /// When this node last took a new identity after a conflict.
     renewed_at: Option<Instant>,
     /// Relay sessions being set up, by destination (secure mode only).
@@ -698,6 +751,8 @@ impl Node {
             duplicate_id: false,
             sync_oversize: SyncOversize::default(),
             not_native: None,
+            refusal: None,
+            refusals: 0,
             renewed_at: None,
             relays: BTreeMap::new(),
             names,
@@ -1420,6 +1475,49 @@ impl Node {
         self.not_native.map(|(peer, _)| peer)
     }
 
+    /// The last handshake that did not complete, with the peer's address
+    /// (spec §5.2 rule 6): a mode or secret mismatch, a handshake the peer
+    /// closed or never answered, or unencrypted traffic. It clears when a
+    /// peer sends a packet after its handshake, or after
+    /// [`REFUSAL_HOLD`] ([`UNENCRYPTED_HOLD`] for unencrypted traffic).
+    pub fn last_refusal(&self) -> Option<RefusalInfo> {
+        self.refusal.as_ref().map(|record| record.info)
+    }
+
+    /// How many refusals [`last_refusal`](Self::last_refusal) has held so
+    /// far.
+    pub fn refusal_count(&self) -> u64 {
+        self.refusals
+    }
+
+    /// The driver tells where a connection leads; names the peer in the
+    /// refusal records and warnings.
+    pub fn set_remote(&mut self, conn: ConnId, remote: SocketAddr) {
+        if let Some(state) = self.conns.get_mut(&conn) {
+            state.remote = Some(remote);
+        }
+    }
+
+    fn refusal_expired(&self, now: Instant) -> bool {
+        let Some(record) = &self.refusal else {
+            return false;
+        };
+        let hold = if record.info.kind.is_handshake() {
+            REFUSAL_HOLD
+        } else {
+            UNENCRYPTED_HOLD
+        };
+        now.saturating_duration_since(record.at) >= hold
+    }
+
+    fn refuse(&mut self, remote: Option<SocketAddr>, kind: Refusal, now: Instant) {
+        self.refusal = Some(RefusalRecord {
+            info: RefusalInfo { kind, remote },
+            at: now,
+        });
+        self.refusals += 1;
+    }
+
     fn refused_not_native(&mut self, peer: u32, now: Instant) {
         self.not_native = Some((peer, now));
     }
@@ -1614,6 +1712,8 @@ impl Node {
                 peer: None,
                 ping: Ping::default(),
                 rtt: None,
+                remote: None,
+                heard: false,
             },
         );
         self.actions.push_back(Action::Send {
@@ -1632,8 +1732,29 @@ impl Node {
                 peer: None,
                 ping: Ping::default(),
                 rtt: None,
+                remote: None,
+                heard: false,
             },
         );
+    }
+
+    /// The peer or the network ended the connection. Before the handshake
+    /// finished, or after it without a single packet from a peer that
+    /// answered the digest with zeros, that is a refusal this node records
+    /// (spec §5.2 rule 6); then as [`disconnected`](Self::disconnected).
+    pub fn peer_closed(&mut self, conn: ConnId, now: Instant) {
+        self.record_abandoned(conn, now);
+        self.disconnected(conn, now);
+    }
+
+    fn record_abandoned(&mut self, conn: ConnId, now: Instant) {
+        let Some(state) = self.conns.get(&conn) else {
+            return;
+        };
+        if let Some(kind) = state.abandoned() {
+            let remote = state.remote;
+            self.refuse(remote, kind, now);
+        }
     }
 
     /// The connection closed on the driver's side.
@@ -1706,7 +1827,11 @@ impl Node {
                 for packet in out {
                     self.actions.push_back(Action::Send { conn, packet });
                 }
+                let remote = self.conns.get(&conn).and_then(|state| state.remote);
                 self.close(conn, reason, now);
+                if let Some(kind) = reason.refusal() {
+                    self.refuse(remote, kind, now);
+                }
                 if let CloseReason::NotNative(peer) = reason {
                     self.refused_not_native(peer, now);
                 }
@@ -1728,6 +1853,15 @@ impl Node {
             next_at: Some(now + PING_START),
             ..Ping::default()
         };
+        // A completed handshake already shows that a peer works; waiting for
+        // its first packet would leave the record up until the next ping,
+        // as a server is up before it hears anything more. A zero-digest
+        // answer proves nothing yet (spec §6.4): that link counts only
+        // once it is heard (`receive_up`).
+        let proven = !state.link.zero_digest_reply();
+        if proven && matches!(&self.refusal, Some(record) if record.info.kind.is_handshake()) {
+            self.refusal = None;
+        }
         self.admitted_peer(up.peer_id);
         if self.sync.neighbour_up(up.peer_id, rng, now).is_err() {
             self.close(conn, CloseReason::Unexpected, now);
@@ -1755,6 +1889,13 @@ impl Node {
         rng: &dyn SecureRandom,
         now: Instant,
     ) {
+        if let Some(state) = self.conns.get_mut(&conn) {
+            let first = !std::mem::replace(&mut state.heard, true);
+            if first && matches!(&self.refusal, Some(record) if record.info.kind.is_handshake()) {
+                // A peer works: what refused before is over.
+                self.refusal = None;
+            }
+        }
         let Some(header) = NodeHeader::decode(packet) else {
             self.counters.dropped += 1;
             return;
@@ -1794,6 +1935,8 @@ impl Node {
             Ok(inbound) => inbound,
             Err(Dropped::Unencrypted) => {
                 self.counters.unencrypted += 1;
+                let remote = self.conns.get(&conn).and_then(|state| state.remote);
+                self.refuse(remote, Refusal::UnencryptedRefused, now);
                 return;
             }
             Err(_) => {
@@ -2739,6 +2882,9 @@ impl Node {
         {
             self.not_native = None;
         }
+        if self.refusal_expired(now) {
+            self.refusal = None;
+        }
         self.wake(rng, now);
     }
 
@@ -2965,13 +3111,22 @@ impl Node {
 
     fn handshake_timeouts(&mut self, now: Instant) {
         let sessions = &mut self.sessions;
-        let expired: Vec<ConnId> = self
+        let expired: Vec<(ConnId, Option<Refusal>)> = self
             .conns
             .iter_mut()
             .filter(|(_, conn)| conn.peer.is_none())
-            .filter_map(|(&id, conn)| conn.link.timed_out(sessions, now).then_some(id))
+            .filter_map(|(&id, conn)| {
+                let abandoned = conn.abandoned();
+                conn.link
+                    .timed_out(sessions, now)
+                    .then_some((id, abandoned))
+            })
             .collect();
-        for conn in expired {
+        for (conn, abandoned) in expired {
+            if let Some(kind) = abandoned {
+                let remote = self.conns.get(&conn).and_then(|state| state.remote);
+                self.refuse(remote, kind, now);
+            }
             self.close(conn, CloseReason::Timeout, now);
         }
     }
@@ -3003,6 +3158,7 @@ impl Node {
             }
         }
         for conn in dead {
+            self.record_abandoned(conn, now);
             self.close(conn, CloseReason::Timeout, now);
         }
         let from = self.local.id;
@@ -3172,7 +3328,11 @@ mod tests {
     /// `secure`: a managed network (secure mode); otherwise a legacy
     /// network in the default mode.
     fn settings(address: &str, secure: bool) -> MeshSettings {
-        let mut network = serde_json::json!({"name": "office", "secret": "s3cr3t"});
+        settings_with_secret(address, secure, "s3cr3t")
+    }
+
+    fn settings_with_secret(address: &str, secure: bool, secret: &str) -> MeshSettings {
+        let mut network = serde_json::json!({"name": "office", "secret": secret});
         if !secure {
             network["kind"] = serde_json::json!("legacy");
         }
@@ -4083,6 +4243,198 @@ mod tests {
             net.nodes[0].paths.capability(101),
             crate::waypoint::Capability::Pending
         );
+    }
+
+    /// The only connection of `node` in the test network.
+    fn only_conn(net: &Net, node: usize) -> ConnId {
+        let mut ends = net.wires.keys().filter(|(i, _)| *i == node);
+        let &(_, conn) = ends.next().expect("the node has a connection");
+        assert!(ends.next().is_none(), "one connection only");
+        conn
+    }
+
+    fn refused_by(kind: Refusal, remote: &str) -> Option<RefusalInfo> {
+        Some(RefusalInfo {
+            kind,
+            remote: Some(remote.parse().unwrap()),
+        })
+    }
+
+    /// Node 1 dials node 0; the addresses are the underlay ones.
+    fn dial_with_addresses(net: &mut Net) -> (ConnId, ConnId) {
+        net.link(1, 0);
+        let dialer = only_conn(net, 1);
+        let server = only_conn(net, 0);
+        net.nodes[1].set_remote(dialer, "192.0.2.10:40000".parse().unwrap());
+        net.nodes[0].set_remote(server, "192.0.2.11:51000".parse().unwrap());
+        (dialer, server)
+    }
+
+    #[test]
+    fn a_mode_mismatch_is_named_by_the_server_and_only_seen_by_the_client() {
+        // Default dials secure, then secure dials default (spec §5.2).
+        for (server_secure, dialer_secure) in [(true, false), (false, true)] {
+            let mut net = Net::with(vec![
+                settings("10.144.0.1/24", server_secure),
+                settings("10.144.0.2/24", dialer_secure),
+            ]);
+            let (dialer, _) = dial_with_addresses(&mut net);
+            net.settle();
+            assert_eq!(
+                net.nodes[0].last_refusal(),
+                refused_by(Refusal::SecurityMismatch, "192.0.2.11:51000")
+            );
+            assert_eq!(net.nodes[0].refusal_count(), 1);
+            assert!(net.nodes[0].neighbours().is_empty());
+            // The server closed without an answer: the client has nothing
+            // to go on until its connection ends.
+            assert_eq!(net.nodes[1].last_refusal(), None);
+            let now = net.now;
+            net.nodes[1].peer_closed(dialer, now);
+            assert_eq!(
+                net.nodes[1].last_refusal(),
+                refused_by(Refusal::HandshakeRefused, "192.0.2.10:40000")
+            );
+            // Held for ten minutes, then gone.
+            net.tick(REFUSAL_HOLD - Duration::from_secs(1));
+            assert!(net.nodes[0].last_refusal().is_some());
+            net.tick(Duration::from_secs(2));
+            assert_eq!(net.nodes[0].last_refusal(), None);
+        }
+    }
+
+    #[test]
+    fn a_wrong_secret_is_named_by_the_server_and_by_the_client_once_it_is_closed() {
+        let mut net = Net::with(vec![
+            settings("10.144.0.1/24", false),
+            settings_with_secret("10.144.0.2/24", false, "another"),
+        ]);
+        let (dialer, _) = dial_with_addresses(&mut net);
+        net.settle();
+        assert_eq!(
+            net.nodes[0].last_refusal(),
+            refused_by(Refusal::SecretMismatch, "192.0.2.11:51000")
+        );
+        // The answer carries zeros, which a credential node gives too
+        // (spec §6.4): the client is up and cannot tell yet.
+        assert_eq!(net.nodes[1].neighbours(), vec![100]);
+        assert_eq!(net.nodes[1].last_refusal(), None);
+        let now = net.now;
+        net.nodes[1].peer_closed(dialer, now);
+        assert_eq!(
+            net.nodes[1].last_refusal(),
+            refused_by(Refusal::SecretMismatch, "192.0.2.10:40000")
+        );
+        assert!(net.nodes[1].neighbours().is_empty());
+    }
+
+    #[test]
+    fn an_all_zero_answer_that_is_followed_by_traffic_is_no_refusal() {
+        let mut net = Net::with(vec![
+            settings("10.144.0.1/24", false),
+            settings_with_secret("10.144.0.2/24", false, "another"),
+        ]);
+        let (dialer, _) = dial_with_addresses(&mut net);
+        net.settle();
+        // The peer talks: it is a node that merely holds no secret.
+        let ping = link::packet(100, 101, packet_type::PING, &1u32.to_le_bytes());
+        let rng = SystemRandom::new();
+        let now = net.now;
+        net.nodes[1].receive(dialer, &ping, &rng, now);
+        let count = net.nodes[1].refusal_count();
+        net.nodes[1].peer_closed(dialer, now);
+        assert_eq!(net.nodes[1].last_refusal(), None);
+        assert_eq!(net.nodes[1].refusal_count(), count);
+    }
+
+    #[test]
+    fn a_peer_that_works_ends_an_earlier_refusal() {
+        let mut net = Net::with(vec![
+            settings("10.144.0.1/24", false),
+            settings_with_secret("10.144.0.2/24", false, "another"),
+            settings("10.144.0.3/24", false),
+        ]);
+        dial_with_addresses(&mut net);
+        net.settle();
+        assert!(net.nodes[0].last_refusal().is_some());
+        net.link(2, 0);
+        net.settle();
+        assert_eq!(net.nodes[0].neighbours(), vec![102]);
+        assert_eq!(net.nodes[0].last_refusal(), None);
+    }
+
+    #[test]
+    fn a_handshake_nobody_answers_is_a_refusal_for_the_client_only() {
+        let mut net = Net::with(vec![
+            settings("10.144.0.1/24", true),
+            settings("10.144.0.2/24", true),
+        ]);
+        dial_with_addresses(&mut net);
+        // Nothing is delivered: the first packet is lost.
+        let rng = SystemRandom::new();
+        let later = net.now + Duration::from_secs(6);
+        net.nodes[1].tick(&rng, later, (0, 0));
+        net.nodes[0].tick(&rng, later, (0, 0));
+        assert_eq!(
+            net.nodes[1].last_refusal(),
+            refused_by(Refusal::HandshakeRefused, "192.0.2.10:40000")
+        );
+        // A connection that never sent anything is no refusal.
+        assert_eq!(net.nodes[0].last_refusal(), None);
+    }
+
+    #[test]
+    fn a_server_whose_client_leaves_after_msg2_records_a_refused_handshake() {
+        let mut net = Net::with(vec![
+            settings("10.144.0.1/24", true),
+            settings("10.144.0.2/24", true),
+        ]);
+        let (_, server) = dial_with_addresses(&mut net);
+        // Only the first packet reaches the server; its answer is lost and
+        // the client goes away.
+        let first = match net.nodes[1].poll_action() {
+            Some(Action::Send { packet, .. }) => packet,
+            other => panic!("the first packet was expected, got {other:?}"),
+        };
+        let rng = SystemRandom::new();
+        let now = net.now;
+        net.nodes[0].receive(server, &first, &rng, now);
+        assert_eq!(net.nodes[0].last_refusal(), None);
+        net.nodes[0].peer_closed(server, now);
+        assert_eq!(
+            net.nodes[0].last_refusal(),
+            refused_by(Refusal::HandshakeRefused, "192.0.2.11:51000")
+        );
+    }
+
+    #[test]
+    fn plain_data_is_refused_with_the_peer_named_and_the_record_expires() {
+        let mut net = Net::with(vec![
+            settings("10.144.0.1/24", false),
+            settings("10.144.0.2/24", false),
+        ]);
+        dial_with_addresses(&mut net);
+        net.settle();
+        assert_eq!(net.nodes[0].neighbours(), vec![101]);
+        assert_eq!(net.nodes[0].last_refusal(), None);
+        let server = only_conn(&net, 0);
+        let plain = link::packet(
+            101,
+            100,
+            packet_type::DATA,
+            &ipv4_packet([10, 144, 0, 2], [10, 144, 0, 1]),
+        );
+        let rng = SystemRandom::new();
+        let now = net.now;
+        net.nodes[0].receive(server, &plain, &rng, now);
+        assert_eq!(net.nodes[0].counters().unencrypted, 1);
+        assert_eq!(
+            net.nodes[0].last_refusal(),
+            refused_by(Refusal::UnencryptedRefused, "192.0.2.11:51000")
+        );
+        // Unencrypted traffic is held for a minute after the last packet.
+        net.tick(UNENCRYPTED_HOLD + Duration::from_secs(1));
+        assert_eq!(net.nodes[0].last_refusal(), None);
     }
 
     #[test]
