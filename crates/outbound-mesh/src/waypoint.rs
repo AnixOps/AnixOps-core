@@ -576,6 +576,11 @@ pub struct WaypointView {
     pub reachable: bool,
     /// A direct neighbour of this node.
     pub direct: bool,
+    /// Its route information says it relays other nodes' packets (spec
+    /// §12.3 `avoid_relay_data` clear). The capability query cannot tell:
+    /// a node that does not relay and has no paths answers Error 3 like an
+    /// implementation without the service (spec §17.2.4).
+    pub relays: bool,
     /// The capability of the current node ID.
     pub capability: Capability,
     /// `false` when the network has `native_keys` and this node's
@@ -756,7 +761,15 @@ pub fn plan(via: &[WaypointView], destination: DestinationView, held: Option<Hel
     }
     let first = via[0];
     // A neighbour that does not relay drops everything it would pass on,
-    // so the first-hop policy needs one that relays (spec §17.2.3).
+    // so the first-hop policy needs one that relays, by the capability
+    // query or, when that is "unsupported" or unknown, by its route
+    // information (spec §17.2.3).
+    if first.direct && first.capability != Capability::NotRelay && !first.relays {
+        return Plan::Fallback {
+            reason: Reason::NotRelay,
+            culprit: Culprit::Waypoint(0),
+        };
+    }
     if first.direct && first.capability != Capability::NotRelay {
         return Plan::FirstHop {
             neighbour: ids[0],
@@ -1762,6 +1775,7 @@ mod tests {
             id: Some(id),
             reachable: true,
             direct: false,
+            relays: true,
             capability,
             native: true,
             hops_in: 1,
@@ -1839,6 +1853,23 @@ mod tests {
             plan(&[direct, view(4, Supported)], OK, None),
             fallback(Reason::NotRelay, Waypoint(0))
         );
+        // A direct neighbour that answers "unsupported" (Error 3) but whose
+        // route information says it does not relay is no first hop either
+        // (audit M-1); one that does relay still is.
+        for capability in [Unsupported, Unknown] {
+            let mut silent = view(3, capability);
+            silent.direct = true;
+            silent.relays = false;
+            assert_eq!(
+                plan(&[silent], OK, None),
+                fallback(Reason::NotRelay, Waypoint(0))
+            );
+            silent.relays = true;
+            assert!(matches!(
+                plan(&[silent], OK, None),
+                Plan::FirstHop { neighbour: 3, .. }
+            ));
+        }
         assert_eq!(
             plan(&[view(3, Unsupported)], OK, None),
             fallback(Reason::Unsupported, Waypoint(0))
