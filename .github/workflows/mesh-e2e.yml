@@ -1,6 +1,11 @@
 name: Mesh end-to-end
 run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.repeat == '10' && inputs.only == '' && 'Mesh end-to-end (10 rounds, all scenarios)' || 'Mesh end-to-end' }}
 
+# Post-merge layer (docs/ci-cd-policy.md「分层 CI」): no longer runs on pull requests;
+# it runs on every push to main and release/*, on every v* tag, nightly and on demand,
+# and release-tag.sh requires a green run on the release commit. A failure on main opens
+# an issue (extended-checks-report.yml).
+#
 # Real-topology acceptance of the mesh node (docs/mesh-e2e.md): every
 # machine is a network namespace running the anixops-mesh program built
 # here. Required to be green before a kernel 0.4 / 0.5 release candidate.
@@ -9,38 +14,12 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.repeat == '10' 
 # run in the closed build, which reuses this testbed.
 
 on:
-  pull_request:
-    paths:
-      - apps/mesh-node/**
-      - crates/outbound-mesh/**
-      - crates/engine-outbound/**
-      - crates/mesh-bridge/**
-      - crates/node-runtime/**
-      - apps/anixcore/**
-      - Cargo.lock
-      - Cargo.toml
-      - .github/scripts/mesh-e2e/**
-      - .github/workflows/mesh-e2e.yml
-      - docs/mesh-e2e.md
   push:
     branches:
       - main
       - "release/[0-9]+.[0-9]+"
-    # Path filters are not evaluated for tag pushes, so every v* tag runs.
     tags:
       - "v*"
-    paths:
-      - apps/mesh-node/**
-      - crates/outbound-mesh/**
-      - crates/engine-outbound/**
-      - crates/mesh-bridge/**
-      - crates/node-runtime/**
-      - apps/anixcore/**
-      - Cargo.lock
-      - Cargo.toml
-      - .github/scripts/mesh-e2e/**
-      - .github/workflows/mesh-e2e.yml
-      - docs/mesh-e2e.md
   schedule:
     # Daily, several rounds, to catch intermittent failures.
     - cron: "17 3 * * *"

@@ -13,6 +13,7 @@
 ## 运行位置与触发
 
 - 工作流 [`mesh-e2e.yml`](../.github/workflows/mesh-e2e.yml)，跑在 GitHub 托管的 `ubuntu-24.04` 上。本仓库是公开仓库，按项目规则公开仓库不用自托管 runner（fork 的拉取请求可以在自托管机器上执行任意代码）；托管 runner 对公开仓库不计费，且有免密 sudo，可以创建命名空间。
+- 该工作流不在 PR 上运行：每次 push 到 `main`、`release/*`、每个 `v*` tag、每日与手动运行；失败由 `Post-merge report` 开 issue，任何 tag 发布前 `release-tag.sh` 要求发布提交上有成功的一次（见 [CI/CD Policy](ci-cd-policy.md#分层-ci2026-12-06-决定)）。
 - 每次工作流在构建后单独检查受管组网开关，不改动下方场景编号或十轮账本。真实 `anixcore run` 在隔离命名空间中分别使用省略、全开、全关、逐项显式关闭的配置；通过回环管理 API 核对能力、拒绝码与未配置网络时的主机状态。省略或显式开启外部桥接时，节点没有带桥接的网络就不持有主机锁（独立的 `flock` 能取到），两个默认节点可同宿主运行；另一进程占着主机锁时节点照常启动并声明能力，只有带 `external_bridge` 的网络被拒绝并带 `external_bridge_lock_held`，其余网络与节点级状态不带；旧网迁移不是这五项之一。公开构建的能力声明不代替闭源骨干实链、数据面或独立审计。当某发布线通过审计并改变生产默认值时，在同一个 PR 更新独立期望表 `DEFAULT_ON`。内核 0.4.0 正式版的五项默认开启是 `DEFAULT_ON` 的当前取值；数据面场景 E13、E15、P09 不写任何开关，在发布默认值下运行。
 - 同一工作流还运行 `anixcore-upgrade-rollback.py`：用 `v0.3.0` 与 `v0.4.0-rc.1` 两个标签现场构建的 `anixcore`，以不含任何开关的同一份配置和状态目录，依次运行旧版、本构建、旧版。核对旧版不声明五项能力并扣下 `routing.paths`；升级后五项能力出现、被扣下的配置段自动生效、既有网络的静态公钥不变、无桥接网络时不持锁、带桥接网络时持锁装规则、桥接去掉后放锁并清除规则与标记、崩溃残留由下次启动清理；回退后能力消失、状态可读、没有残留桥接表。
 - 按改动范围触发：`apps/mesh-node/**`、`crates/outbound-mesh/**`、`crates/engine-outbound/**`、`crates/mesh-bridge/**`、`crates/node-runtime/**`、`apps/anixcore/**`、`Cargo.lock`、`Cargo.toml`、实验床脚本、本文与工作流自身。另在 `v*` 标签、手动触发与每日定时运行；定时与手动可设重复轮数（默认定时 3 轮），用来发现偶发失败。

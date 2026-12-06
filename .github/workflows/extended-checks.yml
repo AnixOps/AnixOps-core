@@ -1,0 +1,269 @@
+name: Extended checks
+
+# Slow or low-yield checks that no longer block pull requests or the merge queue
+# (decision of 2026-12-06, docs/ci-cd-policy.md「分层 CI」). They run
+#   - on every push to main and nightly (schedule); a failure there opens or updates
+#     an issue (extended-checks-report.yml),
+#   - on demand (workflow_dispatch; pick the branch or tag in "Use workflow from"),
+#   - before every tag: release-tag.sh requires a successful run on the exact
+#     release commit, and ci.yml runs the fuzz and client interop jobs for tags,
+#     release/* branches and manual runs,
+#   - on pull requests that change this workflow or its scripts, to validate it.
+#
+# What moved here:
+#   1. HTTP/2 MITM fuzz (nine cargo-fuzz targets, formerly in ci.yml).
+#   2. Capture gates, overhead part only (throughput and memory with capture on);
+#      the decryption part still runs on pull requests (capture-gates.yml).
+#   3. OpenWrt installation tests on every release and architecture
+#      (openwrt.yml, scope full); the 25.12 x86_64 install stays on pull requests.
+#   4. node-runtime client_interop (Xray-core, sing-box, Hysteria and mihomo
+#      clients against our inbounds), formerly a step of "REALITY interop (Linux)".
+# No test, tolerance or timeout changed; the jobs are moved as they were.
+
+on:
+  # Post-merge: every commit that reaches main runs them; pull requests and the merge
+  # queue never wait for them.
+  push:
+    branches:
+      - main
+  schedule:
+    # Daily; offset from the CI cache refresh at 02:47 UTC.
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      skip_openwrt_and_capture:
+        description: "Leave out the OpenWrt and capture overhead jobs (ci.yml sets it: the release workflow runs both in full)"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/workflows/extended-checks.yml
+      - .github/workflows/extended-checks-report.yml
+      - .github/scripts/reality-interop.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extended-checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  h2-mitm-fuzz:
+    name: HTTP/2 MITM fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      # Every target runs to the end, so one crash does not hide another.
+      fail-fast: false
+      matrix:
+        include:
+          # HTTP/2 MITM: TLS ClientHello ALPN, frames after a valid preface, requests.
+          - { target: tls_client_hello_alpn, crate: crates/engine-native, max_len: 4096, dict: "" }
+          - { target: h2_mitm_frames, crate: crates/engine-native, max_len: 4096, dict: "" }
+          - { target: h2_mitm_requests, crate: crates/engine-native, max_len: 4096, dict: "" }
+          # Runtime control JSON through the iOS C entry point; the dictionary
+          # holds the command and field names. Inputs above the 4 KiB request
+          # limit are generated on purpose to reach the size check.
+          - { target: runtime_control, crate: crates/engine-embedded, max_len: 8192, dict: fuzz/dict/runtime_control.dict }
+          # Server side of VLESS, Trojan, VMess and Shadowsocks: the first bytes
+          # a client sends, with and without a valid credential in front.
+          - { target: inbound_handshakes, crate: crates/engine-inbound, max_len: 4096, dict: "" }
+          # Text from outside the app: subscriptions and share links, config
+          # documents, rule lines and rule sets, Loon plugins.
+          - { target: subscription_import, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
+          - { target: config_document, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
+          - { target: rule_text, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
+          - { target: loon_plugin, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Pull requests (the workflow's own path filter) fuzz each target for 30 s; nightly, tag and manual runs for 60 s.
+      FUZZ_SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '30' || '60' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+
+      - name: Setup Rust nightly
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal
+          rustup default nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-fuzz
+
+      # One fuzz target per machine (see the matrix); the time per target, input
+      # sizes, dictionaries and limits are the same as when they ran one after another.
+      - name: Run fuzz target
+        shell: bash
+        working-directory: ${{ matrix.crate }}
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_MAX_LEN: ${{ matrix.max_len }}
+          FUZZ_DICT: ${{ matrix.dict }}
+        run: |
+          set -euo pipefail
+          dict=()
+          if [ -n "${FUZZ_DICT}" ]; then
+            dict=("-dict=${FUZZ_DICT}")
+          fi
+          # The prebuilt cargo-fuzz binary is musl-linked and would default to
+          # the musl target, which ASan cannot instrument.
+          cargo fuzz run --target x86_64-unknown-linux-gnu "${FUZZ_TARGET}" -- \
+            -max_total_time="${FUZZ_SECONDS_PER_TARGET}" \
+            ${dict[@]+"${dict[@]}"} \
+            -max_len="${FUZZ_MAX_LEN}" \
+            -rss_limit_mb=2048 \
+            -timeout=20
+
+      - name: Upload fuzz crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: h2-mitm-fuzz-artifacts-${{ matrix.target }}-${{ github.sha }}
+          path: ${{ matrix.crate }}/fuzz/artifacts
+          if-no-files-found: ignore
+
+  client-interop:
+    name: Client interop (third-party clients)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      XRAY_VERSION: latest
+      SINGBOX_VERSION: latest
+      HYSTERIA_VERSION: latest
+      MIHOMO_VERSION: latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+
+      - name: Build interop test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p node-runtime --test client_interop --no-run
+
+      # Builds the iwand-server test server (go.mod declares go 1.22); the download
+      # step of the interop script builds it together with the client binaries.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Download Xray-core, sing-box, Hysteria, mihomo, snell-server and mita; build iwand-server
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/reality-interop.sh download
+
+      - name: Start REALITY servers and targets
+        shell: bash
+        run: bash .github/scripts/reality-interop.sh start
+
+      - name: Run client interop tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -a
+          source "${RUNNER_TEMP}/reality-interop/env"
+          set +a
+          cargo test --locked -p node-runtime --test client_interop -- --ignored --test-threads=1 --nocapture
+
+      - name: Server logs
+        if: ${{ always() }}
+        shell: bash
+        run: bash .github/scripts/reality-interop.sh logs
+
+  # Throughput and peak memory of the packet tunnel with capture on against off.
+  # The decryption part is a pull request check (capture-gates.yml).
+  capture-overhead:
+    name: Capture gates (overhead)
+    if: ${{ !inputs.skip_openwrt_and_capture && github.event_name != 'pull_request' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/capture-gates.yml
+    with:
+      only: overhead
+
+  # Installation tests on every OpenWrt release and architecture; pull requests only
+  # install on 25.12 (x86_64).
+  openwrt-full:
+    name: OpenWrt installation tests (full)
+    if: ${{ !inputs.skip_openwrt_and_capture && github.event_name != 'pull_request' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/openwrt.yml
+    with:
+      scope: full
+
+  extended-summary:
+    name: Extended checks summary
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: ${{ always() }}
+    needs:
+      - h2-mitm-fuzz
+      - client-interop
+      - capture-overhead
+      - openwrt-full
+    steps:
+      - name: Check required jobs
+        shell: bash
+        env:
+          INCLUDE_SHARED: ${{ !inputs.skip_openwrt_and_capture && github.event_name != 'pull_request' }}
+          RESULT_FUZZ: ${{ needs.h2-mitm-fuzz.result }}
+          RESULT_INTEROP: ${{ needs.client-interop.result }}
+          RESULT_CAPTURE: ${{ needs.capture-overhead.result }}
+          RESULT_OPENWRT: ${{ needs.openwrt-full.result }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          failures=()
+          check() {
+            local name="$1" result="$2" required="$3"
+            echo "| ${name} | ${required} | ${result} |" >> "${GITHUB_STEP_SUMMARY}"
+            if [[ "${required}" == true && "${result}" != success ]]; then
+              failures+=("${name} (${result})")
+            elif [[ "${required}" != true && "${result}" != skipped && "${result}" != success ]]; then
+              failures+=("${name} (${result})")
+            fi
+          }
+          {
+            echo "### Extended checks"
+            echo
+            echo "| Commit | Run |"
+            echo "| --- | --- |"
+            echo "| ${GITHUB_SHA} | ${WORKFLOW_URL} |"
+            echo
+            echo "| Job | Required | Result |"
+            echo "| --- | --- | --- |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          check "HTTP/2 MITM fuzz" "${RESULT_FUZZ}" true
+          check "Client interop" "${RESULT_INTEROP}" true
+          check "Capture gates (overhead)" "${RESULT_CAPTURE}" "${INCLUDE_SHARED}"
+          check "OpenWrt installation tests (full)" "${RESULT_OPENWRT}" "${INCLUDE_SHARED}"
+          if [[ "${#failures[@]}" -gt 0 ]]; then
+            printf '::error::Extended checks failed: %s\n' "$(IFS=', '; echo "${failures[*]}")"
+            exit 1
+          fi
+          echo "Extended checks passed for ${GITHUB_SHA}."

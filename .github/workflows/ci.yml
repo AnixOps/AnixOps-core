@@ -1466,7 +1466,6 @@ jobs:
           cargo test --locked -p outbound-snell --test snell_interop --no-run
           cargo test --locked -p outbound-mieru --test mieru_interop --no-run
           cargo test --locked -p outbound-iwan --test iwan_interop --no-run
-          cargo test --locked -p node-runtime --test client_interop --no-run
 
       # Builds the iwand-server test server (go.mod declares go 1.22).
       - name: Setup Go
@@ -1502,7 +1501,7 @@ jobs:
           cargo test --locked -p outbound-snell --test snell_interop -- --ignored --test-threads=1 --nocapture
           cargo test --locked -p outbound-mieru --test mieru_interop -- --ignored --test-threads=1 --nocapture
           cargo test --locked -p outbound-iwan --test iwan_interop -- --ignored --test-threads=1 --nocapture
-          cargo test --locked -p node-runtime --test client_interop -- --ignored --test-threads=1 --nocapture
+          # node-runtime client_interop (third-party clients against our inbounds) runs in extended-checks.yml.
 
       # The iwand client (docs/protocols/iwan.md §10.2) logs in to anixcore's
       # iWAN inbound from a network namespace over a TUN device.
@@ -1521,102 +1520,6 @@ jobs:
         run: |
           bash .github/scripts/reality-interop.sh logs
           sudo env "RUNNER_TEMP=${RUNNER_TEMP}" bash .github/scripts/iwan-tun-interop.sh logs
-
-  rust-h2-mitm-fuzz:
-    name: HTTP/2 MITM fuzz (${{ matrix.target }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    needs:
-      - changes
-      - policy-fast
-      - detect-projects
-    if: >-
-      ${{
-        needs.detect-projects.outputs.rust == 'true' &&
-        (
-          needs.changes.outputs.full_matrix == 'true' ||
-          needs.changes.outputs.rust == 'true' ||
-          needs.changes.outputs.windows == 'true' ||
-          needs.changes.outputs.linux == 'true' ||
-          needs.changes.outputs.apple == 'true' ||
-          needs.changes.outputs.ios == 'true'
-        )
-      }}
-    strategy:
-      # Every target runs to the end, so one crash does not hide another.
-      fail-fast: false
-      matrix:
-        include:
-          # HTTP/2 MITM: TLS ClientHello ALPN, frames after a valid preface, requests.
-          - { target: tls_client_hello_alpn, crate: crates/engine-native, max_len: 4096, dict: "" }
-          - { target: h2_mitm_frames, crate: crates/engine-native, max_len: 4096, dict: "" }
-          - { target: h2_mitm_requests, crate: crates/engine-native, max_len: 4096, dict: "" }
-          # Runtime control JSON through the iOS C entry point; the dictionary
-          # holds the command and field names. Inputs above the 4 KiB request
-          # limit are generated on purpose to reach the size check.
-          - { target: runtime_control, crate: crates/engine-embedded, max_len: 8192, dict: fuzz/dict/runtime_control.dict }
-          # Server side of VLESS, Trojan, VMess and Shadowsocks: the first bytes
-          # a client sends, with and without a valid credential in front.
-          - { target: inbound_handshakes, crate: crates/engine-inbound, max_len: 4096, dict: "" }
-          # Text from outside the app: subscriptions and share links, config
-          # documents, rule lines and rule sets, Loon plugins.
-          - { target: subscription_import, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
-          - { target: config_document, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
-          - { target: rule_text, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
-          - { target: loon_plugin, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
-    env:
-      CARGO_INCREMENTAL: "0"
-      # Pull requests fuzz each target for 30 s; main, tags and manual runs for 60 s.
-      FUZZ_SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '30' || '60' }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-
-      - name: Setup Rust nightly
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install nightly --profile minimal
-          rustup default nightly
-
-      - name: Install cargo-fuzz
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-fuzz
-
-      # One fuzz target per machine (see the matrix); the time per target, input
-      # sizes, dictionaries and limits are the same as when they ran one after another.
-      - name: Run fuzz target
-        shell: bash
-        working-directory: ${{ matrix.crate }}
-        env:
-          FUZZ_TARGET: ${{ matrix.target }}
-          FUZZ_MAX_LEN: ${{ matrix.max_len }}
-          FUZZ_DICT: ${{ matrix.dict }}
-        run: |
-          set -euo pipefail
-          dict=()
-          if [ -n "${FUZZ_DICT}" ]; then
-            dict=("-dict=${FUZZ_DICT}")
-          fi
-          # The prebuilt cargo-fuzz binary is musl-linked and would default to
-          # the musl target, which ASan cannot instrument.
-          cargo fuzz run --target x86_64-unknown-linux-gnu "${FUZZ_TARGET}" -- \
-            -max_total_time="${FUZZ_SECONDS_PER_TARGET}" \
-            ${dict[@]+"${dict[@]}"} \
-            -max_len="${FUZZ_MAX_LEN}" \
-            -rss_limit_mb=2048 \
-            -timeout=20
-
-      - name: Upload fuzz crash artifacts
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: h2-mitm-fuzz-artifacts-${{ matrix.target }}-${{ github.sha }}
-          path: ${{ matrix.crate }}/fuzz/artifacts
-          if-no-files-found: ignore
 
   ios-runtime-static-libs:
     name: iOS runtime static libraries
@@ -1691,6 +1594,30 @@ jobs:
             grep -Fxq '_networkcore_import_mesh_device_codec' "${symbols}"
           done
 
+  # HTTP/2 MITM fuzz and the third-party client interop (node-runtime client_interop)
+  # live in extended-checks.yml, which runs nightly and before every tag
+  # (docs/ci-cd-policy.md「分层 CI」). Pull requests and the merge queue do not wait
+  # for them; tags, release/* branches and manual runs run them here, in full.
+  extended-checks:
+    name: Extended checks
+    needs:
+      - policy-fast
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event_name == 'push' &&
+          (startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/release/'))
+        )
+      }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/extended-checks.yml
+    with:
+      # The OpenWrt and capture-gates workflows have their own triggers and the release
+      # workflow calls them in full, so this call only adds the fuzz and client interop.
+      skip_openwrt_and_capture: true
+
   ci-summary:
     name: CI summary
     runs-on: ubuntu-latest
@@ -1707,13 +1634,13 @@ jobs:
       - rust-lint
       - rust-security-audit
       - reality-interop
-      - rust-h2-mitm-fuzz
       - protocol-features
       - mesh-node-static
       - mesh-node-desktop
       - mesh-bridge-netns
       - script-runtime-jsc
       - ios-runtime-static-libs
+      - extended-checks
     steps:
       - name: Check required jobs
         shell: bash
@@ -1748,7 +1675,6 @@ jobs:
           RESULT_RUST_BUILD_TEST: ${{ needs.rust-build-test.result }}
           RESULT_RUST_LINT: ${{ needs.rust-lint.result }}
           RESULT_RUST_AUDIT: ${{ needs.rust-security-audit.result }}
-          RESULT_RUST_H2_FUZZ: ${{ needs.rust-h2-mitm-fuzz.result }}
           RESULT_REALITY_INTEROP: ${{ needs.reality-interop.result }}
           RESULT_PROTOCOL_FEATURES: ${{ needs.protocol-features.result }}
           RESULT_MESH_NODE_STATIC: ${{ needs.mesh-node-static.result }}
@@ -1756,6 +1682,7 @@ jobs:
           RESULT_MESH_BRIDGE_NETNS: ${{ needs.mesh-bridge-netns.result }}
           RESULT_SCRIPT_RUNTIME_JSC: ${{ needs.script-runtime-jsc.result }}
           RESULT_IOS_RUNTIME_LIBS: ${{ needs.ios-runtime-static-libs.result }}
+          RESULT_EXTENDED_CHECKS: ${{ needs.extended-checks.result }}
           WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -1766,6 +1693,7 @@ jobs:
           audit_required=false
           ios_runtime_required=false
           reality_interop_required=false
+          extended_required=false
 
           if [[ "${CHANGE_FULL_MATRIX}" == true || "${CHANGE_GO}" == true || "${CHANGE_RUST}" == true ||
                 "${CHANGE_WINDOWS}" == true || "${CHANGE_LINUX}" == true ||
@@ -1783,6 +1711,12 @@ jobs:
           fi
           if [[ "${CHANGE_FULL_MATRIX}" == true || "${CHANGE_RUST}" == true ]]; then
             reality_interop_required=true
+          fi
+          # Fuzz and client interop run in extended-checks.yml; this workflow runs them only
+          # for manual runs, tags and release/* branches (every other event: nightly + tag gate).
+          if [[ "${EVENT_NAME}" == workflow_dispatch ||
+                ("${EVENT_NAME}" == push && ("${GITHUB_REF}" == refs/tags/* || "${GITHUB_REF}" == refs/heads/release/*)) ]]; then
+            extended_required=true
           fi
           if [[ "${DETECTED_RUST}" == true && ("${CHANGE_FULL_MATRIX}" == true || "${CHANGE_IOS}" == true ||
                 "${CHANGE_APPLE}" == true) ]]; then
@@ -1873,7 +1807,6 @@ jobs:
           record_job "Rust build and test" "${RESULT_RUST_BUILD_TEST}" "${rust_required}"
           record_job "Rust format and lint" "${RESULT_RUST_LINT}" "${rust_required}"
           record_job "Rust dependency security audit" "${RESULT_RUST_AUDIT}" "${audit_required}"
-          record_job "HTTP/2 MITM fuzz" "${RESULT_RUST_H2_FUZZ}" "${rust_required}"
           record_job "REALITY interop (Linux)" "${RESULT_REALITY_INTEROP}" "${reality_interop_required}"
           record_job "Protocol feature matrix" "${RESULT_PROTOCOL_FEATURES}" "${rust_required}"
           record_job "Mesh node static build" "${RESULT_MESH_NODE_STATIC}" "${rust_required}"
@@ -1881,6 +1814,7 @@ jobs:
           record_job "Mesh external bridge (nftables)" "${RESULT_MESH_BRIDGE_NETNS}" "${rust_required}"
           record_job "JavaScriptCore script conformance" "${RESULT_SCRIPT_RUNTIME_JSC}" "${jsc_required}"
           record_job "iOS runtime static libraries" "${RESULT_IOS_RUNTIME_LIBS}" "${ios_runtime_job_required}"
+          record_job "Extended checks (fuzz, client interop)" "${RESULT_EXTENDED_CHECKS}" "${extended_required}"
 
           join_list() {
             local joined
@@ -1945,13 +1879,13 @@ jobs:
             echo "| Rust format and lint | ${rust_required} | ${RESULT_RUST_LINT} |"
             echo "| Rust dependency security audit | ${audit_required} | ${RESULT_RUST_AUDIT} |"
             echo "| REALITY interop (Linux) | ${reality_interop_required} | ${RESULT_REALITY_INTEROP} |"
-            echo "| HTTP/2 MITM fuzz | ${rust_required} | ${RESULT_RUST_H2_FUZZ} |"
             echo "| Protocol feature matrix | ${rust_required} | ${RESULT_PROTOCOL_FEATURES} |"
             echo "| Mesh node static build | ${rust_required} | ${RESULT_MESH_NODE_STATIC} |"
             echo "| Mesh node desktop build | ${rust_required} | ${RESULT_MESH_NODE_DESKTOP} |"
             echo "| Mesh external bridge (nftables) | ${rust_required} | ${RESULT_MESH_BRIDGE_NETNS} |"
             echo "| JavaScriptCore script conformance | ${jsc_required} | ${RESULT_SCRIPT_RUNTIME_JSC} |"
             echo "| iOS runtime static libraries | ${ios_runtime_job_required} | ${RESULT_IOS_RUNTIME_LIBS} |"
+            echo "| Extended checks (fuzz, client interop) | ${extended_required} | ${RESULT_EXTENDED_CHECKS} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "commit-sha=${{ github.sha }}"

@@ -773,6 +773,9 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/openwrt.yml
+    with:
+      # A release installs on every OpenWrt release and architecture.
+      scope: full
 
   # OpenWrt packages of the Linux builds above (docs/deploy/openwrt.md),
   # same script as the OpenWrt workflow. Uploaded as a mesh-node-* artifact
@@ -997,6 +1000,9 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/capture-gates.yml
+    with:
+      # A release runs every gate, decryption and overhead.
+      only: all
 
   publish-eligibility-gate:
     name: Linux publish eligibility gate

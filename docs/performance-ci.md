@@ -9,12 +9,12 @@
 | F3 UDP 会话 | 10 万个 UDP 流同时打开，进程 RSS ≤ 300 MiB | `tunnel_bench udp-sessions` | `perf.yml` / Tunnel scale | 同上 |
 | F7 长稳 | 预热后 RSS 斜率 ≤ 1 MiB/h，连接失败率 ≤ 0.1%，结束无残留流与 fd | `tunnel_bench soak` | `soak.yml` | 每周六 5.5 h（托管 runner）；24 h 手动选自托管 runner；改动 soak 本身的 PR 跑 30 min 冒烟（斜率门槛放宽到 20 MiB/h） |
 | F9 桌面本地代理长稳 | Linux、macOS、Windows 各跑一次：本地代理（SOCKS5/HTTP，出站 Shadowsocks 2022）持续承受短连接、保持连接轮换与 4 MiB 突发；预热后 RSS 斜率 ≤ 1 MiB/h、描述符/句柄斜率 ≤ 10/h，连接失败率 ≤ 0.1%，负载停止 10 s 后无活动连接、描述符/句柄不超过负载前 + 8 | `crates/engine-embedded/examples/proxy_soak.rs` + `.github/scripts/proxy_soak.py` | `soak.yml` / Proxy soak | 每周六每个平台 2 h（托管 runner）；手动按 `hours`；改动 proxy soak 本身的 PR 跑 20 min 冒烟（斜率门槛放宽到 20 MiB/h、200/h） |
-| I3 HTTPS 解密成功率 | `testdata/capture-sites.txt` 的 60 个真实站点，直连可达的站点里，经隧道解密后状态码类别一致且交换进了抓包（HAR）的 ≥ 95% | `capture_bench` + `.github/scripts/capture-gates.py` | `capture-gates.yml` | 改动 engine-embedded / mitm-policy / netstack 等的 PR、main、手动；`release.yml` 发布前必跑 |
+| I3 HTTPS 解密成功率 | `testdata/capture-sites.txt` 的 60 个真实站点，直连可达的站点里，经隧道解密后状态码类别一致且交换进了抓包（HAR）的 ≥ 95% | `capture_bench` + `.github/scripts/capture-gates.py` | `capture-gates.yml` | I3 解密：改动 engine-embedded / mitm-policy / netstack 等的 PR、main、手动；I4 吞吐与内存：合并后层（`extended-checks.yml`，main 每次 push 与每日）；`release.yml` 发布前两者都跑 |
 | I4 抓包吞吐 | 同一隧道进程里抓包开 / 关相邻成对下载 256 MiB 共 10 对（raw TCP、明文 HTTP、HTTPS 解密），每对吞吐比的中位数下降 ≤ 15% | 同上 | 同上 | 同上 |
 | I4 抓包内存 | 抓包关 / 开各 3 个新进程，600 条短连接（16 并发，默认 2 MiB 预算），峰值 RSS（VmHWM）中位数增加 ≤ 10 MiB | 同上 | 同上 | 同上 |
 | F8 短连接风暴 | 抓包关，600 条短连接（raw / HTTP / HTTPS 解密各 200，16 并发）峰值 RSS（3 个进程中位数）≤ 32 MiB；每阶段结束 2 s 后没有仍打开的转发 | 同上 | `capture-gates.yml` | 同 I3/I4 |
-| C4 IPC 模糊测试 | `networkcore_ios_runtime_control` 不 panic、回答必为 JSON 对象、错误码在文档集合内 | `crates/engine-embedded/fuzz` 的 `runtime_control` | `ci.yml` / HTTP/2 MITM fuzz | 每个 Rust PR（30 s）、main（60 s） |
-| C5 入站握手模糊测试 | VLESS、Trojan、VMess、Shadowsocks AEAD / 2022 服务端读取客户端首包不 panic、不越界、不超 2 GiB RSS；VLESS、Trojan 一半输入带有效凭据，覆盖认证后的命令、地址与附加字段解析 | `crates/engine-inbound/fuzz` 的 `inbound_handshakes` | `ci.yml` / HTTP/2 MITM fuzz | 每个 Rust PR（30 s）、main（60 s） |
+| C4 IPC 模糊测试 | `networkcore_ios_runtime_control` 不 panic、回答必为 JSON 对象、错误码在文档集合内 | `crates/engine-embedded/fuzz` 的 `runtime_control` | `extended-checks.yml` / HTTP/2 MITM fuzz | 合并后层：main 每次 push 与每日（60 s）；tag、release/* 与手动运行的 `ci.yml` 也跑 |
+| C5 入站握手模糊测试 | VLESS、Trojan、VMess、Shadowsocks AEAD / 2022 服务端读取客户端首包不 panic、不越界、不超 2 GiB RSS；VLESS、Trojan 一半输入带有效凭据，覆盖认证后的命令、地址与附加字段解析 | `crates/engine-inbound/fuzz` 的 `inbound_handshakes` | `extended-checks.yml` / HTTP/2 MITM fuzz | 合并后层：main 每次 push 与每日（60 s）；tag、release/* 与手动运行的 `ci.yml` 也跑 |
 | C6 导入文本模糊测试 | 订阅与分享链接（含随附分流）、TOML 配置文档、规则行与规则集、Loon 插件的解析不 panic、不超 2 GiB RSS | `crates/node-import/fuzz` 的 `subscription_import`、`config_document`、`rule_text`、`loon_plugin`（字典 `fuzz/dict/import_text.dict`） | 同上 | 同上 |
 
 R2 的门槛是绝对值，而托管 runner 的 CPU 快慢相差约 1.5 倍：PR 上 head 超出门槛时，会在同一台 runner 上再测 base；head 不比 base 慢 15% 以上就只告警（runner 偏慢，不是回归），否则失败。

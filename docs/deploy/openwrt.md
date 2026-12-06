@@ -245,6 +245,8 @@ OpenWrt 默认防火墙（fw4）拒绝转发和 WAN 入站；不在任何区域�
 
 [`.github/workflows/openwrt.yml`](../../.github/workflows/openwrt.yml) 在 `apps/mesh-node/**`、组网模块、`Cargo.lock` 或打包脚本变化时运行，各项检查是并行的独立任务：
 
+安装测试的范围由 `scope` 决定：PR 与 push 只在 OpenWrt 25.12（x86_64，apk）上安装；`full` 覆盖全部发行版与架构，由 `extended-checks.yml`（main 每次 push、每日、手动）和 `release.yml` 运行，见 [CI/CD Policy](../ci-cd-policy.md#分层-ci2026-12-06-决定)。
+
 | 任务 | 内容 |
 |---|---|
 | 软件包文件与网页插件 | 脚本 `sh -n` 与 shellcheck；JSON 有效；页面按网页界面的方式（函数体）解析；页面渲染测试（外部值只以文本节点插入）；权限文件与 rpcd 后端方法一一对应（读写分开）；翻译完整；目录文件的散列与 luci-base 的 C 实现逐条一致 |
