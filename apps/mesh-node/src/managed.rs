@@ -601,8 +601,8 @@ impl Bridging {
     fn settle(&self, change: impl FnOnce(&mut Held)) {
         let mut state = lock(&self.routing.state);
         let mut held = lock(&self.held);
-        change(&mut *held);
-        self.release_unused(&mut *held);
+        change(&mut held);
+        self.release_unused(&mut held);
         if held.lock.is_none() && matches!(state.outcome, Some(Ok(()))) {
             state.outcome = None;
         }
@@ -611,8 +611,8 @@ impl Bridging {
     #[cfg(not(target_os = "linux"))]
     fn settle(&self, change: impl FnOnce(&mut Held)) {
         let mut held = lock(&self.held);
-        change(&mut *held);
-        self.release_unused(&mut *held);
+        change(&mut held);
+        self.release_unused(&mut held);
     }
 
     /// With no bridge and no router left, removes what the mark names and
