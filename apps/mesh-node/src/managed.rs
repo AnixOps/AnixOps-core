@@ -2886,11 +2886,15 @@ fn fill_running(
             reason: path.reason.map(Reason::as_str),
         })
         .collect();
-    // One reason, the more pressing first: no configured peer reached,
-    // then a refused member (docs/architecture/mesh-status.md).
+    // One reason, the more pressing first: a refusal (handshake that did
+    // not complete, or unencrypted traffic) while no peer is up, then no
+    // configured peer reached, then a refused member. Unencrypted traffic
+    // with a neighbour is an alert below (docs/architecture/mesh-status.md).
     let unreachable =
         !settings.peers.is_empty() && snapshot.neighbours.is_empty() && up >= UNREACHABLE_AFTER;
-    status.failure = if unreachable {
+    status.failure = if let Some(info) = snapshot.join_refusal() {
+        Some(NetworkFailure::refused(info))
+    } else if unreachable {
         Some(NetworkFailure {
             code: FailureCode::UnreachablePeers,
             detail: settings.peers.len().to_string(),
@@ -3000,6 +3004,20 @@ fn fill_running(
                 "{} advertised prefixes are not sent: route information has no room left for them",
                 snapshot.left_out_subnets
             ),
+        });
+    }
+    // Unencrypted traffic dropped while a neighbour is up: the network
+    // works, so it is an alert and not `network.failure`
+    // (docs/architecture/mesh-status.md).
+    if let Some(info) = snapshot.unencrypted_refusal() {
+        status.alerts.push(Alert {
+            code: AlertCode::UnencryptedRefused,
+            address: None,
+            peer: String::new(),
+            detail: info
+                .remote
+                .map(|address| address.to_string())
+                .unwrap_or_default(),
         });
     }
     for peer in &snapshot.refused_key_changes {
@@ -5781,6 +5799,109 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(failure(UNREACHABLE_AFTER, &quiet), None);
+    }
+
+    #[test]
+    fn a_refused_handshake_comes_before_no_peer_reached() {
+        use outbound_mesh::link::Refusal;
+        use outbound_mesh::node::RefusalInfo;
+        let base = settings();
+        let refusal = |kind, remote: Option<&str>| {
+            Some(RefusalInfo {
+                kind,
+                remote: remote.map(|text| text.parse().unwrap()),
+            })
+        };
+        let failure = |up, snapshot: &Snapshot| {
+            let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+            fill_running(&mut status, &base, snapshot, up, &[]);
+            status.failure
+        };
+        let refused = Snapshot {
+            refusal: refusal(Refusal::SecurityMismatch, Some("192.0.2.5:40000")),
+            not_native: Some(44),
+            ..Snapshot::default()
+        };
+        // At once, not only after `unreachable_peers` would apply, and
+        // ahead of both it and `peer_not_native`.
+        for up in [Duration::from_secs(1), UNREACHABLE_AFTER] {
+            let failure = failure(up, &refused).expect("a failure");
+            assert_eq!(failure.code, FailureCode::SecurityMismatch);
+            assert_eq!(failure.detail, "192.0.2.5:40000");
+        }
+        for (kind, code) in [
+            (Refusal::SecretMismatch, FailureCode::SecretMismatch),
+            (Refusal::HandshakeRefused, FailureCode::HandshakeRefused),
+        ] {
+            let snapshot = Snapshot {
+                refusal: refusal(kind, None),
+                ..Snapshot::default()
+            };
+            let failure = failure(Duration::ZERO, &snapshot).expect("a failure");
+            assert_eq!(failure.code, code);
+            assert_eq!(failure.detail, "");
+        }
+        // A network with a neighbour works: the refusal is only a warning.
+        let connected = Snapshot {
+            neighbours: vec![3],
+            ..refused.clone()
+        };
+        assert_eq!(
+            failure(UNREACHABLE_AFTER, &connected).map(|failure| failure.code),
+            Some(FailureCode::PeerNotNative)
+        );
+        // Unencrypted traffic with a neighbour is not a failure: the
+        // network works, so it is an alert.
+        let unencrypted = Snapshot {
+            neighbours: vec![3],
+            refusal: refusal(Refusal::UnencryptedRefused, Some("192.0.2.6:1")),
+            ..Snapshot::default()
+        };
+        let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+        fill_running(&mut status, &base, &unencrypted, UNREACHABLE_AFTER, &[]);
+        assert_eq!(status.failure, None);
+        let alerts: Vec<_> = status
+            .alerts
+            .iter()
+            .filter(|alert| alert.code == AlertCode::UnencryptedRefused)
+            .collect();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].detail, "192.0.2.6:1");
+        assert_eq!(alerts[0].address, None);
+        assert_eq!(alerts[0].peer, "");
+        // The other failures are untouched by it.
+        let both = Snapshot {
+            not_native: Some(44),
+            ..unencrypted.clone()
+        };
+        assert_eq!(
+            failure(UNREACHABLE_AFTER, &both).map(|failure| failure.code),
+            Some(FailureCode::PeerNotNative)
+        );
+        // Without a neighbour it is the failure, as the other refusals are,
+        // and not an alert.
+        let alone = Snapshot {
+            neighbours: Vec::new(),
+            ..unencrypted.clone()
+        };
+        let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+        fill_running(&mut status, &base, &alone, Duration::ZERO, &[]);
+        let failure = status.failure.expect("a failure");
+        assert_eq!(failure.code, FailureCode::UnencryptedRefused);
+        assert_eq!(failure.detail, "192.0.2.6:1");
+        assert!(status
+            .alerts
+            .iter()
+            .all(|alert| alert.code != AlertCode::UnencryptedRefused));
+        // No record (expired): neither.
+        let expired = Snapshot {
+            refusal: None,
+            ..unencrypted
+        };
+        let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+        fill_running(&mut status, &base, &expired, UNREACHABLE_AFTER, &[]);
+        assert_eq!(status.failure, None);
+        assert!(status.alerts.is_empty());
     }
 
     #[test]
