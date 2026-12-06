@@ -12,10 +12,16 @@
 
 ## 0.4 路径与宿主组独立审计
 
-路线 #438 的 R8、R21、R25 在默认启用前仍须通过独立审计。
-#435 L-1 的启动前热更新回归须合入并通过 GitHub Actions 的 `CI summary`，
-覆盖路径状态与宿主组网段通告。`mesh_paths` 与 `mesh_host_groups` 的默认启用须同时满足这两项条件。
-需求编号的内核证据索引见 [组网需求表](mesh-requirements.md)。
+路线 #438 的 R8、R21、R25 以及外部桥接默认值（`mesh_external_bridge`）在打内核 0.4.0 正式版 tag 之前须通过独立审计，**这是阻断条件**：审计未通过不得打 tag、不得发布。
+2026-12-04 维护者决定内核 0.4.0 正式版五项开关（`mesh_regions`、`mesh_host_groups`、`mesh_backbone`、`mesh_external_bridge`、`mesh_paths`）一律默认开启；这只决定默认值，不取代审计。运维可在配置中把某项写为 `false`，但这是运维的选择，不能当作审计不通过的补救，也不能代替审计签字。
+
+打 tag 前必须完成：
+
+- R8（#452 路径整改）、R21 与 R25（#454 宿主组整改）的独立审计，并汇总 #454 复审 6 项低危的处置。审计记录放在 `/mnt/project-files/mesh/audits/`（R8 已有审计 `2026-12-05-r8-paths-release-0.4.md`，结论有条件通过，M-1 首跳策略由 #561 修复；#454 复审 6 项低危的处置汇总仍缺）。
+- 外部桥接默认值的独立审计与启用前条件（证据与决策边界见 [mesh-bridge-default-audit-evidence.md](architecture/mesh-bridge-default-audit-evidence.md)）：同宿主并发与共存（`managed_switches.py`、E15）、nftables 探测、升级回退演练（`anixcore-upgrade-rollback.py`），以及在同一候选提交上运行完整 `Mesh end-to-end`（含 P04、P07、E13、P09 的 RC 十轮）。
+- 同一候选提交的完整 CI（`CI summary` 为 success）。
+
+已满足的条件：#435 L-1 的启动前热更新回归已由 #442（`5bdd067f`）合入，`crates/outbound-mesh/src/driver.rs` 的单测 `routing_changes_sent_before_the_driver_runs_are_applied` 覆盖路径与宿主组网段通告，在 `release/0.4` 上存在；该项不再是未决门槛。
 
 ## v0.2.0 Release Acceptance Gate
 
@@ -511,27 +517,27 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 
 - 主机上另有防火墙在 forward 方向默认丢弃时（例如某些容器运行时把 forward 默认策略设为丢弃，或主机防火墙未放行转发），需要管理员在该防火墙中放行「组网网卡 → 外部网卡」及其回程，否则桥接流量被它丢弃。内核不替其他防火墙改配置。
 - 内核只在需要时打开 IPv4 转发，并在最后一个桥接拆除后恢复原值；IPv6 转发从不修改（打开后 Linux 会在默认设置的网卡上忽略路由通告）。桥接带 IPv6 外部地址时，状态中出现告警 `external_bridge_ipv6_forwarding_off`，需要管理员确认主机 IPv6 地址来自静态配置或已设置 `accept_ra = 2` 后，手工打开 `net.ipv6.conf.all.forwarding`。
-- 外部网络桥接默认关闭（内核 0.3 未审计），运维需在 `anixcore` 配置中写 `"mesh_external_bridge": true` 才开启；面板只有在节点声明 `mesh_external_bridge` 后才能下发 `external_bridge`。
-- 把 `mesh_external_bridge` 从开改回关后，内核在下次启动时按标记清除桥接表，但不再声明能力，Agent 观察不到这次清理，该网络在 Agent 一侧会一直带着 `external_bridge_downgrade_residue`，面板也不释放地址保留（#395 审计 M1）。确认 `nft list tables` 中已没有 `anixops_bridge_` 开头的 `inet` 表后，由运维删除 Agent 状态目录中 `/var/lib/anixops-agent/mesh/bridged.json` 里对应的记录（只有这一个网络时可删除整个文件）。另外，旧版内核的配置拒绝未知字段，遇到 `mesh_external_bridge` 会拒绝整份配置；写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段（#395 审计 I2）。
+- 外部网络桥接（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）：省略 `mesh_external_bridge` 时，Linux 上的 `anixcore` 启动只探测 nftables（不取主机锁）并检查主机目录，成功后声明 `mesh_external_bridge`；主机锁只在经认证的 `PUT /v1/mesh` 装入带 `external_bridge` 的网络时才取，没有桥接时放开，所以同一主机上的 `anixops-mesh run` 子网路由或第二个节点程序不受影响，不必为此写 `false`：子网路由持锁并保留活动标记时，先运行的路由与后启动或升级重启的 `anixcore` 互不影响，`anixcore` 启动只试一次锁，不清理、不等待、不告警，照常声明能力。锁被占时只有带 `external_bridge` 的网络被拒绝并带 `external_bridge_lock_held`，其余网络与节点状态不变。非 root 或主机目录不存在时不声明能力，只有带 `external_bridge` 的网络带 `external_bridge_lock_held`（没有桥接的网络与顶层不带）；没有 `nft` 的主机启动时打印一行说明。需要保持旧行为（不探测、不声明）的运维在 `anixcore` 配置中写 `"mesh_external_bridge": false`。面板只有在节点声明 `mesh_external_bridge` 后才能下发 `external_bridge`。
+- 把 `mesh_external_bridge` 从开改回关后，内核在下次启动时按标记清除桥接表，但不再声明能力，Agent 观察不到这次清理，该网络在 Agent 一侧会一直带着 `external_bridge_downgrade_residue`，面板也不释放地址保留（#395 审计 M1）。确认 `nft list tables` 中已没有 `anixops_bridge_` 开头的 `inet` 表后，由运维删除 Agent 状态目录中 `/var/lib/anixops-agent/mesh/bridged.json` 里对应的记录（只有这一个网络时可删除整个文件）。另外，v0.3.0 起内核的配置已认识 `mesh_external_bridge` 等五个开关字段，回退到 0.3.x 不会因这些字段拒绝配置；回退的风险是 0.3.x 与 0.4.0-rc.1 默认关闭，没有写 `true` 时能力消失，Agent 重写 `anixcore` 配置时要保留已写的开关（#395 审计 I2，#559 审计 M-4）。
 - 节点程序崩溃后，下次启动会清除残留的桥接规则（规范 §15.12 第 9 条；依据主机级标记 `/run/anixops-mesh-host/bridge-active`（没有 `/run` 的主机如 OpenWrt 上为 `/var/run/anixops-mesh-host/bridge-active`，`anixops-mesh host-dir` 打印主机目录；旧标记同理），任何节点程序启动时持锁清理，与开关无关），但不改 IPv4 转发：它无法判断主机原先是否打开。若主机原本不转发，且该节点不再承担桥接，由管理员把 `net.ipv4.ip_forward` 改回 0。内核降级到不声明 `mesh_external_bridge` 的版本前，应先停掉旧内核（退出时清除规则），否则由运维删除名称以 `anixops_bridge_` 开头的 `inet` 表；删表前先用 `nft list table inet <表名>` 记下其中的 `allow`、`routes` 名单，删表后按来源和目的删除经桥接的连接跟踪条目（如对每对网段执行 `conntrack -D -s <来源> -d <目的>`），否则已建立的连接会继续通信直到超时（规范 §15.12，#357 复核 Y3）。
 - 桥接节点需要安装 nftables（`nft` 位于 `/usr/sbin`、`/sbin` 或 `/usr/bin`），内核版本需支持 `inet` 表的源地址转换（Linux 5.2 及以上）。缺少时应用失败，告警 `external_bridge_apply_failed`。
-- 状态中出现 `external_bridge_lock_held`：同一主机上另有节点程序持有 `/run/anixops-mesh-host/host.lock`。内核启动时会等约 2 秒，之后不再重试，告警保留到进程退出。用 `fuser -v /run/anixops-mesh-host/host.lock`（或 `lsof`）找出持锁进程（旧版本的节点程序持有旧锁 `/run/anixops-mesh-host.lock`，0.5.0 移除，同样检查）；`detail` 若是主机目录 `/run/anixops-mesh-host/` 的问题（目录缺失而节点不是 root、是符号链接、组或其他用户可写、属主不符），按 `detail` 修正：目录应为 0700，属主为节点运行的用户；它是多余的实例时停掉它，然后重启本节点程序。同一主机只应有一个承担桥接的节点程序。`detail` 若指出锁文件（`host.lock` 或旧锁 `/run/anixops-mesh-host.lock`）属于其他用户、无法打开：在目录属主不是 root 的主机（OpenWrt）上，新版的 root 进程会把自己建的锁文件交给目录属主，所以这通常是旧版本或手工操作留下的 root 属主文件；以 root 删除该文件后重启节点程序。`detail` 若指出文件有多个硬链接或属主不符，同样检查是谁放入的，删除后重启。
-- 状态中出现 `external_bridge_cleanup_failed`：启动时有活动标记，但清理没有完成，`detail` 为原因（找不到 `nft`、删表失败、删除连接跟踪条目失败，或标记内容无法读取）。按原因修复（安装 nftables 与 conntrack 工具、确认以 root 运行）后重启节点程序，清理成功后告警消除、标记删除。标记内容无法读取时，内核已删除全部 `anixops_bridge_` 表，但不知道哪些连接还要删除：运维按上文删除经桥接的连接跟踪条目（或重启主机），确认后删除 `/run/anixops-mesh-host/bridge-active` 并重启节点程序。告警期间面板不释放该网络的地址保留。
+- 状态中出现 `external_bridge_lock_held`：同一主机上另有节点程序持有 `/run/anixops-mesh-host/host.lock`。启动清理只试一次锁，不等待，也不给出该告警（标记在、锁被活着的进程占着时，标记归持锁者）；装入桥接网络时等约 1 秒（6 次），之后不再自行重试：装入取不到锁时只有该网络带告警，下一次 `PUT /v1/mesh` 再试，取到后告警消除。用 `fuser -v /run/anixops-mesh-host/host.lock`（或 `lsof`）找出持锁进程（旧版本的节点程序持有旧锁 `/run/anixops-mesh-host.lock`，0.5.0 移除，同样检查）；`detail` 若是主机目录 `/run/anixops-mesh-host/` 的问题（目录缺失而节点不是 root、是符号链接、组或其他用户可写、属主不符），按 `detail` 修正：目录应为 0700，属主为节点运行的用户；它是多余的实例时停掉它，然后重启本节点程序。同一主机只应有一个承担桥接的节点程序。同宿主说明：持有主机锁的子网路由（`anixops-mesh run` 在进程退出前一直持有；受管模式的子网通告在路由器运行期间持有，其网络被删除或替换、且没有带桥接的网络时放开）期间同一主机上另一个进程的桥接网络被拒绝（`start_refused`，`external_bridge_lock_held`），这是预期行为，不是故障；要让另一个进程桥接，须先停掉该子网路由，或把桥接放到持锁的进程里。`detail` 若指出锁文件（`host.lock` 或旧锁 `/run/anixops-mesh-host.lock`）属于其他用户、无法打开：在目录属主不是 root 的主机（OpenWrt）上，新版的 root 进程会把自己建的锁文件交给目录属主，所以这通常是旧版本或手工操作留下的 root 属主文件；以 root 删除该文件后重启节点程序。`detail` 若指出文件有多个硬链接或属主不符，同样检查是谁放入的，删除后重启。
+- 状态中出现 `external_bridge_cleanup_failed`：启动时有活动标记（或放开主机锁时），但清理没有完成（放开时失败则本进程保留锁与标记，下次放开或装桥接时重试），`detail` 为原因（找不到 `nft`、删表失败、删除连接跟踪条目失败，或标记内容无法读取）。按原因修复（安装 nftables 与 conntrack 工具、确认以 root 运行）后重启节点程序，清理成功后告警消除、标记删除。标记内容无法读取时，内核已删除全部 `anixops_bridge_` 表，但不知道哪些连接还要删除：运维按上文删除经桥接的连接跟踪条目（或重启主机），确认后删除 `/run/anixops-mesh-host/bridge-active` 并重启节点程序。告警期间面板不释放该网络的地址保留。
   - 标记含 `"lost"`（`detail` 说明桥接表的名单读不出）：内核已删除桥接表，但不知道要删除哪些连接跟踪条目，此后启动清理即使成功也不删除标记，告警持续，桥接保持拒绝，直到运维手工删除标记。步骤：先 `cat /run/anixops-mesh-host/bridge-active` 读出标记（本变更之前版本的节点程序留下的旧标记，0.5.0 移除在旧路径 `/run/anixops-mesh-bridge-active`，其中的 `lost` 在清理时并入新标记，旧标记随后删除；删除时两处都删）；再按外部网络的网段与虚拟子网列出连接跟踪条目，`conntrack -L -s <外部网段 CIDR>` 与 `conntrack -L -d <外部网段 CIDR>`；用 `conntrack -D -s <来源> -d <目的>` 删除（该主机可以接受时也可 `conntrack -F` 清空全部）；然后 `rm /run/anixops-mesh-host/bridge-active`（有旧标记时再 `rm /run/anixops-mesh-bridge-active`） 并重启节点程序。也可以直接重启主机，它同时清空连接跟踪与 `/run` 下的标记与主机目录。
 - 活动标记在 `/run`（挂载命名空间），桥接表在网络命名空间：在容器或独立网络命名空间中运行节点程序时，同一网络命名空间里的所有节点程序必须看到同一个 `/run`，各命名空间之间也不要共享 `/run`，否则一个命名空间的标记会让另一个命名空间的进程去清理（或漏掉清理）（#395 审计 R6）。
 - 开发构建：#347 至 #395 之间（未发布）的节点程序崩溃时不写标记，留下的 `anixops_bridge_` 表不会被新内核自动清除，需按上文手工删除（#395 审计 L4）。正式发布的内核 0.3.0 起都写标记。
 
-## 组网区域间骨干默认关闭（运维）
+## 组网区域间骨干默认开启（运维，内核 0.4.0）
 
-- 区域间骨干（规范 §17.3，内核 0.4）在审计通过前默认关闭。边界节点需由运维在 `anixcore` 配置中写 `"mesh_backbone": true` 才开启；面板只有在节点声明 `mesh_backbone` 后才能下发 `backbone` 节。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 区域间骨干（规范 §17.3，内核 0.4）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_backbone` 时节点声明该能力，但只有收到含 `backbone` 节的 `PUT /v1/mesh` 才成为边界节点；写 `"mesh_backbone": false` 则不声明并拒绝该节。面板只有在节点声明 `mesh_backbone` 后才能下发 `backbone` 节。v0.3.0 起的内核已认识该字段（回退到 0.3.x 不会拒绝配置），但 0.3.x 与 0.4.0-rc.1 省略时默认关闭、不声明该能力；Agent 重写 `anixcore` 配置时也要保留该字段。
 
-## 组网自定义路径默认关闭（运维）
+## 组网自定义路径默认开启（运维，内核 0.4.0）
 
-- 自定义路径（`routing.paths`，规范 §17.2）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_paths": true` 才开启；未开启时节点不声明 `mesh_paths`，带 `routing.paths` 或 `node.waypoint_relay: true` 的 `PUT /v1/mesh` 整份返回 400（`paths_disabled`），运行中的网络不变。独立运行的 `anixops-mesh run` 不受该开关约束。面板与 Agent 只在节点声明 `mesh_paths` 后下发路径。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 自定义路径（`routing.paths`，规范 §17.2）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_paths` 时节点声明该能力，仍只有收到 `routing.paths` 才应用路径；写 `"mesh_paths": false` 时节点不声明 `mesh_paths`，带 `routing.paths` 或 `node.waypoint_relay: true` 的 `PUT /v1/mesh` 整份返回 400（`paths_disabled`），运行中的网络不变。独立运行的 `anixops-mesh run` 不受该开关约束。面板与 Agent 只在节点声明 `mesh_paths` 后下发路径。v0.3.0 起的内核已认识该字段（回退到 0.3.x 不会拒绝配置），但 0.3.x 与 0.4.0-rc.1 省略时默认关闭、不声明该能力；Agent 重写 `anixcore` 配置时也要保留该字段。
 
-## 组网宿主组默认关闭（运维）
+## 组网宿主组默认开启（运维，内核 0.4.0）
 
-- 宿主组（`host_groups`，规范 §15.7，内核 0.4）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_host_groups": true` 才开启；未开启时节点不声明 `mesh_host_groups`，任一网络带非空 `host_groups` 的 `PUT /v1/mesh` 整份返回 400（`host_groups_disabled`），运行中的网络不变，组地址段不通告、不进入 DNS 应答与反向区。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_host_groups` 后下发 `host_groups`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 宿主组（`host_groups`，规范 §15.7，内核 0.4）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_host_groups` 时节点声明该能力；写 `"mesh_host_groups": false` 时节点不声明 `mesh_host_groups`，任一网络带非空 `host_groups` 的 `PUT /v1/mesh` 整份返回 400（`host_groups_disabled`），运行中的网络不变，组地址段不通告、不进入 DNS 应答与反向区。设备模式不声明该能力。面板与 Agent 只在节点声明 `mesh_host_groups` 后下发 `host_groups`。v0.3.0 起的内核已认识该字段（回退到 0.3.x 不会拒绝配置），但 0.3.x 与 0.4.0-rc.1 省略时默认关闭、不声明该能力；Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## 组网宿主组的部署要求（面板与机主）
 
@@ -541,9 +547,9 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 - 本机当前是否在通告某组可从状态读出（机主）：`GET /v1/mesh` 的 `networks[].hostGroups[]` 给出每个组的 `role`、`advertising` 与 `withheld`。部署工具（例如 keepalived 的 track 脚本）可据 `advertising` 切换虚拟机的下一跳，不必只靠观察路由。独立节点状态行仍不含该字段。升级前核对（运维，需求 R21）：每个网络的 `subnets.advertise`、`external_bridge.routes` 与本机担任网关或备用网关的宿主组数合计须不超过 256；原先超限、靠截断运行的配置，升级后独立节点不会启动，受管 `PUT /v1/mesh` 返回 `Invalid`（400，`subnets_over_limit`）。
 - macOS 网关对宿主组只转发、不做地址转换，Windows 节点不能担任宿主组网关（机主与面板，需求 R21，审计 L-6）：macOS 的 pf `nat` 规则只针对普通通告子网，组地址段只开转发，所以组内虚拟机或主机必须把区域虚拟子网的路由指回该网关（通常就是它们的默认网关），否则回程到不了。Windows 的 WinNAT 按内部前缀转换、不能排除目的地，Windows 节点无法在不转换地址的前提下承载组地址段，因此让出全部组地址段（告警 `advertise_withdrawn`：Windows cannot carry host group ranges without address translation; this node does not advertise them, so the group needs a gateway on another platform），该组须有另一平台的网关承载；普通通告子网的 WinNAT 行为不变。macOS 与 Windows 的主机侧告警随 `host_groups` 的变化更新，已从组中删除的地址段不再列出。面板后续：不要选 Windows 节点作为宿主组的网关或备用网关；Windows 网关会在状态 `hostGroups[].withheld = true` 中显示该组地址段，并带告警 `advertise_withdrawn`，面板可据此提示。
 
-## 组网区域测量默认关闭（运维）
+## 组网区域测量默认开启（运维，内核 0.4.0）
 
-- 区域归属与迁区测量（实现附录 D.9，内核 0.4）在审计通过前默认关闭。节点需由运维在 `anixcore` 配置中写 `"mesh_regions": true` 才开启；未开启时节点不声明 `mesh_region_probe` 与 `mesh_region_request_state`，带顶层 `region` 或任一网络带 `region_request`（均含 `null`）的 `PUT /v1/mesh` 整份返回 400（`regions_disabled`），运行中的网络不变，不启动区域测量与边界探测应答器，`region_probe` 恒为 `null`。无 Agent 设备模式在 `enroll --regions` 之后声明 `mesh_region_probe` 与 `mesh_region_request_state`（设备自行启用，不读 `anixcore` 配置）。面板与 Agent 只在节点声明 `mesh_region_probe` 后下发 `region`。旧版内核的配置拒绝未知字段，写入该字段前先确认内核版本，Agent 重写 `anixcore` 配置时也要保留该字段。
+- 区域归属与迁区测量（实现附录 D.9，内核 0.4）（内核 0.4.0 起默认开启，2026-12-04 维护者决定；写 `false` 可逐项关闭）。省略 `mesh_regions` 时节点声明该能力，仍只有收到 `region` 才启动测量；写 `"mesh_regions": false` 时节点不声明 `mesh_region_probe` 与 `mesh_region_request_state`，带顶层 `region` 或任一网络带 `region_request`（均含 `null`）的 `PUT /v1/mesh` 整份返回 400（`regions_disabled`），运行中的网络不变，不启动区域测量与边界探测应答器，`region_probe` 恒为 `null`。无 Agent 设备模式在 `enroll --regions` 之后声明 `mesh_region_probe` 与 `mesh_region_request_state`（设备自行启用，不读 `anixcore` 配置）。面板与 Agent 只在节点声明 `mesh_region_probe` 后下发 `region`。v0.3.0 起的内核已认识该字段（回退到 0.3.x 不会拒绝配置），但 0.3.x 与 0.4.0-rc.1 省略时默认关闭、不声明该能力；Agent 重写 `anixcore` 配置时也要保留该字段。
 
 ## Windows 组网主机锁跨会话互斥（维护者实机确认）
 

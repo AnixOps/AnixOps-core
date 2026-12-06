@@ -195,12 +195,19 @@ class ManagedNode:
 
     The management API listens on the namespace's own loopback. Nodes on
     different machines may reuse the default port; co-located nodes must not.
+
+    `kernel_defaults=True` runs the node with the configuration an upgraded
+    0.3.x node has, that is without any capability switch, so that it gets
+    the kernel's release defaults (0.4.0 final: all five on). Without it the
+    five switches are written as false first, the pre-0.4.0 setup, and only
+    the named ones are turned on. Data-plane scenarios that prove the
+    release configuration pass it.
     """
 
     PORT = 10085
     TOKEN = "mesh-e2e"
 
-    def __init__(self, lab, machine, name, switches, *, port=PORT):
+    def __init__(self, lab, machine, name, switches, kernel_defaults=False, *, port=PORT):
         self.lab = lab
         self.machine = machine
         self.name = name
@@ -211,6 +218,13 @@ class ManagedNode:
         self.stderr_path = os.path.join(lab.workdir, f"{name}.stderr")
         config = {"management": {"listen": f"127.0.0.1:{self.port}", "token": self.TOKEN},
                   "mesh_state_dir": self.state}
+        if not kernel_defaults:
+            # Kernel 0.4.0 ships these five on when omitted. Scenarios that
+            # are not about the defaults keep the explicit pre-0.4.0 setup
+            # (all off, then the named switches on); only managed_switches.py
+            # passes kernel_defaults=True to see the shipped defaults.
+            config.update(dict.fromkeys(("mesh_regions", "mesh_host_groups", "mesh_backbone",
+                                         "mesh_external_bridge", "mesh_paths"), False))
         # A list enables named switches; a mapping can also explicitly opt out.
         config.update(switches if isinstance(switches, dict) else dict.fromkeys(switches, True))
         with open(self.path, "w", encoding="utf-8") as handle:
@@ -336,9 +350,11 @@ class Machine:
         return ["ip", "netns", "exec", self.ns, "unshare", "--mount", "--propagation", "private",
                 "sh", "-c", script, "sh", self.run_dir, *args]
 
-    def hold_host_lock(self):
+    def hold_host_lock(self, mark=False):
         """Holds this machine's host lock from outside, as another process of
-        the host would, and returns the holder.
+        the host would, and returns the holder. With `mark`, the holder also
+        keeps the active mark (`bridge-active`) while it holds the lock, as a
+        running subnet router does (recheck of #559, N-1).
 
         The holder runs on the lab host, not in the namespace: the lock file
         is the one the node sees as /run/anixops-mesh-host/host.lock. Returns once
@@ -365,6 +381,12 @@ class Machine:
                 raise LabError(f"{self.name}: the lock holder exited {holder.returncode}")
             # A second non-blocking flock fails only while the holder has it.
             if subprocess.run(["flock", "-n", path, "true"]).returncode != 0:
+                holder.mark_path = None
+                if mark:
+                    holder.mark_path = os.path.join(host_dir, "bridge-active")
+                    with open(holder.mark_path, "w", encoding="utf-8"):
+                        pass
+                    os.chmod(holder.mark_path, 0o600)
                 return holder
             time.sleep(0.1)
         raise LabError(f"{self.name}: the host lock is not held within 5 s")
@@ -372,6 +394,10 @@ class Machine:
     def release_host_lock(self, holder):
         os.killpg(holder.pid, signal.SIGTERM)
         holder.wait(timeout=5)
+        # The mark goes with the lock, as the holder's own exit would.
+        mark_path = getattr(holder, "mark_path", None)
+        if mark_path and os.path.exists(mark_path):
+            os.remove(mark_path)
         if holder in self.lock_holders:
             self.lock_holders.remove(holder)
 
@@ -641,10 +667,10 @@ class Lab:
             self.keys[name] = x25519_keypair(self.workdir, name)
         return self.keys[name]
 
-    def managed(self, machine, name, switches=(), *, port=ManagedNode.PORT):
+    def managed(self, machine, name, switches=(), *, kernel_defaults=False, port=ManagedNode.PORT):
         if not self.anixcore:
             raise LabError("this scenario needs --anixcore")
-        node = ManagedNode(self, machine, name, switches, port=port)
+        node = ManagedNode(self, machine, name, switches, kernel_defaults, port=port)
         self.nodes.append(node)
         return node
 
