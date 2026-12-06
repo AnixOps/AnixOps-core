@@ -142,7 +142,7 @@
 
 - 前三个码只在网络没有邻居时报告；本机有邻居时网络已经可用，记录只写入 stderr 告警（`mesh: warning: network N: refused ADDR: CODE …`，同一来源同一原因 30 秒内最多一条）。`unencrypted_refused` 不受此限。
 - 在 `unreachable_peers`（所有初始对端都连不上）与前三个码同时成立时，报告前三个码；只有连接根本没有建立才报 `unreachable_peers`。`peer_not_native` 的优先级不变（排在 `unreachable_peers` 之后）；`unencrypted_refused` 排在最后。
-- 清除：对端之后完成握手并收到它的包，前三个码立即清除；否则保留 10 分钟（对端仍在重试时随每次尝试刷新）。`unencrypted_refused` 保留 60 秒。
+- 清除：任一对端之后完成握手（拨号方收到的应答带全零摘要时不算，要等到收到它的包），或在已建立的连接上收到第一个包，前三个码立即清除（记录是「最近一次尚未解决的拒绝」，所以别的对端正常工作也会清除它；持续配错的对端会在下次尝试时重新写入）；否则保留 10 分钟（对端仍在重试时随每次尝试刷新）。`unencrypted_refused` 保留 60 秒。
 - 每个网络只保留最近一条。`anixops-mesh run` 的状态行用 `refused` 字段给出同一内容：`null`，或 `{"code": 码, "address": 对端地址或 null}`；状态行不受「没有邻居」限制。
 
 新增取值属于兼容变更。表中不是告警的取值（`network.failure.code`）遇到未知取值按失败处理；告警码（上表标明「告警」的取值，以及 `alerts[].code`）遇到未知取值原样显示其码，不当作网络失败。

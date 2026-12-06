@@ -1853,6 +1853,15 @@ impl Node {
             next_at: Some(now + PING_START),
             ..Ping::default()
         };
+        // A completed handshake already shows that a peer works; waiting for
+        // its first packet would leave the record up until the next ping,
+        // as a server is up before it hears anything more. A zero-digest
+        // answer proves nothing yet (spec §6.4): that link counts only
+        // once it is heard (`receive_up`).
+        let proven = !state.link.zero_digest_reply();
+        if proven && matches!(&self.refusal, Some(record) if record.info.kind.is_handshake()) {
+            self.refusal = None;
+        }
         self.admitted_peer(up.peer_id);
         if self.sync.neighbour_up(up.peer_id, rng, now).is_err() {
             self.close(conn, CloseReason::Unexpected, now);
