@@ -184,6 +184,12 @@ pub fn ipv6_dns_server(settings: &WindowsTunSettings) -> Option<Ipv6Addr> {
     settings.ipv6.and(settings.dns6)
 }
 
+/// Whether `address` is in 169.254.0.0/16, the range Windows autoconfigures (APIPA) when
+/// an interface has DHCP on and gets no lease.
+pub fn is_ipv4_link_local(address: Ipv4Addr) -> bool {
+    address.octets()[..2] == [169, 254]
+}
+
 /// A route the adapter carries: the halves of each address space, so the
 /// physical default route stays and wins again once the adapter is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,11 +638,13 @@ mod native {
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         CancelMibChangeNotify2, ConvertInterfaceLuidToIndex, CreateIpForwardEntry2,
-        CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, FreeMibTable, GetBestInterfaceEx,
-        GetIpForwardTable2, GetIpInterfaceEntry, InitializeIpForwardEntry,
+        CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
+        FreeMibTable, GetBestInterfaceEx, GetIpForwardTable2, GetIpInterfaceEntry,
+        GetUnicastIpAddressEntry, GetUnicastIpAddressTable, InitializeIpForwardEntry,
         InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, NotifyIpInterfaceChange,
         NotifyRouteChange2, SetIpInterfaceEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
         MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+        MIB_UNICASTIPADDRESS_TABLE,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows_sys::Win32::Networking::WinSock::{
@@ -870,6 +878,13 @@ mod native {
             // and everything configured on it.
             configure_interface(&luid, AF_INET, settings.mtu)?;
             add_address(&luid, ipv4_sockaddr(settings.ipv4.0), settings.ipv4.1)?;
+            // A new Wintun adapter has IPv4 DHCP on; with no lease Windows gives it a
+            // 169.254.x.x address a few seconds later, which can win source-address
+            // selection for the capture routes and make traffic leave from it.
+            // Making the address static turns DHCP and autoconfiguration off.
+            make_ipv4_static(interface_index, settings.ipv4.0, settings.ipv4.1)?;
+            remove_link_local_addresses(&luid)?;
+            wait_preferred(&luid, ipv4_sockaddr(settings.ipv4.0))?;
             if let Some((address, prefix)) = settings.ipv6 {
                 configure_interface(&luid, AF_INET6, settings.mtu)?;
                 add_address(&luid, ipv6_sockaddr(address), prefix)?;
@@ -881,6 +896,9 @@ mod native {
                 }
             }
             let routes = capture_routes(settings);
+            // Autoconfiguration may have raced the steps above: clear it once more right
+            // before the routes make the adapter the best path.
+            remove_link_local_addresses(&luid)?;
             for route in &routes {
                 add_route(&luid, interface_index, *route)?;
             }
@@ -1401,6 +1419,92 @@ mod native {
         win32(result, "the TUN adapter address could not be set")
     }
 
+    /// Sets the adapter's IPv4 address statically with netsh from System32, which
+    /// also switches DHCP (and with it the 169.254.0.0/16 autoconfiguration) off.
+    /// The IP Helper API has no switch for DHCP.
+    fn make_ipv4_static(index: u32, address: Ipv4Addr, prefix: u8) -> io::Result<()> {
+        let mask = Ipv4Addr::from(u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0));
+        let status = netsh_command()?
+            .args([
+                "interface",
+                "ipv4",
+                "set",
+                "address",
+                &format!("name={index}"),
+                "source=static",
+                &format!("address={address}"),
+                &format!("mask={mask}"),
+                "store=active",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(
+                "the TUN adapter address could not be made static",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deletes every 169.254.0.0/16 address of the adapter.
+    fn remove_link_local_addresses(luid: &NET_LUID_LH) -> io::Result<()> {
+        let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = null_mut();
+        win32(
+            unsafe { GetUnicastIpAddressTable(AF_INET, &mut table) },
+            "the TUN adapter addresses could not be listed",
+        )?;
+        let mut stale = Vec::new();
+        // SAFETY: the table holds `NumEntries` rows and is freed below.
+        unsafe {
+            let rows =
+                std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+            for row in rows {
+                let octets = row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes();
+                if row.InterfaceLuid.Value == luid.Value
+                    && is_ipv4_link_local(Ipv4Addr::from(octets))
+                {
+                    stale.push(*row);
+                }
+            }
+            FreeMibTable(table as *const c_void);
+        }
+        for row in &stale {
+            let result = unsafe { DeleteUnicastIpAddressEntry(row) };
+            if result != 0 && result != ERROR_NOT_FOUND {
+                return win32(
+                    result,
+                    "a link-local TUN adapter address could not be removed",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until the adapter's address is Preferred (not tentative), so that the
+    /// routes never point at an adapter that cannot be a source yet.
+    fn wait_preferred(luid: &NET_LUID_LH, address: SOCKADDR_INET) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { zeroed() };
+            unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+            row.InterfaceLuid = *luid;
+            row.Address = address;
+            if unsafe { GetUnicastIpAddressEntry(&mut row) } == 0
+                && row.DadState == IP_DAD_STATE_PREFERRED
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the TUN adapter address did not become preferred",
+                ));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn route_row(luid: &NET_LUID_LH, index: u32, route: CaptureRoute) -> MIB_IPFORWARD_ROW2 {
         let mut row: MIB_IPFORWARD_ROW2 = unsafe { zeroed() };
         unsafe { InitializeIpForwardEntry(&mut row) };
@@ -1518,6 +1622,13 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoconfigured_addresses_are_recognised() {
+        assert!(is_ipv4_link_local(Ipv4Addr::new(169, 254, 106, 220)));
+        assert!(!is_ipv4_link_local(Ipv4Addr::new(172, 19, 0, 1)));
+        assert!(!is_ipv4_link_local(Ipv4Addr::new(169, 253, 0, 1)));
+    }
 
     #[test]
     fn default_settings_are_valid() {
