@@ -3444,12 +3444,13 @@ mod tests {
         let mesh = open_on(&dir, false, &host);
         assert_eq!(host.calls(), 0);
         assert!(mark_of(&dir).exists());
-        let status = mesh.status();
-        assert_eq!(status.alerts.len(), 1);
-        assert_eq!(status.alerts[0].code, AlertCode::ExternalBridgeLockHeld);
+        // The mark is the holder's own while it holds the lock (recheck of
+        // #559, N-1): not crash residue, so nothing is alerted.
+        assert!(mesh.status().alerts.is_empty());
         assert_eq!(mesh.features(), FEATURES);
         drop(mesh);
         assert_eq!(host.calls(), 0);
+        assert!(mark_of(&dir).exists());
         drop(other);
         remove_beside(&dir);
     }
