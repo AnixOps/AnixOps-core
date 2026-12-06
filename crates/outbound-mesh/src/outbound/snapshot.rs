@@ -266,14 +266,17 @@ fn failure(view: &NetworkView<'_>) -> Value {
             } else if let Some(peer) = snapshot.not_native {
                 json!({"code": "peer_not_native", "detail": peer.to_string()})
             } else {
-                snapshot.unencrypted_refusal().map_or(Value::Null, refused)
+                // Unencrypted traffic from a peer while a neighbour is up
+                // is not a failure: the snapshot has no `alerts` field, so
+                // only the stderr warning shows it.
+                Value::Null
             }
         }
     }
 }
 
-/// A handshake that did not complete, or unencrypted traffic, as
-/// `network.failure`: `detail` is the peer's address (empty when unknown).
+/// A handshake that did not complete, or unencrypted traffic without a
+/// neighbour, as `network.failure`: `detail` is the peer's address (empty when unknown).
 fn refused(info: RefusalInfo) -> Value {
     json!({
         "code": info.kind.code(),
@@ -1593,6 +1596,46 @@ mod tests {
         );
         assert_eq!(state(&view(Some(Failure::Stopped), false)), "failed");
         assert_eq!(state(&view(None, false)), "joining");
+    }
+
+    #[test]
+    fn unencrypted_traffic_is_a_failure_only_without_a_neighbour() {
+        use crate::link::Refusal;
+        let settings = settings("legacy", false);
+        let plain = RefusalInfo {
+            kind: Refusal::UnencryptedRefused,
+            remote: Some("192.0.2.9:40000".parse().unwrap()),
+        };
+        let failure_of = |snapshot: &Snapshot| {
+            failure(&NetworkView {
+                device_managed: false,
+                settings: &settings,
+                joined: Some(Joined {
+                    running: true,
+                    failure: None,
+                    snapshot,
+                }),
+                static_key: None,
+            })
+        };
+        // A neighbour is up: the network works, no failure.
+        let joined = Snapshot {
+            neighbours: vec![3],
+            refusal: Some(plain),
+            ..Snapshot::default()
+        };
+        assert_eq!(failure_of(&joined), Value::Null);
+        // No neighbour: the same code as the other refusals.
+        let alone = Snapshot {
+            refusal: Some(plain),
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            failure_of(&alone),
+            json!({"code": "unencrypted_refused", "detail": "192.0.2.9:40000"})
+        );
+        // The record expired: nothing.
+        assert_eq!(failure_of(&Snapshot::default()), Value::Null);
     }
 
     #[test]
