@@ -865,11 +865,15 @@ def p13_hot_paths_same_connection(lab):
     """The same TCP connection A -> B (one connect, numbered records echoed by
     B) lives through hot `PUT /v1/mesh` changes of `routing.paths` on the
     anixcore node A: no path, then A -> B via C, then A -> D via C. It is
-    never reset and never stalls; its bytes cross C's uplink only while a path
-    to B names C. The node takes custom paths hot (`same_but_hot`); a change
-    of `routing.policy` restarts the managed network, so it is not part of
-    this scenario (the embedded engine's `mesh_set_policy` is not reachable
-    from the testbed)."""
+    never reset and never stalls (no round trip over 1 s); its bytes cross C's
+    uplink only while a path to B names C. The node takes custom paths hot
+    (`same_but_hot`), which is also checked directly: A's `anixmesh-<n>`
+    interfaces keep their ifindex across both PUTs, so the network was not
+    recreated (a restart would also come back within a few seconds, which the
+    gap alone cannot tell). A change of `routing.policy` restarts the managed
+    network, so it is not part of this scenario; the embedded engine's
+    `mesh_set_paths` / `mesh_set_policy` are covered by the in-process test
+    `crates/outbound-mesh/tests/hot_paths.rs`."""
     a, b, c, d, node_a, node_c, net_a, c_wan = managed_path_topology(lab, None)
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tcp_stream.py")
     stop = os.path.join(lab.workdir, "stream.stop")
@@ -900,6 +904,12 @@ def p13_hot_paths_same_connection(lab):
         except OSError:
             return "no result"
 
+    def interfaces():
+        # {name: ifindex} of the managed mesh interfaces in A's namespace.
+        listing = a.exec(["ip", "-o", "link", "show"]).stdout
+        return {match.group(2): int(match.group(1))
+                for match in re.finditer(r"^(\d+):\s+(anixmesh-[^:@\s]+)", listing, re.M)}
+
     try:
         time.sleep(1)
         client = subprocess.Popen(["ip", "netns", "exec", a.ns, "python3", "-I", script,
@@ -912,18 +922,35 @@ def p13_hot_paths_same_connection(lab):
         direct = via_c(3)
         if direct > 5000:
             raise LabError(f"the stream crossed the waypoint before any path ({direct} bytes)")
+        before = interfaces()
+        if not before:
+            raise LabError("A has no anixmesh-<n> interface to tell a restart by")
         # Hot PUT 1: a path to B via C. The same connection now crosses C.
         net_a.update(managed_path_to(VB))
         node_a.put_mesh({"networks": [net_a]})
         wait_via_c(True, "the stream to cross C after the path to B arrived")
-        if managed_path_states(node_a) != ["active"]:
-            raise LabError(f"path to B via C not active: {managed_path_states(node_a)}")
+        # The reported state follows the probe round that confirms the
+        # waypoint, which can land after the first records cross C (as P12
+        # waits for both): it must reach `active` while the stream runs.
+        deadline = time.monotonic() + 30
+        states = managed_path_states(node_a)
+        while states != ["active"] and time.monotonic() < deadline:
+            if client.poll() is not None:
+                raise LabError(f"the stream ended while waiting for the path state: {last_result()}")
+            time.sleep(0.5)
+            states = managed_path_states(node_a)
+        if states != ["active"]:
+            raise LabError(f"path to B via C not active: {states}")
         # Hot PUT 2: the path now names D; B's stream leaves C, same connection.
         net_a.update(managed_path_to(VD))
         node_a.put_mesh({"networks": [net_a]})
         wait_via_c(False, "the stream to leave C after the path moved to D")
         if client.poll() is not None:
             raise LabError(f"the stream ended after the path changes: {last_result()}")
+        after = interfaces()
+        if after != before:
+            raise LabError(f"A's mesh interfaces changed across the hot PUTs (restarted?): "
+                           f"{before} -> {after}")
     finally:
         with open(stop, "w", encoding="utf-8"):
             pass
@@ -941,7 +968,7 @@ def p13_hot_paths_same_connection(lab):
     # restart of the network would show as a gap of seconds.
     if outcome["records"] < 100:
         raise LabError(f"the stream carried only {outcome['records']} records: {outcome}")
-    if outcome["max_gap_s"] > 5:
+    if outcome["max_gap_s"] > 1:
         raise LabError(f"the stream stalled for {outcome['max_gap_s']} s across the changes")
     print(f"hot paths, same connection: {outcome}", flush=True)
 

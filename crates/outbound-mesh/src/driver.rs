@@ -2268,9 +2268,14 @@ mod tests {
     #[tokio::test]
     async fn a_route_policy_sent_while_the_driver_runs_is_applied_and_published() {
         // The driver harness has no peers with latencies to tell the routes
-        // of the two policies apart (`node::set_route_policy_changes_the_routes_in_force`
-        // does that); this proves the select branch runs: the new policy
-        // reaches the node and the snapshot it publishes.
+        // of the two policies apart; this proves the select branch runs: the
+        // new policy reaches the node and the snapshot it publishes. The
+        // per-policy next-hop change is covered by `node.rs`
+        // `set_route_policy_changes_the_routes_in_force` (square topology,
+        // next hops 101 and 103 swap); keep both: this test catches a
+        // missing select branch, that one a policy that does not invalidate
+        // the routes. Real traffic across a policy change is covered by
+        // `tests/hot_paths.rs`.
         let mut node = settings("10.144.0.1/24", "full");
         node.peers.clear();
         node.listen = vec![ListenConfig {
