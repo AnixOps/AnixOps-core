@@ -280,7 +280,7 @@ fn a_wireguard_tunnel_answers_the_capabilities() {
     let runtime = EmbeddedRuntime::from_json(&config(port, None)).unwrap();
     assert_eq!(
         control(&runtime, r#"{"cmd":"capabilities"}"#),
-        serde_json::json!({"capabilities": {"mesh": false, "mesh_features": []}})
+        serde_json::json!({"capabilities": {"mesh": false, "mesh_features": [], "mesh_commands": []}})
     );
     let refused = control(&runtime, r#"{"cmd":"mesh_status"}"#);
     assert_eq!(refused["error"]["code"], "unsupported");
@@ -292,7 +292,7 @@ fn a_wireguard_tunnel_answers_the_capabilities() {
     runtime.start(sink).unwrap();
     assert_eq!(
         control(&runtime, r#"{"cmd":"capabilities"}"#),
-        serde_json::json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info", "mesh_native_keys", "mesh_address_allocations", "mesh_set_paths", "mesh_set_policy"] } else { vec![] }}})
+        serde_json::json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info", "mesh_native_keys", "mesh_address_allocations"] } else { vec![] }, "mesh_commands": if cfg!(feature = "mesh") { vec!["mesh_status", "mesh_join", "mesh_leave", "mesh_remove_network", "mesh_save_network", "mesh_managed_generation", "mesh_apply_managed_generation", "mesh_set_subnet_route", "mesh_set_dns", "mesh_set_paths", "mesh_set_policy", "mesh_engine_stop"] } else { vec![] }}})
     );
     if !cfg!(feature = "mesh") {
         let refused = control(&runtime, r#"{"cmd":"mesh_status"}"#);

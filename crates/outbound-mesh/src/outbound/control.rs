@@ -196,6 +196,27 @@ const UNSUPPORTED: &[&str] = &[
     "mesh_join_credential",
 ];
 
+/// Every `mesh_*` command the engine runs, that is, answers with something
+/// other than `unsupported`: the commands [`parse`] reads plus
+/// `mesh_engine_stop`, which the caller (the embedded engine) answers. The
+/// embedded engine reports this list as `capabilities.mesh_commands`
+/// (`docs/architecture/mesh-status.md`). A command in [`UNSUPPORTED`] is not
+/// listed.
+pub const COMMANDS: &[&str] = &[
+    "mesh_status",
+    "mesh_join",
+    "mesh_leave",
+    "mesh_remove_network",
+    "mesh_save_network",
+    "mesh_managed_generation",
+    "mesh_apply_managed_generation",
+    "mesh_set_subnet_route",
+    "mesh_set_dns",
+    "mesh_set_paths",
+    "mesh_set_policy",
+    "mesh_engine_stop",
+];
+
 /// The `cmd` of a request that is a JSON object; `None` for any other
 /// request. Every other field is skipped unread, nested values included.
 pub fn command_name(request: &[u8]) -> Option<String> {
@@ -646,6 +667,20 @@ fn status(
 mod tests {
     use super::*;
     use crate::config::encode_key;
+
+    #[test]
+    fn commands_lists_exactly_the_commands_that_run() {
+        for name in COMMANDS.iter().filter(|name| **name != "mesh_engine_stop") {
+            let request = serde_json::to_vec(&json!({"cmd": name})).unwrap();
+            assert!(
+                !matches!(parse(&request), Some(Request::Unsupported(_))),
+                "{name} is listed but not run"
+            );
+        }
+        for name in UNSUPPORTED {
+            assert!(!COMMANDS.contains(name), "{name} is listed but unsupported");
+        }
+    }
 
     #[test]
     fn empty_live_registry_advances_the_tunnel_routes_version() {
