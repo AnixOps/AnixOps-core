@@ -86,7 +86,7 @@
   一次 stream；上游只支持 `http/1.1` 时回落到原 HTTP/1.1 路径。
 - `mitm-policy` 契约：内置广告插件的 `*.doubleclick.net` 在 QUIC 下返回
   `RejectQuic`，TCP 下返回 `Intercept`，其他主机 `Bypass`。
-- CI `HTTP/2 MITM fuzz` job（nightly + cargo-fuzz，每个 target 60 秒）：
+- `extended-checks.yml` 的 `HTTP/2 MITM fuzz` job（合并后层，不阻塞 PR；nightly + cargo-fuzz，每个 target 60 秒）：
   `tls_client_hello_alpn`、`h2_mitm_frames`（合法 preface 后任意帧字节）、
   `h2_mitm_requests`（结构化请求，内置广告插件生效，body 上限 256 字节以覆盖直通）。
 

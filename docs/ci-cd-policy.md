@@ -135,11 +135,11 @@ CI summary job 必须显式输出 commit SHA、workflow run ID/URL、变更来�
 - Rust 路径或完整矩阵变化时，summary 还必须检查 `REALITY interop (Linux)`：该 job 在 Ubuntu runner 上下载
   Xray-core 与 sing-box 官方 release 二进制（`XRAY_VERSION`/`SINGBOX_VERSION`，默认解析为最新正式 release，
   并写入 Step Summary），每次生成新的 REALITY 密钥、UUID 与 short id，只监听 127.0.0.1，再以 `--ignored`
-  运行 `outbound-vless` 的互通测试。
+  运行 `outbound-vless` 的互通测试。第三方客户端互通（`client_interop`）已移到合并后层，见下文「分层 CI」。
 
 #### 客户端互通矩阵
 
-`REALITY interop (Linux)` 还会反向验证节点入站：`crates/node-runtime/tests/client_interop.rs` 用 `anixcore`
+`Extended checks` 的 `Client interop (third-party clients)`（合并后层，复用 `reality-interop.sh` 的下载与启动）反向验证节点入站：`crates/node-runtime/tests/client_interop.rs` 用 `anixcore`
 入站配置起节点，让 Xray-core、sing-box、官方 Hysteria 客户端和 mihomo（`MIHOMO_VERSION`，默认最新正式 release；
 下载不到时只告警，其用例记为 `skip`）经 SOCKS5 连入，回显 TCP 与 UDP 并核对按用户计费。四个客户端都跑完后，
 测试把 协议 × 传输 × 安全层 × 客户端 的 `pass` / `fail` / `skip` / `n/a` 表追加到 Step Summary。
@@ -159,6 +159,34 @@ sing-box 的 `naive` 出站要从二进制同目录加载 release 包里的 `lib
 CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 run。`main`、tag、手动触发和合并队列（`merge_group`）的 run 不会被取消，保证每个合并提交都有完整的验证结果。
 
 启用合并队列后：pull request 上 `changes` 作业输出 `macos=false`、`macos_deferred=true`，去掉 `validation_matrix` 与 `mesh-node-desktop` 里的 macOS 项并跳过 `script-runtime-jsc`、`ios-runtime-static-libs`，`CI summary` 把它们记为“deferred to merge queue”；`merge_group` 运行与 PR 相同的分类（`base_sha..head_sha`），所有选中的任务都必须通过。检测队列（`rules/branches/main` 中存在 `merge_queue` 规则）失败、规则不存在或 PR 带 `ci:apple` 标签时不推迟。推送到 `main` 的提交若已有同一 SHA 且 `CI summary` 成功的 `merge_group` run，则照常分类并运行 Linux 和 Windows 任务（它们在 `main` 上保存构建缓存），只去掉 macOS 任务（`verified_by_merge_queue`，`CI summary` 记为 verified in merge queue run N）；tag、`release/*` 和手动触发不适用。`schedule`（每天 02:47 UTC，仅默认分支）运行与手动触发相同的完整矩阵并允许保存缓存，用来刷新 macOS 缓存。发布门禁（`release-ci-gate`）同样接受该 `merge_group` run，但不接受 `schedule` 的 run。
+
+#### 分层 CI（2026-12-06 决定）
+
+为缩短 PR 与合并队列的等待时间，验证分三层。分层只改变“何时、是否阻塞”，没有删除任何测试，也没有改动门槛与超时。
+
+1. **阻塞层（PR 与合并队列）**：`ci.yml` 的快速检查，加上仍留在 PR 上的 `Capture gates` 的 `decrypt`（HTTPS 解密成功率）、
+   `OpenWrt packages` 的软件包构建、测试软件源与 `Install on OpenWrt 25.12 (x86_64, apk)`、以及不含 client_interop 的
+   `REALITY interop (Linux)`。`CI summary` 只要求这一层。
+2. **合并后层（main 每次 push + 每日 03:30 UTC + 手动）**：不阻塞 PR，但每个进入 `main` 的提交都会运行，并按“失败即开 issue”处理。
+   - `extended-checks.yml`（`Extended checks`）：`HTTP/2 MITM fuzz`（9 个 cargo-fuzz target，原 `ci.yml` 作业）、
+     `Client interop`（`node-runtime` 的 `client_interop`，原 `REALITY interop (Linux)` 中的步骤）、`Capture gates (overhead)`
+     （`capture-gates.yml` 的 `only: overhead`：抓包吞吐与内存）、`OpenWrt installation tests (full)`（`openwrt.yml` 的 `scope: full`：
+     23.05、24.10、25.12 全部发行版与 aarch64、armv7 架构）。作业体与脚本原样搬移。
+   - `mesh-e2e.yml`（`Mesh end-to-end`）：不再在 PR 上运行；每次 push 到 `main`、`release/*`（不再按路径过滤，保证每个提交都有 run）、
+     每个 `v*` tag、每日与手动运行。
+   - `extended-checks-report.yml`（`Post-merge report`）：`main` 上的 push 或 schedule run 失败时，找出引入该提交的 PR（`commits/{sha}/pulls`，
+     退而取 squash 标题里的 `(#N)`），与同一工作流上一次成功的 run 比较列出嫌疑提交，开一个带标签 `post-merge-failure`、标题含工作流名与 PR 号的
+     issue（每个工作流同时只有一个打开的 issue，后续失败在其下评论）；之后同一工作流在 `main` 上变绿时评论并关闭。规则：**当天修根因**。
+     该工作流与 `extended-checks.yml` 分开，因为后者还被 `ci.yml` 调用，而被调用的工作流不能申请调用方没有的 `issues: write`。
+3. **发布前全绿层（任何 tag，含 rc 与正式版）**：`release-tag.yml` 的 `Verify release candidate`（`release-tag.sh` 的 `check_extended_checks`）要求
+   在发布提交上存在 `Extended checks` 与 `Mesh end-to-end` 的 run 且最新一次为 `completed` / `success`；没有 run 或最新一次失败都会以 `::error::` 失败，
+   干跑（dry run）同样检查，因此不会创建 tag。缺 run 时在发布提交所在的维护分支上手动运行对应工作流（“Use workflow from” 选
+   `release/X.Y`）。路径是否改动不能代替 run。此外 `ci.yml` 在 tag、`release/*` push 与手动运行时通过 `extended-checks` 作业运行 fuzz 与 client_interop，并计入
+   `CI summary`；`release.yml` 仍以完整范围调用 `openwrt.yml`（`scope: full`）与 `capture-gates.yml`（`only: all`）。早于这些工作流的维护分支没有对应文件，
+   其检查仍在该分支自己的 `ci.yml` 里运行，故不要求。
+
+风险：上述检查的回归最多在合并后才发现（push 触发的 run 通常在几十分钟内给出结果，每日 run 兜底），由 issue 与“当天修根因”规则收敛，
+发布前的全绿要求保证带病提交不会成为 tag。
 
 ### CI 缓存策略
 

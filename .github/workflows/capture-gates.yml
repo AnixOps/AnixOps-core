@@ -6,7 +6,9 @@ name: Capture gates
 # against off. crates/engine-embedded/examples/capture_bench.rs provides the
 # processes, .github/scripts/capture-gates.py runs the clients in a network
 # namespace and applies the gates. Release workflows call this one
-# (workflow_call) so a release whose kernel misses a gate does not publish.
+# (workflow_call, all gates) so a release whose kernel misses a gate does not
+# publish. Pull requests and pushes run only the decryption gate; the overhead
+# gate runs in extended-checks.yml (nightly, before every tag).
 
 on:
   pull_request:
@@ -44,6 +46,14 @@ on:
         default: "3"
   workflow_call:
     inputs:
+      only:
+        description: "Which gates: all, decrypt or overhead"
+        type: string
+        default: all
+      rounds:
+        description: "Tunnel processes per mode (median is gated)"
+        type: string
+        default: "3"
       ref:
         description: "networkcore_anixops commit to measure (empty = the caller's)"
         type: string
@@ -53,7 +63,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: capture-gates-${{ github.ref }}-${{ inputs.ref || '' }}
+  group: capture-gates-${{ github.workflow }}-${{ github.ref }}-${{ inputs.ref || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -63,7 +73,9 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
-      ONLY: ${{ inputs.only || 'all' }}
+      # Pull requests and pushes (no inputs) run the decryption gate only; the overhead
+      # gate runs nightly and before every tag (extended-checks.yml) and in releases.
+      ONLY: ${{ inputs.only || 'decrypt' }}
       ROUNDS: ${{ inputs.rounds || '3' }}
     steps:
       - name: Checkout

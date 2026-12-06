@@ -122,6 +122,39 @@ check_workflow_runs() {
   fi
 }
 
+# The post-merge layer (docs/ci-cd-policy.md「分层 CI」) does not block pull requests, but it
+# must be green on the exact release commit before any tag, release candidate or final:
+# Extended checks (extended-checks.yml: HTTP/2 MITM fuzz, client interop, capture overhead
+# gate, full OpenWrt installation tests) and Mesh end-to-end (mesh-e2e.yml). A run on the
+# commit is required; the paths a commit changed never excuse a missing run. A maintenance
+# branch cut before a workflow existed does not have it, and Extended checks then still
+# run inside that branch's ci.yml.
+require_post_merge_run() {
+  local workflow="$1" label="$2" runs latest
+  if ! git cat-file -e "${RELEASE_SHA}:.github/workflows/${workflow}" 2>/dev/null; then
+    return 0
+  fi
+  runs="$(load_runs "${RELEASE_SHA}")"
+  latest="$(jq -c --arg repo "${GITHUB_REPOSITORY}" --arg path ".github/workflows/${workflow}" '
+    [.[] | select(.repository.full_name == $repo
+        and (.path | split("@")[0]) == $path
+        and (.event == "workflow_dispatch" or .event == "schedule" or .event == "push"))]
+    | max_by([.created_at, .id, .run_attempt]) // empty' <<< "${runs}")"
+  if [[ -z "${latest}" ]]; then
+    release_error "No ${label} run exists for ${RELEASE_SHA}. Dispatch .github/workflows/${workflow} with \"Use workflow from\" set to ${maintenance_branch} and wait for it to succeed."
+    return 1
+  fi
+  if ! jq -e '.status == "completed" and .conclusion == "success"' <<< "${latest}" >/dev/null; then
+    release_error "The latest ${label} run for ${RELEASE_SHA} is $(jq -r '.conclusion // .status' <<< "${latest}") ($(jq -r '.html_url' <<< "${latest}")). Fix it and dispatch ${label} again on ${maintenance_branch}."
+    return 1
+  fi
+}
+
+check_extended_checks() {
+  require_post_merge_run extended-checks.yml "Extended checks"
+  require_post_merge_run mesh-e2e.yml "Mesh end-to-end"
+}
+
 verify_candidate() {
   local branch_tip
   check_tag
@@ -156,6 +189,7 @@ verify_candidate() {
   esac
   bash .github/scripts/release-ci-gate.sh "${ci_gate_args[@]}"
   check_workflow_runs
+  check_extended_checks
 
   {
     echo '### Release tag validation'
@@ -163,6 +197,7 @@ verify_candidate() {
     echo "- Version: \`${RELEASE_VERSION}\`"
     echo "- Commit: \`${RELEASE_SHA}\` on \`${maintenance_branch}\`"
     echo "- Dry run: \`${DRY_RUN}\`"
+    echo "- Post-merge layer (Extended checks, Mesh end-to-end): green on this commit"
   } >> "${GITHUB_STEP_SUMMARY}"
 }
 

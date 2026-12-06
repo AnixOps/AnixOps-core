@@ -1,0 +1,143 @@
+name: Post-merge report
+
+# Opens, updates and closes the issue for a failing post-merge workflow on main
+# (docs/ci-cd-policy.md「分层 CI」): "Extended checks" and "Mesh end-to-end", on every push
+# to main and on the nightly schedule. A failed run opens an issue (label
+# post-merge-failure) that names the pull request that brought the commit and the
+# commits since the last green run; a further failed run comments on it; the next green
+# run comments and closes it. One open issue per workflow. Manual, pull request, tag and
+# release/* runs are watched by whoever started them.
+#
+# This is a separate workflow because extended-checks.yml is also called by ci.yml, whose
+# permissions do not include issues: write, and a called workflow may not ask for more.
+
+on:
+  workflow_run:
+    workflows: ["Extended checks", "Mesh end-to-end"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: post-merge-report-${{ github.event.workflow_run.name }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: Open, update or close the failure issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      ${{
+        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule') &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.conclusion != 'cancelled' &&
+        github.event.workflow_run.conclusion != 'skipped'
+      }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      issues: write
+    steps:
+      - name: Open, update or close the issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_CREATED: ${{ github.event.workflow_run.created_at }}
+        run: |
+          set -euo pipefail
+          label="post-merge-failure"
+          marker="<!-- post-merge-workflow: ${WORKFLOW_NAME} -->"
+
+          # The label may not exist yet; creating it twice is harmless.
+          gh api --method POST "repos/${REPOSITORY}/labels" \
+            -f name="${label}" -f color=d93f0b \
+            -f description="A post-merge workflow failed on main; fix the root cause the same day" \
+            >/dev/null 2>&1 || true
+
+          existing="$(gh api --method GET "repos/${REPOSITORY}/issues" \
+            -f labels="${label}" -f state=open -f per_page=100 \
+            --jq '[.[] | select(.pull_request == null and (.body // "" | contains("'"${marker}"'")))] | first | .number // empty')"
+
+          if [[ "${CONCLUSION}" == success ]]; then
+            if [[ -n "${existing}" ]]; then
+              gh api --method POST "repos/${REPOSITORY}/issues/${existing}/comments" \
+                -f body="${WORKFLOW_NAME} passed again on \`${RUN_SHA}\`: ${RUN_URL}. Closing." >/dev/null
+              gh api --method PATCH "repos/${REPOSITORY}/issues/${existing}" \
+                -f state=closed -f state_reason=completed >/dev/null
+              echo "Closed issue #${existing}."
+            else
+              echo "${WORKFLOW_NAME} passed and no issue is open."
+            fi
+            exit 0
+          fi
+
+          # The pull request that brought this commit: the merged pull request the API
+          # links to it, else the "(#N)" a squash merge puts in the subject.
+          pr="$(gh api --method GET "repos/${REPOSITORY}/commits/${RUN_SHA}/pulls" \
+            --jq '[.[] | select(.merged_at != null)] | first | .number // empty' 2>/dev/null || true)"
+          subject="$(gh api "repos/${REPOSITORY}/commits/${RUN_SHA}" --jq '.commit.message | split("\n")[0]')"
+          if [[ -z "${pr}" ]]; then
+            pr="$(sed -nE 's/.*\(#([0-9]+)\)[[:space:]]*$/\1/p' <<< "${subject}")"
+          fi
+
+          # Suspects: commits since the last green run of this workflow on main.
+          green_sha="$(gh api --method GET "repos/${REPOSITORY}/actions/workflows/${WORKFLOW_ID}/runs" \
+            -f branch=main -f status=success -f per_page=50 \
+            --jq '[.workflow_runs[] | select((.event == "push" or .event == "schedule") and .created_at < "'"${RUN_CREATED}"'")] | first | .head_sha // empty' 2>/dev/null || true)"
+          suspects=""
+          if [[ -n "${green_sha}" && "${green_sha}" != "${RUN_SHA}" ]]; then
+            suspects="$(gh api --method GET "repos/${REPOSITORY}/compare/${green_sha}...${RUN_SHA}" \
+              --jq '.commits[-20:] | map("- `" + .sha[0:9] + "` " + (.commit.message | split("\n")[0])) | join("\n")' 2>/dev/null || true)"
+          fi
+
+          failed="$(gh api --method GET "repos/${REPOSITORY}/actions/runs/${RUN_ID}/jobs" \
+            -f filter=latest -f per_page=100 \
+            --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")')"
+
+          if [[ -n "${pr}" ]]; then
+            pr_text="PR #${pr}"
+            pr_line="Introduced by (most likely): #${pr}"
+          else
+            pr_text="${RUN_SHA:0:9}"
+            pr_line="No pull request found for this commit."
+          fi
+          {
+            echo "${marker}"
+            echo "${WORKFLOW_NAME} failed on \`main\` at \`${RUN_SHA}\` (${RUN_EVENT} run): ${RUN_URL}"
+            echo
+            echo "${pr_line}"
+            echo
+            echo "Failed jobs: ${failed:-none reported}"
+            echo
+            if [[ -n "${suspects}" ]]; then
+              echo "Commits since the last green run (${green_sha:0:9}):"
+              echo
+              echo "${suspects}"
+            else
+              echo "Last green run: not found among the recent runs, so the suspect commits are unknown."
+            fi
+            echo
+            echo "规则：当天修根因。这些检查不阻塞 PR，但每个 tag（rc 与正式版）发布前必须全部通过（docs/ci-cd-policy.md「分层 CI」）。只读失败 job/step 的日志。"
+          } > "${RUNNER_TEMP}/body.md"
+
+          if [[ -n "${existing}" ]]; then
+            gh api --method POST "repos/${REPOSITORY}/issues/${existing}/comments" \
+              -F body=@"${RUNNER_TEMP}/body.md" >/dev/null
+            echo "Commented on issue #${existing}."
+          else
+            number="$(gh api --method POST "repos/${REPOSITORY}/issues" \
+              -f title="合并后检查失败：${WORKFLOW_NAME}（${pr_text}）" \
+              -F body=@"${RUNNER_TEMP}/body.md" -f "labels[]=${label}" --jq .number)"
+            echo "Opened issue #${number}."
+          fi

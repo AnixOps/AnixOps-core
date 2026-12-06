@@ -34,9 +34,21 @@ on:
       - .github/workflows/openwrt.yml
       - .github/workflows/release.yml
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "Installation tests: full (every release and architecture) or primary (OpenWrt 25.12 on x86_64)"
+        type: choice
+        options: [full, primary]
+        default: full
   # The release workflow runs these checks before it packages (a release
-  # is only made from packages that passed the installation tests).
+  # is only made from packages that passed the installation tests), always in
+  # full; extended-checks.yml runs the full set nightly.
   workflow_call:
+    inputs:
+      scope:
+        description: "Installation tests: full (every release and architecture) or primary (OpenWrt 25.12 on x86_64)"
+        type: string
+        default: full
 
 permissions:
   contents: read
@@ -430,15 +442,26 @@ jobs:
       - feed
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { release: "23.05", arch: x86_64, format: ipk, image: IMAGE_X86_64_2305 }
-          - { release: "24.10", arch: x86_64, format: ipk, image: IMAGE_X86_64_2410 }
-          - { release: "25.12", arch: x86_64, format: apk, image: IMAGE_X86_64_2512 }
-          - { release: "24.10", arch: aarch64_generic, format: ipk, image: IMAGE_AARCH64_2410, emulate: qemu-aarch64 }
-          - { release: "25.12", arch: aarch64_generic, format: apk, image: IMAGE_AARCH64_2512, emulate: qemu-aarch64 }
-          - { release: "24.10", arch: arm_cortex-a15_neon-vfpv4, format: ipk, image: IMAGE_ARMV7_2410, emulate: qemu-arm }
-          - { release: "25.12", arch: arm_cortex-a15_neon-vfpv4, format: apk, image: IMAGE_ARMV7_2512, emulate: qemu-arm }
+      # Pull requests and pushes (no scope input) install on the primary release and
+      # architecture only; the other releases and architectures run in the full scope
+      # (extended-checks.yml nightly and before every tag, release.yml). The whole matrix
+      # comes from fromJSON, as in ci.yml's desktop_matrix.
+      matrix: >-
+        ${{ fromJSON(
+          (inputs.scope || 'primary') == 'full'
+          && '{"include": [
+            {"release": "23.05", "arch": "x86_64", "format": "ipk", "image": "IMAGE_X86_64_2305"},
+            {"release": "24.10", "arch": "x86_64", "format": "ipk", "image": "IMAGE_X86_64_2410"},
+            {"release": "25.12", "arch": "x86_64", "format": "apk", "image": "IMAGE_X86_64_2512"},
+            {"release": "24.10", "arch": "aarch64_generic", "format": "ipk", "image": "IMAGE_AARCH64_2410", "emulate": "qemu-aarch64"},
+            {"release": "25.12", "arch": "aarch64_generic", "format": "apk", "image": "IMAGE_AARCH64_2512", "emulate": "qemu-aarch64"},
+            {"release": "24.10", "arch": "arm_cortex-a15_neon-vfpv4", "format": "ipk", "image": "IMAGE_ARMV7_2410", "emulate": "qemu-arm"},
+            {"release": "25.12", "arch": "arm_cortex-a15_neon-vfpv4", "format": "apk", "image": "IMAGE_ARMV7_2512", "emulate": "qemu-arm"}
+          ]}'
+          || '{"include": [
+            {"release": "25.12", "arch": "x86_64", "format": "apk", "image": "IMAGE_X86_64_2512"}
+          ]}'
+        ) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
