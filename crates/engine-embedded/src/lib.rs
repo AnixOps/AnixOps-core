@@ -737,7 +737,7 @@ pub(crate) fn feature_control(request: &[u8], mesh: bool) -> Option<Result<Vec<u
 
 #[cfg(test)]
 mod feature_control_tests {
-    use super::feature_control;
+    use super::{feature_control, MESH_COMMAND_FEATURES, MESH_CONFIG_FEATURES};
     use serde_json::{json, Value};
 
     fn ask(request: &str, mesh: bool) -> Option<Value> {
