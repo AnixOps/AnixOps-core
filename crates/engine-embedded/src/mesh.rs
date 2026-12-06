@@ -62,6 +62,13 @@ pub(crate) struct MeshBinding {
     captured: TunnelRouteCapture,
 }
 
+thread_local! {
+    /// Capture tables whose read guard this thread holds inside
+    /// `guard_ordinary`, with the view that guard has of each.
+    static HELD: std::cell::RefCell<Vec<(usize, CapturedMeshRoutes)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Retained by a native tunnel across successive runtimes. Ordinary runtimes
 /// create a fresh capture so a definitively stopped tunnel leaves no policy.
 #[derive(Clone, Default)]
@@ -85,17 +92,76 @@ impl TunnelRouteCapture {
         assert!(self.write().remember(routes));
     }
 
-    pub(crate) fn protects(&self, address: IpAddr) -> bool {
-        self.read().contains(address)
+    /// The identity of this table for the re-entrancy marker.
+    fn key(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
     }
 
-    /// Fence the nonblocking I/O operation itself. The caller must never
-    /// wait for progress while holding this read lock.
+    /// The table as the read guard this thread already holds sees it, if any.
+    fn held_by_this_thread(&self) -> Option<CapturedMeshRoutes> {
+        let key = self.key();
+        HELD.with(|held| {
+            held.borrow()
+                .iter()
+                .rev()
+                .find(|(held_key, _)| *held_key == key)
+                .map(|(_, snapshot)| snapshot.clone())
+        })
+    }
+
+    pub(crate) fn protects(&self, address: IpAddr) -> bool {
+        // Inside `guard_ordinary` on this thread the read guard is already
+        // held, so a second `read()` could block behind a waiting writer that
+        // in turn waits for the outer guard. Use what the outer guard sees.
+        match self.held_by_this_thread() {
+            Some(snapshot) => snapshot.contains(address),
+            None => self.read().contains(address),
+        }
+    }
+
+    /// Fence the nonblocking I/O operation itself, running it while the
+    /// capture table's read lock is held, so a route published concurrently
+    /// waits until the operation returns and is checked by the next one.
+    ///
+    /// Re-entrance: the operation is a synchronous poll that may check the
+    /// fence again (a queued write's own fence, `protects`, the route
+    /// closure) on this same thread. Taking a second read lock then could
+    /// block behind a writer queued after the outer guard, which waits for
+    /// the outer guard, which waits for the nested read: a deadlock. So the
+    /// outer call records the table it holds in a thread-local marker, and a
+    /// nested check on this thread reuses the outer guard's view instead of
+    /// calling `read()` again. Writers stay blocked until the outer guard
+    /// drops, so that view is exactly what a second read would return.
+    ///
+    /// No `.await` is ever inside this scope: `operation` is one synchronous
+    /// poll and the guard and marker are dropped when it returns (also on
+    /// unwind). Another task on this thread can only run after this poll
+    /// returned to the executor, by which time the marker is gone; so a
+    /// std lock guard never lives across a suspension point, and the marker
+    /// can never be seen by an unrelated task. The caller must never wait
+    /// for progress inside `operation`.
     pub(crate) fn guard_ordinary(&self, address: IpAddr, operation: &mut dyn FnMut()) -> bool {
+        if let Some(snapshot) = self.held_by_this_thread() {
+            if snapshot.contains(address) {
+                return false;
+            }
+            operation();
+            return true;
+        }
         let captured = self.read();
         if captured.contains(address) {
             return false;
         }
+        struct Marker;
+        impl Drop for Marker {
+            fn drop(&mut self) {
+                HELD.with(|held| {
+                    held.borrow_mut().pop();
+                });
+            }
+        }
+        HELD.with(|held| held.borrow_mut().push((self.key(), captured.clone())));
+        let _marker = Marker;
         operation();
         true
     }
@@ -118,15 +184,15 @@ impl TunnelRouteCapture {
 
 const MAX_CAPTURED_MESH_ROUTES: usize = 4096;
 
-#[derive(Default)]
-struct CapturedMeshRoutes(Vec<IpNet>);
+#[derive(Default, Clone)]
+struct CapturedMeshRoutes(Arc<Vec<IpNet>>);
 
 impl CapturedMeshRoutes {
     fn remember(&mut self, routes: &[IpNet]) -> bool {
         if routes.is_empty() {
             return true;
         }
-        let mut next = self.0.clone();
+        let mut next = self.0.as_ref().clone();
         for range in routes {
             if next.iter().any(|existing| existing.covers(range)) {
                 continue;
@@ -137,7 +203,7 @@ impl CapturedMeshRoutes {
         if next.len() > MAX_CAPTURED_MESH_ROUTES {
             return false;
         }
-        self.0 = next;
+        self.0 = Arc::new(next);
         true
     }
 
@@ -618,6 +684,7 @@ mod tests {
     use super::*;
     use crate::connections::OrdinaryRouteGuard;
     use engine_outbound::TcpDialer;
+    use std::task::Poll;
 
     fn outbound_settings(address: &str) -> engine_outbound::registry::Settings {
         json!({
@@ -638,27 +705,61 @@ mod tests {
         ))
     }
 
-    #[tokio::test]
-    async fn a_future_polled_for_an_ordinary_flow_holds_no_capture_lock() {
+    #[test]
+    fn nested_fence_checks_inside_a_poll_do_not_deadlock_with_a_pending_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
         let capture = TunnelRouteCapture::default();
         let address: IpAddr = "10.9.0.5".parse().unwrap();
-        let guard = ordinary_guard(&capture, address);
-        let probe = capture.clone();
-        // A pending writer must be able to take the table while the future is
-        // polled, and the future may read the table itself.
-        let (writable, protects) = guard
-            .run(async move {
-                let writable = probe.0.try_write().is_ok();
-                Ok((writable, probe.protects(address)))
-            })
-            .await
-            .unwrap();
-        assert!(writable);
+        let (done_tx, done_rx) = mpsc::channel();
+        let (writer_tx, writer_rx) = mpsc::channel();
+        let worker_capture = capture.clone();
+        std::thread::spawn(move || {
+            let guard = ordinary_guard(&worker_capture, address);
+            let probe = worker_capture.clone();
+            let result = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(guard.run(async {
+                    // A writer queues behind the outer read guard.
+                    let writer = probe.clone();
+                    let writer_tx = writer_tx.clone();
+                    std::thread::spawn(move || {
+                        writer.remember_for_test(&[IpNet::parse("10.9.0.0/24").unwrap()]);
+                        let _ = writer_tx.send(());
+                    });
+                    // Wait (bounded) until the writer is queued: a plain
+                    // read can no longer be taken. Where the platform lets
+                    // readers pass a queued writer, this just times out.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while probe.0.try_read().is_ok() && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    // Nested checks on this thread while the writer waits.
+                    let nested_protects = probe.protects(address);
+                    let nested_fence = guard.poll(|| Poll::Ready(Ok(()))).is_ready();
+                    let nested_again = ordinary_guard(&probe, address)
+                        .poll(|| Poll::Ready(Ok(())))
+                        .is_ready();
+                    Ok((nested_protects, nested_fence, nested_again))
+                }));
+            let _ = done_tx.send(result.unwrap());
+        });
+        let (protects, fence, again) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("nested checks inside a poll deadlocked behind a pending writer");
+        // The writer waited for the poll and saw nothing of it.
         assert!(!protects);
+        assert!(fence && again);
+        writer_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the writer never got the table after the poll");
+        assert!(capture.protects(address));
     }
 
     #[tokio::test]
-    async fn a_future_for_a_captured_destination_is_refused_before_it_is_polled() {
+    async fn a_capture_published_before_the_poll_refuses_the_destination() {
         let capture = TunnelRouteCapture::default();
         let address: IpAddr = "10.9.0.5".parse().unwrap();
         let guard = ordinary_guard(&capture, address);
@@ -673,6 +774,48 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
         assert!(!polled.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_fence_is_evaluated_again_on_every_poll() {
+        use std::future::Future;
+        use std::task::{Context, Wake, Waker};
+
+        struct Noop;
+        impl Wake for Noop {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let capture = TunnelRouteCapture::default();
+        let address: IpAddr = "10.9.0.5".parse().unwrap();
+        let guard = ordinary_guard(&capture, address);
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let nested_ready = std::sync::atomic::AtomicBool::new(false);
+        let mut future = Box::pin(guard.run(std::future::poll_fn(|_cx| {
+            let first = polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+            if first {
+                // A nested check inside the poll still goes through the fence.
+                nested_ready.store(
+                    guard.poll(|| Poll::Ready(Ok(()))).is_ready(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        })));
+        let waker = Waker::from(Arc::new(Noop));
+        let mut cx = Context::from_waker(&waker);
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert!(nested_ready.load(std::sync::atomic::Ordering::Relaxed));
+        // Published between two polls: the next poll must be refused and the
+        // inner future must not run again.
+        capture.remember_for_test(&[IpNet::parse("10.9.0.0/24").unwrap()]);
+        let Poll::Ready(Err(error)) = future.as_mut().poll(&mut cx) else {
+            panic!("the second poll must be refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
