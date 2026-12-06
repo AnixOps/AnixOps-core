@@ -56,10 +56,14 @@ fn same_settings(running: &MeshSettings, wanted: &MeshSettings) -> bool {
 }
 
 /// [`same_settings`] apart from the `external_routes` labels and
-/// `region_info` and `address_allocations`, which only affect the snapshot.
+/// `region_info` and `address_allocations`, which only affect the snapshot,
+/// and from `routing.paths` and `routing.policy`, which a running network
+/// takes without a restart.
 fn same_but_labels(running: &MeshSettings, wanted: &MeshSettings) -> bool {
     let mut running = running.clone();
     running.copy_display_settings_from(wanted);
+    running.paths.clone_from(&wanted.paths);
+    running.route_policy = wanted.route_policy;
     same_settings(&running, wanted)
 }
 
@@ -227,6 +231,17 @@ impl MeshOutbound {
             instance: Instance::new(settings)?,
             names: None,
         })
+    }
+
+    /// An outbound for an instance the registry runs, with the network's
+    /// own names; for tests that drive a [`registry::Registry`] through the
+    /// control commands and send traffic through the instance it runs.
+    #[doc(hidden)]
+    pub fn from_instance(instance: Arc<Instance>) -> Self {
+        Self {
+            instance,
+            names: None,
+        }
     }
 
     /// Accepts one TCP connection to `port` of this node's virtual

@@ -1188,6 +1188,27 @@ pub fn validate_paths(
     Ok(custom)
 }
 
+/// Whether `paths`, a list in force, would still pass [`validate_paths`]
+/// against `settings`, such as new settings of the same network.
+pub fn paths_fit(paths: &[CustomPath], settings: &MeshSettings) -> bool {
+    let list = paths
+        .iter()
+        .map(|path| match path.target {
+            PathTarget::Peer(peer) => PathConfig {
+                to_peer: Some(peer),
+                to_subnet: None,
+                via: path.via.clone(),
+            },
+            PathTarget::Subnet(subnet) => PathConfig {
+                to_peer: None,
+                to_subnet: Some(subnet.to_string()),
+                via: path.via.clone(),
+            },
+        })
+        .collect();
+    validate_paths(list, settings).is_ok_and(|checked| checked == paths)
+}
+
 /// Validates `host_groups` (spec §15.7 rule 1): at most
 /// [`MAX_HOST_GROUPS`]; each range an intranet network with its host bits
 /// zero, outside this network's virtual subnets and the summary ranges in

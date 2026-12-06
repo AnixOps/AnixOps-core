@@ -681,6 +681,11 @@ pub(crate) struct OrdinaryRouteGuard {
 }
 
 impl OrdinaryRouteGuard {
+    #[cfg(all(test, feature = "mesh"))]
+    pub(crate) fn with_fence(fence: engine_outbound::write_fence::WriteFence) -> Self {
+        Self { fence: Some(fence) }
+    }
+
     pub(crate) fn is_armed(&self) -> bool {
         #[cfg(feature = "mesh")]
         {

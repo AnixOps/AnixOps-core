@@ -676,13 +676,28 @@ pub const MESH_CONFIG_FEATURES: &[&str] = &[
     "mesh_address_allocations",
 ];
 
+/// Every `mesh_*` command this engine runs (answers with something other
+/// than `unsupported`), listed as `capabilities.mesh_commands` so that a
+/// client shows a control only when its command is there
+/// (`mesh-status.md`): `mesh_set_paths` for a network's custom paths and
+/// `mesh_set_policy` for its route policy. Empty when the engine is built
+/// without the `mesh` feature.
+#[cfg(feature = "mesh")]
+pub const MESH_COMMANDS: &[&str] = outbound_mesh::outbound::control::COMMANDS;
+
+/// Every `mesh_*` command this engine runs: none, built without the `mesh`
+/// feature.
+#[cfg(not(feature = "mesh"))]
+pub const MESH_COMMANDS: &[&str] = &[];
+
 /// `{"cmd": "capabilities"}`: what this runtime runs,
-/// `{"capabilities": {"mesh": bool, "mesh_features": [..]}}`
+/// `{"capabilities": {"mesh": bool, "mesh_features": [..], "mesh_commands": [..]}}`
 /// (`mesh-status.md`). `mesh` says whether this runtime answers `mesh_*`
 /// commands: the VPN runtime does when the engine is built with the `mesh`
 /// feature and its config sets `allow_mesh`, the desktop local proxy never
 /// does. When it does not, every `mesh_*` command answers `unsupported` here.
-/// `mesh_features` is [`MESH_CONFIG_FEATURES`] when `mesh` is true and empty
+/// `mesh_features` is [`MESH_CONFIG_FEATURES`] (config sections only) and
+/// `mesh_commands` is [`MESH_COMMANDS`] when `mesh` is true; both are empty
 /// otherwise. `None` for any other request.
 ///
 /// `capabilities` is answered up to [`control::MAX_REQUEST_LEN`] bytes, like
@@ -701,8 +716,16 @@ pub(crate) fn feature_control(request: &[u8], mesh: bool) -> Option<Result<Vec<u
         if request.len() > control::MAX_REQUEST_LEN {
             return None;
         }
-        let mesh_features: &[&str] = if mesh { MESH_CONFIG_FEATURES } else { &[] };
-        serde_json::json!({"capabilities": {"mesh": mesh, "mesh_features": mesh_features}})
+        let (mesh_features, mesh_commands) = if mesh {
+            (MESH_CONFIG_FEATURES, MESH_COMMANDS)
+        } else {
+            (&[][..], &[][..])
+        };
+        serde_json::json!({"capabilities": {
+            "mesh": mesh,
+            "mesh_features": mesh_features,
+            "mesh_commands": mesh_commands,
+        }})
     } else if !mesh && name.starts_with("mesh_") {
         serde_json::json!({
             "ok": false,
@@ -721,7 +744,7 @@ pub(crate) fn feature_control(request: &[u8], mesh: bool) -> Option<Result<Vec<u
 
 #[cfg(test)]
 mod feature_control_tests {
-    use super::feature_control;
+    use super::{feature_control, MESH_COMMANDS, MESH_CONFIG_FEATURES};
     use serde_json::{json, Value};
 
     fn ask(request: &str, mesh: bool) -> Option<Value> {
@@ -741,9 +764,14 @@ mod feature_control_tests {
             } else {
                 vec![]
             };
+            let commands: Vec<&str> = if mesh { MESH_COMMANDS.to_vec() } else { vec![] };
             assert_eq!(
                 ask(r#"{"cmd":"capabilities"}"#, mesh),
-                Some(json!({"capabilities": {"mesh": mesh, "mesh_features": features}}))
+                Some(json!({"capabilities": {
+                    "mesh": mesh,
+                    "mesh_features": features,
+                    "mesh_commands": commands,
+                }}))
             );
             assert_eq!(
                 ask(r#"{"cmd":"traffic","note":"capabilities"}"#, mesh),
@@ -766,10 +794,22 @@ mod feature_control_tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            3
+            MESH_CONFIG_FEATURES.len()
         );
+        assert_eq!(on["capabilities"]["mesh_commands"], json!(MESH_COMMANDS));
+        #[cfg(feature = "mesh")]
+        {
+            let commands = on["capabilities"]["mesh_commands"].as_array().unwrap();
+            for name in ["mesh_status", "mesh_set_paths", "mesh_set_policy"] {
+                assert!(commands.contains(&json!(name)), "{name}");
+            }
+            for name in ["mesh_set_relay", "mesh_advertise", "mesh_join_credential"] {
+                assert!(!commands.contains(&json!(name)), "{name}");
+            }
+        }
         let off = ask(r#"{"cmd":"capabilities"}"#, false).unwrap();
         assert_eq!(off["capabilities"]["mesh_features"], json!([]));
+        assert_eq!(off["capabilities"]["mesh_commands"], json!([]));
         // The mesh binding answers it.
         assert_eq!(ask(r#"{"cmd":"mesh_status"}"#, true), None);
         let refused = ask(r#"{"cmd":"mesh_status"}"#, false).unwrap();
@@ -796,12 +836,16 @@ mod feature_control_tests {
         );
         assert_eq!(
             ask(&deep, false),
-            Some(json!({"capabilities": {"mesh": false, "mesh_features": []}}))
+            Some(
+                json!({"capabilities": {"mesh": false, "mesh_features": [], "mesh_commands": []}})
+            )
         );
         let shallow = r#"{"x":[[{"cmd":"mesh_status"}]],"cmd":"capabilities"}"#;
         assert_eq!(
             ask(shallow, false),
-            Some(json!({"capabilities": {"mesh": false, "mesh_features": []}}))
+            Some(
+                json!({"capabilities": {"mesh": false, "mesh_features": [], "mesh_commands": []}})
+            )
         );
         // `capabilities` is a short command.
         let padded = |cmd: &str, length: usize| {

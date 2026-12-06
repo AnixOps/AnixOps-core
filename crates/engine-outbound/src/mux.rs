@@ -1225,6 +1225,297 @@ mod tests {
         assert_eq!(carrier.written, vec![0]);
     }
 
+    /// Accepts every write in full, recording it. After `flip_after` writes
+    /// made under a fence it revokes that fence, so the next guarded poll
+    /// (a flush, or a later chunk) is refused.
+    struct ScriptedWriter {
+        allowed: Arc<AtomicBool>,
+        flip_after: usize,
+        guarded: usize,
+        /// Revoke on the first guarded flush instead: that frame is still
+        /// delivered whole, and the next guarded frame is refused.
+        flip_on_flush: bool,
+        written: Vec<u8>,
+    }
+
+    impl ScriptedWriter {
+        fn new(allowed: &Arc<AtomicBool>, flip_after: usize) -> Self {
+            Self {
+                allowed: allowed.clone(),
+                flip_after,
+                guarded: 0,
+                flip_on_flush: false,
+                written: Vec::new(),
+            }
+        }
+
+        fn revoking_after_first_frame(allowed: &Arc<AtomicBool>) -> Self {
+            Self {
+                flip_on_flush: true,
+                ..Self::new(allowed, usize::MAX)
+            }
+        }
+    }
+
+    impl AsyncWrite for ScriptedWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.written.extend_from_slice(bytes);
+            if WriteFence::current().is_some() {
+                self.guarded += 1;
+                if !self.flip_on_flush && self.guarded >= self.flip_after {
+                    self.allowed.store(false, Ordering::Relaxed);
+                }
+            }
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.flip_on_flush && WriteFence::current().is_some() {
+                self.allowed.store(false, Ordering::Relaxed);
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Drives a writer until it is waiting for more work.
+    async fn settle(drive: &mut Pin<Box<dyn Future<Output = io::Result<()>> + '_>>) {
+        for _ in 0..3 {
+            poll_fn(|cx| {
+                assert!(drive.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flush_refused_after_the_bytes_left_aborts_the_carrier() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let fence = fence(allowed.clone());
+        let mut writer = ScriptedWriter::new(&allowed, 1);
+        let error = write_guarded(&mut writer, b"abc", &fence)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(writer.written, b"abc");
+
+        // Still allowed after the write: the flush succeeds.
+        let allowed = Arc::new(AtomicBool::new(true));
+        let fence = fence_for(&allowed);
+        let mut writer = ScriptedWriter::new(&allowed, usize::MAX);
+        assert!(write_guarded(&mut writer, b"abc", &fence).await.unwrap());
+        assert_eq!(writer.written, b"abc");
+    }
+
+    fn fence_for(allowed: &Arc<AtomicBool>) -> WriteFence {
+        fence(allowed.clone())
+    }
+
+    #[tokio::test]
+    async fn a_refused_guarded_write_with_nothing_sent_drops_only_that_lane() {
+        let allowed = Arc::new(AtomicBool::new(false));
+        let fence = fence_for(&allowed);
+        let mut writer = ScriptedWriter::new(&allowed, usize::MAX);
+        assert!(!write_guarded(&mut writer, b"abc", &fence).await.unwrap());
+        assert!(writer.written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_frame_of_a_shared_carrier_lane_stops_the_writer() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let fence = fence_for(&allowed);
+        let session = Arc::new(Session::new(Discipline::Fifo));
+        let target = TargetAddr::Domain("carrier.example".to_owned(), 80);
+        // Opened without a fence: this lane is itself a carrier, and only
+        // the writer's ambient fence guards its data.
+        let mut lane = session.open(&target).unwrap();
+        poll_fn(|cx| fence.scope(|| Pin::new(&mut lane).poll_write(cx, b"payload")))
+            .await
+            .unwrap();
+
+        let mut carrier = RevokingWriter {
+            allowed,
+            partial: false,
+            written: Vec::new(),
+        };
+        let mut guarded_pending = false;
+        let error = write_loop(&session, &mut carrier, &mut guarded_pending)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(guarded_pending);
+        // Dropping just this lane would corrupt the shared stream.
+        assert!(!lock(&lane.state).reset);
+    }
+
+    /// A carrier that refuses fenced writes and records whether it was shut
+    /// down. Reads either wait forever or end at once.
+    struct StubCarrier {
+        allowed: Arc<AtomicBool>,
+        shut_down: Arc<AtomicBool>,
+        eof: bool,
+    }
+
+    impl AsyncRead for StubCarrier {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.eof {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for StubCarrier {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if WriteFence::current().is_none() {
+                return Poll::Ready(Ok(bytes.len()));
+            }
+            self.allowed.store(false, Ordering::Relaxed);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shut_down.store(true, Ordering::Relaxed);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_guarded_write_is_not_flushed_by_a_graceful_shutdown() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let fence = fence_for(&allowed);
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let session = Arc::new(Session::new(Discipline::Fifo));
+        let target = TargetAddr::Domain("carrier.example".to_owned(), 80);
+        let mut lane = session.open(&target).unwrap();
+        poll_fn(|cx| fence.scope(|| Pin::new(&mut lane).poll_write(cx, b"payload")))
+            .await
+            .unwrap();
+        let carrier = StubCarrier {
+            allowed,
+            shut_down: shut_down.clone(),
+            eof: false,
+        };
+        run(
+            session,
+            Box::new(carrier),
+            Duration::from_secs(60),
+            Arc::new(MuxStats::default()),
+        )
+        .await;
+        assert!(!shut_down.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_no_guarded_write_pending_is_shut_down() {
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let carrier = StubCarrier {
+            allowed: Arc::new(AtomicBool::new(true)),
+            shut_down: shut_down.clone(),
+            eof: true,
+        };
+        run(
+            Arc::new(Session::new(Discipline::Fifo)),
+            Box::new(carrier),
+            Duration::from_secs(60),
+            Arc::new(MuxStats::default()),
+        )
+        .await;
+        assert!(shut_down.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn a_fin_carries_its_lane_fence() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let fence = fence_for(&allowed);
+        let session = Arc::new(Session::new(Discipline::Fifo));
+        let target = TargetAddr::Domain("guarded.example".to_owned(), 80);
+        let mut lane = fence.scope(|| session.open(&target)).unwrap();
+        // Closed outside any scope: only the lane's own fence guards the FIN.
+        lane.shutdown().await.unwrap();
+
+        // The opening goes out whole (written and flushed), and only then is
+        // the fence revoked, so the FIN is the first frame refused. Revoking
+        // on the opening's write would instead abort the carrier at its
+        // flush and the driver would finish instead of waiting for work.
+        let mut carrier = ScriptedWriter::revoking_after_first_frame(&allowed);
+        let mut guarded_pending = false;
+        let mut drive: Pin<Box<dyn Future<Output = io::Result<()>> + '_>> =
+            Box::pin(write_loop(&session, &mut carrier, &mut guarded_pending));
+        settle(&mut drive).await;
+        drop(drive);
+
+        assert!(lock(&lane.state).reset);
+        let mut expected = header(YAMUX_WINDOW_UPDATE, FLAG_SYN, lane.id, 0).to_vec();
+        expected.extend_from_slice(&data_frame(0, lane.id, &stream_request(&target).unwrap()));
+        expected.extend_from_slice(&header(YAMUX_WINDOW_UPDATE, FLAG_RST, lane.id, 0));
+        assert_eq!(carrier.written, expected);
+    }
+
+    /// Records whether a fence is visible while it builds and polls a
+    /// connection, then hands back an inert stream.
+    struct ProbeOutbound {
+        seen: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl TcpOutbound for ProbeOutbound {
+        fn protocol(&self) -> &'static str {
+            "probe"
+        }
+
+        fn connect<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
+            lock(&self.seen).push(WriteFence::current().is_some());
+            let seen = self.seen.clone();
+            Box::pin(async move {
+                lock(&seen).push(WriteFence::current().is_some());
+                Ok(Box::new(tokio::io::duplex(64).0) as BoxStream)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dialing_a_shared_carrier_does_not_inherit_the_callers_fence() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let fence = fence_for(&allowed);
+        assert!(fence.scope(|| WriteFence::current().is_some()));
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mux = MuxOutbound::new(
+            Arc::new(ProbeOutbound { seen: seen.clone() }),
+            MuxSettings::default(),
+        );
+        let dial = mux.dial();
+        tokio::pin!(dial);
+        poll_fn(|cx| fence.scope(|| dial.as_mut().poll(cx)))
+            .await
+            .unwrap();
+
+        assert_eq!(*lock(&seen), vec![false, false]);
+    }
+
     #[test]
     fn settings_follow_sing_box() {
         let parse = |value: Value| MuxConfig::parse(&value);

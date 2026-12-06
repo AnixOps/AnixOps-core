@@ -97,44 +97,59 @@ pub struct NodeConfig {
     #[serde(default)]
     pub mesh_state_dir: Option<std::path::PathBuf>,
     /// Turns on the external network bridges of managed networks (spec
-    /// §15.12, `docs/architecture/mesh-bridge.md`). Off by default: the
-    /// node then neither lists `mesh_external_bridge` nor touches
-    /// nftables or conntrack, unless `/run/anixops-mesh-host/bridge-active` says
-    /// a bridge was installed on this host, whose tables it then removes
-    /// once under the host lock.
-    #[serde(default)]
+    /// §15.12, `docs/architecture/mesh-bridge.md`). On by default since
+    /// kernel 0.4.0: the node lists `mesh_external_bridge` once the host
+    /// lock and the nftables probe succeed, but installs no bridge rule
+    /// without an `external_bridge` section in a `PUT /v1/mesh` body. Set to
+    /// false and the node neither lists the capability nor touches
+    /// nftables or conntrack, unless `/run/anixops-mesh-host/bridge-active`
+    /// says a bridge was installed on this host, whose tables it then
+    /// removes once under the host lock.
+    #[serde(default = "mesh_capability_default")]
     pub mesh_external_bridge: bool,
     /// Enables the managed old-network migration endpoint on a Linux
     /// bridge with a loopback management API. Off by default.
     #[serde(default)]
     pub mesh_legacy_forwarding: bool,
     /// Turns on the inter-region backbone of managed networks (spec
-    /// §17.3, `docs/protocols/intranet-mesh-appendix.md` B). Off by
-    /// default: the node then does not list `mesh_backbone` and refuses a
-    /// `PUT /v1/mesh` body that carries a `backbone` section
-    /// (`backbone_disabled`), so it never becomes a border node.
-    #[serde(default)]
+    /// §17.3, `docs/protocols/intranet-mesh-appendix.md` B). On by default
+    /// since kernel 0.4.0. Set to false and the node does not list
+    /// `mesh_backbone` and refuses a `PUT /v1/mesh` body that carries a
+    /// `backbone` section (`backbone_disabled`), so it never becomes a
+    /// border node.
+    #[serde(default = "mesh_capability_default")]
     pub mesh_backbone: bool,
     /// Turns on custom paths of managed networks (`routing.paths`, spec
-    /// §17.2). Off by default: the node then does not list `mesh_paths`
-    /// and refuses a `PUT /v1/mesh` body whose networks carry
-    /// `routing.paths` (`paths_disabled`), so no waypoint traffic is taken
-    /// or sent for a path.
-    #[serde(default)]
+    /// §17.2). On by default since kernel 0.4.0. Set to false and the node
+    /// does not list `mesh_paths` and refuses a `PUT /v1/mesh` body whose
+    /// networks carry `routing.paths` (`paths_disabled`), so no waypoint
+    /// traffic is taken or sent for a path.
+    #[serde(default = "mesh_capability_default")]
     pub mesh_paths: bool,
     /// Turns on regions of managed networks (appendix D.9: the region
-    /// measurement and, on a border node, the probe responder). Off by
-    /// default: the node then does not list `mesh_region_probe`, refuses a
+    /// measurement and, on a border node, the probe responder). On by
+    /// default since kernel 0.4.0. Set to false and the node does not list
+    /// `mesh_region_probe` or `mesh_region_request_state`, refuses a
     /// `PUT /v1/mesh` body that carries a top-level `region` object
     /// (`regions_disabled`) and gives no `region_probe`.
-    #[serde(default)]
+    #[serde(default = "mesh_capability_default")]
     pub mesh_regions: bool,
     /// Turns on host groups of managed networks (`host_groups`, spec
-    /// §15.7). Off by default: the node then does not list
-    /// `mesh_host_groups` and refuses a `PUT /v1/mesh` body whose networks
-    /// carry a non-empty `host_groups` (`host_groups_disabled`).
-    #[serde(default)]
+    /// §15.7). On by default since kernel 0.4.0. Set to false and the node
+    /// does not list `mesh_host_groups` and refuses a `PUT /v1/mesh` body
+    /// whose networks carry a non-empty `host_groups`
+    /// (`host_groups_disabled`).
+    #[serde(default = "mesh_capability_default")]
     pub mesh_host_groups: bool,
+}
+
+/// The five managed-mesh capability switches (`mesh_regions`,
+/// `mesh_host_groups`, `mesh_backbone`, `mesh_external_bridge`,
+/// `mesh_paths`) are on when the config omits them (kernel 0.4.0). Each
+/// can still be set to `false`. Old-network migration
+/// (`mesh_legacy_forwarding`) stays off.
+fn mesh_capability_default() -> bool {
+    true
 }
 
 /// Has no `Debug`: `token` is a credential.
@@ -374,50 +389,61 @@ mod tests {
         }
     }
 
-    #[test]
-    fn regions_are_off_unless_the_config_turns_them_on() {
-        let config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(!config.mesh_regions);
-        let config: NodeConfig =
-            serde_json::from_value(serde_json::json!({"mesh_regions": true})).unwrap();
-        assert!(config.mesh_regions);
+    const MESH_SWITCHES: [&str; 5] = [
+        "mesh_regions",
+        "mesh_host_groups",
+        "mesh_backbone",
+        "mesh_external_bridge",
+        "mesh_paths",
+    ];
+
+    fn mesh_switches(config: &NodeConfig) -> [bool; 5] {
+        [
+            config.mesh_regions,
+            config.mesh_host_groups,
+            config.mesh_backbone,
+            config.mesh_external_bridge,
+            config.mesh_paths,
+        ]
     }
 
-    /// Every operator switch of a later kernel version is off when the
-    /// config does not name it.
+    /// Kernel 0.4.0: the five capability switches are on when the config
+    /// does not name them. Old-network migration stays an explicit opt-in.
     #[test]
-    fn every_mesh_switch_is_off_by_default() {
+    fn every_mesh_capability_switch_is_on_by_default() {
         let config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(!config.mesh_external_bridge);
-        assert!(!config.mesh_backbone);
-        assert!(!config.mesh_paths);
-        assert!(!config.mesh_regions);
-        assert!(!config.mesh_host_groups);
+        assert_eq!(mesh_switches(&config), [true; 5]);
+        assert!(!config.mesh_legacy_forwarding);
+        assert!(config.management.is_none());
+    }
+
+    /// Each switch can still be turned off on its own, and turning one off
+    /// leaves the other four at their default.
+    #[test]
+    fn explicit_false_turns_off_exactly_one_mesh_capability() {
+        for (index, key) in MESH_SWITCHES.iter().enumerate() {
+            let config: NodeConfig =
+                serde_json::from_value(serde_json::json!({ *key: false })).unwrap();
+            let mut expected = [true; 5];
+            expected[index] = false;
+            assert_eq!(mesh_switches(&config), expected, "{key}");
+            assert!(!config.mesh_legacy_forwarding, "{key}");
+        }
+        let config: NodeConfig = serde_json::from_value(
+            serde_json::json!({"mesh_regions": false, "mesh_host_groups": false,
+                "mesh_backbone": false, "mesh_external_bridge": false, "mesh_paths": false}),
+        )
+        .unwrap();
+        assert_eq!(mesh_switches(&config), [false; 5]);
     }
 
     #[test]
-    fn host_groups_are_off_unless_the_config_turns_them_on() {
-        let config: NodeConfig =
-            serde_json::from_value(serde_json::json!({"mesh_host_groups": true})).unwrap();
-        assert!(config.mesh_host_groups);
-    }
-
-    #[test]
-    fn custom_paths_are_off_unless_the_config_turns_them_on() {
-        let config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(!config.mesh_paths);
-        let config: NodeConfig =
-            serde_json::from_value(serde_json::json!({"mesh_paths": true})).unwrap();
-        assert!(config.mesh_paths);
-    }
-
-    #[test]
-    fn the_mesh_backbone_is_off_unless_the_config_turns_it_on() {
-        let config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(!config.mesh_backbone);
-        let config: NodeConfig =
-            serde_json::from_value(serde_json::json!({"mesh_backbone": true})).unwrap();
-        assert!(config.mesh_backbone);
+    fn explicit_true_keeps_each_mesh_capability_on() {
+        for key in MESH_SWITCHES {
+            let config: NodeConfig =
+                serde_json::from_value(serde_json::json!({ key: true })).unwrap();
+            assert_eq!(mesh_switches(&config), [true; 5], "{key}");
+        }
     }
 
     #[test]

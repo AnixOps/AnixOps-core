@@ -557,6 +557,13 @@ pub trait Facts {
     fn reachable(&self, id: u32) -> bool;
     /// A direct neighbour.
     fn direct(&self, id: u32) -> bool;
+    /// The node's route information says it relays other nodes' packets
+    /// (feature flag `avoid_relay_data` clear, spec §12.3). `false` for an
+    /// unknown node. Unlike the capability query it is known for every
+    /// node in the topology, so the first-hop policy can tell a node that
+    /// does not relay from one that does not know the path service (spec
+    /// §17.2.3).
+    fn relays(&self, id: u32) -> bool;
     /// Hops of the default route between two nodes, if any.
     fn hops(&self, from: u32, to: u32) -> Option<u32>;
     /// The advertiser in use for `subnet` (spec §15.2).
@@ -1250,6 +1257,20 @@ impl PathRuntime {
             matches!(entry.path.target, PathTarget::Peer(_))
                 && entry.destination == Some(destination)
         })?;
+        Self::kept_plan(entry)
+    }
+
+    /// [`PathRuntime::kept_waypoints`] for every `to_peer` path at once, as
+    /// (destination, waypoints).
+    pub fn kept_routes(&self) -> Vec<(u32, Vec<u32>)> {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.path.target, PathTarget::Peer(_)))
+            .filter_map(|entry| Some((entry.destination?, Self::kept_plan(entry)?)))
+            .collect()
+    }
+
+    fn kept_plan(entry: &Entry) -> Option<Vec<u32>> {
         match &entry.plan {
             Plan::Strict(waypoints) | Plan::Prefix { waypoints, .. } => Some(waypoints.clone()),
             Plan::FirstHop { neighbour, .. } => Some(vec![*neighbour]),
@@ -1358,6 +1379,7 @@ fn judge(
                     id,
                     reachable: id.is_some_and(|id| facts.reachable(id)),
                     direct: id.is_some_and(|id| facts.direct(id)),
+                    relays: id.is_some_and(|id| facts.relays(id)),
                     capability: match id.map(|id| caps.capability(id)) {
                         // A network without encryption never encapsulates;
                         // the answer still tells who relays (spec §17.2.1
@@ -1542,6 +1564,8 @@ mod tests {
         addresses: BTreeMap<u32, IpAddr>,
         unreachable: BTreeSet<u32>,
         direct: BTreeSet<u32>,
+        /// Nodes whose route information says they do not relay.
+        not_relaying: BTreeSet<u32>,
         unverified_direct: bool,
     }
 
@@ -1555,6 +1579,7 @@ mod tests {
                 addresses: [W, B, X].into_iter().map(|id| (id, address(id))).collect(),
                 unreachable: BTreeSet::new(),
                 direct: [W].into_iter().collect(),
+                not_relaying: BTreeSet::new(),
                 unverified_direct: false,
             }
         }
@@ -1576,6 +1601,9 @@ mod tests {
         }
         fn direct(&self, id: u32) -> bool {
             self.direct.contains(&id)
+        }
+        fn relays(&self, id: u32) -> bool {
+            self.addresses.contains_key(&id) && !self.not_relaying.contains(&id)
         }
         fn hops(&self, from: u32, to: u32) -> Option<u32> {
             Some(u32::from(from != to))
@@ -1881,6 +1909,41 @@ mod tests {
         assert_eq!(out.mss, None);
     }
 
+    /// Audit M-1: a direct neighbour that answers Error 3 (recorded as
+    /// "unsupported") but whose route information says it does not relay
+    /// is no first hop; the path falls back, names it, and sends nothing
+    /// to it. One that relays still is.
+    #[test]
+    fn a_neighbour_that_does_not_relay_is_no_first_hop() {
+        let t0 = Instant::now();
+        let mut world = World::new();
+        world.not_relaying.insert(W);
+        let mut runtime = PathRuntime::new(vec![path(&[W])], true, t0);
+        runtime.evaluate(&world, t0);
+        answer_all(&mut runtime, &world, |_| Answer::InvalidService, t0);
+        let status = runtime.status(&world, t0);
+        assert_eq!(status[0].state, "fallback");
+        assert_eq!(status[0].reason, Some(Reason::NotRelay));
+        assert_eq!(status[0].unreachable, Some(address(W)));
+        let out = runtime.outbound(address(B), true, B, &[address(B)], &world, t0);
+        if let Some(out) = out {
+            assert_eq!(out.route, Route::Default);
+        }
+
+        // The same answer from a neighbour that relays keeps the first hop.
+        let world = World::new();
+        let mut runtime = PathRuntime::new(vec![path(&[W])], true, t0);
+        runtime.evaluate(&world, t0);
+        answer_all(&mut runtime, &world, |_| Answer::InvalidService, t0);
+        let status = runtime.status(&world, t0);
+        assert_eq!(status[0].state, "first_hop_only");
+        assert_eq!(status[0].reason, Some(Reason::Unsupported));
+        let out = runtime
+            .outbound(address(B), true, B, &[address(B)], &world, t0)
+            .unwrap();
+        assert_eq!(out.route, Route::FirstHop(W));
+    }
+
     #[test]
     fn a_direct_unverified_destination_falls_back() {
         let mut world = World::new();
@@ -2045,6 +2108,17 @@ mod tests {
         assert_eq!(limits.echo_pairs.len(), LIMITER_ENTRIES);
         assert_eq!(limits.echo_sources.len(), LIMITER_ENTRIES);
         assert!(limits.echo(0, 1, t0));
+
+        // Only the per-source table is full: a new outer sender other than
+        // the origin is refused and the table does not grow, a known one
+        // still passes.
+        let mut limits = Limits::new(t0);
+        for key in 0..LIMITER_ENTRIES as u32 {
+            limits.echo_sources.insert(key + 1, busy());
+        }
+        assert!(!limits.echo(5_000_000, 5_000_001, t0));
+        assert_eq!(limits.echo_sources.len(), LIMITER_ENTRIES);
+        assert!(limits.echo(7_000_000, 1, t0));
     }
 
     #[test]

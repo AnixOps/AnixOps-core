@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use outbound_mesh::config::{encode_key, CustomPath, HostGroupUpdate, NetworkKind, PathTarget};
+use outbound_mesh::config::{
+    encode_key, CustomPath, HostGroupUpdate, NetworkKind, PathTarget, RoutePolicy,
+};
 use outbound_mesh::dns::DnsSettings;
 use outbound_mesh::driver::{self, Channels, Listeners, Snapshot};
 use outbound_mesh::secure::noise::{KeyPair, LEN};
@@ -528,6 +530,8 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
         let (_keep, native_keys) = watch::channel(None);
         let (_keep_dns, dns) = watch::channel(settings.dns.clone());
         let (_keep_paths, paths) = watch::channel(Vec::new());
+        // The policy is the settings' for as long as the node runs.
+        let (_keep_policy, route_policy) = watch::channel(settings.route_policy);
         let (_keep_groups, host_groups) = watch::channel(HostGroupUpdate::default());
         // Subnet route overrides belong to the managed networks
         // (`PUT /v1/mesh/subnet_route`); a standalone node has none.
@@ -542,6 +546,7 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
                 native_keys,
                 dns,
                 paths,
+                route_policy,
                 host_groups,
                 route_overrides,
                 migration_routes: None,
@@ -1437,6 +1442,10 @@ pub(crate) struct Updates {
     pub dns: watch::Receiver<DnsSettings>,
     /// A new list of custom paths (spec §17.2.8).
     pub paths: watch::Receiver<Vec<CustomPath>>,
+    /// A new route policy (`mesh_set_policy` of the embedded engine). The
+    /// programs of this crate keep the settings' policy: they change it
+    /// with a new configuration.
+    pub route_policy: watch::Receiver<RoutePolicy>,
     /// New host groups and the ranges among them this machine does not
     /// carry (spec §15.7).
     pub host_groups: watch::Receiver<HostGroupUpdate>,
@@ -1472,6 +1481,7 @@ pub(crate) async fn serve_with(
         native_keys,
         dns,
         paths,
+        route_policy,
         host_groups,
         route_overrides,
         migration_routes,
@@ -1569,6 +1579,7 @@ pub(crate) async fn serve_with(
             native_keys,
             dns,
             paths,
+            route_policy,
             host_groups,
             route_overrides,
             foreign_routes,
