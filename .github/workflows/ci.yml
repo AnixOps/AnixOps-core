@@ -638,8 +638,8 @@ jobs:
             echo "::endgroup::"
           done < <(find . -name go.mod -not -path "*/vendor/*" | sort)
 
-  rust-build-test:
-    name: Rust build and test
+  rust-lint:
+    name: Rust format and lint
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     env:
@@ -710,13 +710,12 @@ jobs:
             rustup target add x86_64-pc-windows-gnu
           fi
 
-      # Only main writes Rust caches; pull requests restore them. Per-branch saves
-      # evicted each other under the repository cache quota and left Windows cold.
-      # The Windows entry keeps its own shared key so the GNU target cache stays separate.
+      # Only main writes Rust caches; pull requests restore them. Lint has its own
+      # key because clippy (check) artifacts and test builds do not share outputs.
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ runner.os == 'Windows' && 'windows-gnu' || '' }}
+          shared-key: ${{ runner.os == 'Windows' && 'windows-gnu-lint' || 'lint' }}
           save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
       - name: Setup Node script runtime
@@ -731,6 +730,94 @@ jobs:
       - name: Lint
         shell: bash
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  rust-build-test:
+    name: Rust build and test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Test binaries are linked per integration test; full debuginfo made the
+      # Windows GNU link step dominate. Debug assertions and overflow checks stay on.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    needs:
+      - changes
+      - policy-fast
+      - detect-projects
+    if: >-
+      ${{
+        always() &&
+        needs.changes.result == 'success' &&
+        needs.policy-fast.result == 'success' &&
+        needs.detect-projects.result == 'success' &&
+        needs.detect-projects.outputs.rust == 'true' &&
+        (
+          needs.changes.outputs.full_matrix == 'true' ||
+          needs.changes.outputs.rust == 'true' ||
+          needs.changes.outputs.windows == 'true' ||
+          needs.changes.outputs.linux == 'true' ||
+          needs.changes.outputs.apple == 'true' ||
+          needs.changes.outputs.ios == 'true'
+        )
+      }}
+    strategy:
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix: ${{ fromJSON(needs.changes.outputs.validation_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+
+      - name: Setup Windows C toolchain
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-libsystre
+
+      - name: Configure Windows Rust GNU target
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $MsysRoot = "${{ steps.msys2.outputs.msys2-location }}"
+          $MingwPrefix = Join-Path $MsysRoot "mingw64"
+          "$MingwPrefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "MSYS2_LOCATION=$MsysRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MINGW_PREFIX=$MingwPrefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_BUILD_TARGET=x86_64-pc-windows-gnu" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC_x86_64_pc_windows_gnu=$MingwPrefix\bin\gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AR_x86_64_pc_windows_gnu=$MingwPrefix\bin\ar.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$MingwPrefix\bin\gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            rustup target add x86_64-pc-windows-gnu
+          fi
+
+      # Only main writes Rust caches; pull requests restore them. Per-branch saves
+      # evicted each other under the repository cache quota and left Windows cold.
+      # The Windows entry keeps its own shared key so the GNU target cache stays separate.
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ runner.os == 'Windows' && 'windows-gnu' || '' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+
+      - name: Setup Node script runtime
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
 
       - name: Test
         shell: bash
@@ -1617,6 +1704,7 @@ jobs:
       - workspace-smoke
       - go-build-test
       - rust-build-test
+      - rust-lint
       - rust-security-audit
       - reality-interop
       - rust-h2-mitm-fuzz
@@ -1658,6 +1746,7 @@ jobs:
           RESULT_WORKSPACE_SMOKE: ${{ needs.workspace-smoke.result }}
           RESULT_GO_BUILD_TEST: ${{ needs.go-build-test.result }}
           RESULT_RUST_BUILD_TEST: ${{ needs.rust-build-test.result }}
+          RESULT_RUST_LINT: ${{ needs.rust-lint.result }}
           RESULT_RUST_AUDIT: ${{ needs.rust-security-audit.result }}
           RESULT_RUST_H2_FUZZ: ${{ needs.rust-h2-mitm-fuzz.result }}
           RESULT_REALITY_INTEROP: ${{ needs.reality-interop.result }}
@@ -1782,6 +1871,7 @@ jobs:
           record_job "Workspace smoke" "${RESULT_WORKSPACE_SMOKE}" "${workspace_required}"
           record_job "Go build and test" "${RESULT_GO_BUILD_TEST}" "${go_required}"
           record_job "Rust build and test" "${RESULT_RUST_BUILD_TEST}" "${rust_required}"
+          record_job "Rust format and lint" "${RESULT_RUST_LINT}" "${rust_required}"
           record_job "Rust dependency security audit" "${RESULT_RUST_AUDIT}" "${audit_required}"
           record_job "HTTP/2 MITM fuzz" "${RESULT_RUST_H2_FUZZ}" "${rust_required}"
           record_job "REALITY interop (Linux)" "${RESULT_REALITY_INTEROP}" "${reality_interop_required}"
@@ -1852,6 +1942,7 @@ jobs:
             echo "| Workspace smoke | ${workspace_required} | ${RESULT_WORKSPACE_SMOKE} |"
             echo "| Go build and test | ${go_required} | ${RESULT_GO_BUILD_TEST} |"
             echo "| Rust build and test | ${rust_required} | ${RESULT_RUST_BUILD_TEST} |"
+            echo "| Rust format and lint | ${rust_required} | ${RESULT_RUST_LINT} |"
             echo "| Rust dependency security audit | ${audit_required} | ${RESULT_RUST_AUDIT} |"
             echo "| REALITY interop (Linux) | ${reality_interop_required} | ${RESULT_REALITY_INTEROP} |"
             echo "| HTTP/2 MITM fuzz | ${rust_required} | ${RESULT_RUST_H2_FUZZ} |"
