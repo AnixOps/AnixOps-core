@@ -836,12 +836,12 @@ mod tests {
         let manual = config("manual", "10.81.0.2/24", "legacy");
         assert_eq!(
             run(
-                registry,
+                Some(registry),
                 json!({"cmd": "mesh_save_network", "config": manual})
             ),
             json!({"ok": true})
         );
-        let epoch = run(registry, json!({"cmd": "mesh_managed_generation"}))["epoch"]
+        let epoch = run(Some(registry), json!({"cmd": "mesh_managed_generation"}))["epoch"]
             .as_str()
             .unwrap()
             .to_owned();
