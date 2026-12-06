@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""Interop scenarios against the original implementation (docs/mesh-interop.md).
+
+Usage:
+  sudo interop.py --binary PATH --anixcore PATH --peer PATH [--only I01,I05] [--repeat N] [--results FILE] [--keep]
+  interop.py --list
+  interop.py --check-docs docs/mesh-interop.md
+  interop.py --summary FILE
+
+Same testbed as scenarios.py (lab.py): every machine is a network namespace,
+`--binary` is the `anixops-mesh` program under test, and `--peer` is the
+original implementation's node program, downloaded and checked by the
+workflow and run only as an independent process. Its configuration is a
+TOML file written here. Nothing in the testbed imitates either side; the
+scenarios observe from outside (ping and TCP through the overlay, status
+lines, the management API's failure codes).
+
+Unlike scenarios.py this is additional testing: the workflow is never a
+required check. Enabled scenarios still fail the run on any failure;
+a scenario is pending when the lab cannot test it, never skipped silently.
+"""
+
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from lab import LISTEN_PORT, Lab, LabError, mesh_config  # noqa: E402
+from scenarios import LAN, REACH, WAN1, WAN2  # noqa: E402
+
+# Neutral lab names: the network and its secret exist only inside the lab.
+NETWORK = "lab-interop"
+NET_B = "lab-interop-b"
+# Virtual addresses of the overlay, in the range the original uses by default.
+V1, V2, V3 = "10.126.126.1", "10.126.126.2", "10.126.126.3"
+VB1, VB2 = "10.126.127.1", "10.126.127.2"
+STREAM_PORT = 9090
+# Seconds the lab waits for an explicit failure reason: the managed API
+# reports unreachable peers after 30 s, so this leaves room for it.
+REASON = 60
+# Seconds a stream runs: a load duration, not an assertion by waiting.
+STREAM_SECONDS = 6
+STREAM_MIN_RECORDS = 40
+
+
+def va(address):
+    return f"{address}/24"
+
+
+# -- the original implementation as a process ----------------------------------
+
+
+def toml_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        # A JSON string is a valid TOML basic string.
+        return json.dumps(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    raise TypeError(f"no TOML form for {value!r}")
+
+
+def toml_text(config):
+    """TOML for a dict of scalars, lists of scalars, tables (dict) and arrays
+    of tables (list of dict). Plain values come first, as TOML requires."""
+    def is_table_array(value):
+        return isinstance(value, list) and value and all(isinstance(item, dict) for item in value)
+
+    lines = []
+    for key, value in config.items():
+        if not isinstance(value, dict) and not is_table_array(value):
+            lines.append(f"{key} = {toml_value(value)}")
+    for key, value in config.items():
+        if isinstance(value, dict):
+            lines.append(f"\n[{key}]")
+            lines.extend(f"{name} = {toml_value(item)}" for name, item in value.items())
+    for key, value in config.items():
+        if is_table_array(value):
+            for table in value:
+                lines.append(f"\n[[{key}]]")
+                lines.extend(f"{name} = {toml_value(item)}" for name, item in table.items())
+    return "\n".join(lines) + "\n"
+
+
+def peer_config(name, address, *, network=NETWORK, secret=None, listeners=("tcp", "udp"),
+                dial=(), secure=False, keys=None, encryption=True, proxy=()):
+    """The original node's configuration for one lab machine.
+
+    `dial` is a list of (address, transport) pairs. Hole punching, UPnP and
+    STUN are off: the lab has no NAT and no internet, and the scenarios must
+    be deterministic. `keys` is a (private, public) pair of base64 X25519
+    keys, used with `secure`.
+    """
+    config = {
+        "instance_name": name,
+        "hostname": name,
+        "ipv4": address,
+        "dhcp": False,
+        "listeners": [f"{transport}://0.0.0.0:{LISTEN_PORT}" for transport in listeners],
+        "stun_servers": [],
+        "stun_servers_v6": [],
+        "network_identity": {"network_name": network,
+                             "network_secret": secret or f"{network}-secret"},
+        "secure_mode": {"enabled": bool(secure)},
+        "flags": {
+            "enable_encryption": bool(encryption),
+            "encryption_algorithm": "aes-gcm",
+            "disable_udp_hole_punching": True,
+            "disable_tcp_hole_punching": True,
+            "disable_sym_hole_punching": True,
+            "disable_upnp": True,
+        },
+    }
+    if secure:
+        if keys is None:
+            raise LabError("a secure-mode peer needs its key pair")
+        config["secure_mode"]["local_private_key"] = keys[0]
+        config["secure_mode"]["local_public_key"] = keys[1]
+    if dial:
+        config["peer"] = [{"uri": f"{transport}://{host}:{LISTEN_PORT}"} for host, transport in dial]
+    if proxy:
+        config["proxy_network"] = [{"cidr": cidr} for cidr in proxy]
+    return config
+
+
+class ReferencePeer:
+    """One process of the original implementation inside a machine's namespace.
+
+    Started the way lab.Node is: in the machine's namespace and private mount
+    namespace, own process group, output in per-node files that the lab prints
+    when a scenario fails. The program is the one `--peer` names; it is
+    downloaded by the workflow and never linked or copied.
+    """
+
+    def __init__(self, lab, machine, name, config):
+        self.lab = lab
+        self.machine = machine
+        self.name = name
+        self.config = config
+        self.path = os.path.join(lab.workdir, f"{name}.toml")
+        self.stdout_path = os.path.join(lab.workdir, f"{name}.stdout")
+        self.stderr_path = os.path.join(lab.workdir, f"{name}.stderr")
+        self.process = None
+
+    def start(self):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(toml_text(self.config))
+        os.chmod(self.path, 0o600)
+        stdout = open(self.stdout_path, "w", encoding="utf-8")
+        stderr = open(self.stderr_path, "w", encoding="utf-8")
+        self.process = subprocess.Popen(
+            self.machine.node_command([self.lab.peer, "-c", self.path]),
+            stdout=stdout, stderr=stderr, start_new_session=True, cwd=self.lab.workdir)
+        stdout.close()
+        stderr.close()
+        return self
+
+    def stop(self):
+        if self.process and self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=5)
+
+    def kill(self):
+        if self.process and self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait(timeout=5)
+
+    def alive(self):
+        return self.process is not None and self.process.poll() is None
+
+    def logs(self):
+        parts = []
+        for path in (self.stdout_path, self.stderr_path):
+            if os.path.exists(path):
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    parts.append(f"--- {os.path.basename(path)}\n{handle.read()}")
+        return "\n".join(parts)
+
+
+def start_peer(lab, machine, name, address, **options):
+    node = ReferencePeer(lab, machine, name, peer_config(name, address, **options))
+    lab.nodes.append(node)
+    return node.start()
+
+
+# -- helpers --------------------------------------------------------------------
+
+
+def exited(node):
+    process = getattr(node, "process", None)
+    return process is not None and process.poll() is not None
+
+
+def reach(lab, machine, address, timeout=REACH):
+    """Pings until one answer comes back. A node that exits meanwhile is
+    named at once instead of after the timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if machine.ping(address):
+            return
+        for node in lab.nodes:
+            if exited(node):
+                raise LabError(f"{node.name} exited {node.process.returncode} while "
+                               f"{machine.name} waited for {address}")
+        time.sleep(0.5)
+    raise LabError(f"{machine.name} cannot reach {address} within {timeout} s")
+
+
+def both_ways(lab, first, first_address, second, second_address):
+    reach(lab, first, second_address)
+    reach(lab, second, first_address)
+
+
+def stream(lab, client, server, address, port=STREAM_PORT):
+    """One TCP connection from `client` to `server` across the overlay:
+    numbered records echoed and checked by tcp_stream.py. It must carry
+    records and never break."""
+    script = os.path.join(HERE, "tcp_stream.py")
+    stop = os.path.join(lab.workdir, f"stream-{port}.stop")
+    result = os.path.join(lab.workdir, f"stream-{port}.json")
+    serving = subprocess.Popen(["ip", "netns", "exec", server.ns, "python3", "-I", script,
+                                "serve", str(port)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    talking = subprocess.Popen(["ip", "netns", "exec", client.ns, "python3", "-I", script,
+                                "client", address, str(port), stop, result],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(STREAM_SECONDS)
+        with open(stop, "w", encoding="utf-8"):
+            pass
+        try:
+            talking.wait(timeout=60)
+        except subprocess.TimeoutExpired as error:
+            raise LabError(f"the stream {client.name} -> {address} did not end") from error
+    finally:
+        serving.kill()
+        if talking.poll() is None:
+            talking.kill()
+    try:
+        with open(result, encoding="utf-8") as handle:
+            outcome = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise LabError(f"the stream {client.name} -> {address} wrote no result") from error
+    if outcome["error"] is not None or talking.returncode != 0:
+        raise LabError(f"the connection {client.name} -> {address} broke: {outcome}")
+    if outcome["records"] < STREAM_MIN_RECORDS:
+        raise LabError(f"the stream {client.name} -> {address} carried only "
+                       f"{outcome['records']} records: {outcome}")
+    if outcome["max_gap_s"] > 5:
+        raise LabError(f"the stream {client.name} -> {address} stalled for {outcome['max_gap_s']} s")
+    print(f"stream {client.name} -> {address}: {outcome}", flush=True)
+
+
+def ours(lab, machine, name, address, *, network=NETWORK, secure=False, cipher="aes-gcm",
+         peers=(), listen=True, relay=None, secret=None, advertise=()):
+    """An `anixops-mesh run` node in the original's mode: a legacy network,
+    default handshake or secure mode."""
+    config = mesh_config(lab, name, network, va(address), kind="legacy", secure=secure,
+                         cipher=None if secure else cipher, peers=peers, listen=listen,
+                         relay=relay, secret=secret, advertise=advertise)
+    return lab.node(machine, name, config).start()
+
+
+def pair_lab(lab):
+    """Two machines on one segment: the original (.1) and ours (.2)."""
+    ref_machine, our_machine = lab.machine("ref"), lab.machine("ours")
+    lab.segment("wan1", WAN1)
+    _, ref_wan = lab.attach(ref_machine, "wan1", 1)
+    _, our_wan = lab.attach(our_machine, "wan1", 2)
+    return ref_machine, our_machine, ref_wan, our_wan
+
+
+def require_neighbour(node, what):
+    node.wait_status(lambda status: bool(status.get("neighbours")), REACH, what)
+
+
+# -- enabled scenarios ------------------------------------------------------------
+
+
+def ours_dials(lab, transport="tcp", *, secure=False, encryption=True, cipher="aes-gcm",
+               listeners=("tcp", "udp"), with_stream=True):
+    """Ours joins a network the original listens for, over `transport`."""
+    ref_m, our_m, ref_wan, _ = pair_lab(lab)
+    keys = lab.key("REF") if secure else None
+    start_peer(lab, ref_m, "REF", va(V1), listeners=listeners, secure=secure, keys=keys,
+               encryption=encryption)
+    node = ours(lab, our_m, "OURS", V2, secure=secure, cipher=cipher,
+                peers=[(ref_wan, transport)], listen=False)
+    both_ways(lab, our_m, V2, ref_m, V1)
+    require_neighbour(node, "a neighbour")
+    status = node.last_status()
+    if secure and not status.get("static_key"):
+        raise LabError(f"the secure mode is on but OURS has no static key: {status}")
+    if not secure and status.get("static_key"):
+        raise LabError(f"the default mode is on but OURS reports a static key: {status}")
+    if with_stream:
+        stream(lab, our_m, ref_m, V1)
+        stream(lab, ref_m, our_m, V2, port=STREAM_PORT + 1)
+
+
+def i01_default_ours_dials(lab):
+    ours_dials(lab, "tcp")
+
+
+def i02_default_original_dials(lab):
+    ref_m, our_m, _, our_wan = pair_lab(lab)
+    ours(lab, our_m, "OURS", V2, listen=True)
+    start_peer(lab, ref_m, "REF", va(V1), listeners=(), dial=[(our_wan, "tcp")])
+    both_ways(lab, our_m, V2, ref_m, V1)
+    stream(lab, ref_m, our_m, V2)
+    stream(lab, our_m, ref_m, V1, port=STREAM_PORT + 1)
+
+
+def i03_default_udp(lab):
+    # The original listens on UDP only, so nothing but the UDP transport can
+    # carry the connection.
+    ours_dials(lab, "udp", listeners=("udp",))
+
+
+def i04_secure_mode(lab):
+    ours_dials(lab, "tcp", secure=True)
+
+
+def i05_original_relay_ours(lab):
+    """A (original) - B (ours) - C (original): A and C share no segment, B
+    relays between them."""
+    a, b, c = lab.machine("a"), lab.machine("b"), lab.machine("c")
+    lab.segment("wan1", WAN1)
+    lab.segment("wan2", WAN2)
+    lab.attach(a, "wan1", 1)
+    _, b1 = lab.attach(b, "wan1", 2)
+    _, b2 = lab.attach(b, "wan2", 2)
+    lab.attach(c, "wan2", 3)
+    ours(lab, b, "B", V2, relay=True)
+    start_peer(lab, a, "A", va(V1), listeners=(), dial=[(b1, "tcp")])
+    start_peer(lab, c, "C", va(V3), listeners=(), dial=[(b2, "tcp")])
+    reach(lab, a, V2)
+    reach(lab, c, V2)
+    # No underlay path between A and C: only B can carry their traffic.
+    a.unreachable(f"{WAN2}.3", 2)
+    both_ways(lab, a, V1, c, V3)
+    stream(lab, a, c, V3)
+
+
+def i06_ours_relay_through_original(lab):
+    """A (ours) - B (original) - C (ours): the original relays."""
+    a, b, c = lab.machine("a"), lab.machine("b"), lab.machine("c")
+    lab.segment("wan1", WAN1)
+    lab.segment("wan2", WAN2)
+    lab.attach(a, "wan1", 1)
+    _, b1 = lab.attach(b, "wan1", 2)
+    _, b2 = lab.attach(b, "wan2", 2)
+    lab.attach(c, "wan2", 3)
+    start_peer(lab, b, "B", va(V2))
+    ours(lab, a, "A", V1, peers=[(b1, "tcp")], listen=False)
+    ours(lab, c, "C", V3, peers=[(b2, "tcp")], listen=False)
+    reach(lab, a, V2)
+    reach(lab, c, V2)
+    a.unreachable(f"{WAN2}.3", 2)
+    both_ways(lab, a, V1, c, V3)
+    stream(lab, a, c, V3)
+
+
+def i07_original_advertises_subnet(lab):
+    """The original advertises a LAN (`proxy_network`); ours reaches a host
+    behind it, as E06 does with our own gateway."""
+    g, h, b = lab.machine("g"), lab.machine("h"), lab.machine("b")
+    lab.segment("wan1", WAN1)
+    _, wg = lab.attach(g, "wan1", 1)
+    lab.attach(b, "wan1", 2)
+    host = lab.lan(g, h, LAN)
+    # The lab gives the LAN host a default route to the gateway; whether the
+    # original answers through its own sockets or the kernel, the reply
+    # returns through the gateway. A gateway has forwarding on.
+    g.sysctl("net.ipv4.ip_forward", 1)
+    start_peer(lab, g, "G", va(V1), proxy=[f"{LAN}.0/24"])
+    node = ours(lab, b, "B", V2, peers=[(wg, "tcp")], listen=False)
+    node.wait_status(lambda status: f"{LAN}.0/24" in status.get("system_routes", []), REACH,
+                     f"system route {LAN}.0/24")
+    reach(lab, b, host)
+    stream(lab, b, h, host)
+
+
+def i10_explicit_unencrypted(lab):
+    """The network is explicitly unencrypted on both sides (the original
+    with encryption off, ours with `cipher: none`)."""
+    ours_dials(lab, "tcp", encryption=False, cipher="none", with_stream=False)
+
+
+# Management API: the failure codes docs/architecture/mesh-status.md lists.
+MODE_CODES = {"security_mismatch"}
+SECRET_CODES = {"secret_mismatch"}
+# The dialing side only sees its connection closed, so the one reason that
+# status gives it today for a refusal it cannot attribute is that no
+# configured peer was reached.
+DIALER_MODE_CODES = MODE_CODES | {"unreachable_peers"}
+DIALER_SECRET_CODES = SECRET_CODES | {"unreachable_peers"}
+
+
+def managed_ours(lab, machine, name, address, *, network, secure, secret, peers=(), listen=True):
+    """An anixcore managed node holding one legacy network, which it
+    reports on through `GET /v1/mesh`."""
+    node = lab.managed(machine, name).start()
+    config = mesh_config(lab, name, network, va(address), kind="legacy", secure=secure,
+                         cipher=None if secure else "aes-gcm", secret=secret, peers=peers,
+                         listen=listen)
+    # The managed node keeps its own key (as in E13).
+    config["node"].pop("private_key", None)
+    config["tag"] = network
+    node.put_mesh({"networks": [config]})
+    return node
+
+
+def expect_reason(node, tag, codes, secret, what):
+    """The network's `failure.code` is one of `codes` within REASON seconds,
+    and the failure never carries the network secret."""
+    deadline = time.monotonic() + REASON
+    last = None
+    while time.monotonic() < deadline:
+        for network in node.mesh().get("networks", []):
+            if network.get("tag") == tag:
+                last = {"running": network.get("running"), "failure": network.get("failure")}
+                failure = network.get("failure") or {}
+                if failure.get("code") in codes:
+                    if secret in json.dumps(failure):
+                        raise LabError(f"{node.name}: the failure carries the network secret: {failure}")
+                    return failure
+        time.sleep(1)
+    raise LabError(f"{node.name}: {what}: no failure code in {sorted(codes)} within {REASON} s "
+                   f"(last: {last}); the refusal is not reported")
+
+
+def mismatch_labs(lab, island_a, island_b, dialer_codes, server_codes):
+    """Two islands plus a control, all on one segment. An island is two
+    dicts, `ours` and `ref`, each with `secure` and `secret` (None: the
+    network's own secret).
+
+    Island A: the original listens, ours (a managed node) dials: ours is the
+    one that must explain why it stays alone. Island B: ours (managed)
+    listens, the original dials: ours is the refusing server. The control, a
+    node of ours in the original's own mode, joins island A's original, which
+    shows that it is up and reachable and that only the mismatch separates
+    the pair.
+    """
+    lab.segment("wan1", WAN1)
+    machines = {name: lab.machine(name) for name in ("ref_a", "ours_a", "ctl", "ours_b", "ref_b")}
+    wan = {}
+    for host, name in enumerate(machines, start=1):
+        _, wan[name] = lab.attach(machines[name], "wan1", host)
+
+    def secret_of(spec, network):
+        return spec["secret"] or f"{network}-secret"
+
+    ref_a, ours_a = island_a["ref"], island_a["ours"]
+    ref_b, ours_b = island_b["ref"], island_b["ours"]
+    start_peer(lab, machines["ref_a"], "REFA", va(V1), network=NETWORK, secret=ref_a["secret"],
+               secure=ref_a["secure"], keys=lab.key("REFA") if ref_a["secure"] else None)
+    dialer = managed_ours(lab, machines["ours_a"], "OURSA", V2, network=NETWORK,
+                          secure=ours_a["secure"], secret=ours_a["secret"],
+                          peers=[(wan["ref_a"], "tcp")], listen=False)
+    ours(lab, machines["ctl"], "CTL", V3, network=NETWORK, secret=ref_a["secret"],
+         secure=ref_a["secure"], peers=[(wan["ref_a"], "tcp")], listen=False)
+    server = managed_ours(lab, machines["ours_b"], "OURSB", VB1, network=NET_B,
+                          secure=ours_b["secure"], secret=ours_b["secret"])
+    start_peer(lab, machines["ref_b"], "REFB", va(VB2), network=NET_B, secret=ref_b["secret"],
+               secure=ref_b["secure"], keys=lab.key("REFB") if ref_b["secure"] else None,
+               listeners=(), dial=[(wan["ours_b"], "tcp")])
+
+    # The control joins; the pairs in the mismatch do not.
+    reach(lab, machines["ctl"], V1)
+    expect_reason(dialer, NETWORK, dialer_codes, secret_of(ours_a, NETWORK), "ours dials the original")
+    expect_reason(server, NET_B, server_codes, secret_of(ours_b, NET_B), "the original dials ours")
+    machines["ours_a"].unreachable(V1, 5)
+    machines["ref_a"].unreachable(V2, 3)
+    machines["ours_b"].unreachable(VB2, 5)
+    machines["ref_b"].unreachable(VB1, 3)
+
+
+def side(secure=False, secret=None):
+    return {"secure": secure, "secret": secret}
+
+
+def i08_mode_mismatch(lab):
+    # Island A: ours secure, the original default. Island B: ours default,
+    # the original secure. Same network name and secret within an island.
+    mismatch_labs(lab,
+                  {"ours": side(secure=True), "ref": side()},
+                  {"ours": side(), "ref": side(secure=True)},
+                  DIALER_MODE_CODES, MODE_CODES)
+
+
+def i09_secret_mismatch(lab):
+    # Same network name and mode, another secret on ours in island A and on
+    # the original in island B.
+    other = "a-different-secret"
+    mismatch_labs(lab,
+                  {"ours": side(secret=other), "ref": side()},
+                  {"ours": side(), "ref": side(secret=other)},
+                  DIALER_SECRET_CODES, SECRET_CODES)
+
+
+# -- registry ---------------------------------------------------------------------
+
+# id: (function, title, requirements)
+ENABLED = {
+    "I01": (i01_default_ours_dials, "默认模式：我方加入原版监听的网络（TCP）", ["R1", "R2"]),
+    "I02": (i02_default_original_dials, "默认模式：原版加入我方监听的网络（TCP）", ["R1", "R2"]),
+    "I03": (i03_default_udp, "默认模式：我方经 UDP 加入原版监听的网络", ["R1", "R2"]),
+    "I04": (i04_secure_mode, "安全模式：我方与原版双方持有静态密钥互通", ["R1", "R2"]),
+    "I05": (i05_original_relay_ours, "原版 - 我方 - 原版：两端原版经我方节点中转互访", ["R1", "R7", "R10"]),
+    "I06": (i06_ours_relay_through_original, "我方 - 原版 - 我方：两端我方节点经原版中转互访", ["R1", "R7"]),
+    "I07": (i07_original_advertises_subnet, "原版通告局域网子网，我方节点经组网访问其后的主机", ["R1", "R17"]),
+    "I08": (i08_mode_mismatch, "加密模式不一致：不通，且我方节点明确报告原因", ["R2"]),
+    "I09": (i09_secret_mismatch, "网络密钥不一致：不通，且我方节点明确报告原因", ["R2"]),
+    "I10": (i10_explicit_unencrypted, "显式不加密：两端都选择不加密时互通", ["R1", "R14"]),
+}
+
+# id: (title, requirements, why it cannot run in this lab)
+PENDING = {
+    "I11": ("原版节点与我方节点经 NAT 打洞建立直连", ["R1"],
+            "实验床没有 NAT 设备与可用的公网探测服务，对端的打洞选项也在这里关闭以保证确定性"),
+}
+
+
+# -- runner -----------------------------------------------------------------------
+
+
+def run_one(binary, sid, keep, anixcore, peer):
+    function = ENABLED[sid][0]
+    lab = Lab(binary, keep=keep, anixcore=anixcore)
+    lab.peer = os.path.abspath(peer)
+    started = time.monotonic()
+    failed = True
+    try:
+        function(lab)
+        failed = False
+        return {"id": sid, "result": "passed", "seconds": round(time.monotonic() - started, 1)}
+    except Exception as error:  # noqa: BLE001 - report every failure
+        traceback.print_exc()
+        return {"id": sid, "result": "failed", "error": str(error),
+                "seconds": round(time.monotonic() - started, 1)}
+    finally:
+        lab.close(failed)
+
+
+def check_docs(path):
+    """The docs table and this registry must list the same scenarios."""
+    rows = {}
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            match = re.match(r"^\|\s*(I\d\d)\s*\|([^|]*)\|([^|]*)\|([^|]*)\|", line)
+            if match:
+                sid, _, reqs, status = (part.strip() for part in match.groups())
+                rows[sid] = (sorted(re.findall(r"R\d+", reqs)), status)
+    errors = []
+    expected = {sid: (sorted(entry[2]), "启用") for sid, entry in ENABLED.items()}
+    expected.update({sid: (sorted(entry[1]), "待启用") for sid, entry in PENDING.items()})
+    for sid, (reqs, status) in expected.items():
+        if sid not in rows:
+            errors.append(f"{sid} missing from {path}")
+            continue
+        if rows[sid][0] != reqs:
+            errors.append(f"{sid}: docs requirements {rows[sid][0]} != {reqs}")
+        if rows[sid][1] != status:
+            errors.append(f"{sid}: docs status {rows[sid][1]!r} != {status!r}")
+    for sid in rows:
+        if sid not in expected:
+            errors.append(f"{sid} is in {path} but not in interop.py")
+    for message in errors:
+        print(message, file=sys.stderr)
+    return not errors
+
+
+def pending_results():
+    return [{"id": sid, "result": "pending", "waits_for": entry[2]} for sid, entry in PENDING.items()]
+
+
+def summarize(path):
+    if not os.path.exists(path):
+        print("No results (the run stopped before the scenarios).")
+        return
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    print("| 场景 | 轮 | 结果 | 秒 |\n|---|---|---|---|")
+    for row in data["results"]:
+        print(f"| {row['id']} | {row['round']} | {row['result']} | {row['seconds']} |")
+    failed = [row for row in data["results"] if row["result"] != "passed"]
+    if failed:
+        print("\n失败原因：")
+        for row in failed:
+            print(f"- {row['id']} 第 {row['round']} 轮：{row.get('error', '')}")
+    print("\n待启用：")
+    for row in data["pending"]:
+        print(f"- {row['id']}：{row['waits_for']}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", help="the anixops-mesh program under test")
+    parser.add_argument("--anixcore", help="anixcore, for the scenarios that read the managed API")
+    parser.add_argument("--peer", help="the original implementation's node program")
+    parser.add_argument("--only", default="")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--results")
+    parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--check-docs")
+    parser.add_argument("--summary")
+    args = parser.parse_args()
+
+    if args.list:
+        for sid, entry in ENABLED.items():
+            print(f"{sid}  启用    {'、'.join(entry[2])}  {entry[1]}")
+        for sid, entry in PENDING.items():
+            print(f"{sid}  待启用  {'、'.join(entry[1])}  {entry[0]}（原因：{entry[2]}）")
+        return 0
+    if args.check_docs:
+        return 0 if check_docs(args.check_docs) else 1
+    if args.summary:
+        summarize(args.summary)
+        return 0
+    if not (args.binary and args.anixcore and args.peer):
+        parser.error("--binary, --anixcore and --peer are required")
+    for path in (args.binary, args.anixcore, args.peer):
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            parser.error(f"{path} is not an executable file")
+    if os.geteuid() != 0:
+        parser.error("the testbed needs root (network namespaces)")
+    if args.repeat < 1:
+        parser.error("--repeat must be at least 1")
+
+    selected = [sid.strip() for sid in args.only.split(",") if sid.strip()] or list(ENABLED)
+    unknown = [sid for sid in selected if sid not in ENABLED]
+    if unknown:
+        parser.error(f"not enabled scenarios: {', '.join(unknown)}")
+
+    results = []
+    for round_number in range(1, args.repeat + 1):
+        for sid in selected:
+            print(f"::group::{sid} round {round_number}: {ENABLED[sid][1]}", flush=True)
+            result = run_one(args.binary, sid, args.keep, args.anixcore, args.peer)
+            result["round"] = round_number
+            print(f"{sid} round {round_number}: {result['result']} ({result['seconds']} s)", flush=True)
+            print("::endgroup::", flush=True)
+            results.append(result)
+    if args.results:
+        with open(args.results, "w", encoding="utf-8") as handle:
+            json.dump({"results": results, "pending": pending_results()}, handle,
+                      ensure_ascii=False, indent=2)
+    failed = [r for r in results if r["result"] != "passed"]
+    for result in failed:
+        print(f"FAILED {result['id']} round {result['round']}: {result['error']}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
