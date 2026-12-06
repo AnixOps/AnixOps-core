@@ -1250,6 +1250,20 @@ impl PathRuntime {
             matches!(entry.path.target, PathTarget::Peer(_))
                 && entry.destination == Some(destination)
         })?;
+        Self::kept_plan(entry)
+    }
+
+    /// [`PathRuntime::kept_waypoints`] for every `to_peer` path at once, as
+    /// (destination, waypoints).
+    pub fn kept_routes(&self) -> Vec<(u32, Vec<u32>)> {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.path.target, PathTarget::Peer(_)))
+            .filter_map(|entry| Some((entry.destination?, Self::kept_plan(entry)?)))
+            .collect()
+    }
+
+    fn kept_plan(entry: &Entry) -> Option<Vec<u32>> {
         match &entry.plan {
             Plan::Strict(waypoints) | Plan::Prefix { waypoints, .. } => Some(waypoints.clone()),
             Plan::FirstHop { neighbour, .. } => Some(vec![*neighbour]),
@@ -2045,6 +2059,17 @@ mod tests {
         assert_eq!(limits.echo_pairs.len(), LIMITER_ENTRIES);
         assert_eq!(limits.echo_sources.len(), LIMITER_ENTRIES);
         assert!(limits.echo(0, 1, t0));
+
+        // Only the per-source table is full: a new outer sender other than
+        // the origin is refused and the table does not grow, a known one
+        // still passes.
+        let mut limits = Limits::new(t0);
+        for key in 0..LIMITER_ENTRIES as u32 {
+            limits.echo_sources.insert(key + 1, busy());
+        }
+        assert!(!limits.echo(5_000_000, 5_000_001, t0));
+        assert_eq!(limits.echo_sources.len(), LIMITER_ENTRIES);
+        assert!(limits.echo(7_000_000, 1, t0));
     }
 
     #[test]
