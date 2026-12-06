@@ -45,9 +45,11 @@
 //! host lock and the same active mark as the bridges. The first such network
 //! takes the lock if no bridge holds it yet, cleans up what an earlier
 //! process left and probes nftables ([`Bridging::routers`]); that is tried
-//! once per process, so a process that lost the lock to a `run` node stays
-//! without routing, and withdraws its advertised subnets
-//! (`subnet_router_lock_held`), until it restarts.
+//! while the lock is held; a refusal lasts for the process, so a process
+//! that lost the lock to a `run` node stays without routing, and withdraws
+//! its advertised subnets (`subnet_router_lock_held`), until it restarts.
+//! The lock is held while a bridge or a router runs and released, with the
+//! mark cleaned up, when the last of them goes.
 //! The top-level `region` object starts the region measurement and, on
 //! border nodes, the probe responder.
 
@@ -306,8 +308,10 @@ struct Held {
     lock: Option<HostLock>,
     /// A network of this process has, or is about to install, a bridge.
     bridges: bool,
-    /// The subnet routers rely on it for the life of the process.
-    routers: bool,
+    /// How many subnet routers rely on it: one per running router
+    /// ([`RouterTicket`]), reserved by [`Bridging::routers`]. The lock goes
+    /// when the last router and the last bridge are gone.
+    routers: usize,
 }
 
 /// The one attempt of the subnet routers to take the host lock, made when
@@ -321,9 +325,11 @@ struct Routing {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct RoutingState {
-    /// The one attempt this process makes. The lock itself is in
-    /// [`Bridging::held`], kept for the life of the process once a router
-    /// relies on it.
+    /// The one attempt this process makes while the lock is held. The lock
+    /// itself is in [`Bridging::held`]; when the last router and bridge let
+    /// it go, a successful outcome is forgotten so that the next router
+    /// takes the lock (and cleans up) afresh. A refusal stays for the life
+    /// of the process.
     outcome: Option<Result<(), RouterRefusal>>,
 }
 
@@ -569,16 +575,47 @@ impl Bridging {
         Ok(())
     }
 
-    /// No network carries a bridge any more: lets go of the host lock, unless
-    /// a subnet router relies on it. The mark and the tables of the bridges
-    /// that went are cleaned up first, as the lock holder.
+    /// No network carries a bridge any more: lets go of the host lock,
+    /// unless a subnet router still relies on it (the router's own end
+    /// does it then, [`Bridging::router_gone`]). The mark and the tables of
+    /// the bridges that went are cleaned up first, as the lock holder.
     fn release_bridge_lock(&self) {
+        self.settle(|held| held.bridges = false);
+    }
+
+    /// A subnet router that reserved the lock ([`Bridging::routers`]) is
+    /// gone, its table removed: the last user lets the lock go.
+    #[cfg(target_os = "linux")]
+    fn router_gone(&self) {
+        self.settle(|held| held.routers = held.routers.saturating_sub(1));
+    }
+
+    /// Changes who relies on the lock and, when nobody does, cleans up the
+    /// mark and gives the lock back. The routing state is taken before
+    /// `held`, as [`Bridging::routers`] does; a lock that goes also
+    /// forgets the router outcome that said it was held.
+    #[cfg(target_os = "linux")]
+    fn settle(&self, change: impl FnOnce(&mut Held)) {
+        let mut state = lock(&self.routing.state);
         let mut held = lock(&self.held);
-        if !held.bridges {
-            return;
+        change(&mut *held);
+        self.release_unused(&mut *held);
+        if held.lock.is_none() && matches!(state.outcome, Some(Ok(()))) {
+            state.outcome = None;
         }
-        held.bridges = false;
-        if held.routers {
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn settle(&self, change: impl FnOnce(&mut Held)) {
+        let mut held = lock(&self.held);
+        change(&mut *held);
+        self.release_unused(&mut *held);
+    }
+
+    /// With no bridge and no router left, removes what the mark names and
+    /// lets the lock go.
+    fn release_unused(&self, held: &mut Held) {
+        if held.bridges || held.routers > 0 || held.lock.is_none() {
             return;
         }
         let marked = self
@@ -598,10 +635,12 @@ impl Bridging {
         lock(&self.lock_denied).clone()
     }
 
-    /// Linux: makes sure this process may install subnet routers, once; the
-    /// first call decides for the life of the process. Shares the lock the
-    /// bridges hold at that moment, which a router then keeps for the life
-    /// of the process. Otherwise takes it
+    /// Linux: makes sure this process may install a subnet router and
+    /// reserves the host lock for it until [`Bridging::router_gone`]
+    /// ([`RouterTicket`]). The first call decides for as long as the lock
+    /// is held (a refusal: for the life of the process). Shares the lock the
+    /// bridges hold at that moment; the lock then stays while a router
+    /// runs. Otherwise takes it
     /// ([`mesh_bridge::lock::acquire_waiting`]), cleans
     /// up what an earlier process left, as the lock holder (no bridge of
     /// this process exists, since it did not hold the lock), and probes
@@ -614,11 +653,18 @@ impl Bridging {
     #[cfg(target_os = "linux")]
     fn routers(&self) -> Result<(), RouterRefusal> {
         let mut state = lock(&self.routing.state);
-        if let Some(outcome) = &state.outcome {
-            return outcome.clone();
+        let outcome = match &state.outcome {
+            Some(outcome) => outcome.clone(),
+            None => {
+                let outcome = self.take_routing_lock();
+                state.outcome = Some(outcome.clone());
+                outcome
+            }
+        };
+        if outcome.is_ok() {
+            // Under the routing state: a release cannot slip in between.
+            lock(&self.held).routers += 1;
         }
-        let outcome = self.take_routing_lock();
-        state.outcome = Some(outcome.clone());
         outcome
     }
 
@@ -628,7 +674,6 @@ impl Bridging {
         let mut held = lock(&self.held);
         if held.lock.is_some() {
             // A bridge holds it (cleaned up when it took it): share it.
-            held.routers = true;
             return Ok(());
         }
         let Some(dir) = self.dir.as_deref() else {
@@ -664,7 +709,6 @@ impl Bridging {
         }
         mesh_bridge::probe(self.host.as_ref()).map_err(|error| failed("nftables probe", error))?;
         held.lock = Some(taken);
-        held.routers = true;
         Ok(())
     }
 
@@ -2443,6 +2487,9 @@ fn route_subnets(
         RouterRefusal::Failed(format!("{context}: {error}"))
     };
     bridging.routers()?;
+    // From here the lock is reserved for this router until the ticket goes,
+    // on every way out.
+    let ticket = RouterTicket(Arc::clone(bridging));
     let Some(dir) = bridging.dir.clone() else {
         return Err(RouterRefusal::Failed("no active mark".to_owned()));
     };
@@ -2471,19 +2518,34 @@ fn route_subnets(
     let guard = RouterGuard {
         router,
         dir,
-        _bridging: Arc::clone(bridging),
+        _ticket: ticket,
     };
     Ok((guard, routed))
 }
 
-/// The router of one running network. Its tables go with it; the mark and
-/// the lock stay until the process ends ([`Inner::drop`]).
+/// The reservation of the host lock by one subnet router
+/// ([`Bridging::routers`]). Dropping it, after the router's table is gone,
+/// lets the last user release the lock and clean up the mark.
+#[cfg(target_os = "linux")]
+struct RouterTicket(Arc<Bridging>);
+
+#[cfg(target_os = "linux")]
+impl Drop for RouterTicket {
+    fn drop(&mut self) {
+        self.0.router_gone();
+    }
+}
+
+/// The router of one running network. Its table goes with it; the lock and
+/// the mark stay while another router or a bridge runs, and go with the
+/// last one ([`RouterTicket`]).
 #[cfg(target_os = "linux")]
 struct RouterGuard {
     router: mesh_bridge::Router,
     dir: Arc<HostDir>,
-    /// Keeps the host lock until the router is gone, however late.
-    _bridging: Arc<Bridging>,
+    /// Declared last: dropped after the router, so the lock outlives its
+    /// table, however the guard ends.
+    _ticket: RouterTicket,
 }
 
 #[cfg(target_os = "linux")]
@@ -3846,14 +3908,160 @@ mod tests {
         // on.
         let content = mesh_bridge::mark::read(&host_of(&dir)).unwrap();
         assert!(content.ipv4_forward_was_off);
-        // A network that stops removes its table only.
+        // The mark and the lock stay while the router runs.
+        assert!(mesh.inner.bridging.holds_lock());
+        // The last router that stops removes its table, and with nothing
+        // left that relies on the host the mark goes, forwarding is put
+        // back and the lock is released (it used to stay until exit).
         let guard = side.forwarder.expect("a router");
         assert!(guard.shutdown().is_empty());
-        assert!(mark_of(&dir).exists());
-        // The process cleans up at exit: the mark goes, forwarding is put
-        // back.
+        assert!(!mark_of(&dir).exists());
+        assert!(!mesh.inner.bridging.holds_lock());
+        drop(HostLock::acquire(&host_of(&dir)).expect("released with the last router"));
         drop(mesh);
         assert!(!mark_of(&dir).exists());
+        remove_beside(&dir);
+    }
+
+    /// Routes `lan` through `route_side` on `bridging` and returns the guard.
+    #[cfg(target_os = "linux")]
+    fn start_router(bridging: &Arc<Bridging>) -> Box<dyn serve::HostForwarder> {
+        let settings = gateway(false, &["192.168.10.0/24"]);
+        let mut report = serve::HostReport::default();
+        let side = route_side(
+            bridging,
+            &settings,
+            "anixmesh-0",
+            &[lan("192.168.10.0/24")],
+            &mut report,
+        );
+        assert_eq!(side.carried, vec![lan("192.168.10.0/24")]);
+        side.forwarder.expect("a router")
+    }
+
+    /// A network with a bridge also runs a router. When it goes, the bridge
+    /// is removed first and the router with it: the mark goes and the lock
+    /// is released, and a bridge added later takes the lock afresh.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bridge_and_router_network_that_goes_releases_mark_and_lock() {
+        let dir = temp_dir("bridge-router-release");
+        remove_beside(&dir);
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, true, &host);
+        let bridging = Arc::clone(&mesh.inner.bridging);
+        bridging.take_bridge_lock().expect("free");
+        bridging.mark_active(&[]).expect("marked");
+        let router = start_router(&bridging);
+        assert!(mark_of(&dir).exists());
+        // The router of the network stops first; the bridge still counts.
+        router_guard_shutdown(router);
+        // The bridge still counts: nothing is released.
+        assert!(bridging.holds_lock());
+        assert!(mark_of(&dir).exists());
+        bridging.release_bridge_lock();
+        assert!(!bridging.holds_lock());
+        assert!(!mark_of(&dir).exists());
+        drop(HostLock::acquire(&host_of(&dir)).expect("released"));
+        // A bridge added later takes the lock again.
+        bridging.take_bridge_lock().expect("re-acquired");
+        assert!(bridging.holds_lock());
+        assert_eq!(
+            HostLock::acquire(&host_of(&dir)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        bridging.release_bridge_lock();
+        assert!(!bridging.holds_lock());
+        drop(bridging);
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn router_guard_shutdown(guard: Box<dyn serve::HostForwarder>) {
+        assert!(guard.shutdown().is_empty());
+    }
+
+    /// A router-only network that goes releases the lock, and a router that
+    /// comes later takes it again (and cleans up under it again).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_router_only_network_that_goes_releases_the_lock_and_a_later_one_retakes_it() {
+        let dir = temp_dir("router-only-release");
+        remove_beside(&dir);
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, false, &host);
+        let bridging = Arc::clone(&mesh.inner.bridging);
+        let router = start_router(&bridging);
+        assert!(bridging.holds_lock());
+        assert!(mark_of(&dir).exists());
+        router_guard_shutdown(router);
+        assert!(!bridging.holds_lock());
+        assert!(!mark_of(&dir).exists());
+        drop(HostLock::acquire(&host_of(&dir)).expect("released"));
+        // Another node program may take the lock meanwhile; once it lets
+        // go, the next router takes it again.
+        let calls = host.calls();
+        let router = start_router(&bridging);
+        assert!(bridging.holds_lock());
+        assert!(
+            host.calls() > calls,
+            "the lock was taken and cleaned under again"
+        );
+        router_guard_shutdown(router);
+        assert!(!bridging.holds_lock());
+        drop(bridging);
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    /// Two routers share the lock; the lock goes with the last one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_lock_stays_while_any_router_runs() {
+        let dir = temp_dir("two-routers");
+        remove_beside(&dir);
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, false, &host);
+        let bridging = Arc::clone(&mesh.inner.bridging);
+        let first = start_router(&bridging);
+        let second = start_router(&bridging);
+        router_guard_shutdown(first);
+        assert!(bridging.holds_lock());
+        assert!(mark_of(&dir).exists());
+        router_guard_shutdown(second);
+        assert!(!bridging.holds_lock());
+        assert!(!mark_of(&dir).exists());
+        drop(bridging);
+        drop(mesh);
+        remove_beside(&dir);
+    }
+
+    /// A router that still runs keeps the lock and the mark when the bridge
+    /// goes: the mark also records what the router's table and forwarding
+    /// need, and a cleanup would remove the router's table under it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_router_keeps_the_lock_and_mark_when_the_bridge_goes() {
+        let dir = temp_dir("router-outlives-bridge");
+        remove_beside(&dir);
+        let host = Arc::new(CountingHost::default());
+        let mesh = open_on(&dir, true, &host);
+        let bridging = Arc::clone(&mesh.inner.bridging);
+        bridging.take_bridge_lock().expect("free");
+        let router = start_router(&bridging);
+        bridging.release_bridge_lock();
+        assert!(bridging.holds_lock());
+        assert!(mark_of(&dir).exists());
+        assert_eq!(
+            HostLock::acquire(&host_of(&dir)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        router_guard_shutdown(router);
+        assert!(!bridging.holds_lock());
+        assert!(!mark_of(&dir).exists());
+        drop(bridging);
+        drop(mesh);
         remove_beside(&dir);
     }
 

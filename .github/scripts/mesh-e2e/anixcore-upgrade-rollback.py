@@ -140,8 +140,12 @@ def drill(lab, machine, tag, previous, candidate):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and (bridge_tables(machine) or mark_path(machine).exists()):
             time.sleep(0.5)
-        require(not bridge_tables(machine) and not mark_path(machine).exists(),
-                f"{tag} upgrade: bridge rules or the mark stayed after the bridge went")
+        left = bridge_tables(machine)
+        marked = mark_path(machine)
+        require(not left and not marked.exists(),
+                f"{tag} upgrade: bridge rules or the mark stayed after the bridge went: "
+                f"bridge tables={left}, all tables={machine.nft_tables()}, "
+                f"mark={marked} exists={marked.exists()}")
         check_host_lock(machine, node, available=True)
         # A crash with a bridge installed leaves tables and the mark; the
         # next start of this build cleans them up under the lock.
