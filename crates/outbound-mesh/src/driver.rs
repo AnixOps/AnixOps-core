@@ -935,17 +935,22 @@ async fn until(at: Option<Instant>) {
 
 impl Snapshot {
     /// The refusal that explains why the network has no peer: a handshake
-    /// that did not complete, while no neighbour is up (a network with a
-    /// neighbour works, and the refusal is only a warning on stderr).
+    /// that did not complete, or unencrypted traffic dropped, while no
+    /// neighbour is up (a network with a neighbour works, and the refusal
+    /// is only a warning on stderr; unencrypted traffic is also an alert,
+    /// see [`Snapshot::unencrypted_refusal`]). It is `network.failure`.
     /// `docs/architecture/mesh-status.md`, "握手阶段被拒的记录".
     pub fn join_refusal(&self) -> Option<RefusalInfo> {
-        self.refusal
-            .filter(|info| info.kind.is_handshake() && self.neighbours.is_empty())
+        self.refusal.filter(|_| self.neighbours.is_empty())
     }
 
-    /// Unencrypted traffic refused from a peer that is up.
+    /// Unencrypted traffic refused from a peer while a neighbour is up: the
+    /// network works, so this is an alert (`unencrypted_refused` in
+    /// `alerts[]`), never `network.failure`. Without a neighbour the same
+    /// record is [`Snapshot::join_refusal`].
     pub fn unencrypted_refusal(&self) -> Option<RefusalInfo> {
-        self.refusal.filter(|info| !info.kind.is_handshake())
+        self.refusal
+            .filter(|info| !info.kind.is_handshake() && !self.neighbours.is_empty())
     }
 }
 
@@ -2540,8 +2545,13 @@ mod tests {
             ..alone
         };
         assert_eq!(joined.join_refusal(), None);
-        // Unencrypted traffic comes from a peer that is up.
-        let plain = refused(Refusal::UnencryptedRefused, None);
+        assert_eq!(Snapshot::default().join_refusal(), None);
+    }
+
+    #[test]
+    fn unencrypted_traffic_is_a_failure_alone_and_an_alert_with_neighbours() {
+        let plain = refused(Refusal::UnencryptedRefused, Some("192.0.2.9:40000"));
+        // With a neighbour the network works: an alert, not a failure.
         let joined = Snapshot {
             neighbours: vec![7],
             refusal: Some(plain),
@@ -2549,7 +2559,20 @@ mod tests {
         };
         assert_eq!(joined.join_refusal(), None);
         assert_eq!(joined.unencrypted_refusal(), Some(plain));
-        assert_eq!(Snapshot::default().join_refusal(), None);
+        // Without one it explains why the network has no peer.
+        let alone = Snapshot {
+            refusal: Some(plain),
+            ..Snapshot::default()
+        };
+        assert_eq!(alone.join_refusal(), Some(plain));
+        assert_eq!(alone.unencrypted_refusal(), None);
+        // No record: neither.
+        let none = Snapshot {
+            neighbours: vec![7],
+            ..Snapshot::default()
+        };
+        assert_eq!(none.join_refusal(), None);
+        assert_eq!(none.unencrypted_refusal(), None);
     }
 
     #[test]

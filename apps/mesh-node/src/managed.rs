@@ -2886,10 +2886,10 @@ fn fill_running(
             reason: path.reason.map(Reason::as_str),
         })
         .collect();
-    // One reason, the more pressing first: a handshake that did not
-    // complete while no peer is up, then no configured peer reached, then
-    // a refused member, then unencrypted traffic
-    // (docs/architecture/mesh-status.md).
+    // One reason, the more pressing first: a refusal (handshake that did
+    // not complete, or unencrypted traffic) while no peer is up, then no
+    // configured peer reached, then a refused member. Unencrypted traffic
+    // with a neighbour is an alert below (docs/architecture/mesh-status.md).
     let unreachable =
         !settings.peers.is_empty() && snapshot.neighbours.is_empty() && up >= UNREACHABLE_AFTER;
     status.failure = if let Some(info) = snapshot.join_refusal() {
@@ -2899,13 +2899,11 @@ fn fill_running(
             code: FailureCode::UnreachablePeers,
             detail: settings.peers.len().to_string(),
         })
-    } else if let Some(peer) = snapshot.not_native {
-        Some(NetworkFailure {
+    } else {
+        snapshot.not_native.map(|peer| NetworkFailure {
             code: FailureCode::PeerNotNative,
             detail: peer.to_string(),
         })
-    } else {
-        snapshot.unencrypted_refusal().map(NetworkFailure::refused)
     };
     status.rejected_advertisements = snapshot.rejected_advertisements;
     status.overlaps.clone_from(&snapshot.overlaps);
@@ -3006,6 +3004,20 @@ fn fill_running(
                 "{} advertised prefixes are not sent: route information has no room left for them",
                 snapshot.left_out_subnets
             ),
+        });
+    }
+    // Unencrypted traffic dropped while a neighbour is up: the network
+    // works, so it is an alert and not `network.failure`
+    // (docs/architecture/mesh-status.md).
+    if let Some(info) = snapshot.unencrypted_refusal() {
+        status.alerts.push(Alert {
+            code: AlertCode::UnencryptedRefused,
+            address: None,
+            peer: String::new(),
+            detail: info
+                .remote
+                .map(|address| address.to_string())
+                .unwrap_or_default(),
         });
     }
     for peer in &snapshot.refused_key_changes {
@@ -5838,24 +5850,58 @@ mod tests {
             failure(UNREACHABLE_AFTER, &connected).map(|failure| failure.code),
             Some(FailureCode::PeerNotNative)
         );
-        // Unencrypted traffic is reported even then, after the others.
+        // Unencrypted traffic with a neighbour is not a failure: the
+        // network works, so it is an alert.
         let unencrypted = Snapshot {
             neighbours: vec![3],
             refusal: refusal(Refusal::UnencryptedRefused, Some("192.0.2.6:1")),
             ..Snapshot::default()
         };
-        assert_eq!(
-            failure(UNREACHABLE_AFTER, &unencrypted).map(|failure| failure.code),
-            Some(FailureCode::UnencryptedRefused)
-        );
+        let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+        fill_running(&mut status, &base, &unencrypted, UNREACHABLE_AFTER, &[]);
+        assert_eq!(status.failure, None);
+        let alerts: Vec<_> = status
+            .alerts
+            .iter()
+            .filter(|alert| alert.code == AlertCode::UnencryptedRefused)
+            .collect();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].detail, "192.0.2.6:1");
+        assert_eq!(alerts[0].address, None);
+        assert_eq!(alerts[0].peer, "");
+        // The other failures are untouched by it.
         let both = Snapshot {
             not_native: Some(44),
-            ..unencrypted
+            ..unencrypted.clone()
         };
         assert_eq!(
             failure(UNREACHABLE_AFTER, &both).map(|failure| failure.code),
             Some(FailureCode::PeerNotNative)
         );
+        // Without a neighbour it is the failure, as the other refusals are,
+        // and not an alert.
+        let alone = Snapshot {
+            neighbours: Vec::new(),
+            ..unencrypted.clone()
+        };
+        let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+        fill_running(&mut status, &base, &alone, Duration::ZERO, &[]);
+        let failure = status.failure.expect("a failure");
+        assert_eq!(failure.code, FailureCode::UnencryptedRefused);
+        assert_eq!(failure.detail, "192.0.2.6:1");
+        assert!(status
+            .alerts
+            .iter()
+            .all(|alert| alert.code != AlertCode::UnencryptedRefused));
+        // No record (expired): neither.
+        let expired = Snapshot {
+            refusal: None,
+            ..unencrypted
+        };
+        let mut status = ManagedNetworkStatus::stopped("mesh-cn", "");
+        fill_running(&mut status, &base, &expired, UNREACHABLE_AFTER, &[]);
+        assert_eq!(status.failure, None);
+        assert!(status.alerts.is_empty());
     }
 
     #[test]

@@ -491,6 +491,12 @@ pub enum AlertCode {
     /// Some prefixes this node would advertise do not fit in route
     /// information (at most 256 entries); `detail` says how many.
     SubnetsLeftOut,
+    /// A peer sent unencrypted traffic that this node dropped, while the
+    /// network has a neighbour and works (spec §7.1, §7.6). Without a
+    /// neighbour it is `network.failure` instead. `detail` is the peer's
+    /// transport address (`IP:port`, empty when unknown); `address` and
+    /// `peer` are empty.
+    UnencryptedRefused,
 }
 
 /// Why a `PUT /v1/mesh` was not applied.
@@ -869,6 +875,7 @@ mod tests {
             (AlertCode::AdvertiseWithdrawn, "advertise_withdrawn"),
             (AlertCode::SubnetRouterLockHeld, "subnet_router_lock_held"),
             (AlertCode::SubnetsLeftOut, "subnets_left_out"),
+            (AlertCode::UnencryptedRefused, "unencrypted_refused"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), text);
         }

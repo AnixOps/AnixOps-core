@@ -1,0 +1,1 @@
+- 组网：有邻居、网络正常时，`unencrypted_refused` 不再作为 `network.failure` 上报，客户端不会再把已加入且在工作的网络显示成「已拒绝加入」。该码现在与其他被拒原因一致，只在网络没有邻居时进入 `network.failure`；有邻居时，受管节点在 `networks[].alerts[]` 给出同名告警 `unencrypted_refused`（`detail` 为对端地址），嵌入式引擎只写 stderr 告警。`anixops-mesh run` 状态行的 `refused` 仍是记录，不受影响。
