@@ -518,11 +518,12 @@ impl Node {
     }
 
     async fn resolve_system(&self, host: &str) -> io::Result<IpAddr> {
-        let lookup = tokio::net::lookup_host((host, 0));
+        let lookup = engine_outbound::host_resolver::lookup(host, 0);
         let addresses = tokio::time::timeout(RESOLVE_TIMEOUT, lookup)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "domain did not resolve"))??;
         addresses
+            .into_iter()
             .map(|address| address.ip())
             .find(|address| self.usable(*address))
             .ok_or_else(no_usable_address)

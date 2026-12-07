@@ -59,13 +59,15 @@ type Lookup = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
 
 /// The endpoint's addresses, IPv4 first, for `server` (a name or an IP
 /// literal, IPv6 with or without brackets). The engine's own sockets never
-/// route through a tunnel, so the system resolver is safe to use for it.
+/// route through a tunnel, so the system resolver is safe to use for it,
+/// unless the host installed a [`engine_outbound::host_resolver`] because the
+/// system resolver is the engine's own fake DNS.
 pub async fn resolve(server: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let host = host(server);
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
     }
-    let lookup = tokio::net::lookup_host((host, port));
+    let lookup = engine_outbound::host_resolver::lookup(host, port);
     let addresses = tokio::time::timeout(RESOLVE_TIMEOUT, lookup)
         .await
         .map_err(|_| not_resolved(io::ErrorKind::TimedOut))??;
