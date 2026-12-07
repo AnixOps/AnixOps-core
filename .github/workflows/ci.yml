@@ -966,11 +966,12 @@ jobs:
             sh -n "apps/mesh-node/install/${script}"
             shellcheck --shell=sh "apps/mesh-node/install/${script}"
           done
-          for script in build-mesh-node.sh mesh-device-certs.sh mesh-device-smoke-macos.sh mesh-device-privdrop-linux.sh; do
+          for script in build-mesh-node.sh mesh-device-certs.sh mesh-device-smoke-macos.sh mesh-device-privdrop-linux.sh mesh-node-installer-test.sh; do
             shellcheck --shell=bash ".github/scripts/${script}"
           done
           python3 -m py_compile .github/scripts/mesh-device-mock-control.py \
             .github/scripts/mesh-installer-origin.py \
+            .github/scripts/mesh-node-installer-origin.py \
             .github/scripts/mesh-e2e/device-address-reassignment.py
           # The Windows installers and the smoke test must at least parse;
           # they run in the desktop build job.
@@ -1116,6 +1117,20 @@ jobs:
           sudo python3 .github/scripts/mesh-e2e/device-address-reassignment.py \
             "${PWD}/dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl"
 
+      # install-linux.sh for real, as root, against systemd: first install,
+      # install over the running node, wrong SHA-256, a build that does not
+      # start (old version restored), uninstall; downloads over https from a
+      # local origin whose private CA the runner trusts. Node builds are a
+      # stand-in, the real one does not list `run` yet (see the script).
+      - name: Node installer (Linux, systemd)
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          .github/scripts/mesh-node-installer-test.sh \
+            "${PWD}/dist/mesh-node/anixops-mesh-ci-x86_64-unknown-linux-musl" \
+            "${RUNNER_TEMP}/mesh-node-installer"
+
   mesh-node-desktop:
     name: Mesh node desktop build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
@@ -1197,6 +1212,19 @@ jobs:
         run: |
           set -euo pipefail
           .github/scripts/mesh-device-smoke-macos.sh "${PWD}/dist/mesh-node/anixops-mesh-ci-${TARGET}" "${RUNNER_TEMP}/mesh-device"
+
+      # install-macos.sh for real as root against launchd: the same cases as
+      # on Linux (mesh-node-installer-test.sh), including installation over
+      # the running daemon.
+      - name: Node installer (macOS, launchd)
+        if: runner.os == 'macOS'
+        timeout-minutes: 8
+        shell: bash
+        env:
+          TARGET: aarch64-apple-darwin
+        run: |
+          set -euo pipefail
+          .github/scripts/mesh-node-installer-test.sh "${PWD}/dist/mesh-node/anixops-mesh-ci-${TARGET}" "${RUNNER_TEMP}/mesh-node-installer"
 
       - name: Device service smoke certificates (Windows)
         if: matrix.targets == 'x86_64-pc-windows-msvc'
