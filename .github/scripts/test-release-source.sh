@@ -115,6 +115,21 @@ expect_rejection 'recent full Mesh failure masked by a selective pass' check_wor
 fixture="$(jq -sc '.' <<< "${ci}${mesh}${mesh_failed}${mesh_selective}${mesh_fixed}")"
 check_workflow_runs
 
+# Mesh interop is label-opt-in on pull requests: only its skipped pull_request run is excused.
+interop_pr_skipped="$(fixture_run 10 5 'Mesh interop (reference peer)' mesh-interop.yml pull_request release-prep skipped)"
+interop_pr_failed="$(fixture_run 11 5 'Mesh interop (reference peer)' mesh-interop.yml pull_request release-prep failure)"
+interop_push="$(fixture_run 12 5 'Mesh interop (reference peer)' mesh-interop.yml push release/0.4 success)"
+interop_push_skipped="$(fixture_run 13 5 'Mesh interop (reference peer)' mesh-interop.yml push release/0.4 skipped)"
+other_pr_skipped="$(fixture_run 14 6 OpenWrt openwrt.yml pull_request release-prep skipped)"
+fixture="$(jq -sc '.' <<< "${ci}${mesh}${interop_pr_skipped}${interop_push}")"
+check_workflow_runs
+fixture="$(jq -sc '.' <<< "${ci}${mesh}${interop_pr_skipped}${other_pr_skipped}")"
+expect_rejection 'skipped PR run of another workflow' check_workflow_runs
+fixture="$(jq -sc '.' <<< "${ci}${mesh}${interop_pr_failed}${interop_push}")"
+expect_rejection 'failed PR interop run' check_workflow_runs
+fixture="$(jq -sc '.' <<< "${ci}${mesh}${interop_pr_skipped}${interop_push_skipped}")"
+expect_rejection 'skipped interop push run on the release SHA' check_workflow_runs
+
 stable_fixture="$(mktemp -d)"
 trap 'rm -rf "${stable_fixture}"' EXIT
 

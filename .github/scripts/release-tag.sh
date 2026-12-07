@@ -100,7 +100,12 @@ check_workflow_runs() {
         (.path == ".github/workflows/mesh-e2e.yml"
           and .display_title == "Mesh end-to-end (10 rounds, all scenarios)")])
     | map(max_by([.created_at, .id, .run_attempt]))' <<< "${runs}")"
+  # Mesh interop runs on a pull request only with the opt-in `ci:interop` label
+  # (docs/mesh-interop.md); unlabelled, its pull_request run is `skipped`. That
+  # skip is not a blocker. Push/dispatch runs and failed labelled runs still are.
   blockers="$(jq -r '.[] | select(.status != "completed" or .conclusion != "success")
+    | select((.path == ".github/workflows/mesh-interop.yml" and .event == "pull_request"
+        and .conclusion == "skipped") | not)
     | "\(.name): \(.conclusion // .status) (\(.html_url))"' <<< "${latest_runs}")"
   if [[ -n "${blockers}" ]]; then
     printf '%s\n' "${blockers}" >&2
