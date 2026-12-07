@@ -4,7 +4,7 @@
 #
 #   install-device-macos.sh (--binary-url URL | --binary-file FILE) --binary-sha256 HEX
 #                           --control URL [--token-file FILE]
-#                           [--latency CODE=MS]... [--ca-file FILE]
+#                           [--latency CODE=MS]... [--ca-file FILE] [--discard-previous]
 #   install-device-macos.sh --uninstall [--purge]
 #
 # Places the program, enrolls the device with the one-time credential and
@@ -12,7 +12,8 @@
 # credential is read from --token-file, or asked for on the terminal; it
 # never goes on a command line. A device already enrolled (its state
 # directory holds a token) is not enrolled again: the program is replaced
-# and the daemon restarted. --uninstall stops and removes the daemon and the
+# and the daemon restarted (if the new program does not answer, the old
+# program and daemon definition are put back). --uninstall stops and removes the daemon and the
 # program and keeps the state directory (the device identity), unless
 # --purge is given. Run as root.
 #
@@ -39,6 +40,7 @@ ca_file=""
 latencies=""
 uninstall=0
 purge=0
+discard_previous=0
 
 log() { printf '%s\n' "anixops-mesh: $*" >&2; }
 die() { log "$*"; exit 1; }
@@ -56,6 +58,7 @@ while [ $# -gt 0 ]; do
       latencies="$latencies $2"; shift 2 ;;
     --uninstall) uninstall=1; shift ;;
     --purge) purge=1; shift ;;
+    --discard-previous) discard_previous=1; shift ;;
     *) die "unknown option $1" ;;
   esac
 done
@@ -85,6 +88,15 @@ if [ "$uninstall" -eq 1 ]; then
   exit 0
 fi
 
+# Left by a run that could not put everything back: the only copy of the old
+# program and daemon definition. Never deleted without being asked.
+PREV="$HOME_DIR/previous"
+if [ -e "$PREV" ] || [ -L "$PREV" ]; then
+  if [ "$discard_previous" -ne 1 ]; then
+    die "$PREV exists: an earlier run left the previous installation there. Restore from it (program, daemon definition), or rerun with --discard-previous to delete it. Nothing was changed."
+  fi
+fi
+
 if [ -z "$binary_sha256" ] || { [ -z "$binary_url" ] && [ -z "$binary_file" ]; }; then
   die "--binary-url or --binary-file, and --binary-sha256, are required"
 fi
@@ -96,7 +108,18 @@ case "$(uname -m)" in
 esac
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT INT TERM
+echo_off=0
+# An interrupt during the credential prompt must not leave the terminal
+# without echo.
+cleanup() {
+  if [ "$echo_off" -eq 1 ]; then
+    stty echo </dev/tty 2>/dev/null || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fetch() {
   case "$1" in https://*) ;; *) die "only https downloads are allowed" ;; esac
@@ -142,9 +165,11 @@ if [ "$enrolled" -eq 0 ]; then
   else
     [ -r /dev/tty ] || die "--token-file is required without a terminal"
     printf 'One-time credential: ' >/dev/tty
+    echo_off=1
     stty -echo </dev/tty
     IFS= read -r credential </dev/tty || credential=""
     stty echo </dev/tty
+    echo_off=0
     printf '\n' >/dev/tty
     (umask 077 && printf '%s\n' "$credential" >"$work/token")
     credential=""
@@ -174,7 +199,70 @@ else
   log "the device is already enrolled; replacing the program"
 fi
 
-stop_ours
+loaded() { launchctl print "system/$LABEL" >/dev/null 2>&1; }
+
+# bootout returns before the daemon is gone; bootstrap fails while the label
+# is still loaded.
+unload() {
+  stop_ours
+  waited=0
+  while loaded; do
+    waited=$((waited + 1))
+    [ "$waited" -le 60 ] || return 1
+    sleep 1
+  done
+}
+
+# The old program and daemon definition are kept until the new daemon
+# answers (0700, root only; beside the state, not in it).
+[ ! -L "$PREV" ] || die "$PREV is a link; remove it and run again"
+rm -rf "$PREV"
+install -d -o root -g wheel -m 0700 "$PREV"
+was_loaded=0
+loaded && was_loaded=1
+for pair in "bin:$BIN" "plist:$PLIST"; do
+  if [ -f "${pair#*:}" ]; then
+    cp -p "${pair#*:}" "$PREV/${pair%%:*}"
+  fi
+done
+
+# Puts the old installation back. A first installation has nothing to put
+# back: its program and daemon definition are removed (the enrolment is kept;
+# run again to retry).
+restore_previous() {
+  unload || log "warning: the new daemon could not be unloaded"
+  for pair in "bin:$BIN" "plist:$PLIST"; do
+    if [ -f "$PREV/${pair%%:*}" ]; then
+      cp -p "$PREV/${pair%%:*}" "${pair#*:}.anixops-new" && mv -f "${pair#*:}.anixops-new" "${pair#*:}"
+    else
+      rm -f "${pair#*:}"
+    fi
+  done
+  if [ "$was_loaded" -eq 1 ]; then
+    launchctl enable "system/$LABEL" >/dev/null 2>&1 || true
+    launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || true
+    answered=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if "$BIN" device-status --state-dir "$STATE" >/dev/null 2>&1; then
+        answered=1
+        break
+      fi
+      sleep 1
+    done
+    if [ "$answered" -eq 1 ]; then
+      restore_result="the previous version was restored and is running again"
+    else
+      restore_result="the previous files were restored but the previous daemon did not answer; see $LOG"
+    fi
+  elif [ -f "$PREV/bin" ]; then
+    restore_result="the previous files were restored; the daemon had not been loaded and was left unloaded"
+  else
+    restore_result="the program and the daemon definition this run created were removed; the enrolment is kept, run again to retry"
+  fi
+  rm -rf "$PREV"
+}
+
+unload || die "the running daemon did not stop; nothing was changed"
 install -o root -g wheel -m 0755 "$work/anixops-mesh" "$BIN"
 
 # Kept alive while the device has a token: when the panel refuses the token
@@ -216,20 +304,26 @@ cat >"$work/daemon.plist" <<EOF
 </dict>
 </plist>
 EOF
-plutil -lint "$work/daemon.plist" >/dev/null || die "the daemon definition is invalid"
+if ! plutil -lint "$work/daemon.plist" >/dev/null; then
+  restore_previous
+  die "the daemon definition is invalid; $restore_result"
+fi
 # The log is for the administrators only, like the state (umask 077 above
 # keeps the files the program makes owner-only too).
-[ ! -L "$LOG" ] || die "$LOG is a link; remove it and run again"
+if [ -L "$LOG" ]; then
+  restore_previous
+  die "$LOG is a link; remove it and run again ($restore_result)"
+fi
 touch "$LOG"
 chown root:admin "$LOG"
 chmod 0640 "$LOG"
 install -o root -g wheel -m 0644 "$work/daemon.plist" "$PLIST"
 
 launchctl enable "system/$LABEL" >/dev/null 2>&1 || true
-launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || {
-  rm -f "$PLIST"
-  die "launchd refused the daemon; see $LOG"
-}
+if ! launchctl bootstrap system "$PLIST" >/dev/null 2>&1; then
+  restore_previous
+  die "launchd refused the daemon: $restore_result; see $LOG"
+fi
 # The daemon answers on its status socket once it runs.
 answered=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -240,8 +334,8 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 if [ "$answered" -ne 1 ]; then
-  stop_ours
-  rm -f "$PLIST"
-  die "the device did not start or its status socket could not be made; see $LOG (the enrolment is kept; run again to retry)"
+  restore_previous
+  die "the device did not start or its status socket could not be made: $restore_result; see $LOG"
 fi
+rm -rf "$PREV"
 log "installed and running"
