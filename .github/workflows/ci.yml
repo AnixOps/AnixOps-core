@@ -205,6 +205,9 @@ jobs:
       - name: Test Core 0.5 upgrade receipt input binding (offline)
         run: python3 .github/scripts/mesh-e2e/test_core05_upgrade.py
 
+      - name: Test anixcore upgrade drill reply expectations (offline)
+        run: python3 .github/scripts/mesh-e2e/test_anixcore_upgrade_rollback.py
+
       - name: Release source and tag guards
         run: |
           bash .github/scripts/test-release-source.sh

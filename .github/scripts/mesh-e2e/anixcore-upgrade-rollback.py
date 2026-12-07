@@ -81,14 +81,70 @@ def default_on_state(node, label, tag):
             and "mesh_legacy_forwarding_v1" not in listed,
             f"{tag} {label}: expected {sorted(wanted)}, got {sorted(listed)}")
     for key in ("mesh_regions", "mesh_host_groups", "mesh_backbone", "mesh_paths"):
-        for body, code in rejected_bodies(key):
+        for index, (body, code) in enumerate(rejected_bodies(key)):
             reply = node.call("PUT", "/v1/mesh", body)
-            error = reply["body"].get("error", "") if isinstance(reply["body"], dict) else ""
-            require(not (reply["status"] == 400 and error.partition(":")[0] == code),
-                    f"{tag} {label}: {key} is default-on but the request was refused: {reply}")
-            require(key in ("mesh_regions", "mesh_backbone") or reply["status"] == 200,
-                    f"{tag} {label}: {key} section must be accepted, got {reply}")
+            # Evidence: the full answer of every request, status and body.
+            print(f"{tag} {label}: {key}[{index}] PUT /v1/mesh -> {reply['status']} {reply['body']}")
+            require_default_on_reply(tag, label, key, index, code, reply)
             node.put_mesh({"networks": []})
+
+
+# What a default-on node answers to the bodies of `rejected_bodies`, written
+# out as (status, error, installed network tag). Hard-coded from the handler,
+# not derived from the reply:
+# * regions[0] `{"networks": [], "region": null}`: parse() accepts the null
+#   section (crates/node-runtime/src/mesh.rs:417-428;
+#   RegionSection::from_value(null) is Ok(None),
+#   crates/outbound-mesh/src/region/directory.rs:358-361), the REGION_FEATURE
+#   gate (mesh.rs:221-228) passes, the empty network list applies and set_region(None) runs (mesh.rs:257):
+#   200, no network.
+# * regions[1] one valid network with `region_request: null`: parse() takes the
+#   null request (mesh.rs:392-399, RegionRequest::from_value(null) is
+#   Ok(None) at crates/outbound-mesh/src/region/request.rs:60-61), the
+#   REGION_REQUEST_FEATURE gate (mesh.rs:231-237) passes: 200, mesh-eu installed.
+# * backbone[0] `{"networks": [], "backbone": {}}`: the gate (mesh.rs:146-158)
+#   passes because the feature is listed, but `{}` is no valid section.
+#   parse_backbone (mesh.rs:413-416, 451-453) deserializes BackboneConfig
+#   (crates/outbound-mesh/src/backbone/config.rs:34-46), whose first required
+#   field is `id`, and describe() (mesh.rs:469-487) keeps serde's text:
+#   400 "backbone: missing field `id`" (NodeError::Mesh maps to 400 at
+#   crates/node-runtime/src/api.rs:370; the text is the body's `error`). A valid
+#   backbone needs a region network and a registered link kind, so the drill
+#   keeps the minimal body and pins this exact refusal instead.
+# * host_groups[0] / paths[0]: a valid network, 200, mesh-eu installed
+#   (gates at mesh.rs:193-218 pass).
+DEFAULT_ON_EXPECTED = {
+    ("mesh_regions", 0): (200, None, None),
+    ("mesh_regions", 1): (200, None, "mesh-eu"),
+    ("mesh_backbone", 0): (400, "backbone: missing field `id`", None),
+    ("mesh_host_groups", 0): (200, None, "mesh-eu"),
+    ("mesh_paths", 0): (200, None, "mesh-eu"),
+}
+
+
+def require_baseline_reply(reply, what):
+    """Any request of the default-on branch: some answer, and no server error."""
+    status = reply.get("status") if isinstance(reply, dict) else None
+    require(isinstance(status, int) and status != 0 and not 500 <= status <= 599,
+            f"{what}: no response or a server error: {reply}")
+
+
+def require_default_on_reply(tag, label, key, index, code, reply):
+    """The exact answer of a default-on node, never just 'not *_disabled'."""
+    what = f"{tag} {label}: {key}[{index}]"
+    require_baseline_reply(reply, what)
+    status, error, installed = DEFAULT_ON_EXPECTED[(key, index)]
+    body = reply["body"]
+    require(reply["status"] == status, f"{what}: expected status {status}, got {reply}")
+    if error is not None:
+        require(isinstance(body, dict) and body.get("error") == error,
+                f"{what}: expected error {error!r}, got {reply}")
+        return
+    require(isinstance(body, dict) and isinstance(body.get("networks"), list),
+            f"{what}: expected a status body with networks, got {reply}")
+    tags = [network.get("tag") for network in body["networks"]]
+    require((installed in tags) if installed else not tags,
+            f"{what}: expected network {installed!r} installed, got tags {tags}: {reply}")
 
 
 def default_on_network(node, label, tag):
