@@ -63,6 +63,7 @@ pub(crate) mod fd_budget;
 pub mod fetch;
 pub mod ffi;
 pub mod first_payload;
+pub mod host_resolver;
 #[cfg(any(feature = "local-proxy", feature = "dns-tls"))]
 pub mod http1;
 pub(crate) mod icmp;
@@ -204,6 +205,12 @@ pub struct EmbeddedRuntime {
     routed: Option<Arc<RoutedOutbound>>,
     interceptor: Option<Arc<dyn FlowInterceptor>>,
     tunnel: Option<Tunnel>,
+    /// Whether the dialer is the system one ([`Dialer::is_system`]): only
+    /// then do the engine's lookups go through [`host_resolver`].
+    system_dialer: bool,
+    /// The engine's lookup resolver while it is installed, see
+    /// [`host_resolver`].
+    host_resolver: Option<Arc<dyn engine_outbound::host_resolver::HostResolver>>,
     state: RuntimeState,
     last_error: Option<RuntimeErrorCode>,
     last_stats: TunnelStatsSnapshot,
@@ -270,6 +277,7 @@ impl EmbeddedRuntime {
         let bound = mesh.bind(registry);
         #[cfg(feature = "mesh")]
         let registry = &bound;
+        let system_dialer = dialer.is_system();
         config.install_tls_fingerprints();
         let interceptor = build_interceptor(&config)?;
         let plugin_rules = interceptor
@@ -333,6 +341,7 @@ impl EmbeddedRuntime {
         let mut runtime = Self::with_engine(config, engine);
         runtime.interceptor = interceptor;
         runtime.routed = routed;
+        runtime.system_dialer = system_dialer;
         #[cfg(feature = "mesh")]
         {
             runtime.mesh = mesh;
@@ -354,6 +363,8 @@ impl EmbeddedRuntime {
             routed: None,
             interceptor: None,
             tunnel: None,
+            system_dialer: false,
+            host_resolver: None,
             state: RuntimeState::Initialized,
             last_error: None,
             last_stats: TunnelStatsSnapshot::default(),
@@ -395,6 +406,7 @@ impl EmbeddedRuntime {
         match started {
             Ok(tunnel) => {
                 self.tunnel = Some(tunnel);
+                self.install_host_resolver();
                 // The profile is adopted now: its mesh networks are
                 // committed only after the tunnel runs.
                 #[cfg(feature = "mesh")]
@@ -410,6 +422,26 @@ impl EmbeddedRuntime {
                 "tunnel could not start",
             ))),
         }
+    }
+
+    /// Installs [`host_resolver::EngineHostResolver`] as the process-wide
+    /// lookup of the engine's own sockets, when the runtime routes with a
+    /// `dns` section, has Fake-IP on and uses the system dialer (a host's own
+    /// dialer resolves names itself). Removed by [`Self::stop`].
+    fn install_host_resolver(&mut self) {
+        let (true, Some(routed), Engine::Stack(dispatcher)) =
+            (self.system_dialer, &self.routed, &self.engine)
+        else {
+            return;
+        };
+        let Some(pool) = dispatcher.fake_ip() else {
+            return;
+        };
+        let resolver: Arc<dyn engine_outbound::host_resolver::HostResolver> = Arc::new(
+            host_resolver::EngineHostResolver::new(routed.resolver().clone(), pool.clone()),
+        );
+        engine_outbound::host_resolver::set_host_resolver(resolver.clone());
+        self.host_resolver = Some(resolver);
     }
 
     /// The url-test and fallback health checks and the remote rule set
@@ -444,6 +476,9 @@ impl EmbeddedRuntime {
     /// the next profile to take over; `mesh_engine_stop` before the stop
     /// ends it at once.
     pub fn stop(&mut self) {
+        if let Some(resolver) = self.host_resolver.take() {
+            engine_outbound::host_resolver::clear_host_resolver_if(&resolver);
+        }
         #[cfg(feature = "mesh")]
         self.mesh.release();
         #[cfg(feature = "local-proxy")]
