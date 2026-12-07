@@ -4,7 +4,7 @@
 #   install-device-windows.ps1 (-BinaryUrl URL | -BinaryFile FILE) -BinarySha256 HEX
 #                              (-WintunUrl URL | -WintunFile FILE) -WintunSha256 HEX
 #                              -Control URL [-TokenFile FILE]
-#                              [-Latency CODE=MS,...] [-CaFile FILE]
+#                              [-Latency CODE=MS,...] [-CaFile FILE] [-DiscardPrevious]
 #   install-device-windows.ps1 -Uninstall [-Purge]
 #
 # Places the program and wintun.dll, enrolls the device with the one-time
@@ -15,6 +15,15 @@
 # replaced and the service restarted. -Uninstall stops and deletes the
 # service and removes the program, and keeps the state directory (the
 # device identity) unless -Purge is given. Run as Administrator.
+#
+# Everything is downloaded, checked and run from a folder under
+# %ProgramData%\AnixOps\Mesh that only SYSTEM and the administrators can
+# write, never from a user's temporary folder. A program that is already
+# installed is backed up to %ProgramData%\AnixOps\Mesh\previous-device
+# first and put back, with its service, if the new one does not start. A
+# backup left by an earlier run that could not put everything back is never
+# overwritten: the script refuses to run until it is dealt with, or
+# -DiscardPrevious is given.
 
 [CmdletBinding()]
 param(
@@ -28,6 +37,7 @@ param(
     [string]$TokenFile = "",
     [string[]]$Latency = @(),
     [string]$CaFile = "",
+    [switch]$DiscardPrevious,
     [switch]$Uninstall,
     [switch]$Purge
 )
@@ -41,6 +51,8 @@ $Bin = Join-Path $ProgramDir "anixops-mesh.exe"
 $DataDir = Join-Path $env:ProgramData "AnixOps\Mesh"
 $State = Join-Path $DataDir "device"
 $CaPath = Join-Path $DataDir "device-control-ca.pem"
+$WintunPath = Join-Path $ProgramDir "wintun.dll"
+$PreviousDir = Join-Path $DataDir "previous-device"
 
 function Fail([string]$Message) {
     Write-Error "anixops-mesh: $Message" -ErrorAction Continue
@@ -87,16 +99,37 @@ function Protect-Directory([string]$Path) {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
+# Stops and deletes our service and waits until the service manager has
+# really removed it (it does that once every handle is closed; a service
+# registered again before that gets error 1072). Returns whether it is gone.
 function Stop-Ours {
     $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($null -ne $service) {
         Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
         & sc.exe delete $ServiceName | Out-Null
-        # The service manager deletes it once every handle is closed.
-        for ($i = 0; $i -lt 20 -and $null -ne (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue); $i++) {
+        for ($i = 0; $i -lt 60 -and $null -ne (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue); $i++) {
             Start-Sleep -Milliseconds 500
         }
     }
+    return ($null -eq (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue))
+}
+
+# A file just released by a process that is still exiting can stay locked
+# for a moment.
+function Copy-Retry([string]$From, [string]$To) {
+    for ($i = 0; ; $i++) {
+        try {
+            Copy-Item -Force -LiteralPath $From -Destination $To
+            return
+        } catch {
+            if ($i -ge 9) { throw }
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
+function Get-Sha256([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
 }
 
 # Puts back the forwarding, firewall rules and address translation a device
@@ -113,11 +146,12 @@ function Restore-Host {
 }
 
 if ($Uninstall) {
-    Stop-Ours
+    if (-not (Stop-Ours)) { Say "warning: the service is still marked for deletion; it goes away once the tools that hold it open (services.msc, Event Viewer) are closed" }
     Restore-Host
     if (Test-Path -LiteralPath $ProgramDir) { Remove-Item -Recurse -Force -LiteralPath $ProgramDir }
     if ($Purge) {
         if (Test-Path -LiteralPath $State) { Remove-Item -Recurse -Force -LiteralPath $State }
+        if (Test-Path -LiteralPath $PreviousDir) { Remove-Item -Recurse -Force -LiteralPath $PreviousDir }
         if (Test-Path -LiteralPath $CaPath) { Remove-Item -Force -LiteralPath $CaPath }
         Say "removed the service, the program and the device state; revoke the device in the panel"
     } else {
@@ -134,24 +168,121 @@ foreach ($entry in $Latency) {
     if ($entry -notmatch '^[A-Za-z0-9.-]+=[0-9.]+$') { Fail "-Latency takes CODE=MS" }
 }
 
+# What an earlier run could not put back is the only copy of the old
+# program: never delete it unasked.
+if ((Test-Path -LiteralPath $PreviousDir) -and -not $DiscardPrevious) {
+    Fail "$PreviousDir is the backup of an earlier run that could not put everything back; restore what it holds (program, wintun.dll) and remove it, or run again with -DiscardPrevious to delete it"
+}
+
 $arch = $env:PROCESSOR_ARCHITECTURE
 if ($arch -ne "AMD64" -and $arch -ne "ARM64") { Fail "unsupported architecture $arch" }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# A redirect could lead away from https; the checksum protects the content,
+# this refuses a download that did not end at an https address.
+function Get-ResponseUri($Response) {
+    $base = $Response.BaseResponse
+    if ($null -eq $base) { return $null }
+    if ($base.PSObject.Properties["ResponseUri"]) { return $base.ResponseUri }
+    if ($base.PSObject.Properties["RequestMessage"] -and $null -ne $base.RequestMessage) { return $base.RequestMessage.RequestUri }
+    return $null
+}
+# -File inputs are copied into the protected folder first and checked there,
+# so what was checked is what runs.
 function Get-Checked([string]$Url, [string]$File, [string]$Path, [string]$Sha256, [string]$What) {
     if ($Url) {
         if (-not $Url.StartsWith("https://")) { Fail "only https downloads are allowed" }
         Say "downloading $What"
-        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Path
+        $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Path -PassThru
+        $final = Get-ResponseUri $response
+        if ($null -eq $final -or $final.Scheme -ne "https") {
+            Remove-Item -Force -LiteralPath $Path -ErrorAction SilentlyContinue
+            Fail "the download of $What ended at an address that is not https; refusing it"
+        }
     } else {
         Copy-Item -LiteralPath $File -Destination $Path
     }
-    $actual = (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
-    if ($actual -ne $Sha256.ToLowerInvariant()) { Fail "checksum mismatch for $What" }
+    if ((Get-Sha256 $Path) -ne $Sha256.ToLowerInvariant()) { Fail "checksum mismatch for $What" }
 }
 
-$work = Join-Path ([IO.Path]::GetTempPath()) ("anixops-mesh-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $work | Out-Null
+# Staged under the protected data folder, never in the temporary folder of
+# the user who started the script (open to that user's other processes,
+# which could swap a checked program before it runs as SYSTEM or put a
+# library beside it). The folder is locked down before anything is written.
+Protect-Directory (Split-Path -Parent $DataDir)
+Protect-Directory $DataDir
+$work = Join-Path $DataDir ("staging-" + [Guid]::NewGuid().ToString("N"))
+Protect-Directory $work
+
+$Managed = @(
+    @{ Name = "anixops-mesh.exe"; Path = $Bin },
+    @{ Name = "wintun.dll"; Path = $WintunPath }
+)
+
+function Register-Service {
+    $command = "`"$Bin`" device --state-dir `"$State`""
+    New-Service -Name $ServiceName -DisplayName "AnixOps Mesh Device" -BinaryPathName $command -StartupType Automatic | Out-Null
+    # Restarted after a failure, five seconds apart. The program reports a
+    # refused token (exit code 8) as a clean stop, so it is not restarted
+    # until the device is enrolled again.
+    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "setting the recovery actions failed ($LASTEXITCODE)" }
+    & sc.exe failureflag $ServiceName 1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "setting the failure flag failed ($LASTEXITCODE)" }
+}
+
+# Starts the service; true once it answers on its status pipe.
+function Start-Confirmed {
+    try { Start-Service -Name $ServiceName } catch { }
+    for ($i = 0; $i -lt 10; $i++) {
+        & $Bin device-status --state-dir $State | Out-Null
+        if ($LASTEXITCODE -eq 0) { return $true }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
+# The program, wintun.dll and the service as they were before this run, or
+# only the removal of the new service when there was nothing before (the
+# enrolment is kept either way). Says what it did; returns whether that
+# state is back (and running again, if it ran before).
+function Restore-Previous {
+    if (-not (Stop-Ours)) { Say "warning: the new service is still marked for deletion" }
+    $ok = $true
+    foreach ($item in $Managed) {
+        $saved = Join-Path $PreviousDir $item.Name
+        try {
+            if (Test-Path -LiteralPath $saved) { Copy-Retry $saved $item.Path }
+            elseif (Test-Path -LiteralPath $item.Path) { Remove-Item -Force -LiteralPath $item.Path }
+        } catch {
+            $ok = $false
+            Say "warning: could not put back $($item.Path) ($($_.Exception.Message))"
+        }
+    }
+    if ($ok -and $HadService) {
+        try {
+            Register-Service
+            if ($WasRunning -and -not (Start-Confirmed)) { $ok = $false; Say "warning: the previous service was registered again but does not answer" }
+        } catch {
+            $ok = $false
+            Say "warning: could not register the previous service again ($($_.Exception.Message))"
+        }
+    }
+    if ($ok) {
+        Remove-Item -Recurse -Force -LiteralPath $PreviousDir -ErrorAction SilentlyContinue
+        if (-not $HadInstall) {
+            if ((Test-Path -LiteralPath $ProgramDir) -and @(Get-ChildItem -LiteralPath $ProgramDir -Force).Count -eq 0) { Remove-Item -Force -LiteralPath $ProgramDir -ErrorAction SilentlyContinue }
+            Say "there was no earlier installation: removed the new service, the program and wintun.dll this run created; the enrolment is kept"
+        }
+        elseif ($HadService -and $WasRunning) { Say "the previous program is back and running" }
+        elseif ($HadService) { Say "the previous program is back (the service was not running before and was not started)" }
+        else { Say "the previous program is back" }
+    } else {
+        Say "the previous state could not be restored completely; its files are kept in $PreviousDir"
+    }
+    return $ok
+}
+
 try {
     # The program runs from a folder of its own with wintun.dll beside it:
     # it loads the library from its own folder only.
@@ -173,8 +304,6 @@ try {
         if ($capabilities -notmatch ('"' + $command + '"')) { Fail "this build has no $command command" }
     }
 
-    Protect-Directory (Split-Path -Parent $DataDir)
-    Protect-Directory $DataDir
     Protect-Directory $State
 
     $enrolled = (Test-Path -LiteralPath (Join-Path $State "token")) -and (Test-Path -LiteralPath (Join-Path $State "device.json"))
@@ -188,10 +317,22 @@ try {
         } else {
             $secure = Read-Host -AsSecureString "One-time credential"
             $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+            $chars = $null
+            $octets = $null
             try {
-                [IO.File]::WriteAllText($credential, [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr))
+                # Copied as characters and bytes that are cleared again, not
+                # as a string that stays in memory until it is collected.
+                $chars = New-Object 'char[]' $secure.Length
+                for ($i = 0; $i -lt $chars.Length; $i++) {
+                    $chars[$i] = [char]([Runtime.InteropServices.Marshal]::ReadInt16($bstr, 2 * $i) -band 0xFFFF)
+                }
+                $octets = [Text.Encoding]::UTF8.GetBytes($chars)
+                [IO.File]::WriteAllBytes($credential, $octets)
             } finally {
+                if ($null -ne $chars) { [Array]::Clear($chars, 0, $chars.Length) }
+                if ($null -ne $octets) { [Array]::Clear($octets, 0, $octets.Length) }
                 [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+                $secure.Dispose()
             }
         }
         $enrollArgs = @("enroll", "--control", $Control, "--token-file", $credential, "--state-dir", $State)
@@ -218,33 +359,47 @@ try {
         Say "the device is already enrolled; replacing the program"
     }
 
-    Stop-Ours
-    New-Item -ItemType Directory -Force -Path $ProgramDir | Out-Null
-    Copy-Item -Force $download $Bin
-    Copy-Item -Force $wintun (Join-Path $ProgramDir "wintun.dll")
+    $oldService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $HadService = $null -ne $oldService
+    $WasRunning = $HadService -and ($oldService.Status -eq "Running")
+    $HadInstall = $HadService -or (Test-Path -LiteralPath $Bin)
 
-    $command = "`"$Bin`" device --state-dir `"$State`""
-    New-Service -Name $ServiceName -DisplayName "AnixOps Mesh Device" -BinaryPathName $command -StartupType Automatic | Out-Null
-    # Restarted after a failure, five seconds apart. The program reports a
-    # refused token (exit code 8) as a clean stop, so it is not restarted
-    # until the device is enrolled again.
-    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
-    if ($LASTEXITCODE -ne 0) { Stop-Ours; Fail "setting the recovery actions failed ($LASTEXITCODE)" }
-    & sc.exe failureflag $ServiceName 1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { Stop-Ours; Fail "setting the failure flag failed ($LASTEXITCODE)" }
+    # Back up the program and wintun.dll that are about to be replaced, in a
+    # protected folder. A backup that is still there was let through by
+    # -DiscardPrevious (the check at the start refuses otherwise).
+    if (Test-Path -LiteralPath $PreviousDir) { Remove-Item -Recurse -Force -LiteralPath $PreviousDir }
+    if ($HadInstall) {
+        Protect-Directory $PreviousDir
+        foreach ($item in $Managed) {
+            if (Test-Path -LiteralPath $item.Path) { Copy-Item -LiteralPath $item.Path -Destination (Join-Path $PreviousDir $item.Name) }
+        }
+    }
 
-    try { Start-Service -Name $ServiceName } catch { }
-    # The service answers on its status pipe once it runs.
-    $answered = $false
-    for ($i = 0; $i -lt 10; $i++) {
-        & $Bin device-status --state-dir $State | Out-Null
-        if ($LASTEXITCODE -eq 0) { $answered = $true; break }
-        Start-Sleep -Seconds 1
+    # The running program and its loaded wintun.dll cannot be overwritten:
+    # stop first (and wait for the service to be gone), then copy.
+    if (-not (Stop-Ours)) { Fail "the service $ServiceName is still marked for deletion; close the tools that hold it open (services.msc, Event Viewer) and run again" }
+    try {
+        New-Item -ItemType Directory -Force -Path $ProgramDir | Out-Null
+        Copy-Retry $download $Bin
+        Copy-Retry $wintun $WintunPath
+        # What is installed is what was checked.
+        if ((Get-Sha256 $Bin) -ne $BinarySha256.ToLowerInvariant()) { throw "the installed program does not match its checksum" }
+        if ((Get-Sha256 $WintunPath) -ne $WintunSha256.ToLowerInvariant()) { throw "the installed wintun.dll does not match its checksum" }
+        Register-Service
+    } catch {
+        Say "installing failed: $($_.Exception.Message)"
+        [void](Restore-Previous)
+        Fail "installation failed; see above for what was put back"
     }
-    if (-not $answered) {
-        Stop-Ours
-        Fail "the device did not start or its status pipe is held by another program; see $State\device.log (the enrolment is kept; run again to retry)"
+
+    if (-not (Start-Confirmed)) {
+        Say "the device did not start"
+        $restored = Restore-Previous
+        if ($restored -and $HadInstall) { Fail "the new program did not start or its status pipe is held by another program; the previous program was restored; see $State\device.log" }
+        if ($restored) { Fail "the device did not start or its status pipe is held by another program; the new service was removed; see $State\device.log (the enrolment is kept; run again to retry)" }
+        Fail "the device did not start, and the previous state could not be restored completely; see $State\device.log"
     }
+    Remove-Item -Recurse -Force -LiteralPath $PreviousDir -ErrorAction SilentlyContinue
     Say "installed and running"
 }
 finally {

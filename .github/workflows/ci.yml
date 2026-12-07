@@ -970,13 +970,14 @@ jobs:
             shellcheck --shell=bash ".github/scripts/${script}"
           done
           python3 -m py_compile .github/scripts/mesh-device-mock-control.py \
+            .github/scripts/mesh-installer-origin.py \
             .github/scripts/mesh-node-installer-origin.py \
             .github/scripts/mesh-e2e/device-address-reassignment.py
           # The Windows installers and the smoke test must at least parse;
           # they run in the desktop build job.
           pwsh -NoProfile -NonInteractive -Command '
             $failed = $false
-            foreach ($file in @("apps/mesh-node/install/install-windows.ps1", "apps/mesh-node/install/install-device-windows.ps1", ".github/scripts/mesh-device-smoke-windows.ps1")) {
+            foreach ($file in @("apps/mesh-node/install/install-windows.ps1", "apps/mesh-node/install/install-device-windows.ps1", ".github/scripts/mesh-device-smoke-windows.ps1", ".github/scripts/mesh-installer-test-lib.ps1", ".github/scripts/mesh-node-installer-test-windows.ps1")) {
               $errors = $null
               [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$errors) | Out-Null
               if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Host "${file}: $_" }; $failed = $true }
@@ -1243,6 +1244,29 @@ jobs:
             -Binary (Join-Path $PWD "dist/mesh-node/anixops-mesh-ci-$env:TARGET.exe") `
             -Wintun (Join-Path $env:RUNNER_TEMP "wintun\wintun.dll") `
             -Work (Join-Path $env:RUNNER_TEMP "mesh-device")
+
+      # install-windows.ps1 for real, with a stand-in node (the real build is
+      # not listed as runnable yet) served over https from a local origin
+      # with a private CA: first install, install over the running node,
+      # checksum mismatch, redirect to http, a build that does not start,
+      # uninstall. Each case runs under PowerShell 7 and Windows PowerShell
+      # 5.1. Runs on the x86_64 job only: the stand-in is built for this
+      # runner. See .github/scripts/mesh-node-installer-test-windows.ps1.
+      - name: Node installer certificates (Windows)
+        if: matrix.targets == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: |
+          set -euo pipefail
+          .github/scripts/mesh-device-certs.sh "${RUNNER_TEMP}/mesh-node-installer/certs"
+
+      - name: Node installer test (Windows)
+        if: matrix.targets == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .github/scripts/mesh-node-installer-test-windows.ps1 `
+            -Wintun (Join-Path $env:RUNNER_TEMP "wintun\wintun.dll") `
+            -Work (Join-Path $env:RUNNER_TEMP "mesh-node-installer")
 
   mesh-bridge-netns:
     name: Mesh external bridge (nftables)

@@ -8,6 +8,13 @@
 #   - running the installer again keeps the enrolment;
 #   - a revoked token stops the service, removes the token, is reported to
 #     the service manager as a clean stop and is not restarted;
+#   - installing again from https downloads (a local origin, private CA) over
+#     the running device works under PowerShell 7 and Windows PowerShell 5.1;
+#     a checksum mismatch or a download redirected to http changes nothing;
+#     a build that does not start is replaced by the previous program and
+#     the old service runs again (stand-in build, mesh-installer-standin.cs);
+#     a backup left in previous-device makes the installer refuse, with no
+#     change, unless -DiscardPrevious is given;
 #   - -Uninstall removes the service and the program and keeps the state,
 #     -Purge removes the state.
 # Runs as Administrator (GitHub's Windows runners).
@@ -55,9 +62,20 @@ function Count([string]$Kind) {
     return 0
 }
 
+. (Join-Path $PSScriptRoot "mesh-installer-test-lib.ps1")
+
 function Invoke-Installer([string[]]$Arguments) {
     & pwsh -NoProfile -File $installer @Arguments
     if ($LASTEXITCODE -ne 0) { Fail "the installer failed ($LASTEXITCODE)" }
+}
+
+function Device-Running([string]$Hash, [string]$Case) {
+    if ((Get-Service -Name $serviceName).Status -ne "Running") { Fail "${Case}: the service is not running" }
+    if ((Get-Sha256 $bin) -ne $Hash) { Fail "${Case}: the installed program is not the expected build" }
+    & $bin device-status --state-dir $state | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "${Case}: device-status does not answer" }
+    if (Test-Path -LiteralPath (Join-Path $env:ProgramData "AnixOps\Mesh\previous-device")) { Fail "${Case}: the backup was left behind" }
+    Assert-NoStaging (Join-Path $env:ProgramData "AnixOps\Mesh")
 }
 
 New-Item -ItemType Directory -Force -Path $mock | Out-Null
@@ -128,6 +146,67 @@ try {
     Write-Host "::endgroup::"
     if ((Count "enroll") -ne 1) { Fail "an enrolled device enrolled again" }
     if ((Get-Service -Name $serviceName).Status -ne "Running") { Fail "the service is not running after the second install" }
+
+    Write-Host "::group::Download, checksum, rollback (both shells)"
+    $www = Join-Path $Work "www"
+    New-Item -ItemType Directory -Force -Path $www | Out-Null
+    Copy-Item -Force -LiteralPath $Binary -Destination (Join-Path $www "anixops-mesh.exe")
+    Copy-Item -Force -LiteralPath $Wintun -Destination (Join-Path $www "wintun.dll")
+    New-StandIn (Join-Path $www "broken.exe") @("BROKEN")
+    $brokenSha = Get-Sha256 (Join-Path $www "broken.exe")
+    Add-TestCa (Join-Path $certs "ca.pem")
+    $origin = Start-Origin $www $certs
+    try {
+        foreach ($shell in @("pwsh", "powershell")) {
+            $good = @("-BinaryUrl", "$($origin.Url)/anixops-mesh.exe", "-BinarySha256", $binarySha,
+                "-WintunUrl", "$($origin.Url)/wintun.dll", "-WintunSha256", $wintunSha)
+            # Replaced from https downloads over the running, enrolled device.
+            $r = Invoke-InstallerIn $shell $installer $good
+            if ($r.Code -ne 0) { Fail "$shell install from https downloads failed" }
+            Device-Running (Get-Sha256 $Binary) "$shell download install"
+            if ((Count "enroll") -ne 1) { Fail "$shell an enrolled device enrolled again" }
+            $before = (Get-ServiceProcess $serviceName).Id
+
+            # A checksum mismatch, a wintun.dll mismatch and a redirect to http change nothing.
+            foreach ($case in @(
+                    @{ Name = "program"; Args = @("-BinaryUrl", "$($origin.Url)/anixops-mesh.exe", "-BinarySha256", $brokenSha, "-WintunUrl", "$($origin.Url)/wintun.dll", "-WintunSha256", $wintunSha); Match = "checksum mismatch" },
+                    @{ Name = "wintun.dll"; Args = @("-BinaryUrl", "$($origin.Url)/anixops-mesh.exe", "-BinarySha256", $binarySha, "-WintunUrl", "$($origin.Url)/wintun.dll", "-WintunSha256", $binarySha); Match = "checksum mismatch" },
+                    @{ Name = "redirect"; Args = @("-BinaryUrl", "$($origin.Url)/redirect-http/anixops-mesh.exe", "-BinarySha256", $binarySha, "-WintunUrl", "$($origin.Url)/wintun.dll", "-WintunSha256", $wintunSha); Match = "" })) {
+                $r = Invoke-InstallerIn $shell $installer $case.Args
+                if ($r.Code -eq 0) { Fail "$shell a refused $($case.Name) was accepted" }
+                if ($case.Match -and $r.Output -notmatch $case.Match) { Fail "$shell no '$($case.Match)' for the $($case.Name)" }
+                Device-Running (Get-Sha256 $Binary) "$shell refused $($case.Name)"
+                if ((Get-ServiceProcess $serviceName).Id -ne $before) { Fail "$shell the service was restarted by a refused install" }
+            }
+
+            # A build that does not start: the previous program and service come back.
+            $r = Invoke-InstallerIn $shell $installer @("-BinaryUrl", "$($origin.Url)/broken.exe", "-BinarySha256", $brokenSha,
+                "-WintunUrl", "$($origin.Url)/wintun.dll", "-WintunSha256", $wintunSha)
+            if ($r.Code -eq 0) { Fail "$shell a build that does not start was reported as installed" }
+            if ($r.Output -notmatch "previous program was restored") { Fail "$shell the failure did not say the previous program was restored" }
+            Device-Running (Get-Sha256 $Binary) "$shell start failure"
+            if ((Count "enroll") -ne 1) { Fail "$shell the rollback enrolled the device again" }
+
+            # A backup left by an earlier run is never deleted unasked: the
+            # installer refuses and changes nothing, until -DiscardPrevious.
+            $previousDevice = Join-Path $env:ProgramData "AnixOps\Mesh\previous-device"
+            New-Item -ItemType Directory -Force -Path $previousDevice | Out-Null
+            [IO.File]::WriteAllText((Join-Path $previousDevice "keep.txt"), "the only copy")
+            $before = (Get-ServiceProcess $serviceName).Id
+            $r = Invoke-InstallerIn $shell $installer $good
+            if ($r.Code -eq 0) { Fail "$shell the installer ran over a backup left by an earlier run" }
+            if ($r.Output -notmatch "DiscardPrevious") { Fail "$shell the refusal does not name -DiscardPrevious" }
+            if (-not (Test-Path -LiteralPath (Join-Path $previousDevice "keep.txt"))) { Fail "$shell the refused install deleted the backup" }
+            if ((Get-ServiceProcess $serviceName).Id -ne $before) { Fail "$shell the service was restarted by a refused install" }
+            $r = Invoke-InstallerIn $shell $installer ($good + @("-DiscardPrevious"))
+            if ($r.Code -ne 0) { Fail "$shell -DiscardPrevious did not let the install run" }
+            Device-Running (Get-Sha256 $Binary) "$shell -DiscardPrevious"
+        }
+    } finally {
+        Stop-Process -Id $origin.Process.Id -Force -ErrorAction SilentlyContinue
+        Remove-TestCa
+    }
+    Write-Host "::endgroup::"
 
     Write-Host "::group::Revoked token"
     New-Item -ItemType File -Path (Join-Path $mock "revoke") | Out-Null
