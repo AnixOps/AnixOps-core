@@ -240,6 +240,7 @@ jobs:
           # Routers with 16 MiB of flash keep about 8-10 MiB for packages;
           # the program may take at most 5 MiB of it (about 4 MiB today).
           # Raising the cap is a decision, not a fix for a failing build.
+          # The flash16 job builds the real image of a 16 MiB router.
           limit=$((5 * 1024 * 1024))
           {
             echo "### anixops-mesh (${{ matrix.target }})"
@@ -653,4 +654,164 @@ jobs:
           cat "${RUNNER_TEMP}/feed-server.out" 2> /dev/null || true
           if [ -s "${RUNNER_TEMP}/feed-server.pid" ]; then
             kill "$(cat "${RUNNER_TEMP}/feed-server.pid")" 2> /dev/null || true
+          fi
+
+  # R35: the packages must install on a router with 16 MiB of flash. A real
+  # device is built with the official OpenWrt Image Builder: the Cudy WR3000
+  # v1 (mediatek/filogic, package architecture aarch64_cortex-a53, 16 MiB SPI
+  # NOR flash), whose build refuses an image over the device's size limit.
+  # The default image and the image with our packages are built from the same
+  # release; the difference and the space left are reported and checked. The
+  # Image Builder is pinned by version and sha256 (also compared with the
+  # release's sha256sums), as the root file systems above are pinned by digest.
+  # This builds the firmware, it does not run on the device: the programs'
+  # installation is tested by the install job above.
+  flash16:
+    name: 16 MiB flash image (OpenWrt ${{ matrix.release }}, ${{ matrix.format }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix: >-
+        ${{ fromJSON(
+          (inputs.scope || 'primary') == 'full'
+          && '{"include": [
+            {"release": "24.10.8", "format": "ipk", "sha256": "cbf7b0914991f1462fa52de592fa515faeaafce7ccbca075a0363162524e991b"},
+            {"release": "25.12.6", "format": "apk", "sha256": "8ce0da1e2fb3d0454ebeb1e3df5705f2145e09ffe6f00d5077c18369719daf83"}
+          ]}'
+          || '{"include": [
+            {"release": "25.12.6", "format": "apk", "sha256": "8ce0da1e2fb3d0454ebeb1e3df5705f2145e09ffe6f00d5077c18369719daf83"}
+          ]}'
+        ) }}
+    env:
+      PROFILE: cudy_wr3000-v1
+      TARGET_PATH: mediatek/filogic
+      PACKAGE_ARCH: aarch64_cortex-a53
+      # The device's own limits. check-size of the image rule: IMAGE_SIZE
+      # 15424k (target/linux/mediatek/image/filogic.mk, device
+      # cudy_wr3000-v1), which the Image Builder enforces and the 25.12
+      # profiles.json repeats (file_size_limits.image). The "firmware"
+      # partition is 0xf10000 bytes of the 16 MiB NOR flash
+      # (mt7981b-cudy-wr3000-v1.dts); the writable overlay is made from what
+      # the image leaves of it.
+      IMAGE_LIMIT: "15794176"
+      FIRMWARE_PARTITION: "15859712"
+      # Room that must stay for the overlay (configuration, the device's
+      # identity and token, logs of the file system).
+      MIN_FREE: "524288"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openwrt-packages
+          path: dist/openwrt
+
+      - name: Image Builder
+        shell: bash
+        env:
+          RELEASE: ${{ matrix.release }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          name="openwrt-imagebuilder-${RELEASE}-mediatek-filogic.Linux-x86_64.tar.zst"
+          base="https://downloads.openwrt.org/releases/${RELEASE}/targets/${TARGET_PATH}"
+          work="${RUNNER_TEMP}/imagebuilder"
+          mkdir -p "${work}"
+          curl -fsSL --proto =https --retry 5 --retry-all-errors -o "${work}/${name}" "${base}/${name}"
+          curl -fsSL --proto =https --retry 5 --retry-all-errors -o "${work}/sha256sums" "${base}/sha256sums"
+          # The pinned digest, and the release's own list says the same.
+          echo "${SHA256}  ${work}/${name}" | sha256sum -c -
+          grep -Fx "${SHA256} *${name}" "${work}/sha256sums"
+          command -v zstd > /dev/null || sudo apt-get install -y --no-install-recommends zstd
+          tar --zstd -xf "${work}/${name}" -C "${work}"
+          mv "${work}/${name%.tar.zst}" "${work}/builder"
+          echo "BUILDER=${work}/builder" >> "${GITHUB_ENV}"
+
+      - name: Build the default image and the image with the packages
+        shell: bash
+        env:
+          FORMAT: ${{ matrix.format }}
+          RELEASE: ${{ matrix.release }}
+        run: |
+          set -euo pipefail
+          # Our packages of the device's architecture go in the builder's
+          # local package directory; the dependencies (kmod-tun, luci-base,
+          # ucode modules, ...) come from the release's package feeds, which
+          # the builder verifies.
+          cp dist/openwrt/anixops-mesh_*_"${PACKAGE_ARCH}.${FORMAT}" \
+            dist/openwrt/luci-app-anixops-mesh_*_all."${FORMAT}" "${BUILDER}/packages/"
+          ls -l "${BUILDER}/packages"
+          out="${RUNNER_TEMP}/images"
+          # The default image of the device.
+          make -C "${BUILDER}" image PROFILE="${PROFILE}" BIN_DIR="${out}/default"
+          # The same image with the program and its web interface; the build
+          # fails when the image does not fit the device (check-size).
+          make -C "${BUILDER}" image PROFILE="${PROFILE}" \
+            PACKAGES="anixops-mesh luci-app-anixops-mesh" BIN_DIR="${out}/mesh"
+          echo "IMAGES=${out}" >> "${GITHUB_ENV}"
+
+      - name: Image size against the device's flash
+        shell: bash
+        env:
+          RELEASE: ${{ matrix.release }}
+          FORMAT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          image_of() {
+            local files
+            files=("$1"/*-"${PROFILE}"-squashfs-sysupgrade.bin)
+            [ "${#files[@]}" = 1 ] && [ -f "${files[0]}" ] || { echo "::error::no sysupgrade image in $1"; exit 1; }
+            echo "${files[0]}"
+          }
+          base_image="$(image_of "${IMAGES}/default")"
+          mesh_image="$(image_of "${IMAGES}/mesh")"
+          base_size="$(stat -c %s "${base_image}")"
+          mesh_size="$(stat -c %s "${mesh_image}")"
+          # Both packages are in the image, and the manifest shows what else
+          # the packages pulled in.
+          manifest="$(ls "${IMAGES}"/mesh/*-"${PROFILE}".manifest)"
+          grep -E '^anixops-mesh ' "${manifest}"
+          grep -E '^luci-app-anixops-mesh ' "${manifest}"
+          # Package names of the two manifests (the first field of a line).
+          added="$(comm -13 <(awk '{ print $1 }' "$(ls "${IMAGES}"/default/*-"${PROFILE}".manifest)" | sort -u) \
+            <(awk '{ print $1 }' "${manifest}" | sort -u) | tr '\n' ' ')"
+          # A profiles.json that states the limit must agree with the pin.
+          limit_json="$(jq -r --arg p "${PROFILE}" '.profiles[$p].file_size_limits.image // empty' "${IMAGES}/mesh/profiles.json")"
+          if [ -n "${limit_json}" ] && [ "${limit_json}" != "${IMAGE_LIMIT}" ]; then
+            echo "::error::the profile states ${limit_json} bytes, the pinned limit is ${IMAGE_LIMIT}"
+            exit 1
+          fi
+          delta=$((mesh_size - base_size))
+          under_limit=$((IMAGE_LIMIT - mesh_size))
+          overlay_free=$((FIRMWARE_PARTITION - mesh_size))
+          {
+            echo "### 16 MiB flash image: Cudy WR3000 v1 (mediatek/filogic, ${PACKAGE_ARCH}), OpenWrt ${RELEASE} (${FORMAT})"
+            echo "Built with the official Image Builder (pinned by sha256); the build checks the image against the device's limit."
+            echo ""
+            echo "| | Bytes |"
+            echo "| --- | --- |"
+            echo "| Flash of the device (SPI NOR) | 16777216 |"
+            echo "| Firmware partition | ${FIRMWARE_PARTITION} |"
+            echo "| Image size limit (check-size) | ${IMAGE_LIMIT} |"
+            echo "| Default image | ${base_size} |"
+            echo "| Image with anixops-mesh and luci-app-anixops-mesh | ${mesh_size} |"
+            echo "| Added by our packages and their dependencies | ${delta} |"
+            echo "| Left under the image limit | ${under_limit} |"
+            echo "| Left in the firmware partition for the overlay | ${overlay_free} |"
+            echo "| Required for the overlay | ${MIN_FREE} |"
+            echo ""
+            echo "Packages in the image that the default image does not have: ${added}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "default ${base_size} bytes, with packages ${mesh_size} bytes, limit ${IMAGE_LIMIT}, overlay left ${overlay_free}"
+          if [ "${mesh_size}" -gt "${IMAGE_LIMIT}" ]; then
+            echo "::error::the image with the packages is ${mesh_size} bytes, over the ${IMAGE_LIMIT}-byte limit of the 16 MiB device"
+            exit 1
+          fi
+          if [ "${overlay_free}" -lt "${MIN_FREE}" ]; then
+            echo "::error::only ${overlay_free} bytes of the firmware partition are left for the overlay, ${MIN_FREE} are required"
+            exit 1
           fi
