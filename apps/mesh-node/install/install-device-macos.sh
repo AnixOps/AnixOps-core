@@ -4,7 +4,7 @@
 #
 #   install-device-macos.sh (--binary-url URL | --binary-file FILE) --binary-sha256 HEX
 #                           --control URL [--token-file FILE]
-#                           [--latency CODE=MS]... [--ca-file FILE]
+#                           [--latency CODE=MS]... [--ca-file FILE] [--discard-previous]
 #   install-device-macos.sh --uninstall [--purge]
 #
 # Places the program, enrolls the device with the one-time credential and
@@ -40,6 +40,7 @@ ca_file=""
 latencies=""
 uninstall=0
 purge=0
+discard_previous=0
 
 log() { printf '%s\n' "anixops-mesh: $*" >&2; }
 die() { log "$*"; exit 1; }
@@ -57,6 +58,7 @@ while [ $# -gt 0 ]; do
       latencies="$latencies $2"; shift 2 ;;
     --uninstall) uninstall=1; shift ;;
     --purge) purge=1; shift ;;
+    --discard-previous) discard_previous=1; shift ;;
     *) die "unknown option $1" ;;
   esac
 done
@@ -84,6 +86,15 @@ if [ "$uninstall" -eq 1 ]; then
     log "removed the daemon and the program; the device identity is kept in $STATE (--purge removes it)"
   fi
   exit 0
+fi
+
+# Left by a run that could not put everything back: the only copy of the old
+# program and daemon definition. Never deleted without being asked.
+PREV="$HOME_DIR/previous"
+if [ -e "$PREV" ] || [ -L "$PREV" ]; then
+  if [ "$discard_previous" -ne 1 ]; then
+    die "$PREV exists: an earlier run left the previous installation there. Restore from it (program, daemon definition), or rerun with --discard-previous to delete it. Nothing was changed."
+  fi
 fi
 
 if [ -z "$binary_sha256" ] || { [ -z "$binary_url" ] && [ -z "$binary_file" ]; }; then
@@ -204,7 +215,6 @@ unload() {
 
 # The old program and daemon definition are kept until the new daemon
 # answers (0700, root only; beside the state, not in it).
-PREV="$HOME_DIR/previous"
 [ ! -L "$PREV" ] || die "$PREV is a link; remove it and run again"
 rm -rf "$PREV"
 install -d -o root -g wheel -m 0700 "$PREV"

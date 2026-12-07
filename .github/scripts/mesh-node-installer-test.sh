@@ -13,8 +13,17 @@
 #   5. a new build that does not start: the old program, configuration and
 #      service definition are back and the old version runs again; on a fresh
 #      machine nothing is left;
-#   6. --uninstall removes the service definition, runs restore-host after the
-#      service has stopped, and keeps the configuration.
+#   6. --uninstall removes the service definition and the program, runs
+#      restore-host after the service has stopped, and keeps the
+#      configuration; --uninstall --purge removes the configuration and state too;
+#   7. takeover (the stand-in records its calls and a takeover record):
+#      a. fresh machine, takeover data file, new build that does not start: the
+#         takeover this run made is rolled back, exactly once;
+#      b. machine already taken over (a successful install with a data file),
+#         reinstall with the data file and a build that does not start: rollback
+#         is NOT called, the old node runs again, the record is unchanged;
+#   8. a previous/ left by an earlier run is never deleted unasked: the run is
+#      refused and changes nothing; with --discard-previous it goes on.
 #
 # The real build does not list `run` yet, so the node builds of 2 to 6 are a
 # small stand-in (mesh-node-installer-stub.c) that lists it: two good builds
@@ -24,7 +33,10 @@
 # forwarding) cannot be created without a running node, so the real program is
 # only run with it (exit status) here.
 #
-# Takeover profiles are not covered: the stand-in has no takeover.
+# The stand-in also has import, takeover and rollback: they record each call
+# in a log and keep a record file shaped like the real program's, so the
+# installer's own checks on it run. What the real takeover stops and starts
+# (other mesh programs on the host) is not covered.
 # Needs passwordless sudo, cc, openssl and python3 (GitHub's runners).
 #
 #   mesh-node-installer-test.sh REAL_BINARY WORK_DIR
@@ -36,6 +48,7 @@ work="${2:?usage: $0 REAL_BINARY WORK_DIR}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 scripts="${root}/.github/scripts"
 marker=/tmp/anixops-installer-test-restore-host
+takelog=/tmp/anixops-installer-test-takeover.log
 
 case "$(uname -s)" in
   Linux)
@@ -113,6 +126,23 @@ runs_installed_file() {
   fi
 }
 installed_version() { sudo "${bin}" version; }
+# Lines of the stand-in's call log that are exactly $1.
+calls() {
+  local n
+  n="$(grep -cx -- "$1" "${takelog}" 2>/dev/null || true)"
+  echo "${n:-0}"
+}
+profile_args() { echo "--profile-url https://localhost:$(cat "${work}/origin.port")/profile.json --profile-sha256 ${profile_sha}"; }
+record="${state}/takeover/takeover.json"
+# The record is pretty JSON; no steps is "steps": [].
+record_steps() {
+  local text
+  text="$(sudo cat "${record}" | tr -d ' \n')"
+  case "${text}" in
+    *'"steps":[]'*) echo none ;;
+    *) echo some ;;
+  esac
+}
 
 # Files and process of the installation, as one line.
 snapshot() {
@@ -141,7 +171,7 @@ reset_host() {
   else
     sudo rm -rf /Library/AnixOps/mesh /Library/Logs/anixops-mesh.log
   fi
-  sudo rm -f "${marker}"
+  sudo rm -f "${marker}" "${takelog}"
 }
 
 cleanup() {
@@ -161,11 +191,13 @@ mkdir -p "${work}/web" "${work}/certs"
 # Builds: the real program, two node builds that differ, one that fails.
 cp "${real}" "${work}/web/real"
 for version in 1 2; do
-  cc -O1 -DVERSION="\"stub-${version}\"" -DMARKER="\"${marker}\"" -DSTATUS_CMD="\"${status_cmd}\"" \
+  cc -O1 -DVERSION="\"stub-${version}\"" -DMARKER="\"${marker}\"" -DTAKELOG="\"${takelog}\"" -DSTATUS_CMD="\"${status_cmd}\"" \
     "${scripts}/mesh-node-installer-stub.c" -o "${work}/web/stub-${version}"
 done
-cc -O1 -DVERSION='"stub-bad"' -DFAIL=1 -DMARKER="\"${marker}\"" -DSTATUS_CMD="\"${status_cmd}\"" \
+cc -O1 -DVERSION='"stub-bad"' -DFAIL=1 -DMARKER="\"${marker}\"" -DTAKELOG="\"${takelog}\"" -DSTATUS_CMD="\"${status_cmd}\"" \
   "${scripts}/mesh-node-installer-stub.c" -o "${work}/web/stub-bad"
+printf '{"profile_version":1}\n' >"${work}/web/profile.json"
+profile_sha="$(file_sha "${work}/web/profile.json")"
 real_sha="$(file_sha "${work}/web/real")"
 v1_sha="$(file_sha "${work}/web/stub-1")"
 v2_sha="$(file_sha "${work}/web/stub-2")"
@@ -279,5 +311,78 @@ esac
 [ "$(sudo cat "${marker}" 2>/dev/null)" = "${expected}" ] \
   || fail "restore-host did not run after the service stopped ($(sudo cat "${marker}" 2>&1))"
 sudo test -f "${config}" || fail "the configuration was not kept"
+sudo test ! -e "${bin}" || fail "the program was left after the uninstall"
+grep -q "configuration" "${work}/out.log" || fail "the uninstall did not say what was kept"
+echo "::endgroup::"
+
+echo "::group::6b. Uninstall --purge"
+reset_host
+install_run stub-1 "${v1_sha}" --config "${work}/config-1.json"
+[ "${status}" -eq 0 ] || fail "the installation failed (${status})"
+sudo sh "${installer}" --uninstall --purge >"${work}/out.log" 2>&1 || fail "the purging uninstall failed"
+cat "${work}/out.log"
+sudo test ! -e "${bin}" || fail "the program was left"
+sudo test ! -e "${config}" || fail "--purge kept the configuration"
+sudo test ! -e "${state}" || fail "--purge kept the state"
+svc_known && fail "the service is still known"
+echo "::endgroup::"
+
+echo "::group::7a. Takeover this run made is rolled back when the new build does not start"
+reset_host
+# shellcheck disable=SC2046
+install_run stub-bad "${bad_sha}" $(profile_args)
+[ "${status}" -ne 0 ] || fail "the installer reported success for a build that does not start"
+expect_output "this run created were removed"
+[ "$(calls takeover)" = 1 ] || fail "takeover was called $(calls takeover) times, not once"
+[ "$(calls rollback)" = 1 ] || fail "rollback was called $(calls rollback) times, not once"
+[ "$(record_steps)" = none ] || fail "the takeover record still holds steps"
+sudo test ! -e "${bin}" || fail "the program was left"
+sudo test ! -e "${config}" || fail "the configuration was left"
+echo "::endgroup::"
+
+echo "::group::7b. An earlier takeover is kept when a reinstall does not start"
+reset_host
+# shellcheck disable=SC2046
+install_run stub-1 "${v1_sha}" $(profile_args)
+[ "${status}" -eq 0 ] || fail "the takeover installation failed (${status})"
+svc_active || fail "the service is not running after the takeover installation"
+[ "$(calls rollback)" = 0 ] || fail "rollback was called by a successful installation"
+[ "$(record_steps)" = some ] || fail "the takeover left no record"
+record_before="$(root_sha "${record}")"
+before="$(snapshot)"
+# shellcheck disable=SC2046
+install_run stub-bad "${bad_sha}" $(profile_args)
+[ "${status}" -ne 0 ] || fail "the installer reported success for a build that does not start"
+expect_output "the previous version was restored and is running again"
+expect_output "an earlier takeover was kept"
+[ "$(calls rollback)" = 0 ] || fail "rollback undid the earlier takeover"
+[ "$(root_sha "${record}")" = "${record_before}" ] || fail "the takeover record changed"
+[ "$(record_steps)" = some ] || fail "the earlier takeover was undone"
+svc_active || fail "the old service is not running again"
+runs_installed_file "$(svc_pid)" || fail "the process does not run the installed file"
+[ "$(installed_version)" = stub-1 ] || fail "the old program was not put back"
+after="$(snapshot)"
+[ "${after%% pid=*}" = "${before%% pid=*}" ] || fail "files differ after the restore: ${before} -> ${after}"
+sudo test ! -e "${state}/previous" || fail "the backup directory was left behind"
+echo "::endgroup::"
+
+echo "::group::8. A previous/ left behind is never deleted unasked"
+reset_host
+install_run stub-1 "${v1_sha}" --config "${work}/config-1.json"
+[ "${status}" -eq 0 ] || fail "the installation failed (${status})"
+sudo mkdir -m 0700 "${state}/previous"
+echo precious | sudo tee "${state}/previous/keep" >/dev/null
+before="$(snapshot)"
+install_run stub-2 "${v2_sha}" --config "${work}/config-2.json"
+[ "${status}" -ne 0 ] || fail "the installer ran over a previous/ it should have kept"
+expect_output "discard-previous"
+[ "$(snapshot)" = "${before}" ] || fail "the refused run changed the installation: ${before} -> $(snapshot)"
+[ "$(sudo cat "${state}/previous/keep")" = precious ] || fail "the previous/ directory was changed"
+[ "$(installed_version)" = stub-1 ] || fail "the program was replaced by a refused run"
+install_run stub-2 "${v2_sha}" --config "${work}/config-2.json" --discard-previous
+[ "${status}" -eq 0 ] || fail "the run with --discard-previous failed (${status})"
+[ "$(installed_version)" = stub-2 ] || fail "the new program was not installed"
+svc_active || fail "the service is not running"
+sudo test ! -e "${state}/previous" || fail "the previous/ directory was left behind"
 echo "::endgroup::"
 echo "node installer test passed (${os})"

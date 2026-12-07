@@ -4,8 +4,8 @@
 #   install-macos.sh --binary-url URL --binary-sha256 HEX
 #                    [--profile-url URL --profile-sha256 HEX]
 #                    [--config FILE] [--address CIDR] [--allow-unencrypted]
-#                    [--accept-confirmations] [--dry-run]
-#   install-macos.sh --uninstall
+#                    [--accept-confirmations] [--dry-run] [--discard-previous]
+#   install-macos.sh --uninstall [--purge]
 #
 # The panel generates the command with the exact URLs and SHA-256 values,
 # so every download is checked before it runs. The node runs as a launchd
@@ -44,6 +44,8 @@ allow_unencrypted=0
 accept_confirmations=0
 dry_run=0
 uninstall=0
+purge=0
+discard_previous=0
 
 log() { printf '%s\n' "anixops-mesh: $*" >&2; }
 die() { log "$*"; exit 1; }
@@ -60,6 +62,8 @@ while [ $# -gt 0 ]; do
     --accept-confirmations) accept_confirmations=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     --uninstall) uninstall=1; shift ;;
+    --purge) purge=1; shift ;;
+    --discard-previous) discard_previous=1; shift ;;
     *) die "unknown option $1" ;;
   esac
 done
@@ -84,8 +88,26 @@ if [ "$uninstall" -eq 1 ]; then
     "$BIN" rollback --state-dir "$STATE/takeover" --report "$STATE/rollback-report.json" >/dev/null \
       || die "rollback incomplete; see $STATE/rollback-report.json"
   fi
-  log "removed the daemon; configuration kept in $HOME_DIR"
+  # The program goes last: restore-host and rollback need it.
+  rm -f "$BIN"
+  rmdir "$PREFIX" 2>/dev/null || true
+  if [ "$purge" -eq 1 ]; then
+    rm -rf "$HOME_DIR" "$LOG"
+    log "removed the daemon, the program, the configuration and the state"
+  else
+    log "removed the daemon and the program; configuration and state kept in $HOME_DIR (--purge removes them)"
+  fi
   exit 0
+fi
+[ "$purge" -eq 0 ] || die "--purge goes with --uninstall"
+
+# Left by a run that could not put everything back: the only copy of the old
+# program and configuration. Never deleted without being asked.
+PREV="$STATE/previous"
+if [ -e "$PREV" ] || [ -L "$PREV" ]; then
+  if [ "$discard_previous" -ne 1 ]; then
+    die "$PREV exists: an earlier run left the previous installation there. Restore from it (program, mesh.json, takeover-profile.json, daemon definition), or rerun with --discard-previous to delete it. Nothing was changed."
+  fi
 fi
 
 if [ -z "$binary_url" ] || [ -z "$binary_sha256" ]; then
@@ -190,22 +212,24 @@ daemon_pid() {
 }
 
 # bootout returns before the daemon is gone; bootstrap fails while the label
-# is still loaded.
+# is still loaded. The node may take about 43 s to undo its host changes;
+# ExitTimeOut in the plist is 60, so wait a little longer than that.
 unload() {
   stop_ours
   waited=0
   while loaded; do
     waited=$((waited + 1))
-    [ "$waited" -le 30 ] || return 1
+    [ "$waited" -le 75 ] || return 1
     sleep 1
   done
 }
 
 # Kept until the new version runs (0700, root only; it holds the old
 # configuration).
-PREV="$STATE/previous"
 was_loaded=0
 takeover_done=0
+takeover_kept=0
+no_start=0
 rm -rf "$PREV"
 install -d -o root -g wheel -m 0700 "$PREV"
 [ -d "$PREV" ] && [ ! -L "$PREV" ] || die "$PREV is not a directory"
@@ -229,6 +253,7 @@ put_back() {
 restore_previous() {
   unload || log "warning: the new daemon could not be unloaded"
   rollback_failed=0
+  # Only a takeover this run performed is undone; an earlier one stays.
   if [ "$takeover_done" -eq 1 ]; then
     "$BIN" rollback --state-dir "$STATE/takeover" --report "$STATE/rollback-report.json" >/dev/null \
       || rollback_failed=1
@@ -237,7 +262,9 @@ restore_previous() {
   put_back config "$CONFIG"
   put_back profile "$PROFILE"
   put_back plist "$PLIST"
-  if [ "$was_loaded" -eq 1 ]; then
+  if [ "$no_start" -eq 1 ] && [ -f "$PREV/bin" ]; then
+    restore_result="the previous files and daemon definition were restored, but nothing was loaded and the daemon is stopped"
+  elif [ "$was_loaded" -eq 1 ]; then
     launchctl enable "system/$LABEL" >/dev/null 2>&1 || true
     launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || true
     sleep 3
@@ -254,7 +281,19 @@ restore_previous() {
   if [ "$rollback_failed" -eq 1 ]; then
     restore_result="$restore_result; the takeover rollback is incomplete, see $STATE/rollback-report.json"
   fi
+  if [ "$takeover_kept" -eq 1 ]; then
+    restore_result="$restore_result; an earlier takeover was kept (not rolled back)"
+  fi
   rm -rf "$PREV"
+}
+
+# Steps the takeover record still holds, that is, not rolled back. The record
+# is pretty-printed JSON with an empty list as "steps": []; a record that
+# cannot be read counts as holding steps.
+TAKEOVER_RECORD="$STATE/takeover/takeover.json"
+takeover_pending() {
+  [ -f "$TAKEOVER_RECORD" ] || return 1
+  ! grep -Eq '"steps"[[:space:]]*:[[:space:]]*\[[[:space:]]*\]' "$TAKEOVER_RECORD"
 }
 
 # A loaded daemon is stopped before its files change; the new daemon is
@@ -279,7 +318,9 @@ if [ "$can_run" -ne 1 ]; then
 fi
 
 # Restarted after a failure, not after a clean exit; launchd waits its
-# throttle interval between starts. Umask 63 is 077. The log is for the
+# throttle interval between starts. ExitTimeOut: the node undoes its host
+# changes on SIGTERM, which takes up to about 43 s (launchd's default is 20 s
+# before SIGKILL). Umask 63 is 077. The log is for the
 # administrators only (below), like the state.
 cat >"$work/daemon.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -302,6 +343,8 @@ cat >"$work/daemon.plist" <<EOF
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ExitTimeOut</key>
+  <integer>60</integer>
   <key>Umask</key>
   <integer>63</integer>
   <key>StandardErrorPath</key>
@@ -320,12 +363,28 @@ install -o root -g wheel -m 0644 "$work/daemon.plist" "$PLIST"
 
 if [ -n "$profile_url" ]; then
   log "taking over the existing installation"
+  # takeover continues an existing record; only a takeover that starts from an
+  # empty record and adds steps is this run's to undo.
+  pending_before=0
+  takeover_pending && pending_before=1
   status=0
   "$BIN" takeover --profile "$PROFILE" --state-dir "$STATE/takeover" --report "$STATE/takeover-report.json" >/dev/null \
     || status=$?
   case "$status" in
-    0) takeover_done=1 ;;
-    7) die "takeover failed and could not be fully undone; see $STATE/takeover-report.json, then run: $BIN rollback --state-dir $STATE/takeover" ;;
+    0)
+      if [ "$pending_before" -eq 1 ]; then
+        takeover_kept=1
+      elif takeover_pending; then
+        takeover_done=1
+      fi
+      ;;
+    7)
+      # Not loaded: the takeover is half undone, and the old node must not
+      # run beside the programs it took over before the operator finishes.
+      no_start=1
+      restore_previous
+      die "takeover failed and could not be fully undone; $restore_result; finish the rollback as the report $STATE/takeover-report.json says (then run: $BIN rollback --state-dir $STATE/takeover), and load the daemon by hand"
+      ;;
     *)
       restore_previous
       die "takeover failed or was refused; nothing it changed is left changed, and $restore_result; see $STATE/takeover-report.json"
