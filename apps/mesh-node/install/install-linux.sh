@@ -11,7 +11,9 @@
 # so every download is checked before it runs. With a takeover profile the
 # script imports the existing installation and only takes it over when this
 # build can run the node; if our service fails to start, the takeover is
-# rolled back. See docs/deploy/mesh-node.md.
+# rolled back. Running it again upgrades: the old program, configuration and
+# service definition are kept until the new version runs, and put back (and the
+# old service restarted) if it does not. See docs/deploy/mesh-node.md.
 
 set -eu
 
@@ -67,6 +69,12 @@ else
   die "no supported service manager (systemd or OpenRC)"
 fi
 
+if [ "$manager" = systemd ]; then
+  SERVICE_DEF="$UNIT"
+else
+  SERVICE_DEF="$OPENRC"
+fi
+
 stop_ours() {
   if [ "$manager" = systemd ]; then
     systemctl disable --now anixops-mesh.service >/dev/null 2>&1 || true
@@ -80,6 +88,12 @@ if [ "$uninstall" -eq 1 ]; then
   stop_ours
   rm -f "$UNIT" "$OPENRC"
   [ "$manager" = systemd ] && systemctl daemon-reload
+  # Put back the forwarding and nftables rules a node that died left; the
+  # service is stopped, so the host lock is free.
+  if [ -x "$BIN" ]; then
+    "$BIN" restore-host >/dev/null \
+      || log "warning: host changes could not be restored; run '$BIN restore-host' as root"
+  fi
   if [ -x "$BIN" ] && [ -f "$STATE/takeover/takeover.json" ]; then
     log "restoring the programs that were taken over"
     "$BIN" rollback --state-dir "$STATE/takeover" --report "$STATE/rollback-report.json" >/dev/null \
@@ -188,11 +202,125 @@ if [ "$dry_run" -eq 1 ]; then
   exit 0
 fi
 
+new_version="$("$work/anixops-mesh" version)" || die "the downloaded program does not report its version"
+
+is_running() {
+  if [ "$manager" = systemd ]; then
+    systemctl is-active --quiet anixops-mesh.service
+  else
+    rc-service anixops-mesh status >/dev/null 2>&1
+  fi
+}
+
+main_pid() {
+  if [ "$manager" = systemd ]; then
+    systemctl show -p MainPID anixops-mesh.service 2>/dev/null | cut -d= -f2
+  else
+    head -n 1 /run/anixops-mesh.pid 2>/dev/null | tr -d ' \r'
+  fi
+}
+
+# The running process executes the file at $BIN: after an upgrade the old
+# process shows the replaced file, "$BIN (deleted)".
+runs_binary() {
+  mpid="$(main_pid)"
+  case "$mpid" in '' | 0 | *[!0-9]*) return 1 ;; esac
+  [ "$(readlink "/proc/$mpid/exe" 2>/dev/null)" = "$BIN" ]
+}
+
+# A service that fails and is started again by its manager is not running.
+not_restarting() {
+  [ "$manager" = systemd ] || return 0
+  restarts="$(systemctl show -p NRestarts anixops-mesh.service 2>/dev/null | cut -d= -f2)"
+  [ -z "$restarts" ] || [ "$restarts" = 0 ]
+}
+
+# Kept until the new version runs (0700, root only; it holds the old
+# configuration).
+PREV="$STATE/previous"
+had_service=0
+was_running=0
+was_enabled=0
+takeover_done=0
+rm -rf "$PREV"
+install -d -m 0700 "$PREV"
+[ -d "$PREV" ] && [ ! -L "$PREV" ] || die "$PREV is not a directory"
+[ -f "$SERVICE_DEF" ] && had_service=1
+if [ "$had_service" -eq 1 ]; then
+  if is_running; then was_running=1; fi
+  if [ "$manager" = systemd ]; then
+    systemctl is-enabled --quiet anixops-mesh.service 2>/dev/null && was_enabled=1
+  else
+    rc-update show default 2>/dev/null | grep -q anixops-mesh && was_enabled=1
+  fi
+fi
+for pair in "bin:$BIN" "config:$CONFIG" "profile:$PROFILE" "service:$SERVICE_DEF"; do
+  if [ -f "${pair#*:}" ]; then
+    cp -p "${pair#*:}" "$PREV/${pair%%:*}"
+  fi
+done
+
+# What a failed run put in place is removed again, and what was there before
+# comes back: files, service definition and, if it ran, the old service.
+put_back() {
+  if [ -f "$PREV/$1" ]; then
+    cp -p "$PREV/$1" "$2.anixops-new" && mv -f "$2.anixops-new" "$2"
+  else
+    rm -f "$2"
+  fi
+}
+
+restore_previous() {
+  stop_ours
+  rollback_failed=0
+  if [ "$takeover_done" -eq 1 ]; then
+    "$BIN" rollback --state-dir "$STATE/takeover" --report "$STATE/rollback-report.json" >/dev/null \
+      || rollback_failed=1
+  fi
+  put_back bin "$BIN"
+  put_back config "$CONFIG"
+  put_back profile "$PROFILE"
+  put_back service "$SERVICE_DEF"
+  [ "$manager" = systemd ] && systemctl daemon-reload
+  restore_result="the previous installation was not changed"
+  if [ "$had_service" -eq 0 ]; then
+    restore_result="the files and the service this run created were removed"
+  elif [ "$was_running" -eq 1 ]; then
+    if [ "$manager" = systemd ]; then
+      [ "$was_enabled" -eq 1 ] && systemctl enable anixops-mesh.service >/dev/null 2>&1
+      systemctl restart anixops-mesh.service >/dev/null 2>&1 || true
+    else
+      [ "$was_enabled" -eq 1 ] && rc-update add anixops-mesh default >/dev/null 2>&1
+      rc-service anixops-mesh restart >/dev/null 2>&1 || true
+    fi
+    sleep 3
+    if is_running && runs_binary; then
+      restore_result="the previous version was restored and is running again"
+    else
+      restore_result="the previous files were restored but the previous service did not start; start it by hand"
+    fi
+  else
+    if [ "$was_enabled" -eq 1 ]; then
+      if [ "$manager" = systemd ]; then
+        systemctl enable anixops-mesh.service >/dev/null 2>&1 || true
+      else
+        rc-update add anixops-mesh default >/dev/null 2>&1 || true
+      fi
+    fi
+    restore_result="the previous files were restored; the service had not been running and was left stopped"
+  fi
+  if [ "$rollback_failed" -eq 1 ]; then
+    restore_result="$restore_result; the takeover rollback is incomplete, see $STATE/rollback-report.json"
+  fi
+  rm -rf "$PREV"
+}
+
 install -m 0755 "$work/anixops-mesh" "$BIN"
 [ -n "$profile_url" ] && install -m 0600 "$work/profile.json" "$PROFILE"
 [ -n "$source_config" ] && install -m 0600 "$source_config" "$CONFIG"
 
 if [ "$can_run" -ne 1 ]; then
+  rm -rf "$PREV"
   log "installed the program and the configuration; this build cannot run the node yet, so nothing was taken over or started"
   exit 0
 fi
@@ -235,31 +363,35 @@ if [ -n "$profile_url" ]; then
   "$BIN" takeover --profile "$PROFILE" --state-dir "$STATE/takeover" --report "$STATE/takeover-report.json" >/dev/null \
     || status=$?
   case "$status" in
-    0) ;;
+    0) takeover_done=1 ;;
     7) die "takeover failed and could not be fully undone; see $STATE/takeover-report.json, then run: $BIN rollback --state-dir $STATE/takeover" ;;
-    *) die "takeover failed or was refused; nothing it changed is left changed; see $STATE/takeover-report.json" ;;
+    *)
+      restore_previous
+      die "takeover failed or was refused; nothing it changed is left changed, and $restore_result; see $STATE/takeover-report.json"
+      ;;
   esac
 fi
 
+# restart also starts a service that is not running; a running one must be
+# restarted, or the old process keeps running the replaced program.
 started=0
 if [ "$manager" = systemd ]; then
-  systemctl enable --now anixops-mesh.service >/dev/null 2>&1 && started=1
-  sleep 5
-  systemctl is-active --quiet anixops-mesh.service || started=0
+  systemctl enable anixops-mesh.service >/dev/null 2>&1 || true
+  systemctl restart anixops-mesh.service >/dev/null 2>&1 && started=1
 else
   rc-update add anixops-mesh default >/dev/null 2>&1 || true
-  rc-service anixops-mesh start >/dev/null 2>&1 && started=1
-  sleep 5
-  rc-service anixops-mesh status >/dev/null 2>&1 || started=0
+  rc-service anixops-mesh restart >/dev/null 2>&1 && started=1
+fi
+sleep 5
+if [ "$started" -eq 1 ]; then
+  is_running && runs_binary && not_restarting \
+    && [ "$("$BIN" version 2>/dev/null)" = "$new_version" ] || started=0
 fi
 
 if [ "$started" -ne 1 ]; then
-  log "the node did not start; restoring the previous state"
-  stop_ours
-  if [ -n "$profile_url" ]; then
-    "$BIN" rollback --state-dir "$STATE/takeover" --report "$STATE/rollback-report.json" >/dev/null \
-      || die "rollback incomplete; see $STATE/rollback-report.json"
-  fi
-  die "installation failed; see the service log"
+  log "the node did not start with the new program; restoring the previous installation"
+  restore_previous
+  die "installation failed: $restore_result; see the service log"
 fi
-log "installed and running"
+rm -rf "$PREV"
+log "installed and running version $new_version"
