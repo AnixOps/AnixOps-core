@@ -2,7 +2,7 @@
 # Runs the mesh node installer (install-linux.sh on Linux, install-macos.sh on
 # macOS) for real, as root, against the machine's service manager (systemd,
 # launchd), with the downloads served by a local https origin whose private CA
-# the machine trusts for the test:
+# the installer trusts for the test (system CA store on Linux, CURL_CA_BUNDLE on macOS):
 #   1. a build that cannot run the node yet (the real program: `run` is not in
 #      its capabilities) is installed with its configuration and starts nothing;
 #   2. first installation of a node build: service running the installed file;
@@ -80,7 +80,28 @@ esac
 
 # Runs a command as root; its output is redirected by the caller into the
 # runner's own log, which is meant to stay owned by the runner user.
-as_root() { sudo "$@"; }
+# On macOS the installer's curl trusts the test CA through CURL_CA_BUNDLE: changing
+# keychain trust (security add-trusted-cert) needs interactive authorization on
+# macOS runners and hung the job, so the System keychain is never touched.
+as_root() {
+  if [ "${os}" = macos ]; then
+    sudo env CURL_CA_BUNDLE="${work}/certs/ca.pem" "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+# bounded SECONDS COMMAND...: kills the command after the time limit (macOS has
+# no timeout(1)), so cleanup can never hang the step.
+bounded() {
+  local secs="$1"
+  shift
+  if [ "${os}" = macos ]; then
+    perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
+  else
+    timeout "$secs" "$@"
+  fi
+}
 
 fail() {
   echo "::error::$*"
@@ -172,23 +193,21 @@ expect_output() {
 }
 
 reset_host() {
-  sudo sh "${installer}" --uninstall >/dev/null 2>&1 || true
+  bounded 120 sudo sh "${installer}" --uninstall >/dev/null 2>&1 || true
   if [ "${os}" = linux ]; then
-    sudo rm -rf /etc/anixops-mesh "${state}" "${bin}"
+    bounded 60 sudo rm -rf /etc/anixops-mesh "${state}" "${bin}" || true
   else
-    sudo rm -rf /Library/AnixOps/mesh /Library/Logs/anixops-mesh.log
+    bounded 60 sudo rm -rf /Library/AnixOps/mesh /Library/Logs/anixops-mesh.log || true
   fi
-  sudo rm -f "${marker}" "${takelog}"
+  bounded 60 sudo rm -f "${marker}" "${takelog}" || true
 }
 
 cleanup() {
   kill "${origin_pid:-0}" 2>/dev/null || true
   reset_host
   if [ "${os}" = linux ]; then
-    sudo rm -f /usr/local/share/ca-certificates/anixops-installer-test.crt
-    sudo update-ca-certificates --fresh >/dev/null 2>&1 || true
-  else
-    sudo security remove-trusted-cert -d "${work}/certs/ca.pem" >/dev/null 2>&1 || true
+    bounded 60 sudo rm -f /usr/local/share/ca-certificates/anixops-installer-test.crt || true
+    bounded 120 sudo update-ca-certificates --fresh >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -221,17 +240,21 @@ printf '{"config_version":1,"marker":"second"}\n' >"${work}/config-2.json"
 if [ "${os}" = linux ]; then
   sudo cp "${work}/certs/ca.pem" /usr/local/share/ca-certificates/anixops-installer-test.crt
   sudo update-ca-certificates >/dev/null
-else
-  sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${work}/certs/ca.pem"
 fi
-python3 "${scripts}/mesh-node-installer-origin.py" --cert "${work}/certs/leaf.pem" \
-  --key "${work}/certs/leaf.key" --dir "${work}/web" --port-file "${work}/origin.port" &
+python3 -u "${scripts}/mesh-node-installer-origin.py" --cert "${work}/certs/leaf.pem" \
+  --key "${work}/certs/leaf.key" --dir "${work}/web" --port-file "${work}/origin.port" \
+  >"${work}/origin.log" 2>&1 &
 origin_pid=$!
-for _ in $(seq 20); do
+for _ in $(seq 60); do
   [ -s "${work}/origin.port" ] && break
   sleep 1
 done
-[ -s "${work}/origin.port" ] || fail "the https origin did not start"
+if [ ! -s "${work}/origin.port" ]; then
+  echo "--- origin.log"
+  cat "${work}/origin.log" || true
+  ps -p "${origin_pid}" -o pid,stat,etime,command || true
+  fail "the https origin did not start"
+fi
 
 reset_host
 
