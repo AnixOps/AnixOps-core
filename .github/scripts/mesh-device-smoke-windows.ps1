@@ -70,11 +70,11 @@ function Invoke-Installer([string[]]$Arguments) {
 }
 
 function Device-Running([string]$Hash, [string]$Case) {
-    if ((Get-Service -Name $serviceName).Status -ne "Running") { Fail "$Case: the service is not running" }
-    if ((Get-Sha256 $bin) -ne $Hash) { Fail "$Case: the installed program is not the expected build" }
+    if ((Get-Service -Name $serviceName).Status -ne "Running") { Fail "${Case}: the service is not running" }
+    if ((Get-Sha256 $bin) -ne $Hash) { Fail "${Case}: the installed program is not the expected build" }
     & $bin device-status --state-dir $state | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail "$Case: device-status does not answer" }
-    if (Test-Path -LiteralPath (Join-Path $env:ProgramData "AnixOps\Mesh\previous-device")) { Fail "$Case: the backup was left behind" }
+    if ($LASTEXITCODE -ne 0) { Fail "${Case}: device-status does not answer" }
+    if (Test-Path -LiteralPath (Join-Path $env:ProgramData "AnixOps\Mesh\previous-device")) { Fail "${Case}: the backup was left behind" }
     Assert-NoStaging (Join-Path $env:ProgramData "AnixOps\Mesh")
 }
 

@@ -93,13 +93,13 @@ function Assert-Clean {
 
 # The installed node: program, wintun.dll, configuration and a running service.
 function Assert-Running([string]$Hash, [string]$ConfigText, [string]$Case) {
-    if ((Service-Status) -ne "Running") { Fail "$Case: the service is not running" }
-    if ((Get-Sha256 $bin) -ne $Hash) { Fail "$Case: the installed program is not the expected build" }
-    if ((Get-Sha256 $wintunInstalled) -ne $script:wintunSha) { Fail "$Case: wintun.dll is not the checked one" }
-    if ((Config-Text) -ne $ConfigText) { Fail "$Case: the configuration is not the expected one" }
+    if ((Service-Status) -ne "Running") { Fail "${Case}: the service is not running" }
+    if ((Get-Sha256 $bin) -ne $Hash) { Fail "${Case}: the installed program is not the expected build" }
+    if ((Get-Sha256 $wintunInstalled) -ne $script:wintunSha) { Fail "${Case}: wintun.dll is not the checked one" }
+    if ((Config-Text) -ne $ConfigText) { Fail "${Case}: the configuration is not the expected one" }
     $process = Get-ServiceProcess $serviceName
-    if ($null -eq $process -or $process.Hash -ne $Hash) { Fail "$Case: the running process is not the expected build" }
-    if (Test-Path -LiteralPath $previous) { Fail "$Case: the backup was left behind" }
+    if ($null -eq $process -or $process.Hash -ne $Hash) { Fail "${Case}: the running process is not the expected build" }
+    if (Test-Path -LiteralPath $previous) { Fail "${Case}: the backup was left behind" }
     Assert-NoStaging $dataDir
 }
 
