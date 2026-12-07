@@ -1,3 +1,0 @@
-- 组网节点 Windows 安装器（`install-windows.ps1`）可在服务运行时升级：先备份旧程序、`wintun.dll`、配置与接管档案到受保护的 `previous` 目录，再停止并等待服务真正删除后复制；新版本无法启动时放回旧文件、重新注册并启动旧服务，确认运行后才报错，全新安装失败时才删除服务，提示语如实说明恢复结果。`-Uninstall` 同样等待服务删除，并在 `restore-host` 与回滚之后删除程序与 `wintun.dll`，新增 `-Purge` 删除配置与节点状态。
-- Windows 节点与设备安装器不再在用户 `%TEMP%` 中暂存与运行已校验的程序：暂存目录建在 `%ProgramData%\AnixOps\Mesh` 下并先设为只含 SYSTEM 与 Administrators 的访问列表，复制到安装位置后再核对一次程序与 `wintun.dll` 的 SHA-256，`-BinaryFile`、`-WintunFile` 先复制进受保护目录再校验；下载必须终止于 https 地址，跳转到 http 时拒绝。
-- Windows 设备安装器升级时先备份旧程序与 `wintun.dll`，新版本状态管道不应答时恢复旧程序与旧服务并确认应答；等待服务删除后才复制；终端输入的一次性凭据以可清零的字符与字节写入文件，不再经托管字符串。

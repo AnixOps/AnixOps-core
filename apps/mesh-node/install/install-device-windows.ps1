@@ -4,7 +4,7 @@
 #   install-device-windows.ps1 (-BinaryUrl URL | -BinaryFile FILE) -BinarySha256 HEX
 #                              (-WintunUrl URL | -WintunFile FILE) -WintunSha256 HEX
 #                              -Control URL [-TokenFile FILE]
-#                              [-Latency CODE=MS,...] [-CaFile FILE]
+#                              [-Latency CODE=MS,...] [-CaFile FILE] [-DiscardPrevious]
 #   install-device-windows.ps1 -Uninstall [-Purge]
 #
 # Places the program and wintun.dll, enrolls the device with the one-time
@@ -20,7 +20,10 @@
 # %ProgramData%\AnixOps\Mesh that only SYSTEM and the administrators can
 # write, never from a user's temporary folder. A program that is already
 # installed is backed up to %ProgramData%\AnixOps\Mesh\previous-device
-# first and put back, with its service, if the new one does not start.
+# first and put back, with its service, if the new one does not start. A
+# backup left by an earlier run that could not put everything back is never
+# overwritten: the script refuses to run until it is dealt with, or
+# -DiscardPrevious is given.
 
 [CmdletBinding()]
 param(
@@ -34,6 +37,7 @@ param(
     [string]$TokenFile = "",
     [string[]]$Latency = @(),
     [string]$CaFile = "",
+    [switch]$DiscardPrevious,
     [switch]$Uninstall,
     [switch]$Purge
 )
@@ -164,6 +168,12 @@ foreach ($entry in $Latency) {
     if ($entry -notmatch '^[A-Za-z0-9.-]+=[0-9.]+$') { Fail "-Latency takes CODE=MS" }
 }
 
+# What an earlier run could not put back is the only copy of the old
+# program: never delete it unasked.
+if ((Test-Path -LiteralPath $PreviousDir) -and -not $DiscardPrevious) {
+    Fail "$PreviousDir is the backup of an earlier run that could not put everything back; restore what it holds (program, wintun.dll) and remove it, or run again with -DiscardPrevious to delete it"
+}
+
 $arch = $env:PROCESSOR_ARCHITECTURE
 if ($arch -ne "AMD64" -and $arch -ne "ARM64") { Fail "unsupported architecture $arch" }
 
@@ -238,10 +248,6 @@ function Start-Confirmed {
 # state is back (and running again, if it ran before).
 function Restore-Previous {
     if (-not (Stop-Ours)) { Say "warning: the new service is still marked for deletion" }
-    if (-not $HadInstall) {
-        Say "there was no earlier installation: removed the new service; the program stays in $ProgramDir and the enrolment is kept"
-        return $true
-    }
     $ok = $true
     foreach ($item in $Managed) {
         $saved = Join-Path $PreviousDir $item.Name
@@ -264,7 +270,11 @@ function Restore-Previous {
     }
     if ($ok) {
         Remove-Item -Recurse -Force -LiteralPath $PreviousDir -ErrorAction SilentlyContinue
-        if ($HadService -and $WasRunning) { Say "the previous program is back and running" }
+        if (-not $HadInstall) {
+            if ((Test-Path -LiteralPath $ProgramDir) -and @(Get-ChildItem -LiteralPath $ProgramDir -Force).Count -eq 0) { Remove-Item -Force -LiteralPath $ProgramDir -ErrorAction SilentlyContinue }
+            Say "there was no earlier installation: removed the new service, the program and wintun.dll this run created; the enrolment is kept"
+        }
+        elseif ($HadService -and $WasRunning) { Say "the previous program is back and running" }
         elseif ($HadService) { Say "the previous program is back (the service was not running before and was not started)" }
         else { Say "the previous program is back" }
     } else {
@@ -355,7 +365,8 @@ try {
     $HadInstall = $HadService -or (Test-Path -LiteralPath $Bin)
 
     # Back up the program and wintun.dll that are about to be replaced, in a
-    # protected folder.
+    # protected folder. A backup that is still there was let through by
+    # -DiscardPrevious (the check at the start refuses otherwise).
     if (Test-Path -LiteralPath $PreviousDir) { Remove-Item -Recurse -Force -LiteralPath $PreviousDir }
     if ($HadInstall) {
         Protect-Directory $PreviousDir

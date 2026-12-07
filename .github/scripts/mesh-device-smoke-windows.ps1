@@ -13,6 +13,8 @@
 #     a checksum mismatch or a download redirected to http changes nothing;
 #     a build that does not start is replaced by the previous program and
 #     the old service runs again (stand-in build, mesh-installer-standin.cs);
+#     a backup left in previous-device makes the installer refuse, with no
+#     change, unless -DiscardPrevious is given;
 #   - -Uninstall removes the service and the program and keeps the state,
 #     -Purge removes the state.
 # Runs as Administrator (GitHub's Windows runners).
@@ -184,6 +186,21 @@ try {
             if ($r.Output -notmatch "previous program was restored") { Fail "$shell the failure did not say the previous program was restored" }
             Device-Running (Get-Sha256 $Binary) "$shell start failure"
             if ((Count "enroll") -ne 1) { Fail "$shell the rollback enrolled the device again" }
+
+            # A backup left by an earlier run is never deleted unasked: the
+            # installer refuses and changes nothing, until -DiscardPrevious.
+            $previousDevice = Join-Path $env:ProgramData "AnixOps\Mesh\previous-device"
+            New-Item -ItemType Directory -Force -Path $previousDevice | Out-Null
+            [IO.File]::WriteAllText((Join-Path $previousDevice "keep.txt"), "the only copy")
+            $before = (Get-ServiceProcess $serviceName).Id
+            $r = Invoke-InstallerIn $shell $installer $good
+            if ($r.Code -eq 0) { Fail "$shell the installer ran over a backup left by an earlier run" }
+            if ($r.Output -notmatch "DiscardPrevious") { Fail "$shell the refusal does not name -DiscardPrevious" }
+            if (-not (Test-Path -LiteralPath (Join-Path $previousDevice "keep.txt"))) { Fail "$shell the refused install deleted the backup" }
+            if ((Get-ServiceProcess $serviceName).Id -ne $before) { Fail "$shell the service was restarted by a refused install" }
+            $r = Invoke-InstallerIn $shell $installer ($good + @("-DiscardPrevious"))
+            if ($r.Code -ne 0) { Fail "$shell -DiscardPrevious did not let the install run" }
+            Device-Running (Get-Sha256 $Binary) "$shell -DiscardPrevious"
         }
     } finally {
         Stop-Process -Id $origin.Process.Id -Force -ErrorAction SilentlyContinue

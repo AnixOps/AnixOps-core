@@ -14,7 +14,17 @@
 #     wintun.dll and configuration, and the old service runs again;
 #     on a fresh install the new service is removed;
 #   - -Uninstall removes the service, the program and the host change
-#     (restore-host ran) and keeps the configuration, -Purge removes that.
+#     (restore-host ran) and keeps the configuration, -Purge removes that;
+#   - a fresh install that fails to start removes the files this run
+#     created (program, wintun.dll, configuration) and keeps what was there;
+#   - a backup left in `previous` makes the installer refuse, with no
+#     change, unless -DiscardPrevious is given;
+#   - takeover (the stand-in writes takeover.json like the real program):
+#     a fresh install with a profile whose node does not start rolls the
+#     takeover back once; on a machine that was already taken over the
+#     rollback is NOT called, the record is unchanged and the old node runs
+#     again; a rollback that fails does not stop the restore of the old
+#     node and is reported (the program stays when there was none before).
 # Runs as Administrator.
 #
 #   mesh-node-installer-test-windows.ps1 -Wintun DLL -Work DIR
@@ -60,6 +70,21 @@ function Install-Args([string]$Name, [string]$Sha, [string]$Config, [string]$Bas
     return $list
 }
 
+function Events-Text { $log = Join-Path $StandInDir "events.log"; if (Test-Path -LiteralPath $log) { return (Get-Content -Raw -LiteralPath $log) } else { return "" } }
+# How many times the stand-in logged this exact call (any build) since the log was cleared.
+function Events-Count([string]$Call) { return ([regex]::Matches((Events-Text), "(?m)^\S+ " + [regex]::Escape($Call) + "\r?$")).Count }
+function Clear-Events { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $StandInDir "events.log") }
+$recordPath = Join-Path $dataDir "state\takeover\takeover.json"
+function Profile-Args([string]$Name, [string]$Sha) {
+    return (Install-Args $Name $Sha $null) + @("-ProfileUrl", "$($script:origin.Url)/profile.json", "-ProfileSha256", $script:profileSha)
+}
+function Clean-Slate {
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $StandInDir "rollback-fails")
+    [void](Invoke-InstallerIn $shell $installer @("-Uninstall", "-Purge"))
+    Assert-Clean
+    Clear-Events
+}
+
 function Assert-Clean {
     if ((Service-Status) -ne "absent") { Fail "the service is still there" }
     if (Test-Path -LiteralPath $bin) { Fail "the program is still there" }
@@ -97,6 +122,9 @@ $config3 = Join-Path $configs "three.json"
 [IO.File]::WriteAllText($config1, '{"config_version":1,"name":"one"}')
 [IO.File]::WriteAllText($config2, '{"config_version":1,"name":"two"}')
 [IO.File]::WriteAllText($config3, '{"config_version":1,"name":"three"}')
+[IO.File]::WriteAllText((Join-Path $www "profile.json"), '{"profile":"standin"}')
+$script:profileSha = Get-Sha256 (Join-Path $www "profile.json")
+$textImported = '{"config_version":1,"name":"imported"}'
 $text1 = Get-Content -Raw -LiteralPath $config1
 $text2 = Get-Content -Raw -LiteralPath $config2
 
@@ -168,13 +196,86 @@ try {
         if (-not (Test-Path -LiteralPath $configInstalled)) { Fail "$shell uninstall removed the configuration" }
         if ((Get-Content -Raw -LiteralPath (Join-Path $StandInDir "events.log")) -notmatch "restore-host") { Fail "$shell restore-host was not called" }
 
-        # 7. A fresh install whose node does not start leaves no service.
+        # 7. A fresh install whose node does not start leaves no service and
+        #    none of the files it created; what was there before (the
+        #    configuration kept by the uninstall above) is back as it was.
         $r = Invoke-InstallerIn $shell $installer (Install-Args "broken.exe" $shaBroken $config3)
         if ($r.Code -eq 0) { Fail "$shell a fresh build that does not start was reported as installed" }
         if ((Service-Status) -ne "absent") { Fail "$shell the failed fresh install left a service" }
-        Assert-NoStaging $dataDir
+        Assert-Clean
+        if (Test-Path -LiteralPath $wintunInstalled) { Fail "$shell the failed fresh install left wintun.dll" }
+        if (Test-Path -LiteralPath $previous) { Fail "$shell the failed fresh install left a backup" }
+        if ((Config-Text) -ne $text2) { Fail "$shell the failed fresh install changed the configuration that was there" }
 
-        # 8. A fresh install, then -Purge.
+        # 7b. A backup left by an earlier run is never deleted unasked.
+        New-Item -ItemType Directory -Force -Path $previous | Out-Null
+        [IO.File]::WriteAllText((Join-Path $previous "keep.txt"), "the only copy")
+        $r = Invoke-InstallerIn $shell $installer (Install-Args "a.exe" $shaA $config1)
+        if ($r.Code -eq 0) { Fail "$shell the installer ran over a backup left by an earlier run" }
+        if ($r.Output -notmatch "DiscardPrevious") { Fail "$shell the refusal does not name -DiscardPrevious" }
+        if (-not (Test-Path -LiteralPath (Join-Path $previous "keep.txt"))) { Fail "$shell the refused install deleted the backup" }
+        Assert-Clean
+        if ((Config-Text) -ne $text2) { Fail "$shell the refused install changed the configuration" }
+        $r = Invoke-InstallerIn $shell $installer ((Install-Args "a.exe" $shaA $config1) + @("-DiscardPrevious"))
+        if ($r.Code -ne 0) { Fail "$shell -DiscardPrevious did not let the install run" }
+        Assert-Running $shaA $text1 "$shell -DiscardPrevious"
+
+        # 8. Takeover. (a) A fresh install with a profile whose node does not
+        #    start: the takeover this run made is rolled back, once.
+        Clean-Slate
+        $r = Invoke-InstallerIn $shell $installer (Profile-Args "broken.exe" $shaBroken)
+        if ($r.Code -eq 0) { Fail "$shell takeover (a): a build that does not start was reported as installed" }
+        if ((Events-Count "takeover") -ne 1) { Fail "$shell takeover (a): takeover did not run once" }
+        if ((Events-Count "rollback") -ne 1) { Fail "$shell takeover (a): rollback was called $(Events-Count 'rollback') times, not once" }
+        if ((Get-Content -Raw -LiteralPath $recordPath) -notmatch '"steps": \[\]') { Fail "$shell takeover (a): the record still holds steps" }
+        Assert-Clean
+        if (Test-Path -LiteralPath $wintunInstalled) { Fail "$shell takeover (a): wintun.dll was left" }
+        if (Test-Path -LiteralPath $configInstalled) { Fail "$shell takeover (a): the configuration this run created was left" }
+
+        #    (b) Already taken over: a reinstall with the profile whose node
+        #    does not start must not undo that takeover.
+        Clean-Slate
+        $r = Invoke-InstallerIn $shell $installer (Profile-Args "a.exe" $shaA)
+        if ($r.Code -ne 0) { Fail "$shell takeover (b): the first install with a profile failed" }
+        Assert-Running $shaA $textImported "$shell takeover (b) first install"
+        if ((Events-Count "takeover") -ne 1) { Fail "$shell takeover (b): takeover did not run once" }
+        $recordBefore = Get-Sha256 $recordPath
+        if ((Get-Content -Raw -LiteralPath $recordPath) -notmatch '"kind": "standin"') { Fail "$shell takeover (b): the record holds no step" }
+        Clear-Events
+        $r = Invoke-InstallerIn $shell $installer (Profile-Args "broken.exe" $shaBroken)
+        if ($r.Code -eq 0) { Fail "$shell takeover (b): a build that does not start was reported as installed" }
+        if ((Events-Count "rollback") -ne 0) { Fail "$shell takeover (b): rollback was called over a takeover this run did not make" }
+        if ($r.Output -notmatch "earlier takeover was kept") { Fail "$shell takeover (b): the failure does not say the earlier takeover was kept" }
+        if ($r.Output -notmatch "previous version was restored") { Fail "$shell takeover (b): the failure did not say the previous version was restored" }
+        if ((Get-Sha256 $recordPath) -ne $recordBefore) { Fail "$shell takeover (b): the takeover record changed" }
+        Assert-Running $shaA $textImported "$shell takeover (b) after the failure"
+
+        #    (c) A rollback that fails does not stop the restore of the old
+        #    node, and is reported.
+        Clean-Slate
+        $r = Invoke-InstallerIn $shell $installer (Install-Args "a.exe" $shaA $config1)
+        if ($r.Code -ne 0) { Fail "$shell takeover (c): the first install failed" }
+        Clear-Events
+        [IO.File]::WriteAllText((Join-Path $StandInDir "rollback-fails"), "")
+        $r = Invoke-InstallerIn $shell $installer (Profile-Args "broken.exe" $shaBroken)
+        if ($r.Code -eq 0) { Fail "$shell takeover (c): a build that does not start was reported as installed" }
+        if ((Events-Count "rollback failed") -ne 1) { Fail "$shell takeover (c): the failing rollback was not called once" }
+        if ($r.Output -notmatch "rollback is incomplete") { Fail "$shell takeover (c): the failure does not report the incomplete rollback" }
+        Assert-Running $shaA $text1 "$shell takeover (c) after the failure"
+
+        #    (d) The same on a fresh install: nothing to put back, but the
+        #    program stays, since the operator needs it to finish the rollback.
+        Clean-Slate
+        [IO.File]::WriteAllText((Join-Path $StandInDir "rollback-fails"), "")
+        $r = Invoke-InstallerIn $shell $installer (Profile-Args "broken.exe" $shaBroken)
+        if ($r.Code -eq 0) { Fail "$shell takeover (d): a build that does not start was reported as installed" }
+        if ($r.Output -notmatch "rollback is incomplete") { Fail "$shell takeover (d): the failure does not report the incomplete rollback" }
+        if ((Service-Status) -ne "absent") { Fail "$shell takeover (d): the service was left" }
+        if (-not (Test-Path -LiteralPath $bin)) { Fail "$shell takeover (d): the program needed to finish the rollback was removed" }
+        Remove-Item -Force (Join-Path $StandInDir "rollback-fails")
+
+        # 9. A fresh install, then -Purge.
+        Clean-Slate
         $r = Invoke-InstallerIn $shell $installer (Install-Args "a.exe" $shaA $config1)
         if ($r.Code -ne 0) { Fail "$shell fresh install after the failure failed" }
         Assert-Running $shaA $text1 "$shell fresh install after a failure"
@@ -192,5 +293,6 @@ try {
 finally {
     Stop-Process -Id $script:origin.Process.Id -Force -ErrorAction SilentlyContinue
     Remove-TestCa
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $StandInDir "rollback-fails")
     & pwsh -NoProfile -File $installer -Uninstall -Purge *> $null
 }

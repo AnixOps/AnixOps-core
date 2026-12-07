@@ -4,7 +4,7 @@
 #                       [-WintunUrl URL -WintunSha256 HEX]
 #                       [-ProfileUrl URL -ProfileSha256 HEX]
 #                       [-Config FILE] [-Address CIDR] [-AllowUnencrypted]
-#                       [-AcceptConfirmations] [-DryRun]
+#                       [-AcceptConfirmations] [-DryRun] [-DiscardPrevious]
 #   install-windows.ps1 -Uninstall [-Purge]
 #
 # Run as Administrator. The panel generates the command with the exact URLs
@@ -19,7 +19,9 @@
 # the administrators can write, never from a user's temporary folder. An
 # installation that is already there (running or not) is backed up to
 # %ProgramData%\AnixOps\Mesh\previous first and put back if the new one
-# does not start. See docs/deploy/mesh-node.md.
+# does not start. A backup left by an earlier run that could not put
+# everything back is never overwritten: the script refuses to run until it
+# is dealt with, or -DiscardPrevious is given. See docs/deploy/mesh-node.md.
 
 [CmdletBinding()]
 param(
@@ -34,6 +36,7 @@ param(
     [switch]$AllowUnencrypted,
     [switch]$AcceptConfirmations,
     [switch]$DryRun,
+    [switch]$DiscardPrevious,
     [switch]$Uninstall,
     [switch]$Purge
 )
@@ -142,18 +145,40 @@ function Restore-Host {
     Say "warning: host changes could not be restored; run '$Bin restore-host' as administrator"
 }
 
+# Undoes the takeover record. Returns whether it is undone; never exits, so
+# a caller that has more to put back can go on.
 function Invoke-Rollback {
     if ((Test-Path $Bin) -and (Test-Path (Join-Path $State "takeover\takeover.json"))) {
         Say "restoring the programs that were taken over"
         & $Bin rollback --state-dir (Join-Path $State "takeover") --report (Join-Path $State "rollback-report.json") | Out-Null
-        if ($LASTEXITCODE -ne 0) { Fail "rollback incomplete; see $State\rollback-report.json" }
+        if ($LASTEXITCODE -ne 0) {
+            Say "warning: the takeover rollback is incomplete; see $State\rollback-report.json"
+            return $false
+        }
+    }
+    return $true
+}
+
+# How many steps the takeover record holds that no rollback has undone: 0
+# when there is no record or it is empty, -1 when it cannot be read (then it
+# counts as pending: nothing of it may be rolled back by this run).
+function Get-PendingSteps {
+    $record = Join-Path $State "takeover\takeover.json"
+    if (-not (Test-Path -LiteralPath $record)) { return 0 }
+    try {
+        $parsed = Get-Content -Raw -LiteralPath $record | ConvertFrom-Json
+        $property = $parsed.PSObject.Properties["steps"]
+        if ($null -eq $property -or $null -eq $property.Value) { return -1 }
+        return @($property.Value).Count
+    } catch {
+        return -1
     }
 }
 
 if ($Uninstall) {
     if (-not (Stop-Ours)) { Say "warning: the service is still marked for deletion; it goes away once the tools that hold it open (services.msc, Event Viewer) are closed" }
     Restore-Host
-    Invoke-Rollback
+    if (-not (Invoke-Rollback)) { Fail "the takeover rollback is incomplete; see $State\rollback-report.json, then run the uninstall again" }
     # Only after restore-host and the rollback, which run the program. The
     # device installer's program sits in the device folder below ProgramDir.
     foreach ($file in @($Bin, $WintunPath)) {
@@ -181,6 +206,12 @@ if ($Uninstall) {
 if (-not $BinaryUrl -or -not $BinarySha256) { Fail "-BinaryUrl and -BinarySha256 are required" }
 if ($ProfileUrl -and -not $ProfileSha256) { Fail "-ProfileSha256 is required with -ProfileUrl" }
 if ($WintunUrl -and -not $WintunSha256) { Fail "-WintunSha256 is required with -WintunUrl" }
+
+# What an earlier run could not put back is the only copy of the old program
+# and configuration (it holds the network secret): never delete it unasked.
+if ((Test-Path -LiteralPath $PreviousDir) -and -not $DryRun -and -not $DiscardPrevious) {
+    Fail "$PreviousDir is the backup of an earlier run that could not put everything back; restore what it holds (program, wintun.dll, mesh.json, takeover-profile.json) and remove it, or run again with -DiscardPrevious to delete it"
+}
 
 $arch = $env:PROCESSOR_ARCHITECTURE
 if ($arch -ne "AMD64" -and $arch -ne "ARM64") { Fail "unsupported architecture $arch" }
@@ -236,27 +267,43 @@ function Register-Service {
     & sc.exe failureflag $ServiceName 1 | Out-Null
 }
 
-function Start-Confirmed {
-    try { Start-Service -Name $ServiceName } catch { return $false }
-    Start-Sleep -Seconds 5
-    return ((Get-Service -Name $ServiceName).Status -eq "Running")
+# The service process: its id (0 when none) and, when it can be read, the
+# SHA-256 of its program image.
+function Get-ServiceImage {
+    $service = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    if ($null -eq $service -or $service.ProcessId -eq 0) { return @{ Id = 0; Hash = "" } }
+    $hash = ""
+    try { $hash = Get-Sha256 (Get-Process -Id $service.ProcessId).Path } catch { }
+    return @{ Id = $service.ProcessId; Hash = $hash }
 }
 
-# The files and the service as they were before this run, or only the
-# removal of the new service when there was nothing before. Says what it
-# did; returns whether the previous state is back (and running again, if
-# it ran before).
-function Restore-Previous {
+# Starts the service; true once it has stayed up with one process id, two
+# seconds apart, and that process is the expected program.
+function Start-Confirmed([string]$ExpectedSha) {
+    try { Start-Service -Name $ServiceName } catch { return $false }
+    Start-Sleep -Seconds 3
+    if ((Get-Service -Name $ServiceName).Status -ne "Running") { return $false }
+    $first = Get-ServiceImage
+    Start-Sleep -Seconds 2
+    $second = Get-ServiceImage
+    if ((Get-Service -Name $ServiceName).Status -ne "Running") { return $false }
+    if ($first.Id -eq 0 -or $first.Id -ne $second.Id) { return $false }
+    return ($second.Hash -eq $ExpectedSha.ToLowerInvariant())
+}
+
+# The files and the service as they were before this run: what was backed
+# up is put back, what this run created is removed (the program and
+# wintun.dll stay with -KeepProgram, which an unfinished takeover rollback
+# needs). Says what it did; returns whether the previous state is back (and
+# running again, if it ran before).
+function Restore-Previous([switch]$KeepProgram) {
     if (-not (Stop-Ours)) { Say "warning: the new service is still marked for deletion" }
-    if (-not $HadInstall) {
-        Say "there was no earlier installation: removed the new service; the files it used stay in $ProgramDir and $DataDir"
-        return $true
-    }
     $ok = $true
     foreach ($item in $Managed) {
         $saved = Join-Path $PreviousDir $item.Name
         try {
             if (Test-Path -LiteralPath $saved) { Copy-Retry $saved $item.Path }
+            elseif ($KeepProgram -and ($item.Path -eq $Bin -or $item.Path -eq $WintunPath)) { }
             elseif (Test-Path -LiteralPath $item.Path) { Remove-Item -Force -LiteralPath $item.Path }
         } catch {
             $ok = $false
@@ -266,7 +313,7 @@ function Restore-Previous {
     if ($ok -and $HadService) {
         try {
             Register-Service
-            if ($WasRunning -and -not (Start-Confirmed)) { $ok = $false; Say "warning: the previous service was registered again but does not run" }
+            if ($WasRunning -and -not (Start-Confirmed (Get-Sha256 $Bin))) { $ok = $false; Say "warning: the previous service was registered again but does not run" }
         } catch {
             $ok = $false
             Say "warning: could not register the previous service again ($($_.Exception.Message))"
@@ -274,7 +321,12 @@ function Restore-Previous {
     }
     if ($ok) {
         Remove-Item -Recurse -Force -LiteralPath $PreviousDir -ErrorAction SilentlyContinue
-        if ($HadService -and $WasRunning) { Say "the previous version and configuration are back and running" }
+        if (-not $HadInstall) {
+            if ((Test-Path -LiteralPath $ProgramDir) -and @(Get-ChildItem -LiteralPath $ProgramDir -Force).Count -eq 0) { Remove-Item -Force -LiteralPath $ProgramDir -ErrorAction SilentlyContinue }
+            if ($KeepProgram) { Say "there was no earlier installation: removed the new service and the configuration this run created; the program stays in $ProgramDir" }
+            else { Say "there was no earlier installation: removed the new service and the files this run created" }
+        }
+        elseif ($HadService -and $WasRunning) { Say "the previous version and configuration are back and running" }
         elseif ($HadService) { Say "the previous version and configuration are back (the service was not running before and was not started)" }
         else { Say "the previous program and configuration are back" }
     } else {
@@ -376,9 +428,13 @@ try {
     }
 
     # Back up what is about to be replaced: the old program, wintun.dll,
-    # configuration and takeover profile, in a protected folder.
+    # configuration and takeover profile, in a protected folder. A backup
+    # that is still there was let through by -DiscardPrevious (the check at
+    # the start refuses otherwise).
     if (Test-Path -LiteralPath $PreviousDir) { Remove-Item -Recurse -Force -LiteralPath $PreviousDir }
-    if ($HadInstall) {
+    $HadFiles = $false
+    foreach ($item in $Managed) { if (Test-Path -LiteralPath $item.Path) { $HadFiles = $true } }
+    if ($HadFiles) {
         Protect-Directory $PreviousDir
         foreach ($item in $Managed) {
             if (Test-Path -LiteralPath $item.Path) { Copy-Item -LiteralPath $item.Path -Destination (Join-Path $PreviousDir $item.Name) }
@@ -420,29 +476,46 @@ try {
     }
 
     if ($ProfileUrl) {
+        # `takeover` continues the record that is already there and finds
+        # nothing new on a machine that was taken over before (exit 0), so
+        # it cannot tell this run's takeover from an earlier one. What a
+        # failed start may roll back is only what this run added: the record
+        # held no pending step before, and holds some afterwards.
+        $PendingBefore = Get-PendingSteps
         Say "taking over the existing installation"
         & $Bin takeover --profile $ProfilePath --state-dir (Join-Path $State "takeover") --report (Join-Path $State "takeover-report.json") | Out-Null
         $status = $LASTEXITCODE
         if ($status -ne 0) {
-            [void](Restore-Previous)
+            # The old files and the service definition are put back (the old
+            # service runs again if it ran before); the program stays when
+            # there was none before, since the operator needs it to finish
+            # the rollback.
             if ($status -eq 7) {
-                Fail "takeover failed and could not be fully undone; see $State\takeover-report.json, then run: & '$Bin' rollback --state-dir '$State\takeover'"
+                [void](Restore-Previous -KeepProgram)
+                Fail "takeover failed and could not be fully undone: the previous files and service were put back, but part of the takeover is still in place; finish the rollback as the report says ($State\takeover-report.json): & '$Bin' rollback --state-dir '$State\takeover'"
             }
+            [void](Restore-Previous)
             Fail "takeover failed or was refused; nothing it changed is left changed; see $State\takeover-report.json"
         }
-        $TookOver = $true
+        $PendingAfter = Get-PendingSteps
+        $TookOver = ($PendingBefore -eq 0) -and ($PendingAfter -gt 0)
     }
 
-    if (-not (Start-Confirmed)) {
+    if (-not (Start-Confirmed $BinarySha256)) {
         Say "the node did not start"
         if (-not (Stop-Ours)) { Say "warning: the new service is still marked for deletion" }
-        # Only the takeover this run did is undone, and before the
-        # program is replaced by the previous one.
-        if ($TookOver) { Invoke-Rollback }
-        $restored = Restore-Previous
-        if ($restored -and $HadInstall) { Fail "installation failed: the new version did not start; the previous version was restored (see the AnixOpsMesh service in the event log)" }
-        if ($restored) { Fail "installation failed: the node did not start and its service was removed (see the AnixOpsMesh service in the event log)" }
-        Fail "installation failed: the node did not start, and the previous state could not be restored completely"
+        # Only a takeover this run added is undone, and before the program is
+        # replaced by the previous one. A rollback that fails is reported at
+        # the end; the previous state is put back all the same.
+        $rollbackOk = $true
+        if ($TookOver) { $rollbackOk = Invoke-Rollback }
+        $note = ""
+        if (-not $rollbackOk) { $note = " The takeover rollback is incomplete: see $State\rollback-report.json, then run: & '$Bin' rollback --state-dir '$State\takeover'" }
+        elseif ($ProfileUrl -and -not $TookOver) { $note = " The earlier takeover was kept: it was not made by this run, so it was not rolled back." }
+        if ($rollbackOk) { $restored = Restore-Previous } else { $restored = Restore-Previous -KeepProgram }
+        if ($restored -and $HadInstall) { Fail "installation failed: the new version did not start; the previous version was restored (see the AnixOpsMesh service in the event log).$note" }
+        if ($restored) { Fail "installation failed: the node did not start and its service was removed (see the AnixOpsMesh service in the event log).$note" }
+        Fail "installation failed: the node did not start, and the previous state could not be restored completely.$note"
     }
     Remove-Item -Recurse -Force -LiteralPath $PreviousDir -ErrorAction SilentlyContinue
     Say "installed and running"
