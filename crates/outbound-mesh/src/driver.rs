@@ -1397,8 +1397,20 @@ async fn dial(
     let mut delay = DialDelay::new();
     let refused = Arc::new(AtomicBool::new(false));
     loop {
-        let lasted = match tokio::net::lookup_host((peer.server.as_str(), peer.port)).await {
-            Ok(mut addresses) => match addresses.next() {
+        // The engine's own lookup: under Fake-IP the system resolver would
+        // answer a fake address (engine_outbound::host_resolver). The
+        // preferred family comes first, as for every other dialer.
+        let resolved = engine_outbound::happy_eyeballs::resolve(
+            peer.server.as_str(),
+            peer.port,
+            match peer.transport {
+                Transport::Tcp => engine_outbound::happy_eyeballs::Transport::Tcp,
+                Transport::Udp => engine_outbound::happy_eyeballs::Transport::Udp,
+            },
+        )
+        .await;
+        let lasted = match resolved {
+            Ok(addresses) => match addresses.into_iter().next() {
                 Some(address) => match peer.transport {
                     _ if shared
                         .events

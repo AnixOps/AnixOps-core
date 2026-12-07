@@ -374,6 +374,29 @@ pub fn first_address(response: &[u8], question: &Question) -> Option<(IpAddr, Du
         .map(|address| (address, ttl))
 }
 
+/// Every address `response` gives for `question` (an A or AAAA question),
+/// with how long they may be kept; `None` for an error, a reply to another
+/// question or no address.
+pub fn all_addresses(response: &[u8], question: &Question) -> Option<(Vec<IpAddr>, Duration)> {
+    let ttl = cacheable_ttl(response, question)?;
+    if response[3] & 0xF != 0 {
+        return None;
+    }
+    let addresses: Vec<IpAddr> = records(response)?
+        .into_iter()
+        .filter(|record| record.section == 0 && record.rtype == question.qtype)
+        .filter_map(|record| {
+            let data = response.get(record.data_at..record.data_at + record.data_len)?;
+            match (record.rtype, data.len()) {
+                (crate::dns::TYPE_A, 4) => Some(IpAddr::from(<[u8; 4]>::try_from(data).ok()?)),
+                (crate::dns::TYPE_AAAA, 16) => Some(IpAddr::from(<[u8; 16]>::try_from(data).ok()?)),
+                _ => None,
+            }
+        })
+        .collect();
+    (!addresses.is_empty()).then_some((addresses, ttl))
+}
+
 /// A copy of the start of `response` with the QR bit clear, so the question
 /// parser takes it. Only the header and the question matter, and the parser
 /// refuses messages longer than a query may be, so a long answer is cut to

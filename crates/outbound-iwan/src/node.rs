@@ -884,7 +884,7 @@ fn connect_udp(server: SocketAddr) -> io::Result<UdpSocket> {
 
 /// The first IPv4 address of the server name.
 async fn resolve_server(settings: &IwanSettings) -> Option<SocketAddr> {
-    let lookup = tokio::net::lookup_host((settings.server.as_str(), settings.port));
+    let lookup = engine_outbound::host_resolver::lookup(settings.server.as_str(), settings.port);
     let addresses = tokio::time::timeout(RESOLVE_TIMEOUT, lookup)
         .await
         .ok()?

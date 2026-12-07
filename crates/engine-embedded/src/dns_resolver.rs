@@ -52,6 +52,8 @@ pub struct PolicyResolver {
     routed: OnceLock<Weak<RoutedOutbound>>,
     pools: DnsPools,
     cache: Mutex<HashMap<CacheKey, (IpAddr, Instant)>>,
+    /// Like `cache`, for [`PolicyResolver::lookup_all`]; flushed with it.
+    all_cache: Mutex<HashMap<CacheKey, (Vec<IpAddr>, Instant)>>,
     next_id: AtomicU16,
     /// Moves on with every reset, under the `cache` lock; an address looked
     /// up before it is not kept.
@@ -77,6 +79,7 @@ impl PolicyResolver {
             routed: OnceLock::new(),
             pools: DnsPools::default(),
             cache: Mutex::default(),
+            all_cache: Mutex::default(),
             next_id: AtomicU16::new(seed),
             generation: AtomicU64::new(0),
         })
@@ -128,6 +131,83 @@ impl PolicyResolver {
             io::ErrorKind::NotFound,
             "domain has no address",
         ))
+    }
+
+    /// Every A and AAAA address of `domain`. A failed or empty A query does
+    /// not stop the AAAA query; it is an error only when both give nothing.
+    async fn lookup_all(&self, domain: &str, proxied: bool) -> io::Result<Vec<IpAddr>> {
+        let key = CacheKey {
+            name: domain.trim_end_matches('.').to_ascii_lowercase(),
+            proxied,
+        };
+        let now = Instant::now();
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some((addresses, expires)) = self
+            .all_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            if expires > now {
+                return Ok(addresses);
+            }
+        }
+        let routed =
+            self.routed.get().and_then(Weak::upgrade).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "resolver is not bound")
+            })?;
+        let mut found: Vec<IpAddr> = Vec::new();
+        let mut keep = MAX_CACHE_TTL;
+        let mut failure: Option<io::Error> = None;
+        for qtype in [TYPE_A, TYPE_AAAA] {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let query = dns::query(id, &key.name, qtype)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid domain"))?;
+            let Some(question) = dns::question(&query) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid domain",
+                ));
+            };
+            let response = match self.policy.plan(&query, Some(routed.rule_sets())) {
+                Plan::Local(response) => response,
+                Plan::Forward(server) => {
+                    match self.forward(&routed, server, &query, key.proxied).await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            failure = Some(error);
+                            continue;
+                        }
+                    }
+                }
+            };
+            if let Some((addresses, ttl)) = dns_cache::all_addresses(&response, &question) {
+                for address in addresses {
+                    if !found.contains(&address) {
+                        found.push(address);
+                    }
+                }
+                keep = keep.min(ttl);
+            }
+        }
+        if found.is_empty() {
+            return Err(failure.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "domain has no address")
+            }));
+        }
+        let mut cache = self.all_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(Ordering::Acquire) == generation {
+            if cache.len() >= MAX_CACHED && !cache.contains_key(&key) {
+                let now = Instant::now();
+                cache.retain(|_, (_, expires)| *expires > now);
+                if cache.len() >= MAX_CACHED {
+                    cache.clear();
+                }
+            }
+            cache.insert(key, (found.clone(), now + keep));
+        }
+        Ok(found)
     }
 
     async fn forward(
@@ -195,6 +275,10 @@ impl DomainResolver for PolicyResolver {
         Box::pin(self.lookup(domain, false))
     }
 
+    fn resolve_all_direct<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
+        Box::pin(self.lookup_all(domain, false))
+    }
+
     fn probe_dns<'a>(
         &'a self,
         timeout: Duration,
@@ -212,9 +296,11 @@ impl DomainResolver for PolicyResolver {
     fn reset_network(&self) -> DnsReset {
         let flushed = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = self.all_cache.lock().unwrap_or_else(|e| e.into_inner());
             self.generation.fetch_add(1, Ordering::AcqRel);
             let flushed = cache.len();
             cache.clear();
+            all.clear();
             flushed
         };
         DnsReset {
