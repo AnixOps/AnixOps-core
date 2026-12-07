@@ -72,6 +72,8 @@ case "${format}" in
 		next_pkgs="$(ls "${pkg_dir}"/upgrade/anixops-mesh_*_"${arch}".apk "${pkg_dir}"/upgrade/luci-app-anixops-mesh_*_all.apk)"
 		pm_update() { apk update; }
 		# Local packages are not signed by the OpenWrt build key.
+		# Test only: the locally built files are unsigned. Never advise this
+		# flag to users (docs/deploy/openwrt.md).
 		pm_install() { apk add --allow-untrusted "$@"; }
 		# The feeds' packages are verified against the release keys.
 		pm_install_feed() { apk add "$@"; }
@@ -79,6 +81,7 @@ case "${format}" in
 		pm_reinstall() { apk fix --reinstall anixops-mesh; }
 		# Back to an older version: a package file named on the command line
 		# is installed as it is, newer or older than what is installed.
+		# Test only (local files built by this job), see above.
 		pm_downgrade() { apk add --allow-untrusted "$@"; }
 		pm_remove() { apk del "$@"; }
 		pm_installed() { apk info -e "$1" > /dev/null; }

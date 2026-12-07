@@ -688,17 +688,31 @@ jobs:
       PROFILE: cudy_wr3000-v1
       TARGET_PATH: mediatek/filogic
       PACKAGE_ARCH: aarch64_cortex-a53
-      # The device's own limits. check-size of the image rule: IMAGE_SIZE
-      # 15424k (target/linux/mediatek/image/filogic.mk, device
-      # cudy_wr3000-v1), which the Image Builder enforces and the 25.12
-      # profiles.json repeats (file_size_limits.image). The "firmware"
-      # partition is 0xf10000 bytes of the 16 MiB NOR flash
-      # (mt7981b-cudy-wr3000-v1.dts); the writable overlay is made from what
-      # the image leaves of it.
+      # The device's own limits, one value for both. Verified against the
+      # OpenWrt sources at the tags v25.12.6 and v24.10.8 (identical in both):
+      # - target/linux/mediatek/dts/mt7981b-cudy-wr3000-v1.dts, partition
+      #   label "firmware": reg = <0xf0000 0xf10000> (offset, size), i.e. the
+      #   partition is 0xf10000 = 15794176 bytes and ends at 0x1000000, the end
+      #   of the 16 MiB NOR flash.
+      # - target/linux/mediatek/image/filogic.mk, device cudy_wr3000-v1:
+      #   IMAGE_SIZE := 15424k = 15794176 bytes = 0xf10000, enforced by
+      #   check-size, and repeated in the 25.12 profiles.json
+      #   (file_size_limits.image). So the image limit equals the partition.
       IMAGE_LIMIT: "15794176"
-      FIRMWARE_PARTITION: "15859712"
-      # Room that must stay for the overlay (configuration, the device's
-      # identity and token, logs of the file system).
+      FIRMWARE_PARTITION: "15794176"
+      # Erase block of the SPI NOR flash: the image, and the squashfs inside
+      # it, occupy whole blocks; what is left of the partition is the JFFS2
+      # overlay (rootfs_data).
+      ERASE_BLOCK: "65536"
+      # JFFS2 keeps a few erase blocks free for garbage collection, which
+      # users cannot write to: roughly 3 to 5 blocks (the Linux JFFS2
+      # implementation's write reserve, a rule of thumb, not measured here);
+      # the upper value is used.
+      JFFS2_RESERVE_BLOCKS: "5"
+      # Room that must stay for state and configuration after the packages are
+      # in place (token, device.json, config.json, UCI, user configuration,
+      # sysupgrade backup, other small packages). 512 KiB is this project's
+      # own budget, it has no external source.
       MIN_FREE: "524288"
     steps:
       - name: Checkout
@@ -748,10 +762,20 @@ jobs:
           out="${RUNNER_TEMP}/images"
           # The default image of the device.
           make -C "${BUILDER}" image PROFILE="${PROFILE}" BIN_DIR="${out}/default"
+          # Unpacked size of the files in the root file system the builder
+          # assembled (no compression), for the install-on-stock check.
+          root_size() {
+            local roots
+            roots=("${BUILDER}"/build_dir/target-*/root-*)
+            [ "${#roots[@]}" = 1 ] && [ -d "${roots[0]}" ] || { echo "::error::no unique root directory in the builder"; exit 1; }
+            find "${roots[0]}" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }'
+          }
+          root_size > "${out}/default.rootsize"
           # The same image with the program and its web interface; the build
           # fails when the image does not fit the device (check-size).
           make -C "${BUILDER}" image PROFILE="${PROFILE}" \
             PACKAGES="anixops-mesh luci-app-anixops-mesh" BIN_DIR="${out}/mesh"
+          root_size > "${out}/mesh.rootsize"
           echo "IMAGES=${out}" >> "${GITHUB_ENV}"
 
       - name: Image size against the device's flash
@@ -787,7 +811,26 @@ jobs:
           fi
           delta=$((mesh_size - base_size))
           under_limit=$((IMAGE_LIMIT - mesh_size))
-          overlay_free=$((FIRMWARE_PARTITION - mesh_size))
+          # Whole erase blocks: round the images up.
+          round_up() { echo $(( ($1 + ERASE_BLOCK - 1) / ERASE_BLOCK * ERASE_BLOCK )); }
+          reserve=$((JFFS2_RESERVE_BLOCKS * ERASE_BLOCK))
+          base_rounded="$(round_up "${base_size}")"
+          mesh_rounded="$(round_up "${mesh_size}")"
+          # (a) Packages preinstalled in the firmware (squashfs, xz): what the
+          # image leaves of the partition, less the JFFS2 reserve.
+          overlay_free=$((FIRMWARE_PARTITION - mesh_rounded - reserve))
+          # (b) Packages installed with opkg/apk on the default firmware: the
+          # files go to the JFFS2 overlay. Needed: the unpacked size of what
+          # the two packages and their new dependencies add to the root file
+          # system, counted without compression (JFFS2 compresses little and
+          # the real ratio is not measured here, so none is assumed), plus the
+          # state budget.
+          base_root="$(cat "${IMAGES}/default.rootsize")"
+          mesh_root="$(cat "${IMAGES}/mesh.rootsize")"
+          installed=$((mesh_root - base_root))
+          [ "${installed}" -gt 0 ] || { echo "::error::the root file system did not grow (${base_root} -> ${mesh_root})"; exit 1; }
+          stock_free=$((FIRMWARE_PARTITION - base_rounded - reserve))
+          stock_need=$((installed + MIN_FREE))
           {
             echo "### 16 MiB flash image: Cudy WR3000 v1 (mediatek/filogic, ${PACKAGE_ARCH}), OpenWrt ${RELEASE} (${FORMAT})"
             echo "Built with the official Image Builder (pinned by sha256); the build checks the image against the device's limit."
@@ -801,8 +844,24 @@ jobs:
             echo "| Image with anixops-mesh and luci-app-anixops-mesh | ${mesh_size} |"
             echo "| Added by our packages and their dependencies | ${delta} |"
             echo "| Left under the image limit | ${under_limit} |"
-            echo "| Left in the firmware partition for the overlay | ${overlay_free} |"
-            echo "| Required for the overlay | ${MIN_FREE} |"
+            echo "| JFFS2 garbage-collection reserve (${JFFS2_RESERVE_BLOCKS} x ${ERASE_BLOCK}) | ${reserve} |"
+            echo ""
+            echo "**Case A, preinstalled in the firmware** (squashfs, xz): partition - image rounded up to erase blocks (${mesh_rounded}) - reserve."
+            echo ""
+            echo "| | Bytes |"
+            echo "| --- | --- |"
+            echo "| Writable overlay left | ${overlay_free} |"
+            echo "| Required (state and configuration budget, our own 512 KiB) | ${MIN_FREE} |"
+            echo ""
+            echo "**Case B, installed with opkg/apk on the default firmware** (JFFS2 overlay, files stored uncompressed in this estimate): partition - default image rounded up (${base_rounded}) - reserve."
+            echo ""
+            echo "| | Bytes |"
+            echo "| --- | --- |"
+            echo "| Overlay free on the default firmware | ${stock_free} |"
+            echo "| Unpacked size added by the two packages and new dependencies (${base_root} -> ${mesh_root}) | ${installed} |"
+            echo "| Required: added size + state budget | ${stock_need} |"
+            echo ""
+            echo "The stand-in for the stock firmware is the default OpenWrt image of the same device and release, not the vendor firmware; no real flash or JFFS2 compression was measured."
             echo ""
             echo "Packages in the image that the default image does not have: ${added}"
           } >> "${GITHUB_STEP_SUMMARY}"
@@ -812,6 +871,10 @@ jobs:
             exit 1
           fi
           if [ "${overlay_free}" -lt "${MIN_FREE}" ]; then
-            echo "::error::only ${overlay_free} bytes of the firmware partition are left for the overlay, ${MIN_FREE} are required"
+            echo "::error::preinstalled: only ${overlay_free} writable overlay bytes are left (partition - image - JFFS2 reserve), ${MIN_FREE} are required"
+            exit 1
+          fi
+          if [ "${stock_free}" -lt "${stock_need}" ]; then
+            echo "::error::installed on the default firmware: ${stock_free} overlay bytes are free, ${stock_need} are needed (${installed} added + ${MIN_FREE} state)"
             exit 1
           fi
