@@ -24,6 +24,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lab import Lab, LabError, mesh_config  # noqa: E402
+from p11 import p11_openwrt  # noqa: E402
 from r30 import e14_r30  # noqa: E402
 
 NETWORK = "eu"
@@ -1256,6 +1257,7 @@ ENABLED = {
     "P14": (p14_managed_custom_path, "受管链路（全部节点 anixcore，发布默认值）上自定义路径严格按路径转发", ["R8"]),
     "P15": (p15_managed_path_fallback, "受管链路上自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
     "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
+    "P11": (p11_openwrt, "OpenWrt 设备（官方 x86_64 rootfs 容器）安装软件包后入网并通告局域网", ["R32", "R35"]),
     "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
 }
 
@@ -1271,14 +1273,12 @@ PENDING = {
             "已在独立的互通工作流中运行（docs/mesh-interop.md 的 I01–I04），不进入本工作流的必过项；变量见 docs/manual-intervention.md"),
     "P06": ("旧版节点留在旧网，经我方桥接节点访问区域网络", ["R1", "R30"],
             "P05 与桥接迁移（规范 §15.11）"),
-    "P11": ("OpenWrt 设备（QEMU）安装软件包后入网并通告局域网", ["R32", "R35"],
-            "OpenWrt 镜像与 QEMU 接入实验床"),
 }
 
 
-def run_one(binary, sid, keep, anixcore=None):
+def run_one(binary, sid, keep, anixcore=None, openwrt=None):
     function = ENABLED[sid][0]
-    lab = Lab(binary, keep=keep, anixcore=anixcore)
+    lab = Lab(binary, keep=keep, anixcore=anixcore, openwrt=openwrt)
     started = time.monotonic()
     failed = True
     try:
@@ -1329,6 +1329,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary")
     parser.add_argument("--anixcore", help="anixcore binary for scenarios with managed nodes")
+    parser.add_argument("--openwrt-image", help="local image of the OpenWrt router (openwrt-prepare.sh), for P11")
+    parser.add_argument("--openwrt-packages", help="directory of the OpenWrt packages (package-openwrt.sh), for P11")
     parser.add_argument("--only", default="")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--first-round", type=int, default=1)
@@ -1353,6 +1355,11 @@ def main():
     if args.first_round < 1:
         parser.error("--first-round must be at least 1")
 
+    openwrt = None
+    if args.openwrt_image or args.openwrt_packages:
+        if not (args.openwrt_image and args.openwrt_packages):
+            parser.error("--openwrt-image and --openwrt-packages go together")
+        openwrt = {"image": args.openwrt_image, "packages": args.openwrt_packages}
     selected = [sid.strip() for sid in args.only.split(",") if sid.strip()] or list(ENABLED)
     unknown = [sid for sid in selected if sid not in ENABLED]
     if unknown:
@@ -1362,7 +1369,7 @@ def main():
     for round_number in range(args.first_round, args.first_round + args.repeat):
         for sid in selected:
             print(f"::group::{sid} round {round_number}: {ENABLED[sid][1]}", flush=True)
-            result = run_one(args.binary, sid, args.keep, args.anixcore)
+            result = run_one(args.binary, sid, args.keep, args.anixcore, openwrt)
             result["round"] = round_number
             print(f"{sid} round {round_number}: {result['result']} ({result['seconds']} s)", flush=True)
             print("::endgroup::", flush=True)

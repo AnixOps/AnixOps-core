@@ -36,6 +36,11 @@ permissions:
   contents: read
 
 env:
+  # P11's router (docs/mesh-e2e.md): the same pinned images as openwrt.yml,
+  # checked against it below.
+  IMAGE_X86_64_2512: openwrt/rootfs@sha256:14401c04218c2e0da0448f099710ada2460636a92395f353351cc616cf3f67af # x86-64-25.12.6
+  APK_MKPKG_IMAGE: alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 # 3.23.8
+  OPENWRT_LAB_IMAGE: anixops-p11-router:ci
   RC_FANOUT: ${{ github.event_name == 'workflow_dispatch' && inputs.repeat == '10' && inputs.only == '' && 'true' || 'false' }}
 
 concurrency:
@@ -46,7 +51,7 @@ jobs:
   e2e:
     name: Mesh end-to-end (namespaces)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       CARGO_INCREMENTAL: "0"
       REPEAT: ${{ github.event_name == 'schedule' && '3' || inputs.repeat || '1' }}
@@ -60,6 +65,19 @@ jobs:
 
       - name: Check RC report validation
         run: python3 .github/scripts/mesh-e2e/test_report.py
+
+      - name: OpenWrt lab scripts and image pins
+        run: |
+          set -euo pipefail
+          shellcheck --shell=sh --exclude=SC3043 .github/scripts/mesh-e2e/openwrt-deps.sh
+          shellcheck --shell=bash .github/scripts/mesh-e2e/openwrt-prepare.sh
+          # The lab's images are the ones the installation tests use.
+          for name in IMAGE_X86_64_2512 APK_MKPKG_IMAGE; do
+            ours="$(sed -n "s/^  ${name}: \([^ ]*\).*/\1/p" .github/workflows/mesh-e2e.yml)"
+            theirs="$(sed -n "s/^  ${name}: \([^ ]*\).*/\1/p" .github/workflows/openwrt.yml)"
+            test -n "${ours}"
+            test "${ours}" = "${theirs}"
+          done
 
       - name: Setup Rust
         run: |
@@ -76,6 +94,19 @@ jobs:
       - name: Build anixops-mesh and anixcore
         run: cargo build --locked --release -p mesh-node -p anixcore --bin anixops-mesh --bin anixcore
 
+      # P11's package: the static x86_64 program and the apk, by the scripts
+      # the OpenWrt workflow and the release use.
+      - name: Build the OpenWrt package
+        run: |
+          set -euo pipefail
+          .github/scripts/build-mesh-node.sh x86_64-unknown-linux-musl ci dist/mesh-node
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          APK_IMAGE="${APK_MKPKG_IMAGE}" .github/scripts/package-openwrt.sh "${version}" dist/mesh-node dist/openwrt
+          ls -l dist/openwrt
+
+      - name: Prepare the OpenWrt router image
+        run: .github/scripts/mesh-e2e/openwrt-prepare.sh "${IMAGE_X86_64_2512}" "${OPENWRT_LAB_IMAGE}"
+
       - name: Pack the exact RC lab binaries
         if: env.RC_FANOUT == 'true'
         run: |
@@ -84,7 +115,7 @@ jobs:
           bundle="${RUNNER_TEMP}/mesh-e2e-build"
           mkdir -p "${bundle}"
           printf '%s\n' "${GITHUB_SHA}" "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" > "${bundle}/source"
-          tar -czf "${bundle}/binaries.tar.gz" target/release/anixops-mesh target/release/anixcore
+          tar -czf "${bundle}/binaries.tar.gz" target/release/anixops-mesh target/release/anixcore dist/openwrt
 
       - name: Share the RC lab binaries with this attempt
         if: env.RC_FANOUT == 'true'
@@ -143,6 +174,7 @@ jobs:
           sudo python3 .github/scripts/mesh-e2e/scenarios.py \
             --binary target/release/anixops-mesh \
             --anixcore target/release/anixcore \
+            --openwrt-image "${OPENWRT_LAB_IMAGE}" --openwrt-packages dist/openwrt \
             --repeat "${REPEAT}" \
             --only "${ONLY}" \
             --results results/mesh-e2e.json
@@ -165,7 +197,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.repeat == '10' && inputs.only == ''
     needs: e2e
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -188,15 +220,19 @@ jobs:
           bundle="${RUNNER_TEMP}/mesh-e2e-build"
           test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
           diff -u <(printf '%s\n' "${GITHUB_SHA}" "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}") "${bundle}/source"
-          tar -xzf "${bundle}/binaries.tar.gz" target/release/anixops-mesh target/release/anixcore
+          tar -xzf "${bundle}/binaries.tar.gz" target/release/anixops-mesh target/release/anixcore dist/openwrt
           test -x target/release/anixops-mesh
           test -x target/release/anixcore
+          ls dist/openwrt/anixops-mesh_*_x86_64.apk dist/openwrt/luci-app-anixops-mesh_*_all.apk
 
       - name: Install nftables
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nftables
+
+      - name: Prepare the OpenWrt router image
+        run: .github/scripts/mesh-e2e/openwrt-prepare.sh "${IMAGE_X86_64_2512}" "${OPENWRT_LAB_IMAGE}"
 
       - name: Run two full rounds
         run: |
@@ -206,6 +242,7 @@ jobs:
           sudo python3 .github/scripts/mesh-e2e/scenarios.py \
             --binary target/release/anixops-mesh \
             --anixcore target/release/anixcore \
+            --openwrt-image "${OPENWRT_LAB_IMAGE}" --openwrt-packages dist/openwrt \
             --first-round "${FIRST_ROUND}" \
             --repeat 2 \
             --results results/mesh-e2e.json
