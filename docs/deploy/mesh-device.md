@@ -209,13 +209,13 @@ Windows 服务没有控制台：由服务管理器启动时，`device` 把标准
 安装器把程序放到独立位置，接入后注册并启动服务；已接入（状态目录中有 `token` 与 `device.json`）时不再接入，只替换程序并重启服务。凭据只从文件读取或在终端隐藏输入，不出现在命令行中；安装器用后即删除临时凭据文件。面板使用私有 CA 时，CA 文件复制到状态目录旁（macOS `/Library/Application Support/AnixOps/mesh/control-ca.pem`，Windows `%ProgramData%\AnixOps\Mesh\device-control-ca.pem`）再传给 `--ca-file`。
 
 - macOS（root 运行）：`install-device-macos.sh (--binary-url URL | --binary-file FILE) --binary-sha256 HEX --control URL [--token-file FILE] [--latency CODE=MS]... [--ca-file FILE]`。程序在 `/Library/Application Support/AnixOps/mesh/bin/anixops-mesh`。
-- Windows（管理员运行）：`install-device-windows.ps1 (-BinaryUrl URL | -BinaryFile FILE) -BinarySha256 HEX (-WintunUrl URL | -WintunFile FILE) -WintunSha256 HEX -Control URL [-TokenFile FILE] [-Latency CODE=MS,...] [-CaFile FILE]`。程序与 `wintun.dll`（核对架构）在 `%ProgramFiles%\AnixOps\Mesh\device`，程序只从自身目录加载 `wintun.dll`。
+- Windows（管理员运行）：`install-device-windows.ps1 (-BinaryUrl URL | -BinaryFile FILE) -BinarySha256 HEX (-WintunUrl URL | -WintunFile FILE) -WintunSha256 HEX -Control URL [-TokenFile FILE] [-Latency CODE=MS,...] [-CaFile FILE]`。程序与 `wintun.dll`（核对架构）在 `%ProgramFiles%\AnixOps\Mesh\device`，程序只从自身目录加载 `wintun.dll`。下载与 `-BinaryFile`/`-WintunFile` 的输入先放进 `%ProgramData%\AnixOps\Mesh\staging-<随机>`（先设为只含 SYSTEM 与 Administrators 的访问列表，不用用户的 `%TEMP%`），在那里校验并运行预检，复制到安装位置后再核对一次 SHA-256；下载必须终止于 https 地址。已安装时先把旧程序与 `wintun.dll` 备份到受保护的 `%ProgramData%\AnixOps\Mesh\previous-device`，新版本的状态管道不应答时放回旧程序、重新注册并启动旧服务，确认应答后才以失败退出（全新安装失败只删除新服务，接入保留）。等待服务管理器真正删除服务后才复制。
 
 下载只接受 https，并核对 SHA-256；程序的 `capabilities` 必须列出 `enroll`、`device`、`device-status`。接入退出码 8 时提示向管理员索取新凭据，9 时提示在 10 分钟内用同一凭据重试。服务启动后以 `device-status` 确认在 10 秒内应答，否则停止并删除服务（接入结果保留，可重新运行安装器）。
 
 卸载：`install-device-macos.sh --uninstall [--purge]`、`install-device-windows.ps1 -Uninstall [-Purge]`：停止并删除服务与程序；状态目录（设备身份）默认保留，`--purge`/`-Purge` 一并删除。卸载不通知面板，管理员需在面板吊销该设备。
 
-CI（`mesh-node-desktop` 作业）在 macos-26 与 windows-latest 上以模拟面板（私有 CA）走完安装、接入、上报、重复安装、令牌吊销与卸载，并检查状态目录权限与状态接口（`.github/scripts/mesh-device-smoke-macos.sh`、`mesh-device-smoke-windows.ps1`）。
+CI（`mesh-node-desktop` 作业）在 macos-26 与 windows-latest 上以模拟面板（私有 CA）走完安装、接入、上报、重复安装、令牌吊销与卸载，并检查状态目录权限与状态接口（`.github/scripts/mesh-device-smoke-macos.sh`、`mesh-device-smoke-windows.ps1`）。Windows 作业另在 PowerShell 7 与 Windows PowerShell 5.1 下，经本机 https 源（私有 CA）以下载安装覆盖运行中的设备，并检查校验和不符、跳转到 http 时无改动，以及新版本无法启动时恢复旧程序与旧服务（替身构建 `.github/scripts/mesh-installer-standin.cs`）。
 
 Linux 的 `mesh-node-static` 作业另用两个网络命名空间里的真实设备验证 R29。接入端和独立配置的固定地址完整节点在同一区域报告相同的本机 IPv4 冲突。HTTPS 模拟面板随后接受接入端的认证申请并返回 204，设备在下一次常规轮询前读取新配置，保存替换地址并恢复双向组网连通。完整节点保持原地址，且没有申请换址。两个节点恢复后的报告均无地址冲突。Control 的实际地址池、租约和事务由其 API 与 PostgreSQL 测试另行覆盖。
 

@@ -5,7 +5,7 @@
 #                       [-ProfileUrl URL -ProfileSha256 HEX]
 #                       [-Config FILE] [-Address CIDR] [-AllowUnencrypted]
 #                       [-AcceptConfirmations] [-DryRun]
-#   install-windows.ps1 -Uninstall
+#   install-windows.ps1 -Uninstall [-Purge]
 #
 # Run as Administrator. The panel generates the command with the exact URLs
 # and SHA-256 values, so every download is checked before it runs. The
@@ -14,7 +14,12 @@
 # build can run the node; if our service fails to start, the takeover is
 # rolled back. The node loads wintun.dll from its own folder only: a build
 # that can run the node needs -WintunUrl and -WintunSha256 (the release's
-# wintun.dll for this architecture). See docs/deploy/mesh-node.md.
+# wintun.dll for this architecture). Everything is downloaded, checked and
+# run from a folder under %ProgramData%\AnixOps\Mesh that only SYSTEM and
+# the administrators can write, never from a user's temporary folder. An
+# installation that is already there (running or not) is backed up to
+# %ProgramData%\AnixOps\Mesh\previous first and put back if the new one
+# does not start. See docs/deploy/mesh-node.md.
 
 [CmdletBinding()]
 param(
@@ -29,7 +34,8 @@ param(
     [switch]$AllowUnencrypted,
     [switch]$AcceptConfirmations,
     [switch]$DryRun,
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$Purge
 )
 
 Set-StrictMode -Version 3
@@ -42,6 +48,8 @@ $DataDir = Join-Path $env:ProgramData "AnixOps\Mesh"
 $State = Join-Path $DataDir "state"
 $ConfigPath = Join-Path $DataDir "mesh.json"
 $ProfilePath = Join-Path $DataDir "takeover-profile.json"
+$WintunPath = Join-Path $ProgramDir "wintun.dll"
+$PreviousDir = Join-Path $DataDir "previous"
 
 function Fail([string]$Message) {
     Write-Error "anixops-mesh: $Message" -ErrorAction Continue
@@ -88,12 +96,37 @@ function Protect-Directory([string]$Path) {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
+# Stops and deletes our service and waits until the service manager has
+# really removed it: it does that once every handle is closed, and a service
+# registered again before that gets error 1072. Returns whether it is gone.
 function Stop-Ours {
     $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($null -ne $service) {
         Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
         & sc.exe delete $ServiceName | Out-Null
+        for ($i = 0; $i -lt 60 -and $null -ne (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue); $i++) {
+            Start-Sleep -Milliseconds 500
+        }
     }
+    return ($null -eq (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue))
+}
+
+# A file just released by a process that is still exiting can stay locked
+# for a moment.
+function Copy-Retry([string]$From, [string]$To) {
+    for ($i = 0; ; $i++) {
+        try {
+            Copy-Item -Force -LiteralPath $From -Destination $To
+            return
+        } catch {
+            if ($i -ge 9) { throw }
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
+function Get-Sha256([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
 }
 
 # Puts back the forwarding, firewall rules and address translation a node
@@ -118,10 +151,30 @@ function Invoke-Rollback {
 }
 
 if ($Uninstall) {
-    Stop-Ours
+    if (-not (Stop-Ours)) { Say "warning: the service is still marked for deletion; it goes away once the tools that hold it open (services.msc, Event Viewer) are closed" }
     Restore-Host
     Invoke-Rollback
-    Say "removed the service; configuration kept in $DataDir"
+    # Only after restore-host and the rollback, which run the program. The
+    # device installer's program sits in the device folder below ProgramDir.
+    foreach ($file in @($Bin, $WintunPath)) {
+        if (Test-Path -LiteralPath $file) {
+            try { Remove-Item -Force -LiteralPath $file } catch { Say "warning: could not remove $file ($($_.Exception.Message))" }
+        }
+    }
+    if ((Test-Path -LiteralPath $ProgramDir) -and @(Get-ChildItem -LiteralPath $ProgramDir -Force).Count -eq 0) {
+        Remove-Item -Force -LiteralPath $ProgramDir
+    }
+    if ($Purge) {
+        foreach ($path in @($ConfigPath, $ProfilePath)) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -Force -LiteralPath $path }
+        }
+        foreach ($path in @($State, $PreviousDir)) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -Recurse -Force -LiteralPath $path }
+        }
+        Say "removed the service, the program, the configuration and the node state"
+    } else {
+        Say "removed the service and the program; the configuration, the takeover profile and the node state are kept in $DataDir (-Purge removes them)"
+    }
     exit 0
 }
 
@@ -133,15 +186,103 @@ $arch = $env:PROCESSOR_ARCHITECTURE
 if ($arch -ne "AMD64" -and $arch -ne "ARM64") { Fail "unsupported architecture $arch" }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# The panel's address is https, but a redirect could lead elsewhere; the
+# checksum protects the content, this refuses a download that did not end at
+# an https address.
+function Get-ResponseUri($Response) {
+    $base = $Response.BaseResponse
+    if ($null -eq $base) { return $null }
+    if ($base.PSObject.Properties["ResponseUri"]) { return $base.ResponseUri }
+    if ($base.PSObject.Properties["RequestMessage"] -and $null -ne $base.RequestMessage) { return $base.RequestMessage.RequestUri }
+    return $null
+}
 function Get-Download([string]$Url, [string]$Path, [string]$Sha256, [string]$What) {
     if (-not $Url.StartsWith("https://")) { Fail "only https downloads are allowed" }
-    Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Path
-    $actual = (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
-    if ($actual -ne $Sha256.ToLowerInvariant()) { Fail "checksum mismatch for $What" }
+    $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Path -PassThru
+    $final = Get-ResponseUri $response
+    if ($null -eq $final -or $final.Scheme -ne "https") {
+        Remove-Item -Force -LiteralPath $Path -ErrorAction SilentlyContinue
+        Fail "the download of $What ended at an address that is not https; refusing it"
+    }
+    if ((Get-Sha256 $Path) -ne $Sha256.ToLowerInvariant()) { Fail "checksum mismatch for $What" }
 }
 
-$work = Join-Path ([IO.Path]::GetTempPath()) ("anixops-mesh-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $work | Out-Null
+# Everything is staged under the protected data folder, never in the
+# temporary folder of the user who started the script: that folder is open
+# to the user's other processes, which could swap a checked program before
+# it runs as SYSTEM or put a library beside it. The folder is locked down
+# before anything is written to it.
+Protect-Directory (Split-Path -Parent $DataDir)
+Protect-Directory $DataDir
+$work = Join-Path $DataDir ("staging-" + [Guid]::NewGuid().ToString("N"))
+Protect-Directory $work
+
+# What is backed up before a file is replaced and put back on failure.
+$Managed = @(
+    @{ Name = "anixops-mesh.exe"; Path = $Bin },
+    @{ Name = "wintun.dll"; Path = $WintunPath },
+    @{ Name = "mesh.json"; Path = $ConfigPath },
+    @{ Name = "takeover-profile.json"; Path = $ProfilePath }
+)
+$TookOver = $false
+
+function Register-Service {
+    $command = "`"$Bin`" run --config `"$ConfigPath`""
+    New-Service -Name $ServiceName -DisplayName "AnixOps Mesh" -BinaryPathName $command -StartupType Automatic | Out-Null
+    # Restarted after a failure, five seconds apart.
+    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+    # The node reports a failed exit as a service-specific error; without
+    # this flag the restart actions above would not apply to it.
+    & sc.exe failureflag $ServiceName 1 | Out-Null
+}
+
+function Start-Confirmed {
+    try { Start-Service -Name $ServiceName } catch { return $false }
+    Start-Sleep -Seconds 5
+    return ((Get-Service -Name $ServiceName).Status -eq "Running")
+}
+
+# The files and the service as they were before this run, or only the
+# removal of the new service when there was nothing before. Says what it
+# did; returns whether the previous state is back (and running again, if
+# it ran before).
+function Restore-Previous {
+    if (-not (Stop-Ours)) { Say "warning: the new service is still marked for deletion" }
+    if (-not $HadInstall) {
+        Say "there was no earlier installation: removed the new service; the files it used stay in $ProgramDir and $DataDir"
+        return $true
+    }
+    $ok = $true
+    foreach ($item in $Managed) {
+        $saved = Join-Path $PreviousDir $item.Name
+        try {
+            if (Test-Path -LiteralPath $saved) { Copy-Retry $saved $item.Path }
+            elseif (Test-Path -LiteralPath $item.Path) { Remove-Item -Force -LiteralPath $item.Path }
+        } catch {
+            $ok = $false
+            Say "warning: could not put back $($item.Path) ($($_.Exception.Message))"
+        }
+    }
+    if ($ok -and $HadService) {
+        try {
+            Register-Service
+            if ($WasRunning -and -not (Start-Confirmed)) { $ok = $false; Say "warning: the previous service was registered again but does not run" }
+        } catch {
+            $ok = $false
+            Say "warning: could not register the previous service again ($($_.Exception.Message))"
+        }
+    }
+    if ($ok) {
+        Remove-Item -Recurse -Force -LiteralPath $PreviousDir -ErrorAction SilentlyContinue
+        if ($HadService -and $WasRunning) { Say "the previous version and configuration are back and running" }
+        elseif ($HadService) { Say "the previous version and configuration are back (the service was not running before and was not started)" }
+        else { Say "the previous program and configuration are back" }
+    } else {
+        Say "the previous state could not be restored completely; its files are kept in $PreviousDir"
+    }
+    return $ok
+}
+
 try {
     Say "downloading the program"
     $download = Join-Path $work "anixops-mesh.exe"
@@ -163,8 +304,6 @@ try {
         Fail "-WintunUrl and -WintunSha256 are required: the node needs wintun.dll"
     }
 
-    Protect-Directory (Split-Path -Parent $DataDir)
-    Protect-Directory $DataDir
     Protect-Directory $State
 
     $imported = ""
@@ -201,6 +340,13 @@ try {
     if ($Config -and $imported) { Fail "-Config and an imported configuration are both present; give one" }
     $sourceConfig = if ($Config) { $Config } else { $imported }
     if (-not $sourceConfig -and -not (Test-Path $ConfigPath)) { Fail "no configuration: pass -Config or a takeover profile" }
+    # The configuration is read from the protected folder from here on, so
+    # it cannot change between the checks and the install.
+    if ($sourceConfig) {
+        $stagedConfig = Join-Path $work "mesh.json"
+        Copy-Item -LiteralPath $sourceConfig -Destination $stagedConfig
+        $sourceConfig = $stagedConfig
+    }
 
     # The takeover's own checks, before anything is installed: a process it
     # could not put back on rollback refuses the takeover.
@@ -214,57 +360,91 @@ try {
     }
 
     if ($DryRun) {
-        Say "dry run: checks passed; nothing was changed"
+        Say "dry run: checks passed; nothing was installed"
         if ($ProfileUrl) {
             & $download takeover --profile $profileDownload --state-dir (Join-Path $State "takeover") --dry-run
         }
         exit 0
     }
 
-    New-Item -ItemType Directory -Force -Path $ProgramDir | Out-Null
-    Copy-Item -Force $download $Bin
-    if ($wintunDownload) { Copy-Item -Force $wintunDownload (Join-Path $ProgramDir "wintun.dll") }
-    if ($ProfileUrl) { Copy-Item -Force $profileDownload $ProfilePath }
-    if ($sourceConfig) { Copy-Item -Force $sourceConfig $ConfigPath }
+    $oldService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $HadService = $null -ne $oldService
+    $WasRunning = $HadService -and ($oldService.Status -eq "Running")
+    $HadInstall = $HadService -or (Test-Path -LiteralPath $Bin)
+    if ($HadService -and -not $canRun) {
+        Fail "this build cannot run the node, and the service $ServiceName is installed; it was left as it is"
+    }
+
+    # Back up what is about to be replaced: the old program, wintun.dll,
+    # configuration and takeover profile, in a protected folder.
+    if (Test-Path -LiteralPath $PreviousDir) { Remove-Item -Recurse -Force -LiteralPath $PreviousDir }
+    if ($HadInstall) {
+        Protect-Directory $PreviousDir
+        foreach ($item in $Managed) {
+            if (Test-Path -LiteralPath $item.Path) { Copy-Item -LiteralPath $item.Path -Destination (Join-Path $PreviousDir $item.Name) }
+        }
+        if ($HadService) { Say "the node is installed; replacing it (a backup is kept in $PreviousDir until the new one runs)" }
+    }
+
+    # The running program and its loaded wintun.dll cannot be overwritten,
+    # and a service registered again before the old one is really gone is
+    # refused: stop first, then copy.
+    if (-not (Stop-Ours)) { Fail "the service $ServiceName is still marked for deletion; close the tools that hold it open (services.msc, Event Viewer) and run again" }
+    try {
+        New-Item -ItemType Directory -Force -Path $ProgramDir | Out-Null
+        Copy-Retry $download $Bin
+        if ($wintunDownload) { Copy-Retry $wintunDownload $WintunPath }
+        if ($ProfileUrl) { Copy-Item -Force $profileDownload $ProfilePath }
+        if ($sourceConfig) { Copy-Item -Force $sourceConfig $ConfigPath }
+        # What is installed is what was checked.
+        if ((Get-Sha256 $Bin) -ne $BinarySha256.ToLowerInvariant()) { throw "the installed program does not match its checksum" }
+        if ($wintunDownload -and (Get-Sha256 $WintunPath) -ne $WintunSha256.ToLowerInvariant()) { throw "the installed wintun.dll does not match its checksum" }
+    } catch {
+        Say "installing the files failed: $($_.Exception.Message)"
+        [void](Restore-Previous)
+        Fail "installation failed; the files were not installed"
+    }
 
     if (-not $canRun) {
+        Remove-Item -Recurse -Force -LiteralPath $PreviousDir -ErrorAction SilentlyContinue
         Say "installed the program and the configuration; this build cannot run the node yet, so nothing was taken over or started"
         exit 0
     }
 
-    Stop-Ours
-    $command = "`"$Bin`" run --config `"$ConfigPath`""
-    New-Service -Name $ServiceName -DisplayName "AnixOps Mesh" -BinaryPathName $command -StartupType Automatic | Out-Null
-    # Restarted after a failure, five seconds apart.
-    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
-    # The node reports a failed exit as a service-specific error; without
-    # this flag the restart actions above would not apply to it.
-    & sc.exe failureflag $ServiceName 1 | Out-Null
+    try {
+        Register-Service
+    } catch {
+        Say "registering the service failed: $($_.Exception.Message)"
+        [void](Restore-Previous)
+        Fail "installation failed; the service could not be registered"
+    }
 
     if ($ProfileUrl) {
         Say "taking over the existing installation"
         & $Bin takeover --profile $ProfilePath --state-dir (Join-Path $State "takeover") --report (Join-Path $State "takeover-report.json") | Out-Null
         $status = $LASTEXITCODE
         if ($status -ne 0) {
-            Stop-Ours
+            [void](Restore-Previous)
             if ($status -eq 7) {
                 Fail "takeover failed and could not be fully undone; see $State\takeover-report.json, then run: & '$Bin' rollback --state-dir '$State\takeover'"
             }
             Fail "takeover failed or was refused; nothing it changed is left changed; see $State\takeover-report.json"
         }
+        $TookOver = $true
     }
 
-    $started = $true
-    try { Start-Service -Name $ServiceName } catch { $started = $false }
-    Start-Sleep -Seconds 5
-    if ((Get-Service -Name $ServiceName).Status -ne "Running") { $started = $false }
-
-    if (-not $started) {
-        Say "the node did not start; restoring the previous state"
-        Stop-Ours
-        if ($ProfileUrl) { Invoke-Rollback }
-        Fail "installation failed; see the AnixOpsMesh service in the event log"
+    if (-not (Start-Confirmed)) {
+        Say "the node did not start"
+        if (-not (Stop-Ours)) { Say "warning: the new service is still marked for deletion" }
+        # Only the takeover this run did is undone, and before the
+        # program is replaced by the previous one.
+        if ($TookOver) { Invoke-Rollback }
+        $restored = Restore-Previous
+        if ($restored -and $HadInstall) { Fail "installation failed: the new version did not start; the previous version was restored (see the AnixOpsMesh service in the event log)" }
+        if ($restored) { Fail "installation failed: the node did not start and its service was removed (see the AnixOpsMesh service in the event log)" }
+        Fail "installation failed: the node did not start, and the previous state could not be restored completely"
     }
+    Remove-Item -Recurse -Force -LiteralPath $PreviousDir -ErrorAction SilentlyContinue
     Say "installed and running"
 }
 finally {
