@@ -78,6 +78,10 @@ case "$(uname -s)" in
     ;;
 esac
 
+# Runs a command as root; its output is redirected by the caller into the
+# runner's own log, which is meant to stay owned by the runner user.
+as_root() { sudo "$@"; }
+
 fail() {
   echo "::error::$*"
   if [ -s "${work}/out.log" ]; then
@@ -158,7 +162,7 @@ install_run() {
   local name="$1" sum="$2"
   shift 2
   status=0
-  sudo sh "${installer}" --binary-url "https://localhost:$(cat "${work}/origin.port")/${name}" \
+  as_root sh "${installer}" --binary-url "https://localhost:$(cat "${work}/origin.port")/${name}" \
     --binary-sha256 "${sum}" "$@" >"${work}/out.log" 2>&1 || status=$?
   cat "${work}/out.log"
 }
@@ -305,7 +309,7 @@ reset_host
 install_run stub-1 "${v1_sha}" --config "${work}/config-1.json"
 [ "${status}" -eq 0 ] || fail "the installation failed (${status})"
 svc_active || fail "the service is not running"
-sudo sh "${installer}" --uninstall >"${work}/out.log" 2>&1 || fail "the uninstall failed"
+as_root sh "${installer}" --uninstall >"${work}/out.log" 2>&1 || fail "the uninstall failed"
 cat "${work}/out.log"
 [ ! -e "${definition}" ] || fail "the service definition is still there"
 svc_known && fail "the service is still known"
@@ -325,7 +329,7 @@ echo "::group::6b. Uninstall --purge"
 reset_host
 install_run stub-1 "${v1_sha}" --config "${work}/config-1.json"
 [ "${status}" -eq 0 ] || fail "the installation failed (${status})"
-sudo sh "${installer}" --uninstall --purge >"${work}/out.log" 2>&1 || fail "the purging uninstall failed"
+as_root sh "${installer}" --uninstall --purge >"${work}/out.log" 2>&1 || fail "the purging uninstall failed"
 cat "${work}/out.log"
 sudo test ! -e "${bin}" || fail "the program was left"
 sudo test ! -e "${config}" || fail "--purge kept the configuration"

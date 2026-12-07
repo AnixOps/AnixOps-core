@@ -265,8 +265,11 @@ restore_previous() {
   if [ "$no_start" -eq 1 ] && [ -f "$PREV/bin" ]; then
     # Disabled too: RunAtLoad would start the old node at the next boot,
     # beside the half-undone takeover.
-    launchctl disable "system/$LABEL" >/dev/null 2>&1 || true
-    restore_result="the previous files and daemon definition were restored, but nothing was loaded, the daemon is stopped and autostart at boot was turned off"
+    if launchctl disable "system/$LABEL" >/dev/null 2>&1; then
+      restore_result="the previous files and daemon definition were restored, but nothing was loaded, the daemon is stopped and autostart at boot was turned off"
+    else
+      restore_result="the previous files and daemon definition were restored, but nothing was loaded and the daemon is stopped; turning off autostart at boot FAILED, so run launchctl disable system/$LABEL by hand now, before the next reboot"
+    fi
   elif [ "$was_loaded" -eq 1 ]; then
     launchctl enable "system/$LABEL" >/dev/null 2>&1 || true
     launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || true

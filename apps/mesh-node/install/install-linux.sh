@@ -311,12 +311,17 @@ restore_previous() {
   elif [ "$no_start" -eq 1 ]; then
     # Autostart off too: a reboot must not start the old node beside the
     # half-undone takeover.
+    autostart_off=0
     if [ "$manager" = systemd ]; then
-      systemctl disable anixops-mesh.service >/dev/null 2>&1 || true
+      systemctl disable anixops-mesh.service >/dev/null 2>&1 && autostart_off=1
     else
-      rc-update del anixops-mesh default >/dev/null 2>&1 || true
+      rc-update del anixops-mesh default >/dev/null 2>&1 && autostart_off=1
     fi
-    restore_result="the previous files and service definition were restored, but nothing was started, the service is stopped and autostart at boot was turned off"
+    if [ "$autostart_off" -eq 1 ]; then
+      restore_result="the previous files and service definition were restored, but nothing was started, the service is stopped and autostart at boot was turned off"
+    else
+      restore_result="the previous files and service definition were restored, but nothing was started and the service is stopped; turning off autostart at boot FAILED, so turn it off by hand now (systemctl disable anixops-mesh, or rc-update del anixops-mesh default) before the next reboot"
+    fi
   elif [ "$was_running" -eq 1 ]; then
     if [ "$manager" = systemd ]; then
       [ "$was_enabled" -eq 1 ] && systemctl enable anixops-mesh.service >/dev/null 2>&1
