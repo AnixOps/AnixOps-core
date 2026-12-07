@@ -76,5 +76,70 @@ class UpgradeInputTests(unittest.TestCase):
             gate.validate_candidate(identity, core, mesh, receipt)
 
 
+class ManagedPathsDefaultsTests(unittest.TestCase):
+    def test_managed_paths_check_runs_with_kernel_defaults_and_no_switch(self):
+        seen = {}
+
+        class FakeNode:
+            def __init__(self, path):
+                self.path = path
+
+            def start(self):
+                raise StopIteration("config inspected")
+
+        class FakeLab:
+            def __init__(self, *args, **kwargs):
+                self.workdir = tempfile.mkdtemp()
+
+            def machine(self, name):
+                return name
+
+            def managed(self, machine, name, switches=(), kernel_defaults=False):
+                seen["kernel_defaults"] = kernel_defaults
+                path = Path(self.workdir) / "config.json"
+                config = {"management": {}, "mesh_state_dir": "state"}
+                if not kernel_defaults:
+                    config.update(dict.fromkeys(("mesh_regions", "mesh_host_groups", "mesh_backbone",
+                                                 "mesh_external_bridge", "mesh_paths"), False))
+                path.write_text(json.dumps(config))
+                return FakeNode(str(path))
+
+            def close(self, failed):
+                seen["closed"] = failed
+
+        original = gate.Lab
+        gate.Lab = FakeLab
+        try:
+            with self.assertRaises(StopIteration):
+                gate.verify_managed_paths(Path("mesh"), Path("core"))
+        finally:
+            gate.Lab = original
+        self.assertTrue(seen["kernel_defaults"])
+        self.assertTrue(seen["closed"])
+
+
+class RehearsalTests(unittest.TestCase):
+    sha = "a" * 40
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": REPO, "GITHUB_RUN_ID": "7",
+           "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "workflow_dispatch"}
+
+    def test_rehearsal_only_off_the_release_branch_and_only_by_dispatch(self):
+        feature = {**self.env, "GITHUB_REF": "refs/heads/claude/feature"}
+        self.assertEqual(gate.build_identity(feature, self.sha, True)["run_id"], "7")
+        with self.assertRaisesRegex(ValueError, "rehearsal"):
+            gate.build_identity({**self.env, "GITHUB_REF": gate.BRANCH}, self.sha, True)
+        with self.assertRaisesRegex(ValueError, "rehearsal"):
+            gate.build_identity({**feature, "GITHUB_EVENT_NAME": "push"}, self.sha, True)
+        with self.assertRaisesRegex(ValueError, "rehearsal"):
+            gate.build_identity({**feature, "GITHUB_REPOSITORY": "someone/fork"}, self.sha, True)
+
+    def test_release_evidence_still_requires_the_release_branch(self):
+        with self.assertRaises(ValueError):
+            gate.build_identity({**self.env, "GITHUB_REF": "refs/heads/main"}, self.sha)
+        with self.assertRaises(ValueError):
+            gate.validate_candidate_version("0.4.0")
+        gate.validate_candidate_version("0.4.0", True)
+
+
 if __name__ == "__main__":
     unittest.main()

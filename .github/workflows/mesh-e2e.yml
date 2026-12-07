@@ -114,8 +114,13 @@ jobs:
           # anixcore has no published release asset: build the earlier
           # tags from source, in worktrees of their own, into one target
           # directory outside the checkout.
-          for tag in v0.3.0 v0.4.0-rc.1; do
+          # v0.4.0 is the final release (the five switches default on); its
+          # tag must resolve to the audited commit, so a re-created tag fails.
+          for tag in v0.3.0 v0.4.0; do
             git fetch --no-tags --depth=1 origin "refs/tags/${tag}:refs/tags/${tag}"
+            if [[ "${tag}" == v0.4.0 ]]; then
+              test "$(git rev-parse "refs/tags/${tag}^{commit}")" = 96e6503a254c03ae9fcb6791f12778cdaed6da21
+            fi
             git worktree add --detach "${RUNNER_TEMP}/prev-${tag}" "refs/tags/${tag}"
             (cd "${RUNNER_TEMP}/prev-${tag}" \
               && CARGO_TARGET_DIR="${RUNNER_TEMP}/prev-target" \
@@ -128,7 +133,7 @@ jobs:
           sudo python3 .github/scripts/mesh-e2e/anixcore-upgrade-rollback.py \
             --binary target/release/anixops-mesh --candidate target/release/anixcore \
             --previous "v0.3.0=${RUNNER_TEMP}/anixcore-v0.3.0" \
-            --previous "v0.4.0-rc.1=${RUNNER_TEMP}/anixcore-v0.4.0-rc.1"
+            --previous "v0.4.0=${RUNNER_TEMP}/anixcore-v0.4.0"
 
       - name: Run scenarios
         if: env.RC_FANOUT != 'true'

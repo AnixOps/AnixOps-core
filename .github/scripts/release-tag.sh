@@ -190,7 +190,7 @@ verify_candidate() {
   check_release_order
   local ci_gate_args=()
   case "${RELEASE_VERSION}" in
-    v0.4.0|v0.4.0-rc.*|v0.5.0|v0.5.0-rc.*) ci_gate_args=(--exact-mesh) ;;
+    v0.4.0|v0.4.0-rc.*|v0.5.*) ci_gate_args=(--exact-mesh) ;;
   esac
   bash .github/scripts/release-ci-gate.sh "${ci_gate_args[@]}"
   check_workflow_runs

@@ -151,7 +151,11 @@ jobs:
           RELEASE_SHA: ${{ github.sha }}
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_VERSION: ${{ needs.release-policy.outputs.version }}
-        run: bash .github/scripts/release-ci-gate.sh
+          # A pushed v0.5.* tag needs the same exact evidence as Release tag:
+          # the release/0.5 run of this commit with the Core 0.5 upgrade and
+          # rollback steps. Other lines keep the historical sources.
+          RELEASE_GATE_ARGS: ${{ startsWith(needs.release-policy.outputs.version, 'v0.5.') && '--exact-mesh' || '' }}
+        run: bash .github/scripts/release-ci-gate.sh ${RELEASE_GATE_ARGS}
 
   release-artifact-contract:
     name: Release artifact contract
