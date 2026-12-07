@@ -178,6 +178,12 @@ def verify_managed_paths(mesh, core):
                               top={"routing": {"paths": [{"to_peer": VB, "via": [VC]}]}})
         del network["node"]["private_key"]
         network["tag"] = "mesh-pathctrl"
+        # Forward secrecy is on by default: the first PUT (without this node's
+        # own key in native_keys) waits as native_keys_pending/self_missing and
+        # the status then gives the node's key, which is listed, as the panel does.
+        node.put_mesh({"networks": [network]})
+        lab.keys["pathctrl"] = (None, node.static_key("pathctrl"))
+        network["network"]["native_keys"] = [lab.key(member)[1] for member in ["pathctrl", "B", "C"]]
         node.put_mesh({"networks": [network]})
         node.wait_mesh(lambda report: any(net.get("running") for net in report.get("networks", [])),
                        REACH, "running network with a default-enabled path")
