@@ -202,7 +202,7 @@ Windows 上的顺序：运行中的服务先 `sc.exe stop` 并等待其停止（
 | `anixops-mesh-<版本>-install-windows.ps1` | Windows 安装脚本 |
 | `anixops-mesh-<版本>-<目标>.buildinfo.json` | 构建所用的确切工具链（`rustc -V`、`rustc -Vv`、`cargo -V`）与提交，供复现；随程序一起证明 |
 
-构建脚本是 [`.github/scripts/build-mesh-node.sh`](../../.github/scripts/build-mesh-node.sh)。CI 在每次 Rust 改动时用同一脚本构建全部目标：「Mesh node static build」构建全部 Linux 架构（x86_64、aarch64 与 32 位 ARM），确认静态链接、x86_64 版本可运行；「Mesh node desktop build」在 macOS 与 Windows 机器上构建，确认 macOS 程序只链接 `/usr/lib` 与 `/System/Library` 下的库、Windows 程序不导入 `vcruntime`、`msvcp`、`ucrtbase` 与 `api-ms-win-crt-*`，与机器同架构的版本可运行。发布签名（Apple 公证、Windows 代码签名）尚未提供，安装命令以面板给出的 SHA-256 与构建证明为准。32 位 ARM 随 OpenWrt 软件包提供，ARMv5 与 MIPS 随后加入（见 [`openwrt.md`](openwrt.md)）。
+构建脚本是 [`.github/scripts/build-mesh-node.sh`](../../.github/scripts/build-mesh-node.sh)。发布程序只在该脚本里用环境变量启用体积配置（`CARGO_PROFILE_RELEASE_STRIP=symbols`、`CARGO_PROFILE_RELEASE_LTO=fat`、`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`，工作区的配置不变，优化级别与 panic 策略不变），为的是装进 16 MiB 闪存的路由器；程序因此不含符号表。CI 在每次 Rust 改动时用同一脚本构建全部目标：「Mesh node static build」构建全部 Linux 架构（x86_64、aarch64 与 32 位 ARM），确认静态链接、x86_64 版本可运行；「Mesh node desktop build」在 macOS 与 Windows 机器上构建，确认 macOS 程序只链接 `/usr/lib` 与 `/System/Library` 下的库、Windows 程序不导入 `vcruntime`、`msvcp`、`ucrtbase` 与 `api-ms-win-crt-*`，与机器同架构的版本可运行。发布签名（Apple 公证、Windows 代码签名）尚未提供，安装命令以面板给出的 SHA-256 与构建证明为准。32 位 ARM 随 OpenWrt 软件包提供，ARMv5 与 MIPS 随后加入（见 [`openwrt.md`](openwrt.md)）。
 
 ## 接管数据文件格式
 

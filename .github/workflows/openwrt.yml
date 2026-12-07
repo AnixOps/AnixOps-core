@@ -677,11 +677,11 @@ jobs:
         ${{ fromJSON(
           (inputs.scope || 'primary') == 'full'
           && '{"include": [
-            {"release": "24.10.8", "format": "ipk", "sha256": "cbf7b0914991f1462fa52de592fa515faeaafce7ccbca075a0363162524e991b"},
-            {"release": "25.12.6", "format": "apk", "sha256": "8ce0da1e2fb3d0454ebeb1e3df5705f2145e09ffe6f00d5077c18369719daf83"}
+            {"release": "24.10.8", "format": "ipk", "sha256": "cbf7b0914991f1462fa52de592fa515faeaafce7ccbca075a0363162524e991b", "stock": "luci luci-ssl luci-app-package-manager"},
+            {"release": "25.12.6", "format": "apk", "sha256": "8ce0da1e2fb3d0454ebeb1e3df5705f2145e09ffe6f00d5077c18369719daf83", "stock": "luci luci-ssl luci-app-package-manager luci-app-attendedsysupgrade"}
           ]}'
           || '{"include": [
-            {"release": "25.12.6", "format": "apk", "sha256": "8ce0da1e2fb3d0454ebeb1e3df5705f2145e09ffe6f00d5077c18369719daf83"}
+            {"release": "25.12.6", "format": "apk", "sha256": "8ce0da1e2fb3d0454ebeb1e3df5705f2145e09ffe6f00d5077c18369719daf83", "stock": "luci luci-ssl luci-app-package-manager luci-app-attendedsysupgrade"}
           ]}'
         ) }}
     env:
@@ -750,6 +750,7 @@ jobs:
         env:
           FORMAT: ${{ matrix.format }}
           RELEASE: ${{ matrix.release }}
+          STOCK_PACKAGES: ${{ matrix.stock }}
         run: |
           set -euo pipefail
           # Our packages of the device's architecture go in the builder's
@@ -779,8 +780,17 @@ jobs:
           done
           ls -l "${BUILDER}/packages"
           out="${RUNNER_TEMP}/images"
-          # The default image of the device.
-          make -C "${BUILDER}" image PROFILE="${PROFILE}" BIN_DIR="${out}/default"
+          # The stock firmware the user runs: the default image of the device
+          # plus LuCI. The release firmware that downloads.openwrt.org serves
+          # for this device includes LuCI (its manifest, e.g.
+          # releases/25.12.6/targets/mediatek/filogic/openwrt-25.12.6-mediatek-filogic.manifest,
+          # lists luci, luci-ssl, luci-app-package-manager and, from 25.12,
+          # luci-app-attendedsysupgrade), while the Image Builder's own
+          # default image has none. STOCK_PACKAGES are those top-level
+          # packages, so what our packages add is counted against what is on
+          # a real stock firmware.
+          make -C "${BUILDER}" image PROFILE="${PROFILE}" \
+            PACKAGES="${STOCK_PACKAGES}" BIN_DIR="${out}/default"
           # Unpacked size of the files in the root file system the builder
           # assembled (no compression), for the install-on-stock check.
           root_size() {
@@ -790,10 +800,10 @@ jobs:
             find "${roots[0]}" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }'
           }
           root_size > "${out}/default.rootsize"
-          # The same image with the program and its web interface; the build
+          # The same image with the program and its web interface added; the build
           # fails when the image does not fit the device (check-size).
           make -C "${BUILDER}" image PROFILE="${PROFILE}" \
-            PACKAGES="anixops-mesh luci-app-anixops-mesh" BIN_DIR="${out}/mesh"
+            PACKAGES="${STOCK_PACKAGES} anixops-mesh luci-app-anixops-mesh" BIN_DIR="${out}/mesh"
           root_size > "${out}/mesh.rootsize"
           echo "IMAGES=${out}" >> "${GITHUB_ENV}"
 
@@ -802,6 +812,7 @@ jobs:
         env:
           RELEASE: ${{ matrix.release }}
           FORMAT: ${{ matrix.format }}
+          STOCK_PACKAGES: ${{ matrix.stock }}
         run: |
           set -euo pipefail
           image_of() {
@@ -859,7 +870,7 @@ jobs:
             echo "| Flash of the device (SPI NOR) | 16777216 |"
             echo "| Firmware partition | ${FIRMWARE_PARTITION} |"
             echo "| Image size limit (check-size) | ${IMAGE_LIMIT} |"
-            echo "| Default image | ${base_size} |"
+            echo "| Default image with LuCI (stock) | ${base_size} |"
             echo "| Image with anixops-mesh and luci-app-anixops-mesh | ${mesh_size} |"
             echo "| Added by our packages and their dependencies | ${delta} |"
             echo "| Left under the image limit | ${under_limit} |"
@@ -880,7 +891,7 @@ jobs:
             echo "| Unpacked size added by the two packages and new dependencies (${base_root} -> ${mesh_root}) | ${installed} |"
             echo "| Required: added size + state budget | ${stock_need} |"
             echo ""
-            echo "The stand-in for the stock firmware is the default OpenWrt image of the same device and release, not the vendor firmware; no real flash or JFFS2 compression was measured."
+            echo "The stand-in for the stock firmware is the default OpenWrt image of the same device and release plus LuCI (${STOCK_PACKAGES}), as the official release firmware ships it, not the vendor firmware; no real flash or JFFS2 compression was measured."
             echo ""
             echo "Packages in the image that the default image does not have: ${added}"
           } >> "${GITHUB_STEP_SUMMARY}"
