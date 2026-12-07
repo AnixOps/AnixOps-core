@@ -294,9 +294,10 @@ function Start-Confirmed([string]$ExpectedSha) {
 # The files and the service as they were before this run: what was backed
 # up is put back, what this run created is removed (the program and
 # wintun.dll stay with -KeepProgram, which an unfinished takeover rollback
-# needs). Says what it did; returns whether the previous state is back (and
-# running again, if it ran before).
-function Restore-Previous([switch]$KeepProgram) {
+# needs). -NoStart registers the old service again but never starts it.
+# Says what it did; returns whether the previous state is back (and running
+# again, if it ran before and -NoStart is not given).
+function Restore-Previous([switch]$KeepProgram, [switch]$NoStart) {
     if (-not (Stop-Ours)) { Say "warning: the new service is still marked for deletion" }
     $ok = $true
     foreach ($item in $Managed) {
@@ -313,7 +314,7 @@ function Restore-Previous([switch]$KeepProgram) {
     if ($ok -and $HadService) {
         try {
             Register-Service
-            if ($WasRunning -and -not (Start-Confirmed (Get-Sha256 $Bin))) { $ok = $false; Say "warning: the previous service was registered again but does not run" }
+            if ($WasRunning -and -not $NoStart -and -not (Start-Confirmed (Get-Sha256 $Bin))) { $ok = $false; Say "warning: the previous service was registered again but does not run" }
         } catch {
             $ok = $false
             Say "warning: could not register the previous service again ($($_.Exception.Message))"
@@ -326,6 +327,7 @@ function Restore-Previous([switch]$KeepProgram) {
             if ($KeepProgram) { Say "there was no earlier installation: removed the new service and the configuration this run created; the program stays in $ProgramDir" }
             else { Say "there was no earlier installation: removed the new service and the files this run created" }
         }
+        elseif ($HadService -and $NoStart) { Say "the previous version and configuration are back; the service was not started" }
         elseif ($HadService -and $WasRunning) { Say "the previous version and configuration are back and running" }
         elseif ($HadService) { Say "the previous version and configuration are back (the service was not running before and was not started)" }
         else { Say "the previous program and configuration are back" }
@@ -486,13 +488,14 @@ try {
         & $Bin takeover --profile $ProfilePath --state-dir (Join-Path $State "takeover") --report (Join-Path $State "takeover-report.json") | Out-Null
         $status = $LASTEXITCODE
         if ($status -ne 0) {
-            # The old files and the service definition are put back (the old
-            # service runs again if it ran before); the program stays when
+            # The old files and the service definition are put back but the
+            # old service is NOT started (part of the takeover is still in
+            # place); the program stays when
             # there was none before, since the operator needs it to finish
             # the rollback.
             if ($status -eq 7) {
-                [void](Restore-Previous -KeepProgram)
-                Fail "takeover failed and could not be fully undone: the previous files and service were put back, but part of the takeover is still in place; finish the rollback as the report says ($State\takeover-report.json): & '$Bin' rollback --state-dir '$State\takeover'"
+                [void](Restore-Previous -KeepProgram -NoStart)
+                Fail "takeover failed and could not be fully undone: the previous files and service definition were restored, but nothing was started and part of the takeover is still in place; finish the rollback as the report says ($State\takeover-report.json): & '$Bin' rollback --state-dir '$State\takeover' ; then start the service by hand: Start-Service $ServiceName"
             }
             [void](Restore-Previous)
             Fail "takeover failed or was refused; nothing it changed is left changed; see $State\takeover-report.json"
