@@ -390,6 +390,9 @@ impl EmbeddedRuntime {
             Ok(settings) => settings,
             Err(err) => return Err(self.fail(err)),
         };
+        // Installed before the tunnel starts, so no lookup of its first
+        // connections reaches the system resolver; removed if it fails.
+        self.install_host_resolver();
         let started = match &self.engine {
             Engine::Stack(dispatcher) => Tunnel::start_with_dispatcher(
                 settings,
@@ -406,7 +409,6 @@ impl EmbeddedRuntime {
         match started {
             Ok(tunnel) => {
                 self.tunnel = Some(tunnel);
-                self.install_host_resolver();
                 // The profile is adopted now: its mesh networks are
                 // committed only after the tunnel runs.
                 #[cfg(feature = "mesh")]
@@ -417,17 +419,29 @@ impl EmbeddedRuntime {
                 self.state = RuntimeState::Running;
                 Ok(())
             }
-            Err(_) => Err(self.fail(RuntimeError::new(
-                RuntimeErrorCode::ResourceExhausted,
-                "tunnel could not start",
-            ))),
+            Err(_) => {
+                self.remove_host_resolver();
+                Err(self.fail(RuntimeError::new(
+                    RuntimeErrorCode::ResourceExhausted,
+                    "tunnel could not start",
+                )))
+            }
+        }
+    }
+
+    /// Removes the lookup resolver this runtime installed, if it is still
+    /// the installed one.
+    fn remove_host_resolver(&mut self) {
+        if let Some(resolver) = self.host_resolver.take() {
+            engine_outbound::host_resolver::clear_host_resolver_if(&resolver);
         }
     }
 
     /// Installs [`host_resolver::EngineHostResolver`] as the process-wide
     /// lookup of the engine's own sockets, when the runtime routes with a
     /// `dns` section, has Fake-IP on and uses the system dialer (a host's own
-    /// dialer resolves names itself). Removed by [`Self::stop`].
+    /// dialer resolves names itself). Removed by [`Self::stop`] or when the
+    /// tunnel fails to start.
     fn install_host_resolver(&mut self) {
         let (true, Some(routed), Engine::Stack(dispatcher)) =
             (self.system_dialer, &self.routed, &self.engine)
@@ -476,9 +490,7 @@ impl EmbeddedRuntime {
     /// the next profile to take over; `mesh_engine_stop` before the stop
     /// ends it at once.
     pub fn stop(&mut self) {
-        if let Some(resolver) = self.host_resolver.take() {
-            engine_outbound::host_resolver::clear_host_resolver_if(&resolver);
-        }
+        self.remove_host_resolver();
         #[cfg(feature = "mesh")]
         self.mesh.release();
         #[cfg(feature = "local-proxy")]

@@ -24,6 +24,18 @@
 //! injects its own [`engine_outbound::Dialer`] (Android, iOS) resolves names
 //! itself and never reaches the hook, so the resolver is not installed for it.
 //!
+//! # Paths that bypass the hook
+//!
+//! - The WireGuard engine (`wireguard.rs`) resolves its endpoint with a
+//!   blocking `to_socket_addrs`; it runs in a mode that never installs the
+//!   hook.
+//! - [`crate::routing::SystemResolver`] (tests and configs without a `dns`
+//!   section) and a system upstream in the `dns` section (`dns.rs`) use
+//!   `getaddrinfo`.
+//! - A DoH or DoT upstream given by hostname is dialed by the DIRECT
+//!   outbound, i.e. through the nested lookup below, so under Fake-IP it
+//!   fails with a clear error rather than looping. Use an address.
+//!
 //! # Bootstrap (no recursion)
 //!
 //! A DNS upstream configured by name (`tcp://dns.example`, DoH, DoT) is
@@ -63,14 +75,20 @@ impl EngineHostResolver {
         Self { inner, fake_ip }
     }
 
-    fn checked(&self, address: IpAddr) -> io::Result<Vec<IpAddr>> {
-        if self.fake_ip.contains(address) {
+    /// The real addresses of `found`: fake-range ones are dropped one by
+    /// one, and the lookup fails only when nothing real remains.
+    fn real_only(&self, found: Vec<IpAddr>) -> io::Result<Vec<IpAddr>> {
+        let real: Vec<IpAddr> = found
+            .into_iter()
+            .filter(|address| !self.fake_ip.contains(*address))
+            .collect();
+        if real.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "name resolved into the fake-ip range",
             ));
         }
-        Ok(vec![address])
+        Ok(real)
     }
 
     async fn lookup(&self, host: &str) -> io::Result<Vec<IpAddr>> {
@@ -95,8 +113,10 @@ impl EngineHostResolver {
             }
             return Ok(found);
         }
-        let address = RESOLVING.scope((), self.inner.resolve_direct(host)).await?;
-        self.checked(address)
+        let found = RESOLVING
+            .scope((), self.inner.resolve_all_direct(host))
+            .await?;
+        self.real_only(found)
     }
 }
 
@@ -106,13 +126,17 @@ impl HostResolver for EngineHostResolver {
     }
 }
 
+/// The hook is process-wide; unit tests that install it run one at a time.
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::FakeIpConfig;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Answers(IpAddr, AtomicUsize);
+    struct Answers(Vec<IpAddr>, AtomicUsize);
 
     impl DomainResolver for Answers {
         fn resolve<'a>(&'a self, _domain: &'a str) -> BoxFuture<'a, io::Result<IpAddr>> {
@@ -120,8 +144,15 @@ mod tests {
         }
 
         fn resolve_direct<'a>(&'a self, _domain: &'a str) -> BoxFuture<'a, io::Result<IpAddr>> {
+            panic!("the engine's lookup asks for every address");
+        }
+
+        fn resolve_all_direct<'a>(
+            &'a self,
+            _domain: &'a str,
+        ) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
             self.1.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move { Ok(self.0) })
+            Box::pin(async move { Ok(self.0.clone()) })
         }
     }
 
@@ -134,7 +165,12 @@ mod tests {
     }
 
     fn resolver(answer: &str) -> (EngineHostResolver, Arc<Answers>) {
-        let inner = Arc::new(Answers(answer.parse().unwrap(), AtomicUsize::new(0)));
+        resolver_of(&[answer])
+    }
+
+    fn resolver_of(answers: &[&str]) -> (EngineHostResolver, Arc<Answers>) {
+        let found = answers.iter().map(|a| a.parse().unwrap()).collect();
+        let inner = Arc::new(Answers(found, AtomicUsize::new(0)));
         (EngineHostResolver::new(inner.clone(), pool()), inner)
     }
 
@@ -151,6 +187,41 @@ mod tests {
         let (resolver, _) = resolver("198.18.4.5");
         let error = resolver.resolve("node.example").await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+    }
+
+    #[tokio::test]
+    async fn fake_addresses_are_dropped_one_by_one() {
+        let (resolver, _) = resolver_of(&["198.18.4.5", "203.0.113.9", "2001:db8::9"]);
+        let found = resolver.resolve("node.example").await.unwrap();
+        assert_eq!(
+            found,
+            vec![
+                "203.0.113.9".parse::<IpAddr>().unwrap(),
+                "2001:db8::9".parse::<IpAddr>().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dual_stack_answer_reaches_both_families_through_happy_eyeballs() {
+        use engine_outbound::host_resolver::{clear_host_resolver, set_host_resolver};
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (resolver, _) = resolver_of(&["203.0.113.9", "2001:db8::9"]);
+        set_host_resolver(Arc::new(resolver));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sorted = runtime.block_on(engine_outbound::happy_eyeballs::resolve(
+            "node.example.invalid",
+            443,
+            engine_outbound::happy_eyeballs::Transport::Tcp,
+        ));
+        clear_host_resolver();
+        let sorted = sorted.unwrap();
+        assert!(sorted.iter().any(|a| a.is_ipv4()));
+        assert!(sorted.iter().any(|a| a.is_ipv6()));
+        assert_eq!(sorted.len(), 2);
     }
 
     #[tokio::test]

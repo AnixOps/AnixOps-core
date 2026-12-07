@@ -386,6 +386,13 @@ pub trait DomainResolver: Send + Sync {
         self.resolve(domain)
     }
 
+    /// Every address of `domain` (A and AAAA), asked as
+    /// [`Self::resolve_direct`] does. The default is the one address of
+    /// [`Self::resolve_direct`], for resolvers that know no more.
+    fn resolve_all_direct<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
+        Box::pin(async move { Ok(vec![self.resolve_direct(domain).await?]) })
+    }
+
     /// The device changed networks: drop the addresses kept and the upstream
     /// connections kept for reuse, which belong to the old network (see
     /// [`crate::connections::Dispatcher::reset_dns`]). The default keeps
