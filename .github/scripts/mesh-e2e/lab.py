@@ -300,6 +300,12 @@ class ManagedNode:
                 os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait(timeout=5)
 
+    def kill(self):
+        """Stops the process the hard way, as a crash or power loss would."""
+        if self.process and self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait(timeout=5)
+
     def logs(self):
         parts = []
         for path in (self.stdout_path, self.stderr_path):
