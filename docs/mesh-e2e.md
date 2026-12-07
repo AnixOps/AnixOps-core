@@ -5,7 +5,7 @@
 ## 原理
 
 - 每台机器是一个 Linux 网络命名空间；底层网段（代替站点之间的公网）是交换命名空间里的网桥，机器经 veth 接入，可用 netem 加延迟与丢包；网关后面的局域网是网关与局域网主机之间的 veth。
-- 节点就是 CI 构建的 `anixops-mesh run`；需要受管模式的场景（E13、E14、P09、P12）另用 CI 构建的 `anixcore`，经本命名空间回环上的管理接口 `PUT /v1/mesh` 下发配置（`mgmt.py`），与 Agent 的做法相同。每个命名空间一个进程，配置格式见 [组网模块设计](architecture/mesh-module.md)「配置」。实验床只搭线、启动程序，并从外部观察：ping、标准输出的状态行、退出码与 stderr 最后一行 JSON。不模拟任何组网行为。
+- 节点就是 CI 构建的 `anixops-mesh run`；需要受管模式的场景（E13、E14、P09、P12、P13、P14、P15）另用 CI 构建的 `anixcore`，经本命名空间回环上的管理接口 `PUT /v1/mesh` 下发配置（`mgmt.py`），与 Agent 的做法相同。每个命名空间一个进程，配置格式见 [组网模块设计](architecture/mesh-module.md)「配置」。实验床只搭线、启动程序，并从外部观察：ping、标准输出的状态行、退出码与 stderr 最后一行 JSON。不模拟任何组网行为。
 - 底层地址用 198.18.0.0/15（基准测试保留段，不在内网白名单内，节点不会把它当作重叠网段）；区域虚拟网段 10.144.1.0/24；局域网 192.168.10.0/24。
 - 每个场景新建一套命名空间，结束即删除，场景之间互不影响。失败时打印全部节点的标准输出与 stderr。
 - 代码：[`.github/scripts/mesh-e2e/`](../.github/scripts/mesh-e2e/)（`lab.py` 实验床，`scenarios.py` 场景与登记表）。只用 Python 标准库与 `ip`、`ping`、`tc`、`sysctl`、`nstat`、`openssl`。
@@ -53,6 +53,8 @@
 | P09 | 外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃 | R36 | 启用 | 桥接节点是 anixcore 受管节点（配置不写任何开关：外部桥接自内核 0.4.0 起默认开启，节点只在装入带桥接的网络时持有主机锁），经 `PUT /v1/mesh` 下发，先取本机静态公钥再下发含本机的成员清单；`GET /v1/mesh` 的 `externalBridge.allowCount` 为 1；白名单成员到达外部主机（外部主机没有回组网的路由，只能靠桥接的地址转换应答）；白名单外成员 15 秒无应答；外部主机即使有回组网的路由也不能新建连接 |
 | P12 | 受管节点经认证的 PUT 下发自定义路径与途经点开关，热更换路径后经途经点转发 | R8 | 启用 | A 与途经点 C 都是 anixcore 受管节点（配置不写任何开关：自定义路径自内核 0.4.0 起默认开启），先确认 `GET /v1/status` 的 `features` 含 `mesh_paths`；`routing.paths`（A）与 `node.waypoint_relay`（C）经 `PUT /v1/mesh` 下发，先取静态公钥再下发含全体成员的清单；`GET /v1/mesh` 的路径状态为 `active` 且 A 到 B 的流量经过 C 的上行；去 D 的流量不经 C；第二次 PUT 把路径换成 D 后，路径状态仍为 `active`，去 D 的流量改经 C，去 B 的不再经 C |
 | P13 | 受管节点运行中热更换自定义路径，同一 TCP 连接不断且流量随路径改道 | R8 | 启用 | 拓扑同 P12，但 A 起初没有路径。A 到 B 开一条 TCP 连接（`tcp_stream.py`：每 50 ms 发一条带序号的 1000 字节记录，B 回显并逐条核对），全程只连一次；无路径时流量不经 C 的上行；`PUT /v1/mesh` 加上 A 到 B 经 C 的路径后同一连接的流量改经 C 且路径状态为 `active`；再 PUT 把路径换成 D 后 B 的流量离开 C；连接不复位、不关闭、回显不错乱，单条记录往返不超过 1 s；两次 PUT 前后 A 的 `anixmesh-<n>` 网卡 ifindex 不变，证明网络没有被重建（只看间隙分不清热更新与几秒内完成的快速重启）。`routing.policy` 的变更会重启受管网络，不在此场景内；内嵌引擎的 `mesh_set_paths` / `mesh_set_policy` 无法从实验床驱动，由进程内集成测试 `crates/outbound-mesh/tests/hot_paths.rs` 覆盖（三个嵌入式引擎在回环上，一条用户态协议栈 TCP 流跨过改路径、改策略、清路径，断言流不断、实例未重启、`paths[]` 与成员 `pathState` 随之变化） |
+| P14 | 受管链路（全部节点 anixcore，发布默认值）上自定义路径严格按路径转发 | R8 | 启用 | P07 的受管对应：A、B、C、D 四个节点都是 anixcore 受管节点，配置不写任何开关（自定义路径自内核 0.4.0 起默认开启），先确认每个节点的 `GET /v1/status` 的 `features` 含 `mesh_paths`；`routing.paths`（A 到 B 经 C）经 A 的 `PUT /v1/mesh`、`node.waypoint_relay: true` 经 C 的 `PUT /v1/mesh` 下发，各节点先取静态公钥再下发含全体成员的清单。逐项对应 P07：以 C 的底层网卡字节数确认 A 到 B 的流量经 C，同时 A 的 `GET /v1/mesh` 中该网络 `paths` 的 `state` 为 `active`（轮询到截止时间，每轮重新读取字节数与状态）；对照：A 到 D 不经 C。P07 的全部断言都在 anixcore 上复现，没有只能独立运行才有的项 |
+| P15 | 受管链路上自定义路径途经点不可达时回落默认路由并报告 | R9 | 启用 | P08 的受管对应，拓扑与下发方式同 P14：路径 `active` 后强杀途经点 C 的 anixcore 进程并断开其网卡：A 仍到达 B；A 的 `GET /v1/mesh` 中该网络 `paths` 恰为一项，`state` 为 `fallback` 且 `unreachable` 为 C 的虚拟地址（轮询到 90 秒截止）。逐项对应 P08，P08 的全部断言都在 anixcore 上复现。P07/P08 本身不覆盖、因此本场景也不覆盖的情形：途经点未开 `waypoint_relay`、热更换（热更换由 P12、P13 覆盖） |
 | P10 | 内网域名：节点按后缀本机应答成员名字 | R28 | 启用 | 向固定解析地址查询：`名.地区.后缀`、`名.后缀`、裸名、面板下发名、重名返回全部地址、TCP、反向解析；不存在的名字 NXDOMAIN，后缀以外 REFUSED |
 | P11 | OpenWrt 设备（QEMU）安装软件包后入网并通告局域网 | R32、R35 | 待启用 | 等 OpenWrt 镜像接入实验床（QEMU，KVM 不可用时用软件模拟） |
 

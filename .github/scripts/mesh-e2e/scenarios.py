@@ -779,11 +779,17 @@ def p08_path_fallback(lab):
         90, f"path fallback naming {VC}")
 
 
+def managed_paths(node):
+    """The custom paths in the first network of a managed node's
+    `GET /v1/mesh` (addresses, as the management API reports them)."""
+    networks = node.mesh().get("networks") or []
+    return list(networks[0].get("paths") or []) if networks else []
+
+
 def managed_path_states(node):
     """The `state` of every custom path in the first network of a managed
     node's `GET /v1/mesh`."""
-    networks = node.mesh().get("networks") or []
-    return [path.get("state") for path in (networks[0].get("paths") or [])] if networks else []
+    return [path.get("state") for path in managed_paths(node)]
 
 
 def wait_managed_path_active(a, c, c_wan, node, target):
@@ -800,12 +806,13 @@ def wait_managed_path_active(a, c, c_wan, node, target):
                    f"states {managed_path_states(node)}")
 
 
-def managed_path_topology(lab, first_target):
+def managed_path_topology(lab, first_target, all_managed=False):
     """A and C are anixcore nodes with no switch in their config (release
-    defaults); B and D are plain nodes. `routing.paths` on A (to `first_target`
-    via C, or none when it is None) and `node.waypoint_relay` on C arrive
-    through authenticated `PUT /v1/mesh`. Returns machines, both managed
-    nodes, A's network config and C's uplink."""
+    defaults); B and D are plain nodes, or anixcore nodes too with
+    `all_managed`. `routing.paths` on A (to `first_target` via C, or none when
+    it is None) and `node.waypoint_relay` on C arrive through authenticated
+    `PUT /v1/mesh`. Returns machines, both managed nodes, A's network config
+    and C's uplink."""
     a, b, c, d = (lab.machine(n) for n in ("a", "b", "c", "d"))
     lab.segment("wan1", WAN1)
     _, wa = lab.attach(a, "wan1", 1)
@@ -814,7 +821,11 @@ def managed_path_topology(lab, first_target):
     lab.attach(d, "wan1", 4)
     node_a = lab.managed(a, "A", kernel_defaults=True).start()
     node_c = lab.managed(c, "C", kernel_defaults=True).start()
-    for node in (node_a, node_c):
+    managed = [node_a, node_c]
+    if all_managed:
+        managed += [lab.managed(b, "B", kernel_defaults=True).start(),
+                    lab.managed(d, "D", kernel_defaults=True).start()]
+    for node in managed:
         features = node.call("GET", "/v1/status")["body"]["features"]
         if "mesh_paths" not in features:
             raise LabError(f"{node.name}: mesh_paths is not on by default: {features}")
@@ -823,19 +834,28 @@ def managed_path_topology(lab, first_target):
                         top=managed_path_to(first_target))
     net_c = mesh_config(lab, "C", NETWORK, va(VC), members=["B", "D"], peers=[(wa, "tcp")],
                         node_extra={"waypoint_relay": True})
-    for node, net in ((node_a, net_a), (node_c, net_c)):
+    nets = {"A": net_a, "C": net_c}
+    if all_managed:
+        # Placeholder member keys until every static key is known.
+        for name, address in (("B", VB), ("D", VD)):
+            nets[name] = mesh_config(lab, name, NETWORK, va(address), members=["B", "D"],
+                                     peers=[(wa, "tcp")])
+    for node in managed:
+        net = nets[node.name]
         del net["node"]["private_key"]  # the managed node keeps its own key
         net["tag"] = f"mesh-{NETWORK}"
         node.put_mesh({"networks": [net]})
         lab.keys[node.name] = (None, node.static_key(NETWORK))
     members = ["A", "B", "C", "D"]
-    for node, net in ((node_a, net_a), (node_c, net_c)):
+    for node in managed:
+        net = nets[node.name]
         net["network"]["native_keys"] = [lab.key(member)[1] for member in members]
         node.put_mesh({"networks": [net]})
-    lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), members=members,
-                                 peers=[(wa, "tcp")])).start()
-    lab.node(d, "D", mesh_config(lab, "D", NETWORK, va(VD), members=members,
-                                 peers=[(wa, "tcp")])).start()
+    if not all_managed:
+        lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), members=members,
+                                     peers=[(wa, "tcp")])).start()
+        lab.node(d, "D", mesh_config(lab, "D", NETWORK, va(VD), members=members,
+                                     peers=[(wa, "tcp")])).start()
     a.reach(VB, REACH)
     a.reach(VD, REACH)
     return a, b, c, d, node_a, node_c, net_a, c_wan
@@ -865,6 +885,39 @@ def p12_managed_paths(lab):
     to_b = bytes_during(c, c_wan, lambda: a.flood(VB, 20, 1000), direction=0)
     if to_b > 5000:
         raise LabError(f"traffic A -> B still crossed the waypoint after the change ({to_b} bytes)")
+
+
+def p14_managed_custom_path(lab):
+    """P07 on the managed delivery chain: all four nodes are anixcore nodes at
+    the release defaults (no switch in any config), A's `routing.paths` and
+    C's `node.waypoint_relay` arrive through authenticated `PUT /v1/mesh`.
+    Same assertions as P07, read from `GET /v1/mesh`: A -> B crosses C's
+    uplink and the path is `active`; the control A -> D does not cross C."""
+    a, b, c, d, node_a, node_c, net_a, c_wan = managed_path_topology(lab, VB, all_managed=True)
+    wait_managed_path_active(a, c, c_wan, node_a, VB)
+    to_d = bytes_during(c, c_wan, lambda: a.flood(VD, 20, 1000), direction=0)
+    if to_d > 5000:
+        raise LabError(f"traffic A -> D crossed the waypoint ({to_d} bytes)")
+
+
+def p15_managed_path_fallback(lab):
+    """P08 on the managed delivery chain (all four nodes anixcore at the
+    release defaults, paths and `waypoint_relay` delivered by `PUT /v1/mesh`):
+    once the path is active the waypoint is killed hard and its uplink cut.
+    A still reaches B by default routing and its `GET /v1/mesh` reports the
+    one path as `fallback` with `unreachable` naming the waypoint."""
+    a, b, c, d, node_a, node_c, net_a, c_wan = managed_path_topology(lab, VB, all_managed=True)
+    wait_managed_path_active(a, c, c_wan, node_a, VB)
+    node_c.kill()
+    lab.set_link(c, c_wan, False)
+    # Default routing carries the traffic on ...
+    a.reach(VB, REACH)
+    # ... and A names the unreachable waypoint.
+    node_a.wait_mesh(
+        lambda s: [(p.get("state"), p.get("unreachable"))
+                   for p in ((s.get("networks") or [{}])[0].get("paths") or [])]
+        == [("fallback", VC)],
+        90, f"path fallback naming {VC}")
 
 
 def p13_hot_paths_same_connection(lab):
@@ -1200,6 +1253,8 @@ ENABLED = {
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
     "P12": (p12_managed_paths, "受管节点经认证的 PUT 下发自定义路径与途经点开关，热更换路径后经途经点转发", ["R8"]),
     "P13": (p13_hot_paths_same_connection, "受管节点运行中热更换自定义路径，同一 TCP 连接不断且流量随路径改道", ["R8"]),
+    "P14": (p14_managed_custom_path, "受管链路（全部节点 anixcore，发布默认值）上自定义路径严格按路径转发", ["R8"]),
+    "P15": (p15_managed_path_fallback, "受管链路上自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
     "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
     "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
 }
