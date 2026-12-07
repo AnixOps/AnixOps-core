@@ -122,6 +122,12 @@ static class StandIn
                     if (report != null) File.WriteAllText(report, "{\"outcome\":\"planned\"}");
                     return 0;
                 }
+                if (File.Exists(Path.Combine(Dir, "takeover-fails")))
+                {
+                    Event("takeover failed");
+                    if (report != null) File.WriteAllText(report, "{\"outcome\":\"failed\"}");
+                    return 7;
+                }
                 string record = Path.Combine(Option(args, "--state-dir"), "takeover.json");
                 bool pending = File.Exists(record) && !File.ReadAllText(record).Contains("\"steps\": []");
                 if (pending)

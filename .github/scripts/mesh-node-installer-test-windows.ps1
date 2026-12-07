@@ -79,7 +79,7 @@ function Profile-Args([string]$Name, [string]$Sha) {
     return (Install-Args $Name $Sha $null) + @("-ProfileUrl", "$($script:origin.Url)/profile.json", "-ProfileSha256", $script:profileSha)
 }
 function Clean-Slate {
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $StandInDir "rollback-fails")
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $StandInDir "rollback-fails"), (Join-Path $StandInDir "takeover-fails")
     [void](Invoke-InstallerIn $shell $installer @("-Uninstall", "-Purge"))
     Assert-Clean
     Clear-Events
@@ -273,6 +273,24 @@ try {
         if ((Service-Status) -ne "absent") { Fail "$shell takeover (d): the service was left" }
         if (-not (Test-Path -LiteralPath $bin)) { Fail "$shell takeover (d): the program needed to finish the rollback was removed" }
         Remove-Item -Force (Join-Path $StandInDir "rollback-fails")
+
+        #    (e) `takeover` exits 7 over a running node: the old files and the
+        #    service definition are back, but the service is stopped and its
+        #    autostart is off, so a reboot does not start it.
+        Clean-Slate
+        $r = Invoke-InstallerIn $shell $installer (Install-Args "a.exe" $shaA $config1)
+        if ($r.Code -ne 0) { Fail "$shell takeover (e): the first install failed" }
+        [IO.File]::WriteAllText((Join-Path $StandInDir "takeover-fails"), "")
+        $r = Invoke-InstallerIn $shell $installer (Profile-Args "b.exe" $shaB)
+        Remove-Item -Force (Join-Path $StandInDir "takeover-fails")
+        if ($r.Code -eq 0) { Fail "$shell takeover (e): a takeover that could not be undone was reported as installed" }
+        if ($r.Output -notmatch "autostart is off") { Fail "$shell takeover (e): the failure does not say that autostart is off" }
+        if ((Service-Status) -ne "Stopped") { Fail "$shell takeover (e): the service is not registered and stopped" }
+        $startType = (Get-Service -Name $serviceName).StartType.ToString()
+        if ($startType -ne "Manual" -and $startType -ne "Disabled") { Fail "$shell takeover (e): the start type is $startType" }
+        if ((Get-Sha256 $bin) -ne $shaA) { Fail "$shell takeover (e): the old program was not restored" }
+        if ((Config-Text) -ne $text1) { Fail "$shell takeover (e): the old configuration was not restored" }
+        Clean-Slate
 
         # 9. A fresh install, then -Purge.
         Clean-Slate

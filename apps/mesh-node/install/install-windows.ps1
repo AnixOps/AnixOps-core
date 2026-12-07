@@ -257,9 +257,12 @@ $Managed = @(
 )
 $TookOver = $false
 
-function Register-Service {
+# -Manual registers it without autostart: a service that is not started now
+# must not start at the next boot either.
+function Register-Service([switch]$Manual) {
     $command = "`"$Bin`" run --config `"$ConfigPath`""
-    New-Service -Name $ServiceName -DisplayName "AnixOps Mesh" -BinaryPathName $command -StartupType Automatic | Out-Null
+    $startup = if ($Manual) { "Manual" } else { "Automatic" }
+    New-Service -Name $ServiceName -DisplayName "AnixOps Mesh" -BinaryPathName $command -StartupType $startup | Out-Null
     # Restarted after a failure, five seconds apart.
     & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
     # The node reports a failed exit as a service-specific error; without
@@ -313,7 +316,7 @@ function Restore-Previous([switch]$KeepProgram, [switch]$NoStart) {
     }
     if ($ok -and $HadService) {
         try {
-            Register-Service
+            Register-Service -Manual:$NoStart
             if ($WasRunning -and -not $NoStart -and -not (Start-Confirmed (Get-Sha256 $Bin))) { $ok = $false; Say "warning: the previous service was registered again but does not run" }
         } catch {
             $ok = $false
@@ -327,7 +330,7 @@ function Restore-Previous([switch]$KeepProgram, [switch]$NoStart) {
             if ($KeepProgram) { Say "there was no earlier installation: removed the new service and the configuration this run created; the program stays in $ProgramDir" }
             else { Say "there was no earlier installation: removed the new service and the files this run created" }
         }
-        elseif ($HadService -and $NoStart) { Say "the previous version and configuration are back; the service was not started" }
+        elseif ($HadService -and $NoStart) { Say "the previous version and configuration are back; the service was not started and its autostart is off (startup type Manual)" }
         elseif ($HadService -and $WasRunning) { Say "the previous version and configuration are back and running" }
         elseif ($HadService) { Say "the previous version and configuration are back (the service was not running before and was not started)" }
         else { Say "the previous program and configuration are back" }
@@ -495,7 +498,7 @@ try {
             # the rollback.
             if ($status -eq 7) {
                 [void](Restore-Previous -KeepProgram -NoStart)
-                Fail "takeover failed and could not be fully undone: the previous files and service definition were restored, but nothing was started and part of the takeover is still in place; finish the rollback as the report says ($State\takeover-report.json): & '$Bin' rollback --state-dir '$State\takeover' ; then start the service by hand: Start-Service $ServiceName"
+                Fail "takeover failed and could not be fully undone: the previous files and service definition were restored, but nothing was started, autostart is off and part of the takeover is still in place; finish the rollback as the report says ($State\takeover-report.json): & '$Bin' rollback --state-dir '$State\takeover' ; then restore autostart and start the service by hand: Set-Service $ServiceName -StartupType Automatic; Start-Service $ServiceName (autostart is off until then, so a reboot does not start the old node next to the unfinished takeover)"
             }
             [void](Restore-Previous)
             Fail "takeover failed or was refused; nothing it changed is left changed; see $State\takeover-report.json"
