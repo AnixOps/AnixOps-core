@@ -49,7 +49,10 @@ function Start-Origin([string]$Www, [string]$Certs) {
 }
 
 # Runs an installer under one shell ("pwsh" or "powershell"); returns
-# @{ Code; Output } and prints the output.
+# @{ Code; Output } and prints the output. Output is the text with line
+# breaks joined: pwsh's error view wraps a long message and prefixes each
+# continuation line with "|", which would split the phrases the tests look
+# for.
 function Invoke-InstallerIn([string]$Shell, [string]$Script, [string[]]$Arguments) {
     $exe = if ($Shell -eq "pwsh") { "pwsh" } else { "powershell.exe" }
     $saved = $ErrorActionPreference
@@ -62,7 +65,8 @@ function Invoke-InstallerIn([string]$Shell, [string]$Script, [string[]]$Argument
     }
     Write-Host "[$Shell] exit $code"
     Write-Host $output
-    return @{ Code = $code; Output = $output }
+    $joined = ($output -replace '\s*\r?\n\s*(\|\s+)?', ' ')
+    return @{ Code = $code; Output = $joined }
 }
 
 # What the data folder holds besides what the installers keep: no staging
