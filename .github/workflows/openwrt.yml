@@ -764,9 +764,14 @@ jobs:
             dist/openwrt/luci-app-anixops-mesh_*_all."${FORMAT}"; do
             base="$(basename "${file}" ".${FORMAT}")"
             if [ "${FORMAT}" = apk ]; then
-              name="${base%%_*}"
-              rest="${base#*_}"
-              version="${rest%_*}"
+              # The architecture itself has underscores: strip it whole.
+              case "${base}" in
+                *_"${PACKAGE_ARCH}") rest="${base%_"${PACKAGE_ARCH}"}" ;;
+                *_all) rest="${base%_all}" ;;
+                *) echo "::error::unexpected package file ${file}"; exit 1 ;;
+              esac
+              name="${rest%%_*}"
+              version="${rest#*_}"
               cp "${file}" "${BUILDER}/packages/${name}-${version}.apk"
             else
               cp "${file}" "${BUILDER}/packages/"
