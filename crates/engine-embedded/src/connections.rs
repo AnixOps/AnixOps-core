@@ -1749,9 +1749,9 @@ impl Dispatcher {
     ) -> io::Result<BoxStream> {
         let addresses: Vec<SocketAddr> = match target {
             TargetAddr::Ip(address) => vec![*address],
-            TargetAddr::Domain(name, port) => tokio::net::lookup_host((name.as_str(), *port))
-                .await?
-                .collect(),
+            TargetAddr::Domain(name, port) => {
+                engine_outbound::host_resolver::lookup(name, *port).await?
+            }
         };
         if addresses.is_empty() {
             return Err(io::Error::new(

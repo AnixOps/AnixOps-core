@@ -19,6 +19,7 @@ pub mod accept;
 pub mod backbone;
 pub mod gauge;
 pub mod happy_eyeballs;
+pub mod host_resolver;
 pub mod mux;
 pub mod protect;
 pub mod quic_sniff;

@@ -156,18 +156,13 @@ pub fn sort_addresses(
     sorted
 }
 
-/// The addresses of `host:port` from the system resolver, in the order to
+/// The addresses of `host:port` from the installed host resolver, else the
+/// system resolver ([`crate::host_resolver::lookup`]), in the order to
 /// try them over `transport` ([`sort_addresses`] with the host's
 /// [`preferred_family`] for that transport). Fails with
 /// [`io::ErrorKind::NotFound`] when there are none.
 pub async fn resolve(host: &str, port: u16, transport: Transport) -> io::Result<Vec<SocketAddr>> {
-    let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
-    if found.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "host did not resolve to an address",
-        ));
-    }
+    let found = crate::host_resolver::lookup(host, port).await?;
     Ok(sort_addresses(found, preferred_family(host, transport)))
 }
 

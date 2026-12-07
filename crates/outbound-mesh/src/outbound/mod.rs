@@ -298,13 +298,13 @@ impl MeshOutbound {
                             )
                         });
                 }
-                let lookup = tokio::net::lookup_host((host.as_str(), *port));
+                let lookup = engine_outbound::host_resolver::lookup(host.as_str(), *port);
                 let addresses = tokio::time::timeout(RESOLVE_TIMEOUT, lookup)
                     .await
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "domain did not resolve")
                     })??;
-                let mut addresses = addresses.collect::<Vec<_>>();
+                let mut addresses = addresses;
                 addresses.sort_by_key(SocketAddr::is_ipv6);
                 addresses
                     .into_iter()
