@@ -1,8 +1,8 @@
-"""Rehearse the anixcore upgrade and rollback of kernel 0.4.0 final.
+"""Rehearse the anixcore upgrade and rollback of kernel 0.4.0 final and 0.5.
 
 A managed node of an earlier release (built from its tag by the workflow:
-0.3.0 and 0.4.0-rc.1) runs with a config that names no capability switch,
-exactly what an Agent left on a host. The same config and state directory
+0.3.0 and the 0.4.0 final release) runs with a config that names no
+capability switch, exactly what an Agent left on a host. The same config and state directory
 then run under this build (the five switches are on when omitted), and
 back under the earlier release. What is checked:
 
@@ -18,6 +18,14 @@ back under the earlier release. What is checked:
   state, lists no default-on capability again (they disappear) and refuses
   the section again; no bridge table is left.
 
+An earlier release that already ships the five switches on (a final release
+from 0.4.0 on, see `ships_defaults_on`) is checked the other way round: all
+five capabilities are listed before the upgrade, in the candidate and after
+the rollback; each phase accepts the same host group, `routing.paths` and
+region sections, keeps the static keys of both its networks (the state
+directory), takes the host lock only for a network that carries a bridge
+and removes its rules again; the rollback leaves no bridge table.
+
 Run with root in the hosted lab, after `managed_switches.py`.
 """
 
@@ -25,6 +33,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 import signal
 import time
 
@@ -46,6 +55,73 @@ def features(node):
     reply = node.call("GET", "/v1/status")
     require(reply["status"] == 200, f"{node.name}: GET /v1/status answered {reply['status']}")
     return set(reply["body"]["features"])
+
+
+def ships_defaults_on(tag):
+    """True for a final release of 0.4.0 or later: its five switches default on."""
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+    require(match is not None or re.fullmatch(r"v\d+\.\d+\.\d+-[0-9A-Za-z.]+", tag),
+            f"unsupported previous release tag {tag}")
+    return match is not None and tuple(map(int, match.groups())) >= (0, 4, 0)
+
+
+def state_net():
+    """A network that carries a host group and a path, as a 0.4.0 node holds."""
+    net = bridge_net("mesh-state", "state", "10.153.0", False)
+    net["host_groups"] = [{"cidr": "10.127.1.0/24", "gateway": "gw-a", "backup_gateway": "gw-b"}]
+    net["routing"] = {"policy": "latency", "paths": [{"to_peer": "10.153.0.7", "via": ["10.153.0.3"]}]}
+    return net
+
+
+def default_on_state(node, label, tag):
+    """All five capabilities listed; the sections they guard are accepted."""
+    listed = features(node)
+    wanted = set().union(*(CAPABILITIES[key] for key in DEFAULT_ON))
+    require("mesh" in listed and (listed & TRACKED) == wanted
+            and "mesh_legacy_forwarding_v1" not in listed,
+            f"{tag} {label}: expected {sorted(wanted)}, got {sorted(listed)}")
+    for key in ("mesh_regions", "mesh_host_groups", "mesh_backbone", "mesh_paths"):
+        for body, code in rejected_bodies(key):
+            reply = node.call("PUT", "/v1/mesh", body)
+            error = reply["body"].get("error", "") if isinstance(reply["body"], dict) else ""
+            require(not (reply["status"] == 400 and error.partition(":")[0] == code),
+                    f"{tag} {label}: {key} is default-on but the request was refused: {reply}")
+            require(key in ("mesh_regions", "mesh_backbone") or reply["status"] == 200,
+                    f"{tag} {label}: {key} section must be accepted, got {reply}")
+            node.put_mesh({"networks": []})
+
+
+def default_on_network(node, label, tag):
+    """The host-group and path network starts; returns its static key."""
+    net = state_net()
+    node.put_mesh({"networks": [net]})
+    net["network"]["native_keys"] = [node.static_key("state")]
+    status = node.put_mesh({"networks": [net]})
+    require(any(n["tag"] == "mesh-state" for n in status["networks"]),
+            f"{tag} {label}: the host-group network was not installed")
+    return node.static_key("state")
+
+
+def bridge_lifecycle(machine, node, label, tag, plain, bridged):
+    """The lock is held only while a network carries a bridge; rules go with it."""
+    check_host_lock(machine, node, available=True)
+    node.put_mesh({"networks": [plain]})
+    node.put_mesh({"networks": [bridged]})
+    bridged["network"]["native_keys"] = [node.static_key("bridged")]
+    node.put_mesh({"networks": [bridged]})
+    node.wait_mesh(lambda s: any(n["tag"] == "mesh-bridged" and n.get("running")
+                                 and n.get("externalBridge") for n in s["networks"]),
+                   30, "a running bridged network")
+    require(bridge_tables(machine) and mark_path(machine).exists(),
+            f"{tag} {label}: the bridge installed no table or mark")
+    check_host_lock(machine, node, available=False)
+    node.put_mesh({"networks": [plain]})
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and (bridge_tables(machine) or mark_path(machine).exists()):
+        time.sleep(0.5)
+    require(not bridge_tables(machine) and not mark_path(machine).exists(),
+            f"{tag} {label}: bridge rules or the mark stayed after the bridge went")
+    check_host_lock(machine, node, available=True)
 
 
 def paths_body():
@@ -92,24 +168,35 @@ def drill(lab, machine, tag, previous, candidate):
         return node.put_mesh({"networks": [net]})
 
     # 1. The earlier release, with no switch in its config.
-    node = phase(lab, machine, previous, name)
-    config_sha = digest(node.path)
-    node.start()
-    try:
-        listed = features(node)
-        require("mesh" in listed and not listed & TRACKED,
-                f"{tag} previous: expected the base mesh only, got {sorted(listed)}")
-        held_back(node, "previous")
-        start_network(node, plain)
-        old_key = node.static_key("plain")
-    finally:
-        node.stop()
-    print(f"{tag}: previous release lists no default-on capability and holds the section back")
-
-    # 2. This build, same config bytes and state directory.
     machine.exec(["ip", "link", "add", "ext0", "type", "dummy"], check=False)
     machine.exec(["ip", "addr", "add", "192.168.77.1/24", "dev", "ext0"], check=False)
     machine.exec(["ip", "link", "set", "ext0", "up"])
+    on = ships_defaults_on(tag)
+    node = phase(lab, machine, previous, name)
+    config_sha = digest(node.path)
+    node.start()
+    state_key = None
+    try:
+        if on:
+            default_on_state(node, "previous", tag)
+            start_network(node, plain)
+            old_key = node.static_key("plain")
+            state_key = default_on_network(node, "previous", tag)
+            bridge_lifecycle(machine, node, "previous", tag, plain, bridged)
+        else:
+            listed = features(node)
+            require("mesh" in listed and not listed & TRACKED,
+                    f"{tag} previous: expected the base mesh only, got {sorted(listed)}")
+            held_back(node, "previous")
+            start_network(node, plain)
+            old_key = node.static_key("plain")
+    finally:
+        node.stop()
+    print(f"{tag}: previous release "
+          + ("lists all five default-on capabilities" if on
+             else "lists no default-on capability and holds the section back"))
+
+    # 2. This build, same config bytes and state directory.
     node = phase(lab, machine, candidate, name)
     require(digest(node.path) == config_sha, f"{tag} upgrade: the config bytes changed")
     node.start()
@@ -119,6 +206,10 @@ def drill(lab, machine, tag, previous, candidate):
         require((listed & TRACKED) == wanted and "mesh_legacy_forwarding_v1" not in listed,
                 f"{tag} upgrade: expected {sorted(wanted)}, got {sorted(listed)}")
         check_host_lock(machine, node, available=True)
+        if on:
+            default_on_state(node, "upgrade", tag)
+            require(default_on_network(node, "upgrade", tag) == state_key,
+                    f"{tag} upgrade: the static key of the host-group network changed")
         # What the node held back before now takes effect, with no operator step.
         reply = node.call("PUT", "/v1/mesh", body)
         require(reply["status"] == 200, f"{tag} upgrade: routing.paths must be accepted, got {reply}")
@@ -173,18 +264,27 @@ def drill(lab, machine, tag, previous, candidate):
     require(digest(node.path) == config_sha, f"{tag} rollback: the config bytes changed")
     node.start()
     try:
-        listed = features(node)
-        require("mesh" in listed and not listed & TRACKED,
-                f"{tag} rollback: the default-on capabilities must be gone, got {sorted(listed)}")
-        held_back(node, "rollback")
-        start_network(node, plain)
+        if on:
+            default_on_state(node, "rollback", tag)
+            start_network(node, plain)
+            require(default_on_network(node, "rollback", tag) == state_key,
+                    f"{tag} rollback: the static key of the host-group network changed")
+            bridge_lifecycle(machine, node, "rollback", tag, plain, bridged)
+        else:
+            listed = features(node)
+            require("mesh" in listed and not listed & TRACKED,
+                    f"{tag} rollback: the default-on capabilities must be gone, got {sorted(listed)}")
+            held_back(node, "rollback")
+            start_network(node, plain)
         require(node.static_key("plain") == old_key,
                 f"{tag} rollback: the static key of an existing network changed")
         require(not bridge_tables(machine), f"{tag} rollback: a bridge table is left")
     finally:
         node.stop()
+    require(not bridge_tables(machine), f"{tag} rollback: a bridge table is left after stop")
     machine.exec(["ip", "link", "del", "ext0"], check=False)
-    print(f"{tag}: rollback lost the capabilities and kept the state")
+    print(f"{tag}: rollback "
+          + ("kept the capabilities and the state" if on else "lost the capabilities and kept the state"))
 
 
 def main():

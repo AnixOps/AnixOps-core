@@ -358,6 +358,8 @@ Before describing VLESS + REALITY as usable on iOS, the maintainer records here
 ## 当前待处理
 
 - 维护分支 `release/*` 的分支保护（[Release Strategy](release-strategy.md#维护分支)）：仓库管理员在 GitHub 设置中为 `release/*` 新建规则集，禁止强推与删除、合并前要求 PR 且 `CI summary` 通过，与 `main` 一致。发布工作流只接受这些分支上成功的 CI，分支保护缺失时维护分支可被直接推送改写。首个维护分支 `release/0.3` 创建前完成。
+- 标签保护（[Release Strategy](release-strategy.md#打-rc-标签)）：仓库管理员在 GitHub 设置中为 `v*` 新建标签规则集，只允许 Actions（`Release tag` 工作流）创建标签，禁止他人直接推送、改写与删除。`release.yml` 已对直接推送的 `v0.5.*` 标签要求 `release/0.5` 同一提交上的精确升级/回退证据，但标签保护缺失时仍可绕过 `Release tag` 的发布顺序与工作流检查。首个 `v0.5.0-rc.*` 之前完成。
+- Core 0.5 门禁演练：切出 `release/0.5` 前，在 `main`（或将合并的分支）手动派发 `CI` 并勾选 `mesh_upgrade05_rehearsal`，确认升级/回退回执生成；同时确认 `Mesh end-to-end` 中 `v0.4.0` 正式版的 `anixcore` 升级/回退演练通过。
 - 内核小版本候选版验收（[Release Strategy](release-strategy.md#候选版rc流程)）：每个 `vX.Y.Z-rc.N` 需要内核维护者用脱敏的上一个小版本配置验证加载、启动、实际连接与回退，客户端维护者把测试构建固定到 RC 提交并在受影响平台验证构建、启动、连接、断开。实际连接与各平台客户端验证无法在本仓库 CI 中完成，结果与负责人记录在该版本发布说明中。
 - 发布批准（[Release Strategy](release-strategy.md#用-github-actions-打标签)）：发布负责人在创建每个 tag 前批准准确的版本与提交。0.4 起，负责人核对闭源组网骨干实验床的固定提交与全场景十轮结果，记录验证证据后再批准 RC。正式版批准还需对应最后一个 RC 的验收记录及提交差异。
 - 0.3.1 R28 N-7：独立评审人复核嵌入式引擎与独立节点的短名重名标记，记录结论与日期。维护者回挑修复后，在包含该修复的候选提交上完成上述 RC 验收，并核验同一网络内短名解析与状态标记。

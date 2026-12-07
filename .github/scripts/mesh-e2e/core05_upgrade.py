@@ -18,10 +18,19 @@ INTERFACE = "anixmesh0"
 BRANCH = "refs/heads/release/0.5"
 
 
-def build_identity(environ, sha):
-    require(environ.get("GITHUB_ACTIONS") == "true" and environ.get("GITHUB_REPOSITORY") == REPO
-            and environ.get("GITHUB_REF") == BRANCH and environ.get("GITHUB_EVENT_NAME") in
-            ("push", "workflow_dispatch"), "run on the first-party release/0.5 push or dispatch")
+def build_identity(environ, sha, rehearsal=False):
+    # A rehearsal is a manual dispatch of this repository on any branch other
+    # than release/0.5; it never produces the release evidence (see main()).
+    if rehearsal:
+        require(environ.get("GITHUB_ACTIONS") == "true" and environ.get("GITHUB_REPOSITORY") == REPO
+                and environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                and environ.get("GITHUB_REF") != BRANCH
+                and environ.get("GITHUB_REF", "").startswith("refs/heads/"),
+                "a rehearsal is a first-party manual dispatch on a branch other than release/0.5")
+    else:
+        require(environ.get("GITHUB_ACTIONS") == "true" and environ.get("GITHUB_REPOSITORY") == REPO
+                and environ.get("GITHUB_REF") == BRANCH and environ.get("GITHUB_EVENT_NAME") in
+                ("push", "workflow_dispatch"), "run on the first-party release/0.5 push or dispatch")
     run_id = environ.get("GITHUB_RUN_ID", "")
     attempt = environ.get("GITHUB_RUN_ATTEMPT", "")
     require(all(re.fullmatch(r"[1-9][0-9]*", item) for item in (run_id, attempt))
@@ -29,7 +38,11 @@ def build_identity(environ, sha):
     return {"candidate_sha": sha, "run_id": run_id, "run_attempt": attempt}
 
 
-def validate_candidate_version(version):
+def validate_candidate_version(version, rehearsal=False):
+    if rehearsal:
+        require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?", version),
+                "rehearsal candidate must carry a semantic version")
+        return
     require(re.fullmatch(r"0\.5\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?", version),
             "candidate must be a Core 0.5 stable version or release candidate")
 
@@ -145,13 +158,19 @@ def upgrade(lab, previous, candidate, version, old_sha, candidate_sha):
 
 
 def verify_managed_paths(mesh, core):
-    # Startup and a real management request with NO feature switches in config.
+    # Startup and a real management request with NO feature switches in config:
+    # kernel_defaults=True keeps the five switches out of the written config, so
+    # the candidate's own release defaults (all on) apply.
     # The positive test and its capability are separate from transport scenarios.
     lab = Lab(mesh, anixcore=core)
     failed = True
     try:
         machine = lab.machine("pathctrl")
-        node = lab.managed(machine, "pathctrl").start()
+        node = lab.managed(machine, "pathctrl", kernel_defaults=True)
+        config = json.loads(Path(node.path).read_text(encoding="utf-8"))
+        require(not [key for key in config if key.startswith("mesh_") and key != "mesh_state_dir"],
+                f"the path check config must name no mesh_* switch: {sorted(config)}")
+        node.start()
         status = node.call("GET", "/v1/status")
         require(status["status"] == 200 and "mesh_paths" in status["body"].get("features", []),
                 "candidate does not advertise mesh_paths with the default config")
@@ -176,15 +195,17 @@ def main():
     parser.add_argument("--candidate-sha", required=True)
     parser.add_argument("--build-receipt", type=Path, required=True)
     parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument("--rehearsal", action="store_true",
+                        help="manual dry run off release/0.5: same checks, receipt marked as a rehearsal")
     args = parser.parse_args()
     require(os.geteuid() == 0 and not args.results.exists(), "hosted lab needs root and a fresh receipt path")
-    identity = build_identity(os.environ, args.candidate_sha)
+    identity = build_identity(os.environ, args.candidate_sha, args.rehearsal)
     checkout = Path(__file__).resolve().parents[3]
     git = ["git", "-c", f"safe.directory={checkout}", "-C", str(checkout)]
     require(run([*git, "rev-parse", "HEAD"]).stdout.strip() == args.candidate_sha,
             "candidate SHA must match the exact checkout")
     version = tomllib.loads((checkout / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-    validate_candidate_version(version)
+    validate_candidate_version(version, args.rehearsal)
     baseline = load_baseline(args.baseline)
     built = validate_candidate(identity, args.mesh, args.anixcore, args.build_receipt)
     old_sha = baseline["assets"][BINARY]["digest"].removeprefix("sha256:")
@@ -201,7 +222,8 @@ def main():
     paths = [run_one(args.mesh, sid, keep=False) for sid in ("P07", "P08")]
     require(all(result["result"] == "passed" for result in paths),
             f"candidate path forwarding/fallback verification failed: {paths}")
-    receipt = {"schema": "core05-mesh-upgrade-rollback-v1", "candidate_version": version,
+    receipt = {"schema": ("core05-mesh-upgrade-rollback-rehearsal-v1" if args.rehearsal
+                          else "core05-mesh-upgrade-rollback-v1"), "candidate_version": version,
                "candidate_build": built, "baseline": baseline, "phases": phases,
                "managed_mesh_paths_default": "advertised and PUT network running",
                "candidate_standalone_path_scenarios": paths}
