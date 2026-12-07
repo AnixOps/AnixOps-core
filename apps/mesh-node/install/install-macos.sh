@@ -263,7 +263,10 @@ restore_previous() {
   put_back profile "$PROFILE"
   put_back plist "$PLIST"
   if [ "$no_start" -eq 1 ] && [ -f "$PREV/bin" ]; then
-    restore_result="the previous files and daemon definition were restored, but nothing was loaded and the daemon is stopped"
+    # Disabled too: RunAtLoad would start the old node at the next boot,
+    # beside the half-undone takeover.
+    launchctl disable "system/$LABEL" >/dev/null 2>&1 || true
+    restore_result="the previous files and daemon definition were restored, but nothing was loaded, the daemon is stopped and autostart at boot was turned off"
   elif [ "$was_loaded" -eq 1 ]; then
     launchctl enable "system/$LABEL" >/dev/null 2>&1 || true
     launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || true
@@ -383,7 +386,7 @@ if [ -n "$profile_url" ]; then
       # run beside the programs it took over before the operator finishes.
       no_start=1
       restore_previous
-      die "takeover failed and could not be fully undone; $restore_result; finish the rollback as the report $STATE/takeover-report.json says (then run: $BIN rollback --state-dir $STATE/takeover), and load the daemon by hand"
+      die "takeover failed and could not be fully undone; $restore_result; finish the rollback as the report $STATE/takeover-report.json says (then run: $BIN rollback --state-dir $STATE/takeover); afterwards re-enable autostart and load the daemon: launchctl enable system/$LABEL && launchctl bootstrap system $PLIST"
       ;;
     *)
       restore_previous

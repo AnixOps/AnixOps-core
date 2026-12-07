@@ -22,6 +22,9 @@
 #      b. machine already taken over (a successful install with a data file),
 #         reinstall with the data file and a build that does not start: rollback
 #         is NOT called, the old node runs again, the record is unchanged;
+#      c. takeover exits 7: old files restored, nothing started, autostart
+#         off (Linux not enabled, macOS label disabled); d. a normal
+#         reinstall enables it again;
 #   8. a previous/ left by an earlier run is never deleted unasked: the run is
 #      refused and changes nothing; with --discard-previous it goes on.
 #
@@ -196,12 +199,15 @@ for version in 1 2; do
 done
 cc -O1 -DVERSION='"stub-bad"' -DFAIL=1 -DMARKER="\"${marker}\"" -DTAKELOG="\"${takelog}\"" -DSTATUS_CMD="\"${status_cmd}\"" \
   "${scripts}/mesh-node-installer-stub.c" -o "${work}/web/stub-bad"
+cc -O1 -DVERSION='"stub-take7"' -DTAKE7=1 -DMARKER="\"${marker}\"" -DTAKELOG="\"${takelog}\"" -DSTATUS_CMD="\"${status_cmd}\"" \
+  "${scripts}/mesh-node-installer-stub.c" -o "${work}/web/stub-take7"
 printf '{"profile_version":1}\n' >"${work}/web/profile.json"
 profile_sha="$(file_sha "${work}/web/profile.json")"
 real_sha="$(file_sha "${work}/web/real")"
 v1_sha="$(file_sha "${work}/web/stub-1")"
 v2_sha="$(file_sha "${work}/web/stub-2")"
 bad_sha="$(file_sha "${work}/web/stub-bad")"
+take7_sha="$(file_sha "${work}/web/stub-take7")"
 [ "${v1_sha}" != "${v2_sha}" ] || fail "the two test builds are the same file"
 printf '{"config_version":1,"marker":"first"}\n' >"${work}/config-1.json"
 printf '{"config_version":1,"marker":"second"}\n' >"${work}/config-2.json"
@@ -364,6 +370,44 @@ runs_installed_file "$(svc_pid)" || fail "the process does not run the installed
 after="$(snapshot)"
 [ "${after%% pid=*}" = "${before%% pid=*}" ] || fail "files differ after the restore: ${before} -> ${after}"
 sudo test ! -e "${state}/previous" || fail "the backup directory was left behind"
+echo "::endgroup::"
+
+echo "::group::7c. Takeover exit 7: old files restored, nothing started, autostart off"
+reset_host
+install_run stub-1 "${v1_sha}" --config "${work}/config-1.json"
+[ "${status}" -eq 0 ] || fail "the installation failed (${status})"
+svc_active || fail "the service is not running after the installation"
+before="$(snapshot)"
+# shellcheck disable=SC2046
+install_run stub-take7 "${take7_sha}" $(profile_args)
+[ "${status}" -ne 0 ] || fail "the installer reported success after takeover exit 7"
+expect_output "autostart at boot was turned off"
+if [ "${os}" = linux ]; then
+  expect_output "systemctl enable --now anixops-mesh"
+else
+  expect_output "launchctl enable system/com.anixops.mesh"
+fi
+svc_active && fail "the service is running after takeover exit 7"
+if [ "${os}" = linux ]; then
+  [ "$(systemctl is-enabled anixops-mesh.service 2>/dev/null || true)" != enabled ] || fail "the service is still enabled"
+else
+  sudo launchctl print-disabled system | grep -Eq '"com.anixops.mesh" => (disabled|true)' || fail "the label is not disabled"
+fi
+[ "$(installed_version)" = stub-1 ] || fail "the old program was not put back"
+after="$(snapshot)"
+[ "${after%% pid=*}" = "${before%% pid=*}" ] || fail "files differ after the restore: ${before} -> ${after}"
+sudo test ! -e "${state}/previous" || fail "the backup directory was left behind"
+echo "::endgroup::"
+
+echo "::group::7d. A normal reinstall enables autostart again"
+install_run stub-1 "${v1_sha}" --config "${work}/config-1.json"
+[ "${status}" -eq 0 ] || fail "the reinstallation failed (${status})"
+svc_active || fail "the service is not running after the reinstallation"
+if [ "${os}" = linux ]; then
+  [ "$(systemctl is-enabled anixops-mesh.service)" = enabled ] || fail "the service was not enabled again"
+else
+  sudo launchctl print-disabled system | grep -Eq '"com.anixops.mesh" => (disabled|true)' && fail "the label is still disabled"
+fi
 echo "::endgroup::"
 
 echo "::group::8. A previous/ left behind is never deleted unasked"

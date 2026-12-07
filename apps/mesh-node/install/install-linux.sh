@@ -309,7 +309,14 @@ restore_previous() {
   if [ "$had_service" -eq 0 ]; then
     restore_result="the files and the service this run created were removed"
   elif [ "$no_start" -eq 1 ]; then
-    restore_result="the previous files and service definition were restored, but nothing was started and the service is stopped"
+    # Autostart off too: a reboot must not start the old node beside the
+    # half-undone takeover.
+    if [ "$manager" = systemd ]; then
+      systemctl disable anixops-mesh.service >/dev/null 2>&1 || true
+    else
+      rc-update del anixops-mesh default >/dev/null 2>&1 || true
+    fi
+    restore_result="the previous files and service definition were restored, but nothing was started, the service is stopped and autostart at boot was turned off"
   elif [ "$was_running" -eq 1 ]; then
     if [ "$manager" = systemd ]; then
       [ "$was_enabled" -eq 1 ] && systemctl enable anixops-mesh.service >/dev/null 2>&1
@@ -415,8 +422,13 @@ if [ -n "$profile_url" ]; then
       # Not started: the takeover is half undone, and the old node must not
       # run beside the programs it took over before the operator finishes.
       no_start=1
+      if [ "$manager" = systemd ]; then
+        reenable_hint="systemctl enable --now anixops-mesh"
+      else
+        reenable_hint="rc-update add anixops-mesh default && rc-service anixops-mesh start"
+      fi
       restore_previous
-      die "takeover failed and could not be fully undone; $restore_result; finish the rollback as the report $STATE/takeover-report.json says (then run: $BIN rollback --state-dir $STATE/takeover), and start the service by hand"
+      die "takeover failed and could not be fully undone; $restore_result; finish the rollback as the report $STATE/takeover-report.json says (then run: $BIN rollback --state-dir $STATE/takeover); afterwards re-enable autostart and start the service: $reenable_hint"
       ;;
     *)
       restore_previous

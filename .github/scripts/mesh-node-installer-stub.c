@@ -11,6 +11,9 @@
  * (appended with one line per `import`, `takeover`, `takeover --dry-run` and
  * `rollback` call, so a test can count them).
  *
+ * -DTAKE7=1 makes `takeover` (not --dry-run) exit 7, as when its own undo
+ * fails.
+ *
  * `import` writes one network configuration into --out-dir (exit 0).
  * `takeover` records one step in STATE/takeover.json, written like the real
  * program (pretty JSON, "steps": [...]); with steps already recorded it
@@ -27,6 +30,9 @@
 
 #ifndef FAIL
 #define FAIL 0
+#endif
+#ifndef TAKE7
+#define TAKE7 0
 #endif
 #ifndef TAKELOG
 #define TAKELOG "/dev/null"
@@ -141,6 +147,9 @@ int main(int argc, char **argv) {
       return 0;
     }
     note("takeover");
+    if (TAKE7) {
+      return 7;
+    }
     if (!record_has_steps(path)) {
       mkdir(state, 0700);
       write_file(path, "{\n  \"manifest_version\": 1,\n  \"steps\": [\n    {\n      \"run\": 1\n    }\n  ],\n  \"runs\": 1\n}");
