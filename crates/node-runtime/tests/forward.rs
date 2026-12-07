@@ -12,7 +12,7 @@ use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpOutbound};
 use node_runtime::{api, default_registry, DirectOutbound, Node, NodeOutbound};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN: &str = "test-token";
@@ -258,10 +258,14 @@ async fn tagged_server(tag: &'static str) -> SocketAddr {
     addr
 }
 
-/// A port nothing listens on.
-async fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
+/// A port nothing listens on: bound but never listening, so connecting is
+/// refused, and kept for the caller's lifetime so no parallel test (or a
+/// forward on port 0) can be handed it and accept.
+fn refused_port() -> (TcpSocket, u16) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 /// Sends `line` and returns what came back until the target closed.
@@ -280,7 +284,7 @@ async fn ask(server: SocketAddr, line: &[u8]) -> String {
 async fn balances_over_several_targets() {
     let api = start_api(Node::new(default_registry(), false)).await;
     let (a, b) = (tagged_server("a").await, tagged_server("b").await);
-    let dead = closed_port().await;
+    let (_reserved, dead) = refused_port();
 
     // Round robin alternates.
     let server = add_forward(
@@ -422,7 +426,7 @@ async fn target_health(api: SocketAddr, tag: &str) -> Vec<Value> {
 async fn reports_target_health() {
     let api = start_api(Node::new(default_registry(), false)).await;
     let live = echo_server().await;
-    let dead = closed_port().await;
+    let (_reserved, dead) = refused_port();
     add_forward(
         api,
         json!({"tag": "hc", "type": "forward", "listen": "127.0.0.1", "listen_port": 0,
