@@ -756,8 +756,22 @@ jobs:
           # local package directory; the dependencies (kmod-tun, luci-base,
           # ucode modules, ...) come from the release's package feeds, which
           # the builder verifies.
-          cp dist/openwrt/anixops-mesh_*_"${PACKAGE_ARCH}.${FORMAT}" \
-            dist/openwrt/luci-app-anixops-mesh_*_all."${FORMAT}" "${BUILDER}/packages/"
+          # apk resolves a package of the local index by the default file
+          # name <name>-<version>.apk next to packages.adb (the release file
+          # names <name>_<version>_<arch>.apk are not found: "package
+          # mentioned in index not found"); opkg reads Filename from its index.
+          for file in dist/openwrt/anixops-mesh_*_"${PACKAGE_ARCH}.${FORMAT}" \
+            dist/openwrt/luci-app-anixops-mesh_*_all."${FORMAT}"; do
+            base="$(basename "${file}" ".${FORMAT}")"
+            if [ "${FORMAT}" = apk ]; then
+              name="${base%%_*}"
+              rest="${base#*_}"
+              version="${rest%_*}"
+              cp "${file}" "${BUILDER}/packages/${name}-${version}.apk"
+            else
+              cp "${file}" "${BUILDER}/packages/"
+            fi
+          done
           ls -l "${BUILDER}/packages"
           out="${RUNNER_TEMP}/images"
           # The default image of the device.
