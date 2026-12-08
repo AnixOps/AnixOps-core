@@ -24,7 +24,10 @@ import time
 
 from lab import LISTEN_PORT, LabError, mesh_config, run
 
-NETWORK = "eu"
+# The panel names a region network mesh-<id> (the device refuses any other
+# name); the remote node joins it under the same name.
+REGION = "eu"
+NETWORK = f"mesh-{REGION}"
 WAN1 = "198.18.1"
 LAN = "192.168.10"
 VA, VB = "10.144.1.1", "10.144.1.2"
@@ -233,7 +236,7 @@ def panel_network(keys):
     """The network as the panel sends it (docs/deploy/mesh-device.md): a full
     node that advertises the LAN."""
     network = {
-        "id": "cn", "name": NETWORK, "kind": "managed", "secret": f"{NETWORK}-secret",
+        "id": REGION, "name": NETWORK, "kind": "managed", "secret": f"{NETWORK}-secret",
         "secure_mode": True, "cipher": "aes-gcm", "address": f"{VA}/24", "role": "full",
         "listen": [{"transport": "tcp", "port": LISTEN_PORT}, {"transport": "udp", "port": LISTEN_PORT}],
         "peers": [], "subnets": {"accept": [], "advertise": [f"{LAN}.0/24"]},
