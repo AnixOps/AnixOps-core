@@ -359,6 +359,27 @@ fn status_line(snapshot: &Snapshot, interface: &str) -> String {
                 })
             })
             .collect::<Vec<_>>(),
+        // Every reachable member: how it is reached and this node's own
+        // attempts to connect to it directly (mesh-status.md,
+        // `members[].direct`). No latency: it would change every line.
+        "members": snapshot
+            .members
+            .iter()
+            .map(|member| {
+                serde_json::json!({
+                    "peer_id": member.peer_id,
+                    "connection": if member.via.is_empty() { "direct" } else { "relay" },
+                    "hops": member.via.len(),
+                    "via": member.via,
+                    "transport": member.transport,
+                    "direct": member.direct.map(|direct| serde_json::json!({
+                        "state": direct.state,
+                        "reason": direct.reason,
+                        "failures": direct.failures,
+                    })),
+                })
+            })
+            .collect::<Vec<_>>(),
         "local_networks_read": snapshot.local_networks_read,
         "foreign_overlaps": snapshot
             .foreign_overlaps
@@ -1901,6 +1922,48 @@ mod tests {
         assert_eq!(line["advertising"], serde_json::json!([]));
         assert_eq!(line["standing_in"], serde_json::json!([]));
         assert_eq!(line["paths"], serde_json::json!([]));
+        assert_eq!(line["members"], serde_json::json!([]));
+        let members = Snapshot {
+            members: vec![
+                outbound_mesh::driver::Member {
+                    peer_id: 3,
+                    hops: 1,
+                    transport: Some("tcp"),
+                    direct: Some(outbound_mesh::driver::DirectInfo {
+                        state: "connected",
+                        reason: None,
+                        failures: 0,
+                    }),
+                    ..Default::default()
+                },
+                outbound_mesh::driver::Member {
+                    peer_id: 12,
+                    via: vec![3],
+                    hops: 2,
+                    direct: Some(outbound_mesh::driver::DirectInfo {
+                        state: "backoff",
+                        reason: Some("all_candidates_failed"),
+                        failures: 1,
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Snapshot::default()
+        };
+        let line: serde_json::Value =
+            serde_json::from_str(&status_line(&members, "anixmesh0")).expect("json");
+        assert_eq!(
+            line["members"],
+            serde_json::json!([
+                {"peer_id": 3, "connection": "direct", "hops": 0, "via": [],
+                 "transport": "tcp",
+                 "direct": {"state": "connected", "reason": null, "failures": 0}},
+                {"peer_id": 12, "connection": "relay", "hops": 1, "via": [3],
+                 "transport": null,
+                 "direct": {"state": "backoff", "reason": "all_candidates_failed",
+                            "failures": 1}},
+            ])
+        );
         let carried = Snapshot {
             advertising: vec![IpNet::parse("172.20.0.0/24").unwrap()],
             standing_in: vec![IpNet::parse("172.20.0.0/24").unwrap()],
