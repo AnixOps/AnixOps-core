@@ -1499,7 +1499,8 @@ mod native {
             }
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let transient = netsh_failure_is_transient(&stdout) || netsh_failure_is_transient(&stderr);
+            let transient =
+                netsh_failure_is_transient(&stdout) || netsh_failure_is_transient(&stderr);
             if !transient || Instant::now() >= deadline {
                 return Err(io::Error::other(format_netsh_failure(
                     "the TUN adapter address could not be made static",
@@ -1722,7 +1723,8 @@ mod tests {
 
     #[test]
     fn netsh_failures_keep_exit_code_and_bounded_output() {
-        let message = format_netsh_failure("failed", Some(1), "  The interface\r\n is unknown. ", "");
+        let message =
+            format_netsh_failure("failed", Some(1), "  The interface\r\n is unknown. ", "");
         assert_eq!(
             message,
             "failed: netsh exit code 1, stdout \"The interface is unknown.\", stderr \"\""
