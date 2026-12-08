@@ -51,7 +51,15 @@ done
 # packet filter of the router's namespace, which has no netifd to give the
 # zones their devices. The rules the package writes are checked as UCI and
 # as fw4's rendering, not loaded (docs/mesh-e2e.md, P11).
-/etc/init.d/firewall disable || true
+# The image was never booted: /var/lock (on the /tmp that boot makes) does
+# not exist, and procd's rc.common fails on its lock before it removes the
+# start links, so `enabled` fails too and proves nothing. Make the lock
+# directory, disable, and check the links themselves.
+mkdir -p /var/lock
+/etc/init.d/firewall disable
+if ls /etc/rc.d/S*firewall /etc/rc.d/K*firewall > /dev/null 2>&1; then
+	fail "the firewall service must be disabled in the lab image: $(ls /etc/rc.d | grep firewall)"
+fi
 if /etc/init.d/firewall enabled; then
 	fail "the firewall service must be disabled in the lab image"
 fi
