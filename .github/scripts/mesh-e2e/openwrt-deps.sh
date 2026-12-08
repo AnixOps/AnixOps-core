@@ -57,9 +57,11 @@ done
 # directory, disable, and check the links themselves.
 mkdir -p /var/lock
 /etc/init.d/firewall disable
-if ls /etc/rc.d/S*firewall /etc/rc.d/K*firewall > /dev/null 2>&1; then
-	fail "the firewall service must be disabled in the lab image: $(ls /etc/rc.d | grep firewall)"
-fi
+for link in /etc/rc.d/S*firewall /etc/rc.d/K*firewall; do
+	if [ -e "${link}" ] || [ -L "${link}" ]; then
+		fail "the firewall service must be disabled in the lab image: ${link} is still there"
+	fi
+done
 if /etc/init.d/firewall enabled; then
 	fail "the firewall service must be disabled in the lab image"
 fi
