@@ -87,7 +87,11 @@ class Router:
         # use the release feed; the bridge is disconnected before the lab
         # wires the namespace.
         self.docker("run", "-d", "--name", self.name, "--cap-add", "NET_ADMIN",
+                    # A router has no AppArmor: docker's default profile
+                    # denies writes under /proc/sys (but kernel/), so the
+                    # program could not switch net.ipv4.ip_forward.
                     "--device", "/dev/net/tun", "--security-opt", "systempaths=unconfined",
+                    "--security-opt", "apparmor=unconfined",
                     "-v", f"{packages}:/pkgs:ro", image, "tail", "-f", "/dev/null")
         self.started = True
         self.pid = int(self.docker("inspect", "-f", "{{.State.Pid}}", self.name).stdout.strip())
