@@ -1,1 +1,0 @@
-- serde_json 升级到 1.0.157，修复 RUSTSEC-2026-0649：从 `serde_json::Map` 反序列化 `RawValue` 时可能得到不是单个合法 JSON 值的内容。
