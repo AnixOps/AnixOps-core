@@ -23,7 +23,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from lab import Lab, LabError, mesh_config  # noqa: E402
+from lab import Lab, LabError, mesh_config, wait_listening  # noqa: E402
 from p11 import p11_openwrt  # noqa: E402
 from r30 import e14_r30  # noqa: E402
 
@@ -938,8 +938,12 @@ def p13_hot_paths_same_connection(lab):
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tcp_stream.py")
     stop = os.path.join(lab.workdir, "stream.stop")
     result = os.path.join(lab.workdir, "stream.json")
+    ready = os.path.join(lab.workdir, "stream.ready")
+    if os.path.exists(ready):
+        os.remove(ready)
     port = "9090"
-    server = subprocess.Popen(["ip", "netns", "exec", b.ns, "python3", "-I", script, "serve", port],
+    server = subprocess.Popen(["ip", "netns", "exec", b.ns, "python3", "-I", script, "serve", port,
+                               ready],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     client = None
 
@@ -971,7 +975,7 @@ def p13_hot_paths_same_connection(lab):
                 for match in re.finditer(r"^(\d+):\s+(anixmesh-[^:@\s]+)", listing, re.M)}
 
     try:
-        time.sleep(1)
+        wait_listening(server, ready, b.name)
         client = subprocess.Popen(["ip", "netns", "exec", a.ns, "python3", "-I", script,
                                    "client", VB, port, stop, result],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

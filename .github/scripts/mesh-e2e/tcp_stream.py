@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A long-lived TCP echo stream for the namespace testbed (scenario P13).
 
-  tcp_stream.py serve PORT
+  tcp_stream.py serve PORT [READY_FILE]
   tcp_stream.py client ADDRESS PORT STOP_FILE RESULT_FILE
 
 `serve` echoes every byte it gets. `client` opens ONE connection, sends a
@@ -10,6 +10,10 @@ until STOP_FILE exists (or 150 s pass). It then writes RESULT_FILE as JSON:
 {"records", "max_gap_s", "error"}. `error` is null when the connection never
 broke: any reset, close, timeout or corrupt echo ends the run with a message.
 Only the connect is retried (for 10 s); the established connection never is.
+`serve` creates READY_FILE (atomically) once its socket is listening. A caller
+that starts the client must wait for it: a gateway that terminates TCP itself
+makes an early connect look established, so the client cannot rely on a
+refusal to retry.
 """
 
 import json
@@ -37,8 +41,13 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-def serve(port):
+def serve(port, ready_file=None):
     with Server(("0.0.0.0", port), Echo) as server:
+        if ready_file:
+            temp = ready_file + ".tmp"
+            with open(temp, "w", encoding="utf-8") as handle:
+                handle.write("ready\n")
+            os.replace(temp, ready_file)
         server.serve_forever()
 
 
@@ -88,6 +97,6 @@ def client(address, port, stop_file, result_file):
 
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
-        serve(int(sys.argv[2]))
+        serve(int(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else None)
     else:
         client(sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])

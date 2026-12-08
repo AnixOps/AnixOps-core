@@ -33,7 +33,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from lab import LISTEN_PORT, Lab, LabError, mesh_config  # noqa: E402
+from lab import LISTEN_PORT, Lab, LabError, mesh_config, wait_listening  # noqa: E402
 from scenarios import LAN, REACH, WAN1, WAN2  # noqa: E402
 
 # Neutral lab names: the network and its secret exist only inside the lab.
@@ -233,13 +233,21 @@ def stream(lab, client, server, address, port=STREAM_PORT):
     script = os.path.join(HERE, "tcp_stream.py")
     stop = os.path.join(lab.workdir, f"stream-{port}.stop")
     result = os.path.join(lab.workdir, f"stream-{port}.json")
+    ready = os.path.join(lab.workdir, f"stream-{port}.ready")
+    if os.path.exists(ready):
+        os.remove(ready)
     serving = subprocess.Popen(["ip", "netns", "exec", server.ns, "python3", "-I", script,
-                                "serve", str(port)],
+                                "serve", str(port), ready],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    talking = subprocess.Popen(["ip", "netns", "exec", client.ns, "python3", "-I", script,
-                                "client", address, str(port), stop, result],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    talking = None
     try:
+        # The client starts only once the server listens: a gateway that
+        # terminates TCP itself (I07) accepts an early connect, then its dial to
+        # the host is refused and the client never sees a reset to retry on.
+        wait_listening(serving, ready, server.name)
+        talking = subprocess.Popen(["ip", "netns", "exec", client.ns, "python3", "-I", script,
+                                    "client", address, str(port), stop, result],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(STREAM_SECONDS)
         with open(stop, "w", encoding="utf-8"):
             pass
@@ -249,7 +257,7 @@ def stream(lab, client, server, address, port=STREAM_PORT):
             raise LabError(f"the stream {client.name} -> {address} did not end") from error
     finally:
         serving.kill()
-        if talking.poll() is None:
+        if talking is not None and talking.poll() is None:
             talking.kill()
     try:
         with open(result, encoding="utf-8") as handle:
