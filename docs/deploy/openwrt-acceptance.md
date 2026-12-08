@@ -37,7 +37,9 @@
 
 | 项 | 值 |
 |---|---|
-| 提交 | _待填：合并后补充_ |
-| 运行（workflow `OpenWrt packages`） | _待填：合并后补充运行 URL_ |
-| 范围 | _待填：合并后补充 primary 或 full_ |
-| 32 MiB 固件（默认固件 / 含软件包 / 剩余） | _待填：合并后取自 `32 MiB flash image` 任务摘要（两种情形）_ |
+| 提交 | `546a83ee`（PR #607 的最后一个提交）。与合并提交 `44faccd8` 的差别只有 `CHANGELOG.md` 与 `changelog.d/`，软件包、构建脚本、工作流与代码相同 |
+| 运行（workflow `OpenWrt packages`） | [run 47974915355](https://github.com/AnixOps/AnixOps-core/actions/runs/47974915355)，全部任务成功 |
+| 范围 | primary（拉取请求；32 MiB 固件只跑 25.12.6 apk） |
+| 32 MiB 固件，预置进固件 | 默认固件（含 LuCI）8,258,083 字节；含两个软件包 10,813,987 字节；固件上限 31,981,568 字节；可写 overlay 剩余 20,774,912 字节（要求 524,288） |
+| 32 MiB 固件，在默认固件上安装 | overlay 可用 23,330,816 字节；需要 7,127,012 字节（解包新增 6,602,724 + 状态预算 524,288）；装后剩余 16,203,804 字节 |
+| P11（官方 x86_64 rootfs 容器，真实 procd） | [run 47974904845](https://github.com/AnixOps/AnixOps-core/actions/runs/47974904845)，同一提交 `546a83ee`，`only=P11`，通过；环境与边界见 [mesh-e2e.md](../mesh-e2e.md) 的 P11 |
