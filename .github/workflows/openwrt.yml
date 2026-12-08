@@ -937,6 +937,7 @@ jobs:
             echo "Packages in the image that the default image does not have: ${added}"
           } >> "${GITHUB_STEP_SUMMARY}"
           echo "default ${base_size} bytes, with packages ${mesh_size} bytes, limit ${IMAGE_LIMIT}, overlay left ${overlay_free}"
+          echo "installed on the default firmware: overlay free ${stock_free} bytes, needed ${stock_need} (${installed} added + ${MIN_FREE} state), left after install $((stock_free - stock_need))"
           if [ "${mesh_size}" -gt "${IMAGE_LIMIT}" ]; then
             echo "::error::the image with the packages is ${mesh_size} bytes, over the ${IMAGE_LIMIT}-byte limit of the 32 MiB device"
             exit 1
