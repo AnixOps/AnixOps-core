@@ -814,6 +814,14 @@ jobs:
               esac
               name="${rest%%_*}"
               version="${rest#*_}"
+              # The index names the apk spelling of a pre-release
+              # (0.5.0-rc.1-r1 in the file name is 0.5.0_rc1-r1 in the
+              # package, as package-openwrt.sh writes): the file must match.
+              if [[ "${version}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-(alpha|beta|rc)\.([0-9]+)-r1$ ]]; then
+                version="${BASH_REMATCH[1]}_${BASH_REMATCH[2]}${BASH_REMATCH[3]}-r1"
+              elif ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-r1$ ]]; then
+                echo "::error::unexpected package version ${version} in ${file}"; exit 1
+              fi
               cp "${file}" "${BUILDER}/packages/${name}-${version}.apk"
             else
               cp "${file}" "${BUILDER}/packages/"
