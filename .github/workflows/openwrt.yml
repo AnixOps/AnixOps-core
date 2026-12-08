@@ -740,8 +740,27 @@ jobs:
           base="https://downloads.openwrt.org/releases/${RELEASE}/targets/${TARGET_PATH}"
           work="${RUNNER_TEMP}/imagebuilder"
           mkdir -p "${work}"
-          curl -fsSL --proto =https --retry 5 --retry-all-errors -o "${work}/${name}" "${base}/${name}"
-          curl -fsSL --proto =https --retry 5 --retry-all-errors -o "${work}/sha256sums" "${base}/sha256sums"
+          # A transfer that stalls is cut off (under 100 KB/s for 60 s, or
+          # 10 minutes in all) and tried again, then on the OpenWrt project's
+          # mirrors: without limits one stalled download held the job until
+          # its timeout. Whatever the source, the digest below decides.
+          fetch() {
+            local file="$1" url
+            for url in "${base}" \
+              "https://mirror-03.infra.openwrt.org/releases/${RELEASE}/targets/${TARGET_PATH}" \
+              "https://ftp.snt.utwente.nl/pub/software/openwrt/releases/${RELEASE}/targets/${TARGET_PATH}"; do
+              if curl -fsSL --proto =https --retry 3 --retry-all-errors \
+                --connect-timeout 30 --speed-limit 102400 --speed-time 60 --max-time 600 \
+                -o "${work}/${file}" "${url}/${file}"; then
+                return 0
+              fi
+              echo "::warning::${url}/${file} failed, trying the next source"
+            done
+            echo "::error::${file} could not be downloaded from any source"
+            return 1
+          }
+          fetch "${name}"
+          fetch sha256sums
           # The pinned digest, and the release's own list says the same.
           echo "${SHA256}  ${work}/${name}" | sha256sum -c -
           grep -Fx "${SHA256} *${name}" "${work}/sha256sums"
