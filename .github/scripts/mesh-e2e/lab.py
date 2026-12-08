@@ -50,6 +50,20 @@ def run(args, check=True, capture=True, timeout=30):
     return result
 
 
+def wait_listening(process, ready_file, name, timeout=10):
+    """Wait until `tcp_stream.py serve` has created `ready_file`, i.e. its socket
+    is bound and listening. Raises LabError if the process exits or the wait
+    runs out."""
+    deadline = time.monotonic() + timeout
+    while not os.path.exists(ready_file):
+        code = process.poll()
+        if code is not None:
+            raise LabError(f"the stream server on {name} exited {code} before listening")
+        if time.monotonic() >= deadline:
+            raise LabError(f"the stream server on {name} did not listen within {timeout} s")
+        time.sleep(0.05)
+
+
 def x25519_keypair(workdir, name):
     """A static key pair as standard base64 (private, public)."""
     der = os.path.join(workdir, f"{name}.der")
