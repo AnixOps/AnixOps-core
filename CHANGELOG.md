@@ -6,6 +6,40 @@
 
 本节不直接编辑：未发布的条目以片段文件放在 [`changelog.d/`](changelog.d/README.md)，发布准备时编译进版本小节。
 
+## v0.5.0-rc.1 - 2026-12-08
+
+内核 0.5 的第一个候选版，从维护分支 `release/0.5` 发布。0.5 的发布验收范围：自定义路径（运行中替换路径与选路策略）、OpenWrt 软件包与 LuCI（最低支持闪存 32 MiB）、无 Agent 安装器（Linux、macOS、Windows）、受管 `anixcore` 节点从 `v0.4.0` 正式版升级再回退的门禁。本候选版相对 `v0.4.1` 的变化：
+
+- 嵌入式组网引擎在运行中替换自定义路径与选路策略，保存网络时路径与策略变化即时生效。
+- 发布的 `anixops-mesh` 变小，OpenWrt 最低支持闪存为 32 MiB。
+- 无 Agent 安装器重装与升级不再拆除运行中的节点，失败时回滚，暂存目录受保护。
+
+验收计划：候选提交在 `release/0.5` 上 CI 全绿（含 `release/0.5` 的升级/回退证据）、同一提交 Mesh end-to-end 成功。
+
+### Security
+
+- Windows 节点与设备安装器不再在用户 `%TEMP%` 中暂存与运行已校验的程序：暂存目录建在 `%ProgramData%\AnixOps\Mesh` 下并先设为只含 SYSTEM 与 Administrators 的访问列表，复制到安装位置后再核对一次程序与 `wintun.dll` 的 SHA-256，`-BinaryFile`、`-WintunFile`、`-Config` 先复制进受保护目录再校验；下载必须终止于 https 地址，跳转到 http 时拒绝。
+
+### Fixed
+
+- 组网节点安装器（Linux、macOS）：macOS 节点安装器在已运行的节点上重新运行不再拆除该节点（先备份并卸载旧守护进程再安装；失败时只回滚本次新执行的接管：运行前接管记录已有未回滚步骤（此前已接管过）则不回滚、保留原接管并在报错中说明；接管退出码 7 时恢复旧文件与服务定义、不启动，并关闭开机自启（Linux `systemctl disable` / OpenRC `rc-update del`；macOS `launchctl disable system/<label>`），避免重启后旧节点与未回滚的接管并存；报错提示按报告完成回滚后重新启用：Linux `systemctl enable --now anixops-mesh` 或 `rc-update add anixops-mesh default && rc-service anixops-mesh start`，macOS `launchctl enable system/<label>` 再 `launchctl bootstrap system <plist>`；正常安装与重装会重新启用）；Linux 节点安装器在服务已运行时重启服务，并核对运行进程的可执行文件与版本确为新程序；macOS 节点 plist 设 `ExitTimeOut` 60（卸载等待放宽到 75 秒）；Linux、macOS 节点与 macOS 设备安装器在覆盖前备份旧程序、配置与服务定义，启动失败时恢复并重启旧服务，仅全新安装失败才删除服务，报错如实说明恢复结果；`previous` 目录已存在（上次未能完全恢复）时拒绝运行且不改动任何东西，需按其内容恢复或加 `--discard-previous`；Linux、macOS 节点卸载在 `restore-host` 与回滚之后删除程序，`--purge` 另删配置与状态；Linux 卸载在停止服务后调用 `restore-host`；macOS 节点的 plist 增加 `Umask` 63，日志预建为 root:admin 0640；macOS 设备安装器的凭据输入被中断时恢复终端回显。CI 在 Linux（systemd）与 macOS（launchd）上真实运行节点安装器，替身实现 `import`、`takeover`、`rollback` 并记录调用，覆盖接管回滚（全新安装回滚一次、已接管机器不回滚）、接管退出码 7（自启已关闭、旧文件已恢复，重装后重新启用）与 `previous` 拒绝用例。
+- 组网节点 Windows 安装器（`install-windows.ps1`）可在服务运行时升级：先备份旧程序、`wintun.dll`、配置与接管档案到受保护的 `previous` 目录，再停止并等待服务真正删除后复制；新版本无法启动时放回旧文件、重新注册并启动旧服务，确认运行后才报错，提示语如实说明恢复结果。启动确认改为间隔两秒两次读取服务进程号（须相同且非零）并核对进程映像的 SHA-256 等于所装程序。全新安装失败时删除新服务与本次创建的程序、`wintun.dll`、配置（原已存在的文件放回原样；设备接入状态保留）。`-Uninstall` 同样等待服务删除，并在 `restore-host` 与回滚之后删除程序与 `wintun.dll`，新增 `-Purge` 删除配置与节点状态。
+- Windows 节点安装器启动失败时只回滚本次运行实际新做的接管：运行前接管记录没有未回滚的步骤、接管后有步骤才回滚；机器已接管过（重装、再次带 `-ProfileUrl`）时不回滚，提示早先的接管保留。接管回滚本身失败时不再中途退出，继续放回旧版本与旧服务，并在最后的提示里报告回滚未完成（全新安装时保留程序，以便按报告完成 `rollback`）。接管退出码 7 时放回旧文件与服务定义但不启动旧服务（与 Unix 安装器一致），旧服务以手动启动类型登记（不随开机自启，避免重启后与未回滚完的接管并存），提示按报告完成回滚后执行 `Set-Service AnixOpsMesh -StartupType Automatic; Start-Service AnixOpsMesh`。
+- Windows 节点与设备安装器发现上一次失败留下的 `previous`/`previous-device` 备份时拒绝运行且不改动任何文件，需先按其内容恢复，或显式加 `-DiscardPrevious` 删除；此前重新运行会先删掉这份唯一的旧版本与旧配置。
+- Windows 设备安装器升级时先备份旧程序与 `wintun.dll`，新版本状态管道不应答时恢复旧程序与旧服务并确认应答，全新安装失败时删除本次放下的程序与 `wintun.dll`（接入保留）；等待服务删除后才复制；终端输入的一次性凭据以可清零的字符与字节写入文件，不再经托管字符串。
+- 修复转发测试用“绑定后释放”的端口充当拒绝连接的目标，并行测试或转发自身监听可能拿到该端口而偶发失败；改为保持绑定但不监听，直到测试结束。
+
+### Mesh
+
+- 组网：嵌入式引擎支持 `mesh_set_paths` 与 `mesh_set_policy`，不重启、不断开即可替换网络的自定义路径与选路策略（本机覆盖，规则同 `routing.paths`），并新增 `capabilities.mesh_commands`，列出引擎实际运行的全部 `mesh_*` 命令（`mesh_features` 仍只列配置节），客户端只在该字段列出 `mesh_set_paths` / `mesh_set_policy` 时显示对应编辑控件。
+- 组网：嵌入式引擎保存网络时，只有 `routing.paths` / `routing.policy` 变化不再重启网络，新取值即时生效；配置里的新取值取代对应的本机覆盖（`mesh_set_paths` / `mesh_set_policy`），取值未变则覆盖保留。`mesh_status` 的 `network` 新增只读 `deviceManaged`，设备受管网络为 `true`，客户端据此只读展示路径与选路策略。
+- 测试：新增嵌入式引擎的进程内集成测试，三个引擎在回环上，一条用户态协议栈 TCP 流跨过 `mesh_set_paths`、`mesh_set_policy` 的运行中变更仍不断；`MeshOutbound::from_instance`（`doc(hidden)`）供测试使用，无行为变化。
+- 组网：发布的 `anixops-mesh` 去掉符号表并启用全程序链接时优化（单代码生成单元），程序明显变小，便于装进 32 MiB 闪存的路由器（OpenWrt 最低支持闪存由 16 MiB 放宽到 32 MiB）；优化级别与 panic 策略不变，行为不变。
+
+### Release process
+
+- 回归测试覆盖本机关闭外部桥接时的管理请求：添加等待密钥的网络并清空后，节点都不声明桥接能力，且不会调用桥接主机接口。此项不改变运行时行为或默认值。
+
 ## v0.4.1 - 2026-12-08
 
 内核 0.4 的第一个补丁版，从维护分支 `release/0.4` 发布；补丁版只含修复，相对 `v0.4.0` 没有新功能，也没有配置或接口的不兼容变更。代码与 `v0.4.1-rc.2` 相同，只改了版本号与发布说明；本节合并 `v0.4.1-rc.1`、`v0.4.1-rc.2` 的发布说明。变化：
