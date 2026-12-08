@@ -277,6 +277,9 @@ struct Conn {
     /// The peer's underlay address, when the driver told it
     /// ([`Node::set_remote`]).
     remote: Option<SocketAddr>,
+    /// The transport the driver carries this connection on
+    /// ([`Node::set_transport`]).
+    transport: Option<link::Transport>,
     /// A packet arrived on this connection after the handshake.
     heard: bool,
 }
@@ -1498,6 +1501,13 @@ impl Node {
         }
     }
 
+    /// Tells which transport the driver carries `conn` on.
+    pub fn set_transport(&mut self, conn: ConnId, transport: link::Transport) {
+        if let Some(state) = self.conns.get_mut(&conn) {
+            state.transport = Some(transport);
+        }
+    }
+
     fn refusal_expired(&self, now: Instant) -> bool {
         let Some(record) = &self.refusal else {
             return false;
@@ -1621,6 +1631,38 @@ impl Node {
             .min()
     }
 
+    /// The transport of the direct link to a neighbour: with several
+    /// connections, the one with the lowest round-trip time (unmeasured
+    /// ones last, then the oldest).
+    pub fn transport(&self, peer: u32) -> Option<link::Transport> {
+        self.conns
+            .iter()
+            .filter(|(_, conn)| conn.peer == Some(peer))
+            .min_by_key(|(id, conn)| (conn.rtt.is_none(), conn.rtt, **id))
+            .and_then(|(_, conn)| conn.transport)
+    }
+
+    /// The sum of the edge latencies along `path` (first hop first, the
+    /// destination last) from this node, in milliseconds. The first edge is
+    /// this node's own round-trip time; the others come from the latency
+    /// centre's table, either direction. `None` when the path is empty or
+    /// any edge is unmeasured. Routing never uses this: it only describes a
+    /// path already chosen.
+    pub fn path_latency(&self, path: &[u32]) -> Option<u32> {
+        let (first, rest) = path.split_first()?;
+        let ms = |rtt: Duration| u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX);
+        let mut total = ms(self.latency(*first)?);
+        let map = &self.peer_map.map;
+        let mut from = *first;
+        for &to in rest {
+            let edge = |a: u32, b: u32| map.get(&a).and_then(|row| row.get(&b)).copied();
+            let edge = edge(from, to).or_else(|| edge(to, from))?;
+            total = total.saturating_add(u32::try_from(edge).ok()?);
+            from = to;
+        }
+        Some(total)
+    }
+
     /// Routes to every reachable node, by the configured policy.
     pub fn paths(&self) -> BTreeMap<u32, Route> {
         self.compute_routes(self.policy_metric())
@@ -1713,6 +1755,7 @@ impl Node {
                 ping: Ping::default(),
                 rtt: None,
                 remote: None,
+                transport: None,
                 heard: false,
             },
         );
@@ -1733,6 +1776,7 @@ impl Node {
                 ping: Ping::default(),
                 rtt: None,
                 remote: None,
+                transport: None,
                 heard: false,
             },
         );
@@ -5554,6 +5598,44 @@ mod tests {
             }
         }
         assert!(net.nodes[0].neighbours().is_empty());
+    }
+
+    #[test]
+    fn path_latency_sums_the_edges_and_needs_every_one() {
+        let mut net = three_in_a_row(false);
+        let node = &mut net.nodes[0];
+        // The direct edge is the live round-trip time.
+        assert_eq!(node.path_latency(&[101]), Some(0));
+        assert_eq!(node.path_latency(&[]), None);
+        // The edge 101 to 102 is not in the centre's table yet.
+        assert_eq!(node.path_latency(&[101, 102]), None);
+        // Known in the reverse direction only: still counted.
+        node.peer_map.map.entry(102).or_default().insert(101, 9);
+        assert_eq!(node.path_latency(&[101, 102]), Some(9));
+        // Both directions: the one along the path wins.
+        node.peer_map.map.entry(101).or_default().insert(102, 7);
+        assert_eq!(node.path_latency(&[101, 102]), Some(7));
+        // A path starting at a node that is not a neighbour has no
+        // measured first edge.
+        assert_eq!(node.path_latency(&[102]), None);
+        // The routes are not touched.
+        assert_eq!(node.paths()[&102].next_hop, 101);
+    }
+
+    #[test]
+    fn the_transport_of_a_neighbour_follows_its_connection() {
+        let mut net = three_in_a_row(false);
+        // `link(0, 1)` makes connection 10 on node 0 and 11 on node 1;
+        // `link(1, 2)` makes 30 on node 1 and 31 on node 2.
+        assert_eq!(net.nodes[0].transport(101), None);
+        net.nodes[0].set_transport(10, link::Transport::Udp);
+        assert_eq!(net.nodes[0].transport(101), Some(link::Transport::Udp));
+        net.nodes[1].set_transport(11, link::Transport::Udp);
+        net.nodes[1].set_transport(30, link::Transport::Tcp);
+        assert_eq!(net.nodes[1].transport(100), Some(link::Transport::Udp));
+        assert_eq!(net.nodes[1].transport(102), Some(link::Transport::Tcp));
+        // Not a neighbour of node 0.
+        assert_eq!(net.nodes[0].transport(102), None);
     }
 
     #[test]

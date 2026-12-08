@@ -209,10 +209,15 @@ pub struct Member {
     /// among the advertisers of a subnet by this count (spec §15.2), while
     /// `hops` and `via` follow the policy's path.
     pub fewest_hops: u32,
-    /// Round-trip time to a direct neighbour, in milliseconds; `None`
-    /// before the first keep-alive answer and for members reached through
-    /// relays.
+    /// Round-trip time to a direct neighbour, in milliseconds; for a member
+    /// reached through relays the sum of the latencies of the edges along
+    /// the shown path. `None` before the first keep-alive answer and when
+    /// any edge is unmeasured (`mesh-status.md`, `members[].latencyMs`).
     pub latency_ms: Option<u32>,
+    /// `tcp` or `udp`: the transport of the direct link to this member
+    /// (the one with the lower round-trip time when both exist); `None` for
+    /// a member shown as reached through relays.
+    pub transport: Option<&'static str>,
     /// `auto`, `custom`, `first_hop_only` or `fallback`: the state of the
     /// custom path to this member, if it has one (`mesh-status.md`,
     /// `members[].pathState`).
@@ -228,6 +233,8 @@ enum Event {
         closer: Arc<Notify>,
         /// The source of a connection a peer opened.
         inbound: Option<(SocketAddr, link::Transport)>,
+        /// The transport of the connection, whichever side opened it.
+        transport: link::Transport,
         /// For a connection a dial task opened: set when the node refuses
         /// the peer as not native, so that the task backs off.
         refused: Option<Arc<AtomicBool>>,
@@ -256,6 +263,7 @@ struct Open {
     ticket: Option<Ticket>,
     refused: Option<Arc<AtomicBool>>,
     remote: Option<SocketAddr>,
+    transport: link::Transport,
 }
 
 #[derive(Clone)]
@@ -807,8 +815,8 @@ pub async fn run_with_migration_and_witness(
                 let Some(event) = event else { break };
                 let now = Instant::now();
                 match event {
-                    Event::Opened { conn, writer, closer, inbound, refused, remote } => {
-                        let mut open = Open { writer, closer, ticket: None, refused, remote };
+                    Event::Opened { conn, writer, closer, inbound, transport, refused, remote } => {
+                        let mut open = Open { writer, closer, ticket: None, refused, remote, transport };
                         match inbound {
                             Some((address, transport)) => {
                                 let member = dialed.values().any(|known| *known == address.ip());
@@ -831,6 +839,7 @@ pub async fn run_with_migration_and_witness(
                                     }
                                 }
                                 node.accept(conn, now);
+                                node.set_transport(conn, transport);
                                 if let Some(remote) = open.remote {
                                     node.set_remote(conn, remote);
                                 }
@@ -840,6 +849,7 @@ pub async fn run_with_migration_and_witness(
                                 conns.insert(conn, open);
                                 match node.connect(conn, None, &rng, now) {
                                     Ok(()) => {
+                                        node.set_transport(conn, transport);
                                         if let Some(remote) = remote {
                                             node.set_remote(conn, remote);
                                         }
@@ -905,6 +915,9 @@ pub async fn run_with_migration_and_witness(
                     }
                     match node.connect(conn, None, &rng, now) {
                         Ok(()) => {
+                            if let Some(transport) = conns.get(&conn).map(|open| open.transport) {
+                                node.set_transport(conn, transport);
+                            }
                             if let Some(remote) = conns.get(&conn).and_then(|open| open.remote) {
                                 node.set_remote(conn, remote);
                             }
@@ -1099,16 +1112,6 @@ fn member_path_state(paths: &[PathStatus], addresses: &[IpAddr]) -> (&'static st
     }
 }
 
-/// The latency of a member: the direct link's RTT, and only when the shown
-/// path has no relay (`mesh-status.md`, `members[].latency_ms`).
-fn shown_latency(path_len: usize, rtt: Option<Duration>) -> Option<u32> {
-    if path_len == 1 {
-        rtt.map(|rtt| u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX))
-    } else {
-        None
-    }
-}
-
 fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
     let table = node.route_table();
     let fewest = node.fewest_hops();
@@ -1131,8 +1134,17 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
                 Some((_, relays)) => relays.to_vec(),
                 None => Vec::new(),
             };
-            // Only a member shown as directly connected has a latency.
-            let latency_ms = shown_latency(path.len(), node.latency(peer));
+            // The sum of the edge latencies along the shown path; only a
+            // member shown as directly connected has a link transport.
+            let latency_ms = node.path_latency(&path);
+            let transport = if path.len() == 1 {
+                node.transport(peer).map(|transport| match transport {
+                    link::Transport::Tcp => "tcp",
+                    link::Transport::Udp => "udp",
+                })
+            } else {
+                None
+            };
             let (path_state, unreachable) = member_path_state(paths, &addresses);
             let info = node.peer_info(peer);
             Member {
@@ -1147,6 +1159,7 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
                 hops: path.len() as u32,
                 fewest_hops: fewest.get(&peer).copied().unwrap_or(route.hops),
                 latency_ms,
+                transport,
                 path_state,
                 unreachable,
             }
@@ -1285,6 +1298,7 @@ async fn run_tcp(
             writer: tx,
             closer: closer.clone(),
             inbound,
+            transport: link::Transport::Tcp,
             refused,
             remote,
         })
@@ -1531,6 +1545,7 @@ async fn dial_udp(
             writer: tx,
             closer: closer.clone(),
             inbound: None,
+            transport: link::Transport::Udp,
             refused: Some(refused),
             remote: Some(address),
         })
@@ -1625,6 +1640,7 @@ async fn serve_udp(socket: UdpSocket, shared: Shared) {
                         writer: tx,
                         closer: closer.clone(),
                         inbound: Some((from, link::Transport::Udp)),
+                        transport: link::Transport::Udp,
                         refused: None,
                         remote: Some(from),
                     })
@@ -1676,16 +1692,6 @@ async fn serve_udp(socket: UdpSocket, shared: Shared) {
 mod tests {
     use super::*;
     use crate::config::{HostGroup, ListenConfig, MeshConfig};
-
-    #[test]
-    fn latency_is_only_shown_for_a_direct_path() {
-        let rtt = Some(Duration::from_millis(12));
-        assert_eq!(shown_latency(1, rtt), Some(12));
-        assert_eq!(shown_latency(1, None), None);
-        // A direct neighbour shown through a custom path's waypoint.
-        assert_eq!(shown_latency(2, rtt), None);
-        assert_eq!(shown_latency(0, rtt), None);
-    }
 
     fn settings(address: &str, role: &str) -> MeshSettings {
         let config = serde_json::json!({
