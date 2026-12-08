@@ -1516,6 +1516,12 @@ mod native {
 
     /// Checks that the adapter's address is configured manually (static) rather
     /// than by DHCP or autoconfiguration.
+    ///
+    /// A manual origin does not by itself prove DHCP is off (an address added
+    /// with `CreateUnicastIpAddressEntry` is also manual). DHCP being disabled
+    /// still rests on netsh succeeding, followed by `remove_link_local` and
+    /// `wait_preferred`; this check only catches an address that netsh left
+    /// in a non-static state.
     fn verify_address_manual(luid: &NET_LUID_LH, address: SOCKADDR_INET) -> io::Result<()> {
         let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { zeroed() };
         unsafe { InitializeUnicastIpAddressEntry(&mut row) };
