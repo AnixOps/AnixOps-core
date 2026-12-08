@@ -318,7 +318,7 @@ class ManagedNode:
 class Machine:
     """A network namespace standing for one host."""
 
-    def __init__(self, lab, name):
+    def __init__(self, lab, name, pid=None):
         self.lab = lab
         self.name = name
         self.ns = f"{lab.prefix}-{name}"
@@ -331,7 +331,13 @@ class Machine:
         os.mkdir(self.run_dir, 0o755)
         # mkdir honours the umask, so set the mode again.
         os.chmod(self.run_dir, 0o755)
-        run(["ip", "netns", "add", self.ns])
+        if pid is None:
+            run(["ip", "netns", "add", self.ns])
+        else:
+            # The namespace of a process that already runs (the OpenWrt
+            # container of P11): a name for it, so the machine is wired and
+            # observed like any other.
+            run(["ip", "netns", "attach", self.ns, str(pid)])
         self.exec(["ip", "link", "set", "lo", "up"])
 
     def exec(self, args, check=True, timeout=30):
@@ -563,9 +569,15 @@ class Machine:
 class Lab:
     """Builds and tears down one scenario's machines, segments and nodes."""
 
-    def __init__(self, binary, keep=False, anixcore=None):
+    def __init__(self, binary, keep=False, anixcore=None, openwrt=None):
         self.binary = os.path.abspath(binary)
         self.anixcore = os.path.abspath(anixcore) if anixcore else None
+        # {"image": local image tag, "packages": directory of the OpenWrt
+        # packages} for P11, or None.
+        self.openwrt = openwrt
+        # Callables taking `failed`, run at teardown before the namespaces
+        # go (stop helper processes and containers, print their logs).
+        self.closers = []
         self.keep = keep
         # Namespace names are short and unique per run.
         self.prefix = f"me{os.getpid() % 100000}"
@@ -585,6 +597,12 @@ class Lab:
 
     def machine(self, name):
         machine = Machine(self, name)
+        self.machines[name] = machine
+        return machine
+
+    def adopt(self, name, pid):
+        """A machine that is the network namespace of the running process `pid`."""
+        machine = Machine(self, name, pid)
         self.machines[name] = machine
         return machine
 
@@ -700,6 +718,11 @@ class Lab:
             for node in self.nodes:
                 print(f"=== {node.name} ({node.machine.name})")
                 print(node.logs())
+        for closer in reversed(self.closers):
+            try:
+                closer(failed)
+            except Exception as error:  # noqa: BLE001 - teardown must go on
+                print(f"teardown step failed: {error}")
         for machine in list(self.machines.values()) + [self.switch]:
             run(["ip", "netns", "del", machine.ns], check=False)
         if self.keep:

@@ -8,7 +8,7 @@
 - 节点就是 CI 构建的 `anixops-mesh run`；需要受管模式的场景（E13、E14、P09、P12、P13、P14、P15）另用 CI 构建的 `anixcore`，经本命名空间回环上的管理接口 `PUT /v1/mesh` 下发配置（`mgmt.py`），与 Agent 的做法相同。每个命名空间一个进程，配置格式见 [组网模块设计](architecture/mesh-module.md)「配置」。实验床只搭线、启动程序，并从外部观察：ping、标准输出的状态行、退出码与 stderr 最后一行 JSON。不模拟任何组网行为。
 - 底层地址用 198.18.0.0/15（基准测试保留段，不在内网白名单内，节点不会把它当作重叠网段）；区域虚拟网段 10.144.1.0/24；局域网 192.168.10.0/24。
 - 每个场景新建一套命名空间，结束即删除，场景之间互不影响。失败时打印全部节点的标准输出与 stderr。
-- 代码：[`.github/scripts/mesh-e2e/`](../.github/scripts/mesh-e2e/)（`lab.py` 实验床，`scenarios.py` 场景与登记表）。只用 Python 标准库与 `ip`、`ping`、`tc`、`sysctl`、`nstat`、`openssl`。
+- 代码：[`.github/scripts/mesh-e2e/`](../.github/scripts/mesh-e2e/)（`lab.py` 实验床，`scenarios.py` 场景与登记表）。只用 Python 标准库与 `ip`、`ping`、`tc`、`sysctl`、`nstat`、`openssl`；P11 另用 `docker`、`curl` 与 `nft`。
 
 ## 运行位置与触发
 
@@ -17,8 +17,9 @@
 - 每次工作流在构建后单独检查受管组网开关，不改动下方场景编号或十轮账本。真实 `anixcore run` 在隔离命名空间中分别使用省略、全开、全关、逐项显式关闭的配置；通过回环管理 API 核对能力、拒绝码与未配置网络时的主机状态。省略或显式开启外部桥接时，节点没有带桥接的网络就不持有主机锁（独立的 `flock` 能取到），两个默认节点可同宿主运行；另一进程占着主机锁时节点照常启动并声明能力，只有带 `external_bridge` 的网络被拒绝并带 `external_bridge_lock_held`，其余网络与节点级状态不带；旧网迁移不是这五项之一。公开构建的能力声明不代替闭源骨干实链、数据面或独立审计。当某发布线通过审计并改变生产默认值时，在同一个 PR 更新独立期望表 `DEFAULT_ON`。内核 0.4.0 正式版的五项默认开启是 `DEFAULT_ON` 的当前取值；数据面场景 E13、E15、P09 不写任何开关，在发布默认值下运行。
 - 同一工作流还运行 `anixcore-upgrade-rollback.py`：用 `v0.3.0` 与 `v0.4.0` 正式版两个标签现场构建的 `anixcore`（`v0.4.0` 的标签必须解出审计过的提交 `96e6503a`），以不含任何开关的同一份配置和状态目录，依次运行旧版、本构建、旧版。`v0.3.0` 的旧版不声明五项能力并扣下 `routing.paths`；`v0.4.0` 正式版起五项默认开启，旧版、升级后与回退后三个阶段都核对五项能力均已声明、主机组、`routing.paths`、地区与骨干配置段被接受、既有网络（含带主机组与路径的网络）的静态公钥不变、仅在带桥接的网络存在时持有主机锁并装规则、去掉桥接后放锁并清除规则与标记。以下对两种旧版共同适用：升级后五项能力出现、被扣下的配置段自动生效、既有网络的静态公钥不变、无桥接网络时不持锁、带桥接网络时持锁装规则、桥接去掉后放锁并清除规则与标记、崩溃残留由下次启动清理；回退后能力消失、状态可读、没有残留桥接表。
 - Core 0.5 升级/回退门禁（`core05_upgrade.py`，在 `ci.yml` 的 `Mesh node static build` 作业中，只在 `release/0.5` 的 push 或手动派发上产出发布证据）可在发布分支切出前演练：在任意其他分支手动派发 `CI` 并勾选 `mesh_upgrade05_rehearsal`，同一套流程以 `--rehearsal` 运行，回执的 schema 为 `core05-mesh-upgrade-rollback-rehearsal-v1`，工件名带 `-rehearsal`。演练不在 PR 上默认运行，也不满足 `release-ci-gate.sh --exact-mesh`（它只接受 `release/0.5` 分支的运行）；切 `release/0.5` 前须先在 `main` 上演练通过一次。托管路径检查按候选自己的发布默认值运行（配置不写任何 `mesh_*` 开关，五项默认开启），离线测试 `test_core05_upgrade.py` 断言这一点。
-- 按改动范围触发：`apps/mesh-node/**`、`crates/outbound-mesh/**`、`crates/engine-outbound/**`、`crates/mesh-bridge/**`、`crates/node-runtime/**`、`apps/anixcore/**`、`Cargo.lock`、`Cargo.toml`、实验床脚本、本文与工作流自身。另在 `v*` 标签、手动触发与每日定时运行；定时与手动可设重复轮数（默认定时 3 轮），用来发现偶发失败。
+- 按改动范围触发：`apps/mesh-node/**`（含 `apps/mesh-node/openwrt/**`）、`.github/scripts/package-openwrt.sh`、`.github/scripts/build-mesh-node.sh`、`crates/outbound-mesh/**`、`crates/engine-outbound/**`、`crates/mesh-bridge/**`、`crates/node-runtime/**`、`apps/anixcore/**`、`Cargo.lock`、`Cargo.toml`、实验床脚本、本文与工作流自身。另在 `v*` 标签、手动触发与每日定时运行；定时与手动可设重复轮数（默认定时 3 轮），用来发现偶发失败。
 - 手动以 `repeat=10` 且留空 `only` 验收候选版时，本次运行先构建一次，再由五台托管 runner 各执行两轮。本次尝试的每个启用场景在十轮中均有且仅有一份通过结果后，工作流才上传汇总产物 `mesh-e2e`。重试时请选择重跑全部作业或重新手动触发，确保十轮证据来自同一次尝试。
+- P11 的输入由同一工作流产生：用 `build-mesh-node.sh`（musl 静态程序）与 `package-openwrt.sh`（apk，Alpine 镜像按摘要固定）打出 `dist/openwrt`；用 `openwrt-prepare.sh` 把官方 OpenWrt rootfs 镜像（摘要与 `openwrt.yml` 相同，工作流核对两处一致）装上发布源的依赖，提交为本地镜像 `anixops-p11-router:ci`（`openwrt-deps.sh`，apk 签名校验开启）。每轮 P11 从该镜像起一个新容器，所以软件包安装在每轮都实际执行。十轮验收的各台 runner 随构建产物取得同一份 `dist/openwrt`，并各自准备镜像。准备镜像要从 OpenWrt 发布源下载依赖；发布源长时间不可用时 P11 会失败，并因此挡住要求 mesh-e2e 成功的 tag 发布，此时按失败处理、等发布源恢复后重跑，不跳过 P11。
 - 骨干链路的实现由闭源构建登记，不进公开仓库的 CI。需要实际骨干链路的场景（P01–P03）在闭源构建中运行，复用本目录的实验床。本仓库的 P01–P03 只在开源构建有骨干链路实现（规范 §17.3 的可选开源回落）时验证选路与绕行；没有时这三项按闭源构建的结果在 RC 清单中判定。
 
 ## 场景
@@ -56,7 +57,7 @@
 | P14 | 受管链路（全部节点 anixcore，发布默认值）上自定义路径严格按路径转发 | R8 | 启用 | P07 的受管对应：A、B、C、D 四个节点都是 anixcore 受管节点，配置不写任何开关（自定义路径自内核 0.4.0 起默认开启），先确认每个节点的 `GET /v1/status` 的 `features` 含 `mesh_paths`；`routing.paths`（A 到 B 经 C）经 A 的 `PUT /v1/mesh`、`node.waypoint_relay: true` 经 C 的 `PUT /v1/mesh` 下发，各节点先取静态公钥再下发含全体成员的清单。逐项对应 P07：以 C 的底层网卡字节数确认 A 到 B 的流量经 C，同时 A 的 `GET /v1/mesh` 中该网络 `paths` 的 `state` 为 `active`（轮询到截止时间，每轮重新读取字节数与状态）；对照：A 到 D 不经 C。P07 的全部断言都在 anixcore 上复现，没有只能独立运行才有的项 |
 | P15 | 受管链路上自定义路径途经点不可达时回落默认路由并报告 | R9 | 启用 | P08 的受管对应，拓扑与下发方式同 P14：路径 `active` 后强杀途经点 C 的 anixcore 进程并断开其网卡：A 仍到达 B；A 的 `GET /v1/mesh` 中该网络 `paths` 恰为一项，`state` 为 `fallback` 且 `unreachable` 为 C 的虚拟地址（轮询到 90 秒截止）。逐项对应 P08，P08 的全部断言都在 anixcore 上复现。P07/P08 本身不覆盖、因此本场景也不覆盖的情形：途经点未开 `waypoint_relay`、热更换（热更换由 P12、P13 覆盖） |
 | P10 | 内网域名：节点按后缀本机应答成员名字 | R28 | 启用 | 向固定解析地址查询：`名.地区.后缀`、`名.后缀`、裸名、面板下发名、重名返回全部地址、TCP、反向解析；不存在的名字 NXDOMAIN，后缀以外 REFUSED |
-| P11 | OpenWrt 设备（QEMU）安装软件包后入网并通告局域网 | R32、R35 | 待启用 | 等 OpenWrt 镜像接入实验床（QEMU，KVM 不可用时用软件模拟） |
+| P11 | OpenWrt 设备（官方 x86_64 rootfs 容器）安装软件包后入网并通告局域网 | R32、R35 | 启用 | 环境：官方 OpenWrt 25.12.6 x86_64 根文件系统容器（与 `openwrt.yml` 同一镜像摘要），共用宿主内核，非整机模拟、不走内核引导；无 netifd，procd 与 ubusd 在容器内运行（procd 非 PID 1，只作服务管理器）。容器不加 AppArmor 配置（`apparmor=unconfined`，路由器本身没有 AppArmor；docker 的默认配置禁止写 `/proc/sys` 下除 `kernel/` 以外的项，程序就无法切换 `ip_forward`），seccomp 保持 docker 默认，能力只加 `NET_ADMIN`。容器的网络命名空间接入实验床：一条 veth 到底层网段，一条到局域网主机（删除默认路由，回程只能靠路由器的源地址转换），网关起始 `ip_forward` 为 0。用设备自带的 `apk add --allow-untrusted` 本地安装 CI 构建的 `anixops-mesh` 与 `luci-app-anixops-mesh`（本地包未经 OpenWrt 密钥签名，依赖按发布源签名校验安装）；安装后断言文件、服务用户 `anixops-mesh`、状态目录 0700 属服务用户、默认关闭、防火墙区域 `anixmesh` 与开机自启。再用同一个本地测试面板（`test-panel.py`，在容器命名空间的回环上）以 `anixops-mesh enroll` 接入，设置 UCI 并经 `/etc/init.d/anixops-mesh start` 由 procd 启动；面板先下发无成员公钥的网络，取到设备的静态公钥后再下发含设备与远端节点的成员清单（受管网络，通告 `192.168.10.0/24`）。远端节点是普通 `anixops-mesh run`：状态行 `system_routes` 含该网段后 ping 局域网主机与路由器的组网地址；设备有表 `anixops_router_<网卡名十六进制>` 且 `ip_forward` 为 1；运行中的程序 `Uid`、`Gid` 为服务用户、无附加组、五组能力集只有 `CAP_NET_ADMIN`、`NoNewPrivs` 为 1；procd 的 `device` 与 `firewall` 两个实例在运行；防火墙规则出现且恰为 5 条（ping、tcp 与 udp 监听端口只自 wan、到通告网段与自通告网段只经 lan 区），`fw4 print` 能渲染出对应规则。`/etc/init.d/anixops-mesh stop` 后程序、虚拟网卡与路由表消失，`ip_forward` 回到 0，防火墙规则删除而区域保留，远端节点的该路由撤销且不可达；再启动后重新入网并可达，且没有再次 enroll、`device_id` 与静态公钥不变，程序仍以服务用户运行、五组能力集只有 `CAP_NET_ADMIN`。不加载 fw4 规则集（容器无 netifd，加载会改写其包过滤），规则以 UCI 与 `fw4 print` 校验；不断言崩溃重启与 LuCI 页面（后者见 `openwrt.yml`）；需要 `docker`、`--openwrt-image`、`--openwrt-packages` |
 
 ### 0.4 目标拓扑（P01–P04、P06、P09）
 
@@ -83,7 +84,7 @@ sudo python3 .github/scripts/mesh-e2e/scenarios.py --binary target/release/anixo
 python3 .github/scripts/mesh-e2e/scenarios.py --list
 ```
 
-`--repeat N` 重复全部选中场景 N 轮；`--results F` 写出 JSON 结果（含待启用场景及其等待项）；`--keep` 保留配置与日志目录。
+`--repeat N` 重复全部选中场景 N 轮；`--results F` 写出 JSON 结果（含待启用场景及其等待项）；`--keep` 保留配置与日志目录；P11 另需 `--openwrt-image` 与 `--openwrt-packages`（见上，镜像由 `openwrt-prepare.sh` 准备）。
 
 ## 完成标准
 
