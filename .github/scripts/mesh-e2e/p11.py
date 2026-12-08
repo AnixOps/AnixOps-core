@@ -138,7 +138,11 @@ class Router:
             for script in ("cat /tmp/procd.log", "logread | tail -n 100", "ubus call service list",
                            "ip addr", "ls -la /etc/anixops-mesh /var/run/anixops-mesh-host",
                            "cat /etc/config/anixops-mesh", "uci show firewall | grep anixmesh",
-                           "cat /tmp/ubusd.log"):
+                           "cat /tmp/ubusd.log",
+                           # Why a sync failed: the init script's own run has
+                           # no stderr to read. Last, since it writes again.
+                           "/etc/init.d/firewall enabled; echo \"firewall enabled: $?\"; ls -l /etc/rc.d",
+                           "ucode /usr/share/anixops-mesh/firewall.uc sync; echo \"sync exit: $?\""):
                 result = self.sh(script, check=False, timeout=30)
                 print(f"--- {script}\n{result.stdout}{result.stderr}")
         self.docker("rm", "-f", self.name, check=False)
