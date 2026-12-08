@@ -237,10 +237,11 @@ jobs:
           # OpenWrt's writable overlay compresses with zlib or LZMA; gzip -9
           # approximates what the program takes on flash.
           compressed="$(gzip -9c "${binary}" | wc -c)"
-          # Routers with 16 MiB of flash keep about 8-10 MiB for packages;
-          # the program may take at most 5 MiB of it (about 4 MiB today).
-          # Raising the cap is a decision, not a fix for a failing build.
-          # The flash16 job builds the real image of a 16 MiB router.
+          # The smallest supported flash is 32 MiB (owner decision of
+          # 2026-12-08, previously 16 MiB); the program may take at most 5 MiB
+          # of it compressed (about 4 MiB today), a cap kept from the 16 MiB
+          # target. Raising the cap is a decision, not a fix for a failing
+          # build. The flash32 job builds the real image of a 32 MiB router.
           limit=$((5 * 1024 * 1024))
           {
             echo "### anixops-mesh (${{ matrix.target }})"
@@ -252,7 +253,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
           echo "program ${size} bytes, compressed ${compressed} bytes, limit ${limit}"
           if [ "${compressed}" -gt "${limit}" ]; then
-            echo "::error::the program takes ${compressed} bytes compressed, over the ${limit}-byte limit for routers with 16 MiB of flash"
+            echo "::error::the program takes ${compressed} bytes compressed, over the ${limit}-byte limit for routers with 32 MiB of flash"
             exit 1
           fi
 
@@ -656,18 +657,20 @@ jobs:
             kill "$(cat "${RUNNER_TEMP}/feed-server.pid")" 2> /dev/null || true
           fi
 
-  # R35: the packages must install on a router with 16 MiB of flash. A real
-  # device is built with the official OpenWrt Image Builder: the Cudy WR3000
-  # v1 (mediatek/filogic, package architecture aarch64_cortex-a53, 16 MiB SPI
-  # NOR flash), whose build refuses an image over the device's size limit.
+  # R35: the packages must install on a router with 32 MiB of flash (the
+  # smallest supported size; owner decision of 2026-12-08, it was 16 MiB). A
+  # real device is built with the official OpenWrt Image Builder: the Pakedge
+  # WR-1 (ipq40xx/generic, package architecture arm_cortex-a7_neon-vfpv4, 32
+  # MiB SPI NOR flash), whose build refuses an image over the device's size
+  # limit.
   # The default image and the image with our packages are built from the same
   # release; the difference and the space left are reported and checked. The
   # Image Builder is pinned by version and sha256 (also compared with the
   # release's sha256sums), as the root file systems above are pinned by digest.
   # This builds the firmware, it does not run on the device: the programs'
   # installation is tested by the install job above.
-  flash16:
-    name: 16 MiB flash image (OpenWrt ${{ matrix.release }}, ${{ matrix.format }})
+  flash32:
+    name: 32 MiB flash image (OpenWrt ${{ matrix.release }}, ${{ matrix.format }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
     needs: package
@@ -677,29 +680,31 @@ jobs:
         ${{ fromJSON(
           (inputs.scope || 'primary') == 'full'
           && '{"include": [
-            {"release": "24.10.8", "format": "ipk", "sha256": "cbf7b0914991f1462fa52de592fa515faeaafce7ccbca075a0363162524e991b", "stock": "luci luci-ssl luci-app-package-manager"},
-            {"release": "25.12.6", "format": "apk", "sha256": "8ce0da1e2fb3d0454ebeb1e3df5705f2145e09ffe6f00d5077c18369719daf83", "stock": "luci luci-ssl luci-app-package-manager luci-app-attendedsysupgrade"}
+            {"release": "24.10.8", "format": "ipk", "sha256": "f1b68eee9e8e2a3676d4390dd2da399a88cbfaf202208cd2f9802e602e7dc3f7", "stock": "luci luci-ssl luci-app-package-manager"},
+            {"release": "25.12.6", "format": "apk", "sha256": "9e377a6c51ad667b6aa277934714174467b44723b1456153317d7a4aef3f1fd2", "stock": "luci luci-ssl luci-app-package-manager luci-app-attendedsysupgrade"}
           ]}'
           || '{"include": [
-            {"release": "25.12.6", "format": "apk", "sha256": "8ce0da1e2fb3d0454ebeb1e3df5705f2145e09ffe6f00d5077c18369719daf83", "stock": "luci luci-ssl luci-app-package-manager luci-app-attendedsysupgrade"}
+            {"release": "25.12.6", "format": "apk", "sha256": "9e377a6c51ad667b6aa277934714174467b44723b1456153317d7a4aef3f1fd2", "stock": "luci luci-ssl luci-app-package-manager luci-app-attendedsysupgrade"}
           ]}'
         ) }}
     env:
-      PROFILE: cudy_wr3000-v1
-      TARGET_PATH: mediatek/filogic
-      PACKAGE_ARCH: aarch64_cortex-a53
+      PROFILE: pakedge_wr-1
+      TARGET_PATH: ipq40xx/generic
+      PACKAGE_ARCH: arm_cortex-a7_neon-vfpv4
       # The device's own limits, one value for both. Verified against the
       # OpenWrt sources at the tags v25.12.6 and v24.10.8 (identical in both):
-      # - target/linux/mediatek/dts/mt7981b-cudy-wr3000-v1.dts, partition
-      #   label "firmware": reg = <0xf0000 0xf10000> (offset, size), i.e. the
-      #   partition is 0xf10000 = 15794176 bytes and ends at 0x1000000, the end
-      #   of the 16 MiB NOR flash.
-      # - target/linux/mediatek/image/filogic.mk, device cudy_wr3000-v1:
-      #   IMAGE_SIZE := 15424k = 15794176 bytes = 0xf10000, enforced by
-      #   check-size, and repeated in the 25.12 profiles.json
-      #   (file_size_limits.image). So the image limit equals the partition.
-      IMAGE_LIMIT: "15794176"
-      FIRMWARE_PARTITION: "15794176"
+      # - target/linux/ipq40xx/files-6.12/arch/arm/boot/dts/qcom/qcom-ipq4018-wr-1.dts
+      #   (25.12.6; files-6.6 in 24.10.8), jedec,spi-nor, partition label
+      #   "firmware": reg = <0x0180000 0x1e80000> (offset, size), i.e. the
+      #   partition is 0x1e80000 = 31981568 bytes and ends at 0x2000000, the end
+      #   of the 32 MiB NOR flash (33554432 = 0x2000000).
+      # - target/linux/ipq40xx/image/generic.mk, device pakedge_wr-1:
+      #   IMAGE_SIZE := 31232k = 31981568 bytes = 0x1e80000, BLOCKSIZE := 64k,
+      #   and repeated in the 25.12 profiles.json (file_size_limits.image).
+      #   So the image limit equals the partition. The build refuses an image
+      #   over it.
+      IMAGE_LIMIT: "31981568"
+      FIRMWARE_PARTITION: "31981568"
       # Erase block of the SPI NOR flash: the image, and the squashfs inside
       # it, occupy whole blocks; what is left of the partition is the JFFS2
       # overlay (rootfs_data).
@@ -731,7 +736,7 @@ jobs:
           SHA256: ${{ matrix.sha256 }}
         run: |
           set -euo pipefail
-          name="openwrt-imagebuilder-${RELEASE}-mediatek-filogic.Linux-x86_64.tar.zst"
+          name="openwrt-imagebuilder-${RELEASE}-ipq40xx-generic.Linux-x86_64.tar.zst"
           base="https://downloads.openwrt.org/releases/${RELEASE}/targets/${TARGET_PATH}"
           work="${RUNNER_TEMP}/imagebuilder"
           mkdir -p "${work}"
@@ -783,7 +788,7 @@ jobs:
           # The stock firmware the user runs: the default image of the device
           # plus LuCI. The release firmware that downloads.openwrt.org serves
           # for this device includes LuCI (its manifest, e.g.
-          # releases/25.12.6/targets/mediatek/filogic/openwrt-25.12.6-mediatek-filogic.manifest,
+          # releases/25.12.6/targets/ipq40xx/generic/openwrt-25.12.6-ipq40xx-generic.manifest,
           # lists luci, luci-ssl, luci-app-package-manager and, from 25.12,
           # luci-app-attendedsysupgrade), while the Image Builder's own
           # default image has none. STOCK_PACKAGES are those top-level
@@ -862,12 +867,12 @@ jobs:
           stock_free=$((FIRMWARE_PARTITION - base_rounded - reserve))
           stock_need=$((installed + MIN_FREE))
           {
-            echo "### 16 MiB flash image: Cudy WR3000 v1 (mediatek/filogic, ${PACKAGE_ARCH}), OpenWrt ${RELEASE} (${FORMAT})"
+            echo "### 32 MiB flash image: Pakedge WR-1 (ipq40xx/generic, ${PACKAGE_ARCH}), OpenWrt ${RELEASE} (${FORMAT})"
             echo "Built with the official Image Builder (pinned by sha256); the build checks the image against the device's limit."
             echo ""
             echo "| | Bytes |"
             echo "| --- | --- |"
-            echo "| Flash of the device (SPI NOR) | 16777216 |"
+            echo "| Flash of the device (SPI NOR) | 33554432 |"
             echo "| Firmware partition | ${FIRMWARE_PARTITION} |"
             echo "| Image size limit (check-size) | ${IMAGE_LIMIT} |"
             echo "| Default image with LuCI (stock) | ${base_size} |"
@@ -897,7 +902,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
           echo "default ${base_size} bytes, with packages ${mesh_size} bytes, limit ${IMAGE_LIMIT}, overlay left ${overlay_free}"
           if [ "${mesh_size}" -gt "${IMAGE_LIMIT}" ]; then
-            echo "::error::the image with the packages is ${mesh_size} bytes, over the ${IMAGE_LIMIT}-byte limit of the 16 MiB device"
+            echo "::error::the image with the packages is ${mesh_size} bytes, over the ${IMAGE_LIMIT}-byte limit of the 32 MiB device"
             exit 1
           fi
           if [ "${overlay_free}" -lt "${MIN_FREE}" ]; then

@@ -89,7 +89,7 @@ if [ "${kind}" = linux ]; then
 fi
 
 # Size profile, for this build only (the workspace profile is untouched): the
-# program is installed on routers with 16 MiB of flash, where the unpacked size
+# program is installed on routers with 32 MiB of flash, where the unpacked size
 # counts (docs/deploy/openwrt.md). Symbols are stripped, link-time optimization
 # is across all crates and in one codegen unit; opt-level and the panic
 # strategy are unchanged, so behaviour is the same.
