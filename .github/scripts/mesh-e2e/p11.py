@@ -437,8 +437,25 @@ def p11_openwrt(lab):
     b.unreachable(host, 5)
 
     # Started again, the device comes back with the stored identity.
+    def enrolments():
+        return sum(1 for r in panel.requests()
+                   if r.get("path", "").split("?")[0] == "/api/v5/mesh/device/enroll")
+
+    enrolled_before = enrolments()
     router.sh("/etc/init.d/anixops-mesh start")
     wait_until(lambda: mesh_links(g), UP, "the mesh interface after a restart")
     b.reach(host, UP)
     if not router_tables(g):
         raise LabError("the router has no table after a restart")
+    # Same identity, not a new enrolment: same device id and static key, no
+    # further enrol request; the restarted program is again the service user
+    # with CAP_NET_ADMIN alone.
+    if enrolments() != enrolled_before:
+        raise LabError("the device enrolled again after a restart")
+    status = router.device_status() or {}
+    if (status.get("device") or {}).get("device_id") != 7:
+        raise LabError(f"device-status after a restart shows {status.get('device')}")
+    restarted_key = wait_until(static_key, 120, "the device's static key after a restart")
+    if restarted_key != key:
+        raise LabError(f"the static key changed across a restart: {key} -> {restarted_key}")
+    check_service_identity(router)
