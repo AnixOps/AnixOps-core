@@ -617,6 +617,47 @@ mod unsupported {
     }
 }
 
+/// Whether netsh output means the interface is not usable yet (and a retry may
+/// help), as opposed to a permanent failure such as a bad parameter or missing
+/// elevation. netsh prints English text only on English systems; on other
+/// locales a failure is conservatively treated as permanent.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn netsh_failure_is_transient(output: &str) -> bool {
+    let output = output.to_ascii_lowercase();
+    [
+        "interface is unknown",
+        "element not found",
+        "cannot find the file",
+        "no such interface",
+        "not ready",
+        "is not currently available",
+    ]
+    .iter()
+    .any(|marker| output.contains(marker))
+}
+
+/// A netsh failure message with the exit code and the trimmed, bounded output.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_netsh_failure(context: &str, code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    const LIMIT: usize = 400;
+    let detail = |text: &str| -> String {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if flat.chars().count() > LIMIT {
+            let mut cut: String = flat.chars().take(LIMIT).collect();
+            cut.push_str("...");
+            cut
+        } else {
+            flat
+        }
+    };
+    let code = code.map_or_else(|| "none".to_owned(), |code| code.to_string());
+    format!(
+        "{context}: netsh exit code {code}, stdout \"{}\", stderr \"{}\"",
+        detail(stdout),
+        detail(stderr)
+    )
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -658,6 +699,11 @@ mod native {
 
     const ERROR_NO_MORE_ITEMS: u32 = 259;
     const ERROR_NOT_FOUND: u32 = 1168;
+    /// `IpPrefixOriginManual` of `NL_PREFIX_ORIGIN`.
+    const IP_PREFIX_ORIGIN_MANUAL: i32 = 1;
+    /// How long a transient netsh failure is retried, and the pause between tries.
+    const NETSH_STATIC_BUDGET: Duration = Duration::from_secs(3);
+    const NETSH_STATIC_RETRY_DELAY: Duration = Duration::from_millis(100);
     const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
     const IPPROTO_IP: i32 = 0;
@@ -882,7 +928,7 @@ mod native {
             // 169.254.x.x address a few seconds later, which can win source-address
             // selection for the capture routes and make traffic leave from it.
             // Making the address static turns DHCP and autoconfiguration off.
-            make_ipv4_static(interface_index, settings.ipv4.0, settings.ipv4.1)?;
+            make_ipv4_static(&luid, interface_index, settings.ipv4.0, settings.ipv4.1)?;
             remove_link_local_addresses(&luid)?;
             wait_preferred(&luid, ipv4_sockaddr(settings.ipv4.0))?;
             if let Some((address, prefix)) = settings.ipv6 {
@@ -1421,28 +1467,75 @@ mod native {
 
     /// Sets the adapter's IPv4 address statically with netsh from System32, which
     /// also switches DHCP (and with it the 169.254.0.0/16 autoconfiguration) off.
-    /// The IP Helper API has no switch for DHCP.
-    fn make_ipv4_static(index: u32, address: Ipv4Addr, prefix: u8) -> io::Result<()> {
+    /// The IP Helper API has no switch for DHCP (`MIB_IPINTERFACE_ROW` has no DHCP
+    /// field), so netsh stays. Right after the adapter is created the TCP/IP stack
+    /// may not know the interface yet; only that kind of failure is retried, within
+    /// a bounded budget. On success the address is read back and must be manual.
+    fn make_ipv4_static(
+        luid: &NET_LUID_LH,
+        index: u32,
+        address: Ipv4Addr,
+        prefix: u8,
+    ) -> io::Result<()> {
         let mask = Ipv4Addr::from(u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0));
-        let status = netsh_command()?
-            .args([
-                "interface",
-                "ipv4",
-                "set",
-                "address",
-                &format!("name={index}"),
-                "source=static",
-                &format!("address={address}"),
-                &format!("mask={mask}"),
-                "store=active",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(
-                "the TUN adapter address could not be made static",
-            ));
+        let deadline = Instant::now() + NETSH_STATIC_BUDGET;
+        loop {
+            let output = netsh_command()?
+                .args([
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "address",
+                    &format!("name={index}"),
+                    "source=static",
+                    &format!("address={address}"),
+                    &format!("mask={mask}"),
+                    "store=active",
+                ])
+                .stdin(Stdio::null())
+                .output()?;
+            if output.status.success() {
+                break;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let transient =
+                netsh_failure_is_transient(&stdout) || netsh_failure_is_transient(&stderr);
+            if !transient || Instant::now() >= deadline {
+                return Err(io::Error::other(format_netsh_failure(
+                    "the TUN adapter address could not be made static",
+                    output.status.code(),
+                    &stdout,
+                    &stderr,
+                )));
+            }
+            thread::sleep(NETSH_STATIC_RETRY_DELAY);
+        }
+        verify_address_manual(luid, ipv4_sockaddr(address))
+    }
+
+    /// Checks that the adapter's address is configured manually (static) rather
+    /// than by DHCP or autoconfiguration.
+    ///
+    /// A manual origin does not by itself prove DHCP is off (an address added
+    /// with `CreateUnicastIpAddressEntry` is also manual). DHCP being disabled
+    /// still rests on netsh succeeding, followed by `remove_link_local` and
+    /// `wait_preferred`; this check only catches an address that netsh left
+    /// in a non-static state.
+    fn verify_address_manual(luid: &NET_LUID_LH, address: SOCKADDR_INET) -> io::Result<()> {
+        let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { zeroed() };
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+        row.InterfaceLuid = *luid;
+        row.Address = address;
+        win32(
+            unsafe { GetUnicastIpAddressEntry(&mut row) },
+            "the TUN adapter address could not be read back after making it static",
+        )?;
+        if row.PrefixOrigin != IP_PREFIX_ORIGIN_MANUAL {
+            return Err(io::Error::other(format!(
+                "the TUN adapter address is not static after netsh succeeded (prefix origin {})",
+                row.PrefixOrigin
+            )));
         }
         Ok(())
     }
@@ -1622,6 +1715,31 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unready_interface_is_a_transient_netsh_failure() {
+        assert!(netsh_failure_is_transient("The interface is unknown.\r\n"));
+        assert!(netsh_failure_is_transient("Element not found."));
+        assert!(!netsh_failure_is_transient("The parameter is incorrect."));
+        assert!(!netsh_failure_is_transient(
+            "The requested operation requires elevation (Run as administrator)."
+        ));
+        assert!(!netsh_failure_is_transient(""));
+    }
+
+    #[test]
+    fn netsh_failures_keep_exit_code_and_bounded_output() {
+        let message =
+            format_netsh_failure("failed", Some(1), "  The interface\r\n is unknown. ", "");
+        assert_eq!(
+            message,
+            "failed: netsh exit code 1, stdout \"The interface is unknown.\", stderr \"\""
+        );
+        let long = "x".repeat(1000);
+        let message = format_netsh_failure("failed", None, "", &long);
+        assert!(message.contains("exit code none"));
+        assert!(message.len() < 500);
+    }
 
     #[test]
     fn autoconfigured_addresses_are_recognised() {
