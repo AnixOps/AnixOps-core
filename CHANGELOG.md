@@ -6,15 +6,15 @@
 
 本节不直接编辑：未发布的条目以片段文件放在 [`changelog.d/`](changelog.d/README.md)，发布准备时编译进版本小节。
 
-## v0.5.0-rc.1 - 2026-12-08
+## v0.5.0 - 2026-12-08
 
-内核 0.5 的第一个候选版，从维护分支 `release/0.5` 发布。0.5 的发布验收范围：自定义路径（运行中替换路径与选路策略）、OpenWrt 软件包与 LuCI（最低支持闪存 32 MiB）、无 Agent 安装器（Linux、macOS、Windows）、受管 `anixcore` 节点从 `v0.4.0` 正式版升级再回退的门禁。OpenWrt 软件包与 LuCI、自定义路径、无 Agent 安装器的功能已随 `v0.4.0` 发布，0.5 完成其发布验收；本版包含 `v0.4.1` 的全部修复。本候选版相对 `v0.4.1` 的变化：
+内核 0.5 的正式版，从维护分支 `release/0.5` 发布；代码与 `v0.5.0-rc.1` 相同，只改了版本号与发布说明，本节即 `v0.5.0-rc.1` 的发布说明定稿。0.5 的发布验收范围：自定义路径（运行中替换路径与选路策略）、OpenWrt 软件包与 LuCI（最低支持闪存 32 MiB）、无 Agent 安装器（Linux、macOS、Windows）、受管 `anixcore` 节点从 `v0.4.0` 正式版升级再回退的门禁。OpenWrt 软件包与 LuCI、自定义路径、无 Agent 安装器的功能已随 `v0.4.0` 发布，0.5 完成其发布验收；本版包含 `v0.4.1` 的全部修复。本版相对 `v0.4.1` 的变化：
 
 - 嵌入式组网引擎在运行中替换自定义路径与选路策略，保存网络时路径与策略变化即时生效。
 - 发布的 `anixops-mesh` 变小，OpenWrt 最低支持闪存为 32 MiB。
 - 无 Agent 安装器重装与升级不再拆除运行中的节点，失败时回滚，暂存目录受保护。
 
-验收计划：以下都在同一个候选提交上成功后才打 tag。（1）`release/0.5` 上 CI 全绿，包括 Core 0.5 升级/回退门禁的四个步骤：`Build static anixops-mesh`、`Verify the published Core 0.4.0 mesh baseline`、`Verify Core 0.5 mesh upgrade and rollback`、`Upload Core 0.5 upgrade and rollback evidence`（`release.yml` 的 `--exact-mesh` 逐一要求），以及 Linux、macOS、Windows 三个 Rust 测试作业与 CI summary。（2）Mesh end-to-end 手动触发（`workflow_dispatch`，`repeat=10`，`only` 留空）全部场景各十轮成功，包含 P11。（3）Mesh interop 工作流成功。
+验收：正式版的 tag 要求在确切的提交上通过与候选版相同的门禁，且以该提交的运行为准，`v0.5.0-rc.1` 的运行记录不用于本版验收。（1）`release/0.5` 上 CI 全绿，包括 Core 0.5 升级/回退门禁的四个步骤：`Build static anixops-mesh`、`Verify the published Core 0.4.0 mesh baseline`、`Verify Core 0.5 mesh upgrade and rollback`、`Upload Core 0.5 upgrade and rollback evidence`（`release.yml` 的 `--exact-mesh` 逐一要求），以及 Linux、macOS、Windows 三个 Rust 测试作业与 CI summary。（2）Mesh end-to-end 手动触发（`workflow_dispatch`，`repeat=10`，`only` 留空）全部场景各十轮成功，包含 P11。（3）Mesh interop 工作流成功。
 
 ### Security
 
