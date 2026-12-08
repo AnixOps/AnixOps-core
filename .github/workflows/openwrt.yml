@@ -729,6 +729,15 @@ jobs:
           name: openwrt-packages
           path: dist/openwrt
 
+      # The Image Builder archive (several hundred MB) is cached by its pinned
+      # digest, so normally only the first run downloads it; the digest is
+      # checked again below on every run, cached or not.
+      - name: Image Builder cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/imagebuilder-dl
+          key: openwrt-imagebuilder-${{ matrix.sha256 }}
+
       - name: Image Builder
         shell: bash
         env:
@@ -738,7 +747,7 @@ jobs:
           set -euo pipefail
           name="openwrt-imagebuilder-${RELEASE}-ipq40xx-generic.Linux-x86_64.tar.zst"
           base="https://downloads.openwrt.org/releases/${RELEASE}/targets/${TARGET_PATH}"
-          work="${RUNNER_TEMP}/imagebuilder"
+          work="${RUNNER_TEMP}/imagebuilder-dl"
           mkdir -p "${work}"
           # A transfer that stalls is cut off (under 100 KB/s for 60 s, or
           # 10 minutes in all) and tried again, then on the OpenWrt project's
@@ -759,15 +768,23 @@ jobs:
             echo "::error::${file} could not be downloaded from any source"
             return 1
           }
-          fetch "${name}"
+          if [ -f "${work}/${name}" ] && echo "${SHA256}  ${work}/${name}" | sha256sum -c --status -; then
+            echo "Image Builder archive from the cache"
+          else
+            rm -f "${work}/${name}"
+            fetch "${name}"
+          fi
           fetch sha256sums
           # The pinned digest, and the release's own list says the same.
           echo "${SHA256}  ${work}/${name}" | sha256sum -c -
           grep -Fx "${SHA256} *${name}" "${work}/sha256sums"
           command -v zstd > /dev/null || sudo apt-get install -y --no-install-recommends zstd
-          tar --zstd -xf "${work}/${name}" -C "${work}"
-          mv "${work}/${name%.tar.zst}" "${work}/builder"
-          echo "BUILDER=${work}/builder" >> "${GITHUB_ENV}"
+          # Unpack outside the cached directory (only the archive is cached).
+          unpack="${RUNNER_TEMP}/imagebuilder"
+          mkdir -p "${unpack}"
+          tar --zstd -xf "${work}/${name}" -C "${unpack}"
+          mv "${unpack}/${name%.tar.zst}" "${unpack}/builder"
+          echo "BUILDER=${unpack}/builder" >> "${GITHUB_ENV}"
 
       - name: Build the default image and the image with the packages
         shell: bash
