@@ -4,8 +4,8 @@
 # package scripts, procd service definition, the procd wrapper's exit-code
 # handling, the firewall rules through fw4, the rpcd backend through a real
 # ubusd and rpcd, translations through the web interface's own catalog
-# loader, reinstall, upgrade and removal, and the real program's enrolment,
-# reports, status and subnet request against a test panel.
+# loader, reinstall, upgrade, rollback and removal, and the real program's
+# enrolment, reports, status and subnet request against a test panel.
 #
 #   container-test.sh PKG_DIR FORMAT ARCH
 #
@@ -60,6 +60,8 @@ case "${format}" in
 		# against the lists' checksums, wherever they were downloaded from.
 		pm_verifies() { grep -q '^option check_signature' /etc/opkg.conf; }
 		pm_reinstall() { opkg install --force-reinstall "${main_pkg}"; }
+		# Back to an older version: opkg refuses a downgrade without the flag.
+		pm_downgrade() { PATH="/tmp/feed-bin:${PATH}" opkg install --force-downgrade "$@"; }
 		pm_remove() { opkg remove "$@"; }
 		pm_installed() { opkg status "$1" | grep -q '^Status: .* installed'; }
 		pm_version() { opkg status "$1" | sed -n 's/^Version: //p'; }
@@ -70,11 +72,17 @@ case "${format}" in
 		next_pkgs="$(ls "${pkg_dir}"/upgrade/anixops-mesh_*_"${arch}".apk "${pkg_dir}"/upgrade/luci-app-anixops-mesh_*_all.apk)"
 		pm_update() { apk update; }
 		# Local packages are not signed by the OpenWrt build key.
+		# Test only: the locally built files are unsigned. Never advise this
+		# flag to users (docs/deploy/openwrt.md).
 		pm_install() { apk add --allow-untrusted "$@"; }
 		# The feeds' packages are verified against the release keys.
 		pm_install_feed() { apk add "$@"; }
 		pm_verifies() { [ -n "$(ls /etc/apk/keys 2> /dev/null)" ]; }
 		pm_reinstall() { apk fix --reinstall anixops-mesh; }
+		# Back to an older version: a package file named on the command line
+		# is installed as it is, newer or older than what is installed.
+		# Test only (local files built by this job), see above.
+		pm_downgrade() { apk add --allow-untrusted "$@"; }
 		pm_remove() { apk del "$@"; }
 		pm_installed() { apk info -e "$1" > /dev/null; }
 		pm_version() { apk list -I "$1" | sed -n "s/^$1-\([^ ]*\) .*/\1/p"; }
@@ -2148,6 +2156,9 @@ esac
 end
 
 step "Upgrade keeps the device"
+prev_version="$(pm_version anixops-mesh)"
+prev_luci_version="$(pm_version luci-app-anixops-mesh)"
+[ -n "${prev_version}" ] && [ "${prev_version}" != 99.0.0-r1 ] || fail "version before the upgrade (got ${prev_version})"
 mkdir -p /etc/anixops-mesh
 echo msd_test > /etc/anixops-mesh/token
 echo '{}' > /etc/anixops-mesh/device.json
@@ -2165,6 +2176,34 @@ pm_install ${next_pkgs} || fail "upgrade failed"
 [ "$(uci -q get anixops-mesh.main.control)" = https://kept.example.com ] || fail "configuration replaced on upgrade"
 [ "$(uci -q get firewall.anixmesh)" = zone ] || fail "firewall zone lost on upgrade"
 ls /etc/rc.d/S95anixops-mesh > /dev/null 2>&1 || fail "init script not enabled after upgrade"
+end
+
+# Rollback (docs/deploy/openwrt-acceptance.md): back from the newer version
+# to the one installed before, as an administrator does after a bad upgrade.
+# The configuration and the device's identity stay, the program runs, and the
+# service definition, the firewall zone and the service user are intact. The
+# same on the native and the emulated jobs: the identity checks use the
+# service user's owner as the earlier steps do.
+step "Rollback keeps the device"
+echo msd_rollback > /etc/anixops-mesh/token
+as_service /etc/anixops-mesh/token
+pm_downgrade "${main_pkg}" "${luci_pkg}" || fail "rollback failed"
+[ "$(pm_version anixops-mesh)" = "${prev_version}" ] || fail "version after the rollback (got $(pm_version anixops-mesh), want ${prev_version})"
+[ "$(pm_version luci-app-anixops-mesh)" = "${prev_luci_version}" ] || fail "web interface version after the rollback (got $(pm_version luci-app-anixops-mesh))"
+[ "$(cat /etc/anixops-mesh/token)" = msd_rollback ] || fail "device token lost on rollback"
+[ -f /etc/anixops-mesh/device.json ] || fail "device key lost on rollback"
+[ "$(grep -c '^anixops-mesh:' /etc/passwd)" = 1 ] || fail "service user must exist once after the rollback"
+[ "$(id -u anixops-mesh)" = "${svc_uid}" ] || fail "service user's uid changed on rollback"
+[ "$(owner /etc/anixops-mesh)" = "${svc_owner}" ] || fail "state directory must still belong to the service user after the rollback"
+[ "$(uci -q get anixops-mesh.main.control)" = https://kept.example.com ] || fail "configuration replaced on rollback"
+[ "$(uci -q get firewall.anixmesh)" = zone ] || fail "firewall zone lost on rollback"
+ls /etc/rc.d/S95anixops-mesh > /dev/null 2>&1 || fail "init script not enabled after rollback"
+/usr/bin/anixops-mesh capabilities | grep -q '"commands"' || fail "program does not run after the rollback"
+/usr/libexec/anixops-mesh/firewall sync || fail "firewall sync after the rollback"
+for file in /usr/bin/anixops-mesh /etc/init.d/anixops-mesh /usr/libexec/anixops-mesh/service \
+	/usr/libexec/anixops-mesh/firewall; do
+	[ -x "${file}" ] || fail "${file} missing or not executable after the rollback"
+done
 end
 
 step "Removal"

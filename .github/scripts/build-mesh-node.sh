@@ -88,6 +88,15 @@ if [ "${kind}" = linux ]; then
   export "CFLAGS_${target_env}=-ffreestanding"
 fi
 
+# Size profile, for this build only (the workspace profile is untouched): the
+# program is installed on routers with 32 MiB of flash, where the unpacked size
+# counts (docs/deploy/openwrt.md). Symbols are stripped, link-time optimization
+# is across all crates and in one codegen unit; opt-level and the panic
+# strategy are unchanged, so behaviour is the same.
+export CARGO_PROFILE_RELEASE_STRIP=symbols
+export CARGO_PROFILE_RELEASE_LTO=fat
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+
 rustup target add "${target}"
 cargo build --locked --release --package mesh-node --bin anixops-mesh --target "${target}"
 

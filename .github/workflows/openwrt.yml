@@ -237,9 +237,11 @@ jobs:
           # OpenWrt's writable overlay compresses with zlib or LZMA; gzip -9
           # approximates what the program takes on flash.
           compressed="$(gzip -9c "${binary}" | wc -c)"
-          # Routers with 16 MiB of flash keep about 8-10 MiB for packages;
-          # the program may take at most 5 MiB of it (about 4 MiB today).
-          # Raising the cap is a decision, not a fix for a failing build.
+          # The smallest supported flash is 32 MiB (owner decision of
+          # 2026-12-08, previously 16 MiB); the program may take at most 5 MiB
+          # of it compressed (about 4 MiB today), a cap kept from the 16 MiB
+          # target. Raising the cap is a decision, not a fix for a failing
+          # build. The flash32 job builds the real image of a 32 MiB router.
           limit=$((5 * 1024 * 1024))
           {
             echo "### anixops-mesh (${{ matrix.target }})"
@@ -251,7 +253,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
           echo "program ${size} bytes, compressed ${compressed} bytes, limit ${limit}"
           if [ "${compressed}" -gt "${limit}" ]; then
-            echo "::error::the program takes ${compressed} bytes compressed, over the ${limit}-byte limit for routers with 16 MiB of flash"
+            echo "::error::the program takes ${compressed} bytes compressed, over the ${limit}-byte limit for routers with 32 MiB of flash"
             exit 1
           fi
 
@@ -653,4 +655,297 @@ jobs:
           cat "${RUNNER_TEMP}/feed-server.out" 2> /dev/null || true
           if [ -s "${RUNNER_TEMP}/feed-server.pid" ]; then
             kill "$(cat "${RUNNER_TEMP}/feed-server.pid")" 2> /dev/null || true
+          fi
+
+  # R35: the packages must install on a router with 32 MiB of flash (the
+  # smallest supported size; owner decision of 2026-12-08, it was 16 MiB). A
+  # real device is built with the official OpenWrt Image Builder: the Pakedge
+  # WR-1 (ipq40xx/generic, package architecture arm_cortex-a7_neon-vfpv4, 32
+  # MiB SPI NOR flash), whose build refuses an image over the device's size
+  # limit.
+  # The default image and the image with our packages are built from the same
+  # release; the difference and the space left are reported and checked. The
+  # Image Builder is pinned by version and sha256 (also compared with the
+  # release's sha256sums), as the root file systems above are pinned by digest.
+  # This builds the firmware, it does not run on the device: the programs'
+  # installation is tested by the install job above.
+  flash32:
+    name: 32 MiB flash image (OpenWrt ${{ matrix.release }}, ${{ matrix.format }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix: >-
+        ${{ fromJSON(
+          (inputs.scope || 'primary') == 'full'
+          && '{"include": [
+            {"release": "24.10.8", "format": "ipk", "sha256": "f1b68eee9e8e2a3676d4390dd2da399a88cbfaf202208cd2f9802e602e7dc3f7", "stock": "luci luci-ssl luci-app-package-manager"},
+            {"release": "25.12.6", "format": "apk", "sha256": "9e377a6c51ad667b6aa277934714174467b44723b1456153317d7a4aef3f1fd2", "stock": "luci luci-ssl luci-app-package-manager luci-app-attendedsysupgrade"}
+          ]}'
+          || '{"include": [
+            {"release": "25.12.6", "format": "apk", "sha256": "9e377a6c51ad667b6aa277934714174467b44723b1456153317d7a4aef3f1fd2", "stock": "luci luci-ssl luci-app-package-manager luci-app-attendedsysupgrade"}
+          ]}'
+        ) }}
+    env:
+      PROFILE: pakedge_wr-1
+      TARGET_PATH: ipq40xx/generic
+      PACKAGE_ARCH: arm_cortex-a7_neon-vfpv4
+      # The device's own limits, one value for both. Verified against the
+      # OpenWrt sources at the tags v25.12.6 and v24.10.8 (identical in both):
+      # - target/linux/ipq40xx/files-6.12/arch/arm/boot/dts/qcom/qcom-ipq4018-wr-1.dts
+      #   (25.12.6; files-6.6 in 24.10.8), jedec,spi-nor, partition label
+      #   "firmware": reg = <0x0180000 0x1e80000> (offset, size), i.e. the
+      #   partition is 0x1e80000 = 31981568 bytes and ends at 0x2000000, the end
+      #   of the 32 MiB NOR flash (33554432 = 0x2000000).
+      # - target/linux/ipq40xx/image/generic.mk, device pakedge_wr-1:
+      #   IMAGE_SIZE := 31232k = 31981568 bytes = 0x1e80000, BLOCKSIZE := 64k,
+      #   and repeated in the 25.12 profiles.json (file_size_limits.image).
+      #   So the image limit equals the partition. The build refuses an image
+      #   over it.
+      IMAGE_LIMIT: "31981568"
+      FIRMWARE_PARTITION: "31981568"
+      # Erase block of the SPI NOR flash: the image, and the squashfs inside
+      # it, occupy whole blocks; what is left of the partition is the JFFS2
+      # overlay (rootfs_data).
+      ERASE_BLOCK: "65536"
+      # JFFS2 keeps a few erase blocks free for garbage collection, which
+      # users cannot write to: roughly 3 to 5 blocks (the Linux JFFS2
+      # implementation's write reserve, a rule of thumb, not measured here);
+      # the upper value is used.
+      JFFS2_RESERVE_BLOCKS: "5"
+      # Room that must stay for state and configuration after the packages are
+      # in place (token, device.json, config.json, UCI, user configuration,
+      # sysupgrade backup, other small packages). 512 KiB is this project's
+      # own budget, it has no external source.
+      MIN_FREE: "524288"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openwrt-packages
+          path: dist/openwrt
+
+      # The Image Builder archive (several hundred MB) is cached by its pinned
+      # digest, so normally only the first run downloads it; the digest is
+      # checked again below on every run, cached or not.
+      - name: Image Builder cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/imagebuilder-dl
+          key: openwrt-imagebuilder-${{ matrix.sha256 }}
+
+      - name: Image Builder
+        shell: bash
+        env:
+          RELEASE: ${{ matrix.release }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          name="openwrt-imagebuilder-${RELEASE}-ipq40xx-generic.Linux-x86_64.tar.zst"
+          base="https://downloads.openwrt.org/releases/${RELEASE}/targets/${TARGET_PATH}"
+          work="${RUNNER_TEMP}/imagebuilder-dl"
+          mkdir -p "${work}"
+          # A transfer that stalls is cut off (under 100 KB/s for 60 s, or
+          # 10 minutes in all) and tried again, then on the OpenWrt project's
+          # mirrors: without limits one stalled download held the job until
+          # its timeout. Whatever the source, the digest below decides.
+          fetch() {
+            local file="$1" url
+            for url in "${base}" \
+              "https://mirror-03.infra.openwrt.org/releases/${RELEASE}/targets/${TARGET_PATH}" \
+              "https://ftp.snt.utwente.nl/pub/software/openwrt/releases/${RELEASE}/targets/${TARGET_PATH}"; do
+              if curl -fsSL --proto =https --retry 3 --retry-all-errors \
+                --connect-timeout 30 --speed-limit 102400 --speed-time 60 --max-time 600 \
+                -o "${work}/${file}" "${url}/${file}"; then
+                return 0
+              fi
+              echo "::warning::${url}/${file} failed, trying the next source"
+            done
+            echo "::error::${file} could not be downloaded from any source"
+            return 1
+          }
+          if [ -f "${work}/${name}" ] && echo "${SHA256}  ${work}/${name}" | sha256sum -c --status -; then
+            echo "Image Builder archive from the cache"
+          else
+            rm -f "${work}/${name}"
+            fetch "${name}"
+          fi
+          fetch sha256sums
+          # The pinned digest, and the release's own list says the same.
+          echo "${SHA256}  ${work}/${name}" | sha256sum -c -
+          grep -Fx "${SHA256} *${name}" "${work}/sha256sums"
+          command -v zstd > /dev/null || sudo apt-get install -y --no-install-recommends zstd
+          # Unpack outside the cached directory (only the archive is cached).
+          unpack="${RUNNER_TEMP}/imagebuilder"
+          mkdir -p "${unpack}"
+          tar --zstd -xf "${work}/${name}" -C "${unpack}"
+          mv "${unpack}/${name%.tar.zst}" "${unpack}/builder"
+          echo "BUILDER=${unpack}/builder" >> "${GITHUB_ENV}"
+
+      - name: Build the default image and the image with the packages
+        shell: bash
+        env:
+          FORMAT: ${{ matrix.format }}
+          RELEASE: ${{ matrix.release }}
+          STOCK_PACKAGES: ${{ matrix.stock }}
+        run: |
+          set -euo pipefail
+          # Our packages of the device's architecture go in the builder's
+          # local package directory; the dependencies (kmod-tun, luci-base,
+          # ucode modules, ...) come from the release's package feeds, which
+          # the builder verifies.
+          # apk resolves a package of the local index by the default file
+          # name <name>-<version>.apk next to packages.adb (the release file
+          # names <name>_<version>_<arch>.apk are not found: "package
+          # mentioned in index not found"); opkg reads Filename from its index.
+          for file in dist/openwrt/anixops-mesh_*_"${PACKAGE_ARCH}.${FORMAT}" \
+            dist/openwrt/luci-app-anixops-mesh_*_all."${FORMAT}"; do
+            base="$(basename "${file}" ".${FORMAT}")"
+            if [ "${FORMAT}" = apk ]; then
+              # The architecture itself has underscores: strip it whole.
+              case "${base}" in
+                *_"${PACKAGE_ARCH}") rest="${base%_"${PACKAGE_ARCH}"}" ;;
+                *_all) rest="${base%_all}" ;;
+                *) echo "::error::unexpected package file ${file}"; exit 1 ;;
+              esac
+              name="${rest%%_*}"
+              version="${rest#*_}"
+              cp "${file}" "${BUILDER}/packages/${name}-${version}.apk"
+            else
+              cp "${file}" "${BUILDER}/packages/"
+            fi
+          done
+          ls -l "${BUILDER}/packages"
+          out="${RUNNER_TEMP}/images"
+          # The stock firmware the user runs: the default image of the device
+          # plus LuCI. The release firmware that downloads.openwrt.org serves
+          # for this device includes LuCI (its manifest, e.g.
+          # releases/25.12.6/targets/ipq40xx/generic/openwrt-25.12.6-ipq40xx-generic.manifest,
+          # lists luci, luci-ssl, luci-app-package-manager and, from 25.12,
+          # luci-app-attendedsysupgrade), while the Image Builder's own
+          # default image has none. STOCK_PACKAGES are those top-level
+          # packages, so what our packages add is counted against what is on
+          # a real stock firmware.
+          make -C "${BUILDER}" image PROFILE="${PROFILE}" \
+            PACKAGES="${STOCK_PACKAGES}" BIN_DIR="${out}/default"
+          # Unpacked size of the files in the root file system the builder
+          # assembled (no compression), for the install-on-stock check.
+          root_size() {
+            local roots
+            roots=("${BUILDER}"/build_dir/target-*/root-*)
+            [ "${#roots[@]}" = 1 ] && [ -d "${roots[0]}" ] || { echo "::error::no unique root directory in the builder"; exit 1; }
+            find "${roots[0]}" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }'
+          }
+          root_size > "${out}/default.rootsize"
+          # The same image with the program and its web interface added; the build
+          # fails when the image does not fit the device (check-size).
+          make -C "${BUILDER}" image PROFILE="${PROFILE}" \
+            PACKAGES="${STOCK_PACKAGES} anixops-mesh luci-app-anixops-mesh" BIN_DIR="${out}/mesh"
+          root_size > "${out}/mesh.rootsize"
+          echo "IMAGES=${out}" >> "${GITHUB_ENV}"
+
+      - name: Image size against the device's flash
+        shell: bash
+        env:
+          RELEASE: ${{ matrix.release }}
+          FORMAT: ${{ matrix.format }}
+          STOCK_PACKAGES: ${{ matrix.stock }}
+        run: |
+          set -euo pipefail
+          image_of() {
+            local files
+            files=("$1"/*-"${PROFILE}"-squashfs-sysupgrade.bin)
+            [ "${#files[@]}" = 1 ] && [ -f "${files[0]}" ] || { echo "::error::no sysupgrade image in $1"; exit 1; }
+            echo "${files[0]}"
+          }
+          base_image="$(image_of "${IMAGES}/default")"
+          mesh_image="$(image_of "${IMAGES}/mesh")"
+          base_size="$(stat -c %s "${base_image}")"
+          mesh_size="$(stat -c %s "${mesh_image}")"
+          # Both packages are in the image, and the manifest shows what else
+          # the packages pulled in.
+          manifest="$(ls "${IMAGES}"/mesh/*-"${PROFILE}".manifest)"
+          grep -E '^anixops-mesh ' "${manifest}"
+          grep -E '^luci-app-anixops-mesh ' "${manifest}"
+          # Package names of the two manifests (the first field of a line).
+          added="$(comm -13 <(awk '{ print $1 }' "$(ls "${IMAGES}"/default/*-"${PROFILE}".manifest)" | sort -u) \
+            <(awk '{ print $1 }' "${manifest}" | sort -u) | tr '\n' ' ')"
+          # A profiles.json that states the limit must agree with the pin.
+          limit_json="$(jq -r --arg p "${PROFILE}" '.profiles[$p].file_size_limits.image // empty' "${IMAGES}/mesh/profiles.json")"
+          if [ -n "${limit_json}" ] && [ "${limit_json}" != "${IMAGE_LIMIT}" ]; then
+            echo "::error::the profile states ${limit_json} bytes, the pinned limit is ${IMAGE_LIMIT}"
+            exit 1
+          fi
+          delta=$((mesh_size - base_size))
+          under_limit=$((IMAGE_LIMIT - mesh_size))
+          # Whole erase blocks: round the images up.
+          round_up() { echo $(( ($1 + ERASE_BLOCK - 1) / ERASE_BLOCK * ERASE_BLOCK )); }
+          reserve=$((JFFS2_RESERVE_BLOCKS * ERASE_BLOCK))
+          base_rounded="$(round_up "${base_size}")"
+          mesh_rounded="$(round_up "${mesh_size}")"
+          # (a) Packages preinstalled in the firmware (squashfs, xz): what the
+          # image leaves of the partition, less the JFFS2 reserve.
+          overlay_free=$((FIRMWARE_PARTITION - mesh_rounded - reserve))
+          # (b) Packages installed with opkg/apk on the default firmware: the
+          # files go to the JFFS2 overlay. Needed: the unpacked size of what
+          # the two packages and their new dependencies add to the root file
+          # system, counted without compression (JFFS2 compresses little and
+          # the real ratio is not measured here, so none is assumed), plus the
+          # state budget.
+          base_root="$(cat "${IMAGES}/default.rootsize")"
+          mesh_root="$(cat "${IMAGES}/mesh.rootsize")"
+          installed=$((mesh_root - base_root))
+          [ "${installed}" -gt 0 ] || { echo "::error::the root file system did not grow (${base_root} -> ${mesh_root})"; exit 1; }
+          stock_free=$((FIRMWARE_PARTITION - base_rounded - reserve))
+          stock_need=$((installed + MIN_FREE))
+          {
+            echo "### 32 MiB flash image: Pakedge WR-1 (ipq40xx/generic, ${PACKAGE_ARCH}), OpenWrt ${RELEASE} (${FORMAT})"
+            echo "Built with the official Image Builder (pinned by sha256); the build checks the image against the device's limit."
+            echo ""
+            echo "| | Bytes |"
+            echo "| --- | --- |"
+            echo "| Flash of the device (SPI NOR) | 33554432 |"
+            echo "| Firmware partition | ${FIRMWARE_PARTITION} |"
+            echo "| Image size limit (check-size) | ${IMAGE_LIMIT} |"
+            echo "| Default image with LuCI (stock) | ${base_size} |"
+            echo "| Image with anixops-mesh and luci-app-anixops-mesh | ${mesh_size} |"
+            echo "| Added by our packages and their dependencies | ${delta} |"
+            echo "| Left under the image limit | ${under_limit} |"
+            echo "| JFFS2 garbage-collection reserve (${JFFS2_RESERVE_BLOCKS} x ${ERASE_BLOCK}) | ${reserve} |"
+            echo ""
+            echo "**Case A, preinstalled in the firmware** (squashfs, xz): partition - image rounded up to erase blocks (${mesh_rounded}) - reserve."
+            echo ""
+            echo "| | Bytes |"
+            echo "| --- | --- |"
+            echo "| Writable overlay left | ${overlay_free} |"
+            echo "| Required (state and configuration budget, our own 512 KiB) | ${MIN_FREE} |"
+            echo ""
+            echo "**Case B, installed with opkg/apk on the default firmware** (JFFS2 overlay, files stored uncompressed in this estimate): partition - default image rounded up (${base_rounded}) - reserve."
+            echo ""
+            echo "| | Bytes |"
+            echo "| --- | --- |"
+            echo "| Overlay free on the default firmware | ${stock_free} |"
+            echo "| Unpacked size added by the two packages and new dependencies (${base_root} -> ${mesh_root}) | ${installed} |"
+            echo "| Required: added size + state budget | ${stock_need} |"
+            echo ""
+            echo "The stand-in for the stock firmware is the default OpenWrt image of the same device and release plus LuCI (${STOCK_PACKAGES}), as the official release firmware ships it, not the vendor firmware; no real flash or JFFS2 compression was measured."
+            echo ""
+            echo "Packages in the image that the default image does not have: ${added}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "default ${base_size} bytes, with packages ${mesh_size} bytes, limit ${IMAGE_LIMIT}, overlay left ${overlay_free}"
+          if [ "${mesh_size}" -gt "${IMAGE_LIMIT}" ]; then
+            echo "::error::the image with the packages is ${mesh_size} bytes, over the ${IMAGE_LIMIT}-byte limit of the 32 MiB device"
+            exit 1
+          fi
+          if [ "${overlay_free}" -lt "${MIN_FREE}" ]; then
+            echo "::error::preinstalled: only ${overlay_free} writable overlay bytes are left (partition - image - JFFS2 reserve), ${MIN_FREE} are required"
+            exit 1
+          fi
+          if [ "${stock_free}" -lt "${stock_need}" ]; then
+            echo "::error::installed on the default firmware: ${stock_free} overlay bytes are free, ${stock_need} are needed (${installed} added + ${MIN_FREE} state)"
+            exit 1
           fi
