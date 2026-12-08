@@ -437,6 +437,7 @@ fn member_value(
         "address": address.map(|address| address.to_string()),
         "connection": if member.via.is_empty() { "direct" } else { "relay" },
         "hops": member.via.len(),
+        "transport": member.transport,
         "latencyMs": member.latency_ms,
         "path": path,
         "pathState": member.path_state,
@@ -727,6 +728,7 @@ mod tests {
             hops: via.len() as u32 + 1,
             fewest_hops: via.len() as u32 + 1,
             latency_ms: via.is_empty().then_some(12),
+            transport: via.is_empty().then_some("tcp"),
             via,
             path_state: "auto",
             unreachable: None,
@@ -1255,6 +1257,12 @@ mod tests {
             value["self"]["staticKey"],
             "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
         );
+        // A direct member shows its link transport and round-trip time; a
+        // relayed one has no transport (this fixture gives it no latency).
+        assert_eq!(value["members"][0]["transport"], "tcp");
+        assert_eq!(value["members"][0]["latencyMs"], 12);
+        assert_eq!(value["members"][1]["transport"], Value::Null);
+        assert_eq!(value["members"][1]["latencyMs"], Value::Null);
         let far = &value["members"][1];
         assert!(far.get("domain").is_none());
         assert!(far.get("duplicateOf").is_none());
