@@ -115,7 +115,7 @@ process
   out(c, (recR2, recA2, recD2, recE2, recX2));
   out(c, (trA, trD, trE, trX));
   (
-    !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, ph1, ep0, nodeA, nodeB, true, true, true, false, true)
+    !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, ph1, ep0, nodeA, nodeB, true, true, true, false, true, false)
   | !InitM1(nid1, su1, pro(nid1, su1), sA, certA1, nodeA, nodeR, pubof(sR))
   | !InitM1(nid1, su1, pro(nid1, su1), sA, certA2, nodeA, nodeR, pubof(sR))
   | !InitM1(nid1, su1, pro(nid1, su1), sB, certB1, nodeB, nodeR, pubof(sR))

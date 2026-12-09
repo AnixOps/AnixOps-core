@@ -209,7 +209,7 @@ let RFin2(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: b
          ei: point, kpk: kempk, si: point,
          spubIb: bitstring, h6: bitstring, ck2: bitstring, ts: bitstring, sidx: bitstring,
          cnode: bitstring, certhv: bitstring, cau: bitstring, cwin: bitstring, csp: bitstring,
-         ep: bitstring, hn1: bitstring, hn2: bitstring) =
+         ep: bitstring, hn1: bitstring, hn2: bitstring, tail: bool) =
   let myb = pb(pubof(sR)) in
   new st: stamp;
   (* §3.7：同一发起方的同一时间戳在同一实例纪元内至多被接受一次；该规则作为 restriction 由各模型声明 *)
@@ -218,6 +218,9 @@ let RFin2(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: b
   event RAcceptC(tg, cnode, certhv, cau, cwin, csp);
   event RSess(sidx, st);
   event RIdent(st, spubIb, csp);
+  (* tail 为假时到此为止：只问「响应方接受了什么」的场景（cert-graph、cert-revoke 系列）不需要后面的消息 2 与密钥确认，见 README §3 第 14 条 *)
+  if tail then
+  (
   new er: scalar;
   new kr: kemrand;
   new sidxr: bitstring;
@@ -243,7 +246,8 @@ let RFin2(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: b
   let x = adec(tki, n0, nilb, cf) in
   if x = confirm then
   event RConfirmed(cnode, nodeRr, nid, sidx, sidxr, tki, tkr);
-  if (cnode = hn1) || (cnode = hn2) then out(c, aenc(tkr, n0, nilb, sec_r)).
+  if (cnode = hn1) || (cnode = hn2) then out(c, aenc(tkr, n0, nilb, sec_r))
+  ).
 
 (* ---------- 吊销状态检查（§3.8 第 4 点与第 5 点 b.3）----------
    rvchk 为真时，响应方须出示面板对本图版本签的两条正向记录：节点的 rvk(ver, node, mingen)，满足 cgen ≥ mingen；
@@ -255,7 +259,7 @@ let RFin(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: bi
          spubIb: bitstring, h6: bitstring, ck2: bitstring, ts: bitstring, sidx: bitstring,
          cnode: bitstring, certhv: bitstring, cau: bitstring, cwin: bitstring, csp: bitstring,
          ep: bitstring, hn1: bitstring, hn2: bitstring,
-         cgen: bitstring, rvchk: bool, vkca: spkey, curver: bitstring) =
+         cgen: bitstring, rvchk: bool, vkca: spkey, curver: bitstring, tail: bool) =
   if rvchk then
   (
     in(c, srv: bitstring);
@@ -265,17 +269,17 @@ let RFin(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: bi
     in(c, skv: bitstring);
     let krv(kv, kh, kst) = checksig(skv, vkca) in
     if (kv = curver) && (kh = keyhash(csp)) && (kst = kok) then
-    RFin2(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhv, cau, cwin, csp, ep, hn1, hn2)
+    RFin2(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhv, cau, cwin, csp, ep, hn1, hn2, tail)
   )
   else
-    RFin2(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhv, cau, cwin, csp, ep, hn1, hn2).
+    RFin2(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhv, cau, cwin, csp, ep, hn1, hn2, tail).
 
 (* ---------- 响应方（§3.6 第 7 步、§3.8）----------
    tg：事件里的相位标记；ep：实例纪元；其余同发起方。 *)
 
 let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curver: bitstring, now: bitstring,
               sR: scalar, certRr: bitstring, nodeRr: bitstring, tg: bitstring, ep: bitstring,
-              hn1: bitstring, hn2: bitstring, idchk: bool, recchk: bool, nidchk: bool, rvchk: bool, trans: bool) =
+              hn1: bitstring, hn2: bitstring, idchk: bool, recchk: bool, nidchk: bool, rvchk: bool, trans: bool, tail: bool) =
   in(c, m1(sidxh, epb, c1, c2, c3));
   let pb(ei) = epb in
   let h0 = hash(pname) in
@@ -305,7 +309,7 @@ let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
   if (not(idchk)) || (csp = spubIb) then
   (* (a) 当前证书与 (b) 过渡项两条路径互斥：同一份成员记录下先判 (a)，不成立才看 (b) *)
   if not(recchk) then
-    RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver)
+    RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver, tail)
   else
   (
     in(c, srec: bitstring);
@@ -313,7 +317,7 @@ let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
     if (rv = curver) && (rnode = cnode) then
     (
       if (rspubr, rch, rco, rau) = (spubIb, certhash(certI), corehash(cnid, cnode, csp, csg, cau), authhash(cnid, cnode, cau)) then
-        RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver)
+        RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver, tail)
       else
       (
         if trans then
@@ -323,9 +327,9 @@ let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
         if (tv = curver) && (tnode = cnode) && (tprev = certhash(certI)) && (rau = authhash(cnid, cnode, cau)) then
         (
           ( if (tkind = krenew) && (rco = corehash(cnid, cnode, csp, csg, cau)) then
-            RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver) )
+            RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver, tail) )
         | ( if (tkind = krot) && (csp = tpsp) && (csg = tpsg) && (rco <> corehash(cnid, cnode, csp, csg, cau)) then
-            RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver) )
+            RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver, tail) )
         )
         )
       )
