@@ -198,6 +198,73 @@ pub(crate) fn host_sources(
     found
 }
 
+/// A route the host meant to install that overlaps something of another
+/// interface of this machine: it is not installed, so that the host never
+/// takes traffic from another program's network (spec §15.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteConflict {
+    /// The route the host meant to install, as it was given.
+    pub route: String,
+    /// `route` (a route another interface carries) or `interface_address`
+    /// (the network of another interface's address).
+    pub kind: &'static str,
+    /// The other interface's name.
+    pub interface: String,
+    /// The network or destination the route overlaps.
+    pub prefix: String,
+}
+
+/// The routes of `routes` (CIDR text) that overlap one of `sources`, each
+/// with the most specific source (routes before addresses). A text that is
+/// no network is left alone: it is not ours to judge. Sorted by route.
+#[cfg(any(windows, test))]
+pub(crate) fn conflicts_with(routes: &[String], sources: &[HostSource]) -> Vec<RouteConflict> {
+    let mut found: Vec<RouteConflict> = routes
+        .iter()
+        .filter_map(|route| {
+            let net = IpNet::parse(route.trim())?;
+            let source = sources
+                .iter()
+                .filter(|source| source.prefix.overlaps(&net))
+                .min_by(|a, b| {
+                    (a.kind as u8, std::cmp::Reverse(a.prefix.prefix()), &a.interface).cmp(&(
+                        b.kind as u8,
+                        std::cmp::Reverse(b.prefix.prefix()),
+                        &b.interface,
+                    ))
+                })?;
+            Some(RouteConflict {
+                route: route.clone(),
+                kind: match source.kind {
+                    SourceKind::Route => "route",
+                    SourceKind::InterfaceAddress => "interface_address",
+                },
+                interface: source.interface.clone(),
+                prefix: source.prefix.to_string(),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.route.cmp(&b.route));
+    found
+}
+
+/// Which of `routes` (CIDR text) overlap a route or an address network of
+/// another interface of this machine, read now (Windows). `None` when the
+/// tables cannot be read, and on other platforms: the caller then installs
+/// what it has, as the engine's own read would have kept the overlapping
+/// subnets out of its list. A blocking call; the registered own adapters
+/// ([`claim_own_interface`]) never count.
+#[cfg(windows)]
+pub fn route_conflicts(routes: &[String]) -> Option<Vec<RouteConflict>> {
+    Some(conflicts_with(routes, &read_host_sources(&[])?))
+}
+
+/// Other platforms read no other interface: nothing is known.
+#[cfg(not(windows))]
+pub fn route_conflicts(_routes: &[String]) -> Option<Vec<RouteConflict>> {
+    None
+}
+
 /// The routes and addresses of this machine's other interfaces, `None` when
 /// the tables cannot be read. A blocking call.
 #[cfg(windows)]
@@ -473,6 +540,38 @@ mod tests {
         assert!(found.is_empty());
         let found = host_sources(&[route("100.64.0.0/10", 77, true)], &HashMap::new(), &[], &[], &[]);
         assert_eq!(found[0].interface, "77");
+    }
+
+    #[test]
+    fn a_route_that_overlaps_another_adapters_network_is_a_conflict() {
+        let sources = [
+            HostSource {
+                kind: SourceKind::Route,
+                interface: "Tailscale".into(),
+                prefix: net("100.64.0.0/10"),
+            },
+            HostSource {
+                kind: SourceKind::InterfaceAddress,
+                interface: "WLAN".into(),
+                prefix: net("100.65.0.0/16"),
+            },
+        ];
+        let routes: Vec<String> = ["10.100.0.0/24", "100.70.1.0/24", "100.65.9.0/24", "junk"]
+            .map(String::from)
+            .to_vec();
+        let found = conflicts_with(&routes, &sources);
+        // The routes come before the addresses, whichever is the narrower.
+        assert_eq!(
+            found
+                .iter()
+                .map(|c| (c.route.as_str(), c.kind, c.interface.as_str(), c.prefix.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("100.65.9.0/24", "route", "Tailscale", "100.64.0.0/10"),
+                ("100.70.1.0/24", "route", "Tailscale", "100.64.0.0/10"),
+            ]
+        );
+        assert!(conflicts_with(&routes, &[]).is_empty());
     }
 
     #[test]
