@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mesh_bridge::apply::ALERT_APPLY_FAILED;
 use mesh_bridge::{ApplyError as BridgeApplyError, Bridge, HostDir, SystemHost};
 use outbound_mesh::address_allocations::FEATURE as ADDRESS_ALLOCATIONS_FEATURE;
 use outbound_mesh::bridge::ExternalBridge;

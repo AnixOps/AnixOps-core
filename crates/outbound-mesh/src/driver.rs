@@ -22,8 +22,7 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{interval, sleep, MissedTickBehavior};
 
 use self::dialing::{
-    dial, note_refusal, punch_dial, serve_endpoint, stun_probe, AbortAll, DirectDriver,
-    EndpointHandle, EndpointKind,
+    dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
 use crate::config::{
     CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role, RoutePolicy, SecurityMode,

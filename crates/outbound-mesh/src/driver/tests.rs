@@ -1,6 +1,7 @@
 use super::dialing::endpoint_dial;
 use super::dialing::redial_wait;
 use super::dialing::serve_udp;
+use super::dialing::stun_probe;
 use super::dialing::Cancel;
 use super::dialing::DialDelay;
 use super::dialing::UdpCmd;
