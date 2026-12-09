@@ -261,6 +261,27 @@ pub trait TcpOutbound: Send + Sync {
         Box::pin(async { Err(udp_unsupported()) })
     }
 
+    /// Sends one ICMP echo request to `dst` through this outbound and waits
+    /// up to `timeout` for the reply, returning the round trip. Only
+    /// outbounds that carry whole IP packets (the mesh network) implement
+    /// it; the default fails with [`io::ErrorKind::Unsupported`].
+    fn ping<'a>(
+        &'a self,
+        dst: std::net::IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &'a [u8],
+        timeout: Duration,
+    ) -> BoxFuture<'a, io::Result<Duration>> {
+        let _ = (dst, ident, seq, payload, timeout);
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this outbound cannot carry ICMP echo",
+            ))
+        })
+    }
+
     /// Checks that `target` answers through this outbound within `timeout`
     /// and returns the round trip, for active health checks. The default
     /// times [`TcpOutbound::connect`], which is the whole path for an

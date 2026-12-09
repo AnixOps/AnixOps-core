@@ -66,6 +66,7 @@ pub mod first_payload;
 pub mod host_resolver;
 #[cfg(any(feature = "local-proxy", feature = "dns-tls"))]
 pub mod http1;
+pub(crate) mod echo;
 pub(crate) mod icmp;
 pub mod interface;
 pub mod lan_guard;

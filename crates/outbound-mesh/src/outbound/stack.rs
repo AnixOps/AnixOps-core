@@ -29,7 +29,9 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp, AnySocket};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
+
+use super::ping::{self, ReplyKey};
 
 use crate::dns::DnsSettings;
 use crate::driver::{self, Channels, Listeners, Snapshot};
@@ -66,6 +68,9 @@ pub(crate) const MAX_SOCKETS: usize = 128;
 #[cfg(not(target_os = "ios"))]
 pub(crate) const MAX_SOCKETS: usize = 1024;
 const FIRST_LOCAL_PORT: u16 = 49152;
+
+/// Echo requests of one network waiting for their reply at once.
+const MAX_PINGS: usize = 64;
 
 /// Packet queues between the stack and the driver.
 struct QueueDevice {
@@ -288,6 +293,8 @@ struct Core {
     /// (`mesh_set_policy`), changed without a restart.
     route_policy: watch::Sender<RoutePolicy>,
     next_port: u16,
+    /// Echo requests sent and not yet answered; the reply wakes the waiter.
+    pings: std::collections::HashMap<ReplyKey, oneshot::Sender<()>>,
     /// Stopped for good: newer settings replaced the network.
     retired: bool,
 }
@@ -354,6 +361,7 @@ impl Instance {
                 paths,
                 route_policy,
                 next_port,
+                pings: std::collections::HashMap::new(),
                 retired: false,
             }),
             wake: Arc::new(Notify::new()),
@@ -573,6 +581,83 @@ impl Instance {
                 .any(|subnet| subnet.contains(address))
     }
 
+    /// Sends one ICMP echo request to `dst` from this node's virtual
+    /// address of the same family and waits up to `timeout` for the reply,
+    /// returning the round trip. `dst` being this node's own address
+    /// answers at once. Requests outside the network's routes are refused;
+    /// `payload` must fit the MTU. At most [`MAX_PINGS`] wait at a time,
+    /// and a request already waiting under the same `(dst, ident, seq)`
+    /// is refused.
+    pub async fn ping(
+        self: &Arc<Self>,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Duration> {
+        if self.settings.local_addresses().contains(&dst) {
+            return Ok(Duration::ZERO);
+        }
+        if !self.reaches(dst) {
+            return Err(unreachable_address());
+        }
+        let room = usize::from(self.settings.mtu)
+            .saturating_sub(ping::header_len(dst) + ping::ECHO_HEADER);
+        if payload.len() > room {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "echo payload does not fit the mesh MTU",
+            ));
+        }
+        let src = self
+            .settings
+            .local_addresses()
+            .into_iter()
+            .find(|address| address.is_ipv4() == dst.is_ipv4())
+            .ok_or_else(unreachable_address)?;
+        let packet =
+            ping::echo_request(src, dst, ident, seq, payload).ok_or_else(unreachable_address)?;
+        self.ensure_running()?;
+        let key = ReplyKey {
+            from: dst,
+            ident,
+            seq,
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let mut core = self.lock();
+            if !core.running {
+                let failure = core.failure.unwrap_or(Failure::Stopped);
+                return Err(failure.error());
+            }
+            if core.pings.len() >= MAX_PINGS || core.pings.contains_key(&key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "mesh has too many echo requests waiting",
+                ));
+            }
+            let Some(to_driver) = &core.to_driver else {
+                return Err(closed());
+            };
+            to_driver
+                .try_send(packet)
+                .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "mesh link is congested"))?;
+            core.pings.insert(key, reply_tx);
+        }
+        let began = Instant::now();
+        let outcome = tokio::time::timeout(timeout, reply_rx).await;
+        self.lock().pings.remove(&key);
+        match outcome {
+            Ok(Ok(())) => Ok(began.elapsed()),
+            Ok(Err(_)) => Err(closed()),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "mesh echo request timed out",
+            )),
+        }
+    }
+
     /// Runs `f` on a socket of the stack.
     pub(crate) fn with_socket<T, R>(&self, handle: SocketHandle, f: impl FnOnce(&mut T) -> R) -> R
     where
@@ -597,6 +682,7 @@ impl Instance {
         core.shutdown = None;
         core.to_driver = None;
         core.stack.abort_all();
+        core.pings.clear();
         drop(core);
         self.changes.send_replace(());
     }
@@ -704,6 +790,15 @@ impl Instance {
     fn deliver(&self, packets: impl IntoIterator<Item = Vec<u8>>) {
         let mut core = self.lock();
         for packet in packets {
+            // Echo replies belong to a waiting `ping`, not to the stack.
+            if !core.pings.is_empty() {
+                if let Some(key) = ping::parse_reply(&packet) {
+                    if let Some(waiter) = core.pings.remove(&key) {
+                        let _ = waiter.send(());
+                        continue;
+                    }
+                }
+            }
             if core.stack.device.rx.len() < STACK_QUEUE {
                 core.stack.device.rx.push_back(packet);
             }
@@ -722,6 +817,7 @@ impl Instance {
         core.shutdown = None;
         core.to_driver = None;
         core.stack.abort_all();
+        core.pings.clear();
         drop(core);
         self.changes.send_replace(());
     }

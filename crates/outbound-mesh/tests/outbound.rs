@@ -192,6 +192,62 @@ async fn a_connection_and_a_flow_reach_the_other_node() {
 }
 
 #[tokio::test]
+async fn an_echo_request_reaches_the_other_node_and_comes_back() {
+    use std::net::IpAddr;
+
+    let (server, client) = two_nodes();
+    server.instance().start();
+    let far: IpAddr = "10.144.0.1".parse().unwrap();
+
+    // The link comes up in the background; requests sent before it carries
+    // them just time out, like on a real network.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seq = 0u16;
+    let round_trip = loop {
+        seq += 1;
+        match client
+            .ping(far, 0x4242, seq, b"payload", Duration::from_secs(1))
+            .await
+        {
+            Ok(round_trip) => break round_trip,
+            Err(error) if Instant::now() < deadline => {
+                assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+            }
+            Err(error) => panic!("no echo reply: {error}"),
+        }
+    };
+    assert!(round_trip < Duration::from_secs(1));
+
+    // The node's own address answers at once, without a packet.
+    let own: IpAddr = "10.144.0.2".parse().unwrap();
+    let own_reply = client
+        .ping(own, 1, 1, b"", Duration::from_millis(1))
+        .await
+        .unwrap();
+    assert_eq!(own_reply, Duration::ZERO);
+
+    // Outside the network nothing is sent; a payload past the MTU is refused.
+    let outside: IpAddr = "192.0.2.1".parse().unwrap();
+    let error = client
+        .ping(outside, 1, 1, b"", Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    let error = client
+        .ping(far, 1, 2, &[0u8; 4000], Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    // Retiring the network fails the requests it still waits for.
+    client.instance().retire();
+    assert!(client
+        .ping(far, 1, 3, b"", Duration::from_millis(50))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn nothing_outside_the_network_is_dialed() {
     let (_, client) = two_nodes();
     for outside in ["192.0.2.1:80", "10.144.1.1:80", "[2001:db8::1]:443"] {
