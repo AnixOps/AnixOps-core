@@ -711,7 +711,9 @@ fn local_networks(own: &[IpAddr]) -> Option<Vec<IpNet>> {
 /// The address of a Windows socket address, `None` for a family other than
 /// IPv4 and IPv6.
 #[cfg(windows)]
-fn sockaddr_ip(sockaddr: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET) -> Option<IpAddr> {
+fn sockaddr_ip(
+    sockaddr: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET,
+) -> Option<IpAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
