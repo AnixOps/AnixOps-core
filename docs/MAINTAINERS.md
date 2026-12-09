@@ -7,7 +7,7 @@
 ## 规则
 
 1. 跨模块的改动只通过被调用模块的「对外接口」；不得绕过接口读取另一模块的内部文件、私有类型或测试夹具（夹具归属模块的除外，见各行）。
-2. 「允许依赖」是上限。新增模块间依赖须先在本表对应行补上依赖并说明原因，再改 `Cargo.toml`；两处在同一个 PR 里合入。
+2. 「允许依赖」是上限，CI 检查（`.github/scripts/check-module-deps.py`，`policy-fast` 作业）核对：`[dependencies]`、`[build-dependencies]` 与 `target.*` 下的 workspace 内依赖须列在「仅测试」之前，`[dev-dependencies]` 可列在任一侧。新增模块间依赖须先在本表对应行补上依赖并说明原因，再改 `Cargo.toml`；两处在同一个 PR 里合入。
 3. 新增模块（`crates/*`、`apps/*`、`third_party/*` 下的新目录，或新的文档、CI 脚本分区）必须在同一个 PR 里在本表新增一行；CI 检查（`.github/scripts/check-maintainers.py`，`policy-fast` 作业）核对每个 workspace 成员和 `apps/`、`crates/`、`third_party/` 下的顶层目录都有对应行。
 4. 对外接口分三档：对客户端承诺（`docs/compatibility-surface.md`）、对节点代理或部署脚本承诺、内部实现。改动对客户端承诺的接口须按该文档的补丁版与小版本规则处理，并在 PR 描述里引用章节。
 5. 负责人目前为单人（`kalijerry`）；多人后按行拆分，行为评审指派的最小单位。
@@ -90,5 +90,6 @@
 | `.github/workflows/ci.yml`、`.github/scripts/detect-ci-changes.sh`、`.github/scripts/ci-merge-queue.sh`、`.github/scripts/verify-repository-policy.sh` | 主 CI、路径分类、合并队列探测与仓库策略检查 | 工作流输出（`changes` 作业的标记与矩阵）；脚本参数 | 无 | 改动按完整矩阵运行；`test-ci-merge-queue.sh` 等自测 | kalijerry | 路径分类失败时必须退到完整验证（失败即全跑）；不得放宽门禁 |
 | `.github/workflows/{mesh-e2e,mesh-interop,openwrt,perf,soak,capture-gates,mitm-corpus,browser-fingerprints,extended-checks,extended-checks-report,artifact-cleanup,refresh-cargo-lock}.yml` 及对应脚本（`.github/scripts/mesh-e2e/**`、`perf-summary.py`、`soak.sh`、`proxy_soak.py`、`capture-gates.py`、`fetch-mitm-corpus.sh`、`capture-browser-hello.sh` 等） | 专项验证工作流：组网端到端与互通、OpenWrt、性能、长稳、抓包门禁、MITM 语料、浏览器指纹 | 各工作流的触发路径与 `workflow_dispatch` 输入 | 无 | 自身即 CI；各自的路径过滤见工作流 `on:` | kalijerry | 触发路径须覆盖被验证模块及其依赖 |
 | `.github/workflows/{release,release-tag}.yml` 及发布脚本（`release-*.sh`、`release_stable_delta.py`、`package-openwrt.sh`、`openwrt-*.sh`、`build-mesh-node.sh`、`stable-core-pin.py` 等） | tag 发布门禁、产物打包、OpenWrt 软件源与发布版本检查 | 发布产物矩阵（`docs/release-strategy.md`）；门禁要求 `ci.yml` 在确切提交上成功 | 无 | 改动按完整矩阵运行；`release.yml` 的 PR 路径过滤 | kalijerry | 发布门禁不接受 `schedule` 的运行；产物与签名策略 |
+| `.github/code-limits.toml`、`.github/scripts/check-code-limits.py`、`check-pr-size.py`、`check-module-deps.py`、`check-dependency-register.py`、`docs/dependency-register.md` | 代码限额检查：文件行数与 TODO 标记（阻断）、PR 规模（仅提示）、模块依赖方向（对照本表）、新增第三方直接依赖登记 | `.github/code-limits.toml`（例外与基线）；`docs/dependency-register.md`（依赖登记表）；各脚本 `--self-test` | 无 | `policy-fast`；改动按完整矩阵运行（`.github/scripts/*`） | kalijerry | 例外只减不增，新增例外须负责人批准；不得放宽限额；「允许依赖」列与 `Cargo.toml` 同步 |
 | `changelog.d/**`、`.github/scripts/changelog_fragments.py`、`.github/scripts/test_changelog_fragments.py` | 更新日志片段与其检查 | 片段文件格式（`changelog.d/README.md`） | 无 | `policy-fast` 的片段自测与 PR 检查 | kalijerry | 片段命名与分类；不得直接编辑 `CHANGELOG.md` 的 Unreleased |
 | `Cargo.toml`、`Cargo.lock`、`deny.toml`、`.cargo/**` | workspace 成员、版本、依赖锁定与许可证、安全策略 | workspace 成员清单；`[workspace.package]` 版本 | 无 | 按完整矩阵并带发布敏感标记；`rust-security-audit` | kalijerry | 新增依赖的许可证与来源；许可证策略见 `deny.toml`（GPL、AGPL、仅 LGPL、SSPL 等不得引入）；成员变更须同步本表 |
