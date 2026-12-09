@@ -34,7 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from lab import LISTEN_PORT, Lab, LabError, mesh_config, wait_listening  # noqa: E402
-from scenarios import LAN, REACH, WAN1, WAN2  # noqa: E402
+from scenarios import LAN, REACH, WAN1, WAN2, dump_nat_routers  # noqa: E402
 
 # Neutral lab names: the network and its secret exist only inside the lab.
 NETWORK = "lab-interop"
@@ -476,7 +476,16 @@ def i13_nat_punch(lab):
     """X (original) and Y (ours) sit behind cone NATs; Z and W (ours) are
     public, Z is the bootstrap peer of both and the two STUN servers. The
     two end up connected to each other directly (spec §20.3); with Z gone
-    they still reach each other."""
+    they still reach each other. On failure the NAT routers' rules and
+    connection tracking are printed."""
+    try:
+        i13_body(lab)
+    except LabError:
+        dump_nat_routers(lab)
+        raise
+
+
+def i13_body(lab):
     z_m, w_m = lab.machine("z"), lab.machine("w")
     lab.segment("wan1", WAN1)
     _, wz = lab.attach(z_m, "wan1", 3)

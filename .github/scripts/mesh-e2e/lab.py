@@ -110,6 +110,8 @@ class Node:
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
+            # The hole punching writes its steps to stderr (spec §20.3.1 item 7).
+            env={**os.environ, "ANIXOPS_MESH_DEBUG": "punch"},
         )
         stdout.close()
         stderr.close()

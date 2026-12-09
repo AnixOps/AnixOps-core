@@ -529,6 +529,42 @@ def nat_of(status):
     return (status or {}).get("nat") or {}
 
 
+def drop_unsolicited(router, wan):
+    """Like a home router: what reaches the router's own WAN address unasked
+    is dropped. Without this a punching packet that arrives before the
+    host's own packet is confirmed as a connection of the router itself; the
+    host's Syn then finds its source port taken, is masqueraded to another
+    one, and no answer can find its way back (a Linux conntrack artefact,
+    not part of the protocol under test; docs/protocols/intranet-mesh.md
+    §20.3.1 item 7)."""
+    router.exec(["nft", "add", "table", "ip", "filter"])
+    router.exec(["nft", "add", "chain", "ip", "filter", "input",
+                 "{ type filter hook input priority 0 ; policy accept ; }"])
+    router.exec(["nft", "add", "rule", "ip", "filter", "input", "iifname", wan,
+                 "ct", "state", "new", "drop"])
+
+
+def dump_nat_routers(lab):
+    """What the NAT routers saw, printed for a failed punch: the rules with
+    their counters, the connection tracking table when `conntrack` exists,
+    and the interface counters."""
+    for name, router in sorted(lab.machines.items()):
+        if not (name.startswith("r") and len(name) == 2):
+            continue
+        for title, args in (
+            ("nft list ruleset", ["nft", "list", "ruleset"]),
+            ("conntrack -L", ["conntrack", "-L"]),
+            ("/proc/net/nf_conntrack", ["cat", "/proc/net/nf_conntrack"]),
+            ("ip -s link", ["ip", "-s", "link"]),
+        ):
+            try:
+                result = router.exec(args, check=False, timeout=10)
+                text = (result.stdout or "") + (result.stderr or "")
+            except (LabError, OSError, subprocess.SubprocessError) as error:
+                text = f"({error})"
+            print(f"--- router {name}: {title}\n{text.strip()}", flush=True)
+
+
 def nat_row(lab, *, symmetric=(), third=False):
     """A and D are public (D is the second STUN server); B and C sit behind
     their own NAT routers, which masquerade on the shared segment. A router
@@ -561,6 +597,7 @@ def nat_row(lab, *, symmetric=(), third=False):
         if name in symmetric:
             rule.append("random")
         router.exec(rule)
+        drop_unsolicited(router, wan)
     na = lab.node(a, "A", mesh_config(lab, "A", NETWORK, va(VA), members=members)).start()
     nd = lab.node(d, "D", mesh_config(lab, "D", NETWORK, va(VD), members=members,
                                       peers=[(wa, "tcp")])).start()
@@ -592,7 +629,16 @@ def wait_nat(node, kind):
 
 def e19_cone_punch(lab):
     """Two nodes behind cone NATs, neither listening, connect directly by
-    hole punching; the link outlives the public node."""
+    hole punching; the link outlives the public node. On failure the NAT
+    routers' rules and connection tracking are printed."""
+    try:
+        e19_body(lab)
+    except LabError:
+        dump_nat_routers(lab)
+        raise
+
+
+def e19_body(lab):
     a, b, c, d, na, nb, nc, nd = nat_row(lab)
     id_b, id_c = peer_id_of(nb), peer_id_of(nc)
     wait_nat(nb, "cone")

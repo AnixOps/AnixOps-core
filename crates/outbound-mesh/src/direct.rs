@@ -51,6 +51,27 @@ pub const CONE_ASK: ConeSchedule = ConeSchedule {
 /// Time between the `SendPunchPacketCone` call and the first Syn (spec
 /// §20.3 step 3); the Syn also waits for the answer to the call.
 pub const PUNCH_SYN_DELAY: Duration = Duration::from_millis(200);
+/// Time between two Syns of a hole punching dial until the Sack comes (spec
+/// §20.3.1 item 7, "我方设计"; an ordinary dial never resends, spec §3.2).
+pub const PUNCH_SYN_RESEND: Duration = Duration::from_millis(200);
+/// How long a hole punching dial resends its Syn: past the member's whole
+/// punching ([`CONE_ASK`]: 5 batches 400 ms apart) and the first delay, and
+/// no longer than a dial waits for a Sack.
+pub const PUNCH_SYN_WINDOW: Duration = Duration::from_secs(3);
+/// HolePunch packets sent from the punching socket to the member's mapped
+/// address right before the first Syn (spec §20.3.1 item 7).
+pub const PUNCH_OPENERS: u8 = 2;
+
+/// When, counted from the first Syn of a hole punching dial, its Syn is sent
+/// again: every [`PUNCH_SYN_RESEND`], while the time is short of
+/// [`PUNCH_SYN_WINDOW`]. The dial stops sending at the Sack, or when the
+/// offsets run out.
+pub fn punch_syn_offsets() -> impl Iterator<Item = Duration> {
+    let step = PUNCH_SYN_RESEND;
+    (1u32..)
+        .map(move |n| step * n)
+        .take_while(|offset| *offset < PUNCH_SYN_WINDOW)
+}
 /// Time a step of a punch (an answer to a call) may take.
 pub const PUNCH_STEP_TIMEOUT: Duration = Duration::from_secs(6);
 /// Wait before the first Syn to a UDP candidate that the member was asked to
@@ -1656,6 +1677,25 @@ mod tests {
         assert_eq!(ConeRequest::decode(&cone.encode()).unwrap(), cone);
         // Both addresses are required.
         assert!(ConeRequest::decode(&[]).is_err());
+    }
+
+    #[test]
+    fn a_punching_syn_is_resent_every_200_ms_over_the_whole_punching_of_the_member() {
+        let offsets: Vec<Duration> = punch_syn_offsets().collect();
+        assert_eq!(offsets.first(), Some(&Duration::from_millis(200)));
+        assert!(offsets
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] == PUNCH_SYN_RESEND));
+        // Every resend is short of the window, and the window is no longer
+        // than a dial waits for its Sack.
+        assert!(offsets.iter().all(|offset| *offset < PUNCH_SYN_WINDOW));
+        assert_eq!(offsets.len(), 14);
+        assert!(PUNCH_SYN_WINDOW <= crate::driver::SACK_TIMEOUT);
+        // The resends reach past the last batch of the member's packets,
+        // which leaves 4 * 400 ms after the call, and the first Syn delay.
+        let last_batch =
+            Duration::from_millis(u64::from(CONE_ASK.interval_ms * (CONE_ASK.batches - 1)));
+        assert!(PUNCH_SYN_DELAY + *offsets.last().unwrap() >= last_batch);
     }
 
     #[test]

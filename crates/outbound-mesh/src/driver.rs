@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -49,7 +49,27 @@ const STABLE: Duration = Duration::from_secs(30);
 pub const REFUSED_MIN: Duration = Duration::from_secs(5);
 /// Longest delay before dialing such a peer again.
 pub const REFUSED_MAX: Duration = Duration::from_secs(5 * 60);
-/// A client waits this long for Sack and never sends Syn again (spec §3.2).
+/// Whether the hole punching writes its steps to stderr: the environment
+/// variable `ANIXOPS_MESH_DEBUG` names `punch` (spec §20.3.1 item 7). Only
+/// addresses, counts and results are written, never keys.
+fn punch_debug() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ANIXOPS_MESH_DEBUG")
+            .is_ok_and(|value| value.split(',').any(|word| word.trim() == "punch"))
+    })
+}
+
+macro_rules! punch_log {
+    ($($arg:tt)*) => {
+        if punch_debug() {
+            eprintln!("mesh: debug: punch: {}", format_args!($($arg)*));
+        }
+    };
+}
+
+/// A client waits this long for Sack; an ordinary dial never sends Syn again
+/// (spec §3.2), a hole punching one does ([`direct::PUNCH_SYN_RESEND`]).
 pub const SACK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Connection attempts that wait for another connection's session try again
 /// after this long (spec §8.1).
@@ -1766,6 +1786,14 @@ impl DirectDriver {
             return;
         };
         let socket = handle.socket.clone();
+        punch_log!(
+            "{} packets in {} batches {} ms apart from {:?} to {target}, Syn from it taken for {:?}",
+            schedule.packets(),
+            schedule.batches,
+            schedule.interval_ms,
+            socket.local_addr().ok(),
+            PUNCH_ALLOW
+        );
         tokio::spawn(async move {
             let rng = SystemRandom::new();
             for batch in 0..schedule.batches {
@@ -1824,11 +1852,13 @@ async fn punch_dial(
                 up,
                 &cancel,
                 &rng,
+                true,
             )
             .await
         }
         None => false,
     };
+    punch_log!("punch dial to {remote} for member {peer}: connected {connected}");
     let _ = shared
         .events
         .send(Event::DirectFinished {
@@ -1839,9 +1869,14 @@ async fn punch_dial(
         .await;
 }
 
-/// One Syn from a shared local UDP socket to `remote`, no resend (spec
-/// §3.2), then the wait for the node to finish the handshake: whether the
-/// connection came up.
+/// A Syn from a shared local UDP socket to `remote`, then the wait for the
+/// node to finish the handshake: whether the connection came up. An ordinary
+/// dial sends its Syn once (spec §3.2). A hole punching one (`punch`) leads
+/// it with [`direct::PUNCH_OPENERS`] HolePunch packets and sends the Syn
+/// again, same `conn_id` and magic, every [`direct::PUNCH_SYN_RESEND`] until
+/// the Sack comes or [`direct::PUNCH_SYN_WINDOW`] is over (spec §20.3.1 item
+/// 7): the member's first packets may still be on their way, and a Syn that
+/// reaches its NAT before them is dropped.
 async fn endpoint_dial(
     cmds: &mpsc::Sender<UdpCmd>,
     remote: SocketAddr,
@@ -1849,6 +1884,7 @@ async fn endpoint_dial(
     up: Arc<AtomicBool>,
     cancel: &Cancel,
     rng: &SystemRandom,
+    punch: bool,
 ) -> bool {
     let (conn_id, magic) = (random_u32(rng), random_u64(rng));
     let (done, answered) = oneshot::channel();
@@ -1859,13 +1895,34 @@ async fn endpoint_dial(
         refused,
         up: Some(up.clone()),
         done,
+        openers: if punch { direct::PUNCH_OPENERS } else { 0 },
     };
     if cmds.send(dial).await.is_err() {
         return false;
     }
-    let sack = tokio::select! {
-        answer = timeout(SACK_TIMEOUT, answered) => matches!(answer, Ok(Ok(true))),
-        _ = cancel.notify.notified() => false,
+    let started = Instant::now();
+    let mut resends: Box<dyn Iterator<Item = Duration> + Send> = if punch {
+        Box::new(direct::punch_syn_offsets())
+    } else {
+        Box::new(std::iter::empty())
+    };
+    let mut next = resends.next();
+    let mut answered = answered;
+    let sack = loop {
+        let resend_in =
+            next.map(|offset| (started + offset).saturating_duration_since(Instant::now()));
+        tokio::select! {
+            answer = &mut answered => break matches!(answer, Ok(true)),
+            _ = sleep(resend_in.unwrap_or_default()), if resend_in.is_some() => {
+                let _ = cmds.send(UdpCmd::Resyn { remote, conn_id }).await;
+                next = resends.next();
+            }
+            _ = sleep(SACK_TIMEOUT.saturating_sub(started.elapsed())) => {
+                punch_log!("no Sack {conn_id:08x} from {remote} within {SACK_TIMEOUT:?}");
+                break false;
+            }
+            _ = cancel.notify.notified() => break false,
+        }
     };
     if !sack {
         return false;
@@ -2032,8 +2089,16 @@ async fn direct_dial(
                             _ = cancel.notify.notified() => break,
                         }
                     }
-                    let _ = endpoint_dial(cmds, target.address, refused, up.clone(), &cancel, &rng)
-                        .await;
+                    let _ = endpoint_dial(
+                        cmds,
+                        target.address,
+                        refused,
+                        up.clone(),
+                        &cancel,
+                        &rng,
+                        false,
+                    )
+                    .await;
                 }
                 None => {
                     let (conn_id, magic) = (random_u32(&rng), random_u64(&rng));
@@ -2326,7 +2391,13 @@ enum UdpCmd {
         refused: Arc<AtomicBool>,
         up: Option<Arc<AtomicBool>>,
         done: oneshot::Sender<bool>,
+        /// HolePunch packets sent to `remote` just before the Syn (a hole
+        /// punching dial, spec §20.3.1 item 7); 0 for an ordinary dial.
+        openers: u8,
     },
+    /// Send the Syn of the pending dial `conn_id` to `remote` once more,
+    /// same `conn_id` and magic (a hole punching dial only).
+    Resyn { remote: SocketAddr, conn_id: u32 },
     /// Take a Syn from `from` until `until` (a punch socket's window).
     Allow { from: SocketAddr, until: Instant },
 }
@@ -2461,7 +2532,7 @@ async fn serve_endpoint(
                 let now = Instant::now();
                 active = now;
                 match command {
-                    UdpCmd::Dial { remote, conn_id, magic, refused, up, done } => {
+                    UdpCmd::Dial { remote, conn_id, magic, refused, up, done, openers } => {
                         let key = (nat::canonical(remote), conn_id);
                         let target = socket_target(&socket, remote);
                         match target {
@@ -2477,11 +2548,35 @@ async fn serve_endpoint(
                                     deadline: now + SACK_TIMEOUT + Duration::from_secs(1),
                                     done,
                                 });
+                                // The packets that open this side's NAT for the
+                                // member's lead the Syn, from the same socket.
+                                for _ in 0..openers {
+                                    let rng = SystemRandom::new();
+                                    let mut random = [0u8; 16];
+                                    let _ = rng.fill(&mut random);
+                                    let datagram = udp::hole_punch(random_u32(&rng), random);
+                                    let _ = socket.send_to(&datagram, target).await;
+                                }
+                                if openers > 0 {
+                                    punch_log!(
+                                        "{openers} HolePunch then Syn {conn_id:08x} from {:?} to {target}",
+                                        socket.local_addr().ok()
+                                    );
+                                }
                                 let _ = socket.send_to(&udp::syn(conn_id, magic), target).await;
                             }
                             _ => {
                                 let _ = done.send(false);
                             }
+                        }
+                    }
+                    UdpCmd::Resyn { remote, conn_id } => {
+                        let key = (nat::canonical(remote), conn_id);
+                        if let (Some(dial), Some(target)) =
+                            (pending.get(&key), socket_target(&socket, remote))
+                        {
+                            punch_log!("Syn {conn_id:08x} again to {target}");
+                            let _ = socket.send_to(&udp::syn(conn_id, dial.magic), target).await;
                         }
                     }
                     UdpCmd::Allow { from, until } => {
@@ -2553,6 +2648,7 @@ async fn serve_endpoint(
                 let Some(dial) = pending.remove(&key) else {
                     continue;
                 };
+                punch_log!("Sack {conn_id:08x} from {from}");
                 if sessions.contains_key(&(from, conn_id)) || sessions.len() >= MAX_UDP_SESSIONS {
                     let _ = dial.done.send(false);
                     continue;
@@ -3890,6 +3986,7 @@ mod tests {
                 refused: Arc::new(AtomicBool::new(false)),
                 up: Some(up.clone()),
                 done,
+                openers: 0,
             })
             .await
             .unwrap();
@@ -3940,6 +4037,157 @@ mod tests {
         dialing.abort();
     }
 
+    /// A dialling punch socket and a bare socket standing for the member:
+    /// the dial runs as `punch` says. Returns the member's socket and the
+    /// dial's task; the task is aborted by the test.
+    async fn bare_member_and_dial(
+        punch: bool,
+    ) -> (
+        UdpSocket,
+        tokio::task::JoinHandle<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let member = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let member_address = member.local_addr().unwrap();
+        let dialer = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let (shared, events) = test_shared();
+        // Opened events are not read; keep the channel alive.
+        std::mem::forget(events);
+        let (commands, cmds) = mpsc::channel(8);
+        let serving = tokio::spawn(serve_endpoint(
+            dialer,
+            shared,
+            EndpointKind::Punch { reclaim: false },
+            cmds,
+        ));
+        let dialing = tokio::spawn(async move {
+            let rng = SystemRandom::new();
+            let cancel = Cancel::default();
+            endpoint_dial(
+                &commands,
+                member_address,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                &cancel,
+                &rng,
+                punch,
+            )
+            .await
+        });
+        (member, dialing, serving)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Got {
+        Syn { conn_id: u32, magic: u64 },
+        HolePunch,
+        Other,
+    }
+
+    async fn next_datagram(member: &UdpSocket, wait: Duration) -> Option<(Got, SocketAddr)> {
+        let mut buffer = [0u8; 64];
+        let (n, from) = timeout(wait, member.recv_from(&mut buffer))
+            .await
+            .ok()?
+            .ok()?;
+        let got = match udp::parse(&buffer[..n]) {
+            Datagram::Syn { conn_id, magic } => Got::Syn { conn_id, magic },
+            Datagram::HolePunch { .. } => Got::HolePunch,
+            _ => Got::Other,
+        };
+        Some((got, from))
+    }
+
+    #[tokio::test]
+    async fn a_punching_dial_leads_with_hole_punch_packets_and_resends_its_syn_until_the_sack() {
+        let (member, dialing, serving) = bare_member_and_dial(true).await;
+        let wait = Duration::from_secs(1);
+        // The openers come first, from the socket the Syn comes from.
+        let (first, from) = next_datagram(&member, wait).await.unwrap();
+        assert!(first == Got::HolePunch);
+        let (second, again) = next_datagram(&member, wait).await.unwrap();
+        assert!(second == Got::HolePunch);
+        assert_eq!(from, again);
+        let (syn, syn_from) = next_datagram(&member, wait).await.unwrap();
+        assert_eq!(syn_from, from);
+        let Got::Syn { conn_id, magic } = syn else {
+            panic!("the Syn does not lead: {syn:?}");
+        };
+        // Resent about every 200 ms with the same conn_id and magic.
+        let started = Instant::now();
+        for _ in 0..2 {
+            let (resent, _) = next_datagram(&member, wait).await.unwrap();
+            assert_eq!(resent, Got::Syn { conn_id, magic });
+        }
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_millis(700));
+        // The Sack stops it.
+        member
+            .send_to(&udp::sack(conn_id, magic), from)
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(50)).await;
+        while next_datagram(&member, Duration::from_millis(10))
+            .await
+            .is_some()
+        {}
+        assert!(
+            next_datagram(&member, Duration::from_millis(700))
+                .await
+                .is_none(),
+            "a Syn after the Sack"
+        );
+        dialing.abort();
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_punching_syn_is_resent_for_the_window_and_no_longer() {
+        let (member, dialing, serving) = bare_member_and_dial(true).await;
+        let mut syns = Vec::new();
+        let mut punches = 0;
+        let end = Instant::now() + Duration::from_millis(3600);
+        while let Some((datagram, _)) =
+            next_datagram(&member, end.saturating_duration_since(Instant::now())).await
+        {
+            match datagram {
+                Got::HolePunch => {
+                    assert!(syns.is_empty(), "a HolePunch after the Syn");
+                    punches += 1;
+                }
+                Got::Syn { conn_id, magic } => syns.push((conn_id, magic)),
+                other @ Got::Other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(punches, usize::from(direct::PUNCH_OPENERS));
+        // The first Syn and the resends at 200 ms steps short of 3 s.
+        assert!(
+            (13..=15).contains(&syns.len()),
+            "{} Syns in the window",
+            syns.len()
+        );
+        assert!(syns.iter().all(|syn| *syn == syns[0]));
+        assert!(!dialing.await.unwrap());
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_dial_sends_one_syn_and_no_hole_punch_packet() {
+        let (member, dialing, serving) = bare_member_and_dial(false).await;
+        let (first, _) = next_datagram(&member, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(matches!(first, Got::Syn { .. }));
+        assert!(
+            next_datagram(&member, Duration::from_millis(900))
+                .await
+                .is_none(),
+            "a dial that is not a punch never sends again"
+        );
+        dialing.abort();
+        serving.abort();
+    }
+
     #[tokio::test]
     async fn a_dial_without_a_sack_ends_with_no_session() {
         // Nothing listens at the address: the Sack never comes.
@@ -3963,6 +4211,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             &cancel,
             &rng,
+            false,
         )
         .await;
         assert!(!connected);
