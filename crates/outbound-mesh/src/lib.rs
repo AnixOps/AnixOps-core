@@ -50,6 +50,17 @@
 //!   management API (`/v1/mesh`), and the trait that API drives the mesh
 //!   through.
 
+/// Writes one hole punching diagnostic line to stderr when the environment
+/// variable `ANIXOPS_MESH_DEBUG` names `punch` (spec §20.3.1 item 7). Only
+/// addresses, counts, codes and results are written, never keys.
+macro_rules! punch_trace {
+    ($($arg:tt)*) => {
+        if $crate::direct::punch_debug() {
+            eprintln!("mesh: debug: punch: {}", format_args!($($arg)*));
+        }
+    };
+}
+
 pub mod address_allocations;
 pub mod backbone;
 pub mod bridge;

@@ -98,6 +98,21 @@ pub fn parse_request(datagram: &[u8]) -> Option<TransactionId> {
     Some(transaction)
 }
 
+/// Whether `datagram` has the header of a Binding request (diagnostics: a
+/// request [`parse_request`] refuses).
+pub fn is_binding_request(datagram: &[u8]) -> bool {
+    header(datagram).is_some_and(|(kind, _, _)| kind == BINDING_REQUEST)
+}
+
+/// The attribute types of a message, for diagnostics; empty when the
+/// attributes do not parse.
+pub fn attribute_types(datagram: &[u8]) -> Vec<u16> {
+    header(datagram)
+        .and_then(|(_, _, body)| attributes(body))
+        .map(|list| list.iter().map(|(kind, _)| *kind).collect())
+        .unwrap_or_default()
+}
+
 /// A Binding success response with the XOR-MAPPED-ADDRESS of `address`
 /// (RFC 5389 §15.2). An IPv4-mapped IPv6 address is answered as IPv4.
 pub fn binding_response(transaction: &TransactionId, address: SocketAddr) -> Vec<u8> {

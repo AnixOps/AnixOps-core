@@ -308,7 +308,8 @@ pub struct DirectInfo {
     /// Why, when there is a reason: `peer_disable_p2p`, `no_candidates`,
     /// `all_candidates_failed`, `rpc_failed`, `connection_ended`,
     /// `on_demand_idle`, `no_route_info`, `queued`, `symmetric_nat`,
-    /// `punch_failed` or `nat_unknown`.
+    /// `punch_failed`, `punch_no_socket`, `punch_select_failed`,
+    /// `punch_cone_failed` or `nat_unknown`.
     pub reason: Option<&'static str>,
     /// Failed attempts in a row.
     pub failures: u32,
@@ -2689,7 +2690,14 @@ async fn serve_endpoint(
                     if kind == EndpointKind::Listener && limiter.allow(from.ip(), now) {
                         let response = stun::binding_response(&transaction, from);
                         let _ = socket.send_to(&response, from).await;
+                        punch_log!("STUN Binding from {from} answered");
                     }
+                } else if stun::is_binding_request(bytes) {
+                    punch_log!(
+                        "STUN Binding from {from} not answered: {} bytes, attribute types {:04x?}",
+                        bytes.len(),
+                        stun::attribute_types(bytes)
+                    );
                 } else if let Some((transaction, mapped)) = stun::parse_response(bytes) {
                     let waiter = shared
                         .stun
@@ -2703,7 +2711,13 @@ async fn serve_endpoint(
             }
             // A hole punching packet only opens the NAT in front of this
             // socket (spec §20.3).
-            Datagram::HolePunch { .. } | Datagram::Ignored => {}
+            Datagram::HolePunch { .. } => {}
+            Datagram::Ignored => {
+                punch_log!(
+                    "datagram from {from} ignored: {n} bytes, starts {:02x?}",
+                    &buffer[..n.min(20)]
+                );
+            }
         }
     }
 }

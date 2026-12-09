@@ -378,6 +378,16 @@ impl ConeRequest {
     }
 }
 
+/// Whether the hole punching writes its steps to stderr: the environment
+/// variable `ANIXOPS_MESH_DEBUG` names `punch` (spec §20.3.1 item 7).
+pub fn punch_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ANIXOPS_MESH_DEBUG")
+            .is_ok_and(|value| value.split(',').any(|word| word.trim() == "punch"))
+    })
+}
+
 /// What a node does when the direct candidates of a member failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PunchDecision {
@@ -676,6 +686,15 @@ pub enum Reason {
     SymmetricNat,
     /// Hole punching was tried and no connection came up.
     PunchFailed,
+    /// Hole punching could not start: this node has no socket with a
+    /// measured mapped address.
+    PunchNoSocket,
+    /// The member did not name a usable socket (`SelectPunchListener`
+    /// timed out, was refused or answered with an unusable address).
+    PunchSelectFailed,
+    /// The member did not agree to send packets (`SendPunchPacketCone`
+    /// timed out or was refused).
+    PunchConeFailed,
     /// The direct candidates failed and this node does not know its own
     /// NAT type (no STUN answer), so it cannot punch.
     NatUnknown,
@@ -694,6 +713,9 @@ impl Reason {
             Reason::Queued => "queued",
             Reason::SymmetricNat => "symmetric_nat",
             Reason::PunchFailed => "punch_failed",
+            Reason::PunchNoSocket => "punch_no_socket",
+            Reason::PunchSelectFailed => "punch_select_failed",
+            Reason::PunchConeFailed => "punch_cone_failed",
             Reason::NatUnknown => "nat_unknown",
         }
     }
@@ -1716,6 +1738,26 @@ mod tests {
         assert_eq!(
             asked(1, 1, u32::MAX).clamped().unwrap().interval_ms,
             CONE_MAX_INTERVAL_MS
+        );
+    }
+
+    #[test]
+    fn every_punch_failure_has_its_own_reason_text() {
+        let texts = [
+            Reason::PunchFailed,
+            Reason::PunchNoSocket,
+            Reason::PunchSelectFailed,
+            Reason::PunchConeFailed,
+        ]
+        .map(Reason::as_str);
+        assert_eq!(
+            texts,
+            [
+                "punch_failed",
+                "punch_no_socket",
+                "punch_select_failed",
+                "punch_cone_failed"
+            ]
         );
     }
 

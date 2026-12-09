@@ -2789,7 +2789,14 @@ impl Node {
             return;
         }
         match self.direct.phase(peer, attempt) {
-            Some(direct::Phase::Punching) => self.punch_failed(peer, attempt, rng, now),
+            Some(direct::Phase::Punching) => self.punch_failed(
+                peer,
+                attempt,
+                direct::Reason::PunchFailed,
+                "no connection came up from the Syn",
+                rng,
+                now,
+            ),
             _ => {
                 self.candidates_failed(peer, attempt, direct::Reason::AllCandidatesFailed, rng, now)
             }
@@ -2806,13 +2813,25 @@ impl Node {
         rng: &dyn SecureRandom,
         now: Instant,
     ) {
-        let own = NatClass::from_wire(self.nat.info().nat_type);
-        let reason = match direct::punch_decision(own, self.peer_nat_class(peer)) {
+        let own_raw = self.nat.info().nat_type;
+        let own = NatClass::from_wire(own_raw);
+        let peer_class = self.peer_nat_class(peer);
+        let peer_raw = self.sync.info(peer).map(|info| info.udp_nat);
+        let decision = direct::punch_decision(own, peer_class);
+        punch_trace!(
+            "member {peer} attempt {attempt}: candidates failed ({}); own NatType {own_raw} ({}), \
+             member udp_nat {peer_raw:?} ({}), disable_p2p {:?}: {decision:?}",
+            fallback.as_str(),
+            own.as_str(),
+            peer_class.as_str(),
+            self.sync.info(peer).map(|info| info.features.disable_p2p),
+        );
+        let reason = match decision {
             direct::PunchDecision::Go => {
                 if self.begin_punch(peer, attempt, now) {
                     return;
                 }
-                fallback
+                direct::Reason::PunchNoSocket
             }
             direct::PunchDecision::Skip(reason) => reason.unwrap_or(fallback),
         };
@@ -2831,11 +2850,16 @@ impl Node {
             .dial_socket(any_v4)
             .or_else(|| self.nat.dial_socket(any_v6))
         else {
+            punch_trace!("member {peer}: no local socket with a mapped address to punch from");
             return false;
         };
         if !self.direct.punching(peer, attempt) {
+            punch_trace!("member {peer}: attempt {attempt} is no longer the one in progress");
             return false;
         }
+        punch_trace!(
+            "member {peer}: SelectPunchListener asked; punching from local socket mapped to {local}"
+        );
         self.punches.insert(
             peer,
             direct::PunchSession {
@@ -2856,7 +2880,19 @@ impl Node {
     }
 
     /// The hole punching of `attempt` failed.
-    fn punch_failed(&mut self, peer: u32, attempt: u64, rng: &dyn SecureRandom, now: Instant) {
+    fn punch_failed(
+        &mut self,
+        peer: u32,
+        attempt: u64,
+        reason: direct::Reason,
+        why: &str,
+        rng: &dyn SecureRandom,
+        now: Instant,
+    ) {
+        punch_trace!(
+            "member {peer} attempt {attempt}: hole punching failed ({}): {why}",
+            reason.as_str()
+        );
         if self
             .punches
             .get(&peer)
@@ -2864,13 +2900,8 @@ impl Node {
         {
             self.punches.remove(&peer);
         }
-        self.direct.failed(
-            peer,
-            attempt,
-            direct::Reason::PunchFailed,
-            now,
-            random_u32(rng),
-        );
+        self.direct
+            .failed(peer, attempt, reason, now, random_u32(rng));
     }
 
     /// `peer` named its socket (spec §20.3 step 1): ask it to send packets
@@ -2892,6 +2923,23 @@ impl Node {
             return;
         };
         let mesh = self.mesh_space();
+        let why = match &result {
+            None => "SelectPunchListener got no result (error answer)".to_string(),
+            Some(bytes) => match direct::decode_select_response(bytes) {
+                Err(error) => format!("undecodable answer ({error:?}), {} bytes", bytes.len()),
+                Ok(address) => {
+                    let address = nat::canonical(address);
+                    if !direct::punch_target_ok(address) {
+                        format!("answered address {address} is not a usable target")
+                    } else if mesh.iter().any(|net| net.contains(address.ip())) {
+                        format!("answered address {address} lies in the mesh address space")
+                    } else {
+                        format!("answered {address}")
+                    }
+                }
+            },
+        };
+        punch_trace!("member {peer}: SelectPunchListener: {why}");
         let remote = result
             .and_then(|bytes| direct::decode_select_response(&bytes).ok())
             .map(nat::canonical)
@@ -2900,7 +2948,14 @@ impl Node {
                     && !mesh.iter().any(|net| net.contains(remote.ip()))
             });
         let Some(remote) = remote else {
-            self.punch_failed(peer, attempt, rng, now);
+            self.punch_failed(
+                peer,
+                attempt,
+                direct::Reason::PunchSelectFailed,
+                &why,
+                rng,
+                now,
+            );
             return;
         };
         let request = direct::ConeRequest {
@@ -2939,9 +2994,17 @@ impl Node {
         now: Instant,
     ) {
         if !succeeded {
-            self.punch_failed(peer, attempt, rng, now);
+            self.punch_failed(
+                peer,
+                attempt,
+                direct::Reason::PunchConeFailed,
+                "SendPunchPacketCone got no result (error answer)",
+                rng,
+                now,
+            );
             return;
         }
+        punch_trace!("member {peer}: SendPunchPacketCone answered; the Syn follows");
         if let Some(session) = self.punches.get_mut(&peer) {
             if session.attempt == attempt {
                 if let direct::PunchStep::Sending { answered, .. } = &mut session.step {
@@ -2961,7 +3024,14 @@ impl Node {
             };
             match session.step {
                 direct::PunchStep::Selecting { deadline } if now >= deadline => {
-                    self.punch_failed(peer, session.attempt, rng, now);
+                    self.punch_failed(
+                        peer,
+                        session.attempt,
+                        direct::Reason::PunchSelectFailed,
+                        "SelectPunchListener step timed out",
+                        rng,
+                        now,
+                    );
                 }
                 direct::PunchStep::Sending {
                     remote,
@@ -2984,7 +3054,14 @@ impl Node {
                     deadline,
                     ..
                 } if now >= deadline => {
-                    self.punch_failed(peer, session.attempt, rng, now);
+                    self.punch_failed(
+                        peer,
+                        session.attempt,
+                        direct::Reason::PunchConeFailed,
+                        "SendPunchPacketCone step timed out",
+                        rng,
+                        now,
+                    );
                 }
                 _ => {}
             }
@@ -3351,6 +3428,7 @@ impl Node {
         now: Instant,
     ) {
         let Some(list) = result.and_then(|bytes| IpList::decode(&bytes).ok()) else {
+            punch_trace!("member {peer} attempt {attempt}: no usable GetIpList answer");
             self.direct.failed(
                 peer,
                 attempt,
@@ -3370,6 +3448,13 @@ impl Node {
                 mesh: &mesh,
             },
             direct::MAX_CANDIDATES,
+        );
+        punch_trace!(
+            "member {peer} attempt {attempt}: GetIpList has {} listener(s), public v4 {:?} v6 {:?}, {} candidate(s) to dial",
+            list.listeners.len(),
+            list.public_ipv4,
+            list.public_ipv6,
+            targets.len()
         );
         if targets.is_empty() {
             self.candidates_failed(peer, attempt, direct::Reason::NoCandidates, rng, now);
@@ -3690,6 +3775,30 @@ impl Node {
             return;
         };
         let result = RpcResponse::decode(body).ok().and_then(|r| r.result.ok());
+        if crate::direct::punch_debug()
+            && matches!(
+                outgoing.kind,
+                CallKind::GetIpList | CallKind::SelectPunch | CallKind::PunchCone
+            )
+            && !(outgoing.kind == CallKind::GetIpList && outgoing.batch == 0)
+        {
+            let outcome = match RpcResponse::decode(body) {
+                Err(error) => format!("undecodable response ({error:?}), {} bytes", body.len()),
+                Ok(response) => match response.result {
+                    Ok(bytes) => format!(
+                        "ok, {} bytes {:02x?}",
+                        bytes.len(),
+                        &bytes[..bytes.len().min(48)]
+                    ),
+                    Err(error) => format!("RPC error {error:?}"),
+                },
+            };
+            punch_trace!(
+                "member {from}: {:?} (attempt {}) answered: {outcome}",
+                outgoing.kind,
+                outgoing.batch
+            );
+        }
         match outgoing.kind {
             CallKind::SyncRoute => {
                 let response = result
@@ -4124,16 +4233,36 @@ impl Node {
                     CallKind::GetIpList if call.batch == 0 => {
                         self.nat.set_neighbour_ports(call.peer, Vec::new());
                     }
-                    CallKind::GetIpList => self.direct.failed(
+                    CallKind::GetIpList => {
+                        punch_trace!(
+                            "member {}: GetIpList timed out (attempt {})",
+                            call.peer,
+                            call.batch
+                        );
+                        self.direct.failed(
+                            call.peer,
+                            call.batch,
+                            direct::Reason::RpcFailed,
+                            now,
+                            random_u32(rng),
+                        );
+                    }
+                    CallKind::SelectPunch => self.punch_failed(
                         call.peer,
                         call.batch,
-                        direct::Reason::RpcFailed,
+                        direct::Reason::PunchSelectFailed,
+                        "SelectPunchListener call timed out",
+                        rng,
                         now,
-                        random_u32(rng),
                     ),
-                    CallKind::SelectPunch | CallKind::PunchCone => {
-                        self.punch_failed(call.peer, call.batch, rng, now);
-                    }
+                    CallKind::PunchCone => self.punch_failed(
+                        call.peer,
+                        call.batch,
+                        direct::Reason::PunchConeFailed,
+                        "SendPunchPacketCone call timed out",
+                        rng,
+                        now,
+                    ),
                     CallKind::PunchAssist | CallKind::ReportPeers | CallKind::GetPeerMap => {}
                 }
             }
