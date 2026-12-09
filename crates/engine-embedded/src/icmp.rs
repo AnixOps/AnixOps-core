@@ -62,7 +62,7 @@ pub fn port_unreachable(
     }
 }
 
-fn ipv4_header(src: [u8; 4], dst: [u8; 4], protocol: u8, total_len: u16) -> Vec<u8> {
+pub(crate) fn ipv4_header(src: [u8; 4], dst: [u8; 4], protocol: u8, total_len: u16) -> Vec<u8> {
     let mut header = vec![0x45, 0];
     header.extend_from_slice(&total_len.to_be_bytes());
     header.extend_from_slice(&[0, 0, 0x40, 0, TTL, protocol, 0, 0]);
@@ -73,7 +73,7 @@ fn ipv4_header(src: [u8; 4], dst: [u8; 4], protocol: u8, total_len: u16) -> Vec<
     header
 }
 
-fn ipv6_header(src: [u8; 16], dst: [u8; 16], next: u8, payload_len: u16) -> Vec<u8> {
+pub(crate) fn ipv6_header(src: [u8; 16], dst: [u8; 16], next: u8, payload_len: u16) -> Vec<u8> {
     let mut header = vec![0x60, 0, 0, 0];
     header.extend_from_slice(&payload_len.to_be_bytes());
     header.extend_from_slice(&[next, TTL]);
@@ -91,7 +91,7 @@ fn udp_header(src_port: u16, dst_port: u16, len: u16) -> [u8; 8] {
 }
 
 /// The Internet checksum over `parts` taken as one byte string.
-fn checksum(parts: &[&[u8]]) -> u16 {
+pub(crate) fn checksum(parts: &[&[u8]]) -> u16 {
     let mut sum: u32 = 0;
     let mut odd: Option<u8> = None;
     for part in parts {
