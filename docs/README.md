@@ -11,6 +11,8 @@
 - [发展路线：内核 0.3 → 0.5](roadmap-0.5.md)：内核 0.3.x / 0.4 / 0.5、客户端 1.1 / 1.2 / 1.3 与 ANX 交付边界的全部功能需求和打开条件
 - [Release Strategy](release-strategy.md)：tag 发布门禁、产物矩阵与回滚，版本节奏、候选版（RC）流程、维护分支与补丁维护
 - [兼容性承诺清单](compatibility-surface.md)：Rust 公共 API、C ABI、Linux CLI、`anixops-mesh`、`anixcore` 管理接口与配置升级行为的承诺，以及 0.x 期间仍可能变化的部分
+- [模块维护清单](MAINTAINERS.md)：每个模块的路径、对外接口、允许依赖、验证它的 CI 作业和负责人
+- [兼容与过渡代码登记表](compat-register.md)：现存兼容代码的位置、原因和移除条件
 - [Alpha Release Feature Matrix](alpha-release-feature-matrix.md)：每个 alpha/beta/rc/stable 版本的能力边界
 - [Manual Intervention List](manual-intervention.md)：需要人工处理的事项
 - [公开版不带预设规则和插件](no-presets.md)：去掉的预设模式、内置插件，保留项与 CI 防回归

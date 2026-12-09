@@ -195,6 +195,10 @@ jobs:
       - name: Workflow action pinning
         run: python3 .github/scripts/workflow_policy.py --self-test .
 
+      # Every top-level module directory (apps/, crates/, third_party/) has a row in docs/MAINTAINERS.md.
+      - name: Module maintainers table
+        run: python3 .github/scripts/check-maintainers.py
+
       # Release version preconditions used by release.yml (Cargo version and CHANGELOG section).
       - name: Release version check self-test
         run: bash .github/scripts/release-version-check.sh --self-test
