@@ -2,7 +2,7 @@
 # TEMPORARY: bisect ProVerif saturation blow-up. Removed before the final commit.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"; root="$here/.."
-PV="${PROVERIF:-proverif}"; T="${BISECT_T:-60}"
+PV="${PROVERIF:-proverif}"; T="${BISECT_T:-120}"
 out="$here/out"; rm -rf "$out"; mkdir -p "$out"
 mk() { # name  (reads transformation from function tf_<name>)
   local n="$1"; local f="$out/$n.pv"
@@ -18,7 +18,12 @@ tf_noinwin() { sed -i -E '/let wok = inwin/d' "$1"; }
 tf_selterm() { sed -i '1i set selFun = Term.' "$1"; }
 tf_selmax() { sed -i '1i set selFun = TermMaxsize.' "$1"; }
 tf_verb() { sed -i '1i set verboseRules = true.' "$1"; }
-names="${BISECT_NAMES:-base noflags resp init noeq noinwin selterm selmax verb}"
+tf_psign() { sed -i -E 's/^fun sign\(sskey, bitstring\): bitstring\./fun sign(sskey, bitstring): bitstring [private]./' "$1"; }
+tf_psign_noflags() { tf_psign "$1"; tf_noflags "$1"; }
+tf_psign_resp() { tf_psign "$1"; tf_resp "$1"; }
+tf_psign_noinwin() { tf_psign "$1"; tf_noinwin "$1"; }
+tf_psign_noflags_noinwin() { tf_psign "$1"; tf_noflags "$1"; tf_noinwin "$1"; }
+names="${BISECT_NAMES:-psign psign_noflags psign_resp psign_noinwin psign_noflags_noinwin}"
 for n in $names; do mk "$n"; done
 run() {
   local n="$1" s e rc
