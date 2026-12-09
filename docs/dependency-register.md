@@ -37,7 +37,7 @@
 | cargo | jaq-std | `mitm-policy` | MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | jiff | `mitm-policy` | Unlicense OR MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | libc | `engine-embedded`、`mesh-bridge`、`mesh-node`、`outbound-mesh` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | libfuzzer-sys | `crates/*/fuzz` | 待补 | 既有依赖（2026-12-09 前引入） |
+| cargo | libfuzzer-sys | `crates/*/fuzz` | (MIT OR Apache-2.0) AND NCSA | 既有依赖（2026-12-09 前引入） |
 | cargo | md-5 | `inbound-anytls`、`outbound-iwan`、`outbound-shadowsocks`、`outbound-vmess` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | ml-kem | `tls-mimic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | pcre2-sys | `mitm-anixops-sys` | Unlicense OR MIT | 既有依赖（2026-12-09 前引入） |
@@ -52,7 +52,7 @@
 | cargo | rustls | `engine-embedded`、`engine-native`、`inbound-transport`、`mesh-node`、`outbound-hysteria2`、`outbound-trojan`、`outbound-tuic`、`outbound-vless`、`transport-tls` | Apache-2.0 OR ISC OR MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | ruzstd | `engine-embedded`、`outbound-mesh` | MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | serde | `config-core`、`control-domain`、`engine-embedded`、`engine-inbound`、`engine-native`、`engine-outbound`、`inbound-anytls`、`inbound-forward`、`inbound-hysteria2`、`inbound-iwan`、`inbound-naive`、`inbound-reverse-proxy`、`inbound-shadowsocks`、`inbound-snell`、`inbound-socks`、`inbound-transport`、`inbound-trojan`、`inbound-tuic`、`inbound-vless`、`inbound-vmess`、`linux-cli`、`mesh-bridge`、`mesh-node`、`node-import`、`node-runtime`、`outbound-http`、`outbound-hysteria2`、`outbound-iwan`、`outbound-mesh`、`outbound-mieru`、`outbound-shadowsocks`、`outbound-snell`、`outbound-socks`、`outbound-trojan`、`outbound-tuic`、`outbound-vless`、`outbound-vmess`、`outbound-wireguard`、`platform-linux`、`platform-windows`、`script-runtime`、`transport-xhttp`、`windows-cli` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | serde-saphyr | `config-core` | 待补 | 既有依赖（2026-12-09 前引入） |
+| cargo | serde-saphyr | `config-core` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | serde_json | `anixcore`、`config-core`、`control-domain`、`engine-embedded`、`engine-inbound`、`engine-native`、`engine-outbound`、`crates/*/fuzz`、`inbound-anytls`、`inbound-forward`、`inbound-hysteria2`、`inbound-iwan`、`inbound-naive`、`inbound-reverse-proxy`、`inbound-shadowsocks`、`inbound-snell`、`inbound-socks`、`inbound-transport`、`inbound-trojan`、`inbound-tuic`、`inbound-vless`、`inbound-vmess`、`linux-cli`、`mesh-bridge`、`mesh-node`、`node-import`、`node-runtime`、`outbound-http`、`outbound-hysteria2`、`outbound-iwan`、`outbound-mesh`、`outbound-mieru`、`outbound-shadowsocks`、`outbound-snell`、`outbound-socks`、`outbound-trojan`、`outbound-tuic`、`outbound-vless`、`outbound-vmess`、`outbound-wireguard`、`platform-linux`、`platform-windows`、`script-runtime`、`tls-mimic`、`transport-tls`、`transport-xhttp`、`windows-cli` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | sha2 | `engine-native`、`inbound-anytls`、`linux-cli`、`mesh-bridge`、`mesh-node`、`outbound-trojan`、`outbound-vmess` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | sha3 | `outbound-vmess` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
