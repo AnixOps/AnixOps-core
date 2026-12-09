@@ -9,12 +9,12 @@ The closed repository pins the released kernel on its main, and its RC workflow 
 core_ref to equal the pinned commit, so valid evidence comes from a branch whose only diff
 from main is the kernel pin. The gate therefore compares main...head_sha: head_sha must
 descend from the current main (status ahead/identical), every changed file must be a
-Cargo.toml or Cargo.lock (any directory), and the patch content of those files may only change
+modified (never added, removed or renamed) Cargo.toml or Cargo.lock (any directory), and the patch content of those files may only change
 the core pin lines (rev/version; see check_patch), so the workflow, scenarios and test code are
 byte-identical to main and the dependency graph cannot be forged on a branch. A file whose patch
 is absent (GitHub omits large diffs) fails closed. The repository is private and its name is not kept in this public repo: it
 comes from the BACKBONE_REPO variable, and the gate needs BACKBONE_TOKEN (a fine-grained
-PAT with read-only "Actions" on that repository). Without either the gate fails closed.
+PAT with read-only "Actions" and read-only "Contents" on that repository). Without either the gate fails closed.
 """
 import io
 import json
@@ -35,7 +35,7 @@ COMPARE_FILE_LIMIT = 300  # the compare API lists at most 300 files
 SETUP = (
     "Set the repository variable BACKBONE_REPO (owner/name of the closed-source repository) and "
     "the repository secret BACKBONE_READ_TOKEN (a fine-grained PAT limited to that repository "
-    "with read-only Actions permission) in this repository's Actions settings."
+    "with both read-only Actions and read-only Contents permissions) in this repository's Actions settings."
 )
 
 
@@ -142,7 +142,7 @@ def gh_api(path, params=None, binary=False):
         detail = proc.stderr.decode(errors="replace").strip()
         raise GateError(
             f"cannot read the closed-source repository ({path}): {detail}. The token may lack read "
-            f"access to its Actions data. {SETUP}"
+            f"access to its Actions and Contents data. {SETUP}"
         )
     return proc.stdout if binary else json.loads(proc.stdout)
 
@@ -185,6 +185,9 @@ def check_run(run, repo, api, sha):
     files = cmp.get("files")
     if not isinstance(files, list) or len(files) >= COMPARE_FILE_LIMIT:
         return "changed-file list is missing or truncated"
+    bad = sorted(f.get("filename", "?") for f in files if f.get("status") != "modified" or f.get("previous_filename"))
+    if bad:
+        return f"run commit adds, removes or renames files (only modified files are allowed): {', '.join(bad[:5])}"
     extra = sorted(f.get("filename", "?") for f in files if f.get("filename", "").split("/")[-1] not in PIN_FILES)
     if extra:
         return f"run commit changes files other than the kernel pin: {', '.join(extra[:5])}"

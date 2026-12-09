@@ -68,9 +68,9 @@ def lock_patch(**kw):
 
 
 def files(toml=None, lock=None):
-    return [{"filename": "Cargo.lock", "patch": lock_patch() if lock is None else lock},
-            {"filename": "apps/x/Cargo.toml", "patch": toml_patch() if toml is None else toml},
-            {"filename": "Cargo.toml", "patch": toml_patch()}]
+    return [{"filename": "Cargo.lock", "status": "modified", "patch": lock_patch() if lock is None else lock},
+            {"filename": "apps/x/Cargo.toml", "status": "modified", "patch": toml_patch() if toml is None else toml},
+            {"filename": "Cargo.toml", "status": "modified", "patch": toml_patch()}]
 
 
 PIN = files()
@@ -118,11 +118,21 @@ def main():
     assert not accepts(fake(make_zip(), run(event="pull_request"))), "non-dispatch run accepted"
     assert not accepts(fake(make_zip(), run(repository={"full_name": "x/y"}))), "other repo accepted"
     assert accepts(fake(make_zip(), run(), compare="identical")), "identical to main rejected"
-    assert accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "patch": toml_patch()}])), "pin-only rejected"
+    assert accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "status": "modified", "patch": toml_patch()}])), "pin-only rejected"
     assert accepts(fake(make_zip(), run(), compare="identical", files=[])), "identical rejected"
     assert accepts(fake(make_zip(), run(path=gate.WORKFLOW_PATH))), "workflow path without ref rejected"
     for extra in (".github/workflows/mesh-backbone-e2e.yml", ".github/scripts/x.sh", "crates/a/src/lib.rs", "Cargo.toml.sh"):
-        assert not accepts(fake(make_zip(), run(), files=PIN + [{"filename": extra, "patch": toml_patch()}])), f"extra file {extra} accepted"
+        assert not accepts(fake(make_zip(), run(), files=PIN + [{"filename": extra, "status": "modified", "patch": toml_patch()}])), f"extra file {extra} accepted"
+    for name, entry in {
+        "renamed": {"filename": "crates/b/Cargo.toml", "previous_filename": "crates/a/Cargo.toml", "status": "renamed", "patch": toml_patch()},
+        "renamed but marked modified": {"filename": "crates/b/Cargo.toml", "previous_filename": "crates/a/Cargo.toml", "status": "modified", "patch": toml_patch()},
+        "added": {"filename": "crates/a/Cargo.toml", "status": "added", "patch": toml_patch()},
+        "removed": {"filename": "crates/a/Cargo.toml", "status": "removed", "patch": toml_patch()},
+        "copied": {"filename": "crates/b/Cargo.toml", "status": "copied", "patch": toml_patch()},
+        "changed": {"filename": "crates/a/Cargo.toml", "status": "changed", "patch": toml_patch()},
+        "no status": {"filename": "crates/a/Cargo.toml", "patch": toml_patch()},
+    }.items():
+        assert not accepts(fake(make_zip(), run(), files=PIN + [entry])), f"{name} Cargo.toml accepted"
     # patch content: only the core pin lines (rev/version) may change
     assert accepts(fake(make_zip(), run(), files=files(lock=lock_patch(deps=["libc"])))), "core crate dep list in pinned block rejected"
     assert accepts(fake(make_zip(), run(), files=files(toml=toml_patch(["version = \"0.1.0\""], ["version = \"0.1.1\""])))), "bare version rejected"
@@ -151,12 +161,12 @@ def main():
     for name, patch in bad_lock.items():
         assert not accepts(fake(make_zip(), run(), files=files(lock=patch))), f"Cargo.lock {name} accepted"
     assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml"}])), "missing patch accepted"
-    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "patch": ""}])), "empty patch accepted"
+    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "status": "modified", "patch": ""}])), "empty patch accepted"
     assert not accepts(fake(make_zip(), run(), files=PIN[:1] + [{"filename": "Cargo.toml"}])), "one missing patch accepted"
     assert not accepts(fake(make_zip(), run(), compare="diverged")), "diverged accepted"
     assert not accepts(fake(make_zip(), run(), compare="behind")), "behind accepted"
     assert not accepts(fake(make_zip(), run(), files=None)), "missing files list accepted"
-    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "patch": toml_patch()}] * 300)), "truncated files list accepted"
+    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "status": "modified", "patch": toml_patch()}] * 300)), "truncated files list accepted"
     assert not accepts(fake(make_zip(), run(head_sha="short"))), "bad head_sha accepted"
     assert not accepts(fake(make_zip(), run(), expired=True)), "expired artifact accepted"
     assert not accepts(fake(make_zip(), run(), empty=True)), "no artifact accepted"
