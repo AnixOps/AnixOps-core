@@ -15,14 +15,14 @@ pub(super) struct Bridging {
     /// capability listed. It does not mean the host lock is held: that is
     /// taken only while a network carries an `external_bridge`
     /// ([`Bridging::take_bridge_lock`]).
-    bridges: bool,
+    pub(super) bridges: bool,
     /// The host lock, shared by the bridges and the routers of this
     /// process. Held only while one of them needs it.
     pub(super) held: Mutex<Held>,
     /// The last attempt to take the lock for a bridge failed (another
     /// process holds it, or the host directory is not fit); why. Only the
     /// networks that carry an `external_bridge` show it.
-    lock_denied: Mutex<Option<String>>,
+    pub(super) lock_denied: Mutex<Option<String>>,
     /// The host directory is not fit to hold the lock, found at the start-up
     /// cleanup of a left mark (spec §15.12 item 9). A node-wide alert. A lock
     /// another live process holds is not this: the mark is then that
@@ -43,19 +43,19 @@ pub(super) struct Bridging {
     /// tests); `None`: the mark is never written.
     pub(super) dir: Option<Arc<HostDir>>,
     #[cfg(target_os = "linux")]
-    routing: Routing,
+    pub(super) routing: Routing,
 }
 
 /// The host lock of this process, and who relies on it.
 #[derive(Default)]
-struct Held {
-    lock: Option<HostLock>,
+pub(super) struct Held {
+    pub(super) lock: Option<HostLock>,
     /// A network of this process has, or is about to install, a bridge.
-    bridges: bool,
+    pub(super) bridges: bool,
     /// How many subnet routers rely on it: one per running router
     /// ([`RouterTicket`]), reserved by [`Bridging::routers`]. The lock goes
     /// when the last router and the last bridge are gone.
-    routers: usize,
+    pub(super) routers: usize,
 }
 
 /// Lets go of what an apply took for its bridges when the apply is dropped
@@ -93,19 +93,19 @@ impl Drop for ApplyGuard {
 /// the first network needs one.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
-struct Routing {
-    state: Mutex<RoutingState>,
+pub(super) struct Routing {
+    pub(super) state: Mutex<RoutingState>,
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
-struct RoutingState {
+pub(super) struct RoutingState {
     /// The one attempt this process makes while the lock is held. The lock
     /// itself is in [`Bridging::held`]; when the last router and bridge let
     /// it go, a successful outcome is forgotten so that the next router
     /// takes the lock (and cleans up) afresh. A refusal stays for the life
     /// of the process.
-    outcome: Option<Result<(), RouterRefusal>>,
+    pub(super) outcome: Option<Result<(), RouterRefusal>>,
 }
 
 /// Why this process has no subnet router.

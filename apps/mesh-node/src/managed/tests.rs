@@ -10,8 +10,6 @@ use super::report::bridge_status;
 use super::report::fill_running;
 use super::*;
 #[cfg(target_os = "linux")]
-use mesh_bridge::apply::ALERT_IPV6_FORWARDING_OFF;
-#[cfg(target_os = "linux")]
 use mesh_bridge::lock::LOCK_RETRY;
 use mesh_bridge::Host as BridgeHost;
 #[cfg(target_os = "linux")]

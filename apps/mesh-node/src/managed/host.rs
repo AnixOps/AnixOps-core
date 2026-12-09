@@ -9,7 +9,7 @@ pub(super) struct HostHold {
     /// The network's name, for the log and [`UNDOING`].
     pub(super) network: String,
     pub(super) guard: Mutex<HostGuard>,
-    undoing: Mutex<Option<JoinHandle<()>>>,
+    pub(super) undoing: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl HostHold {
@@ -414,7 +414,7 @@ fn route_subnets(
 /// ([`Bridging::routers`]). Dropping it, after the router's table is gone,
 /// lets the last user release the lock and clean up the mark.
 #[cfg(target_os = "linux")]
-struct RouterTicket(Arc<Bridging>);
+pub(super) struct RouterTicket(pub(super) Arc<Bridging>);
 
 #[cfg(target_os = "linux")]
 impl Drop for RouterTicket {
@@ -427,12 +427,12 @@ impl Drop for RouterTicket {
 /// the mark stay while another router or a bridge runs, and go with the
 /// last one ([`RouterTicket`]).
 #[cfg(target_os = "linux")]
-struct RouterGuard {
-    router: mesh_bridge::Router,
-    dir: Arc<HostDir>,
+pub(super) struct RouterGuard {
+    pub(super) router: mesh_bridge::Router,
+    pub(super) dir: Arc<HostDir>,
     /// Declared last: dropped after the router, so the lock outlives its
     /// table, however the guard ends.
-    _ticket: RouterTicket,
+    pub(super) _ticket: RouterTicket,
 }
 
 #[cfg(target_os = "linux")]

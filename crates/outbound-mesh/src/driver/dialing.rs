@@ -12,8 +12,8 @@ use tokio::time::timeout;
 /// open; once one is, the attempt leaves it alone.
 #[derive(Default)]
 pub(super) struct Cancel {
-    flag: AtomicBool,
-    notify: Notify,
+    pub(super) flag: AtomicBool,
+    pub(super) notify: Notify,
 }
 
 impl Cancel {
@@ -818,9 +818,9 @@ async fn dial_udp(
     Ok(opened.elapsed())
 }
 
-struct UdpSession {
-    conn: ConnId,
-    magic: u64,
+pub(super) struct UdpSession {
+    pub(super) conn: ConnId,
+    pub(super) magic: u64,
 }
 
 /// Commands to the task of a local UDP socket.
@@ -856,12 +856,12 @@ pub(super) enum EndpointKind {
     Punch { reclaim: bool },
 }
 
-struct PendingDial {
-    magic: u64,
-    refused: Arc<AtomicBool>,
-    up: Option<Arc<AtomicBool>>,
-    deadline: Instant,
-    done: oneshot::Sender<bool>,
+pub(super) struct PendingDial {
+    pub(super) magic: u64,
+    pub(super) refused: Arc<AtomicBool>,
+    pub(super) up: Option<Arc<AtomicBool>>,
+    pub(super) deadline: Instant,
+    pub(super) done: oneshot::Sender<bool>,
 }
 
 /// Opens a session of the node on `socket`: the connection's reader and
