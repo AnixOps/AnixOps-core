@@ -171,6 +171,37 @@ let Initiator(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
     )
   ).
 
+(* ---------- 只发消息 1 的发起方（证书 / 网络图场景用）----------
+   cert-graph、cert-revoke 系列只问「响应方 R 接受了什么证书」，RAcceptC 在 R 处理完消息 1 与图记录时就已发生；
+   发起方之后的步骤（验 R 的证书、处理消息 2、密钥确认包）既不影响 R 对消息 1 的判定，也不向攻击者泄露能影响该判定的秘密。
+   所以这些场景里的诚实发起方只做到发出消息 1，不再验证 R 的证书、不再接收消息 2：这是一个只针对「响应方接受了什么」的查询的化简，
+   发起方的证书检查由 hs-base、cert-rot-old-graph 等用完整的 Initiator 覆盖。rs：R 的静态公钥（网络图里的记录给出它）。 *)
+
+let InitM1(nid: bitstring, suite: bitstring, pr: bitstring, sI: scalar, certI: bitstring, nodeI: bitstring, nodeRr: bitstring, rs: point) =
+  new e: scalar;
+  new ksk: kemsk;
+  new sidx: bitstring;
+  new ts: bitstring;
+  let rspubb = pb(rs) in
+  let h0 = hash(pname) in
+  let h1 = mixh(h0, pr) in
+  let h2 = mixh(h1, rspubb) in
+  let epb = pb(pubof(e)) in
+  let h3 = mixh(h2, epb) in
+  let esv = sb(dh(rs, e)) in
+  let ck1 = kdf_ck(h0, esv) in
+  let k1 = kdf_k(h0, esv) in
+  let c1 = aenc(k1, n0, h3, kpkb(kempub(ksk))) in
+  let h4 = mixh(h3, c1) in
+  let spubI = pb(pubof(sI)) in
+  let c2 = aenc(k1, n1, h4, spubI) in
+  let h5 = mixh(h4, c2) in
+  let ssv = sb(dh(rs, sI)) in
+  let k2 = kdf_k(ck1, ssv) in
+  let c3 = aenc(k2, n0, h5, p1(suite, sidx, ts, certI)) in
+  event IBegin(nodeI, nodeRr, nid, suite, sidx, spubI, rspubb);
+  out(c, m1(sidx, epb, c1, c2, c3)).
+
 (* ---------- 响应方收尾：证书验证通过之后，发出消息 2 ----------
    hn1 / hn2：被视为诚实的两个节点；只对它们发 sec_r。 *)
 
