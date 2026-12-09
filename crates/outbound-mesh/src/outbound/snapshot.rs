@@ -351,6 +351,24 @@ fn own(view: &NetworkView<'_>, now: SystemTime) -> Value {
         "staticKey".into(),
         json!(view.static_key.as_ref().map(encode_key)),
     );
+    // This node's NAT (spec §20.1): `null` until a running node has a
+    // snapshot.
+    if let Some(nat) = view
+        .joined
+        .as_ref()
+        .and_then(|joined| joined.snapshot.nat.as_ref())
+    {
+        own.insert(
+            "nat".into(),
+            json!({
+                "type": nat.class,
+                "code": nat.code,
+                "mappedV4": nat.mapped_v4.map(|address| address.to_string()),
+                "mappedV6": nat.mapped_v6.map(|address| address.to_string()),
+                "checkedAt": nat.checked_at,
+            }),
+        );
+    }
     Value::Object(own)
 }
 
@@ -453,6 +471,10 @@ fn member_value(
             "reason": direct.reason,
             "failures": direct.failures,
         });
+        // How the connection that is up came up, when this node knows.
+        if let Some(method) = direct.method {
+            value["direct"]["method"] = json!(method);
+        }
     }
     // `role` is only given for a border node, which only the configured
     // `region_info` can tell (no flag on the wire).
@@ -1141,6 +1163,7 @@ mod tests {
                 state: "backoff",
                 reason: Some("all_candidates_failed"),
                 failures: 2,
+                method: None,
             }),
             ..member(9, "10.144.0.9", &[], vec![3])
         };

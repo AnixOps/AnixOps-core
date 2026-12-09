@@ -64,6 +64,7 @@ pub mod driver;
 pub mod legacy;
 pub mod legacy_forwarding;
 pub mod link;
+pub mod nat;
 pub mod net;
 pub mod node;
 #[cfg(feature = "outbound")]
@@ -77,6 +78,7 @@ pub mod rpc;
 pub mod scope;
 pub mod secure;
 pub mod status;
+pub mod stun;
 pub mod waypoint;
 pub mod wire;
 

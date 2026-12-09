@@ -94,13 +94,16 @@ def toml_text(config):
 
 
 def peer_config(name, address, *, network=NETWORK, secret=None, listeners=("tcp", "udp"),
-                dial=(), secure=False, keys=None, encryption=True, proxy=()):
+                dial=(), secure=False, keys=None, encryption=True, proxy=(), punch=(),
+                ):
     """The original node's configuration for one lab machine.
 
     `dial` is a list of (address, transport) pairs. Hole punching, UPnP and
     STUN are off: the lab has no NAT and no internet, and the scenarios must
     be deterministic. `keys` is a (private, public) pair of base64 X25519
-    keys, used with `secure`.
+    keys, used with `secure`. `punch`: a list of `host:port` STUN servers; when
+    given, UDP hole punching is on and the node asks those servers for its
+    mapping (scenario I13, the only one that needs it).
     """
     config = {
         "instance_name": name,
@@ -122,6 +125,9 @@ def peer_config(name, address, *, network=NETWORK, secret=None, listeners=("tcp"
             "disable_upnp": True,
         },
     }
+    if punch:
+        config["stun_servers"] = list(punch)
+        config["flags"]["disable_udp_hole_punching"] = False
     if secure:
         if keys is None:
             raise LabError("a secure-mode peer needs its key pair")
@@ -441,6 +447,57 @@ def i12_automatic_direct(lab):
     y_m.reach(V1, 20)
 
 
+def nat_router(lab, name, wan_host, lan_base, host_name):
+    """A host behind its own masquerading router on wan1. The router keeps
+    source ports (an endpoint-independent mapping, a cone NAT). Returns the
+    host's machine."""
+    router, host = lab.machine(f"r{name}"), lab.machine(host_name)
+    wan, _ = lab.attach(router, "wan1", wan_host)
+    lab.lan(router, host, lan_base)
+    router.sysctl("net.ipv4.ip_forward", "1")
+    router.exec(["nft", "add", "table", "ip", "nat"])
+    router.exec(["nft", "add", "chain", "ip", "nat", "post",
+                 "{ type nat hook postrouting priority 100 ; }"])
+    router.exec(["nft", "add", "rule", "ip", "nat", "post", "oifname", wan, "masquerade"])
+    return host
+
+
+def i13_nat_punch(lab):
+    """X (original) and Y (ours) sit behind cone NATs; Z and W (ours) are
+    public, Z is the bootstrap peer of both and the two STUN servers. The
+    two end up connected to each other directly (spec §20.3); with Z gone
+    they still reach each other."""
+    z_m, w_m = lab.machine("z"), lab.machine("w")
+    lab.segment("wan1", WAN1)
+    _, wz = lab.attach(z_m, "wan1", 3)
+    _, ww = lab.attach(w_m, "wan1", 4)
+    x_m = nat_router(lab, "x", 11, "192.168.21", "x")
+    y_m = nat_router(lab, "y", 12, "192.168.22", "y")
+    stun = [f"{wz}:{LISTEN_PORT}", f"{ww}:{LISTEN_PORT}"]
+    z = ours(lab, z_m, "Z", V3, listen=True)
+    ours(lab, w_m, "W", "10.126.126.4", peers=[(wz, "tcp")], listen=True)
+    start_peer(lab, x_m, "X", va(V1), listeners=(), dial=[(wz, "tcp")], punch=stun)
+    config = mesh_config(lab, "Y", NETWORK, va(V2), kind="legacy", secure=False,
+                         cipher="aes-gcm", peers=[(wz, "tcp")], listen=False,
+                         node_extra={"stun": stun})
+    y = lab.node(y_m, "Y", config).start()
+    both_ways(lab, x_m, V1, y_m, V2)
+    id_z = z.wait_status(lambda status: "peer_id" in status, REACH, "a status line")["peer_id"]
+    # Direct: Y has X as a neighbour next to Z (and W, a bootstrap peer's
+    # peer, which it may connect to as well).
+    y.wait_status(lambda status: any(member.get("connection") == "direct" and member.get("hops") == 0
+                                     and member.get("peer_id") != id_z
+                                     for member in status.get("members", []))
+                  and len(status.get("neighbours", [])) >= 2, 90, "X as a direct neighbour of Y")
+    nat = (y.last_status().get("nat") or {}).get("type")
+    if nat != "cone":
+        raise LabError(f"Y's NAT is {nat!r}, not cone: {y.last_status()}")
+    stream(lab, x_m, y_m, V2)
+    z.stop()
+    x_m.reach(V2, 20)
+    y_m.reach(V1, 20)
+
+
 # Management API: the failure codes docs/architecture/mesh-status.md lists.
 MODE_CODES = {"security_mismatch"}
 SECRET_CODES = {"secret_mismatch"}
@@ -576,13 +633,14 @@ ENABLED = {
     "I08": (i08_mode_mismatch, "加密模式不一致：不通，且我方节点明确报告原因", ["R2"]),
     "I09": (i09_secret_mismatch, "网络密钥不一致：不通，且我方节点明确报告原因", ["R2"]),
     "I10": (i10_explicit_unencrypted, "显式不加密：两端都选择不加密时互通", ["R1", "R14"]),
+    "I13": (i13_nat_punch, "原版节点与我方节点各在锥形 NAT 后，经打洞直连", ["R1", "R7"]),
     "I12": (i12_automatic_direct, "原版节点与我方节点只配同一个引导对端，仍自动直连", ["R1", "R7"]),
 }
 
 # id: (title, requirements, why it cannot run in this lab)
 PENDING = {
     "I11": ("原版节点与我方节点经 NAT 打洞建立直连", ["R1"],
-            "实验床没有 NAT 设备与可用的公网探测服务，对端的打洞选项也在这里关闭以保证确定性"),
+            "锥形 NAT 的打洞已由 I13 覆盖；对称 NAT 的打洞（规范 §20.3 方法 3–5）我方尚未实现"),
 }
 
 

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::config::{NetworkKind, Role, Transport};
 use crate::net::IpNet;
+use crate::nat::Endpoint;
+use crate::stun::NatClass;
 use crate::route::messages::{decode_ipv4, decode_ipv6, encode_ipv4, encode_ipv6};
 use crate::wire::pb::{PbError, Reader, Writer};
 
@@ -22,6 +24,40 @@ pub const SERVICE: &str = "DirectConnectorRpc";
 pub const METHOD_GET_IP_LIST: u32 = 1;
 /// `SendUdpHolePunchPacket` method.
 pub const METHOD_SEND_UDP_HOLE_PUNCH_PACKET: u32 = 2;
+
+/// Service name of the hole punching methods (spec §11.4, §20.3).
+pub const PUNCH_SERVICE: &str = "UdpHolePunchRpc";
+/// `SelectPunchListener` method.
+pub const METHOD_SELECT_PUNCH_LISTENER: u32 = 1;
+/// `SendPunchPacketCone` method.
+pub const METHOD_SEND_PUNCH_PACKET_CONE: u32 = 2;
+
+/// Packets per batch of a `SendPunchPacketCone` call at most (a larger
+/// request is cut down to it).
+pub const CONE_MAX_PER_BATCH: u32 = 4;
+/// Batches of one call at most.
+pub const CONE_MAX_BATCHES: u32 = 10;
+/// Shortest wait between batches, in milliseconds.
+pub const CONE_MIN_INTERVAL_MS: u32 = 100;
+/// Packets of one call at most, whatever the product of the three.
+pub const CONE_MAX_PACKETS: u32 = 40;
+/// What this node asks for (spec §20.3 step 2): 2 packets, 5 batches, 400 ms
+/// apart.
+pub const CONE_ASK: ConeSchedule = ConeSchedule {
+    per_batch: 2,
+    batches: 5,
+    interval_ms: 400,
+};
+/// Time between the `SendPunchPacketCone` call and the first Syn (spec
+/// §20.3 step 3); the Syn also waits for the answer to the call.
+pub const PUNCH_SYN_DELAY: Duration = Duration::from_millis(200);
+/// Time a step of a punch (an answer to a call) may take.
+pub const PUNCH_STEP_TIMEOUT: Duration = Duration::from_secs(6);
+/// Wait before the first Syn to a UDP candidate that the member was asked to
+/// punch towards (spec §20.2 step 3), so that its packet leads the Syn.
+pub const ASSIST_DELAY: Duration = Duration::from_millis(250);
+/// UDP ports of one member `SendUdpHolePunchPacket` is asked for.
+pub const MAX_ASSIST_PORTS: usize = 2;
 
 /// Most candidate endpoints tried for one member in one attempt.
 pub const MAX_CANDIDATES: usize = 16;
@@ -169,6 +205,213 @@ impl HolePunchRequest {
             listener_port,
         })
     }
+}
+
+/// `UdpHolePunchRpc.SelectPunchListener` request (spec §20.3 step 1): 1
+/// `bool` `force_new`, 2 `bool` `prefer_port_mapping`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectRequest {
+    pub force_new: bool,
+    pub prefer_port_mapping: bool,
+}
+
+impl SelectRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer
+            .bool(1, self.force_new)
+            .bool(2, self.prefer_port_mapping);
+        writer.finish()
+    }
+
+    pub fn decode(message: &[u8]) -> Result<Self, PbError> {
+        let mut request = Self::default();
+        let mut reader = Reader::new(message);
+        while let Some((field, value)) = reader.next()? {
+            match field {
+                1 => request.force_new = value.bool(field)?,
+                2 => request.prefer_port_mapping = value.bool(field)?,
+                _ => {}
+            }
+        }
+        Ok(request)
+    }
+}
+
+/// The `SelectPunchListener` answer: 1 SocketAddr, the mapped address of
+/// the chosen socket.
+pub fn encode_select_response(mapped: SocketAddr) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.message(1, &encode_socket_addr(mapped));
+    writer.finish()
+}
+
+pub fn decode_select_response(message: &[u8]) -> Result<SocketAddr, PbError> {
+    let mut mapped = None;
+    let mut reader = Reader::new(message);
+    while let Some((field, value)) = reader.next()? {
+        if field == 1 {
+            mapped = Some(decode_socket_addr(value.bytes(field)?)?);
+        }
+    }
+    mapped.ok_or(PbError::BadValue(1))
+}
+
+/// How many packets `SendPunchPacketCone` sends and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConeSchedule {
+    /// Packets in each batch.
+    pub per_batch: u32,
+    pub batches: u32,
+    /// Milliseconds between batches.
+    pub interval_ms: u32,
+}
+
+/// Longest wait between batches, in milliseconds.
+pub const CONE_MAX_INTERVAL_MS: u32 = 2000;
+
+impl ConeSchedule {
+    /// The request cut down to this node's limits: at most
+    /// [`CONE_MAX_PER_BATCH`] packets a batch, [`CONE_MAX_BATCHES`] batches,
+    /// at least [`CONE_MIN_INTERVAL_MS`] (and at most
+    /// [`CONE_MAX_INTERVAL_MS`]) between them, [`CONE_MAX_PACKETS`] in all.
+    /// `None` for a request that asks for no packet at all.
+    pub fn clamped(self) -> Option<Self> {
+        if self.per_batch == 0 || self.batches == 0 {
+            return None;
+        }
+        let per_batch = self.per_batch.min(CONE_MAX_PER_BATCH);
+        let batches = self
+            .batches
+            .min(CONE_MAX_BATCHES)
+            .min(CONE_MAX_PACKETS / per_batch);
+        Some(Self {
+            per_batch,
+            batches,
+            interval_ms: self
+                .interval_ms
+                .clamp(CONE_MIN_INTERVAL_MS, CONE_MAX_INTERVAL_MS),
+        })
+    }
+
+    /// Packets the schedule sends.
+    pub fn packets(&self) -> u32 {
+        self.per_batch * self.batches
+    }
+}
+
+/// `UdpHolePunchRpc.SendPunchPacketCone` request (spec §20.3 step 2): 1
+/// SocketAddr `listener_mapped_addr` (the receiver's own mapped address, to
+/// say which socket sends), 2 SocketAddr `dest_addr` (the caller's mapped
+/// address, where the packets go), 3 `uint32` `transaction_id`, 4 `uint32`
+/// packets a batch, 5 `uint32` batches, 6 `uint32` milliseconds between
+/// batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConeRequest {
+    pub listener_mapped: SocketAddr,
+    pub dest: SocketAddr,
+    pub transaction_id: u32,
+    pub schedule: ConeSchedule,
+}
+
+impl ConeRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer
+            .message(1, &encode_socket_addr(self.listener_mapped))
+            .message(2, &encode_socket_addr(self.dest))
+            .u32(3, self.transaction_id)
+            .u32(4, self.schedule.per_batch)
+            .u32(5, self.schedule.batches)
+            .u32(6, self.schedule.interval_ms);
+        writer.finish()
+    }
+
+    pub fn decode(message: &[u8]) -> Result<Self, PbError> {
+        let mut listener_mapped = None;
+        let mut dest = None;
+        let mut request = ConeSchedule {
+            per_batch: 0,
+            batches: 0,
+            interval_ms: 0,
+        };
+        let mut transaction_id = 0;
+        let mut reader = Reader::new(message);
+        while let Some((field, value)) = reader.next()? {
+            match field {
+                1 => listener_mapped = Some(decode_socket_addr(value.bytes(field)?)?),
+                2 => dest = Some(decode_socket_addr(value.bytes(field)?)?),
+                3 => transaction_id = value.u32(field)?,
+                4 => request.per_batch = value.u32(field)?,
+                5 => request.batches = value.u32(field)?,
+                6 => request.interval_ms = value.u32(field)?,
+                _ => {}
+            }
+        }
+        Ok(Self {
+            listener_mapped: listener_mapped.ok_or(PbError::BadValue(1))?,
+            dest: dest.ok_or(PbError::BadValue(2))?,
+            transaction_id,
+            schedule: request,
+        })
+    }
+}
+
+/// What a node does when the direct candidates of a member failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PunchDecision {
+    /// Hole punching may work: try it.
+    Go,
+    /// It cannot, or there is nothing to punch; the attempt fails with this
+    /// reason, or with the reason of the failed dialling when `None`.
+    Skip(Option<Reason>),
+}
+
+/// Whether to punch, from the NAT classes of this node and the member
+/// (spec §20.3, "我方设计"): hole punching helps when at least one end is
+/// behind a NAT and not both are symmetric; a node that does not know its
+/// own NAT cannot tell the member where to send. The classes are the
+/// node's own measurement and the member's announced `udp_nat`.
+pub fn punch_decision(own: NatClass, peer: NatClass) -> PunchDecision {
+    match (own, peer) {
+        (NatClass::Unknown, NatClass::Cone | NatClass::Symmetric) => {
+            PunchDecision::Skip(Some(Reason::NatUnknown))
+        }
+        (NatClass::Unknown, _) | (NatClass::Open, NatClass::Open) => PunchDecision::Skip(None),
+        (NatClass::Symmetric, NatClass::Symmetric) => {
+            PunchDecision::Skip(Some(Reason::SymmetricNat))
+        }
+        _ => PunchDecision::Go,
+    }
+}
+
+/// Where the hole punching of one member is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PunchStep {
+    /// `SelectPunchListener` was asked; the call times out at `deadline`.
+    Selecting { deadline: Instant },
+    /// `SendPunchPacketCone` was asked for the member's socket at `remote`.
+    /// The Syn goes out at `syn_at` or when the answer arrives, whichever is
+    /// later (spec §20.3 step 3).
+    Sending {
+        remote: SocketAddr,
+        syn_at: Instant,
+        answered: bool,
+        deadline: Instant,
+    },
+    /// The Syn went out; the driver reports how it ended.
+    Dialing,
+}
+
+/// The hole punching this node runs towards one member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PunchSession {
+    pub attempt: u64,
+    /// The local socket the Syn leaves from.
+    pub endpoint: Endpoint,
+    /// That socket's mapped address, where the member sends its packets.
+    pub local: SocketAddr,
+    pub step: PunchStep,
 }
 
 /// `SocketAddr` (spec §2.2): 1 Ipv4Addr or 2 Ipv6Addr, 3 `uint32` port.
@@ -406,6 +649,14 @@ pub enum Reason {
     NoRouteInfo,
     /// Waiting for a free place among [`MAX_CONCURRENT`] attempts.
     Queued,
+    /// Both ends are behind a symmetric NAT (or the member is, and it asks
+    /// not to be connected to): hole punching cannot work (spec §20.3).
+    SymmetricNat,
+    /// Hole punching was tried and no connection came up.
+    PunchFailed,
+    /// The direct candidates failed and this node does not know its own
+    /// NAT type (no STUN answer), so it cannot punch.
+    NatUnknown,
 }
 
 impl Reason {
@@ -419,8 +670,40 @@ impl Reason {
             Reason::OnDemandIdle => "on_demand_idle",
             Reason::NoRouteInfo => "no_route_info",
             Reason::Queued => "queued",
+            Reason::SymmetricNat => "symmetric_nat",
+            Reason::PunchFailed => "punch_failed",
+            Reason::NatUnknown => "nat_unknown",
         }
     }
+}
+
+/// How a direct connection came up (`members[].direct.method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    /// By dialling an address the member listens on (spec §20.2).
+    Listener,
+    /// By hole punching (spec §20.3).
+    Punch,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Listener => "listener",
+            Method::Punch => "punch",
+        }
+    }
+}
+
+/// Where an attempt to connect to a member is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Waiting for the member's address list.
+    Asking,
+    /// Dialling its candidates.
+    Dialing,
+    /// Hole punching.
+    Punching,
 }
 
 /// The direct connection to one member, for the status.
@@ -430,6 +713,10 @@ pub struct Status {
     pub reason: Option<Reason>,
     /// Failed attempts in a row.
     pub failures: u32,
+    /// How the connection came up, while `state` is `connected` and this
+    /// node's own attempt made it; `None` otherwise (a connection the
+    /// member opened to this node is not told apart).
+    pub method: Option<Method>,
 }
 
 /// What [`Connector::round`] needs to know about a member.
@@ -463,6 +750,8 @@ enum Stage {
     Asking(u64),
     /// Dialling the candidates of this attempt.
     Dialing(u64),
+    /// Hole punching, after the candidates failed (spec §20.3).
+    Punching(u64),
 }
 
 struct Entry {
@@ -470,6 +759,8 @@ struct Entry {
     failures: u32,
     retry_at: Option<Instant>,
     shown: Status,
+    /// How the connection that is up came up.
+    method: Option<Method>,
 }
 
 impl Entry {
@@ -482,7 +773,9 @@ impl Entry {
                 state: State::NotAttempted,
                 reason: Some(Reason::NoRouteInfo),
                 failures: 0,
+                method: None,
             },
+            method: None,
         }
     }
 
@@ -491,6 +784,11 @@ impl Entry {
             state,
             reason,
             failures: self.failures,
+            method: if state == State::Connected {
+                self.method
+            } else {
+                None
+            },
         };
     }
 }
@@ -572,6 +870,12 @@ impl Connector {
                     plan.cancel.push(member.peer);
                     trying = trying.saturating_sub(1);
                 }
+                // The attempt in progress is the one that made it.
+                match entry.stage {
+                    Stage::Punching(_) => entry.method = Some(Method::Punch),
+                    Stage::Asking(_) | Stage::Dialing(_) => entry.method = Some(Method::Listener),
+                    Stage::Idle => {}
+                }
                 entry.stage = Stage::Idle;
                 entry.failures = 0;
                 entry.retry_at = None;
@@ -581,6 +885,7 @@ impl Connector {
             // The direct connection ended: the next attempt waits, so that
             // a peer that keeps closing it is not dialled every second.
             if entry.shown.state == State::Connected {
+                entry.method = None;
                 entry.retry_at = Some(now + REDIAL_AFTER_SUCCESS);
                 entry.show(State::Backoff, Some(Reason::ConnectionEnded));
             }
@@ -629,11 +934,45 @@ impl Connector {
         plan
     }
 
+    /// Records how the connection to `peer` came up when no attempt of this
+    /// node's own did (see [`Status::method`]); only while it is up.
+    pub fn note_method(&mut self, peer: u32, method: Method) {
+        if let Some(entry) = self.entries.get_mut(&peer) {
+            if entry.method.is_none() && entry.shown.state == State::Connected {
+                entry.method = Some(method);
+                entry.show(State::Connected, None);
+            }
+        }
+    }
+
     /// Whether `attempt` is the one in progress for `peer`.
     pub fn is_current(&self, peer: u32, attempt: u64) -> bool {
-        self.entries.get(&peer).is_some_and(|entry| {
-            entry.stage == Stage::Asking(attempt) || entry.stage == Stage::Dialing(attempt)
-        })
+        self.phase(peer, attempt).is_some()
+    }
+
+    /// Where `attempt` is, if it is the one in progress for `peer`.
+    pub fn phase(&self, peer: u32, attempt: u64) -> Option<Phase> {
+        self.entries
+            .get(&peer)
+            .and_then(|entry| match entry.stage {
+                Stage::Asking(current) if current == attempt => Some(Phase::Asking),
+                Stage::Dialing(current) if current == attempt => Some(Phase::Dialing),
+                Stage::Punching(current) if current == attempt => Some(Phase::Punching),
+                _ => None,
+            })
+    }
+
+    /// The candidates failed and the attempt goes on with hole punching.
+    /// `false` when `attempt` is not the one in progress.
+    pub fn punching(&mut self, peer: u32, attempt: u64) -> bool {
+        if !self.is_current(peer, attempt) {
+            return false;
+        }
+        if let Some(entry) = self.entries.get_mut(&peer) {
+            entry.stage = Stage::Punching(attempt);
+            entry.show(State::Trying, None);
+        }
+        true
     }
 
     /// The address list arrived and has candidates: the attempt dials.
@@ -1289,5 +1628,78 @@ mod tests {
         for accepted in ["198.51.100.7:5", "192.168.1.5:40000", "[2001:db8::1]:5"] {
             assert!(punch_target_ok(accepted.parse().unwrap()), "{accepted}");
         }
+    }
+
+    #[test]
+    fn punch_requests_round_trip() {
+        let select = SelectRequest {
+            force_new: true,
+            prefer_port_mapping: false,
+        };
+        assert_eq!(SelectRequest::decode(&select.encode()).unwrap(), select);
+        assert_eq!(
+            SelectRequest::decode(&[]).unwrap(),
+            SelectRequest::default()
+        );
+        let mapped: SocketAddr = "203.0.113.7:40001".parse().unwrap();
+        assert_eq!(
+            decode_select_response(&encode_select_response(mapped)).unwrap(),
+            mapped
+        );
+        assert!(decode_select_response(&[]).is_err());
+
+        let cone = ConeRequest {
+            listener_mapped: mapped,
+            dest: "198.51.100.9:5000".parse().unwrap(),
+            transaction_id: 77,
+            schedule: CONE_ASK,
+        };
+        assert_eq!(ConeRequest::decode(&cone.encode()).unwrap(), cone);
+        // Both addresses are required.
+        assert!(ConeRequest::decode(&[]).is_err());
+    }
+
+    #[test]
+    fn the_cone_schedule_is_cut_down_to_the_limits() {
+        let asked = |per_batch, batches, interval_ms| ConeSchedule {
+            per_batch,
+            batches,
+            interval_ms,
+        };
+        assert_eq!(CONE_ASK.clamped(), Some(CONE_ASK));
+        assert_eq!(asked(0, 5, 400).clamped(), None);
+        assert_eq!(asked(2, 0, 400).clamped(), None);
+        let huge = asked(u32::MAX, u32::MAX, 0).clamped().unwrap();
+        assert_eq!(huge.per_batch, CONE_MAX_PER_BATCH);
+        assert!(huge.batches <= CONE_MAX_BATCHES);
+        assert!(huge.packets() <= CONE_MAX_PACKETS);
+        assert_eq!(huge.interval_ms, CONE_MIN_INTERVAL_MS);
+        assert_eq!(
+            asked(1, 1, u32::MAX).clamped().unwrap().interval_ms,
+            CONE_MAX_INTERVAL_MS
+        );
+    }
+
+    #[test]
+    fn punching_depends_on_both_nat_classes() {
+        use NatClass::{Cone, Open, Symmetric, Unknown};
+        let go = PunchDecision::Go;
+        assert_eq!(punch_decision(Cone, Cone), go);
+        assert_eq!(punch_decision(Cone, Open), go);
+        assert_eq!(punch_decision(Open, Cone), go);
+        assert_eq!(punch_decision(Cone, Symmetric), go);
+        assert_eq!(punch_decision(Symmetric, Cone), go);
+        // Nothing to punch: the reason stays the dialling's.
+        assert_eq!(punch_decision(Open, Open), PunchDecision::Skip(None));
+        assert_eq!(punch_decision(Unknown, Open), PunchDecision::Skip(None));
+        assert_eq!(punch_decision(Unknown, Unknown), PunchDecision::Skip(None));
+        assert_eq!(
+            punch_decision(Unknown, Cone),
+            PunchDecision::Skip(Some(Reason::NatUnknown))
+        );
+        assert_eq!(
+            punch_decision(Symmetric, Symmetric),
+            PunchDecision::Skip(Some(Reason::SymmetricNat))
+        );
     }
 }
