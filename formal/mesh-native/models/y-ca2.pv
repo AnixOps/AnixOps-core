@@ -1,7 +1,6 @@
-(* hs-pq-classical-broken：混合性质之一（F4，规格 §16 F4；§3.9 第 2 点）。「经典破解阶段」：握手在相位 0 完成，
-   进入相位 1 后，把所有 X25519 秘密（双方静态标量与每次握手的临时标量）和网络 CA 签名私钥交给攻击者，
-   即先存后解的攻击者日后破解了 X25519 与 Ed25519。ML-KEM 保持安全：临时 ML-KEM 私钥不泄露。
-   会话秘密仍须保密。 *)
+(* hs-ca-compromise：网络 CA 签名私钥在相位 0 泄露（面板被攻陷，T2，规格 §15.1、§15.3 第 7 点）。
+   攻击者可以签发任意证书与成员记录，对**之后新建**的会话做中间人；未配置离线根的网络里这是明确的残余风险。
+   已建立会话不受影响的部分见 hs-fs.pv（CA 密钥在握手之后泄露）。 *)
 
 (* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
    规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
@@ -9,17 +8,12 @@
    在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
 restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
   event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
-(* F4a：X25519 全部被破解、ML-KEM 安全时，会话流量保密 *)
-(* EXPECT: true *)
-query attacker(sec_i).
-
-(* EXPECT: true *)
-query attacker(sec_r).
-
-(* 可达性对照：本场景的参数下诚实握手走得通（否则上面的「true」可能是空真） *)
+(* 新会话的认证失效：攻击者伪造 A 的证书与记录（用自己的静态密钥）即可被 B 接受 *)
 (* EXPECT: false *)
-query n: bitstring, s: bitstring, sr: bitstring, k1: bitstring, k2: bitstring;
-  event(RConfirmed(nodeA, nodeB, n, s, sr, k1, k2)) ==> false.
+query a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  inj-event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(a, b, n, su, s, sr, ka, kb, k1, k2)).
+
+(* 新会话的秘密泄露 *)
 
 process
   new sA: scalar;
@@ -32,15 +26,10 @@ process
   let recB = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB) in
   event CAIssued(nodeA, spA);
   event CAIssued(nodeB, spB);
-  insert tab_static(sA);
-  insert tab_static(sB);
   out(c, (vkof(kca), certA, certB, recA, recB));
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
-  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeA, true, true, true, true, false)
-  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
   | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
-  | (phase 1; !(get tab_static(x: scalar) in out(c, x)))
-  | (phase 1; !(get tab_eph(y: scalar) in out(c, y)))
-  | (phase 1; CASignOracle(kca))
+  | (!(in(c, x: bitstring); let cb = mkcert(kca, nid1, nodeB, x, sgB, auB, gen1, wBoth) in out(c, (cb, mkrec(kca, v1, nid1, nodeB, x, sgB, auB, cb)))))
+  | (!(in(c, x: bitstring); let ca = mkcert(kca, nid1, nodeA, x, sgA, auRW, gen1, wBoth) in out(c, (ca, mkrec(kca, v1, nid1, nodeA, x, sgA, auRW, ca)))))
   )
