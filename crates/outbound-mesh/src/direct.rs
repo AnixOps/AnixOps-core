@@ -358,9 +358,10 @@ pub fn backoff_delay(failures: u32, jitter: u32) -> Duration {
     let base = (BACKOFF_MIN.as_millis() as u64)
         .saturating_mul(1u64 << doubled)
         .min(BACKOFF_MAX.as_millis() as u64);
-    // 800..=1200 per mille.
-    let permille = 800 + u64::from(jitter) * 400 / u64::from(u32::MAX);
-    Duration::from_millis(base * permille / 1000).min(BACKOFF_MAX)
+    // 800_000..=1_200_000 per million: fine enough that the middle of the
+    // spread is the plain value to well under a millisecond per second.
+    let ppm = 800_000 + u64::from(jitter) * 400_000 / u64::from(u32::MAX);
+    Duration::from_micros(base * ppm / 1000).min(BACKOFF_MAX)
 }
 
 /// What the status shows about the direct connection to a member
