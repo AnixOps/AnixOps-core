@@ -281,13 +281,13 @@ def stream(lab, client, server, address, port=STREAM_PORT):
 
 
 def ours(lab, machine, name, address, *, network=NETWORK, secure=False, cipher="aes-gcm",
-         peers=(), listen=True, relay=None, secret=None, advertise=()):
+         peers=(), listen=True, relay=None, secret=None, advertise=(), debug=False):
     """An `anixops-mesh run` node in the original's mode: a legacy network,
     default handshake or secure mode."""
     config = mesh_config(lab, name, network, va(address), kind="legacy", secure=secure,
                          cipher=None if secure else cipher, peers=peers, listen=listen,
                          relay=relay, secret=secret, advertise=advertise)
-    return lab.node(machine, name, config).start()
+    return lab.node(machine, name, config, debug=debug).start()
 
 
 def pair_lab(lab):
@@ -427,7 +427,7 @@ def i12_automatic_direct(lab):
     lab.attach(x_m, "wan1", 1)
     lab.attach(y_m, "wan1", 2)
     _, wz = lab.attach(z_m, "wan1", 3)
-    z = ours(lab, z_m, "Z", V3, listen=True)
+    z = ours(lab, z_m, "Z", V3, listen=True, debug=True)
     start_peer(lab, x_m, "X", va(V1), dial=[(wz, "tcp")])
     y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=True)
     both_ways(lab, x_m, V1, y_m, V2)
@@ -493,13 +493,13 @@ def i13_body(lab):
     x_m = nat_router(lab, "x", 11, "192.168.21", "x")
     y_m = nat_router(lab, "y", 12, "192.168.22", "y")
     stun = [f"{wz}:{LISTEN_PORT}", f"{ww}:{LISTEN_PORT}"]
-    z = ours(lab, z_m, "Z", V3, listen=True)
-    w = ours(lab, w_m, "W", "10.126.126.4", peers=[(wz, "tcp")], listen=True)
+    z = ours(lab, z_m, "Z", V3, listen=True, debug=True)
+    w = ours(lab, w_m, "W", "10.126.126.4", peers=[(wz, "tcp")], listen=True, debug=True)
     start_peer(lab, x_m, "X", va(V1), listeners=(), dial=[(wz, "tcp")], punch=stun)
     config = mesh_config(lab, "Y", NETWORK, va(V2), kind="legacy", secure=False,
                          cipher="aes-gcm", peers=[(wz, "tcp")], listen=False,
                          node_extra={"stun": stun})
-    y = lab.node(y_m, "Y", config).start()
+    y = lab.node(y_m, "Y", config, debug=True).start()
     both_ways(lab, x_m, V1, y_m, V2)
     id_z = z.wait_status(lambda status: "peer_id" in status, REACH, "a status line")["peer_id"]
     id_w = w.wait_status(lambda status: "peer_id" in status, REACH, "a status line")["peer_id"]

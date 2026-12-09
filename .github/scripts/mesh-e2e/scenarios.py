@@ -485,8 +485,7 @@ def e18_unreachable_candidates(lab):
     c.reach(VB, 10)
     # No flood of warnings in the log either.
     for node in (nb, nc):
-        with open(node.stderr_path, encoding="utf-8") as handle:
-            lines = [line for line in handle if line.strip()]
+        lines = node.stderr_lines()
         if len(lines) > 10:
             raise LabError(f"{node.name} wrote {len(lines)} lines to stderr: {lines[:12]}")
 
@@ -598,15 +597,16 @@ def nat_row(lab, *, symmetric=(), third=False):
             rule.append("random")
         router.exec(rule)
         drop_unsolicited(router, wan)
-    na = lab.node(a, "A", mesh_config(lab, "A", NETWORK, va(VA), members=members)).start()
+    na = lab.node(a, "A", mesh_config(lab, "A", NETWORK, va(VA), members=members),
+                  debug=True).start()
     nd = lab.node(d, "D", mesh_config(lab, "D", NETWORK, va(VD), members=members,
-                                      peers=[(wa, "tcp")])).start()
+                                      peers=[(wa, "tcp")]), debug=True).start()
     nodes = {}
     for name, address in (("B", VB), ("C", VC), ("E", VE)):
         if name in hosts:
             nodes[name] = lab.node(hosts[name], name, mesh_config(
                 lab, name, NETWORK, va(address), members=members, listen=False,
-                peers=[(wa, "tcp")], node_extra=stun)).start()
+                peers=[(wa, "tcp")], node_extra=stun), debug=True).start()
     # What the NATs really do decides what the scenario means: check it with
     # a plain socket before looking at the nodes.
     servers = [f"{wa}:{LISTEN_PORT}", f"{wd}:{LISTEN_PORT}"]

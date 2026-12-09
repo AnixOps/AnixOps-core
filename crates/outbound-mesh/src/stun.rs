@@ -16,10 +16,12 @@ pub const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 /// Length of the STUN header.
 pub const HEADER_LEN: usize = 20;
 /// Longest request this node answers; a longer one is dropped, so that the
-/// answer, at most 44 bytes, is never much larger than what asked for it.
+/// answer, at most 68 bytes, is never much larger than what asked for it.
 pub const MAX_REQUEST: usize = 548;
-/// Longest answer: header, attribute header and an IPv6 address.
-pub const MAX_RESPONSE: usize = HEADER_LEN + 4 + 20;
+/// Longest answer: header and an IPv6 address in both attributes (the
+/// MAPPED-ADDRESS only answers a request that has a CHANGE-REQUEST, which
+/// makes that request at least 28 bytes).
+pub const MAX_RESPONSE: usize = HEADER_LEN + 2 * (4 + 20);
 /// Binding requests answered per second to one source (an IPv4 address or an
 /// IPv6 /64).
 pub const PER_SOURCE_PER_SECOND: u32 = 5;
@@ -32,6 +34,9 @@ const BINDING_REQUEST: u16 = 0x0001;
 const BINDING_SUCCESS: u16 = 0x0101;
 const MAPPED_ADDRESS: u16 = 0x0001;
 const XOR_MAPPED_ADDRESS: u16 = 0x0020;
+const CHANGE_REQUEST: u16 = 0x0003;
+/// The change-IP and change-port bits of a CHANGE-REQUEST value.
+const CHANGE_FLAGS: u32 = 0x06;
 
 /// A transaction ID: 96 random bits, echoed in the answer.
 pub type TransactionId = [u8; 12];
@@ -79,11 +84,24 @@ fn attributes(mut body: &[u8]) -> Option<Vec<(u16, &[u8])>> {
     Some(out)
 }
 
-/// The transaction ID of a Binding request this node answers. `None` for
-/// anything else: another message type, a malformed or over-long message
-/// ([`MAX_REQUEST`]), or one with an attribute this node does not know that
-/// the sender requires to be understood (a type below 0x8000).
-pub fn parse_request(datagram: &[u8]) -> Option<TransactionId> {
+/// A Binding request this node answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub transaction: TransactionId,
+    /// The request has a CHANGE-REQUEST (RFC 3489 style, spec §20.1.1 item
+    /// 1); the answer then also carries the plain MAPPED-ADDRESS, which
+    /// clients of that style read.
+    pub legacy: bool,
+}
+
+/// The Binding request this node answers. `None` for anything else: another
+/// message type, a malformed or over-long message ([`MAX_REQUEST`]), one
+/// with an attribute this node does not know that the sender requires to be
+/// understood (a type below 0x8000; this includes RESPONSE-ADDRESS, which
+/// would send the answer elsewhere), a CHANGE-REQUEST whose value is not 4
+/// bytes, or one that asks for the answer from another IP address or port
+/// (this node has none: no answer, as from a server without them).
+pub fn parse_request(datagram: &[u8]) -> Option<Request> {
     if datagram.len() > MAX_REQUEST {
         return None;
     }
@@ -91,11 +109,26 @@ pub fn parse_request(datagram: &[u8]) -> Option<TransactionId> {
     if kind != BINDING_REQUEST {
         return None;
     }
-    // No required attribute is known: a request with one is not answered.
-    if attributes(body)?.iter().any(|(kind, _)| *kind < 0x8000) {
-        return None;
+    let mut legacy = false;
+    for (kind, value) in attributes(body)? {
+        match kind {
+            CHANGE_REQUEST => {
+                let flags = u32::from_be_bytes(value.try_into().ok()?);
+                if flags & CHANGE_FLAGS != 0 {
+                    return None;
+                }
+                legacy = true;
+            }
+            // No other required attribute is known: a request with one is
+            // not answered.
+            kind if kind < 0x8000 => return None,
+            _ => {}
+        }
     }
-    Some(transaction)
+    Some(Request {
+        transaction,
+        legacy,
+    })
 }
 
 /// Whether `datagram` has the header of a Binding request (diagnostics: a
@@ -116,6 +149,16 @@ pub fn attribute_types(datagram: &[u8]) -> Vec<u16> {
 /// A Binding success response with the XOR-MAPPED-ADDRESS of `address`
 /// (RFC 5389 §15.2). An IPv4-mapped IPv6 address is answered as IPv4.
 pub fn binding_response(transaction: &TransactionId, address: SocketAddr) -> Vec<u8> {
+    response(transaction, address, false)
+}
+
+/// The answer to `request`: [`binding_response`], plus the plain
+/// MAPPED-ADDRESS when the request has a CHANGE-REQUEST.
+pub fn answer(request: &Request, address: SocketAddr) -> Vec<u8> {
+    response(&request.transaction, address, request.legacy)
+}
+
+fn response(transaction: &TransactionId, address: SocketAddr, plain: bool) -> Vec<u8> {
     let port = address.port() ^ u16::from_be_bytes([COOKIE[0], COOKIE[1]]);
     let mut value = vec![0u8];
     match address.ip().to_canonical() {
@@ -139,14 +182,27 @@ pub fn binding_response(transaction: &TransactionId, address: SocketAddr) -> Vec
             value.extend_from_slice(&octets);
         }
     }
-    let mut out = Vec::with_capacity(HEADER_LEN + 4 + value.len());
+    let attributes = if plain { 2 } else { 1 };
+    let mut out = Vec::with_capacity(HEADER_LEN + attributes * (4 + value.len()));
     out.extend_from_slice(&BINDING_SUCCESS.to_be_bytes());
-    out.extend_from_slice(&((4 + value.len()) as u16).to_be_bytes());
+    out.extend_from_slice(&((attributes * (4 + value.len())) as u16).to_be_bytes());
     out.extend_from_slice(&COOKIE);
     out.extend_from_slice(transaction);
     out.extend_from_slice(&XOR_MAPPED_ADDRESS.to_be_bytes());
     out.extend_from_slice(&(value.len() as u16).to_be_bytes());
     out.extend_from_slice(&value);
+    if plain {
+        // The same address without the masks.
+        let mut mapped = vec![0u8, value[1]];
+        mapped.extend_from_slice(&address.port().to_be_bytes());
+        match address.ip().to_canonical() {
+            IpAddr::V4(ip) => mapped.extend_from_slice(&ip.octets()),
+            IpAddr::V6(ip) => mapped.extend_from_slice(&ip.octets()),
+        }
+        out.extend_from_slice(&MAPPED_ADDRESS.to_be_bytes());
+        out.extend_from_slice(&(mapped.len() as u16).to_be_bytes());
+        out.extend_from_slice(&mapped);
+    }
     out
 }
 
@@ -424,7 +480,13 @@ mod tests {
         assert_eq!(&request[..4], &[0, 1, 0, 0]);
         assert_eq!(&request[4..8], &COOKIE);
         assert_eq!(&request[8..], &TX);
-        assert_eq!(parse_request(&request), Some(TX));
+        assert_eq!(
+            parse_request(&request),
+            Some(Request {
+                transaction: TX,
+                legacy: false
+            })
+        );
     }
 
     #[test]
@@ -542,7 +604,10 @@ mod tests {
             request
         };
         // SOFTWARE (0x8022) may be ignored.
-        assert_eq!(parse_request(&with(0x8022)), Some(TX));
+        assert_eq!(
+            parse_request(&with(0x8022)).map(|r| r.transaction),
+            Some(TX)
+        );
         // USERNAME (0x0006) or an unassigned required type may not.
         assert_eq!(parse_request(&with(0x0006)), None);
         assert_eq!(parse_request(&with(0x7fff)), None);
@@ -551,6 +616,107 @@ mod tests {
         cut[2..4].copy_from_slice(&4u16.to_be_bytes());
         cut.extend_from_slice(&[0x80, 0x22, 0x00, 0x20]);
         assert_eq!(parse_request(&cut), None);
+    }
+
+    fn change_request(value: &[u8]) -> Vec<u8> {
+        let mut request = binding_request(&TX);
+        request[2..4]
+            .copy_from_slice(&((4 + value.len().next_multiple_of(4)) as u16).to_be_bytes());
+        request.extend_from_slice(&CHANGE_REQUEST.to_be_bytes());
+        request.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        request.extend_from_slice(value);
+        request.resize(request.len().next_multiple_of(4), 0);
+        request
+    }
+
+    #[test]
+    fn a_change_request_without_flags_is_answered_with_both_mapped_attributes() {
+        let request = change_request(&[0, 0, 0, 0]);
+        assert_eq!(request.len(), 28);
+        let parsed = parse_request(&request).unwrap();
+        assert_eq!(parsed.transaction, TX);
+        assert!(parsed.legacy);
+        let response = answer(&parsed, sa("192.0.2.1:32853"));
+        assert_eq!(response.len(), 44);
+        assert_eq!(&response[..4], &[0x01, 0x01, 0x00, 0x18]);
+        assert_eq!(&response[8..20], &TX);
+        // XOR-MAPPED-ADDRESS first, then the plain MAPPED-ADDRESS.
+        assert_eq!(&response[20..24], &[0x00, 0x20, 0x00, 0x08]);
+        assert_eq!(
+            &response[24..32],
+            &[0x00, 0x01, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43]
+        );
+        assert_eq!(&response[32..36], &[0x00, 0x01, 0x00, 0x08]);
+        assert_eq!(&response[36..44], &[0x00, 0x01, 0x80, 0x55, 192, 0, 2, 1]);
+        assert_eq!(parse_response(&response), Some((TX, sa("192.0.2.1:32853"))));
+        // Either attribute alone is enough for our own client.
+        let mut only_plain = response.clone();
+        only_plain.drain(20..32);
+        only_plain[2..4].copy_from_slice(&12u16.to_be_bytes());
+        assert_eq!(
+            parse_response(&only_plain),
+            Some((TX, sa("192.0.2.1:32853")))
+        );
+        let mut only_xor = response;
+        only_xor.truncate(32);
+        only_xor[2..4].copy_from_slice(&12u16.to_be_bytes());
+        assert_eq!(parse_response(&only_xor), Some((TX, sa("192.0.2.1:32853"))));
+    }
+
+    #[test]
+    fn the_legacy_answer_for_ipv6_has_both_attributes_within_the_size_bound() {
+        let address = sa("[2001:db8::7]:4000");
+        let request = Request {
+            transaction: TX,
+            legacy: true,
+        };
+        let response = answer(&request, address);
+        assert_eq!(response.len(), MAX_RESPONSE);
+        assert_eq!(&response[2..4], &[0x00, 0x30]);
+        assert_eq!(&response[44..48], &[0x00, 0x01, 0x00, 0x14]);
+        assert_eq!(&response[48..52], &[0x00, 0x02, 0x0f, 0xa0]);
+        assert_eq!(
+            &response[52..68],
+            &"2001:db8::7".parse::<Ipv6Addr>().unwrap().octets()
+        );
+        assert_eq!(parse_response(&response), Some((TX, address)));
+        // At most 2.5 times the 28 bytes of the request that asks for it.
+        assert!(response.len() * 10 <= 28 * 25);
+        // A plain request is still answered with one attribute.
+        let plain = answer(
+            &Request {
+                transaction: TX,
+                legacy: false,
+            },
+            address,
+        );
+        assert_eq!(plain, binding_response(&TX, address));
+    }
+
+    #[test]
+    fn a_change_request_that_asks_for_another_address_or_port_is_not_answered() {
+        for flags in [[0, 0, 0, 2], [0, 0, 0, 4], [0, 0, 0, 6]] {
+            assert_eq!(parse_request(&change_request(&flags)), None, "{flags:?}");
+        }
+        // Bits that mean nothing are ignored.
+        assert!(parse_request(&change_request(&[0, 0, 0, 1])).is_some());
+    }
+
+    #[test]
+    fn a_malformed_change_request_or_a_response_address_is_dropped() {
+        for value in [&[0u8, 0, 0][..], &[0, 0, 0, 0, 0, 0, 0, 0][..], &[][..]] {
+            assert_eq!(parse_request(&change_request(value)), None, "{value:?}");
+        }
+        // RESPONSE-ADDRESS (0x0002) would send the answer elsewhere.
+        let mut request = binding_request(&TX);
+        request[2..4].copy_from_slice(&12u16.to_be_bytes());
+        request.extend_from_slice(&[0x00, 0x02, 0x00, 0x08, 0, 1, 0x0f, 0xa0, 203, 0, 113, 9]);
+        assert_eq!(parse_request(&request), None);
+        // Next to a harmless CHANGE-REQUEST it is still refused.
+        let mut both = change_request(&[0, 0, 0, 0]);
+        both[2..4].copy_from_slice(&20u16.to_be_bytes());
+        both.extend_from_slice(&[0x00, 0x02, 0x00, 0x08, 0, 1, 0x0f, 0xa0, 203, 0, 113, 9]);
+        assert_eq!(parse_request(&both), None);
     }
 
     #[test]

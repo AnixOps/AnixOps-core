@@ -2684,11 +2684,11 @@ async fn serve_endpoint(
                 }
             }
             Datagram::Stun(bytes) => {
-                if let Some(transaction) = stun::parse_request(bytes) {
+                if let Some(request) = stun::parse_request(bytes) {
                     // Only a listening socket answers, and only so often
                     // (spec §20.1).
                     if kind == EndpointKind::Listener && limiter.allow(from.ip(), now) {
-                        let response = stun::binding_response(&transaction, from);
+                        let response = stun::answer(&request, from);
                         let _ = socket.send_to(&response, from).await;
                         punch_log!("STUN Binding from {from} answered");
                     }
