@@ -202,13 +202,13 @@ impl MeshEngine {
 }
 
 /// A read of this machine's networks, given the tunnel's own addresses.
-type HostReader<T> = Arc<dyn Fn(&[IpAddr]) -> Option<T> + Send + Sync>;
+type LocalRead<T> = Arc<dyn Fn(&[IpAddr]) -> Option<T> + Send + Sync>;
 
 /// Reads this machine's networks until the engine is gone (spec §15.4):
 /// one read at a time, so that a slow one is not stacked on.
 async fn read_local<T: Send + 'static>(
     engine: Weak<MeshEngine>,
-    read: HostReader<T>,
+    read: LocalRead<T>,
     apply: fn(&Registry, T),
     now: Arc<Notify>,
     timing: LocalTiming,
