@@ -124,10 +124,10 @@ process
   out(c, (vkof(kca), certA, certB, recA, recB));
   out(c, (sC, certC, recC));
   (
-    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true)
-  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeA, true, true, true, true)
-  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeC, false, true, true, true)
-  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeC, false, true, true, true)
-  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true, false)
-  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false)
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeA, true, true, true, true, false)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeC, false, true, true, true, false)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeC, false, true, true, true, false)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true, false, false)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false)
   )

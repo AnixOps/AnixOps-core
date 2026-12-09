@@ -84,7 +84,7 @@ let IFin(nid: bitstring, suite: bitstring, nodeI: bitstring, nodeRr: bitstring, 
 
 let Initiator(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curver: bitstring, now: bitstring,
               sI: scalar, certI: bitstring, nodeI: bitstring, nodeRr: bitstring,
-              tell: bool, idchk: bool, recchk: bool, nidchk: bool) =
+              tell: bool, idchk: bool, recchk: bool, nidchk: bool, trans: bool) =
   (* 从网络图取目标的成员记录（图由面板签名，经任意通道到达）*)
   in(c, srec: bitstring);
   let mrec(rv, rnode, rspubb, rch, rco, rau) = checksig(srec, vkca) in
@@ -148,10 +148,12 @@ let Initiator(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
     IFin(nid, suite, nodeI, nodeRr, sidx, sidxr2, spubI, rspubb, tki, tkr, tell)
   else
   (
-    if (rspubb = csp) && (rch = certhash(certRr)) && (rco = corehash(cnid, cnode, csp, csg, cau)) && (rau = authhash(cnid, cnode, cau)) then
+    if (rspubb, rch, rco, rau) = (csp, certhash(certRr), corehash(cnid, cnode, csp, csg, cau), authhash(cnid, cnode, cau)) then
       IFin(nid, suite, nodeI, nodeRr, sidx, sidxr2, spubI, rspubb, tki, tkr, tell)
     else
     (
+      if trans then
+      (
       in(c, st: bitstring);
       let mtrans(tv, tnode, tprev, tkind, tpsp, tpsg) = checksig(st, vkca) in
       if (tv = curver) && (tnode = cnode) && (tprev = certhash(certRr)) && (rau = authhash(cnid, cnode, cau)) then
@@ -160,6 +162,7 @@ let Initiator(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
           IFin(nid, suite, nodeI, nodeRr, sidx, sidxr2, spubI, rspubb, tki, tkr, tell) )
       | ( if (tkind = krot) && (csp = tpsp) && (csg = tpsg) && (rco <> corehash(cnid, cnode, csp, csg, cau)) then
           IFin(nid, suite, nodeI, nodeRr, sidx, sidxr2, spubI, rspubb, tki, tkr, tell) )
+      )
       )
     )
   ).
@@ -237,7 +240,7 @@ let RFin(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: bi
 
 let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curver: bitstring, now: bitstring,
               sR: scalar, certRr: bitstring, nodeRr: bitstring, tg: bitstring, ep: bitstring,
-              hn1: bitstring, hn2: bitstring, idchk: bool, recchk: bool, nidchk: bool, rvchk: bool) =
+              hn1: bitstring, hn2: bitstring, idchk: bool, recchk: bool, nidchk: bool, rvchk: bool, trans: bool) =
   in(c, m1(sidxh, epb, c1, c2, c3));
   let pb(ei) = epb in
   let h0 = hash(pname) in
@@ -274,10 +277,12 @@ let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
     let mrec(rv, rnode, rspubr, rch, rco, rau) = checksig(srec, vkca) in
     if (rv = curver) && (rnode = cnode) then
     (
-      if (rspubr = spubIb) && (rch = certhash(certI)) && (rco = corehash(cnid, cnode, csp, csg, cau)) && (rau = authhash(cnid, cnode, cau)) then
+      if (rspubr, rch, rco, rau) = (spubIb, certhash(certI), corehash(cnid, cnode, csp, csg, cau), authhash(cnid, cnode, cau)) then
         RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver)
       else
       (
+        if trans then
+        (
         in(c, st2: bitstring);
         let mtrans(tv, tnode, tprev, tkind, tpsp, tpsg) = checksig(st2, vkca) in
         if (tv = curver) && (tnode = cnode) && (tprev = certhash(certI)) && (rau = authhash(cnid, cnode, cau)) then
@@ -286,6 +291,7 @@ let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
             RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver) )
         | ( if (tkind = krot) && (csp = tpsp) && (csg = tpsg) && (rco <> corehash(cnid, cnode, csp, csg, cau)) then
             RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2, cgen, rvchk, vkca, curver) )
+        )
         )
       )
     )

@@ -2,7 +2,7 @@
 # TEMPORARY: bisect ProVerif saturation blow-up. Removed before the final commit.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"; root="$here/.."
-PV="${PROVERIF:-proverif}"; T="${BISECT_T:-45}"
+PV="${PROVERIF:-proverif}"; T="${BISECT_T:-120}"
 out="$here/out"; rm -rf "$out"; mkdir -p "$out"
 mk() { # name  (reads transformation from function tf_<name>)
   local n="$1"; local f="$out/$n.pv"
@@ -10,7 +10,7 @@ mk() { # name  (reads transformation from function tf_<name>)
   "tf_$n" "$f"
 }
 tf_base() { :; }
-tf_noflags() { sed -i -E 's/true, true, true, true\)/true, false, false, false)/; s/hn2, true, true, true, false\)/hn2, false, false, false, false)/' "$1"; }
+tf_noflags() { sed -i -E 's/true, true, true, true, false\)/true, false, false, false, false)/; s/hn2, true, true, true, false, false\)/hn2, false, false, false, false, false)/' "$1"; }
 tf_resp() { tf_noflags "$1"; sed -i -E '/^    !Initiator/d; s/^  \| !Responder/    !Responder/' "$1"; sed -i -E 's/event\(RConfirmed\(nodeA, nodeB, n, s, sr, k1, k2\)\) ==> false/event(RAccept(tg, nodeA, nodeB, n, su, s, ka, kb)) ==> false/; s/^query n: bitstring, s: bitstring, sr: bitstring, k1: bitstring, k2: bitstring;/query tg: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;/' "$1"; }
 tf_init() { tf_noflags "$1"; sed -i -E '/^  \| !Responder/d' "$1"; sed -i -E 's/event\(RConfirmed\(nodeA, nodeB, n, s, sr, k1, k2\)\) ==> false/event(IBegin(nodeA, nodeB, n, s, k1, k2, sr)) ==> false/' "$1"; }
 tf_noeq() { sed -i -E '/^equation forall a: scalar/d' "$1"; }
@@ -25,7 +25,8 @@ tf_psign_noinwin() { tf_psign "$1"; tf_noinwin "$1"; }
 tf_psign_noflags_noinwin() { tf_psign "$1"; tf_noflags "$1"; tf_noinwin "$1"; }
 tf_verb_psign() { tf_psign "$1"; tf_verb "$1"; }
 tf_verb_psign_resp() { tf_psign "$1"; tf_resp "$1"; tf_verb "$1"; }
-names="${BISECT_NAMES:-verb_psign verb_psign_resp}"
+tf_trans() { sed -i -E "s/true, false\)\$/true, true)/; s/false, false\)\$/false, true)/" "$1"; }
+names="${BISECT_NAMES:-base psign trans noflags}"
 for n in $names; do mk "$n"; done
 run() {
   local n="$1" s e rc

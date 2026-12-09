@@ -25,10 +25,10 @@ process
   event CAIssued(nodeB, spB);
   out(c, (vkof(kca), certA, certB, recA, recB));
   (
-    !Initiator(vkof(kca), nid1, su1, pro0, v1, t1, sA, certA, nodeA, nodeB, false, true, false, false)
-  | !Initiator(vkof(kca), nid2, su1, pro0, v1, t1, sA, certA, nodeA, nodeB, false, true, false, false)
-  | !Initiator(vkof(kca), nid1, su2, pro0, v1, t1, sA, certA, nodeA, nodeB, false, true, false, false)
-  | !Responder(vkof(kca), nid1, su1, pro0, v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false, false)
-  | !Responder(vkof(kca), nid2, su1, pro0, v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false, false)
-  | !Responder(vkof(kca), nid1, su2, pro0, v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false, false)
+    !Initiator(vkof(kca), nid1, su1, pro0, v1, t1, sA, certA, nodeA, nodeB, false, true, false, false, false)
+  | !Initiator(vkof(kca), nid2, su1, pro0, v1, t1, sA, certA, nodeA, nodeB, false, true, false, false, false)
+  | !Initiator(vkof(kca), nid1, su2, pro0, v1, t1, sA, certA, nodeA, nodeB, false, true, false, false, false)
+  | !Responder(vkof(kca), nid1, su1, pro0, v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false, false, false)
+  | !Responder(vkof(kca), nid2, su1, pro0, v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false, false, false)
+  | !Responder(vkof(kca), nid1, su2, pro0, v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false, false, false)
   )
