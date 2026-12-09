@@ -20,6 +20,8 @@ const nodeF: bitstring.
 const nodeG: bitstring.
 const nodeH: bitstring.
 const nodeR: bitstring.
+const nodeS: bitstring.
+const nodeT: bitstring.
 const sgA: bitstring.             (* sign_pub：握手不使用，只进入 core_hash *)
 const sgB: bitstring.
 const sgC: bitstring.
@@ -32,6 +34,10 @@ const sgG: bitstring.
 const sgH1: bitstring.
 const sgH2: bitstring.
 const sgR: bitstring.
+const sgS1: bitstring.
+const sgS2: bitstring.
+const sgT1: bitstring.
+const sgT2: bitstring.
 const auRW: bitstring.            (* 授权内容（角色、组、前缀、能力）的抽象：宽 *)
 const auRO: bitstring.            (* 授权内容：被收窄后 *)
 const auD: bitstring.
@@ -225,9 +231,9 @@ let RFin2(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: b
   event RAcceptC(tg, cnode, certhv, cau, cwin, csp);
   event RSess(sidx, cnode, st);
   event RIdent(st, spubIb, csp);
-  (* tail 为假时到此为止，不发消息 2 与密钥确认包。去掉的输出只含响应方临时公钥与用本会话密钥加密的内容；用在没有发起方侧查询与保密查询的场景里，
-     且这些场景里攻击者没有任何节点静态私钥，消息 1 能否被接受只取决于诚实发起方的消息 1 与签名记录，所以去掉这些输出不改变 RAccept* 的可达集合。
-     凡有发起方侧查询或保密查询的模型都保持 tail 为真，见 README §3 第 18 条 *)
+  (* tail 为假时到此为止，不发消息 2 与密钥确认包。去掉的只有响应方临时公钥与用本会话密钥加密的内容，它们对构造任何消息 1 都没有帮助；
+     攻击者持有的静态私钥（cert-graph*、cert-revoke* 里被吊销节点的、hs-kci-resp 里响应方的）只让它能自己造消息 1，同样不依赖这些输出，
+     所以去掉这些输出不改变 RAccept* 的可达集合。凡有发起方侧查询或保密查询的模型都保持 tail 为真，见 README §3 第 18 条 *)
   if tail then
   (
   new er: scalar;

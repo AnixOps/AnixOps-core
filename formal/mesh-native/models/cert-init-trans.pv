@@ -4,9 +4,15 @@
      所以 R 只能走 (b)：续签项的 core_hash 相等、auth_hash 相等；
    - 节点 A：授权收窄。v2 记录指向新证书 A2（授权 auRO），面板**错误地**为旧证书 A1（授权 auRW）写了续签项（最坏情形）。响应方 A 出示 A1。
      续签项还要求 core_hash 相等，而 core_hash 含授权内容，所以被拒；
-   发起方的轮换项分支在 idchk 之下不可达：发起方的 `rs` 取自 v2 记录（新密钥），出示旧密钥的旧证书会先在「证书公钥等于握手公钥」处被拒，
-   所以这里只覆盖续签项分支；轮换项与 auth_hash 相等检查的独立覆盖在响应方一侧（cert-graph 的节点 F 与 cert-graph-ctrl）。
-   两条查询：D 经 (b) 被接受（可达性，保证 (b) 的写法没有错）；A 的旧证书不被接受。 *)
+   - 节点 S：只轮换签名密钥（§2.6 第 4 点：`prev_static_pub` 等于当前 `static_pub`，`prev_sign_pub` 不同；§11.2 接受这种项）。v2 记录指向新证书 S2
+     （签名密钥 sgS2，授权不变），面板为旧证书 S1（签名密钥 sgS1）写了轮换项。响应方 S 在 `CERT_SWITCH_DELAY` 内仍出示 S1：静态公钥与握手一致，
+     idchk 通过，(a) 因 core_hash 不同而不成立，所以发起方正常运行时就走到轮换项分支（csp = prev_static_pub、csg = prev_sign_pub、core_hash 不等）；
+   - 节点 T：只轮换签名密钥并收窄授权。v2 记录指向 T2（授权 auRO），面板**错误地**为旧证书 T1（授权 auRW）写了轮换项（最坏情形）。
+     轮换项只要求 core_hash 不等于记录，授权变化恰好满足，所以只有 auth_hash 相等检查能挡；与响应方侧 cert-graph 的节点 F 对称。
+   发起方的轮换项分支只在「静态密钥不变」时可达：换了静态密钥的轮换里，发起方的 `rs` 取自 v2 记录（新密钥），出示旧密钥的旧证书会先在
+   「证书公钥等于握手公钥」处被拒；只换签名密钥时静态公钥相同，该检查通过。
+   四条查询：D 经 (b) 续签项被接受（可达性）；A 的旧证书不被接受；S 经 (b) 轮换项被接受（可达性，保证轮换项分支的写法没有错）；
+   T 的旧证书不被接受。去掉 auth_hash 检查的对照在 cert-init-trans-auth-ctrl（T 变为被接受）。 *)
 
 (* D：旧证书经续签项被发起方接受 *)
 (* EXPECT: false *)
@@ -18,30 +24,58 @@ query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, k
 query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
   event(IAccept(nodeR, nodeA, n, su, s, sr, ka, kb, k1, k2)) ==> false.
 
+(* S：只轮换签名密钥，旧证书经轮换项被发起方接受 *)
+(* EXPECT: false *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(nodeR, nodeS, n, su, s, sr, ka, kb, k1, k2)) ==> false.
+
+(* T：只轮换签名密钥并收窄授权，旧证书不被发起方接受，即使轮换项（错误地）列着它 *)
+(* EXPECT: true *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(nodeR, nodeT, n, su, s, sr, ka, kb, k1, k2)) ==> false.
+
 process
   new sR: scalar;
   new sD: scalar;
   new sA: scalar;
+  new sS: scalar;
+  new sT: scalar;
   let spR = pb(pubof(sR)) in
   let spD = pb(pubof(sD)) in
   let spA = pb(pubof(sA)) in
+  let spS = pb(pubof(sS)) in
+  let spT = pb(pubof(sT)) in
   let certR = mkcert(kca, nid1, nodeR, spR, sgR, auR, gen1, wBoth) in
   let certD1 = mkcert(kca, nid1, nodeD, spD, sgD, auD, gen1, wBoth) in
   let certD2 = mkcert(kca, nid1, nodeD, spD, sgD, auD, gen2, wNew) in
   let certA1 = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
   let certA2 = mkcert(kca, nid1, nodeA, spA, sgA, auRO, gen3, wNew) in
+  let certS1 = mkcert(kca, nid1, nodeS, spS, sgS1, auR, gen1, wBoth) in
+  let certS2 = mkcert(kca, nid1, nodeS, spS, sgS2, auR, gen2, wNew) in
+  let certT1 = mkcert(kca, nid1, nodeT, spT, sgT1, auRW, gen1, wBoth) in
+  let certT2 = mkcert(kca, nid1, nodeT, spT, sgT2, auRO, gen3, wNew) in
   let recR2 = mkrec(kca, v2, nid1, nodeR, spR, sgR, auR, certR) in
   let recD2 = mkrec(kca, v2, nid1, nodeD, spD, sgD, auD, certD2) in
   let recA2 = mkrec(kca, v2, nid1, nodeA, spA, sgA, auRO, certA2) in
+  let recS2 = mkrec(kca, v2, nid1, nodeS, spS, sgS2, auR, certS2) in
+  let recT2 = mkrec(kca, v2, nid1, nodeT, spT, sgT2, auRO, certT2) in
+  let trS = mktrans(kca, v2, nodeS, certS1, krot, spS, sgS1) in
+  let trT = mktrans(kca, v2, nodeT, certT1, krot, spT, sgT1) in
   let trD = mktrans(kca, v2, nodeD, certD1, krenew, spD, sgD) in
   let trA = mktrans(kca, v2, nodeA, certA1, krenew, spA, sgA) in
   event CAIssued(nodeD, spD);
   event CAIssued(nodeA, spA);
-  out(c, (vkof(kca), certR, certD1, certD2, certA1, certA2));
-  out(c, (recR2, recD2, recA2, trD, trA));
+  event CAIssued(nodeS, spS);
+  event CAIssued(nodeT, spT);
+  out(c, (vkof(kca), certR, certD1, certD2, certA1, certA2, certS1, certS2, certT1, certT2));
+  out(c, (recR2, recD2, recA2, recS2, recT2, trD, trA, trS, trT));
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, nodeD, false, true, true, true, true)
   | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, nodeA, false, true, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, nodeS, false, true, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, nodeT, false, true, true, true, true)
   | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sD, certD1, nodeD, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
   | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sA, certA1, nodeA, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sS, certS1, nodeS, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sT, certT1, nodeT, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
   )
