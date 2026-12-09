@@ -7225,9 +7225,9 @@ mod tests {
             listening_p2p("10.144.0.2/24", true),
             listening_p2p("10.144.0.3/24", false),
         ]);
-        for node in 0..3 {
-            net.nodes[node].set_listeners(&bound());
-            net.nodes[node].set_local_networks(&[IpNet::parse("192.168.1.7/24").unwrap()]);
+        for node in &mut net.nodes {
+            node.set_listeners(&bound());
+            node.set_local_networks(&[IpNet::parse("192.168.1.7/24").unwrap()]);
         }
         net.link(0, 1);
         net.link(1, 2);
