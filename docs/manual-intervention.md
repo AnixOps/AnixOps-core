@@ -9,7 +9,7 @@
 - [ ] 在本仓库的 Settings → Secrets and variables → Actions → Variables 新增仓库变量 `BACKBONE_REPO`，值为闭源仓库的 `owner/name`。公开仓库的代码和文档不记录该名称。
 - [ ] 在同处 Secrets 新增仓库密钥 `BACKBONE_READ_TOKEN`，值为只授权该闭源仓库、权限仅 `Actions: Read-only`（Metadata 只读为默认）的 fine-grained PAT。令牌只能读取运行与产物，不能写入。若 `compare` 接口读不到，再加 `Contents: Read-only`，仍只读。
 
-配置后，对每个候选提交先在闭源仓库建一个基于当前 `main`、唯一差异是把 Cargo 内核锁定改到候选提交（只改 `Cargo.toml` / `Cargo.lock`）的分支，从该分支派发「Mesh backbone end-to-end」：`release_candidate=true`、`repeat=10`、`only` 留空、`core_ref` 为候选完整 SHA，成功后再运行 Release tag。门禁拒绝运行提交不承接当前 `main`（`main` 已前进则变基后重跑）的运行，也拒绝改动了锁定文件以外任何文件（含工作流、场景、测试代码）的运行。`backbone-e2e-rc` 产物保留 30 天，过期须重跑。
+配置后，对每个候选提交先在闭源仓库建一个基于当前 `main`、唯一差异是把 Cargo 内核锁定改到候选提交（只改 `Cargo.toml` / `Cargo.lock`，且 only the core pin lines (rev/version) may differ：只有内核锁定行可以不同）的分支，从该分支派发「Mesh backbone end-to-end」：`release_candidate=true`、`repeat=10`、`only` 留空、`core_ref` 为候选完整 SHA，成功后再运行 Release tag。门禁拒绝运行提交不承接当前 `main`（`main` 已前进则变基后重跑）的运行，也拒绝改动了锁定文件以外任何文件（含工作流、场景、测试代码）的运行。`backbone-e2e-rc` 产物保留 30 天，过期须重跑。
 
 ## 内核 0.4 RC 现场验收记录
 

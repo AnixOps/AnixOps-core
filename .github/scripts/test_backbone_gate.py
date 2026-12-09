@@ -36,7 +36,44 @@ def run(**kw):
     return base
 
 
-PIN = [{"filename": "Cargo.lock"}, {"filename": "apps/x/Cargo.toml"}, {"filename": "Cargo.toml"}]
+OLD = "d" * 40
+URL = "https://example.invalid/core.git"
+
+
+def toml_line(name="engine-outbound", rev=SHA, req=">=0.2.0, <=0.5.2-rc.1", url=URL):
+    return f'{name} = {{ git = "{url}", version = "{req}", rev = "{rev}" }}'
+
+
+def toml_patch(minus=None, plus=None):
+    minus = [toml_line(rev=OLD, req=">=0.2.0, <=0.4.1")] if minus is None else minus
+    plus = [toml_line()] if plus is None else plus
+    body = ["@@ -9,7 +9,7 @@ description = \"x\"", " [dependencies]", " ctor = \"0.2\""]
+    body += ["-" + x for x in minus] + ["+" + x for x in plus] + [" outbound-anx = { path = \"../x\" }"]
+    return "\n".join(body)
+
+
+def lock_block(ver, rev, url=URL, deps=(), extra=()):
+    lines = ["@@ -680,8 +680,8 @@ dependencies = [", " ", " [[package]]", ' name = "config-core"']
+    lines += [f"-version = \"{ver[0]}\"", f"-source = \"git+{url[0]}?rev={rev[0]}#{rev[0]}\"",
+              f"+version = \"{ver[1]}\"", f"+source = \"git+{url[1]}?rev={rev[1]}#{rev[1]}\""]
+    lines += [" dependencies = [", ' "serde",']
+    lines += ["+" + f' "{d}",' for d in deps] + list(extra) + [" ]"]
+    return "\n".join(lines)
+
+
+def lock_patch(**kw):
+    base = dict(ver=("0.4.1", "0.5.2-rc.1"), rev=(OLD, SHA), url=(URL, URL))
+    base.update(kw)
+    return lock_block(**base)
+
+
+def files(toml=None, lock=None):
+    return [{"filename": "Cargo.lock", "patch": lock_patch() if lock is None else lock},
+            {"filename": "apps/x/Cargo.toml", "patch": toml_patch() if toml is None else toml},
+            {"filename": "Cargo.toml", "patch": toml_patch()}]
+
+
+PIN = files()
 
 
 def fake(zip_bytes, run_obj, expired=False, empty=False, compare="ahead", files=PIN):
@@ -81,15 +118,45 @@ def main():
     assert not accepts(fake(make_zip(), run(event="pull_request"))), "non-dispatch run accepted"
     assert not accepts(fake(make_zip(), run(repository={"full_name": "x/y"}))), "other repo accepted"
     assert accepts(fake(make_zip(), run(), compare="identical")), "identical to main rejected"
-    assert accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml"}, {"filename": "Cargo.lock"}])), "pin-only rejected"
+    assert accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "patch": toml_patch()}])), "pin-only rejected"
     assert accepts(fake(make_zip(), run(), compare="identical", files=[])), "identical rejected"
     assert accepts(fake(make_zip(), run(path=gate.WORKFLOW_PATH))), "workflow path without ref rejected"
     for extra in (".github/workflows/mesh-backbone-e2e.yml", ".github/scripts/x.sh", "crates/a/src/lib.rs", "Cargo.toml.sh"):
-        assert not accepts(fake(make_zip(), run(), files=PIN + [{"filename": extra}])), f"extra file {extra} accepted"
+        assert not accepts(fake(make_zip(), run(), files=PIN + [{"filename": extra, "patch": toml_patch()}])), f"extra file {extra} accepted"
+    # patch content: only the core pin lines (rev/version) may change
+    assert accepts(fake(make_zip(), run(), files=files(lock=lock_patch(deps=["libc"])))), "core crate dep list in pinned block rejected"
+    assert accepts(fake(make_zip(), run(), files=files(toml=toml_patch(["version = \"0.1.0\""], ["version = \"0.1.1\""])))), "bare version rejected"
+    bad_toml = {
+        "build added": toml_patch([], ['build = "evil.rs"']),
+        "new dependency": toml_patch([], [toml_line(name="evil")]),
+        "dependency replaced by other name": toml_patch([toml_line(name="a", rev=OLD)], [toml_line(name="b")]),
+        "source url changed": toml_patch([toml_line(rev=OLD)], [toml_line(url="https://example.invalid/evil.git")]),
+        "rev is not release sha": toml_patch([toml_line(rev=OLD)], [toml_line(rev="e" * 40)]),
+        "unequal counts": toml_patch([toml_line(rev=OLD)], [toml_line(), toml_line(name="evil")]),
+        "removal only": toml_patch([toml_line(rev=OLD)], []),
+        "patch section": toml_patch([], ["[patch.crates-io]"]),
+        "extra key": toml_patch([toml_line(rev=OLD)], [toml_line().replace(" }", ', features = ["x"] }')]),
+    }
+    for name, patch in bad_toml.items():
+        assert not accepts(fake(make_zip(), run(), files=files(toml=patch))), f"Cargo.toml {name} accepted"
+    bad_lock = {
+        "source url changed": lock_patch(url=(URL, "https://example.invalid/evil.git")),
+        "rev is not release sha": lock_patch(rev=(OLD, "e" * 40)),
+        "new package name": lock_patch(extra=['+ "x",', '+name = "evil"']),
+        "dependency in unpinned block": "@@ -5,3 +5,4 @@\n [[package]]\n name = \"tokio\"\n dependencies = [\n+ \"evil\",\n ]\n",
+        "checksum added": lock_patch(extra=['+checksum = "' + "0" * 64 + '"']),
+        "unequal counts": lock_patch().replace('-version = "0.4.1"\n', ""),
+        "registry source": lock_patch().replace(f"git+{URL}?rev={SHA}#{SHA}", "registry+https://example.invalid/index"),
+    }
+    for name, patch in bad_lock.items():
+        assert not accepts(fake(make_zip(), run(), files=files(lock=patch))), f"Cargo.lock {name} accepted"
+    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml"}])), "missing patch accepted"
+    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "patch": ""}])), "empty patch accepted"
+    assert not accepts(fake(make_zip(), run(), files=PIN[:1] + [{"filename": "Cargo.toml"}])), "one missing patch accepted"
     assert not accepts(fake(make_zip(), run(), compare="diverged")), "diverged accepted"
     assert not accepts(fake(make_zip(), run(), compare="behind")), "behind accepted"
     assert not accepts(fake(make_zip(), run(), files=None)), "missing files list accepted"
-    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml"}] * 300)), "truncated files list accepted"
+    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "patch": toml_patch()}] * 300)), "truncated files list accepted"
     assert not accepts(fake(make_zip(), run(head_sha="short"))), "bad head_sha accepted"
     assert not accepts(fake(make_zip(), run(), expired=True)), "expired artifact accepted"
     assert not accepts(fake(make_zip(), run(), empty=True)), "no artifact accepted"

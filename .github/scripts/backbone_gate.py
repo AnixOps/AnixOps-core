@@ -8,15 +8,18 @@ repeat=10, P01-P03 all passed in 10 rounds, and core_ref == core testbed commit 
 The closed repository pins the released kernel on its main, and its RC workflow requires
 core_ref to equal the pinned commit, so valid evidence comes from a branch whose only diff
 from main is the kernel pin. The gate therefore compares main...head_sha: head_sha must
-descend from the current main (status ahead/identical) and every changed file must be a
-Cargo.toml or Cargo.lock (any directory), so the workflow, scenarios and test code are
-byte-identical to main and cannot be forged on a branch. The repository is private and its name is not kept in this public repo: it
+descend from the current main (status ahead/identical), every changed file must be a
+Cargo.toml or Cargo.lock (any directory), and the patch content of those files may only change
+the core pin lines (rev/version; see check_patch), so the workflow, scenarios and test code are
+byte-identical to main and the dependency graph cannot be forged on a branch. A file whose patch
+is absent (GitHub omits large diffs) fails closed. The repository is private and its name is not kept in this public repo: it
 comes from the BACKBONE_REPO variable, and the gate needs BACKBONE_TOKEN (a fine-grained
 PAT with read-only "Actions" on that repository). Without either the gate fails closed.
 """
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -38,6 +41,86 @@ SETUP = (
 
 class GateError(Exception):
     pass
+
+
+HEX40 = r"[0-9a-f]{40}"
+REQ = r"[0-9A-Za-z.,<>=^~* +-]+"
+# Cargo.toml: `name = { git = "URL", version = "REQ", rev = "<40 hex>" }`, or a bare `version = "REQ"`.
+TOML_DEP = re.compile(rf'^([A-Za-z0-9_-]+) = \{{ git = "([^"\s]+)", version = "{REQ}", rev = "({HEX40})" \}}$')
+TOML_VERSION = re.compile(rf'^version = "{REQ}"$')
+# Cargo.lock: package `version`, and `source = "git+URL?rev=SHA#SHA"`. No checksum or name lines.
+LOCK_VERSION = re.compile(rf'^version = "{REQ}"$')
+LOCK_SOURCE = re.compile(rf'^source = "git\+([^"\s?#]+)\?rev=({HEX40})#({HEX40})"$')
+LOCK_DEP = re.compile(r'^ "[A-Za-z0-9_.-]+( [0-9][0-9A-Za-z.+-]*)?",$')
+
+
+def patch_lines(patch):
+    """Yield (sign, text, context_text) for each diff line of a unified patch."""
+    for line in patch.split("\n"):
+        if line.startswith("@@"):
+            yield "@", "", ""
+        elif line[:1] in ("+", "-"):
+            yield line[0], line[1:], line[1:]
+        elif line[:1] in (" ", "\\") or line == "":
+            yield " ", line[1:], line[1:]
+        else:
+            yield "?", line, line
+
+
+def check_patch(basename, patch, sha):
+    """Return None when the patch only moves the core pin to sha, else the reason."""
+    if not isinstance(patch, str) or not patch:
+        return "its patch is missing (large diff), so the change cannot be inspected"
+    removed, added = [], []  # (kind, key) for each changed line, order irrelevant
+    block_pinned = False
+    in_deps = False
+    dep_changes = 0
+    for sign, text, _ in patch_lines(patch):
+        if sign == "?":
+            return f"unexpected patch line {text[:60]!r}"
+        if sign == "@":
+            block_pinned = in_deps = False
+            continue
+        if basename == "Cargo.lock":
+            if text == "[[package]]":
+                block_pinned = in_deps = False
+            elif text == "dependencies = [":
+                in_deps = True
+            elif text == "]":
+                in_deps = False
+        if sign == " ":
+            continue
+        bucket = added if sign == "+" else removed
+        if basename == "Cargo.toml":
+            m = TOML_DEP.match(text)
+            if m:
+                if sign == "+" and m.group(3) != sha:
+                    return f"added line pins rev {m.group(3)}, not the release commit: {text[:80]}"
+                bucket.append(("dep", m.group(1), m.group(2)))
+            elif TOML_VERSION.match(text):
+                bucket.append(("version",))
+            else:
+                return f"line is not a core pin line (rev/version only): {sign}{text[:80]}"
+        else:
+            m = LOCK_SOURCE.match(text)
+            if m:
+                if sign == "+" and (m.group(2) != sha or m.group(3) != sha):
+                    return f"added source does not point at the release commit: {text[:80]}"
+                block_pinned = True
+                bucket.append(("source", m.group(1)))
+            elif LOCK_VERSION.match(text):
+                bucket.append(("version",))
+            elif in_deps and block_pinned and LOCK_DEP.match(text):
+                dep_changes += 1  # the pinned core crate's own dependency list, see docs
+            else:
+                return f"line is not a core pin line (version/source only): {sign}{text[:80]}"
+    if len(added) != len(removed):
+        return f"added and removed line counts differ ({len(added)} vs {len(removed)}); only replacements are allowed"
+    if sorted(added) != sorted(removed):
+        return "the replaced lines differ in more than the rev/version (dependency name or source URL changed)"
+    if not added and not dep_changes:
+        return "patch changes nothing recognisable"
+    return None
 
 
 def backbone_repo():
@@ -83,7 +166,7 @@ def check_artifact(zip_bytes, sha):
     return None
 
 
-def check_run(run, repo, api):
+def check_run(run, repo, api, sha):
     path = run.get("path", "")
     if path.split("@")[0] != WORKFLOW_PATH:
         return "wrong workflow"
@@ -105,6 +188,10 @@ def check_run(run, repo, api):
     extra = sorted(f.get("filename", "?") for f in files if f.get("filename", "").split("/")[-1] not in PIN_FILES)
     if extra:
         return f"run commit changes files other than the kernel pin: {', '.join(extra[:5])}"
+    for f in files:
+        problem = check_patch(f["filename"].split("/")[-1], f.get("patch"), sha)
+        if problem:
+            return f"{f['filename']}: {problem}"
     return None
 
 
@@ -125,7 +212,7 @@ def verify(sha, api=gh_api):
         data = api(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip", binary=True)
         problem = check_artifact(data, sha)
         if problem is None:
-            problem = check_run(run, repo, api)
+            problem = check_run(run, repo, api, sha)
             if problem is None:
                 return run
         reasons.append(f"run {run_id}: {problem}")
