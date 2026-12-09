@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, Notify};
 
+use super::host::{HostReader, HostSource};
 use super::registry::Registry;
 use crate::IpNet;
 
@@ -62,6 +63,8 @@ pub struct MeshEngine {
     thread: Mutex<Option<JoinHandle<()>>>,
     /// Wakes the reader of this machine's networks, once it runs.
     reader: Mutex<Option<Arc<Notify>>>,
+    /// Wakes the reader of the other interfaces' routes, once it runs.
+    host_reader: Mutex<Option<Arc<Notify>>>,
     /// Reads of this machine's networks started so far.
     reads: std::sync::atomic::AtomicU64,
 }
@@ -92,6 +95,7 @@ impl MeshEngine {
             stop: Mutex::new(Some(stop)),
             thread: Mutex::new(Some(thread)),
             reader: Mutex::new(None),
+            host_reader: Mutex::new(None),
             reads: std::sync::atomic::AtomicU64::new(0),
         }))
     }
@@ -121,8 +125,44 @@ impl MeshEngine {
         }
         let now = Arc::new(Notify::new());
         *reader = Some(now.clone());
-        self.runtime
-            .spawn(read_local(Arc::downgrade(self), read, now, timing));
+        self.runtime.spawn(read_local(
+            Arc::downgrade(self),
+            read,
+            |registry, found: Vec<IpNet>| registry.set_local_networks(found),
+            now,
+            timing,
+        ));
+        true
+    }
+
+    /// Starts reading what this machine's other interfaces carry (their
+    /// routes and address networks, with the interface names) the same way
+    /// as [`Self::read_local_networks`], apart from it: one failing does
+    /// not affect the other (spec §15.4). Once started, later calls change
+    /// nothing. Whether this call started it.
+    pub fn read_host_sources(self: &Arc<Self>, read: HostReader) -> bool {
+        self.read_host_sources_with(read, LOCAL_TIMING)
+    }
+
+    /// [`Self::read_host_sources`] on `timing`.
+    pub fn read_host_sources_with(
+        self: &Arc<Self>,
+        read: HostReader,
+        timing: LocalTiming,
+    ) -> bool {
+        let mut reader = lock(&self.host_reader);
+        if reader.is_some() {
+            return false;
+        }
+        let now = Arc::new(Notify::new());
+        *reader = Some(now.clone());
+        self.runtime.spawn(read_local(
+            Arc::downgrade(self),
+            read,
+            |registry, found: Vec<HostSource>| registry.set_host_sources(found),
+            now,
+            timing,
+        ));
         true
     }
 
@@ -136,8 +176,10 @@ impl MeshEngine {
     /// way; a read cut off by its time limit and still running is not
     /// stacked on, and the next scheduled round tries again.
     pub fn reread_local_networks(&self) {
-        if let Some(now) = &*lock(&self.reader) {
-            now.notify_one();
+        for reader in [&self.reader, &self.host_reader] {
+            if let Some(now) = &*lock(reader) {
+                now.notify_one();
+            }
         }
     }
 
@@ -165,13 +207,14 @@ impl MeshEngine {
 
 /// Reads this machine's networks until the engine is gone (spec §15.4):
 /// one read at a time, so that a slow one is not stacked on.
-async fn read_local(
+async fn read_local<T: Send + 'static>(
     engine: Weak<MeshEngine>,
-    read: LocalReader,
+    read: Arc<dyn Fn(&[IpAddr]) -> Option<T> + Send + Sync>,
+    apply: fn(&Registry, T),
     now: Arc<Notify>,
     timing: LocalTiming,
 ) {
-    let mut pending: Option<tokio::task::JoinHandle<Option<Vec<IpNet>>>> = None;
+    let mut pending: Option<tokio::task::JoinHandle<Option<T>>> = None;
     let mut known = false;
     loop {
         if pending.as_ref().is_none_or(|read| read.is_finished()) {
@@ -190,7 +233,7 @@ async fn read_local(
                     let Some(engine) = engine.upgrade() else {
                         return;
                     };
-                    engine.registry.set_local_networks(found);
+                    apply(&engine.registry, found);
                     known = true;
                     None
                 }
@@ -402,6 +445,39 @@ mod tests {
         assert!(engine.read_local_networks_with(read, timing));
         wait_for(|| calls.load(Ordering::SeqCst) >= 4);
         assert_eq!(engine.registry().local_networks(), Some(vec![lan]));
+        engine.stop();
+    }
+
+    #[test]
+    fn the_other_interfaces_are_read_apart_and_a_failed_read_keeps_the_last() {
+        use crate::outbound::host::{HostSource, SourceKind};
+        let engine = MeshEngine::start().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let route = HostSource {
+            kind: SourceKind::Route,
+            interface: "Tailscale".into(),
+            prefix: IpNet::parse("100.64.0.0/10").unwrap(),
+        };
+        let read: HostReader = {
+            let (calls, route) = (calls.clone(), route.clone());
+            Arc::new(move |_own: &[IpAddr]| match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => None,
+                1 => Some(vec![route.clone()]),
+                _ => None,
+            })
+        };
+        let timing = LocalTiming {
+            retry: Duration::from_millis(10),
+            every: Duration::from_millis(10),
+            limit: Duration::from_secs(5),
+        };
+        assert!(engine.registry().host_sources().is_empty());
+        assert!(engine.read_host_sources_with(read.clone(), timing));
+        assert!(!engine.read_host_sources_with(read, timing));
+        wait_for(|| calls.load(Ordering::SeqCst) >= 4);
+        assert_eq!(engine.registry().host_sources(), vec![route]);
+        // The interface networks have their own read, not started.
+        assert_eq!(engine.registry().local_networks(), None);
         engine.stop();
     }
 

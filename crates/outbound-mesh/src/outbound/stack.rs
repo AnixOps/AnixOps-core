@@ -276,6 +276,9 @@ struct Core {
     /// Networks of this machine; `None` until the engine reads them, and
     /// then no advertised subnet is routed (spec §15.4).
     local_networks: watch::Sender<Option<Vec<IpNet>>>,
+    /// Routes other mesh programs' interfaces carry here (spec §15.4, 与其他
+    /// 组网软件共存): treated like this machine's networks.
+    foreign_routes: watch::Sender<Vec<IpNet>>,
     route_overrides: watch::Sender<Vec<IpNet>>,
     native_keys: watch::Sender<Option<Vec<[u8; 32]>>>,
     /// The `dns` settings in force: the settings' section with the local
@@ -331,6 +334,7 @@ impl Instance {
         let stack = Stack::new(&settings, SmolInstant::from_micros(0), random());
         let next_port = FIRST_LOCAL_PORT + (random() % 16384) as u16;
         let (local_networks, _) = watch::channel(None);
+        let (foreign_routes, _) = watch::channel(Vec::new());
         let (route_overrides, _) = watch::channel(Vec::new());
         let (native_keys, _) = watch::channel(settings.native_keys.clone());
         let (dns, _) = watch::channel(settings.dns.clone());
@@ -348,6 +352,7 @@ impl Instance {
                 shutdown: None,
                 to_driver: None,
                 local_networks,
+                foreign_routes,
                 route_overrides,
                 native_keys,
                 dns,
@@ -437,6 +442,18 @@ impl Instance {
             let changed = *current != networks;
             if changed {
                 *current = networks;
+            }
+            changed
+        });
+    }
+
+    /// The routes other mesh programs' interfaces carry on this machine,
+    /// read by the engine. The driver is told only when they changed.
+    pub fn set_foreign_routes(&self, routes: Vec<IpNet>) {
+        self.lock().foreign_routes.send_if_modified(|current| {
+            let changed = *current != routes;
+            if changed {
+                *current = routes;
             }
             changed
         });
@@ -744,9 +761,6 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     let (to_driver, from_interface) = mpsc::channel(CHANNEL_PACKETS);
     let (to_interface, from_driver) = mpsc::channel(CHANNEL_PACKETS);
     let (shutdown_tx, shutdown) = watch::channel(false);
-    // The engine does not read other programs' routes: its stack is not the
-    // system's, so they never compete with the mesh routes.
-    let (foreign_routes_tx, foreign_routes) = watch::channel(Vec::new());
     // The engine restarts the instance for a new configuration, so the
     // host groups the settings carry never change while it runs; the
     // sender only keeps the receiver open. The `dns` settings change with
@@ -784,7 +798,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
             route_policy,
             host_groups,
             route_overrides: core.route_overrides.subscribe(),
-            foreign_routes,
+            foreign_routes: core.foreign_routes.subscribe(),
             shutdown,
             border: None,
         }
@@ -795,7 +809,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     drop(instance);
     tokio::spawn(pump(weak.clone(), wake, run, from_driver));
     let result = driver::run(settings, key, listeners, channels).await;
-    drop((foreign_routes_tx, host_groups_tx));
+    drop(host_groups_tx);
     // The driver only ends on its own after an error: a shutdown comes from
     // dropping the instance, and then nobody is left to tell.
     let _ = result;

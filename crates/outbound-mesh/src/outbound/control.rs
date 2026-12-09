@@ -651,6 +651,7 @@ fn status(
         };
     }
     let domains = registry.dns_domains_locked();
+    let host_sources = registry.host_sources();
     let routes_version = registry.routes_version(&routes, &domains);
     drop(_read);
     snapshot::snapshot(
@@ -660,6 +661,7 @@ fn status(
             routes: &routes,
             routes_version,
             dns_domains: &domains,
+            host_sources: &host_sources,
         },
     )
 }
