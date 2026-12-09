@@ -11,7 +11,7 @@ restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stam
 (* 新会话的认证失效：攻击者伪造 A 的证书与记录（用自己的静态密钥）即可被 B 接受 *)
 (* EXPECT: false *)
 query a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
-  event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> event(RRespond(a, b, n, su, s, sr, ka, kb, k1, k2)).
+  inj-event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(a, b, n, su, s, sr, ka, kb, k1, k2)).
 
 (* 新会话的秘密泄露 *)
 
@@ -30,5 +30,6 @@ process
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
   | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
-  | CASignOracle(kca)
+  | (new sX: scalar; let spX = pb(pubof(sX)) in let cX = mkcert(kca, nid1, nodeB, spX, sgB, auB, gen1, wBoth) in
+     out(c, (sX, cX, mkrec(kca, v1, nid1, nodeB, spX, sgB, auB, cX))))
   )

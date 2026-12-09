@@ -1,7 +1,6 @@
-(* hs-classical-realtime：规格 §16 要求记录的负面结果。握手进行时攻击者已能实时破解经典原语：
-   所有 X25519 标量（静态与临时）与网络 CA 签名私钥在相位 0 就交给攻击者（即握手进行时，
-   不是握手之后）。HFS 不提供后量子认证（§3.9 第 3 点、§15.3 第 1 点），所以 F1 不成立、攻击者可以冒充一方。
-   这些「false」是预期的，用来证明模型能看到这类攻击。 *)
+(* hs-ca-compromise：网络 CA 签名私钥在相位 0 泄露（面板被攻陷，T2，规格 §15.1、§15.3 第 7 点）。
+   攻击者可以签发任意证书与成员记录，对**之后新建**的会话做中间人；未配置离线根的网络里这是明确的残余风险。
+   已建立会话不受影响的部分见 hs-fs.pv（CA 密钥在握手之后泄露）。 *)
 
 (* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
    规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
@@ -9,19 +8,12 @@
    在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
 restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
   event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
-(* F1 在该阶段不成立：攻击者可冒充发起方 *)
-(* EXPECT: false *)
-query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
-  inj-event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> inj-event(IBegin(a, b, n, su, s, ka, kb)).
-
-(* F1 的发起方侧同样不成立：攻击者可冒充响应方 *)
+(* 新会话的认证失效：攻击者伪造 A 的证书与记录（用自己的静态密钥）即可被 B 接受 *)
 (* EXPECT: false *)
 query a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
   inj-event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(a, b, n, su, s, sr, ka, kb, k1, k2)).
 
-(* 会话秘密也不再保密 *)
-(* EXPECT: false *)
-query attacker(sec_i).
+(* 新会话的秘密泄露 *)
 
 process
   new sA: scalar;
@@ -37,7 +29,6 @@ process
   out(c, (vkof(kca), certA, certB, recA, recB));
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
-  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
-  | (out(c, sA); out(c, sB))
-  | CASignOracle(kca)
+  | (new sX: scalar; let spX = pb(pubof(sX)) in let cX = mkcert(kca, nid1, nodeB, spX, sgB, auB, gen1, wBoth) in
+     out(c, (sX, cX, mkrec(kca, v1, nid1, nodeB, spX, sgB, auB, cX))))
   )

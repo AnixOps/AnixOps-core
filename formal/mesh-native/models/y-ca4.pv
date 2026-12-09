@@ -29,7 +29,5 @@ process
   out(c, (vkof(kca), certA, certB, recA, recB));
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
-  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
-  | (!(in(c, x: bitstring); let cb = mkcert(kca, nid1, nodeB, x, sgB, auB, gen1, wBoth) in out(c, (cb, mkrec(kca, v1, nid1, nodeB, x, sgB, auB, cb)))))
-  | (!(in(c, x: bitstring); let ca = mkcert(kca, nid1, nodeA, x, sgA, auRW, gen1, wBoth) in out(c, (ca, mkrec(kca, v1, nid1, nodeA, x, sgA, auRW, ca)))))
+  | CASignOracle(kca)
   )
