@@ -6,6 +6,16 @@
 
 本节不直接编辑：未发布的条目以片段文件放在 [`changelog.d/`](changelog.d/README.md)，发布准备时编译进版本小节。
 
+## v0.5.1-rc.1 - 2026-12-09
+
+### Mesh
+
+- 组网状态：`members[].transport` 现在给出（直连成员为链路承载 `tcp` 或 `udp`，经中继的成员为 `null`）；经中继成员的 `latencyMs` 改为所选路径各段延迟之和（延迟中心表与本机到第一跳的往返时间），任何一段未测到仍为 `null`；托管接口 `peers[].latency_ms` 同步。不改变选路。
+- 修复 Windows 桌面客户端的纯组网模式下成员通告的子网始终不进入隧道：嵌入式引擎现在在 Windows 上读取本机网卡网段（`GetUnicastIpAddressTable`），与其他平台一样排除隧道自身网卡、回环与比 /8（IPv4）、/7（IPv6）更宽的地址段，并随隧道启动、网络变化与每 30 秒的定时读取更新。
+- 组网：节点配置未写 `node.hostname` 时，现在读取系统主机名（整个进程只读一次，规整为 DNS 标签：已合法则原样保留，否则替换非法字符、去掉域名部分并截断到 63 字节；读不到或为 `localhost` 时仍为空），路由同步随之带上主机名，兼容的原版对端不再显示空主机名；显式配置的 `hostname` 优先。
+- 组网：桌面客户端（嵌入式引擎的 TUN）现在可以 ping 通组网成员。TUN 上发往组网路由内地址的 ICMPv4/ICMPv6 回显请求由该网络的组网协议栈代发，收到应答后向 TUN 写入回显应答，超时则丢弃；发往本节点自己虚拟地址的请求立即应答。出站特性 `TcpOutbound::ping` 与网络实例的 `Instance::ping` 为新增接口；`platform-windows` 的 `WindowsTun::set_extra_addresses` 可把额外的单播地址（如本节点的虚拟地址）配置到 TUN 网卡。
+- Windows 桌面客户端的纯组网模式与其他组网软件（Tailscale 等）长期共存：嵌入式引擎在 Windows 上除本机网卡网段外，还读取其他网卡承载的路由（`GetIpForwardTable2`，去掉隧道自身网卡、默认路由及其拆分、组播与链路本地），与这些路由或网卡网段重叠的通告子网保持 `route = local`、不装系统路由；`mesh_status` 的 `subnets[]` 新增 `overlapSource`（`kind`、`interface`、`prefix`），写明冲突来源的网卡名与网段，新增 `engine_embedded::mesh_host::claim_own_interface` 供宿主登记自己的隧道网卡，读取时不把它当作其他程序的路由；`mesh_host::route_conflicts` 供宿主在安装路由前核对，与其他网卡的路由或地址网段重叠的路由不安装。
+
 ## v0.5.0 - 2026-12-08
 
 内核 0.5 的正式版，从维护分支 `release/0.5` 发布；代码与 `v0.5.0-rc.1` 相同，只改了版本号与发布说明，本节即 `v0.5.0-rc.1` 的发布说明定稿。0.5 的发布验收范围：自定义路径（运行中替换路径与选路策略）、OpenWrt 软件包与 LuCI（最低支持闪存 32 MiB）、无 Agent 安装器（Linux、macOS、Windows）、受管 `anixcore` 节点从 `v0.4.0` 正式版升级再回退的门禁。OpenWrt 软件包与 LuCI、自定义路径、无 Agent 安装器的功能已随 `v0.4.0` 发布，0.5 完成其发布验收；本版包含 `v0.4.1` 的全部修复。本版相对 `v0.4.1` 的变化：
