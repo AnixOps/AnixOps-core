@@ -7243,14 +7243,20 @@ mod tests {
         // stays up.
         assert_eq!(
             shown(&net, 2, 100),
-            (direct::State::Disabled, Some(direct::Reason::LocalDisableP2p))
+            (
+                direct::State::Disabled,
+                Some(direct::Reason::LocalDisableP2p)
+            )
         );
         assert_eq!(shown(&net, 2, 101), (direct::State::Connected, None));
         assert!(net.dials.iter().all(|(node, ..)| *node != 2));
         // 0 sees that 2 asks not to be connected to and does not try it.
         assert_eq!(
             shown(&net, 0, 102),
-            (direct::State::Disabled, Some(direct::Reason::PeerDisableP2p))
+            (
+                direct::State::Disabled,
+                Some(direct::Reason::PeerDisableP2p)
+            )
         );
         assert!(net.dials.iter().all(|(_, peer, ..)| *peer != 102));
     }
