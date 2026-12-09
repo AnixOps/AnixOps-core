@@ -26,7 +26,8 @@ name: Formal mesh-native handshake
 # Time budget: the plan job lists the queries (run.sh --list, at most 256 because of the
 # matrix limit) and builds the ProVerif binary once (cached afterwards). Every matrix job
 # has its own 16 GiB runner: memory limit 14 GiB per process (ulimit -v), per-query time
-# limit 60 min (job timeout 75 min), so the wall clock of the whole run is about the
+# limit 120 min (job timeout 135 min; the slowest query took about 51 min, so 60 min
+# left too little margin), so the wall clock of the whole run is about the
 # slowest single query plus queueing (max-parallel 64). Both limits can be changed through
 # the dispatch inputs.
 
@@ -57,7 +58,7 @@ on:
         type: boolean
         default: false
       timeout_min:
-        description: Time limit per query in minutes (empty = 60)
+        description: Time limit per query in minutes (empty = 120)
         type: string
         default: ""
       mem_mib:
@@ -148,7 +149,7 @@ jobs:
     name: "ProVerif ${{ matrix.model }} #${{ matrix.query }}"
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 135
     strategy:
       fail-fast: false
       max-parallel: 64
@@ -185,7 +186,7 @@ jobs:
         run: |
           set -euo pipefail
           # 10# forces base 10: a leading zero (e.g. "08") must not be read as octal.
-          export FORMAL_TIMEOUT=3600
+          export FORMAL_TIMEOUT=7200
           case "${TIMEOUT_MIN:-}" in ""|*[!0-9]*) ;; *) export FORMAL_TIMEOUT=$(( 10#$TIMEOUT_MIN * 60 )) ;; esac
           # 14 GiB of the 16 GiB runner.
           export FORMAL_MEM_KB=$(( 14336 * 1024 ))

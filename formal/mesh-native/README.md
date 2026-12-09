@@ -72,7 +72,7 @@
     - **当前预算（单条 query 14 GiB / 60 分钟）下的运行**（run 48374914367，head `8f3fddac`，142 条全部与 EXPECT 相符；更早的 run 48353640839 在 head `0e89b732` 上 141 条相符，那时双向版叫 `hs-fs-insider-bidi`，与当时仍为单向、后来删除的 `hs-fs-insider`（3 条）并存，所以是 141 条；`f237f58a` 把双向版改名为 `hs-fs-insider` 并删去单向版，run 48364346134 在该 head 上 138 条相符）：下面所有双向场景都终止，没有一条需要退回单向。恢复后的双向场景：
       - `hs-pq-classical-broken`（F4a）、`hs-pq-kem-broken`（F4b）：A→B、B→A 两个方向、两个响应方，各约 6–11 分钟、≤ 4.7 GiB；可达性对照两个方向各一条；
       - `hs-fs`（F3，无内部成员）：双向，各约 5–8 分钟、≤ 4.2 GiB；
-      - `hs-fs-insider`（F3，A、B 都连内部成员 C 并接受 C 的握手）：双向，#1 约 37 分钟（2201 秒）、峰值约 9.6 GiB（9781 MiB），#2 约 32 分钟（1946 秒）；可达性对照 #3、#4 峰值约 10.1 GiB（10393 MiB），#3 最长约 51 分钟（3056 秒），#4 约 34 分钟（2026 秒）。离 60 分钟时限的余量只有约 15%（比 `f237f58a` 上的运行 48364346134 少，同一模型各次运行的用时随 runner 波动，最慢一条 2322 至 3056 秒），内存离 14 GiB 上限约 26%；是全部 query 里最慢、最占内存的，改动模型或 ProVerif 版本后须先看这一条，若 #3 超时，应把可达性对照放进单独的较小场景，不得放宽查询；
+      - `hs-fs-insider`（F3，A、B 都连内部成员 C 并接受 C 的握手）：双向，#1 约 37 分钟（2201 秒）、峰值约 9.6 GiB（9781 MiB），#2 约 32 分钟（1946 秒）；可达性对照 #3、#4 峰值约 10.1 GiB（10393 MiB），#3 最长约 51 分钟（3056 秒），#4 约 34 分钟（2026 秒）。离原 60 分钟时限的余量只有约 15%，所以矩阵 job 的单条时限已提高到 120 分钟（余量约 58%）（比 `f237f58a` 上的运行 48364346134 少，同一模型各次运行的用时随 runner 波动，最慢一条 2322 至 3056 秒），内存离 14 GiB 上限约 26%；是全部 query 里最慢、最占内存的，改动模型或 ProVerif 版本后须先看这一条，若 #3 超时，应把可达性对照放进单独的较小场景，不得放宽查询；
       - `hs-insider-bidi`（F1a 含内射、密钥确认、F2、F5、F8、可达性，以及 F1b 含内射）：A、B 各自既是发起方也是响应方且都连 C。**F1b（#18–#21）在 14 GiB / 60 分钟下终止并证出 true**（634–973 秒、约 7.2 GiB），其余各条 ≤ 125 秒、≤ 2.6 GiB。所以 F1b 在内部成员在场时也有双向证明，不再只是单向。
     - 因此：没有泄露的双向场景有 `hs-base`；含内部成员 C 的认证与保密有 `hs-insider-bidi`（双向，覆盖 C 利用节点作为发起方的会话去攻击它作为响应方的会话，以及相反）；`hs-insider`（A 发起、B 响应）与 `hs-insider-rev`（B 发起、A 响应）是它的单向子场景，查询相同，保留作较小、较快的对照。
     - **仍为单向的场景**（对 `true` 结论是覆盖面的收窄，对 `false` 结论无影响）：`hs-kci-init`（发起方侧 KCI，A 发起、B 响应，A 的静态私钥泄露）、`hs-kci-resp`（只有响应方）、`hs-classical-realtime`、`hs-ca-compromise*`（以上预期为 `false` 或只问一个方向，攻击迹按单调性在更大场景里同样存在）。其中只有 `hs-kci-init` 的 `true` 结论受影响：B 发起、A 响应的方向与同一节点兼任两种角色的组合没有在 KCI 场景里证明，靠两个节点的证书与记录同构、进程是同一个宏的对称性论证，**没有**再跑一遍；未试过双向 `hs-kci-init`。
@@ -83,7 +83,7 @@
     - **否定结论的单调性**：查询预期为 `false`（找到攻击）时，在更弱的攻击者（或更少的诚实进程）里就找到的攻击，在更强的攻击者里同样存在。下面两处据此裁剪，只对 `false` 结论使用，从不用于 `true` 结论：
       - `hs-classical-realtime`：只交出双方静态 X25519 标量；不再交出握手临时标量和 CA 私钥（交出它们时每条查询耗尽 4–7 GiB）。三条攻击（冒充发起方、冒充响应方、作为中间人读出 `sec_i`）只需静态私钥即可完成，所以结论仍是 `false`。CA 私钥的泄露由 `hs-ca-compromise*` 单独记录。
       - `hs-ca-compromise` 与 `hs-ca-compromise-init`：CA 私钥泄露（`CASignOracle`）时，「响应方被冒充」与「会话秘密泄露」放在有响应方的场景；「发起方被冒充」拆到只有发起方 A 的场景：攻击只经过 A 的进程，加上响应方 B 的进程后 ProVerif 饱和耗尽 7 GiB（该查询单独约 8 秒）。拆开不削弱攻击者，只是去掉与该攻击无关的诚实进程。
-    - 单条 query 的默认时限是 15 分钟（`FORMAL_TIMEOUT`）：最慢的 `true` 查询在 CI 里约 9–10 分钟（两个进程并行）。矩阵 job 的默认时限放宽到 60 分钟（`timeout_min` 输入可改）。
+    - 单条 query 的默认时限是 15 分钟（`FORMAL_TIMEOUT`）：最慢的 `true` 查询在 CI 里约 9–10 分钟（两个进程并行）。矩阵 job 的默认时限为 120 分钟（`timeout_min` 输入可改）。
 
 ## 4. 性质 → 模型 → 查询 → 预期
 
@@ -132,7 +132,7 @@
 CI 是 [`formal-mesh-native.yml`](../../.github/workflows/formal-mesh-native.yml)（GitHub 托管的 `ubuntu-latest`）：
 
 - **Spec pin**（几秒）：`docs/protocols/mesh-native.md` 的 §2、§3、§11.2（页、校验规则）、§11.4、§16 与 `SPEC-PIN` 不一致时失败。
-- **ProVerif**：三段式。`ProVerif plan` 用 `run.sh --list` 列出全部 (模型, query 序号) 并生成矩阵（不超过 GitHub 的 256 项上限，超出即失败），同时编好 ProVerif 2.05 并按安装脚本的哈希缓存；`ProVerif <模型> #<序号>` 是矩阵 job，**每条 query 一个 job**（`fail-fast: false`，`max-parallel: 64`），各自一台 16 GiB 的 runner，内存上限 14 GiB、单条时限 60 分钟（job 超时 75 分钟），缓存未命中时在 job 内回退到现场编译；最后名为 `ProVerif` 的汇总 job（`if: always()`）下载各 job 的 `results.tsv`，用 `summary.sh` 对照计划生成表写入 step summary，任何一条不符、超时、内存不足、出错或没有结果（job 被取消、被杀）都使它失败。整个运行的墙钟时间约等于最慢的那一条加排队。改 `formal/mesh-native/**`、`docs/protocols/mesh-native.md` 或该 workflow 的 PR、`main` 上的 push、每周一次的定时和手动触发都会运行。手动触发可以只跑指定模型与 query 序号、打印完整输出（含攻击迹）或调整单条时限与内存上限。每个 job 的日志与结果行总是上传（`if: always()`，artifact 名 `formal-<模型>-q<序号>`）。
+- **ProVerif**：三段式。`ProVerif plan` 用 `run.sh --list` 列出全部 (模型, query 序号) 并生成矩阵（不超过 GitHub 的 256 项上限，超出即失败），同时编好 ProVerif 2.05 并按安装脚本的哈希缓存；`ProVerif <模型> #<序号>` 是矩阵 job，**每条 query 一个 job**（`fail-fast: false`，`max-parallel: 64`），各自一台 16 GiB 的 runner，内存上限 14 GiB、单条时限 120 分钟（job 超时 135 分钟），缓存未命中时在 job 内回退到现场编译；最后名为 `ProVerif` 的汇总 job（`if: always()`）下载各 job 的 `results.tsv`，用 `summary.sh` 对照计划生成表写入 step summary，任何一条不符、超时、内存不足、出错或没有结果（job 被取消、被杀）都使它失败。整个运行的墙钟时间约等于最慢的那一条加排队。改 `formal/mesh-native/**`、`docs/protocols/mesh-native.md` 或该 workflow 的 PR、`main` 上的 push、每周一次的定时和手动触发都会运行。手动触发可以只跑指定模型与 query 序号、打印完整输出（含攻击迹）或调整单条时限与内存上限。每个 job 的日志与结果行总是上传（`if: always()`，artifact 名 `formal-<模型>-q<序号>`）。
 - **不是 required check**，也没有 `merge_group` 触发：路径过滤不适用于合并队列，加了触发就会让每个队列条目都跑一遍完整证明；设为 required 前须同时加 `merge_group` 触发与对不相关改动的快速退出。
 
 本仓库的约定是只在 CI 里验证；下面是在自己的机器上看模型时的用法：
