@@ -2227,7 +2227,7 @@ ACL 页（`kind = 4`）的首项为 `default_action`（0 拒绝，1 允许；v1 
 
 ## 16. 形式化验证计划
 
-位置：ProVerif 模型放在 `formal/mesh-native/`（路径暂定，**[待定]**），随规范版本管理；任何握手或密钥派生的改动必须先更新模型并通过。
+位置：ProVerif 模型放在 `formal/mesh-native/`（用法、抽象与每条性质对应的查询见该目录的 `README.md`；CI 为 `.github/workflows/formal-mesh-native.yml`），随规范版本管理；任何握手或密钥派生的改动必须先更新模型并通过。模型所依据的 §2、§3、§16 的 SHA-256 记在 `formal/mesh-native/SPEC-PIN`，这些章节改动而模型未跟上时 CI 失败。
 
 建模范围：
 

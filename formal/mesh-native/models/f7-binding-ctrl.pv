@@ -1,0 +1,33 @@
+(* f7-binding-ctrl：F7 的对照组。与 f7-binding.pv 相同，但 prologue 不再绑定网络 ID 与套件 ID（全部使用同一个常量）。
+   此时一个网络的消息 1 可被另一个网络的响应方接受（载荷里的 suite_id 检查只能挡住套件不符，挡不住网络不符），
+   F7 不成立：证明是 prologue 里的绑定在起作用。 *)
+
+(* 时间戳规则（规格 §3.7）：同一实例纪元内，同一发起方的同一时间戳至多被接受一次（「接受即更新」的单调检查）。
+   ProVerif 不能表达带状态的「不在已见集合里」检查，所以把该规则作为 restriction 声明（假设），模型证明的是：
+   在遵守该规则的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽规则的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
+  event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
+(* EXPECT: false *)
+query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  inj-event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> inj-event(IBegin(a, b, n, su, s, ka, kb)).
+
+process
+  new sA: scalar;
+  new sB: scalar;
+  let spA = pb(pubof(sA)) in
+  let spB = pb(pubof(sB)) in
+  let certA = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certB = mkcert(kca, nid1, nodeB, spB, sgB, auB, gen1, wBoth) in
+  let recA = mkrec(kca, v1, nid1, nodeA, spA, sgA, auRW, certA) in
+  let recB = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB) in
+  event CAIssued(nodeA, spA);
+  event CAIssued(nodeB, spB);
+  out(c, (vkof(kca), certA, certB, recA, recB));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro0, v1, t1, sA, certA, nodeA, nodeB, false, true, false, false)
+  | !Initiator(vkof(kca), nid2, su1, pro0, v1, t1, sA, certA, nodeA, nodeB, false, true, false, false)
+  | !Initiator(vkof(kca), nid1, su2, pro0, v1, t1, sA, certA, nodeA, nodeB, false, true, false, false)
+  | !Responder(vkof(kca), nid1, su1, pro0, v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false)
+  | !Responder(vkof(kca), nid2, su1, pro0, v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false)
+  | !Responder(vkof(kca), nid1, su2, pro0, v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false)
+  )

@@ -1,0 +1,37 @@
+(* f8-identity：身份映射（F8，规格 §16 F8；§3.8 第 3 点）。除诚实节点 A、B 外，攻击者是一个合法的内部成员 C：
+   它持有网络 CA 为它签发的有效证书与成员记录，知道自己的静态私钥，并且能拿到 A、B 的证书与记录（公开数据）。
+   它可以把 A 的证书放进自己的握手里（握手静态公钥是 C 的）。响应方接受消息 1 时，被接受的（节点, 握手静态公钥）
+   必须是 CA 签发过的一对。 *)
+
+(* 时间戳规则（规格 §3.7）：同一实例纪元内，同一发起方的同一时间戳至多被接受一次（「接受即更新」的单调检查）。
+   ProVerif 不能表达带状态的「不在已见集合里」检查，所以把该规则作为 restriction 声明（假设），模型证明的是：
+   在遵守该规则的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽规则的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
+  event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
+(* EXPECT: true *)
+query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> event(CAIssued(a, ka)).
+
+process
+  new sA: scalar;
+  new sB: scalar;
+  let spA = pb(pubof(sA)) in
+  let spB = pb(pubof(sB)) in
+  let certA = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certB = mkcert(kca, nid1, nodeB, spB, sgB, auB, gen1, wBoth) in
+  let recA = mkrec(kca, v1, nid1, nodeA, spA, sgA, auRW, certA) in
+  let recB = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB) in
+  event CAIssued(nodeA, spA);
+  event CAIssued(nodeB, spB);
+  out(c, (vkof(kca), certA, certB, recA, recB));
+  new sC: scalar;
+  let spC = pb(pubof(sC)) in
+  let certC = mkcert(kca, nid1, nodeC, spC, sgC, auRW, gen1, wBoth) in
+  let recC = mkrec(kca, v1, nid1, nodeC, spC, sgC, auRW, certC) in
+  event CAIssued(nodeC, spC);
+  out(c, (sC, certC, recC));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, false, true, true, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true)
+  )

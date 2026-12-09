@@ -1,0 +1,44 @@
+(* hs-ca-compromise：网络 CA 签名私钥在相位 0 泄露（面板被攻陷，T2，规格 §15.1、§15.3 第 7 点）。
+   攻击者可以签发任意证书与成员记录，对**之后新建**的会话做中间人；未配置离线根的网络里这是明确的残余风险。
+   已建立会话不受影响的部分见 hs-fs.pv（CA 密钥在握手之后泄露）。 *)
+
+(* 时间戳规则（规格 §3.7）：同一实例纪元内，同一发起方的同一时间戳至多被接受一次（「接受即更新」的单调检查）。
+   ProVerif 不能表达带状态的「不在已见集合里」检查，所以把该规则作为 restriction 声明（假设），模型证明的是：
+   在遵守该规则的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽规则的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
+  event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
+(* 新会话的认证失效：攻击者伪造 A 的证书与记录（用自己的静态密钥）即可被 B 接受 *)
+(* EXPECT: false *)
+query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  inj-event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> inj-event(IBegin(a, b, n, su, s, ka, kb)).
+
+(* 发起方也会被骗：攻击者伪造 B 的成员记录（换成自己的静态密钥）*)
+(* EXPECT: false *)
+query a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  inj-event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(a, b, n, su, s, sr, ka, kb, k1, k2)).
+
+(* 新会话的秘密泄露 *)
+(* EXPECT: false *)
+query attacker(sec_i).
+
+process
+  new sA: scalar;
+  new sB: scalar;
+  let spA = pb(pubof(sA)) in
+  let spB = pb(pubof(sB)) in
+  let certA = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certB = mkcert(kca, nid1, nodeB, spB, sgB, auB, gen1, wBoth) in
+  let recA = mkrec(kca, v1, nid1, nodeA, spA, sgA, auRW, certA) in
+  let recB = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB) in
+  event CAIssued(nodeA, spA);
+  event CAIssued(nodeB, spB);
+  insert tab_static(sA);
+  insert tab_static(sB);
+  out(c, (vkof(kca), certA, certB, recA, recB));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeA, true, true, true, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true)
+  | out(c, kca)
+  )

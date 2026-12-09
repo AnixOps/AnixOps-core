@@ -1,0 +1,105 @@
+name: Formal mesh-native handshake
+
+# ProVerif symbolic model of the native mesh protocol handshake
+# (docs/protocols/mesh-native.md section 16, models in formal/mesh-native/).
+#
+# - Spec pin (seconds): fails when section 2, 3 or 16 of the spec changes without
+#   formal/mesh-native/SPEC-PIN being updated, so a handshake change cannot ship
+#   without somebody looking at the model.
+# - ProVerif: runs every model and compares each query result with the EXPECT
+#   annotation next to it (formal/mesh-native/run.sh). Expected "false" results
+#   (control runs, accepted residuals, the post-quantum authentication limit) are
+#   annotated too, so any change of verdict in either direction fails the job.
+#
+# GitHub-hosted runners only: this repository is public and does not use
+# self-hosted runners. ProVerif (GPL) runs as an external program in the job; it
+# is not linked into or shipped with any artifact.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "formal/mesh-native/**"
+      - "docs/protocols/mesh-native.md"
+      - ".github/workflows/formal-mesh-native.yml"
+  pull_request:
+    paths:
+      - "formal/mesh-native/**"
+      - "docs/protocols/mesh-native.md"
+      - ".github/workflows/formal-mesh-native.yml"
+  schedule:
+    # Weekly, Monday 03:41 UTC: catches a drift of the toolchain or runner image.
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      models:
+        description: Models to run, space separated, without .pv (empty = all)
+        type: string
+        default: ""
+      verbose:
+        description: Print the full ProVerif output of every query (attack traces included)
+        type: boolean
+        default: false
+      timeout_min:
+        description: Time limit per query in minutes (empty = 30)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-mesh-native-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  spec-pin:
+    name: Spec pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # History is used to list the commits that touched the spec when the pin is stale.
+          fetch-depth: 0
+
+      - name: Spec sections match SPEC-PIN
+        run: bash formal/mesh-native/spec-pin.sh
+
+  proverif:
+    name: ProVerif
+    needs: spec-pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install ProVerif (pinned version, checksum verified)
+        run: |
+          set -euo pipefail
+          bin="$(bash formal/mesh-native/install-proverif.sh | tail -n 1)"
+          echo "PROVERIF=$bin" >> "$GITHUB_ENV"
+
+      - name: Prove
+        env:
+          FORMAL_VERBOSE: ${{ inputs.verbose && '1' || '0' }}
+          FORMAL_MODELS: ${{ inputs.models }}
+          TIMEOUT_MIN: ${{ inputs.timeout_min }}
+        run: |
+          set -euo pipefail
+          case "${TIMEOUT_MIN:-}" in ""|*[!0-9]*) ;; *) export FORMAL_TIMEOUT=$(( TIMEOUT_MIN * 60 )) ;; esac
+          bash formal/mesh-native/run.sh
+
+      - name: Upload ProVerif logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-mesh-native-logs
+          path: |
+            formal/mesh-native/build/**/*.log
+            formal/mesh-native/build/summary.md
+          if-no-files-found: ignore
+          retention-days: 7

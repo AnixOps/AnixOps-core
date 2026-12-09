@@ -1,0 +1,253 @@
+(* Noise IKhfs 握手（规格 §3.3、§3.4）与证书验证（§3.8）的进程宏。
+   两个角色各一个宏，参数里的布尔开关只用于对照组（关掉某项检查，证明对应查询会失败）。
+   本文件由 run.sh 拼在 lib/prims.pvl 之后、模型之前，不能单独运行。 *)
+
+(* ---------- 场景里共用的常量 ---------- *)
+
+free kca: sskey [private].        (* 网络 CA 签名私钥（面板持有，§2.1、T2） *)
+
+const nid1: bitstring.            (* 网络 ID 1 *)
+const nid2: bitstring.            (* 网络 ID 2 *)
+const su1: bitstring.             (* 套件 ID 1（v1 唯一定义的套件） *)
+const su2: bitstring.             (* 一个别的套件 ID（用于绑定 / 防降级场景） *)
+const nodeA: bitstring.
+const nodeB: bitstring.
+const nodeC: bitstring.
+const nodeD: bitstring.
+const nodeE: bitstring.
+const nodeX: bitstring.
+const nodeR: bitstring.
+const sgA: bitstring.             (* sign_pub：握手不使用，只进入 core_hash *)
+const sgB: bitstring.
+const sgC: bitstring.
+const sgD: bitstring.
+const sgE1: bitstring.
+const sgE2: bitstring.
+const sgX: bitstring.
+const sgR: bitstring.
+const auRW: bitstring.            (* 授权内容（角色、组、前缀、能力）的抽象：宽 *)
+const auRO: bitstring.            (* 授权内容：被收窄后 *)
+const auD: bitstring.
+const auE: bitstring.
+const auX: bitstring.
+const auB: bitstring.
+const auR: bitstring.
+const gen1: bitstring.            (* 代数号 *)
+const gen2: bitstring.
+const gen3: bitstring.
+const v1: bitstring.              (* 网络图版本 *)
+const v2: bitstring.
+const ph0: bitstring.             (* 事件里的相位标记 *)
+const ph1: bitstring.
+const ep0: bitstring.             (* 响应方实例纪元（重启后换新纪元，§3.7 的时间戳状态随之丢失） *)
+const ep1: bitstring.
+
+(* 载荷消息的编码 *)
+fun m1(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
+(* (sender_index, e, 加密的 e1, 加密的 s, 加密的载荷)：消息 1 *)
+fun m2(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
+(* (sender_index, receiver_index, e, 加密的 ekem1, 加密的载荷)：消息 2 *)
+fun p1(bitstring, bitstring, bitstring, bitstring): bitstring [data].
+(* 消息 1 载荷：(suite_id, sender_index, timestamp, cert)；graph_version 与 flags 不影响安全结论，省略 *)
+fun p2(bitstring, bitstring, bitstring, bitstring): bitstring [data].
+(* 消息 2 载荷：(suite_id, sender_index, receiver_index, cert) *)
+
+(* 签发辅助：证书与成员记录（只含项，便于各模型书写） *)
+letfun mkcert(k: sskey, nid: bitstring, node: bitstring, sp: bitstring, sg: bitstring, au: bitstring, gen: bitstring, win: bitstring) =
+  sign(k, cbody(nid, node, sp, sg, au, gen, win)).
+letfun mkrec(k: sskey, ver: bitstring, nid: bitstring, node: bitstring, sp: bitstring, sg: bitstring, au: bitstring, cert: bitstring) =
+  sign(k, mrec(ver, node, sp, certhash(cert), corehash(nid, node, sp, sg, au), authhash(nid, node, au))).
+letfun mktrans(k: sskey, ver: bitstring, node: bitstring, prevcert: bitstring, kind: bitstring, psp: bitstring, psg: bitstring) =
+  sign(k, mtrans(ver, node, certhash(prevcert), kind, psp, psg)).
+
+(* ---------- 发起方收尾：接受消息 2 之后 ---------- *)
+
+let IFin(nid: bitstring, suite: bitstring, nodeI: bitstring, nodeRr: bitstring, sidx: bitstring, sidxr: bitstring,
+         spubI: bitstring, rspubb: bitstring, tki: bitstring, tkr: bitstring, tell: bool) =
+  event IAccept(nodeI, nodeRr, nid, suite, sidx, sidxr, spubI, rspubb, tki, tkr);
+  out(c, aenc(tki, n0, nilb, confirm));
+  if tell then out(c, aenc(tki, n1, nilb, sec_i)).
+
+(* ---------- 发起方（§3.3、§3.8 的发起方部分）----------
+   vkca：已 pin 的网络 CA 公钥；nid / suite：本网络与套件；pr：prologue（对照组可换成不绑定的）；
+   curver：已采纳的网络图版本；now：当前时间点；sI / certI / nodeI：本机身份；nodeRr：目标节点；
+   tell：握手完成后是否发 sec_i（只对诚实目标）；
+   idchk / recchk / nidchk：§3.8 第 3 点（证书静态公钥 = 握手静态公钥）、第 4–5 点（与成员记录一致）、
+   第 2 点中证书网络 ID 的检查；对照组可关闭。 *)
+
+let Initiator(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curver: bitstring, now: bitstring,
+              sI: scalar, certI: bitstring, nodeI: bitstring, nodeRr: bitstring,
+              tell: bool, idchk: bool, recchk: bool, nidchk: bool) =
+  (* 从网络图取目标的成员记录（图由面板签名，经任意通道到达）*)
+  in(c, srec: bitstring);
+  let mrec(rv, rnode, rspubb, rch, rco, rau) = checksig(srec, vkca) in
+  if rv = curver then
+  if rnode = nodeRr then
+  let pb(rs) = rspubb in
+  new e: scalar;
+  new ksk: kemsk;
+  new sidx: bitstring;
+  new ts: bitstring;
+  insert tab_eph(e);
+  insert tab_kem(ksk);
+  let h0 = hash(pname) in
+  let h1 = mixh(h0, pr) in
+  let h2 = mixh(h1, rspubb) in
+  let epb = pb(pubof(e)) in
+  let h3 = mixh(h2, epb) in
+  let esv = pb(dh(rs, e)) in
+  let ck1 = kdf_ck(h0, esv) in
+  let k1 = kdf_k(h0, esv) in
+  let c1 = aenc(k1, n0, h3, kpkb(kempub(ksk))) in
+  let h4 = mixh(h3, c1) in
+  let spubI = pb(pubof(sI)) in
+  let c2 = aenc(k1, n1, h4, spubI) in
+  let h5 = mixh(h4, c2) in
+  let ssv = pb(dh(rs, sI)) in
+  let ck2 = kdf_ck(ck1, ssv) in
+  let k2 = kdf_k(ck1, ssv) in
+  let c3 = aenc(k2, n0, h5, p1(suite, sidx, ts, certI)) in
+  let h6 = mixh(h5, c3) in
+  event IBegin(nodeI, nodeRr, nid, suite, sidx, spubI, rspubb);
+  out(c, m1(sidx, epb, c1, c2, c3));
+  in(c, m2(sidxr, rcv, erb, c4, c5));
+  if rcv = sidx then
+  let pb(er) = erb in
+  let h7 = mixh(h6, erb) in
+  let eev = pb(dh(er, e)) in
+  let ck3 = kdf_ck(ck2, eev) in
+  let k3 = kdf_k(ck2, eev) in
+  let kctb(ct) = adec(k3, n0, h7, c4) in
+  let h8 = mixh(h7, c4) in
+  let kssv = decaps(ksk, ct) in
+  let ck4 = kdf_ck(ck3, kssv) in
+  let sev = pb(dh(er, sI)) in
+  let ck5 = kdf_ck(ck4, sev) in
+  let k5 = kdf_k(ck4, sev) in
+  let p2(suite2, sidxr2, rcv2, certRr) = adec(k5, n0, h8, c5) in
+  if suite2 = suite then
+  if rcv2 = sidx then
+  if sidxr2 = sidxr then
+  (* 证书验证（§3.8，发起方）：签名、网络、有效期、节点、公钥一致、与成员记录一致 *)
+  let cbody(cnid, cnode, csp, csg, cau, cgen, cwin) = checksig(certRr, vkca) in
+  let wok = inwin(cwin, now) in
+  if (not(nidchk)) || (cnid = nid) then
+  if cnode = nodeRr then
+  if (not(idchk)) || (csp = rspubb) then
+  let tki = split1(ck5) in
+  let tkr = split2(ck5) in
+  (
+    ( if not(recchk) then IFin(nid, suite, nodeI, nodeRr, sidx, sidxr2, spubI, rspubb, tki, tkr, tell) )
+  | ( if recchk then
+      if (rspubb = csp) && (rch = certhash(certRr)) && (rco = corehash(cnid, cnode, csp, csg, cau)) && (rau = authhash(cnid, cnode, cau)) then
+      IFin(nid, suite, nodeI, nodeRr, sidx, sidxr2, spubI, rspubb, tki, tkr, tell) )
+  | ( if recchk then
+      in(c, st: bitstring);
+      let mtrans(tv, tnode, tprev, tkind, tpsp, tpsg) = checksig(st, vkca) in
+      if (tv = curver) && (tnode = cnode) && (tprev = certhash(certRr)) && (rau = authhash(cnid, cnode, cau)) then
+      (
+        ( if (tkind = krenew) && (rco = corehash(cnid, cnode, csp, csg, cau)) then
+          IFin(nid, suite, nodeI, nodeRr, sidx, sidxr2, spubI, rspubb, tki, tkr, tell) )
+      | ( if (tkind = krot) && (csp = tpsp) && (csg = tpsg) && (rco <> corehash(cnid, cnode, csp, csg, cau)) then
+          IFin(nid, suite, nodeI, nodeRr, sidx, sidxr2, spubI, rspubb, tki, tkr, tell) )
+      ) )
+  ).
+
+(* ---------- 响应方收尾：证书验证通过之后，发出消息 2 ----------
+   hn1 / hn2：被视为诚实的两个节点；只对它们发 sec_r。 *)
+
+let RFin(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: bitstring, nodeRr: bitstring,
+         ei: point, kpk: kempk, si: point,
+         spubIb: bitstring, h6: bitstring, ck2: bitstring, ts: bitstring, sidx: bitstring,
+         cnode: bitstring, certhv: bitstring, cau: bitstring, cwin: bitstring, csp: bitstring,
+         ep: bitstring, hn1: bitstring, hn2: bitstring) =
+  let myb = pb(pubof(sR)) in
+  new st: stamp;
+  (* §3.7：同一发起方的同一时间戳在同一实例纪元内至多被接受一次；该规则作为 restriction 由各模型声明 *)
+  event TsAccept(ep, myb, spubIb, ts, st);
+  event RAccept(tg, cnode, nodeRr, nid, suite, sidx, spubIb, myb);
+  event RAcceptC(tg, cnode, certhv, cau, cwin, csp);
+  event RSess(sidx, st);
+  new er: scalar;
+  new kr: kemrand;
+  new sidxr: bitstring;
+  insert tab_eph(er);
+  let erb = pb(pubof(er)) in
+  let h7 = mixh(h6, erb) in
+  let eev = pb(dh(ei, er)) in
+  let ck3 = kdf_ck(ck2, eev) in
+  let k3 = kdf_k(ck2, eev) in
+  let c4 = aenc(k3, n0, h7, kctb(kct(kpk, kr))) in
+  let h8 = mixh(h7, c4) in
+  let ck4 = kdf_ck(ck3, kss(kpk, kr)) in
+  let sev = pb(dh(si, er)) in
+  let ck5 = kdf_ck(ck4, sev) in
+  let k5 = kdf_k(ck4, sev) in
+  let c5 = aenc(k5, n0, h8, p2(suite, sidxr, sidx, certRr)) in
+  let tki = split1(ck5) in
+  let tkr = split2(ck5) in
+  event RRespond(cnode, nodeRr, nid, suite, sidx, sidxr, spubIb, myb, tki, tkr);
+  out(c, m2(sidxr, sidx, erb, c4, c5));
+  (* 会话确认（§3.10）：收到发起方用新密钥发来的第一个有效包之前，响应方不用该会话发数据 *)
+  in(c, cf: bitstring);
+  let x = adec(tki, n0, nilb, cf) in
+  if x = confirm then
+  event RConfirmed(cnode, nodeRr, nid, sidx, sidxr, tki, tkr);
+  if (cnode = hn1) || (cnode = hn2) then out(c, aenc(tkr, n0, nilb, sec_r)).
+
+(* ---------- 响应方（§3.6 第 7 步、§3.8）----------
+   tg：事件里的相位标记；ep：实例纪元；其余同发起方。 *)
+
+let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curver: bitstring, now: bitstring,
+              sR: scalar, certRr: bitstring, nodeRr: bitstring, tg: bitstring, ep: bitstring,
+              hn1: bitstring, hn2: bitstring, idchk: bool, recchk: bool, nidchk: bool) =
+  in(c, m1(sidxh, epb, c1, c2, c3));
+  let pb(ei) = epb in
+  let h0 = hash(pname) in
+  let h1 = mixh(h0, pr) in
+  let myb = pb(pubof(sR)) in
+  let h2 = mixh(h1, myb) in
+  let h3 = mixh(h2, epb) in
+  let esv = pb(dh(ei, sR)) in
+  let ck1 = kdf_ck(h0, esv) in
+  let k1 = kdf_k(h0, esv) in
+  let kpkb(kpk) = adec(k1, n0, h3, c1) in
+  let h4 = mixh(h3, c1) in
+  let spubIb = adec(k1, n1, h4, c2) in
+  let h5 = mixh(h4, c2) in
+  let pb(si) = spubIb in
+  let ssv = pb(dh(si, sR)) in
+  let ck2 = kdf_ck(ck1, ssv) in
+  let k2 = kdf_k(ck1, ssv) in
+  let p1(suite1, sidx, ts, certI) = adec(k2, n0, h5, c3) in
+  if suite1 = suite then
+  if sidx = sidxh then
+  let h6 = mixh(h5, c3) in
+  (* 证书验证（§3.8，响应方）*)
+  let cbody(cnid, cnode, csp, csg, cau, cgen, cwin) = checksig(certI, vkca) in
+  let wok = inwin(cwin, now) in
+  if (not(nidchk)) || (cnid = nid) then
+  if (not(idchk)) || (csp = spubIb) then
+  (
+    ( if not(recchk) then
+      RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2) )
+  | ( if recchk then
+      in(c, srec: bitstring);
+      let mrec(rv, rnode, rspubr, rch, rco, rau) = checksig(srec, vkca) in
+      if (rv = curver) && (rnode = cnode) then
+      if (rspubr = spubIb) && (rch = certhash(certI)) && (rco = corehash(cnid, cnode, csp, csg, cau)) && (rau = authhash(cnid, cnode, cau)) then
+      RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2) )
+  | ( if recchk then
+      in(c, srec2: bitstring);
+      let mrec(rv2, rnode2, rspubr2, rch2, rco2, rau2) = checksig(srec2, vkca) in
+      if (rv2 = curver) && (rnode2 = cnode) then
+      in(c, st2: bitstring);
+      let mtrans(tv, tnode, tprev, tkind, tpsp, tpsg) = checksig(st2, vkca) in
+      if (tv = curver) && (tnode = cnode) && (tprev = certhash(certI)) && (rau2 = authhash(cnid, cnode, cau)) then
+      (
+        ( if (tkind = krenew) && (rco2 = corehash(cnid, cnode, csp, csg, cau)) then
+          RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2) )
+      | ( if (tkind = krot) && (csp = tpsp) && (csg = tpsg) && (rco2 <> corehash(cnid, cnode, csp, csg, cau)) then
+          RFin(tg, nid, suite, sR, certRr, nodeRr, ei, kpk, si, spubIb, h6, ck2, ts, sidx, cnode, certhash(certI), cau, cwin, csp, ep, hn1, hn2) )
+      ) )
+  ).
