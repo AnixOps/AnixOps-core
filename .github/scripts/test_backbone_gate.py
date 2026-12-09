@@ -101,28 +101,152 @@ def accepts(api, sha=SHA):
         return False
 
 
+# Closed-repository content that fixtures carry: paths, crate and dependency names, git URLs.
+# None of it may appear in an exception message or in the stderr of the gate's main().
+SECRETS = ("crates/", "apps/", "lib.rs", "x.sh", "toml.sh", "engine-outbound", "evil", "config-core",
+           "tokio", "other-crate", "serde", "libc", "example.invalid", "core.git", "secret-entry", "ctor")
+
+
+def rejected(api, sha=SHA):
+    """True when verify rejects; also asserts the failure text is free of closed-repo content."""
+    import contextlib
+
+    try:
+        gate.verify(sha, api)
+    except gate.GateError as exc:
+        text = str(exc)
+    else:
+        return False
+    old = gate.verify
+    try:
+        err = io.StringIO()
+        gate.verify = lambda s, _old=old: _old(s, api)
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            gate.main(["backbone_gate.py", "verify", sha])
+    finally:
+        gate.verify = old
+    for blob in (text, err.getvalue()):
+        for secret in SECRETS:
+            assert secret not in blob, f"{secret!r} leaked: {blob}"
+    return True
+
+
+def check_messages():
+    """Failure text is category + count/ordinal only."""
+    def why(api):
+        try:
+            gate.verify(SHA, api)
+        except gate.GateError as exc:
+            return str(exc)
+        raise AssertionError("expected rejection")
+    two = PIN + [{"filename": "crates/a/src/lib.rs", "status": "modified", "patch": toml_patch()},
+                 {"filename": "crates/a/x.sh", "status": "modified", "patch": toml_patch()}]
+    assert "2 changed files are outside the pin set" in why(fake(make_zip(), run(), files=two))
+    gone = PIN + [{"filename": "crates/a/Cargo.toml", "status": "added", "patch": toml_patch()}]
+    assert "1 changed files are added, removed or renamed" in why(fake(make_zip(), run(), files=gone))
+    bad = files(toml=toml_patch([], ['build = "evil.rs"']))
+    assert "Cargo.toml file 2 of 3: change line 1 is not a core pin line" in why(fake(make_zip(), run(), files=bad))
+    lock = lock_patch(extra=['+checksum = "' + "0" * 64 + '"'])
+    assert "Cargo.lock file 1 of 3: change line 5 is not a core pin line" in why(fake(make_zip(), run(), files=files(lock=lock)))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("secret-entry/lib.rs", "x")
+    msg = why(fake(buf.getvalue(), run()))
+    assert "KeyError" in msg and "secret-entry" not in msg, msg
+
+
+def check_unexpected_exception():
+    """An unexpected exception fails closed and only its type name reaches stderr."""
+    import contextlib
+
+    class Boom(RuntimeError):
+        pass
+
+    def boom(sha):
+        raise Boom("cannot open crates/secret-core/src/lib.rs key=hunter2")
+    real = gate.verify
+    gate.verify = boom
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.main(["backbone_gate.py", "verify", SHA])
+    finally:
+        gate.verify = real
+    assert code != 0, code
+    assert err.getvalue().strip() == "::error::Backbone acceptance check failed: unexpected Boom", err.getvalue()
+    assert out.getvalue() == "", out.getvalue()
+
+
+def check_no_repo_in_output():
+    """The public Actions logs must never contain the closed-repository name."""
+    import contextlib
+    import subprocess
+
+    os.environ["BACKBONE_TOKEN"] = "x"
+    os.environ["BACKBONE_REPO"] = REPO
+    real_verify, real_run = gate.verify, subprocess.run
+
+    def capture():
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.main(["backbone_gate.py", "verify", SHA])
+        return code, out.getvalue() + err.getvalue()
+
+    try:
+        # success line: run id only, no URL and no repo name
+        gate.verify = lambda sha: run(html_url=f"https://github.com/{REPO}/actions/runs/7")
+        code, text = capture()
+        assert code == 0 and "closed-repository run 7" in text, text
+        assert REPO not in text and "github.com" not in text, "success line leaks the repo"
+
+        # failure line: GateError text that carries the repo (any case) is redacted
+        def failing(sha):
+            raise gate.GateError(f"cannot read {REPO.upper()} at repos/{REPO}/actions/runs/7")
+        gate.verify = failing
+        code, text = capture()
+        assert code == 1 and REPO.lower() not in text.lower(), "error line leaks the repo"
+
+        # gh api failure: path and stderr both carry the repo
+        class Proc:
+            returncode = 1
+            stdout = b""
+            stderr = f"HTTP 404: Not Found (https://api.github.com/repos/{REPO}/actions/runs)".encode()
+        subprocess.run = lambda *a, **k: Proc()
+        gate.verify = real_verify
+        try:
+            gate.gh_api(f"repos/{REPO}/actions/runs")
+        except gate.GateError as exc:
+            assert REPO not in str(exc), "gh api error leaks the repo"
+        else:
+            raise AssertionError("gh api failure must raise")
+        code, text = capture()
+        assert code == 1 and REPO not in text, "end-to-end failure output leaks the repo"
+    finally:
+        gate.verify, subprocess.run = real_verify, real_run
+
+
 def main():
     os.environ["BACKBONE_TOKEN"] = "x"
     os.environ["BACKBONE_REPO"] = REPO
     assert accepts(fake(make_zip(), run())), "good evidence rejected"
-    assert not accepts(fake(make_zip(), run()), "d" * 40), "other core SHA accepted"
-    assert not accepts(fake(make_zip(), run()), "ABC"), "bad SHA accepted"
-    assert not accepts(fake(make_zip(sha="d" * 40), run())), "evidence for another SHA accepted"
-    assert not accepts(fake(make_zip(core_ref="d" * 40), run())), "core_ref mismatch accepted"
-    assert not accepts(fake(make_zip(rounds=9), run())), "repeat<10 accepted"
-    assert not accepts(fake(make_zip(fail=("P02", 4)), run())), "a failed round accepted"
-    assert not accepts(fake(make_zip(pending=["P04"]), run())), "pending scenario accepted"
-    assert not accepts(fake(make_zip(), run(conclusion="failure"))), "failed run accepted"
-    assert not accepts(fake(make_zip(), run(status="in_progress", conclusion=None))), "running run accepted"
-    assert not accepts(fake(make_zip(), run(path=".github/workflows/other.yml"))), "other workflow accepted"
-    assert not accepts(fake(make_zip(), run(event="pull_request"))), "non-dispatch run accepted"
-    assert not accepts(fake(make_zip(), run(repository={"full_name": "x/y"}))), "other repo accepted"
+    assert rejected(fake(make_zip(), run()), "d" * 40), "other core SHA accepted"
+    assert rejected(fake(make_zip(), run()), "ABC"), "bad SHA accepted"
+    assert rejected(fake(make_zip(sha="d" * 40), run())), "evidence for another SHA accepted"
+    assert rejected(fake(make_zip(core_ref="d" * 40), run())), "core_ref mismatch accepted"
+    assert rejected(fake(make_zip(rounds=9), run())), "repeat<10 accepted"
+    assert rejected(fake(make_zip(fail=("P02", 4)), run())), "a failed round accepted"
+    assert rejected(fake(make_zip(pending=["P04"]), run())), "pending scenario accepted"
+    assert rejected(fake(make_zip(), run(conclusion="failure"))), "failed run accepted"
+    assert rejected(fake(make_zip(), run(status="in_progress", conclusion=None))), "running run accepted"
+    assert rejected(fake(make_zip(), run(path=".github/workflows/other.yml"))), "other workflow accepted"
+    assert rejected(fake(make_zip(), run(event="pull_request"))), "non-dispatch run accepted"
+    assert rejected(fake(make_zip(), run(repository={"full_name": "x/y"}))), "other repo accepted"
     assert accepts(fake(make_zip(), run(), compare="identical")), "identical to main rejected"
     assert accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "status": "modified", "patch": toml_patch()}])), "pin-only rejected"
     assert accepts(fake(make_zip(), run(), compare="identical", files=[])), "identical rejected"
     assert accepts(fake(make_zip(), run(path=gate.WORKFLOW_PATH))), "workflow path without ref rejected"
     for extra in (".github/workflows/mesh-backbone-e2e.yml", ".github/scripts/x.sh", "crates/a/src/lib.rs", "Cargo.toml.sh"):
-        assert not accepts(fake(make_zip(), run(), files=PIN + [{"filename": extra, "status": "modified", "patch": toml_patch()}])), f"extra file {extra} accepted"
+        assert rejected(fake(make_zip(), run(), files=PIN + [{"filename": extra, "status": "modified", "patch": toml_patch()}])), f"extra file {extra} accepted"
     for name, entry in {
         "renamed": {"filename": "crates/b/Cargo.toml", "previous_filename": "crates/a/Cargo.toml", "status": "renamed", "patch": toml_patch()},
         "renamed but marked modified": {"filename": "crates/b/Cargo.toml", "previous_filename": "crates/a/Cargo.toml", "status": "modified", "patch": toml_patch()},
@@ -132,7 +256,7 @@ def main():
         "changed": {"filename": "crates/a/Cargo.toml", "status": "changed", "patch": toml_patch()},
         "no status": {"filename": "crates/a/Cargo.toml", "patch": toml_patch()},
     }.items():
-        assert not accepts(fake(make_zip(), run(), files=PIN + [entry])), f"{name} Cargo.toml accepted"
+        assert rejected(fake(make_zip(), run(), files=PIN + [entry])), f"{name} Cargo.toml accepted"
     # patch content: only the core pin lines (rev/version) may change
     assert accepts(fake(make_zip(), run(), files=files(lock=lock_patch(deps=["libc"])))), "core crate dep list in pinned block rejected"
     assert accepts(fake(make_zip(), run(), files=files(toml=toml_patch(["version = \"0.1.0\""], ["version = \"0.1.1\""])))), "bare version rejected"
@@ -148,7 +272,7 @@ def main():
         "extra key": toml_patch([toml_line(rev=OLD)], [toml_line().replace(" }", ', features = ["x"] }')]),
     }
     for name, patch in bad_toml.items():
-        assert not accepts(fake(make_zip(), run(), files=files(toml=patch))), f"Cargo.toml {name} accepted"
+        assert rejected(fake(make_zip(), run(), files=files(toml=patch))), f"Cargo.toml {name} accepted"
     bad_lock = {
         "source url changed": lock_patch(url=(URL, "https://example.invalid/evil.git")),
         "rev is not release sha": lock_patch(rev=(OLD, "e" * 40)),
@@ -159,18 +283,19 @@ def main():
         "registry source": lock_patch().replace(f"git+{URL}?rev={SHA}#{SHA}", "registry+https://example.invalid/index"),
     }
     for name, patch in bad_lock.items():
-        assert not accepts(fake(make_zip(), run(), files=files(lock=patch))), f"Cargo.lock {name} accepted"
-    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml"}])), "missing patch accepted"
-    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "status": "modified", "patch": ""}])), "empty patch accepted"
-    assert not accepts(fake(make_zip(), run(), files=PIN[:1] + [{"filename": "Cargo.toml"}])), "one missing patch accepted"
-    assert not accepts(fake(make_zip(), run(), compare="diverged")), "diverged accepted"
-    assert not accepts(fake(make_zip(), run(), compare="behind")), "behind accepted"
-    assert not accepts(fake(make_zip(), run(), files=None)), "missing files list accepted"
-    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "status": "modified", "patch": toml_patch()}] * 300)), "truncated files list accepted"
-    assert not accepts(fake(make_zip(), run(head_sha="short"))), "bad head_sha accepted"
-    assert not accepts(fake(make_zip(), run(), expired=True)), "expired artifact accepted"
-    assert not accepts(fake(make_zip(), run(), empty=True)), "no artifact accepted"
-    assert not accepts(fake(b"not a zip", run())), "garbage artifact accepted"
+        assert rejected(fake(make_zip(), run(), files=files(lock=patch))), f"Cargo.lock {name} accepted"
+    assert rejected(fake(make_zip(), run(), files=[{"filename": "Cargo.toml"}])), "missing patch accepted"
+    assert rejected(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "status": "modified", "patch": ""}])), "empty patch accepted"
+    assert rejected(fake(make_zip(), run(), files=PIN[:1] + [{"filename": "Cargo.toml"}])), "one missing patch accepted"
+    assert rejected(fake(make_zip(), run(), compare="diverged")), "diverged accepted"
+    assert rejected(fake(make_zip(), run(), compare="behind")), "behind accepted"
+    assert rejected(fake(make_zip(), run(), files=None)), "missing files list accepted"
+    assert rejected(fake(make_zip(), run(), files=[{"filename": "Cargo.toml", "status": "modified", "patch": toml_patch()}] * 300)), "truncated files list accepted"
+    assert rejected(fake(make_zip(), run(head_sha="short"))), "bad head_sha accepted"
+    assert rejected(fake(make_zip(), run(), expired=True)), "expired artifact accepted"
+    assert rejected(fake(make_zip(), run(), empty=True)), "no artifact accepted"
+    assert rejected(fake(b"not a zip", run())), "garbage artifact accepted"
+    check_messages()
     del os.environ["BACKBONE_TOKEN"]
     try:
         gate.verify(SHA)
@@ -186,6 +311,8 @@ def main():
         assert "BACKBONE_REPO" in str(exc)
     else:
         raise AssertionError("missing repo variable must fail closed")
+    check_no_repo_in_output()
+    check_unexpected_exception()
     print("backbone_gate self-test passed")
 
 

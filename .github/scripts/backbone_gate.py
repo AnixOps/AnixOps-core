@@ -13,7 +13,8 @@ modified (never added, removed or renamed) Cargo.toml or Cargo.lock (any directo
 the core pin lines (rev/version; see check_patch), so the workflow, scenarios and test code are
 byte-identical to main and the dependency graph cannot be forged on a branch. A file whose patch
 is absent (GitHub omits large diffs) fails closed. The repository is private and its name is not kept in this public repo: it
-comes from the BACKBONE_REPO variable, and the gate needs BACKBONE_TOKEN (a fine-grained
+comes from the BACKBONE_REPO repository secret (a secret, not a variable, so Actions logs mask it;
+this repo is public and its logs are public), and the gate needs BACKBONE_TOKEN (a fine-grained
 PAT with read-only "Actions" and read-only "Contents" on that repository). Without either the gate fails closed.
 """
 import io
@@ -33,7 +34,7 @@ MAIN = "main"
 PIN_FILES = ("Cargo.toml", "Cargo.lock")
 COMPARE_FILE_LIMIT = 300  # the compare API lists at most 300 files
 SETUP = (
-    "Set the repository variable BACKBONE_REPO (owner/name of the closed-source repository) and "
+    "Set the repository secret BACKBONE_REPO (owner/name of the closed-source repository) and "
     "the repository secret BACKBONE_READ_TOKEN (a fine-grained PAT limited to that repository "
     "with both read-only Actions and read-only Contents permissions) in this repository's Actions settings."
 )
@@ -41,6 +42,13 @@ SETUP = (
 
 class GateError(Exception):
     pass
+
+
+def redact(text, repo):
+    """Remove the closed-repository name (any case) from text bound for the public logs."""
+    if not repo:
+        return text
+    return re.sub(re.escape(repo), "<closed-repo>", text, flags=re.IGNORECASE)
 
 
 HEX40 = r"[0-9a-f]{40}"
@@ -68,16 +76,21 @@ def patch_lines(patch):
 
 
 def check_patch(basename, patch, sha):
-    """Return None when the patch only moves the core pin to sha, else the reason."""
+    """Return None when the patch only moves the core pin to sha, else the reason.
+
+    The reason is public log text: it carries only a category and an ordinal change-line
+    index, never patch content (crate names, dependency names, URLs).
+    """
     if not isinstance(patch, str) or not patch:
         return "its patch is missing (large diff), so the change cannot be inspected"
     removed, added = [], []  # (kind, key) for each changed line, order irrelevant
     block_pinned = False
     in_deps = False
     dep_changes = 0
+    changed = 0  # ordinal of the current +/- line
     for sign, text, _ in patch_lines(patch):
         if sign == "?":
-            return f"unexpected patch line {text[:60]!r}"
+            return "the patch has an unrecognised line type"
         if sign == "@":
             block_pinned = in_deps = False
             continue
@@ -90,22 +103,23 @@ def check_patch(basename, patch, sha):
                 in_deps = False
         if sign == " ":
             continue
+        changed += 1
         bucket = added if sign == "+" else removed
         if basename == "Cargo.toml":
             m = TOML_DEP.match(text)
             if m:
                 if sign == "+" and m.group(3) != sha:
-                    return f"added line pins rev {m.group(3)}, not the release commit: {text[:80]}"
+                    return f"change line {changed} pins a rev other than the release commit"
                 bucket.append(("dep", m.group(1), m.group(2)))
             elif TOML_VERSION.match(text):
                 bucket.append(("version",))
             else:
-                return f"line is not a core pin line (rev/version only): {sign}{text[:80]}"
+                return f"change line {changed} is not a core pin line"
         else:
             m = LOCK_SOURCE.match(text)
             if m:
                 if sign == "+" and (m.group(2) != sha or m.group(3) != sha):
-                    return f"added source does not point at the release commit: {text[:80]}"
+                    return f"change line {changed} does not point at the release commit"
                 block_pinned = True
                 bucket.append(("source", m.group(1)))
             elif LOCK_VERSION.match(text):
@@ -113,11 +127,11 @@ def check_patch(basename, patch, sha):
             elif in_deps and block_pinned and LOCK_DEP.match(text):
                 dep_changes += 1  # the pinned core crate's own dependency list, see docs
             else:
-                return f"line is not a core pin line (version/source only): {sign}{text[:80]}"
+                return f"change line {changed} is not a core pin line"
     if len(added) != len(removed):
         return f"added and removed line counts differ ({len(added)} vs {len(removed)}); only replacements are allowed"
     if sorted(added) != sorted(removed):
-        return "the replaced lines differ in more than the rev/version (dependency name or source URL changed)"
+        return "the replaced lines differ in more than the rev/version"
     if not added and not dep_changes:
         return "patch changes nothing recognisable"
     return None
@@ -139,9 +153,12 @@ def gh_api(path, params=None, binary=False):
         cmd += ["-f", f"{key}={value}"]
     proc = subprocess.run(cmd, env=env, capture_output=True)
     if proc.returncode != 0:
-        detail = proc.stderr.decode(errors="replace").strip()
+        # Only the HTTP status leaves this function; the raw gh stderr and the API path
+        # (which carries the repository name and ids) stay out of the public log.
+        match = re.search(r"HTTP (\d{3})", proc.stderr.decode(errors="replace"))
+        status = match.group(1) if match else "unknown"
         raise GateError(
-            f"cannot read the closed-source repository ({path}): {detail}. The token may lack read "
+            f"cannot read the closed-source repository (HTTP status {status}). The token may lack read "
             f"access to its Actions and Contents data. {SETUP}"
         )
     return proc.stdout if binary else json.loads(proc.stdout)
@@ -154,10 +171,11 @@ def check_artifact(zip_bytes, sha):
             provenance = json.loads(archive.read("source-provenance.json"))
             data = json.loads(archive.read("backbone-e2e.json"))
     except (KeyError, ValueError, zipfile.BadZipFile) as exc:
-        return f"artifact is unreadable ({exc})"
+        # exception type only: KeyError/ValueError text can carry archive entry names
+        return f"artifact is unreadable ({type(exc).__name__}: backbone-e2e.json or source-provenance.json missing or malformed)"
     for field in ("core_ref", "core_testbed_commit", "networkcore_commit"):
         if provenance.get(field) != sha:
-            return f"{field} is {provenance.get(field)!r}, not {sha}"
+            return f"{field} does not match the release commit"
     expected = {(s, r) for s in SCENARIOS for r in range(1, ROUNDS + 1)}
     results = data.get("results", [])
     passed = {(x.get("id"), x.get("round")) for x in results if x.get("result") == "passed"}
@@ -175,26 +193,27 @@ def check_run(run, repo, api, sha):
     if run.get("event") != "workflow_dispatch":
         return "not a manual dispatch"
     if run.get("status") != "completed" or run.get("conclusion") != "success":
-        return f"run is {run.get('conclusion') or run.get('status')}"
+        return "run is not completed successfully"
     head_sha = run.get("head_sha") or ""
     if len(head_sha) != 40:
         return "run has no head commit"
     cmp = api(f"repos/{repo}/compare/{MAIN}...{head_sha}")
     if cmp.get("status") not in ("ahead", "identical"):
-        return f"run commit does not descend from the current {MAIN} (compare status {cmp.get('status')!r}); rerun from a branch rebased on {MAIN}"
+        return f"run commit does not descend from the current {MAIN}; rerun from a branch rebased on {MAIN}"
     files = cmp.get("files")
     if not isinstance(files, list) or len(files) >= COMPARE_FILE_LIMIT:
         return "changed-file list is missing or truncated"
-    bad = sorted(f.get("filename", "?") for f in files if f.get("status") != "modified" or f.get("previous_filename"))
+    bad = [f for f in files if f.get("status") != "modified" or f.get("previous_filename")]
     if bad:
-        return f"run commit adds, removes or renames files (only modified files are allowed): {', '.join(bad[:5])}"
-    extra = sorted(f.get("filename", "?") for f in files if f.get("filename", "").split("/")[-1] not in PIN_FILES)
+        return f"{len(bad)} changed files are added, removed or renamed (only modified files are allowed)"
+    extra = [f for f in files if f.get("filename", "").split("/")[-1] not in PIN_FILES]
     if extra:
-        return f"run commit changes files other than the kernel pin: {', '.join(extra[:5])}"
-    for f in files:
-        problem = check_patch(f["filename"].split("/")[-1], f.get("patch"), sha)
+        return f"{len(extra)} changed files are outside the pin set"
+    for index, f in enumerate(files, 1):
+        basename = f["filename"].split("/")[-1]
+        problem = check_patch(basename, f.get("patch"), sha)
         if problem:
-            return f"{f['filename']}: {problem}"
+            return f"{basename} file {index} of {len(files)}: {problem}"
     return None
 
 
@@ -235,9 +254,13 @@ def main(argv):
     try:
         run = verify(argv[2])
     except GateError as exc:
-        print(f"::error::Backbone acceptance missing: {exc}", file=sys.stderr)
+        message = redact(str(exc), os.environ.get("BACKBONE_REPO", "").strip())
+        print(f"::error::Backbone acceptance missing: {message}", file=sys.stderr)
         return 1
-    print(f"Backbone acceptance for {argv[2]}: {run['html_url']} (P01-P03, repeat=10)")
+    except Exception as exc:  # fail closed; never echo the message or a traceback
+        print(f"::error::Backbone acceptance check failed: unexpected {type(exc).__name__}", file=sys.stderr)
+        return 1
+    print(f"Backbone acceptance for {argv[2]}: closed-repository run {run['id']} (P01-P03, repeat=10)")
     return 0
 
 
