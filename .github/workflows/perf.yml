@@ -20,13 +20,47 @@ on:
   pull_request:
     paths:
       - crates/config-core/**
+      - crates/control-domain/**
       - crates/engine-embedded/**
+      - crates/engine-inbound/**
+      - crates/engine-native/**
       - crates/engine-outbound/**
+      - crates/inbound-iwan/**
+      - crates/inbound-mixed/**
+      - crates/inbound-shadowsocks/**
+      - crates/inbound-transport/**
+      - crates/inbound-trojan/**
+      - crates/inbound-vless/**
+      - crates/inbound-vmess/**
+      - crates/mitm-anixops-sys/**
+      - crates/mitm-policy/**
       - crates/netstack-smoltcp/**
+      - crates/node-import/**
+      - crates/outbound-http/**
+      - crates/outbound-hysteria2/**
+      - crates/outbound-iwan/**
+      - crates/outbound-mesh/**
+      - crates/outbound-mieru/**
       - crates/outbound-shadowsocks/**
+      - crates/outbound-snell/**
+      - crates/outbound-socks/**
+      - crates/outbound-trojan/**
+      - crates/outbound-tuic/**
+      - crates/outbound-vless/**
+      - crates/outbound-vmess/**
+      - crates/outbound-wireguard/**
+      - crates/script-runtime/**
+      - crates/tls-mimic/**
+      - crates/transport-grpc/**
+      - crates/transport-quic/**
+      - crates/transport-tls/**
+      - crates/transport-ws/**
+      - crates/transport-xhttp/**
+      - third_party/mitm_anixops/**
       - Cargo.lock
       - .github/workflows/perf.yml
       - .github/scripts/perf-summary.py
+      - Cargo.toml
   workflow_dispatch:
     inputs:
       base_ref:

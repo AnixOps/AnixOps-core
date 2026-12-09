@@ -20,12 +20,45 @@ on:
     branches:
       - main
     paths:
-      - apps/mesh-node/**
-      - crates/outbound-mesh/**
-      - crates/engine-outbound/**
-      - crates/mesh-bridge/**
-      - crates/node-runtime/**
       - apps/anixcore/**
+      - apps/mesh-node/**
+      - crates/config-core/**
+      - crates/control-domain/**
+      - crates/engine-inbound/**
+      - crates/engine-outbound/**
+      - crates/inbound-anytls/**
+      - crates/inbound-forward/**
+      - crates/inbound-hysteria2/**
+      - crates/inbound-iwan/**
+      - crates/inbound-naive/**
+      - crates/inbound-reverse-proxy/**
+      - crates/inbound-shadowsocks/**
+      - crates/inbound-snell/**
+      - crates/inbound-socks/**
+      - crates/inbound-transport/**
+      - crates/inbound-trojan/**
+      - crates/inbound-tuic/**
+      - crates/inbound-vless/**
+      - crates/inbound-vmess/**
+      - crates/mesh-bridge/**
+      - crates/netstack-smoltcp/**
+      - crates/node-runtime/**
+      - crates/outbound-hysteria2/**
+      - crates/outbound-iwan/**
+      - crates/outbound-mesh/**
+      - crates/outbound-shadowsocks/**
+      - crates/outbound-snell/**
+      - crates/outbound-trojan/**
+      - crates/outbound-tuic/**
+      - crates/outbound-vless/**
+      - crates/outbound-vmess/**
+      - crates/platform-windows/**
+      - crates/tls-mimic/**
+      - crates/transport-grpc/**
+      - crates/transport-quic/**
+      - crates/transport-tls/**
+      - crates/transport-ws/**
+      - crates/transport-xhttp/**
       - Cargo.lock
       - Cargo.toml
       - .github/scripts/mesh-e2e/**
