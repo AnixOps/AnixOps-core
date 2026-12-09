@@ -48,7 +48,7 @@ def toml_patch(minus=None, plus=None):
     minus = [toml_line(rev=OLD, req=">=0.2.0, <=0.4.1")] if minus is None else minus
     plus = [toml_line()] if plus is None else plus
     body = ["@@ -9,7 +9,7 @@ description = \"x\"", " [dependencies]", " ctor = \"0.2\""]
-    body += ["-" + x for x in minus] + ["+" + x for x in plus] + [" outbound-anx = { path = \"../x\" }"]
+    body += ["-" + x for x in minus] + ["+" + x for x in plus] + [" other-crate = { path = \"../x\" }"]
     return "\n".join(body)
 
 
