@@ -23,7 +23,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from lab import Lab, LabError, mesh_config, wait_listening  # noqa: E402
+from lab import LISTEN_PORT, Lab, LabError, mesh_config, wait_listening  # noqa: E402
 from p11 import p11_openwrt  # noqa: E402
 from r30 import e14_r30  # noqa: E402
 
@@ -33,6 +33,7 @@ NETWORK = "eu"
 WAN1, WAN2 = "198.18.1", "198.18.2"
 # Virtual addresses of the region network.
 VA, VB, VC, VD, VX = "10.144.1.1", "10.144.1.2", "10.144.1.3", "10.144.1.4", "10.144.1.9"
+VE = "10.144.1.5"
 LAN = "192.168.10"
 
 REACH = 45  # seconds for a first answer after the nodes start
@@ -484,10 +485,280 @@ def e18_unreachable_candidates(lab):
     c.reach(VB, 10)
     # No flood of warnings in the log either.
     for node in (nb, nc):
-        with open(node.stderr_path, encoding="utf-8") as handle:
-            lines = [line for line in handle if line.strip()]
+        lines = node.stderr_lines()
         if len(lines) > 10:
             raise LabError(f"{node.name} wrote {len(lines)} lines to stderr: {lines[:12]}")
+
+
+# -- NAT probing and hole punching (spec §20.1, §20.3) ------------------------
+
+PUNCH = 90  # seconds for two nodes behind NATs to become direct neighbours
+STUN_D = 4  # host number of the second public node (the second STUN server)
+
+STUN_PROBE = r"""
+import socket, struct, sys
+cookie = 0x2112A442
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("0.0.0.0", 40000))
+sock.settimeout(3)
+ports = []
+for server in sys.argv[1:]:
+    host, port = server.rsplit(":", 1)
+    txid = bytes(range(12))
+    sock.sendto(struct.pack(">HHI", 1, 0, cookie) + txid, (host, int(port)))
+    data, _ = sock.recvfrom(2048)
+    pos = 20
+    while pos + 4 <= len(data):
+        kind, length = struct.unpack(">HH", data[pos:pos + 4])
+        if kind == 0x0020:
+            ports.append(struct.unpack(">H", data[pos + 6:pos + 8])[0] ^ (cookie >> 16))
+        pos += 4 + (length + 3) // 4 * 4
+print(",".join(str(port) for port in ports))
+"""
+
+
+def mapped_ports(machine, servers):
+    """The ports the NAT in front of `machine` shows two STUN servers for one
+    local socket."""
+    out = machine.exec(["python3", "-c", STUN_PROBE, *servers], timeout=20).stdout.strip()
+    return [int(port) for port in out.split(",") if port]
+
+
+def nat_of(status):
+    return (status or {}).get("nat") or {}
+
+
+def drop_unsolicited(router, wan):
+    """Like a home router: what reaches the router's own WAN address unasked
+    is dropped. Without this a punching packet that arrives before the
+    host's own packet is confirmed as a connection of the router itself; the
+    host's Syn then finds its source port taken, is masqueraded to another
+    one, and no answer can find its way back (a Linux conntrack artefact,
+    not part of the protocol under test; docs/protocols/intranet-mesh.md
+    §20.3.1 item 7)."""
+    router.exec(["nft", "add", "table", "ip", "filter"])
+    router.exec(["nft", "add", "chain", "ip", "filter", "input",
+                 "{ type filter hook input priority 0 ; policy accept ; }"])
+    router.exec(["nft", "add", "rule", "ip", "filter", "input", "iifname", wan,
+                 "ct", "state", "new", "drop"])
+
+
+def dump_nat_routers(lab):
+    """What the NAT routers saw, printed for a failed punch: the rules with
+    their counters, the connection tracking table when `conntrack` exists,
+    and the interface counters."""
+    for name, router in sorted(lab.machines.items()):
+        if not (name.startswith("r") and len(name) == 2):
+            continue
+        for title, args in (
+            ("nft list ruleset", ["nft", "list", "ruleset"]),
+            ("conntrack -L", ["conntrack", "-L"]),
+            ("/proc/net/nf_conntrack", ["cat", "/proc/net/nf_conntrack"]),
+            ("ip -s link", ["ip", "-s", "link"]),
+        ):
+            try:
+                result = router.exec(args, check=False, timeout=10)
+                text = (result.stdout or "") + (result.stderr or "")
+            except (LabError, OSError, subprocess.SubprocessError) as error:
+                text = f"({error})"
+            print(f"--- router {name}: {title}\n{text.strip()}", flush=True)
+
+
+def nat_row(lab, *, symmetric=(), third=False):
+    """A and D are public (D is the second STUN server); B and C sit behind
+    their own NAT routers, which masquerade on the shared segment. A router
+    in `symmetric` randomises the source port per destination (a symmetric
+    mapping); the others keep it (an endpoint-independent mapping).
+
+    `third` adds a node E behind a third NAT router.
+
+    Returns the machines (a, b, c, d) and the nodes (na, nb, nc, nd), plus
+    E's machine and node when `third`."""
+    a, b, c, d = (lab.machine(name) for name in "abcd")
+    names = ["B", "C"] + (["E"] if third else [])
+    routers = {name: lab.machine(f"r{name.lower()}") for name in names}
+    lab.segment("wan1", WAN1)
+    _, wa = lab.attach(a, "wan1", 1)
+    _, wd = lab.attach(d, "wan1", STUN_D)
+    members = ["A", "B", "C", "D"] + (["E"] if third else [])
+    stun = {"stun": [f"{wd}:{LISTEN_PORT}"]}
+    hosts = {"B": b, "C": c}
+    if third:
+        hosts["E"] = lab.machine("e")
+    for number, (name, router) in enumerate(routers.items(), start=1):
+        wan, _ = lab.attach(router, "wan1", 10 + number)
+        lab.lan(router, hosts[name], f"192.168.{20 + number}")
+        router.sysctl("net.ipv4.ip_forward", "1")
+        router.exec(["nft", "add", "table", "ip", "nat"])
+        router.exec(["nft", "add", "chain", "ip", "nat", "post",
+                     "{ type nat hook postrouting priority 100 ; }"])
+        rule = ["nft", "add", "rule", "ip", "nat", "post", "oifname", wan, "masquerade"]
+        if name in symmetric:
+            rule.append("random")
+        router.exec(rule)
+        drop_unsolicited(router, wan)
+    na = lab.node(a, "A", mesh_config(lab, "A", NETWORK, va(VA), members=members),
+                  debug=True).start()
+    nd = lab.node(d, "D", mesh_config(lab, "D", NETWORK, va(VD), members=members,
+                                      peers=[(wa, "tcp")]), debug=True).start()
+    nodes = {}
+    for name, address in (("B", VB), ("C", VC), ("E", VE)):
+        if name in hosts:
+            nodes[name] = lab.node(hosts[name], name, mesh_config(
+                lab, name, NETWORK, va(address), members=members, listen=False,
+                peers=[(wa, "tcp")], node_extra=stun), debug=True).start()
+    # What the NATs really do decides what the scenario means: check it with
+    # a plain socket before looking at the nodes.
+    servers = [f"{wa}:{LISTEN_PORT}", f"{wd}:{LISTEN_PORT}"]
+    for name, host in hosts.items():
+        ports = mapped_ports(host, servers)
+        cone = len(ports) == 2 and ports[0] == ports[1]
+        if len(ports) != 2 or cone == (name in symmetric):
+            raise LabError(f"the NAT in front of {name} is not as the scenario needs "
+                           f"({'symmetric' if name in symmetric else 'cone'}): "
+                           f"mapped ports {ports}")
+    if third:
+        return a, b, c, d, na, nodes["B"], nodes["C"], nd, hosts["E"], nodes["E"]
+    return a, b, c, d, na, nodes["B"], nodes["C"], nd
+
+
+def wait_nat(node, kind):
+    node.wait_status(lambda status: nat_of(status).get("type") == kind, 60,
+                     f"{node.name}'s NAT classified {kind}")
+
+
+def e19_cone_punch(lab):
+    """Two nodes behind cone NATs, neither listening, connect directly by
+    hole punching; the link outlives the public node. On failure the NAT
+    routers' rules and connection tracking are printed."""
+    try:
+        e19_body(lab)
+    except LabError:
+        dump_nat_routers(lab)
+        raise
+
+
+def e19_body(lab):
+    a, b, c, d, na, nb, nc, nd = nat_row(lab)
+    id_b, id_c = peer_id_of(nb), peer_id_of(nc)
+    wait_nat(nb, "cone")
+    wait_nat(nc, "cone")
+    for node in (nb, nc):
+        nat = nat_of(node.last_status())
+        if not nat.get("mapped_v4"):
+            raise LabError(f"{node.name} shows no mapped address: {nat}")
+    deadline = time.monotonic() + PUNCH
+    while time.monotonic() < deadline:
+        b.ping(VC)
+        c.ping(VB)
+        if is_direct(nb.last_status(), id_c) and is_direct(nc.last_status(), id_b):
+            break
+        time.sleep(1)
+    else:
+        raise LabError(f"B and C did not become direct neighbours: {nb.last_status()} "
+                       f"{nc.last_status()}")
+    for node, peer in ((nb, id_c), (nc, id_b)):
+        status = node.last_status()
+        state, _ = direct_state(status, peer)
+        method = ((member_of(status, peer) or {}).get("direct") or {}).get("method")
+        if state != "connected" or method != "punch":
+            raise LabError(f"{node.name}: direct state {state!r}, method {method!r}: {status}")
+    b.reach(VC, 10)
+    c.reach(VB, 10)
+    # The link is the punched one, not A's relay.
+    na.stop()
+    nb.wait_status(lambda status: id_c in status.get("neighbours", [])
+                   and len(status.get("neighbours", [])) <= 2, 30, "A gone from B's neighbours")
+    b.reach(VC, 20)
+    c.reach(VB, 20)
+    if not is_direct(nb.last_status(), id_c):
+        raise LabError(f"B's link to C changed after A stopped: {nb.last_status()}")
+
+
+def e20_symmetric_nat(lab):
+    """A node behind a symmetric NAT stays on the relay and says why; two
+    symmetric nodes do not even try."""
+    a, b, c, d, na, nb, nc, nd, e, ne = nat_row(lab, symmetric=("C", "E"), third=True)
+    id_b, id_c = peer_id_of(nb), peer_id_of(nc)
+    wait_nat(nb, "cone")
+    wait_nat(nc, "symmetric")
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        b.ping(VC)
+        c.ping(VB)
+        state, reason = direct_state(nc.last_status(), id_b)
+        if reason == "punch_failed":
+            break
+        time.sleep(1)
+    else:
+        raise LabError(f"C never reported punch_failed towards B: {nc.last_status()}")
+    for node, peer in ((nb, id_c), (nc, id_b)):
+        member = member_of(node.last_status(), peer)
+        if member["connection"] != "relay" or member["hops"] != 1:
+            raise LabError(f"{node.name} does not reach its peer through A: {member}")
+    state, reason = direct_state(nb.last_status(), id_c)
+    if (state, reason) not in (("disabled", "symmetric_nat"), ("disabled", "peer_disable_p2p")):
+        raise LabError(f"B's direct state towards C is {(state, reason)}")
+    b.reach(VC, 10)
+    c.reach(VB, 10)
+    # Two symmetric nodes (C and E): neither side tries, and both say why.
+    id_e = peer_id_of(ne)
+    wait_nat(ne, "symmetric")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        c.ping(VE)
+        e.ping(VC)
+        views = [direct_state(nc.last_status(), id_e), direct_state(ne.last_status(), id_c)]
+        if all(view == ("disabled", "symmetric_nat") for view in views):
+            break
+        time.sleep(1)
+    else:
+        raise LabError(f"the two symmetric nodes do not show symmetric_nat: {views}")
+    for node, peer in ((nc, id_e), (ne, id_c)):
+        direct = member_of(node.last_status(), peer)["direct"]
+        if direct["failures"] != 0:
+            raise LabError(f"{node.name} tried to connect anyway: {direct}")
+    c.reach(VE, 10)
+
+
+def e21_stun_rate_limit(lab):
+    """A flood of Binding requests from one address is answered only up to
+    the rate limit; one request is answered."""
+    a, x = lab.machine("a"), lab.machine("x")
+    lab.segment("wan1", WAN1)
+    _, wa = lab.attach(a, "wan1", 1)
+    lab.attach(x, "wan1", 5)
+    lab.node(a, "A", mesh_config(lab, "A", NETWORK, va(VA), members=["A"])).start()
+    flood = r"""
+import select, socket, struct, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("0.0.0.0", 0))
+start = time.monotonic()
+sent = answers = 0
+def drain(wait):
+    global answers
+    while select.select([sock], [], [], wait)[0]:
+        data, _ = sock.recvfrom(2048)
+        if len(data) >= 20 and data[:2] == b"\x01\x01":
+            answers += 1
+        wait = 0
+while time.monotonic() - start < 3:
+    txid = struct.pack(">I", sent) * 3
+    sock.sendto(struct.pack(">HHI", 1, 0, 0x2112A442) + txid, (host, port))
+    sent += 1
+    drain(0)
+    time.sleep(0.002)
+drain(0.5)
+print(sent, answers, round(time.monotonic() - start, 1))
+"""
+    sent, answers, seconds = x.exec(["python3", "-c", flood, wa, str(LISTEN_PORT)],
+                                    timeout=20).stdout.split()
+    sent, answers, seconds = int(sent), int(answers), float(seconds)
+    if answers < 1:
+        raise LabError(f"the STUN responder did not answer ({sent} requests)")
+    if sent < 100 or answers > 6 * seconds + 6:
+        raise LabError(f"{answers} answers to {sent} requests in {seconds} s: not rate limited")
 
 
 # -- 0.4 / 0.5 scenarios ----------------------------------------------------
@@ -1399,6 +1670,9 @@ ENABLED = {
     "E16": (e16_legacy_direct, "旧网三完整节点只配一个引导对端，其余成员自动直连", ["R1", "R7"]),
     "E17": (e17_managed_on_demand, "受管网络按需直连：无流量保持中转，有流量后直连", ["R7", "R18"]),
     "E18": (e18_unreachable_candidates, "候选不可达时保持中转、退避重试且不刷屏", ["R7"]),
+    "E19": (e19_cone_punch, "两个锥形 NAT 后的无监听节点经打洞直连，A 停止后仍可达", ["R7"]),
+    "E20": (e20_symmetric_nat, "对称 NAT 后的节点保持中转并说明原因；两个对称 NAT 不尝试直连", ["R7"]),
+    "E21": (e21_stun_rate_limit, "STUN 反射对同一来源限速，洪泛请求不被放大", ["R7"]),
     "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R10", "R21", "R25"]),
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
