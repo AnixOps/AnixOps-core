@@ -57,6 +57,7 @@ pub mod dns_policy;
 #[cfg(feature = "dns-quic")]
 pub mod dns_quic;
 pub mod dns_resolver;
+pub(crate) mod echo;
 pub mod fake_ip;
 pub(crate) mod fd_budget;
 #[cfg(feature = "local-proxy")]
@@ -75,6 +76,8 @@ pub mod lan_share;
 pub mod local_proxy;
 #[cfg(feature = "mesh")]
 pub(crate) mod mesh;
+#[cfg(feature = "mesh")]
+pub mod mesh_host;
 pub mod metrics;
 #[cfg(feature = "mitm")]
 pub mod mitm;

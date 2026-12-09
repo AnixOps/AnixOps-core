@@ -678,8 +678,17 @@ fn spawn_tasks(
 
     // TUN -> stack. Invalid packets are rejected by the stack and skipped;
     // the IP fragments of a UDP datagram are held there until it is whole.
+    // Echo requests to mesh addresses are answered from the mesh stack
+    // (see [`crate::echo`]); the stack itself drops ICMP.
+    let echo = crate::echo::EchoProxy::new();
+    let echo_dispatcher = dispatcher.clone();
+    let echo_sink = raw_sink.clone();
+    let echo_stats = stats.clone();
     tokio::spawn(async move {
         while let Some(packet) = packet_rx.recv().await {
+            if echo.intercept(&packet, &echo_dispatcher, &echo_sink, &echo_stats) {
+                continue;
+            }
             let _ = stack_sink.send(packet).await;
         }
     });
@@ -2428,6 +2437,109 @@ mod tests {
         peer.send_to(b"managed reply", client).unwrap();
         expect(b"managed reply");
         assert_eq!(tunnel.stats().dns_queries, 2);
+        tunnel.stop();
+    }
+
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn tun_echo_to_a_mesh_address_is_answered_by_the_mesh_and_others_are_dropped() {
+        use std::collections::BTreeMap;
+        use std::net::IpAddr;
+        use std::sync::mpsc::channel;
+
+        use config_core::routing::RoutingSpec;
+        use engine_outbound::TcpDialer;
+        use etherparse::PacketBuilder;
+
+        use crate::routing::{MeshRoute, RoutedOutbound};
+
+        struct EchoPeer;
+
+        impl TcpOutbound for EchoPeer {
+            fn protocol(&self) -> &'static str {
+                "test-managed-echo"
+            }
+
+            fn connect<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<BoxStream>> {
+                Box::pin(async { Err(io::Error::other("managed test peer only answers echo")) })
+            }
+
+            fn ping<'a>(
+                &'a self,
+                dst: IpAddr,
+                _ident: u16,
+                _seq: u16,
+                _payload: &'a [u8],
+                _timeout: Duration,
+            ) -> BoxFuture<'a, io::Result<Duration>> {
+                Box::pin(async move {
+                    if dst == IpAddr::from([10, 0, 0, 9]) {
+                        Ok(Duration::from_millis(1))
+                    } else {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "no reply"))
+                    }
+                })
+            }
+        }
+
+        let outbound = Arc::new(EchoPeer);
+        let direct = Arc::new(crate::direct::DirectOutbound::new(Arc::new(TcpDialer)));
+        let routed = Arc::new(
+            RoutedOutbound::new(
+                &RoutingSpec {
+                    rules: vec!["FINAL,REJECT".to_owned()],
+                    groups: Vec::new(),
+                },
+                direct,
+                BTreeMap::new(),
+            )
+            .unwrap(),
+        );
+        routed.set_resolved_mesh_routes(Arc::new(move |address: IpAddr| {
+            (address.to_string().starts_with("10.0.0."))
+                .then(|| MeshRoute::Managed("managed-peer".to_owned(), outbound.clone()))
+        }));
+        let dispatcher = Arc::new(Dispatcher::routed(routed));
+        let config = crate::config::RuntimeConfig::from_json(
+            br#"{"schema_version":1,"profile_id":"test-managed-echo","outbound":{"type":"direct"}}"#,
+        )
+        .unwrap();
+        let (output, packets) = channel();
+        let mut tunnel = Tunnel::start_with_dispatcher(
+            crate::tunnel_settings(&config).unwrap(),
+            dispatcher,
+            None,
+            None,
+            move |packet: &[u8]| {
+                let _ = output.send(packet.to_vec());
+            },
+        )
+        .unwrap();
+
+        let send = |dst: [u8; 4], seq: u16| {
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4([10, 0, 0, 2], dst, 64)
+                .icmpv4_echo_request(0x4242, seq)
+                .write(&mut packet, b"ping")
+                .unwrap();
+            assert!(tunnel.input_packet(&packet));
+        };
+        // No reply from 10.0.0.8: nothing comes back for it.
+        send([10, 0, 0, 8], 1);
+        send([10, 0, 0, 9], 2);
+        // Off the mesh: the stack drops it.
+        send([192, 0, 2, 1], 3);
+        let reply = packets.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reply[9], 1, "ICMP");
+        assert_eq!(&reply[12..16], &[10, 0, 0, 9]);
+        assert_eq!(&reply[16..20], &[10, 0, 0, 2]);
+        assert_eq!(reply[20], 0, "echo reply");
+        assert_eq!(&reply[24..28], &[0x42, 0x42, 0, 2]);
+        assert_eq!(&reply[28..], b"ping");
+        assert!(packets.recv_timeout(Duration::from_millis(300)).is_err());
         tunnel.stop();
     }
 

@@ -29,7 +29,9 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp, AnySocket};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
+
+use super::ping::{self, ReplyKey};
 
 use crate::dns::DnsSettings;
 use crate::driver::{self, Channels, Listeners, Snapshot};
@@ -66,6 +68,9 @@ pub(crate) const MAX_SOCKETS: usize = 128;
 #[cfg(not(target_os = "ios"))]
 pub(crate) const MAX_SOCKETS: usize = 1024;
 const FIRST_LOCAL_PORT: u16 = 49152;
+
+/// Echo requests of one network waiting for their reply at once.
+const MAX_PINGS: usize = 64;
 
 /// Packet queues between the stack and the driver.
 struct QueueDevice {
@@ -276,6 +281,9 @@ struct Core {
     /// Networks of this machine; `None` until the engine reads them, and
     /// then no advertised subnet is routed (spec §15.4).
     local_networks: watch::Sender<Option<Vec<IpNet>>>,
+    /// Routes other mesh programs' interfaces carry here (spec §15.4, 与其他
+    /// 组网软件共存): treated like this machine's networks.
+    foreign_routes: watch::Sender<Vec<IpNet>>,
     route_overrides: watch::Sender<Vec<IpNet>>,
     native_keys: watch::Sender<Option<Vec<[u8; 32]>>>,
     /// The `dns` settings in force: the settings' section with the local
@@ -288,6 +296,8 @@ struct Core {
     /// (`mesh_set_policy`), changed without a restart.
     route_policy: watch::Sender<RoutePolicy>,
     next_port: u16,
+    /// Echo requests sent and not yet answered; the reply wakes the waiter.
+    pings: std::collections::HashMap<ReplyKey, oneshot::Sender<()>>,
     /// Stopped for good: newer settings replaced the network.
     retired: bool,
 }
@@ -331,6 +341,7 @@ impl Instance {
         let stack = Stack::new(&settings, SmolInstant::from_micros(0), random());
         let next_port = FIRST_LOCAL_PORT + (random() % 16384) as u16;
         let (local_networks, _) = watch::channel(None);
+        let (foreign_routes, _) = watch::channel(Vec::new());
         let (route_overrides, _) = watch::channel(Vec::new());
         let (native_keys, _) = watch::channel(settings.native_keys.clone());
         let (dns, _) = watch::channel(settings.dns.clone());
@@ -348,12 +359,14 @@ impl Instance {
                 shutdown: None,
                 to_driver: None,
                 local_networks,
+                foreign_routes,
                 route_overrides,
                 native_keys,
                 dns,
                 paths,
                 route_policy,
                 next_port,
+                pings: std::collections::HashMap::new(),
                 retired: false,
             }),
             wake: Arc::new(Notify::new()),
@@ -437,6 +450,18 @@ impl Instance {
             let changed = *current != networks;
             if changed {
                 *current = networks;
+            }
+            changed
+        });
+    }
+
+    /// The routes other mesh programs' interfaces carry on this machine,
+    /// read by the engine. The driver is told only when they changed.
+    pub fn set_foreign_routes(&self, routes: Vec<IpNet>) {
+        self.lock().foreign_routes.send_if_modified(|current| {
+            let changed = *current != routes;
+            if changed {
+                *current = routes;
             }
             changed
         });
@@ -573,6 +598,96 @@ impl Instance {
                 .any(|subnet| subnet.contains(address))
     }
 
+    /// Sends one ICMP echo request to `dst` from this node's virtual
+    /// address of the same family and waits up to `timeout` for the reply,
+    /// returning the round trip. `dst` being this node's own address
+    /// answers at once. Requests outside the network's routes are refused;
+    /// `payload` must fit the MTU. At most [`MAX_PINGS`] wait at a time,
+    /// and a request already waiting under the same `(dst, ident, seq)`
+    /// is refused.
+    pub async fn ping(
+        self: &Arc<Self>,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Duration> {
+        if self.settings.local_addresses().contains(&dst) {
+            return Ok(Duration::ZERO);
+        }
+        if !self.reaches(dst) {
+            return Err(unreachable_address());
+        }
+        let room = usize::from(self.settings.mtu)
+            .saturating_sub(ping::header_len(dst) + ping::ECHO_HEADER);
+        if payload.len() > room {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "echo payload does not fit the mesh MTU",
+            ));
+        }
+        let src = self
+            .settings
+            .local_addresses()
+            .into_iter()
+            .find(|address| address.is_ipv4() == dst.is_ipv4())
+            .ok_or_else(unreachable_address)?;
+        let packet =
+            ping::echo_request(src, dst, ident, seq, payload).ok_or_else(unreachable_address)?;
+        self.ensure_running()?;
+        let key = ReplyKey {
+            from: dst,
+            ident,
+            seq,
+        };
+        // The whole request, including the wait for a driver that is
+        // still starting (binding its listeners), shares one deadline: a
+        // request sent before the link is up times out like on a real
+        // network instead of failing as if the network had stopped.
+        let began = Instant::now();
+        let deadline = began + timeout;
+        let reply_rx = loop {
+            {
+                let mut core = self.lock();
+                if !core.running {
+                    let failure = core.failure.unwrap_or(Failure::Stopped);
+                    return Err(failure.error());
+                }
+                if core.pings.len() >= MAX_PINGS || core.pings.contains_key(&key) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "mesh has too many echo requests waiting",
+                    ));
+                }
+                if let Some(to_driver) = &core.to_driver {
+                    to_driver.try_send(packet.clone()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::WouldBlock, "mesh link is congested")
+                    })?;
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    core.pings.insert(key, reply_tx);
+                    break reply_rx;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(echo_timed_out());
+            }
+            tokio::time::sleep(
+                DRIVER_START_POLL.min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
+        };
+        let outcome =
+            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), reply_rx)
+                .await;
+        self.lock().pings.remove(&key);
+        match outcome {
+            Ok(Ok(())) => Ok(began.elapsed()),
+            Ok(Err(_)) => Err(closed()),
+            Err(_) => Err(echo_timed_out()),
+        }
+    }
+
     /// Runs `f` on a socket of the stack.
     pub(crate) fn with_socket<T, R>(&self, handle: SocketHandle, f: impl FnOnce(&mut T) -> R) -> R
     where
@@ -597,6 +712,7 @@ impl Instance {
         core.shutdown = None;
         core.to_driver = None;
         core.stack.abort_all();
+        core.pings.clear();
         drop(core);
         self.changes.send_replace(());
     }
@@ -704,6 +820,15 @@ impl Instance {
     fn deliver(&self, packets: impl IntoIterator<Item = Vec<u8>>) {
         let mut core = self.lock();
         for packet in packets {
+            // Echo replies belong to a waiting `ping`, not to the stack.
+            if !core.pings.is_empty() {
+                if let Some(key) = ping::parse_reply(&packet) {
+                    if let Some(waiter) = core.pings.remove(&key) {
+                        let _ = waiter.send(());
+                        continue;
+                    }
+                }
+            }
             if core.stack.device.rx.len() < STACK_QUEUE {
                 core.stack.device.rx.push_back(packet);
             }
@@ -722,6 +847,7 @@ impl Instance {
         core.shutdown = None;
         core.to_driver = None;
         core.stack.abort_all();
+        core.pings.clear();
         drop(core);
         self.changes.send_replace(());
     }
@@ -744,9 +870,6 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     let (to_driver, from_interface) = mpsc::channel(CHANNEL_PACKETS);
     let (to_interface, from_driver) = mpsc::channel(CHANNEL_PACKETS);
     let (shutdown_tx, shutdown) = watch::channel(false);
-    // The engine does not read other programs' routes: its stack is not the
-    // system's, so they never compete with the mesh routes.
-    let (foreign_routes_tx, foreign_routes) = watch::channel(Vec::new());
     // The engine restarts the instance for a new configuration, so the
     // host groups the settings carry never change while it runs; the
     // sender only keeps the receiver open. The `dns` settings change with
@@ -784,7 +907,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
             route_policy,
             host_groups,
             route_overrides: core.route_overrides.subscribe(),
-            foreign_routes,
+            foreign_routes: core.foreign_routes.subscribe(),
             shutdown,
             border: None,
         }
@@ -795,7 +918,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     drop(instance);
     tokio::spawn(pump(weak.clone(), wake, run, from_driver));
     let result = driver::run(settings, key, listeners, channels).await;
-    drop((foreign_routes_tx, host_groups_tx));
+    drop(host_groups_tx);
     // The driver only ends on its own after an error: a shutdown comes from
     // dropping the instance, and then nobody is left to tell.
     let _ = result;
@@ -945,6 +1068,13 @@ fn allocate_port(next: &mut u16, sockets: &SocketSet<'static>) -> io::Result<u16
         io::ErrorKind::AddrInUse,
         "mesh has no free local port",
     ))
+}
+
+/// How often a ping checks whether a starting driver is ready.
+const DRIVER_START_POLL: Duration = Duration::from_millis(10);
+
+fn echo_timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "mesh echo request timed out")
 }
 
 pub(crate) fn closed() -> io::Error {
