@@ -1,0 +1,423 @@
+# Code limits config, read by .github/scripts/check-code-limits.py (see AGENT.md "代码规模与 TODO 规范").
+# Exceptions may only get better: a baseline never goes up, and an entry is removed once the file is
+# within the limit. New exceptions need the module owner's approval (docs/MAINTAINERS.md).
+
+[limits]
+hard = 1500 # lines; above it a file fails unless it has an [[oversize]] entry
+soft = 800  # lines; pull requests get a ::warning for changed files above it
+# Hand-written source extensions that are counted.
+extensions = [".rs", ".go", ".swift", ".kt", ".c", ".h", ".py", ".sh", ".ps1", ".js", ".uc", ".cs"]
+
+# Paths (fnmatch, `*` also matches `/`) that are not hand-written source. Test CODE (tests.rs, tests/*.rs) is counted.
+
+[[exclude]]
+pattern = "third_party/*"
+reason = "vendored third-party submodule"
+
+[[exclude]]
+pattern = "crates/mitm-anixops-sys/vendor/*"
+reason = "vendored PCRE2 sources"
+
+[[exclude]]
+pattern = "*/tests/fixtures/*"
+reason = "test data and fixtures, not code"
+
+[[exclude]]
+pattern = "*/testdata/*"
+reason = "test data and fixtures, not code"
+
+[[exclude]]
+pattern = "testdata/*"
+reason = "test data and fixtures, not code"
+
+[[exclude]]
+pattern = "*/tests/data/*"
+reason = "test data and vectors, not code"
+
+[[exclude]]
+pattern = "formal/*"
+reason = "formal model files and their generated artifacts"
+
+[[exclude]]
+pattern = "*/generated/*"
+reason = "generated files"
+
+[[exclude]]
+pattern = "*.generated.*"
+reason = "generated files"
+
+[[exclude]]
+pattern = "*_generated.*"
+reason = "generated files"
+
+[[exclude]]
+pattern = "*.pb.go"
+reason = "generated protobuf code"
+
+[[exclude]]
+pattern = ".github/scripts/check-code-limits.py"
+reason = "the checker itself names the marker words in its patterns and self-test"
+
+# Oversize files: path, baseline (current line count), owner, split deadline.
+
+[[oversize]]
+path = ".github/scripts/mesh-e2e/scenarios.py"
+baseline = 1880
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/linux-cli/src/cli_args.rs"
+baseline = 2522
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/linux-cli/src/lib.rs"
+baseline = 2195
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/linux-cli/src/mitm_commands.rs"
+baseline = 3657
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/linux-cli/src/output_json.rs"
+baseline = 1667
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/linux-cli/src/platform_io.rs"
+baseline = 1584
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/linux-cli/tests/linux_cli_contracts.rs"
+baseline = 9751
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/mesh-node/openwrt/tests/container-test.sh"
+baseline = 2354
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/mesh-node/src/convert.rs"
+baseline = 1676
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/mesh-node/src/detect.rs"
+baseline = 1620
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/mesh-node/src/device_run.rs"
+baseline = 1842
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/mesh-node/src/host.rs"
+baseline = 2707
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/mesh-node/src/managed.rs"
+baseline = 1740
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/mesh-node/src/managed/tests.rs"
+baseline = 2835
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/mesh-node/src/serve.rs"
+baseline = 2097
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "apps/mesh-node/src/takeover.rs"
+baseline = 3903
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/config-core/src/routing.rs"
+baseline = 2840
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/config-core/src/routing_import.rs"
+baseline = 1696
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/config-core/src/share_links.rs"
+baseline = 2210
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/config-core/tests/config_core_contracts.rs"
+baseline = 3068
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/config-core/tests/routing_contracts.rs"
+baseline = 2126
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/control-domain/src/lib.rs"
+baseline = 1749
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/control-runtime/tests/runtime_contracts.rs"
+baseline = 2256
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-embedded/examples/tunnel_bench.rs"
+baseline = 1521
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-embedded/src/capture.rs"
+baseline = 1832
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-embedded/src/connections.rs"
+baseline = 2543
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-embedded/src/mesh.rs"
+baseline = 1671
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-embedded/src/mitm/mod.rs"
+baseline = 1869
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-embedded/src/routing.rs"
+baseline = 2786
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-embedded/src/tunnel.rs"
+baseline = 2811
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-embedded/tests/mitm.rs"
+baseline = 2106
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-embedded/tests/tunnel_packets.rs"
+baseline = 1873
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-native/tests/engine_native_contracts.rs"
+baseline = 5747
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/engine-outbound/src/mux.rs"
+baseline = 1592
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/mesh-bridge/src/apply.rs"
+baseline = 1667
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/mitm-policy/src/lib.rs"
+baseline = 2401
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/mitm-policy/src/loon_plugin/parser.rs"
+baseline = 1519
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/node-import/src/lib.rs"
+baseline = 1532
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/node-import/tests/import_contracts.rs"
+baseline = 2105
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/node-runtime/tests/client_interop.rs"
+baseline = 1993
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/config.rs"
+baseline = 2812
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/direct.rs"
+baseline = 1927
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/dns/mod.rs"
+baseline = 1870
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/driver.rs"
+baseline = 1584
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/driver/tests.rs"
+baseline = 1600
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/link.rs"
+baseline = 1795
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/node.rs"
+baseline = 2425
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/node/tests.rs"
+baseline = 3015
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/outbound/control.rs"
+baseline = 1813
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/outbound/registry.rs"
+baseline = 2411
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/outbound/snapshot.rs"
+baseline = 1730
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/paths.rs"
+baseline = 2187
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/route/sync.rs"
+baseline = 2498
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/secure/session.rs"
+baseline = 2197
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/outbound-mesh/src/waypoint.rs"
+baseline = 2630
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/platform-windows/src/mesh_host.rs"
+baseline = 1615
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/platform-windows/src/system_integration.rs"
+baseline = 2822
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+[[oversize]]
+path = "crates/platform-windows/src/tun.rs"
+baseline = 2294
+owner = "kalijerry"
+deadline = "kernel 1.0.0"
+
+# Markers not in the TODO(<owner>, <removal condition>) form: per-file count, may not grow.
+
+[[todo_baseline]]
+path = "crates/netstack-smoltcp/src/tcp.rs"
+count = 1
+
+[[todo_baseline]]
+path = "crates/transport-xhttp/src/h1.rs"
+count = 2
+
+[[todo_baseline]]
+path = "crates/transport-xhttp/src/lib.rs"
+count = 1

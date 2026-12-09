@@ -19,6 +19,7 @@
 本机只负责代码和文档编写；测试、构建、编译、打包和发布验证必须在 GitHub Actions 中运行。
 
 - 模块边界、对外接口、允许依赖和评审责任见 [docs/MAINTAINERS.md](docs/MAINTAINERS.md)，兼容与过渡代码及其移除条件见 [docs/compat-register.md](docs/compat-register.md)；新增模块或兼容代码须在同一个 PR 里更新这两个文件。
+- 代码规模与临时代码（`.github/code-limits.toml`，`policy-fast` 检查）：手写源文件不超过 1500 行，超出的既有文件只能登记为只减不增的例外；`TODO`、`FIXME`、`HACK`、`XXX` 一律写成 `TODO(<负责人>, <移除条件>)`，如 `// TODO(kalijerry, remove after 1.0.0): ...`，与 `docs/compat-register.md` 互补；新增直接第三方依赖须在 `docs/dependency-register.md` 加一行（许可证与理由）；模块间依赖须先在 `docs/MAINTAINERS.md` 的「允许依赖」列登记。
 
 ## 合并队列
 
