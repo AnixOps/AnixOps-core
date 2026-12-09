@@ -37,7 +37,10 @@ tf_h_noC_noBA() { tf_h_noC "$1"; sed -i -E '/!Initiator.*sB, certB, nodeB, nodeA
 tf_h_noC_norec() { tf_h_noC "$1"; sed -i -E 's/true, true, true, true, false\)/true, true, false, true, false)/; s/hn2, true, true, true, false, false, true\)/hn2, true, false, true, false, false, true)/' "$1"; }
 tf_h_noC_noid() { tf_h_noC "$1"; sed -i -E 's/true, true, true, true, false\)/true, false, true, false, false)/; s/hn2, true, true, true, false, false, true\)/hn2, false, true, false, false, false, true)/' "$1"; }
 tf_h_noC_resp1() { tf_h_noC "$1"; sed -i -E '/!Responder.*sA, certA, nodeA, ph0/d' "$1"; }
-names="${BISECT_NAMES:-h_full h_noC h_noC_noBA h_noC_norec h_noC_noid h_noC_resp1}"
+tf_h_leakC_noIC() { sed -i -E '/!Initiator.*nodeC/d' "$1"; }
+tf_h_IC_noleak() { sed -i -E 's/out\(c, \(sC, certC, recC\)\);/out(c, (certC, recC));/' "$1"; }
+tf_h_leakC_noIC_only_resB() { tf_h_leakC_noIC "$1"; sed -i -E '/!Responder.*sA, certA, nodeA, ph0/d; /!Initiator.*sB, certB, nodeB, nodeA/d' "$1"; }
+names="${BISECT_NAMES:-h_leakC_noIC h_IC_noleak h_leakC_noIC_only_resB}"
 for n in $names; do mk "$n"; done
 run() {
   local n="$1" s e rc; ulimit -v 7500000
