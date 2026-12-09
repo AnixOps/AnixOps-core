@@ -725,6 +725,23 @@ pub async fn run_with_migration_and_witness(
         endpoints: HashMap::new(),
         running: HashMap::new(),
     };
+    // The listeners as bound (the ports of a configured port 0), for the
+    // address list other members ask for, and the UDP sockets hole
+    // punching packets are sent from (spec §20.2).
+    node.set_listeners(&listeners.local_addrs().unwrap_or_default());
+    let mut direct_driver = DirectDriver {
+        shared: shared.clone(),
+        udp: HashMap::new(),
+        running: HashMap::new(),
+    };
+    for socket in &listeners.udp {
+        if let Ok(address) = socket.local_addr() {
+            direct_driver
+                .udp
+                .entry(address.port())
+                .or_insert_with(|| socket.clone());
+        }
+    }
     // Aborted however `run` ends, even when its own task is aborted, so
     // that the listening sockets are freed.
     let mut tasks = AbortAll(Vec::new());

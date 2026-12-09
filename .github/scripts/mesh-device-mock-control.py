@@ -213,8 +213,11 @@ def main():
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
     server.socket = context.wrap_socket(server.socket, server_side=True)
-    with open(os.path.join(args.dir, "port"), "w", encoding="ascii") as handle:
+    # Readers poll for the file: it appears whole or not at all.
+    port_file = os.path.join(args.dir, "port")
+    with open(port_file + ".tmp", "w", encoding="ascii") as handle:
         handle.write(str(server.server_address[1]))
+    os.replace(port_file + ".tmp", port_file)
     server.serve_forever()
 
 
