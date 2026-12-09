@@ -624,37 +624,50 @@ impl Instance {
             ident,
             seq,
         };
-        let (reply_tx, reply_rx) = oneshot::channel();
-        {
-            let mut core = self.lock();
-            if !core.running {
-                let failure = core.failure.unwrap_or(Failure::Stopped);
-                return Err(failure.error());
-            }
-            if core.pings.len() >= MAX_PINGS || core.pings.contains_key(&key) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "mesh has too many echo requests waiting",
-                ));
-            }
-            let Some(to_driver) = &core.to_driver else {
-                return Err(closed());
-            };
-            to_driver
-                .try_send(packet)
-                .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "mesh link is congested"))?;
-            core.pings.insert(key, reply_tx);
-        }
+        // The whole request, including the wait for a driver that is
+        // still starting (binding its listeners), shares one deadline: a
+        // request sent before the link is up times out like on a real
+        // network instead of failing as if the network had stopped.
         let began = Instant::now();
-        let outcome = tokio::time::timeout(timeout, reply_rx).await;
+        let deadline = began + timeout;
+        let reply_rx = loop {
+            {
+                let mut core = self.lock();
+                if !core.running {
+                    let failure = core.failure.unwrap_or(Failure::Stopped);
+                    return Err(failure.error());
+                }
+                if core.pings.len() >= MAX_PINGS || core.pings.contains_key(&key) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "mesh has too many echo requests waiting",
+                    ));
+                }
+                if let Some(to_driver) = &core.to_driver {
+                    to_driver.try_send(packet.clone()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::WouldBlock, "mesh link is congested")
+                    })?;
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    core.pings.insert(key, reply_tx);
+                    break reply_rx;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(echo_timed_out());
+            }
+            tokio::time::sleep(
+                DRIVER_START_POLL.min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
+        };
+        let outcome =
+            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), reply_rx)
+                .await;
         self.lock().pings.remove(&key);
         match outcome {
             Ok(Ok(())) => Ok(began.elapsed()),
             Ok(Err(_)) => Err(closed()),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "mesh echo request timed out",
-            )),
+            Err(_) => Err(echo_timed_out()),
         }
     }
 
@@ -1041,6 +1054,13 @@ fn allocate_port(next: &mut u16, sockets: &SocketSet<'static>) -> io::Result<u16
         io::ErrorKind::AddrInUse,
         "mesh has no free local port",
     ))
+}
+
+/// How often a ping checks whether a starting driver is ready.
+const DRIVER_START_POLL: Duration = Duration::from_millis(10);
+
+fn echo_timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "mesh echo request timed out")
 }
 
 pub(crate) fn closed() -> io::Error {
