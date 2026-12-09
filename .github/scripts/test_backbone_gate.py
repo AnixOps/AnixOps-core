@@ -29,14 +29,17 @@ def make_zip(sha=SHA, rounds=10, fail=None, pending=(), core_ref=None):
 
 
 def run(**kw):
-    base = {"id": 7, "html_url": "https://example/run/7", "path": gate.WORKFLOW_PATH + "@refs/heads/main",
-            "repository": {"full_name": REPO}, "event": "workflow_dispatch", "head_branch": "main",
+    base = {"id": 7, "html_url": "https://example/run/7", "path": gate.WORKFLOW_PATH + "@refs/heads/claude/rc-pin",
+            "repository": {"full_name": REPO}, "event": "workflow_dispatch", "head_branch": "claude/rc-pin",
             "status": "completed", "conclusion": "success", "head_sha": HEAD}
     base.update(kw)
     return base
 
 
-def fake(zip_bytes, run_obj, expired=False, empty=False, compare="ahead"):
+PIN = [{"filename": "Cargo.lock"}, {"filename": "apps/x/Cargo.toml"}, {"filename": "Cargo.toml"}]
+
+
+def fake(zip_bytes, run_obj, expired=False, empty=False, compare="ahead", files=PIN):
     def api(path, params=None, binary=False):
         if path.endswith("/actions/artifacts"):
             arts = [] if empty else [{"id": 1, "expired": expired, "workflow_run": {"id": 7}}]
@@ -44,8 +47,11 @@ def fake(zip_bytes, run_obj, expired=False, empty=False, compare="ahead"):
         if path.endswith("/zip"):
             return zip_bytes
         if "/compare/" in path:
-            assert path.endswith(f"/compare/{HEAD}...main"), path
-            return {"status": compare}
+            assert path.endswith(f"/compare/main...{HEAD}"), path
+            out = {"status": compare}
+            if files is not None:
+                out["files"] = files
+            return out
         return run_obj
     return api
 
@@ -75,12 +81,16 @@ def main():
     assert not accepts(fake(make_zip(), run(event="pull_request"))), "non-dispatch run accepted"
     assert not accepts(fake(make_zip(), run(repository={"full_name": "x/y"}))), "other repo accepted"
     assert accepts(fake(make_zip(), run(), compare="identical")), "identical to main rejected"
-    assert not accepts(fake(make_zip(), run(head_branch="feature/x"))), "non-main branch accepted"
-    assert not accepts(fake(make_zip(), run(head_branch=None))), "missing branch accepted"
-    assert not accepts(fake(make_zip(), run(path=gate.WORKFLOW_PATH + "@refs/heads/feature/x"))), "non-main workflow ref accepted"
-    assert not accepts(fake(make_zip(), run(path=gate.WORKFLOW_PATH))), "workflow without ref accepted"
-    assert not accepts(fake(make_zip(), run(), compare="diverged")), "head_sha not an ancestor of main accepted"
-    assert not accepts(fake(make_zip(), run(), compare="behind")), "head_sha ahead of main accepted"
+    assert accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml"}, {"filename": "Cargo.lock"}])), "pin-only rejected"
+    assert accepts(fake(make_zip(), run(), compare="identical", files=[])), "identical rejected"
+    assert accepts(fake(make_zip(), run(path=gate.WORKFLOW_PATH))), "workflow path without ref rejected"
+    for extra in (".github/workflows/mesh-backbone-e2e.yml", ".github/scripts/x.sh", "crates/a/src/lib.rs", "Cargo.toml.sh"):
+        assert not accepts(fake(make_zip(), run(), files=PIN + [{"filename": extra}])), f"extra file {extra} accepted"
+    assert not accepts(fake(make_zip(), run(), compare="diverged")), "diverged accepted"
+    assert not accepts(fake(make_zip(), run(), compare="behind")), "behind accepted"
+    assert not accepts(fake(make_zip(), run(), files=None)), "missing files list accepted"
+    assert not accepts(fake(make_zip(), run(), files=[{"filename": "Cargo.toml"}] * 300)), "truncated files list accepted"
+    assert not accepts(fake(make_zip(), run(head_sha="short"))), "bad head_sha accepted"
     assert not accepts(fake(make_zip(), run(), expired=True)), "expired artifact accepted"
     assert not accepts(fake(make_zip(), run(), empty=True)), "no artifact accepted"
     assert not accepts(fake(b"not a zip", run())), "garbage artifact accepted"

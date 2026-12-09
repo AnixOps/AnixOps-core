@@ -5,9 +5,12 @@ Release tag (release-tag.sh) calls `backbone_gate.py verify SHA`. It requires a 
 closed-source repository "Mesh backbone end-to-end" run with release_candidate=true,
 repeat=10, P01-P03 all passed in 10 rounds, and core_ref == core testbed commit == SHA.
 
-The run must come from the closed repository's main (head_branch, workflow ref and an
-ancestor check on head_sha), otherwise a modified workflow on another branch could forge
-the evidence. The repository is private and its name is not kept in this public repo: it
+The closed repository pins the released kernel on its main, and its RC workflow requires
+core_ref to equal the pinned commit, so valid evidence comes from a branch whose only diff
+from main is the kernel pin. The gate therefore compares main...head_sha: head_sha must
+descend from the current main (status ahead/identical) and every changed file must be a
+Cargo.toml or Cargo.lock (any directory), so the workflow, scenarios and test code are
+byte-identical to main and cannot be forged on a branch. The repository is private and its name is not kept in this public repo: it
 comes from the BACKBONE_REPO variable, and the gate needs BACKBONE_TOKEN (a fine-grained
 PAT with read-only "Actions" on that repository). Without either the gate fails closed.
 """
@@ -24,6 +27,8 @@ SCENARIOS = ("P01", "P02", "P03")
 ROUNDS = 10
 MAX_CANDIDATES = 60
 MAIN = "main"
+PIN_FILES = ("Cargo.toml", "Cargo.lock")
+COMPARE_FILE_LIMIT = 300  # the compare API lists at most 300 files
 SETUP = (
     "Set the repository variable BACKBONE_REPO (owner/name of the closed-source repository) and "
     "the repository secret BACKBONE_READ_TOKEN (a fine-grained PAT limited to that repository "
@@ -82,10 +87,6 @@ def check_run(run, repo, api):
     path = run.get("path", "")
     if path.split("@")[0] != WORKFLOW_PATH:
         return "wrong workflow"
-    if not path.endswith(f"@refs/heads/{MAIN}"):
-        return f"workflow file is not from {MAIN} ({path})"
-    if run.get("head_branch") != MAIN:
-        return f"run is from branch {run.get('head_branch')!r}, not {MAIN}"
     if (run.get("repository") or {}).get("full_name", "").lower() != repo.lower():
         return "wrong repository"
     if run.get("event") != "workflow_dispatch":
@@ -93,10 +94,17 @@ def check_run(run, repo, api):
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         return f"run is {run.get('conclusion') or run.get('status')}"
     head_sha = run.get("head_sha") or ""
-    # Branch names can be rewritten after dispatch: the run commit must also be reachable from main.
-    status = api(f"repos/{repo}/compare/{head_sha}...{MAIN}").get("status")
-    if status not in ("ahead", "identical"):
-        return f"run commit is not an ancestor of {MAIN} (compare status {status!r})"
+    if len(head_sha) != 40:
+        return "run has no head commit"
+    cmp = api(f"repos/{repo}/compare/{MAIN}...{head_sha}")
+    if cmp.get("status") not in ("ahead", "identical"):
+        return f"run commit does not descend from the current {MAIN} (compare status {cmp.get('status')!r}); rerun from a branch rebased on {MAIN}"
+    files = cmp.get("files")
+    if not isinstance(files, list) or len(files) >= COMPARE_FILE_LIMIT:
+        return "changed-file list is missing or truncated"
+    extra = sorted(f.get("filename", "?") for f in files if f.get("filename", "").split("/")[-1] not in PIN_FILES)
+    if extra:
+        return f"run commit changes files other than the kernel pin: {', '.join(extra[:5])}"
     return None
 
 
@@ -124,8 +132,9 @@ def verify(sha, api=gh_api):
     detail = "; ".join(reasons[:5]) if reasons else "no unexpired backbone-e2e-rc artifact exists"
     raise GateError(
         f"no passing closed-source 'Mesh backbone end-to-end' run for core commit {sha}. Dispatch it "
-        f"from the closed repository's {MAIN} branch with release_candidate=true, repeat=10, only "
-        f"empty and core_ref={sha}, and wait for it to succeed. Checked: {detail}"
+        f"from a closed-repository branch based on the current {MAIN} whose only change is the "
+        f"Cargo pin to this commit, with release_candidate=true, repeat=10, only empty and "
+        f"core_ref={sha}, and wait for it to succeed. Checked: {detail}"
     )
 
 
