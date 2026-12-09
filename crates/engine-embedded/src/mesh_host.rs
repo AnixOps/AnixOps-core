@@ -214,6 +214,16 @@ pub struct RouteConflict {
     pub prefix: String,
 }
 
+/// The order in which a conflict names its source: a route another
+/// interface carries comes before the network of an interface address.
+#[cfg(any(windows, test))]
+fn source_rank(kind: SourceKind) -> u8 {
+    match kind {
+        SourceKind::Route => 0,
+        SourceKind::InterfaceAddress => 1,
+    }
+}
+
 /// The routes of `routes` (CIDR text) that overlap one of `sources`, each
 /// with the most specific source (routes before addresses). A text that is
 /// no network is left alone: it is not ours to judge. Sorted by route.
@@ -228,12 +238,12 @@ pub(crate) fn conflicts_with(routes: &[String], sources: &[HostSource]) -> Vec<R
                 .filter(|source| source.prefix.overlaps(&net))
                 .min_by(|a, b| {
                     (
-                        a.kind as u8,
+                        source_rank(a.kind),
                         std::cmp::Reverse(a.prefix.prefix()),
                         &a.interface,
                     )
                         .cmp(&(
-                            b.kind as u8,
+                            source_rank(b.kind),
                             std::cmp::Reverse(b.prefix.prefix()),
                             &b.interface,
                         ))
