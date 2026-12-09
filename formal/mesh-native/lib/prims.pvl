@@ -59,8 +59,12 @@ const n1: bitstring.      (* AEAD nonce 1（e1 与 s 共用 es 之后的密钥�
 const nilb: bitstring.     (* 空 AD / 空载荷 *)
 const confirm: bitstring. (* 发起方的密钥确认包内容 *)
 
-(* prologue = "mesh-native" ‖ version ‖ suite_id ‖ network_id（§3.4.1）；套件固定为数据 *)
-fun pro(bitstring, bitstring): bitstring [data].
+(* prologue = "mesh-native" ‖ version ‖ suite_id ‖ network_id（§3.4.1）；套件与网络 ID 是数据。
+   标签 "mesh-native" 与版本字节 0x01 在 v1 里是固定常量，这里也建成常量并放进 prologue，使字面与规格一致。 *)
+const plabel: bitstring.   (* "mesh-native" *)
+const pver: bitstring.     (* version = 0x01 *)
+fun prol(bitstring, bitstring, bitstring, bitstring): bitstring [data].
+letfun pro(nid: bitstring, su: bitstring) = prol(plabel, pver, su, nid).
 const pro0: bitstring.    (* 对照组用：不绑定网络与套件的 prologue *)
 
 (* ---------- 签名（Ed25519，§2.2）：带消息恢复的抽象，验签通过即取回被签内容 ---------- *)
@@ -101,6 +105,32 @@ fun inwin(bitstring, bitstring): bitstring
   otherwise inwin(wBoth, t2) = okw
   otherwise inwin(wNew, t2) = okw.
 
+(* 吊销状态的正向表达（§2.7、§3.8 第 4、5 点）：ProVerif 不能表达「吊销表里不存在」，所以面板对每个图版本为每个节点签一条
+   带 min_generation 的记录 rvk(ver, node, mingen)（没有吊销时 mingen = gen0），再对节点用到的每个静态公钥哈希签一条状态记录
+   krv(ver, keyhash, kst)（kst = kok 或 krevoked）；被吊销的哈希在该版本里只有 krevoked 记录，攻击者拿不到 kok 记录。
+   节点只采纳版本号等于自己已采纳图版本的记录。代数号的比较用有限常量的序：gen0 < gen1 < gen2 < gen3。 *)
+fun rvk(bitstring, bitstring, bitstring): bitstring [data].   (* (ver, node, mingen) *)
+fun krv(bitstring, bitstring, bitstring): bitstring [data].   (* (ver, keyhash, kst) *)
+fun keyhash(bitstring): bitstring.                             (* HASH(static_pub) 的前 16 字节 *)
+const kok: bitstring.
+const krevoked: bitstring.
+const gen0: bitstring.
+const gen1: bitstring.
+const gen2: bitstring.
+const gen3: bitstring.
+const okg: bitstring.
+fun geq(bitstring, bitstring): bitstring     (* geq(x, y) = okg 当且仅当 x ≥ y *)
+  reduc geq(gen0, gen0) = okg
+  otherwise geq(gen1, gen0) = okg
+  otherwise geq(gen1, gen1) = okg
+  otherwise geq(gen2, gen0) = okg
+  otherwise geq(gen2, gen1) = okg
+  otherwise geq(gen2, gen2) = okg
+  otherwise geq(gen3, gen0) = okg
+  otherwise geq(gen3, gen1) = okg
+  otherwise geq(gen3, gen2) = okg
+  otherwise geq(gen3, gen3) = okg.
+
 (* ---------- 由泄露场景使用的表（表在相位之间保留）---------- *)
 
 table tab_eph(scalar).      (* 握手中产生的临时 X25519 标量 *)
@@ -130,3 +160,5 @@ event TsAccept(bitstring, bitstring, bitstring, bitstring, stamp).
 (* 面板写入图版本 2 的记录：当前证书、过渡项（仅 cert-graph 模型使用） *)
 event CurCert(bitstring, bitstring).
 event TransOk(bitstring, bitstring).
+(* 响应方接受时握手里的发起方静态公钥与证书里的静态公钥（同一次接受，用 stamp 关联），对应 §16 F8 的字面形式：(标记, 握手静态公钥, 证书静态公钥) *)
+event RIdent(stamp, bitstring, bitstring).

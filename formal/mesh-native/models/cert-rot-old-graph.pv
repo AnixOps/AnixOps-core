@@ -1,0 +1,37 @@
+(* cert-rot-old-graph：静态密钥轮换期间，仍用旧网络图的发起方连接已轮换的节点（规格 §2.6 第 3、4 点；§3.8 第 3、5 点）。
+   发起方 R 的网络图是 v1（E 的记录是旧静态公钥与旧证书），所以以旧静态公钥为 `rs`；E 同时持有新旧两把静态私钥，
+   按 §2.6 第 4 点的补充，出示与消息 1 所用 `rs` 对应的证书（旧私钥对应旧证书）。R 在 §3.8 第 5 点 (a) 下接受（旧证书就是它图里的当前证书）。
+   这是发起方一侧过渡路径之外的、轮换期间最常见的一类握手；对照组见 cert-rot-old-graph-ctrl（出示新证书时失败）。 *)
+
+(* 发起方 R（旧图）接受 E：可达 *)
+(* EXPECT: false *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(nodeR, nodeE, n, su, s, sr, ka, kb, k1, k2)) ==> false.
+
+(* 只接受旧证书对应的旧静态公钥：被接受的响应方证书网络图记录与握手公钥一致（F8、F9 的发起方侧） *)
+(* EXPECT: true *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(nodeR, nodeE, n, su, s, sr, ka, kb, k1, k2)) ==> event(CAIssued(nodeE, kb)).
+
+process
+  new sR: scalar;
+  new sE1: scalar;
+  new sE2: scalar;
+  let spR = pb(pubof(sR)) in
+  let spE1 = pb(pubof(sE1)) in
+  let spE2 = pb(pubof(sE2)) in
+  let certR = mkcert(kca, nid1, nodeR, spR, sgR, auR, gen1, wBoth) in
+  let certE1 = mkcert(kca, nid1, nodeE, spE1, sgE1, auE, gen1, wBoth) in
+  let certE2 = mkcert(kca, nid1, nodeE, spE2, sgE2, auE, gen2, wBoth) in
+  let recR2 = mkrec(kca, v2, nid1, nodeR, spR, sgR, auR, certR) in
+  let recE1 = mkrec(kca, v1, nid1, nodeE, spE1, sgE1, auE, certE1) in
+  let recE2 = mkrec(kca, v2, nid1, nodeE, spE2, sgE2, auE, certE2) in
+  let trE = mktrans(kca, v2, nodeE, certE1, krot, spE1, sgE1) in
+  event CAIssued(nodeE, spE1);
+  event CAIssued(nodeE, spE2);
+  out(c, (vkof(kca), certR, certE1, certE2));
+  out(c, (recR2, recE1, recE2, trE));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t2, sR, certR, nodeR, nodeE, false, true, true, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sE1, certE1, nodeE, ph0, ep0, nodeA, nodeB, true, true, true, false)
+  )

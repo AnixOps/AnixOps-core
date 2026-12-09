@@ -11,9 +11,19 @@ name: Formal mesh-native handshake
 #   (control runs, accepted residuals, the post-quantum authentication limit) are
 #   annotated too, so any change of verdict in either direction fails the job.
 #
-# GitHub-hosted runners only: this repository is public and does not use
-# self-hosted runners. ProVerif (GPL) runs as an external program in the job; it
-# is not linked into or shipped with any artifact.
+# This workflow uses GitHub-hosted runners only (this repository is public; no
+# self-hosted runner is used here). ProVerif (GPL) runs as an external program in
+# the job; it is not linked into or shipped with any artifact.
+#
+# Not a required check, and no merge_group trigger on purpose: path filters do not
+# apply to merge_group, so a trigger there would run the full ProVerif job on every
+# queue entry, and a required check without a trigger would wait forever. If this
+# is ever made required, add a merge_group trigger together with a cheap early exit
+# for changes that do not touch the paths above.
+#
+# Time budget: ProVerif job timeout 150 min = toolchain build (cached afterwards)
+# + FORMAL_DEADLINE 110 min for all queries (run.sh stops dispatching and marks the
+# rest as over budget) + upload. Per-query limit defaults to 10 min.
 
 on:
   push:
@@ -42,7 +52,7 @@ on:
         type: boolean
         default: false
       timeout_min:
-        description: Time limit per query in minutes (empty = 30)
+        description: Time limit per query in minutes (empty = 10)
         type: string
         default: ""
 
@@ -72,10 +82,18 @@ jobs:
     name: ProVerif
     needs: spec-pin
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore ProVerif build cache
+        id: pv-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/mesh-native-formal
+          # The key follows the installer script, which pins the version and the SHA-256.
+          key: proverif-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('formal/mesh-native/install-proverif.sh') }}
 
       - name: Install ProVerif (pinned version, checksum verified)
         run: |
@@ -83,18 +101,28 @@ jobs:
           bin="$(bash formal/mesh-native/install-proverif.sh | tail -n 1)"
           echo "PROVERIF=$bin" >> "$GITHUB_ENV"
 
+      - name: Save ProVerif build cache
+        if: steps.pv-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/mesh-native-formal
+          key: ${{ steps.pv-cache.outputs.cache-primary-key }}
+
       - name: Prove
         env:
           FORMAL_VERBOSE: ${{ inputs.verbose && '1' || '0' }}
           FORMAL_MODELS: ${{ inputs.models }}
           TIMEOUT_MIN: ${{ inputs.timeout_min }}
+          # Total budget for all queries, in seconds (110 min), see the header comment.
+          FORMAL_DEADLINE: "6600"
         run: |
           set -euo pipefail
-          case "${TIMEOUT_MIN:-}" in ""|*[!0-9]*) ;; *) export FORMAL_TIMEOUT=$(( TIMEOUT_MIN * 60 )) ;; esac
+          # 10# forces base 10: a leading zero (e.g. "08") must not be read as octal.
+          case "${TIMEOUT_MIN:-}" in ""|*[!0-9]*) ;; *) export FORMAL_TIMEOUT=$(( 10#$TIMEOUT_MIN * 60 )) ;; esac
           bash formal/mesh-native/run.sh
 
       - name: Upload ProVerif logs
-        if: ${{ failure() }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: formal-mesh-native-logs

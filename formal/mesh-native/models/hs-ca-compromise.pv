@@ -2,9 +2,10 @@
    攻击者可以签发任意证书与成员记录，对**之后新建**的会话做中间人；未配置离线根的网络里这是明确的残余风险。
    已建立会话不受影响的部分见 hs-fs.pv（CA 密钥在握手之后泄露）。 *)
 
-(* 时间戳规则（规格 §3.7）：同一实例纪元内，同一发起方的同一时间戳至多被接受一次（「接受即更新」的单调检查）。
-   ProVerif 不能表达带状态的「不在已见集合里」检查，所以把该规则作为 restriction 声明（假设），模型证明的是：
-   在遵守该规则的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽规则的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+(* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
+   规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
+   ProVerif 不能表达带状态的集合检查与大小比较，所以把该不变式作为 restriction 声明（假设）；模型证明的是：
+   在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
 restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
   event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
 (* 新会话的认证失效：攻击者伪造 A 的证书与记录（用自己的静态密钥）即可被 B 接受 *)
@@ -38,7 +39,7 @@ process
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true)
   | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeA, true, true, true, true)
-  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true)
-  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true, false)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false)
   | out(c, kca)
   )

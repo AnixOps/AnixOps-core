@@ -3,15 +3,26 @@
    消息 2 的密钥还依赖 `es = DH(e, rs)`，攻击者既没有 B 的静态私钥，也没有 A 的临时私钥。
    规格 §16 没有单列 KCI；本模型对应 Noise IK 消息 2 的认证级别（抗 KCI），README 列为补充场景。 *)
 
-(* 时间戳规则（规格 §3.7）：同一实例纪元内，同一发起方的同一时间戳至多被接受一次（「接受即更新」的单调检查）。
-   ProVerif 不能表达带状态的「不在已见集合里」检查，所以把该规则作为 restriction 声明（假设），模型证明的是：
-   在遵守该规则的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽规则的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+(* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
+   规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
+   ProVerif 不能表达带状态的集合检查与大小比较，所以把该不变式作为 restriction 声明（假设）；模型证明的是：
+   在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
 restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
   event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
 (* A 的静态密钥泄露后，A 发起的会话里，A 接受的响应方确为 B *)
 (* EXPECT: true *)
 query a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
   inj-event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(a, b, n, su, s, sr, ka, kb, k1, k2)).
+
+(* 非内射的孪生查询：认证结论不依赖内射性引擎对 restriction 的处理 *)
+(* EXPECT: true *)
+query a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> event(RRespond(a, b, n, su, s, sr, ka, kb, k1, k2)).
+
+(* 可达性对照：本场景的参数下诚实握手走得通（否则上面的「true」可能是空真） *)
+(* EXPECT: false *)
+query n: bitstring, s: bitstring, sr: bitstring, k1: bitstring, k2: bitstring;
+  event(RConfirmed(nodeA, nodeB, n, s, sr, k1, k2)) ==> false.
 
 process
   new sA: scalar;
@@ -28,6 +39,6 @@ process
   insert tab_static(sA);
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true)
-  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true)
-  | (get tab_static(x: scalar) in out(c, x))
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false)
+  | (!(get tab_static(x: scalar) in out(c, x)))
   )

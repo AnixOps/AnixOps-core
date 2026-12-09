@@ -5,7 +5,8 @@
 # 版本固定为 2.05（官网 https://bblanche.gitlabpages.inria.fr/proverif/ 提供的发布包），源码包按 SHA-256 校验，
 # 校验不符即放弃。ProVerif（GPL）只在 CI 里作为外部程序运行，不进仓库、不链接进任何产物、不随任何发布件分发。
 # 编译需要 OCaml（ocamlopt、ocamlyacc、ocamllex，4.14 及以上）、C 编译器、curl 与 tar。
-# 系统里没有 OCaml 时，在 Debian / Ubuntu 上用 apt 安装 ocaml-nox（需要 root 或免密 sudo）。
+# 系统里没有 OCaml 时，在 Debian / Ubuntu 上用 apt 安装 ocaml（Ubuntu 24.04 的 4.14，含 ocamlopt、ocamllex、ocamlyacc；
+# 过渡包 ocaml-nox 在 24.04 已移除，只作为旧系统的回退；需要 root 或免密 sudo）。ProVerif 的图形界面（需要 GTK）不编。
 set -euo pipefail
 
 PROVERIF_VERSION="2.05"
@@ -39,13 +40,13 @@ if [ "$need_ocaml" -eq 1 ]; then
     log "::error::没有 OCaml（ocamlopt、ocamlyacc、ocamllex），也没有 apt-get。请先安装 OCaml 4.14 或更高版本。"
     exit 1
   fi
-  log "安装 ocaml-nox（apt）"
-  if [ "$(id -u)" -eq 0 ]; then
-    apt-get update -qq >&2
-    apt-get install -y --no-install-recommends ocaml-nox >&2
-  else
-    sudo apt-get update -qq >&2
-    sudo apt-get install -y --no-install-recommends ocaml-nox >&2
+  log "安装 ocaml（apt）"
+  as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
+  as_root apt-get update -qq >&2
+  # gcc：ocamlopt 链接可执行文件要用；runner 镜像里已有，这里是保险。
+  if ! as_root apt-get install -y --no-install-recommends ocaml gcc >&2; then
+    log "ocaml 包安装失败，回退到 ocaml-nox（旧版 Debian / Ubuntu）"
+    as_root apt-get install -y --no-install-recommends ocaml-nox gcc >&2
   fi
 fi
 log "使用 OCaml：$(ocamlopt -version)"

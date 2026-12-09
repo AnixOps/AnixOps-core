@@ -8,24 +8,33 @@
 #
 # 环境变量：
 #   PROVERIF         ProVerif 可执行文件，默认取 PATH 里的 proverif
-#   FORMAL_TIMEOUT   单条 query 的时限（秒），默认 1800（30 分钟）；超时记为「超时」，算不符
+#   FORMAL_TIMEOUT   单条 query 的时限（秒），默认 600（10 分钟）；超时记为「超时」，算不符
+#   FORMAL_DEADLINE  全部 query 的总预算（秒），默认 0（不限）；超出后不再派发新的 query，已派发的时限缩到剩余时间，
+#                    没来得及运行的记为「预算」，算不符。CI 用它保证整个 job 在 timeout-minutes 内跑完并留出收尾时间
 #   FORMAL_MEM_KB    单个 ProVerif 进程的虚拟内存上限（KiB，ulimit -v），默认 4194304（4 GiB）
 #   FORMAL_JOBS      并行进程数；默认取 CPU 数与「物理内存的 3/4 ÷ 单进程上限」中较小者，至少 1
 #   FORMAL_MODELS    空格分隔的模型名；命令行参数优先
 #
 # 拼装方式：每个模型 = lib/prims.pvl + lib/handshake.pvl + models/<名字>.pv。
-# 模型里每条 query 的前一行写 (* EXPECT: true *)、(* EXPECT: false *) 或 (* EXPECT: cannot *)：
+# 模型里每条 query 的**紧邻上一行**（中间只许有空行）写 (* EXPECT: true *)、(* EXPECT: false *) 或 (* EXPECT: cannot *)：
 #   true    ProVerif 证明了该性质；
 #   false   ProVerif 找到了反例（用于已接受的残余、对照组与规格要求记录的负面结果）；
 #   cannot  ProVerif 既证不出也找不到反例（只在确有记录的情形下使用，目前没有）。
 # 每条 query 单独起一个 ProVerif 进程：其余 query 从拼好的模型里删去，声明、restriction 与进程原样保留。
 # 结论取该进程输出里第一条以 "RESULT " 开头的行（以 "RESULT (" 开头的补充说明不算）。
-# 退出码：全部相符为 0；有任何一条不符、超时、内存不足、出错或标注条数与 query 条数对不上，为 1；缺少 proverif 为 2。
+# query 的切分依赖「行尾为 `.`」：query 内部不得出现以 `.` 结尾的注释行。
+# 退出码：全部相符为 0；有任何一条不符、超时、超预算、内存不足、出错或标注条数与 query 条数对不上、EXPECT 不紧邻 query，为 1；缺少 proverif 为 2。
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
 export PROVERIF="${PROVERIF:-proverif}"
-export FORMAL_TIMEOUT="${FORMAL_TIMEOUT:-1800}"
+export FORMAL_TIMEOUT="${FORMAL_TIMEOUT:-600}"
+case "$FORMAL_TIMEOUT" in ""|*[!0-9]*) echo "error: FORMAL_TIMEOUT 必须是非负整数（秒）" >&2; exit 2 ;; esac
+FORMAL_TIMEOUT=$(( 10#$FORMAL_TIMEOUT ))
+export FORMAL_TIMEOUT
+FORMAL_DEADLINE="${FORMAL_DEADLINE:-0}"
+case "$FORMAL_DEADLINE" in ""|*[!0-9]*) echo "error: FORMAL_DEADLINE 必须是非负整数（秒）" >&2; exit 2 ;; esac
+FORMAL_DEADLINE=$(( 10#$FORMAL_DEADLINE ))
 export FORMAL_MEM_KB="${FORMAL_MEM_KB:-4194304}"
 
 if ! command -v "$PROVERIF" >/dev/null 2>&1; then
@@ -71,6 +80,18 @@ for name in "${names[@]}"; do
   mkdir -p "$dir"
   cat "$here/lib/prims.pvl" "$here/lib/handshake.pvl" "$model" > "$dir/all.pv"
   sed -n 's/^(\* EXPECT: \(true\|false\|cannot\) \*)[[:space:]]*$/\1/p' "$model" > "$dir/expect"
+  # 每条 query 的紧邻上一行（跳过空行）必须是 EXPECT 标注；标注写在别处会被静默错配，所以在这里直接拒绝
+  adj="$(awk '
+    /^[ \t]*$/ { next }
+    /^query / { if (prev !~ /^\(\* EXPECT: (true|false|cannot) \*\)[ \t]*$/) { printf "%s ", NR; bad = 1 } }
+    { prev = $0 }
+    END { exit bad ? 1 : 0 }
+  ' "$model")" || {
+    echo "::error::$name: 第 $adj 行的 query 的上一行不是 EXPECT 标注"
+    rm -f "$dir/expect"
+    fail=1
+    continue
+  }
   nq="$(grep -c '^query ' "$model")"
   ne="$(wc -l < "$dir/expect" | tr -d ' ')"
   if [ "$nq" -ne "$ne" ] || [ "$(grep -c 'EXPECT:' "$model")" -ne "$ne" ]; then
@@ -96,17 +117,32 @@ done
 
 # ---- 第二步：并行运行 ----
 run_one() {
-  local base="$1" start rc
+  local base="$1" start rc limit left
   start="$(date +%s)"
+  limit="$FORMAL_TIMEOUT"
+  if [ "${FORMAL_DEADLINE_AT:-0}" -gt 0 ]; then
+    left=$(( FORMAL_DEADLINE_AT - start ))
+    if [ "$left" -le 0 ]; then
+      echo "125 0" > "$base.rc"   # 总预算用完，不再运行
+      return 0
+    fi
+    [ "$left" -lt "$limit" ] && limit="$left"
+  fi
   # ulimit 放在子 shell 里：模型发散时只有该 ProVerif 进程被杀，不拖垮 runner。
-  ( ulimit -v "$FORMAL_MEM_KB" 2>/dev/null; exec timeout "$FORMAL_TIMEOUT" "$PROVERIF" "$base.pv" ) > "$base.log" 2>&1
+  ( ulimit -v "$FORMAL_MEM_KB" 2>/dev/null; exec timeout "$limit" "$PROVERIF" "$base.pv" ) > "$base.log" 2>&1
   rc=$?
   echo "$rc $(( $(date +%s) - start ))" > "$base.rc"
 }
 export -f run_one
 
 echo "机器：$cpus 个 CPU，物理内存 $(( mem_total_kb / 1024 )) MiB；ProVerif：$("$PROVERIF" -help 2>&1 | head -n 1)"
-echo "共 $(wc -l < "$tasks" | tr -d ' ') 条 query，$jobs 个进程并行，单条上限 ${FORMAL_TIMEOUT}s / $(( FORMAL_MEM_KB / 1024 )) MiB"
+if [ "$FORMAL_DEADLINE" -gt 0 ]; then
+  FORMAL_DEADLINE_AT=$(( $(date +%s) + FORMAL_DEADLINE ))
+else
+  FORMAL_DEADLINE_AT=0
+fi
+export FORMAL_DEADLINE_AT
+echo "共 $(wc -l < "$tasks" | tr -d ' ') 条 query，$jobs 个进程并行，单条上限 ${FORMAL_TIMEOUT}s / $(( FORMAL_MEM_KB / 1024 )) MiB，总预算 $([ "$FORMAL_DEADLINE" -gt 0 ] && echo "${FORMAL_DEADLINE}s" || echo 不限)"
 xargs -P "$jobs" -I{} bash -c 'run_one "$1"' _ {} < "$tasks"
 
 # ---- 第三步：比对 ----
@@ -135,7 +171,12 @@ for name in "${names[@]}"; do
       *" is true.") got="true" ;;
       *" is false.") got="false" ;;
       *"cannot be proved"*) got="cannot" ;;
-      "") case "$rc" in 124) got="超时" ;; 134|137|139) got="内存" ;; *) got="出错" ;; esac ;;
+      "")
+        if grep -qiE 'Out_of_memory|out of memory|Stack overflow|Cannot allocate memory' "$base.log" 2>/dev/null; then
+          got="内存"
+        else
+          case "$rc" in 124) got="超时" ;; 125) got="预算" ;; 134|137|139) got="内存" ;; *) got="出错" ;; esac
+        fi ;;
       *) got="未知" ;;
     esac
     want="${expect[$i]}"

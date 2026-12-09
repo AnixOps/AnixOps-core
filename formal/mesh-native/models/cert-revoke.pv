@@ -1,0 +1,110 @@
+(* cert-revoke：`min_generation` 与按密钥哈希的吊销（F6、F9、F10，规格 §16；§2.7、§3.8 第 4 点与第 5 点 b.3）。
+   ProVerif 的表只能表达「存在」，不能表达「吊销表里没有」，所以吊销状态按正向签名记录建模（lib/prims.pvl）：
+   面板对每个图版本为每个节点签 rvk(ver, node, mingen)，对节点用到的每个静态公钥哈希签 krv(ver, keyhash, kok | krevoked)；
+   响应方 R（已采纳图版本 v2、当前时间点 t2）只采纳版本号等于 v2 的记录，要求 cert.generation ≥ mingen（有限常量 gen0 < … < gen3 的序）
+   与 krv 的状态为 kok；被吊销的哈希在 v2 里只有 krevoked 记录，攻击者拿不到 kok 记录。检查在两条路径（当前证书与过渡项）之前，
+   所以过渡项不能使被吊销的证书复活。
+   每个节点都是「最坏情形」：除吊销状态外，别的屏障全部放行：
+   - 节点 F：代数号提升与撤回旧代数号。v2 里 F 的记录指向 gen2 的新证书、min_generation = gen2；面板**错误地**为 gen1 的旧证书保留了一条续签项
+     （auth_hash、core_hash 都相同、有效期内），所以只有 min_generation 能挡住旧证书（§3.8 第 5 点 b.3，§2.7 第 2 点）。
+   - 节点 G：密钥哈希吊销。G 的静态密钥（sG1）已泄露并被吊销；面板**错误地**又为它签发了新证书并写进 v2 的成员记录（换证书），
+     只有 krevoked 记录能挡住（§3.8 第 6 点：吊销表里的静态公钥哈希不能被换证书绕过）。
+   - 节点 H：轮换的旧密钥已泄露并被吊销（密钥哈希吊销）、min_generation 不挡；轮换项仍列着旧证书，只有 krevoked 记录能挡住旧证书经轮换项复活
+     （§3.8 第 5 点 b.3）。
+   - 节点 E：正常轮换，旧密钥与旧证书都未被吊销，经轮换项仍被接受（可达性对照，保证检查路径本身走得通）。
+   注意：模型证明的是「R 采纳含该吊销状态的图版本 v2 之后」的性质；版本单调规则（§11.4）与时间序不在证明范围内。 *)
+
+(* ---------- F10 / F6：min_generation（节点 F）---------- *)
+(* 代数号低于 min_generation 的旧证书（窗口 wBoth）不能被接受，即使续签项错误地列出了它 *)
+(* EXPECT: true *)
+query ch: bitstring, au: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeF, ch, au, wBoth, sp)) ==> false.
+
+(* ---------- F9 / F6：按密钥哈希的吊销（节点 G、H）---------- *)
+(* G：被吊销的静态密钥不能靠换证书建立会话 *)
+(* EXPECT: true *)
+query ch: bitstring, au: bitstring, w: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeG, ch, au, w, sp)) ==> false.
+
+(* H：被吊销的旧静态密钥不能经轮换项复活旧证书 *)
+(* EXPECT: true *)
+query ch: bitstring, au: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeH, ch, au, wBoth, sp)) ==> false.
+
+(* ---------- 可达性对照（吊销检查本身与各条路径都走得通）---------- *)
+(* F 的新证书（gen2 = min_generation）经当前证书路径被接受 *)
+(* EXPECT: false *)
+query ch: bitstring, au: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeF, ch, au, wNew, sp)) ==> false.
+
+(* H 的新证书（新密钥）被接受 *)
+(* EXPECT: false *)
+query ch: bitstring, au: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeH, ch, au, wNew, sp)) ==> false.
+
+(* E 的旧证书（旧密钥未吊销、代数号不低于 min_generation）经轮换项被接受 *)
+(* EXPECT: false *)
+query ch: bitstring, au: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeE, ch, au, wBoth, sp)) ==> false.
+
+process
+  new sR: scalar;
+  new sF: scalar;
+  new sG1: scalar;
+  new sH1: scalar;
+  new sH2: scalar;
+  new sE1: scalar;
+  new sE2: scalar;
+  let spR = pb(pubof(sR)) in
+  let spF = pb(pubof(sF)) in
+  let spG1 = pb(pubof(sG1)) in
+  let spH1 = pb(pubof(sH1)) in
+  let spH2 = pb(pubof(sH2)) in
+  let spE1 = pb(pubof(sE1)) in
+  let spE2 = pb(pubof(sE2)) in
+  (* 证书 *)
+  let certR = mkcert(kca, nid1, nodeR, spR, sgR, auR, gen1, wBoth) in
+  let certF1 = mkcert(kca, nid1, nodeF, spF, sgF, auF, gen1, wBoth) in
+  let certF2 = mkcert(kca, nid1, nodeF, spF, sgF, auF, gen2, wNew) in
+  let certG2 = mkcert(kca, nid1, nodeG, spG1, sgG, auG, gen2, wNew) in
+  let certH1 = mkcert(kca, nid1, nodeH, spH1, sgH1, auH, gen1, wBoth) in
+  let certH2 = mkcert(kca, nid1, nodeH, spH2, sgH2, auH, gen2, wNew) in
+  let certE1 = mkcert(kca, nid1, nodeE, spE1, sgE1, auE, gen1, wBoth) in
+  let certE2 = mkcert(kca, nid1, nodeE, spE2, sgE2, auE, gen2, wNew) in
+  (* 图版本 2 的成员记录与过渡项 *)
+  let recR2 = mkrec(kca, v2, nid1, nodeR, spR, sgR, auR, certR) in
+  let recF2 = mkrec(kca, v2, nid1, nodeF, spF, sgF, auF, certF2) in
+  let recG2 = mkrec(kca, v2, nid1, nodeG, spG1, sgG, auG, certG2) in
+  let recH2 = mkrec(kca, v2, nid1, nodeH, spH2, sgH2, auH, certH2) in
+  let recE2 = mkrec(kca, v2, nid1, nodeE, spE2, sgE2, auE, certE2) in
+  let trF = mktrans(kca, v2, nodeF, certF1, krenew, spF, sgF) in
+  let trH = mktrans(kca, v2, nodeH, certH1, krot, spH1, sgH1) in
+  let trE = mktrans(kca, v2, nodeE, certE1, krot, spE1, sgE1) in
+  (* 图版本 2 的吊销状态（正向签名记录）：每个节点的 min_generation，每个密钥哈希的状态 *)
+  let rvR = sign(kca, rvk(v2, nodeR, gen0)) in
+  let rvF = sign(kca, rvk(v2, nodeF, gen2)) in
+  let rvG = sign(kca, rvk(v2, nodeG, gen0)) in
+  let rvH = sign(kca, rvk(v2, nodeH, gen0)) in
+  let rvE = sign(kca, rvk(v2, nodeE, gen1)) in
+  let kR = sign(kca, krv(v2, keyhash(spR), kok)) in
+  let kF = sign(kca, krv(v2, keyhash(spF), kok)) in
+  let kG1 = sign(kca, krv(v2, keyhash(spG1), krevoked)) in
+  let kH1 = sign(kca, krv(v2, keyhash(spH1), krevoked)) in
+  let kH2 = sign(kca, krv(v2, keyhash(spH2), kok)) in
+  let kE1 = sign(kca, krv(v2, keyhash(spE1), kok)) in
+  let kE2 = sign(kca, krv(v2, keyhash(spE2), kok)) in
+  out(c, (vkof(kca), certR, certF1, certF2, certG2, certH1, certH2, certE1, certE2));
+  out(c, (recR2, recF2, recG2, recH2, recE2));
+  out(c, (trF, trH, trE));
+  out(c, (rvR, rvF, rvG, rvH, rvE));
+  out(c, (kR, kF, kG1, kH1, kH2, kE1, kE2));
+  (
+    !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, ph1, ep0, nodeA, nodeB, true, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sF, certF1, nodeF, nodeR, false, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sF, certF2, nodeF, nodeR, false, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sG1, certG2, nodeG, nodeR, false, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sH1, certH1, nodeH, nodeR, false, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sH2, certH2, nodeH, nodeR, false, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sE1, certE1, nodeE, nodeR, false, true, true, true)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sE2, certE2, nodeE, nodeR, false, true, true, true)
+  )
