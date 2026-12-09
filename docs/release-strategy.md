@@ -138,7 +138,7 @@ PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节，而是新增 `changelo
 ### 用 GitHub Actions 打标签
 
 1. 从 `main` 发起 **Release tag**（`.github/workflows/release-tag.yml`），输入 `version` 和匹配的 `release/X.Y` 分支当前完整提交 SHA（`expected_sha`）。候选提交须包含支持 tag dispatch 的 Release 工作流。默认 `dry_run=true`，只验证版本、CHANGELOG、分支、发布顺序和适用的工作流。
-2. 候选提交的 `CI summary` 及适用工作流须通过。流程核验源提交、GitHub 可关联的发布准备 PR 及合并队列结果，按工作流、事件、引用和提交检查各自最新运行。按路径过滤而未触发的工作流无需补跑。0.4 起需要同一提交的 Mesh end-to-end 成功记录，RC 需要公开全场景十轮运行。负责人核验闭源骨干十轮证据及下方验收要求，记录对应提交与运行结果。
+2. 候选提交的 `CI summary` 及适用工作流须通过。流程核验源提交、GitHub 可关联的发布准备 PR 及合并队列结果，按工作流、事件、引用和提交检查各自最新运行。按路径过滤而未触发的工作流无需补跑。0.4 起需要同一提交的 Mesh end-to-end 成功记录，RC 需要公开全场景十轮运行。从 0.5 起，**Release tag** 的验证（含 `dry_run`）还会阻断式核验闭源骨干验收：`AnixOps/anx` 的「Mesh backbone end-to-end」须有一次以 `release_candidate=true`、`repeat=10`、`only` 留空、`core_ref` 等于该候选完整 SHA 派发并 `completed`/`success` 的运行，其 `backbone-e2e-rc` 证据须记录 P01–P03 各 10 轮共 30 个全部通过、无待启用场景，且 `core_ref`、实验床提交与 `Cargo.lock` 锁定的内核提交都等于该 SHA（`.github/scripts/backbone_gate.py`）。缺失或不符即报错并停止，不放宽阈值；读取私有仓库需要仓库密钥 `ANX_BACKBONE_READ_TOKEN`，未配置时同样失败（见 `docs/manual-intervention.md`）。负责人仍核验下方验收要求，记录对应提交与运行结果。
 3. 负责人逐个批准精确 `VERSION@SHA` 后，以同样输入发起 `dry_run=false`，在 `approval` 填入这组值。工作流使用仓库 `GITHUB_TOKEN` 创建固定 tag，随后在该 tag 显式派发 CI、Mesh end-to-end 和 Release。`v0.4.0` 和 `v0.5.0` 分别要求候选提交继承同一版本线最新已发布 RC，且与该 RC 的文件树相比只改动 `CHANGELOG.md`、`Cargo.toml` 的 workspace 版本及 `Cargo.lock` 中对应的继承版本和引用。`v0.5.0` 及其预发布还要求 `v0.4.0` 已正式发布。
 4. 若工作流已创建 tag 但派发中断，可按原批准的输入重跑 **Release tag**，补齐尚无运行的工作流。维护分支已前进时，原批准提交仍须是分支的祖先，且 tag 仍须指向该提交。若下游运行已经启动后失败，重跑原下游运行。
 
@@ -151,7 +151,7 @@ PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节，而是新增 `changelo
    从内核 0.4 起，同一提交的「Mesh end-to-end」工作流（[组网端到端实验床](mesh-e2e.md)）也必须为 `completed` 且 `success`；仍为「待启用」的场景，其功能须在发布说明中标为未启用。
    RC 前组网实验床必须全绿，且在 RC 提交上满足：
    - 本仓库「Mesh end-to-end」工作流（`.github/scripts/mesh-e2e/`，场景 P01–P04 等）为 `completed` 且 `success`。
-   - 闭源仓库「Mesh backbone end-to-end」工作流（`.github/workflows/mesh-backbone-e2e.yml`，场景 P01–P03，覆盖地区、边界与骨干）为 `completed` 且 `success`。
+   - 闭源仓库「Mesh backbone end-to-end」工作流（`.github/workflows/mesh-backbone-e2e.yml`，场景 P01–P03，覆盖地区、边界与骨干）为 `completed` 且 `success`。此项由 **Release tag** 自动强制（见上方「用 GitHub Actions 打标签」第 2 步），不再只靠负责人人工核验。
    - 两个工作流各以 `repeat=10` 手动触发一次重复运行，须 10/10 通过；任何一轮失败都视为未通过，修复后重新运行。
    - 标为「待启用」的场景不得放宽、跳过或改判；对应功能在发布说明中标为未启用，待启用条件满足后才能计入通过。
 4. **打 RC 标签**：经负责人批准确切版本与提交后运行 **Release tag**，发布工作流产出预发布版本。

@@ -2,6 +2,14 @@
 
 本文件记录当前无法由本地自动化完成、需要人工处理的事项。
 
+## 闭源骨干验收门禁需要的读取令牌
+
+**Release tag**（`.github/workflows/release-tag.yml`，含 `dry_run`）从 0.5 起阻断式核验同一提交的闭源骨干验收（`.github/scripts/backbone_gate.py`）。核内核工作流的 `GITHUB_TOKEN` 读不到私有仓库 `AnixOps/anx`，现有仓库密钥也都无此权限，所以需要一次性配置；未配置时门禁失败（不放行），Release tag 无法验证 0.5 及以后的版本。
+
+- [ ] 在 `AnixOps/AnixOps-core` 的 Settings → Secrets and variables → Actions 新增仓库密钥 `ANX_BACKBONE_READ_TOKEN`，值为只授权仓库 `AnixOps/anx`、权限仅 `Actions: Read-only`（Metadata 只读为默认）的 fine-grained PAT。令牌只能读取运行与产物，不能写入。
+
+配置后，对每个候选提交先在 `AnixOps/anx` 派发「Mesh backbone end-to-end」：`release_candidate=true`、`repeat=10`、`only` 留空、`core_ref` 为候选完整 SHA，成功后再运行 Release tag。`backbone-e2e-rc` 产物保留 30 天，过期须重跑。
+
 ## 内核 0.4 RC 现场验收记录
 
 公开与闭源命名空间实验床的 RC 十轮结果及升级/回退回执，按 [发布策略](release-strategy.md) 在受保护的发布验收记录中归档；本页不复制私有运行标识、SHA 或实验数据。公开 P01–P03 仍为待启用，不代表闭源实验结果缺失，也不作为真实异地链路证明。

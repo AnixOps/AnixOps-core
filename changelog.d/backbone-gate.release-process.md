@@ -1,0 +1,1 @@
+- Release tag 的验证（含 dry run）从 0.5 起阻断式核验闭源仓库同一提交的「Mesh backbone end-to-end」RC 验收（P01–P03、repeat=10、release_candidate=true、core_ref 等于候选 SHA、运行 success）；缺失或未配置读取令牌 `ANX_BACKBONE_READ_TOKEN` 时失败。

@@ -160,6 +160,17 @@ check_extended_checks() {
   require_post_merge_run mesh-e2e.yml "Mesh end-to-end"
 }
 
+# Closed-source backbone acceptance (anx "Mesh backbone end-to-end", P01-P03, repeat=10,
+# release_candidate=true, core_ref == the exact release commit) is a blocking gate for every
+# tag from 0.5 on (docs/release-strategy.md). Fails closed without ANX_BACKBONE_TOKEN.
+check_backbone_acceptance() {
+  if [[ "${release_minor}" =~ ^0\.[0-4]$ ]]; then
+    return 0
+  fi
+  python3 .github/scripts/backbone_gate.py verify "${RELEASE_SHA}" | tee -a "${GITHUB_STEP_SUMMARY}"
+  [[ "${PIPESTATUS[0]}" == 0 ]]
+}
+
 verify_candidate() {
   local branch_tip
   check_tag
@@ -195,6 +206,7 @@ verify_candidate() {
   bash .github/scripts/release-ci-gate.sh "${ci_gate_args[@]}"
   check_workflow_runs
   check_extended_checks
+  check_backbone_acceptance
 
   {
     echo '### Release tag validation'
@@ -203,6 +215,9 @@ verify_candidate() {
     echo "- Commit: \`${RELEASE_SHA}\` on \`${maintenance_branch}\`"
     echo "- Dry run: \`${DRY_RUN}\`"
     echo "- Post-merge layer (Extended checks, Mesh end-to-end): green on this commit"
+    if [[ ! "${release_minor}" =~ ^0\.[0-4]$ ]]; then
+      echo "- Backbone acceptance (anx Mesh backbone end-to-end, P01-P03 x10): passed on this commit"
+    fi
   } >> "${GITHUB_STEP_SUMMARY}"
 }
 
