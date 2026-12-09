@@ -445,6 +445,15 @@ fn member_value(
         "subnets": member.subnets.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridgesExternal": bridging.contains(&member.peer_id),
     });
+    // This node's own attempts to connect to the member directly
+    // (spec §20.2); absent for a member it has no record of yet.
+    if let Some(direct) = &member.direct {
+        value["direct"] = json!({
+            "state": direct.state,
+            "reason": direct.reason,
+            "failures": direct.failures,
+        });
+    }
     // `role` is only given for a border node, which only the configured
     // `region_info` can tell (no flag on the wire).
     if is_border(settings, member) {
@@ -732,6 +741,7 @@ mod tests {
             via,
             path_state: "auto",
             unreachable: None,
+            direct: None,
         }
     }
 
@@ -1127,6 +1137,11 @@ mod tests {
         let nine = Member {
             path_state: "fallback",
             unreachable: Some("10.144.0.3".parse().unwrap()),
+            direct: Some(crate::driver::DirectInfo {
+                state: "backoff",
+                reason: Some("all_candidates_failed"),
+                failures: 2,
+            }),
             ..member(9, "10.144.0.9", &[], vec![3])
         };
         let current = Snapshot {
@@ -1183,6 +1198,13 @@ mod tests {
         assert_eq!(value["members"][0]["pathState"], "auto");
         assert_eq!(value["members"][0]["unreachable"], Value::Null);
         assert_eq!(value["members"][1]["pathState"], "fallback");
+        // The attempts to connect directly are shown when this node has a
+        // record; a member without one has no `direct`.
+        assert_eq!(
+            value["members"][1]["direct"],
+            json!({"state": "backoff", "reason": "all_candidates_failed", "failures": 2})
+        );
+        assert!(value["members"][0].get("direct").is_none());
         assert_eq!(value["members"][1]["unreachable"], id(3));
     }
 

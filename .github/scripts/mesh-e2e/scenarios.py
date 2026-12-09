@@ -347,6 +347,149 @@ def e12_unencrypted(lab):
     c.unreachable(VA, SILENCE)
 
 
+# -- direct connections (spec §20.2) -----------------------------------------
+
+DIRECT = 60  # seconds for a member to become a direct neighbour (R2, spec §20.2)
+ON_DEMAND_WINDOW = 60  # seconds a member counts as in use after the last packet
+
+
+def peer_id_of(node):
+    """The node ID of a running node, from its status line."""
+    return node.wait_status(lambda status: "peer_id" in status, REACH, "a status line")["peer_id"]
+
+
+def member_of(status, peer):
+    """The `members` entry of `status` for node ID `peer`, or None."""
+    for member in (status or {}).get("members", []):
+        if member.get("peer_id") == peer:
+            return member
+    return None
+
+
+def is_direct(status, peer):
+    """The member is a direct neighbour: connection `direct`, no relay."""
+    member = member_of(status, peer)
+    return bool(member) and member["connection"] == "direct" and member["hops"] == 0
+
+
+def direct_state(status, peer):
+    """(state, reason) of this node's own attempts to connect to `peer`."""
+    member = member_of(status, peer)
+    direct = (member or {}).get("direct") or {}
+    return direct.get("state"), direct.get("reason")
+
+
+def same_segment_row(lab, **extra):
+    """A, B and C on one underlay segment, all listening; B and C name only A
+    as a peer. Returns the machines and the nodes."""
+    a, b, c = lab.machine("a"), lab.machine("b"), lab.machine("c")
+    lab.segment("wan1", WAN1)
+    _, wa = lab.attach(a, "wan1", 1)
+    lab.attach(b, "wan1", 2)
+    lab.attach(c, "wan1", 3)
+    members = ["A", "B", "C"] if extra.get("kind", "managed") == "managed" else None
+    na = lab.node(a, "A", mesh_config(lab, "A", NETWORK, va(VA), members=members, **extra)).start()
+    nb = lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), members=members,
+                                      peers=[(wa, "tcp")], **extra)).start()
+    nc = lab.node(c, "C", mesh_config(lab, "C", NETWORK, va(VC), members=members,
+                                      peers=[(wa, "tcp")], **extra)).start()
+    return a, b, c, na, nb, nc
+
+
+def e16_legacy_direct(lab):
+    """A legacy network's full nodes connect to every member on their own."""
+    a, b, c, na, nb, nc = same_segment_row(lab, kind="legacy", secure=False, cipher="aes-gcm")
+    b.reach(VC, REACH)
+    c.reach(VB, REACH)
+    id_b, id_c = peer_id_of(nb), peer_id_of(nc)
+    nb.wait_status(lambda status: is_direct(status, id_c), DIRECT, "C as a direct neighbour of B")
+    nc.wait_status(lambda status: is_direct(status, id_b), DIRECT, "B as a direct neighbour of C")
+    for node, peer in ((nb, id_c), (nc, id_b)):
+        state, _ = direct_state(node.last_status(), peer)
+        if state != "connected":
+            raise LabError(f"{node.name}: direct state is {state!r}, not connected "
+                           f"({node.last_status()})")
+    # Without A the two still reach each other: the link is not relayed by A.
+    na.stop()
+    nb.wait_status(lambda status: len(status.get("neighbours", [])) == 1, 30,
+                   "A gone from B's neighbours")
+    b.reach(VC, 20)
+    c.reach(VB, 20)
+    if not is_direct(nb.last_status(), id_c):
+        raise LabError(f"B's link to C changed after A stopped: {nb.last_status()}")
+
+
+def e17_managed_on_demand(lab):
+    """A managed network connects only to members in use."""
+    a, b, c, na, nb, nc = same_segment_row(lab)
+    id_c = peer_id_of(nc)
+    # B learns of C through A; with no packet to C it stays on the relay.
+    nb.wait_status(lambda status: member_of(status, id_c) is not None, REACH, "C in B's members")
+    quiet = time.monotonic() + 10
+    while time.monotonic() < quiet:
+        status = nb.last_status()
+        member = member_of(status, id_c)
+        if member["connection"] != "relay" or direct_state(status, id_c) != ("not_attempted",
+                                                                          "on_demand_idle"):
+            raise LabError(f"B did not stay idle towards C without traffic: {member}")
+        time.sleep(0.5)
+    # Traffic from B to C: within a minute the link is direct.
+    deadline = time.monotonic() + ON_DEMAND_WINDOW
+    while time.monotonic() < deadline:
+        b.ping(VC)
+        if is_direct(nb.last_status(), id_c):
+            break
+        time.sleep(0.5)
+    else:
+        raise LabError(f"B never connected to C directly while pinging it: {nb.last_status()}")
+    state, _ = direct_state(nb.last_status(), id_c)
+    if state != "connected":
+        raise LabError(f"B's direct state is {state!r} after the link came up")
+    b.reach(VC, 10)
+
+
+def e18_unreachable_candidates(lab):
+    """When no candidate is reachable the member stays on the relay, is tried
+    again with growing waits, and the log stays quiet."""
+    a, b, c = lab.machine("a"), lab.machine("b"), lab.machine("c")
+    lab.segment("wan1", WAN1)
+    lab.segment("wan2", WAN2)
+    _, wa1 = lab.attach(a, "wan1", 1)
+    _, wa2 = lab.attach(a, "wan2", 1)
+    lab.attach(b, "wan1", 2)
+    lab.attach(c, "wan2", 3)
+    plain = {"kind": "legacy", "secure": False, "cipher": "aes-gcm"}
+    lab.node(a, "A", mesh_config(lab, "A", NETWORK, va(VA), **plain)).start()
+    nb = lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), peers=[(wa1, "tcp")],
+                                      **plain)).start()
+    nc = lab.node(c, "C", mesh_config(lab, "C", NETWORK, va(VC), peers=[(wa2, "tcp")],
+                                      **plain)).start()
+    b.reach(VC, REACH)
+    c.reach(VB, REACH)
+    id_c = peer_id_of(nc)
+    # B tries C's addresses, none is reachable from its segment: backoff, with
+    # the wait growing (30 s, 60 s, ...) rather than a retry every second.
+    nb.wait_status(lambda status: ((member_of(status, id_c) or {}).get("direct") or {}).get(
+        "failures", 0) >= 2, 120, "two failed attempts towards C")
+    status = nb.last_status()
+    member = member_of(status, id_c)
+    state, reason = direct_state(status, id_c)
+    if state != "backoff" or reason not in ("all_candidates_failed", "no_candidates"):
+        raise LabError(f"B's direct state towards C is {(state, reason)}: {member}")
+    if member["connection"] != "relay" or member["hops"] != 1:
+        raise LabError(f"B does not reach C through A: {member}")
+    if member["direct"]["failures"] > 3:
+        raise LabError(f"B tries C too often: {member}")
+    b.reach(VC, 10)
+    c.reach(VB, 10)
+    # No flood of warnings in the log either.
+    for node in (nb, nc):
+        with open(node.stderr_path, encoding="utf-8") as handle:
+            lines = [line for line in handle if line.strip()]
+        if len(lines) > 10:
+            raise LabError(f"{node.name} wrote {len(lines)} lines to stderr: {lines[:12]}")
+
+
 # -- 0.4 / 0.5 scenarios ----------------------------------------------------
 
 GROUP = "172.20.0.0/24"
@@ -1249,6 +1392,9 @@ ENABLED = {
     "E13": (e13_managed_subnet, "受管网络的完整节点通告局域网子网，远端节点经组网访问局域网主机", ["R10", "R17"]),
     "E14": (e14_r30, "第一方旧网与受管网络按授权迁移转发并撤销", ["R30"]),
     "E15": (e15_router_beside_default_node, "默认开关的 anixcore 与独立子网路由同宿主共存，路由不被撤销", ["R10", "R17", "R36"]),
+    "E16": (e16_legacy_direct, "旧网三完整节点只配一个引导对端，其余成员自动直连", ["R1", "R7"]),
+    "E17": (e17_managed_on_demand, "受管网络按需直连：无流量保持中转，有流量后直连", ["R7", "R18"]),
+    "E18": (e18_unreachable_candidates, "候选不可达时保持中转、退避重试且不刷屏", ["R7"]),
     "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R10", "R21", "R25"]),
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),

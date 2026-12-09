@@ -25,6 +25,7 @@ use crate::config::{
     CustomPath, HostGroupUpdate, MeshSettings, PathTarget, PeerEndpoint, Role, RoutePolicy,
     SecurityMode, Transport,
 };
+use crate::direct;
 use crate::dns::{DnsSettings, Names};
 use crate::link::{self, Admission, CloseReason, HandshakeBudget, Refusal, Ticket};
 use crate::net::IpNet;
@@ -61,12 +62,17 @@ const CONN_QUEUE: usize = 256;
 const EVENT_QUEUE: usize = 4096;
 /// Largest datagram read.
 const MAX_DATAGRAM: usize = 65_535;
+/// How long one candidate of a direct connection attempt may take to
+/// connect (spec §20.2 step 2).
+const DIRECT_CONNECT_TIMEOUT: Duration = SACK_TIMEOUT;
 
 /// Sockets bound before the driver starts, so a caller can learn the ports
 /// (a configured port 0) and fail early on a port in use.
 pub struct Listeners {
     tcp: Vec<TcpListener>,
-    udp: Vec<UdpSocket>,
+    /// Shared with the direct connector, which sends hole punching packets
+    /// from them (spec §20.2 step 3).
+    udp: Vec<Arc<UdpSocket>>,
 }
 
 impl Listeners {
@@ -87,7 +93,9 @@ impl Listeners {
             );
             match listen.transport {
                 Transport::Tcp => listeners.tcp.push(TcpListener::bind(address).await?),
-                Transport::Udp => listeners.udp.push(UdpSocket::bind(address).await?),
+                Transport::Udp => listeners
+                    .udp
+                    .push(Arc::new(UdpSocket::bind(address).await?)),
             }
         }
         Ok(listeners)
@@ -224,6 +232,24 @@ pub struct Member {
     pub path_state: &'static str,
     /// The node that path names as unreachable.
     pub unreachable: Option<IpAddr>,
+    /// The direct connection attempts to this member (spec §20.2); `None`
+    /// for a member this node has no record of yet (`mesh-status.md`,
+    /// `members[].direct`).
+    pub direct: Option<DirectInfo>,
+}
+
+/// What the status shows of this node's own attempts to connect to a
+/// member directly (`mesh-status.md`, `members[].direct`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectInfo {
+    /// `connected`, `trying`, `backoff`, `disabled` or `not_attempted`.
+    pub state: &'static str,
+    /// Why, when there is a reason: `peer_disable_p2p`, `no_candidates`,
+    /// `all_candidates_failed`, `rpc_failed`, `connection_ended`,
+    /// `on_demand_idle`, `no_route_info` or `queued`.
+    pub reason: Option<&'static str>,
+    /// Failed attempts in a row.
+    pub failures: u32,
 }
 
 enum Event {
@@ -241,6 +267,10 @@ enum Event {
         /// The peer's underlay address, for the refusal records and their
         /// warnings.
         remote: Option<SocketAddr>,
+        /// For a connection a direct connection attempt opened: set once
+        /// the node finished the handshake, so that the attempt knows it
+        /// succeeded.
+        up: Option<Arc<AtomicBool>>,
     },
     /// The address the dial task of `peer` (its place in the peer list)
     /// connects to: a known member address for the handshake budget.
@@ -255,6 +285,13 @@ enum Event {
     Closed {
         conn: ConnId,
     },
+    /// The task of a direct connection attempt ended: `connected` when a
+    /// connection to the member came up.
+    DirectFinished {
+        peer: u32,
+        attempt: u64,
+        connected: bool,
+    },
 }
 
 struct Open {
@@ -264,6 +301,7 @@ struct Open {
     refused: Option<Arc<AtomicBool>>,
     remote: Option<SocketAddr>,
     transport: link::Transport,
+    up: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone)]
@@ -599,6 +637,23 @@ pub async fn run_with_migration_and_witness(
         events,
         next_conn: Arc::new(AtomicU64::new(1)),
     };
+    // The listeners as bound (the ports of a configured port 0), for the
+    // address list other members ask for, and the UDP sockets hole
+    // punching packets are sent from (spec §20.2).
+    node.set_listeners(&listeners.local_addrs().unwrap_or_default());
+    let mut direct_driver = DirectDriver {
+        shared: shared.clone(),
+        udp: HashMap::new(),
+        running: HashMap::new(),
+    };
+    for socket in &listeners.udp {
+        if let Ok(address) = socket.local_addr() {
+            direct_driver
+                .udp
+                .entry(address.port())
+                .or_insert_with(|| socket.clone());
+        }
+    }
     // Aborted however `run` ends, even when its own task is aborted, so
     // that the listening sockets are freed.
     let mut tasks = AbortAll(Vec::new());
@@ -815,8 +870,8 @@ pub async fn run_with_migration_and_witness(
                 let Some(event) = event else { break };
                 let now = Instant::now();
                 match event {
-                    Event::Opened { conn, writer, closer, inbound, transport, refused, remote } => {
-                        let mut open = Open { writer, closer, ticket: None, refused, remote, transport };
+                    Event::Opened { conn, writer, closer, inbound, transport, refused, remote, up } => {
+                        let mut open = Open { writer, closer, ticket: None, refused, remote, transport, up };
                         match inbound {
                             Some((address, transport)) => {
                                 let member = dialed.values().any(|known| *known == address.ip());
@@ -867,14 +922,23 @@ pub async fn run_with_migration_and_witness(
                         if conns.contains_key(&conn) {
                             node.receive(conn, &packet, &rng, now);
                             if node.is_up(conn) {
-                                if let Some(ticket) = conns.get_mut(&conn).and_then(|open| open.ticket.take()) {
-                                    budget.finished(ticket, now);
+                                if let Some(open) = conns.get_mut(&conn) {
+                                    if let Some(ticket) = open.ticket.take() {
+                                        budget.finished(ticket, now);
+                                    }
+                                    if let Some(up) = &open.up {
+                                        up.store(true, Ordering::Relaxed);
+                                    }
                                 }
                             }
                         }
                     }
                     Event::Dialing { peer, address } => {
                         dialed.insert(peer, address);
+                    }
+                    Event::DirectFinished { peer, attempt, connected } => {
+                        direct_driver.finished(peer, attempt);
+                        node.direct_finished(peer, attempt, connected, &rng, now);
                     }
                     Event::Closed { conn } => {
                         waiting.retain(|(waiting_conn, _, _)| *waiting_conn != conn);
@@ -940,6 +1004,8 @@ pub async fn run_with_migration_and_witness(
             &mut budget,
             &to_interface,
             to_backbone.as_ref(),
+            &mut direct_driver,
+            &rng,
         );
         warned.report(&node, Instant::now());
     }
@@ -1146,6 +1212,11 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
                 None
             };
             let (path_state, unreachable) = member_path_state(paths, &addresses);
+            let direct = node.direct_status(peer).map(|status| DirectInfo {
+                state: status.state.as_str(),
+                reason: status.reason.map(direct::Reason::as_str),
+                failures: status.failures,
+            });
             let info = node.peer_info(peer);
             Member {
                 peer_id: peer,
@@ -1162,6 +1233,7 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
                 transport,
                 path_state,
                 unreachable,
+                direct,
             }
         })
         .collect()
@@ -1223,9 +1295,18 @@ fn carry_out(
     budget: &mut HandshakeBudget,
     to_interface: &mpsc::Sender<Vec<u8>>,
     to_backbone: Option<&mpsc::Sender<Vec<u8>>>,
+    direct: &mut DirectDriver,
+    rng: &dyn SecureRandom,
 ) {
     while let Some(action) = node.poll_action() {
         match action {
+            Action::DirectDial {
+                peer,
+                attempt,
+                targets,
+            } => direct.dial(peer, attempt, targets),
+            Action::DirectCancel { peer } => direct.cancel(peer),
+            Action::HolePunch { port, to } => direct.punch(port, to, rng),
             Action::Send { conn, packet } => {
                 if let Some(open) = conns.get(&conn) {
                     // A full queue drops the packet, like a full link.
@@ -1268,7 +1349,14 @@ async fn accept_tcp(listener: TcpListener, shared: Shared) {
         };
         let shared = shared.clone();
         tokio::spawn(async move {
-            run_tcp(stream, Some((address, link::Transport::Tcp)), None, shared).await;
+            run_tcp(
+                stream,
+                Some((address, link::Transport::Tcp)),
+                None,
+                None,
+                shared,
+            )
+            .await;
         });
     }
 }
@@ -1278,6 +1366,7 @@ async fn run_tcp(
     stream: TcpStream,
     inbound: Option<(SocketAddr, link::Transport)>,
     refused: Option<Arc<AtomicBool>>,
+    up: Option<Arc<AtomicBool>>,
     shared: Shared,
 ) -> Duration {
     let opened = Instant::now();
@@ -1301,6 +1390,7 @@ async fn run_tcp(
             transport: link::Transport::Tcp,
             refused,
             remote,
+            up,
         })
         .await
         .is_err()
@@ -1356,6 +1446,159 @@ async fn run_tcp(
     write.abort();
     let _ = shared.events.send(Event::Closed { conn }).await;
     opened.elapsed()
+}
+
+/// Ends a direct connection attempt before a connection to the member is
+/// open; once one is, the attempt leaves it alone.
+#[derive(Default)]
+struct Cancel {
+    flag: AtomicBool,
+    notify: Notify,
+}
+
+impl Cancel {
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+        // A permit is kept for an attempt that is not waiting just now.
+        self.notify.notify_one();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+}
+
+/// The driver's side of the direct connector (spec §20.2): the attempts
+/// that run, and the UDP listeners hole punching packets leave from.
+struct DirectDriver {
+    shared: Shared,
+    /// This node's UDP listeners by port.
+    udp: HashMap<u16, Arc<UdpSocket>>,
+    /// The attempt that runs for a member, by node ID.
+    running: HashMap<u32, (u64, Arc<Cancel>)>,
+}
+
+impl DirectDriver {
+    fn dial(&mut self, peer: u32, attempt: u64, targets: Vec<direct::Target>) {
+        let cancel = Arc::new(Cancel::default());
+        if let Some((_, old)) = self.running.insert(peer, (attempt, cancel.clone())) {
+            old.cancel();
+        }
+        tokio::spawn(direct_dial(
+            peer,
+            attempt,
+            targets,
+            cancel,
+            self.shared.clone(),
+        ));
+    }
+
+    fn cancel(&mut self, peer: u32) {
+        if let Some((_, cancel)) = self.running.remove(&peer) {
+            cancel.cancel();
+        }
+    }
+
+    fn finished(&mut self, peer: u32, attempt: u64) {
+        if self
+            .running
+            .get(&peer)
+            .is_some_and(|(current, _)| *current == attempt)
+        {
+            self.running.remove(&peer);
+        }
+    }
+
+    /// One HolePunch datagram from the listener on `port` (spec §20.3: the
+    /// connection ID is arbitrary, the content 16 random bytes). Nothing is
+    /// sent when no listener has that port, or when the families differ.
+    fn punch(&self, port: u16, to: SocketAddr, rng: &dyn SecureRandom) {
+        let Some(socket) = self.udp.get(&port) else {
+            return;
+        };
+        let to = match (socket.local_addr(), to) {
+            // A socket bound to `::` takes IPv4 destinations as mapped
+            // addresses.
+            (Ok(SocketAddr::V6(_)), SocketAddr::V4(v4)) => {
+                SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+            }
+            (Ok(SocketAddr::V4(_)), SocketAddr::V6(_)) | (Err(_), _) => return,
+            (_, to) => to,
+        };
+        let mut random = [0u8; 16];
+        let _ = rng.fill(&mut random);
+        let datagram = udp::hole_punch(random_u32(rng), random);
+        // A full send buffer drops the packet, like a lost one.
+        let _ = socket.try_send_to(&datagram, to);
+    }
+}
+
+/// Tries the candidates of one direct connection attempt one after the
+/// other, until a connection comes up (the node finished the handshake) or
+/// none is left (spec §20.2 step 2). A connection that came up is run
+/// here until it ends, like any dialled connection. Nothing is logged for
+/// a candidate that fails: most candidates of a member are not reachable.
+async fn direct_dial(
+    peer: u32,
+    attempt: u64,
+    targets: Vec<direct::Target>,
+    cancel: Arc<Cancel>,
+    shared: Shared,
+) {
+    let rng = SystemRandom::new();
+    let mut connected = false;
+    for target in targets {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let refused = Arc::new(AtomicBool::new(false));
+        let up = Arc::new(AtomicBool::new(false));
+        match target.transport {
+            Transport::Tcp => {
+                let stream = tokio::select! {
+                    stream = timeout(DIRECT_CONNECT_TIMEOUT, TcpStream::connect(target.address)) => stream,
+                    _ = cancel.notify.notified() => break,
+                };
+                if let Ok(Ok(stream)) = stream {
+                    run_tcp(
+                        stream,
+                        None,
+                        Some(refused),
+                        Some(up.clone()),
+                        shared.clone(),
+                    )
+                    .await;
+                }
+            }
+            Transport::Udp => {
+                let (conn_id, magic) = (random_u32(&rng), random_u64(&rng));
+                let _ = dial_udp(
+                    target.address,
+                    conn_id,
+                    magic,
+                    refused,
+                    Some(up.clone()),
+                    shared.clone(),
+                )
+                .await;
+            }
+        }
+        if up.load(Ordering::Relaxed) {
+            connected = true;
+            break;
+        }
+        if shared.events.is_closed() {
+            return;
+        }
+    }
+    let _ = shared
+        .events
+        .send(Event::DirectFinished {
+            peer,
+            attempt,
+            connected,
+        })
+        .await;
 }
 
 /// Aborts its tasks when dropped.
@@ -1453,15 +1696,22 @@ async fn dial(
                     }
                     Transport::Tcp => match TcpStream::connect(address).await {
                         Ok(stream) => {
-                            run_tcp(stream, None, Some(refused.clone()), shared.clone()).await
+                            run_tcp(stream, None, Some(refused.clone()), None, shared.clone()).await
                         }
                         Err(_) => Duration::ZERO,
                     },
                     Transport::Udp => {
                         let (conn_id, magic) = (random_u32(&rng), random_u64(&rng));
-                        dial_udp(address, conn_id, magic, refused.clone(), shared.clone())
-                            .await
-                            .unwrap_or(Duration::ZERO)
+                        dial_udp(
+                            address,
+                            conn_id,
+                            magic,
+                            refused.clone(),
+                            None,
+                            shared.clone(),
+                        )
+                        .await
+                        .unwrap_or(Duration::ZERO)
                     }
                 },
                 None => Duration::ZERO,
@@ -1509,6 +1759,7 @@ async fn dial_udp(
     conn_id: u32,
     magic: u64,
     refused: Arc<AtomicBool>,
+    up: Option<Arc<AtomicBool>>,
     shared: Shared,
 ) -> io::Result<Duration> {
     let local: SocketAddr = match address {
@@ -1548,6 +1799,7 @@ async fn dial_udp(
             transport: link::Transport::Udp,
             refused: Some(refused),
             remote: Some(address),
+            up,
         })
         .await
         .is_err()
@@ -1599,8 +1851,7 @@ struct UdpSession {
 
 /// A listening UDP socket: sessions by (address, conn_id), a repeated Syn
 /// answered with the same Sack (spec §3.2).
-async fn serve_udp(socket: UdpSocket, shared: Shared) {
-    let socket = Arc::new(socket);
+async fn serve_udp(socket: Arc<UdpSocket>, shared: Shared) {
     let mut sessions: HashMap<(SocketAddr, u32), UdpSession> = HashMap::new();
     let (gone_tx, mut gone_rx) = mpsc::channel::<(SocketAddr, u32)>(CONN_QUEUE);
     let mut buffer = vec![0u8; MAX_DATAGRAM];
@@ -1643,6 +1894,7 @@ async fn serve_udp(socket: UdpSocket, shared: Shared) {
                         transport: link::Transport::Udp,
                         refused: None,
                         remote: Some(from),
+                        up: None,
                     })
                     .await
                     .is_err()
@@ -2617,7 +2869,7 @@ mod tests {
             events,
             next_conn: Arc::new(AtomicU64::new(1)),
         };
-        let server = tokio::spawn(serve_udp(socket, shared));
+        let server = tokio::spawn(serve_udp(Arc::new(socket), shared));
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         client.connect(address).await.unwrap();
         let mut buffer = [0u8; 64];

@@ -1,0 +1,1294 @@
+//! Direct connections to members learned from the route table (spec §20.2),
+//! without I/O: the `DirectConnectorRpc` messages, the candidate filter,
+//! the retry schedule and the per-member state that the status shows.
+//!
+//! The pieces the specification leaves open are this node's own design
+//! (spec §20.2, "我方策略"): who is tried (always on a legacy network's full
+//! node, on demand otherwise), how candidates are filtered, how often a
+//! member is tried again, and how `SendUdpHolePunchPacket` is limited.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use crate::config::{NetworkKind, Role, Transport};
+use crate::net::IpNet;
+use crate::route::messages::{decode_ipv4, decode_ipv6, encode_ipv4, encode_ipv6};
+use crate::wire::pb::{PbError, Reader, Writer};
+
+/// Service name (spec §11.4).
+pub const SERVICE: &str = "DirectConnectorRpc";
+/// `GetIpList` method.
+pub const METHOD_GET_IP_LIST: u32 = 1;
+/// `SendUdpHolePunchPacket` method.
+pub const METHOD_SEND_UDP_HOLE_PUNCH_PACKET: u32 = 2;
+
+/// Most candidate endpoints tried for one member in one attempt.
+pub const MAX_CANDIDATES: usize = 16;
+/// Members tried at the same time (asking for addresses or dialling).
+pub const MAX_CONCURRENT: usize = 8;
+/// First wait after a failed attempt.
+pub const BACKOFF_MIN: Duration = Duration::from_secs(30);
+/// Longest wait after failed attempts.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
+/// Wait after a connection that was up and then ended, before the next
+/// attempt; the failure count is not raised by it.
+pub const REDIAL_AFTER_SUCCESS: Duration = BACKOFF_MIN;
+/// A member counts as in use for this long after the last packet to or
+/// from it (on-demand networks, spec §1.3.1, §15.6).
+pub const ON_DEMAND_WINDOW: Duration = Duration::from_secs(60);
+/// Entries of one repeated field of an address list this node accepts.
+pub const MAX_LIST_ENTRIES: usize = 64;
+/// Longest listener URL accepted.
+const MAX_URL: usize = 256;
+/// Members whose last traffic is remembered.
+const MAX_TRAFFIC: usize = 4096;
+
+/// Hole punching one peer may ask for per second.
+pub const PUNCH_PER_PEER_PER_SECOND: u32 = 2;
+/// Hole punching all peers together may ask for per minute.
+pub const PUNCH_PER_MINUTE: u32 = 60;
+/// Peers the hole punching limit keeps a record of.
+const PUNCH_PEERS: usize = 1024;
+
+/// `GetIpList` answer (spec §20.2): 1 Ipv4Addr public address, 2 `rep`
+/// Ipv4Addr interface addresses, 3 Ipv6Addr public address, 4 `rep`
+/// Ipv6Addr interface addresses, 5 `rep` Url listeners.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IpList {
+    pub public_ipv4: Option<Ipv4Addr>,
+    pub interface_ipv4: Vec<Ipv4Addr>,
+    pub public_ipv6: Option<Ipv6Addr>,
+    pub interface_ipv6: Vec<Ipv6Addr>,
+    /// Listener URLs such as `tcp://0.0.0.0:11010` (spec §2.2).
+    pub listeners: Vec<String>,
+}
+
+impl IpList {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new();
+        if let Some(address) = self.public_ipv4 {
+            writer.message(1, &encode_ipv4(address));
+        }
+        for address in &self.interface_ipv4 {
+            writer.message(2, &encode_ipv4(*address));
+        }
+        if let Some(address) = self.public_ipv6 {
+            writer.message(3, &encode_ipv6(address));
+        }
+        for address in &self.interface_ipv6 {
+            writer.message(4, &encode_ipv6(*address));
+        }
+        for url in &self.listeners {
+            let mut message = Writer::new();
+            message.str(1, url);
+            writer.message(5, &message.finish());
+        }
+        writer.finish()
+    }
+
+    /// Fields this node does not know are skipped; a repeated field with
+    /// more than [`MAX_LIST_ENTRIES`] entries is refused.
+    pub fn decode(message: &[u8]) -> Result<Self, PbError> {
+        let mut list = Self::default();
+        let mut reader = Reader::new(message);
+        while let Some((field, value)) = reader.next()? {
+            match field {
+                1 => list.public_ipv4 = Some(decode_ipv4(value.bytes(field)?)?),
+                2 => {
+                    if list.interface_ipv4.len() >= MAX_LIST_ENTRIES {
+                        return Err(PbError::TooMany(field));
+                    }
+                    list.interface_ipv4.push(decode_ipv4(value.bytes(field)?)?);
+                }
+                3 => list.public_ipv6 = Some(decode_ipv6(value.bytes(field)?)?),
+                4 => {
+                    if list.interface_ipv6.len() >= MAX_LIST_ENTRIES {
+                        return Err(PbError::TooMany(field));
+                    }
+                    list.interface_ipv6.push(decode_ipv6(value.bytes(field)?)?);
+                }
+                5 => {
+                    if list.listeners.len() >= MAX_LIST_ENTRIES {
+                        return Err(PbError::TooMany(field));
+                    }
+                    list.listeners.push(decode_url(value.bytes(field)?)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(list)
+    }
+}
+
+fn decode_url(message: &[u8]) -> Result<String, PbError> {
+    let mut url = String::new();
+    let mut reader = Reader::new(message);
+    while let Some((field, value)) = reader.next()? {
+        if field == 1 {
+            let text = value.str(field)?;
+            if text.len() > MAX_URL {
+                return Err(PbError::BadValue(field));
+            }
+            url = text.to_owned();
+        }
+    }
+    Ok(url)
+}
+
+/// `SendUdpHolePunchPacket` request (spec §20.2 step 3): 1 SocketAddr
+/// `connector_addr`, 2 `uint32` `listener_port`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HolePunchRequest {
+    pub connector: SocketAddr,
+    pub listener_port: u32,
+}
+
+impl HolePunchRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer
+            .message(1, &encode_socket_addr(self.connector))
+            .u32(2, self.listener_port);
+        writer.finish()
+    }
+
+    pub fn decode(message: &[u8]) -> Result<Self, PbError> {
+        let mut connector = None;
+        let mut listener_port = 0;
+        let mut reader = Reader::new(message);
+        while let Some((field, value)) = reader.next()? {
+            match field {
+                1 => connector = Some(decode_socket_addr(value.bytes(field)?)?),
+                2 => listener_port = value.u32(field)?,
+                _ => {}
+            }
+        }
+        Ok(Self {
+            connector: connector.ok_or(PbError::BadValue(1))?,
+            listener_port,
+        })
+    }
+}
+
+/// `SocketAddr` (spec §2.2): 1 Ipv4Addr or 2 Ipv6Addr, 3 `uint32` port.
+fn encode_socket_addr(address: SocketAddr) -> Vec<u8> {
+    let mut writer = Writer::new();
+    match address.ip() {
+        IpAddr::V4(ip) => writer.message(1, &encode_ipv4(ip)),
+        IpAddr::V6(ip) => writer.message(2, &encode_ipv6(ip)),
+    };
+    writer.u32(3, u32::from(address.port()));
+    writer.finish()
+}
+
+fn decode_socket_addr(message: &[u8]) -> Result<SocketAddr, PbError> {
+    let mut ip = None;
+    let mut port = 0;
+    let mut reader = Reader::new(message);
+    while let Some((field, value)) = reader.next()? {
+        match field {
+            1 => ip = Some(IpAddr::V4(decode_ipv4(value.bytes(field)?)?)),
+            2 => ip = Some(IpAddr::V6(decode_ipv6(value.bytes(field)?)?)),
+            3 => port = u16::try_from(value.u32(field)?).map_err(|_| PbError::BadValue(field))?,
+            _ => {}
+        }
+    }
+    Ok(SocketAddr::new(ip.ok_or(PbError::BadValue(1))?, port))
+}
+
+fn scheme(transport: Transport) -> &'static str {
+    match transport {
+        Transport::Tcp => "tcp",
+        Transport::Udp => "udp",
+    }
+}
+
+/// The URL a listener is announced as: `tcp://1.2.3.4:11010`,
+/// `udp://[::]:11010` (an unspecified address stands for every address of
+/// the machine).
+pub fn listener_url(transport: Transport, address: SocketAddr) -> String {
+    format!("{}://{address}", scheme(transport))
+}
+
+/// A listener URL: its transport, the address it names (`None` for an
+/// unspecified address or a name, which stand for the candidate addresses)
+/// and its port. `None` for another scheme, a missing or zero port.
+pub fn parse_url(url: &str) -> Option<(Transport, Option<IpAddr>, u16)> {
+    let (name, rest) = url.split_once("://")?;
+    let transport = match name.to_ascii_lowercase().as_str() {
+        "tcp" => Transport::Tcp,
+        "udp" => Transport::Udp,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?']).next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    let port: u16 = port.parse().ok().filter(|port| *port != 0)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let address = host
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_unspecified());
+    Some((transport, address, port))
+}
+
+/// What a candidate address is checked against.
+pub struct Filter<'a> {
+    /// This machine's own addresses.
+    pub local: &'a [IpAddr],
+    /// The mesh's own address space: virtual subnets and installed routes
+    /// (a connection to an address there would run inside the tunnel).
+    pub mesh: &'a [IpNet],
+}
+
+fn is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => ip.segments()[0] & 0xffc0 == 0xfe80,
+    }
+}
+
+/// Addresses nothing is ever sent to: unspecified, loopback, multicast,
+/// broadcast, and the IPv4 "this network" and reserved blocks.
+fn is_special(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(ip) => ip.is_broadcast() || ip.octets()[0] == 0 || ip.octets()[0] >= 240,
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Whether this node may try to connect to `ip` (spec §20.2 step 2, and
+/// this node's filter): not special, not link-local, not this machine's own
+/// address, and not inside the mesh's own address space.
+pub fn candidate_ok(ip: IpAddr, filter: &Filter<'_>) -> bool {
+    let ip = ip.to_canonical();
+    !is_special(ip)
+        && !is_link_local(ip)
+        && !filter.local.iter().any(|own| own.to_canonical() == ip)
+        && !filter.mesh.iter().any(|net| net.contains(ip))
+}
+
+/// Whether a hole punching packet may be sent to `address`: a real port and
+/// no unspecified, loopback, multicast or broadcast address.
+pub fn punch_target_ok(address: SocketAddr) -> bool {
+    address.port() != 0 && !is_special(address.ip().to_canonical())
+}
+
+/// One endpoint to try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub transport: Transport,
+    pub address: SocketAddr,
+}
+
+/// The endpoints to try for an answer (spec §20.2 step 2): every listener's
+/// transport and port with every acceptable address, interface addresses
+/// first, then the public ones, then addresses named by a listener URL. At
+/// most `max`, each endpoint once.
+pub fn targets(list: &IpList, filter: &Filter<'_>, max: usize) -> Vec<Target> {
+    let listeners: Vec<(Transport, Option<IpAddr>, u16)> = list
+        .listeners
+        .iter()
+        .filter_map(|url| parse_url(url))
+        .collect();
+    let mut ips: Vec<IpAddr> = Vec::new();
+    let mut add = |ip: IpAddr| {
+        let ip = ip.to_canonical();
+        if !ips.contains(&ip) && candidate_ok(ip, filter) {
+            ips.push(ip);
+        }
+    };
+    list.interface_ipv4
+        .iter()
+        .for_each(|ip| add(IpAddr::V4(*ip)));
+    list.interface_ipv6
+        .iter()
+        .for_each(|ip| add(IpAddr::V6(*ip)));
+    list.public_ipv4
+        .into_iter()
+        .for_each(|ip| add(IpAddr::V4(ip)));
+    list.public_ipv6
+        .into_iter()
+        .for_each(|ip| add(IpAddr::V6(ip)));
+    listeners
+        .iter()
+        .filter_map(|(_, ip, _)| *ip)
+        .for_each(&mut add);
+    let mut out: Vec<Target> = Vec::new();
+    for ip in ips {
+        for (transport, named, port) in &listeners {
+            // A listener bound to one address is reached at that address
+            // only.
+            if named.is_some_and(|named| named != ip) {
+                continue;
+            }
+            let target = Target {
+                transport: *transport,
+                address: SocketAddr::new(ip, *port),
+            };
+            if !out.contains(&target) {
+                out.push(target);
+                if out.len() >= max {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether this node tries every member (a full node of a legacy network,
+/// like the reference behaviour) or only the members in use (spec §20.2,
+/// "我方策略").
+pub fn always_attempts(kind: NetworkKind, role: Role) -> bool {
+    kind == NetworkKind::Legacy && role == Role::Full
+}
+
+/// The wait after the `failures`-th failed attempt in a row: 30 s doubling
+/// up to 10 min, spread by up to 20 % either way with `jitter` (any `u32`).
+pub fn backoff_delay(failures: u32, jitter: u32) -> Duration {
+    let doubled = failures.saturating_sub(1).min(16);
+    let base = (BACKOFF_MIN.as_millis() as u64)
+        .saturating_mul(1u64 << doubled)
+        .min(BACKOFF_MAX.as_millis() as u64);
+    // 800_000..=1_200_000 per million: fine enough that the middle of the
+    // spread is the plain value to well under a millisecond per second.
+    let ppm = 800_000 + u64::from(jitter) * 400_000 / u64::from(u32::MAX);
+    Duration::from_micros(base * ppm / 1000).min(BACKOFF_MAX)
+}
+
+/// What the status shows about the direct connection to a member
+/// (`mesh-status.md`, `members[].direct.state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Connected,
+    Trying,
+    Backoff,
+    Disabled,
+    NotAttempted,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Connected => "connected",
+            State::Trying => "trying",
+            State::Backoff => "backoff",
+            State::Disabled => "disabled",
+            State::NotAttempted => "not_attempted",
+        }
+    }
+}
+
+/// Why a member is in its state (`members[].direct.reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The member announces `disable_p2p`.
+    PeerDisableP2p,
+    /// Its answer held no candidate this node may try.
+    NoCandidates,
+    /// Every candidate failed to connect or to complete the handshake.
+    AllCandidatesFailed,
+    /// The address list could not be fetched (no answer, an error).
+    RpcFailed,
+    /// A direct connection was up and ended; the next attempt waits a
+    /// while.
+    ConnectionEnded,
+    /// On-demand networks: no packet to or from the member lately.
+    OnDemandIdle,
+    /// The member's route information has not arrived yet.
+    NoRouteInfo,
+    /// Waiting for a free place among [`MAX_CONCURRENT`] attempts.
+    Queued,
+}
+
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::PeerDisableP2p => "peer_disable_p2p",
+            Reason::NoCandidates => "no_candidates",
+            Reason::AllCandidatesFailed => "all_candidates_failed",
+            Reason::RpcFailed => "rpc_failed",
+            Reason::ConnectionEnded => "connection_ended",
+            Reason::OnDemandIdle => "on_demand_idle",
+            Reason::NoRouteInfo => "no_route_info",
+            Reason::Queued => "queued",
+        }
+    }
+}
+
+/// The direct connection to one member, for the status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub state: State,
+    pub reason: Option<Reason>,
+    /// Failed attempts in a row.
+    pub failures: u32,
+}
+
+/// What [`Connector::round`] needs to know about a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberFacts {
+    pub peer: u32,
+    /// A direct connection to it is up.
+    pub neighbour: bool,
+    /// Its route information has arrived.
+    pub known: bool,
+    /// It announces `disable_p2p`.
+    pub peer_disables: bool,
+    /// It announces `need_p2p`: it asks to be connected to even when no
+    /// packet goes its way.
+    pub peer_needs: bool,
+}
+
+/// What [`Connector::round`] decided.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// Members to ask for their address list: (member, attempt).
+    pub ask: Vec<(u32, u64)>,
+    /// Members whose attempt in progress is cancelled.
+    pub cancel: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Idle,
+    /// The address list was asked for; the attempt number.
+    Asking(u64),
+    /// Dialling the candidates of this attempt.
+    Dialing(u64),
+}
+
+struct Entry {
+    stage: Stage,
+    failures: u32,
+    retry_at: Option<Instant>,
+    shown: Status,
+}
+
+impl Entry {
+    fn new() -> Self {
+        Self {
+            stage: Stage::Idle,
+            failures: 0,
+            retry_at: None,
+            shown: Status {
+                state: State::NotAttempted,
+                reason: Some(Reason::NoRouteInfo),
+                failures: 0,
+            },
+        }
+    }
+
+    fn show(&mut self, state: State, reason: Option<Reason>) {
+        self.shown = Status {
+            state,
+            reason,
+            failures: self.failures,
+        };
+    }
+}
+
+/// The direct connector of one node: which members are tried now, and the
+/// state of each.
+pub struct Connector {
+    always: bool,
+    entries: BTreeMap<u32, Entry>,
+    traffic: BTreeMap<u32, Instant>,
+    next_attempt: u64,
+}
+
+impl Connector {
+    /// `always`: see [`always_attempts`].
+    pub fn new(always: bool) -> Self {
+        Self {
+            always,
+            entries: BTreeMap::new(),
+            traffic: BTreeMap::new(),
+            next_attempt: 1,
+        }
+    }
+
+    /// A packet went to, or came from, `peer`.
+    pub fn note_traffic(&mut self, peer: u32, now: Instant) {
+        if self.always {
+            return;
+        }
+        if self.traffic.len() >= MAX_TRAFFIC && !self.traffic.contains_key(&peer) {
+            self.traffic
+                .retain(|_, at| now.saturating_duration_since(*at) < ON_DEMAND_WINDOW);
+            if self.traffic.len() >= MAX_TRAFFIC {
+                return;
+            }
+        }
+        self.traffic.insert(peer, now);
+    }
+
+    fn in_use(&self, peer: u32, now: Instant) -> bool {
+        self.traffic
+            .get(&peer)
+            .is_some_and(|at| now.saturating_duration_since(*at) < ON_DEMAND_WINDOW)
+    }
+
+    /// The state to show for `peer`.
+    pub fn status(&self, peer: u32) -> Option<Status> {
+        self.entries.get(&peer).map(|entry| entry.shown)
+    }
+
+    /// Members that have an attempt in progress.
+    pub fn trying(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.stage != Stage::Idle)
+            .count()
+    }
+
+    /// Works out what to do now. `members` are the reachable members except
+    /// this node.
+    pub fn round(&mut self, now: Instant, members: &[MemberFacts]) -> Plan {
+        let mut plan = Plan::default();
+        self.entries.retain(|peer, entry| {
+            let present = members.iter().any(|member| member.peer == *peer);
+            if !present && entry.stage != Stage::Idle {
+                plan.cancel.push(*peer);
+            }
+            present
+        });
+        self.traffic
+            .retain(|_, at| now.saturating_duration_since(*at) < ON_DEMAND_WINDOW);
+        let mut trying = self.trying();
+        for member in members {
+            let wanted = self.always || member.peer_needs || self.in_use(member.peer, now);
+            let entry = self.entries.entry(member.peer).or_insert_with(Entry::new);
+            let active = entry.stage != Stage::Idle;
+            if member.neighbour {
+                if active {
+                    plan.cancel.push(member.peer);
+                    trying = trying.saturating_sub(1);
+                }
+                entry.stage = Stage::Idle;
+                entry.failures = 0;
+                entry.retry_at = None;
+                entry.show(State::Connected, None);
+                continue;
+            }
+            // The direct connection ended: the next attempt waits, so that
+            // a peer that keeps closing it is not dialled every second.
+            if entry.shown.state == State::Connected {
+                entry.retry_at = Some(now + REDIAL_AFTER_SUCCESS);
+                entry.show(State::Backoff, Some(Reason::ConnectionEnded));
+            }
+            if !member.known || member.peer_disables {
+                if active {
+                    plan.cancel.push(member.peer);
+                    trying = trying.saturating_sub(1);
+                    entry.stage = Stage::Idle;
+                }
+                if member.known {
+                    entry.show(State::Disabled, Some(Reason::PeerDisableP2p));
+                } else {
+                    entry.show(State::NotAttempted, Some(Reason::NoRouteInfo));
+                }
+                continue;
+            }
+            if active {
+                entry.show(State::Trying, None);
+                continue;
+            }
+            if !wanted {
+                entry.show(State::NotAttempted, Some(Reason::OnDemandIdle));
+                continue;
+            }
+            if let Some(at) = entry.retry_at {
+                if now < at {
+                    let reason = entry
+                        .shown
+                        .reason
+                        .filter(|_| entry.shown.state == State::Backoff);
+                    entry.show(State::Backoff, reason.or(Some(Reason::AllCandidatesFailed)));
+                    continue;
+                }
+            }
+            if trying >= MAX_CONCURRENT {
+                entry.show(State::NotAttempted, Some(Reason::Queued));
+                continue;
+            }
+            let attempt = self.next_attempt;
+            self.next_attempt += 1;
+            entry.stage = Stage::Asking(attempt);
+            entry.show(State::Trying, None);
+            trying += 1;
+            plan.ask.push((member.peer, attempt));
+        }
+        plan
+    }
+
+    /// Whether `attempt` is the one in progress for `peer`.
+    pub fn is_current(&self, peer: u32, attempt: u64) -> bool {
+        self.entries.get(&peer).is_some_and(|entry| {
+            entry.stage == Stage::Asking(attempt) || entry.stage == Stage::Dialing(attempt)
+        })
+    }
+
+    /// The address list arrived and has candidates: the attempt dials.
+    pub fn dialing(&mut self, peer: u32, attempt: u64) {
+        if let Some(entry) = self.entries.get_mut(&peer) {
+            if entry.stage == Stage::Asking(attempt) {
+                entry.stage = Stage::Dialing(attempt);
+            }
+        }
+    }
+
+    /// The attempt failed; the member is tried again after a wait that
+    /// grows with each failure in a row. `jitter` is any `u32`.
+    pub fn failed(&mut self, peer: u32, attempt: u64, reason: Reason, now: Instant, jitter: u32) {
+        if !self.is_current(peer, attempt) {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&peer) {
+            entry.stage = Stage::Idle;
+            entry.failures = entry.failures.saturating_add(1);
+            entry.retry_at = Some(now + backoff_delay(entry.failures, jitter));
+            entry.show(State::Backoff, Some(reason));
+        }
+    }
+
+    /// A connection of the attempt was established and has ended (or the
+    /// member became a neighbour): no failure, but the next attempt waits
+    /// [`REDIAL_AFTER_SUCCESS`].
+    pub fn succeeded(&mut self, peer: u32, attempt: u64, now: Instant) {
+        if !self.is_current(peer, attempt) {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&peer) {
+            entry.stage = Stage::Idle;
+            entry.failures = 0;
+            entry.retry_at = Some(now + REDIAL_AFTER_SUCCESS);
+            entry.show(State::Backoff, Some(Reason::ConnectionEnded));
+        }
+    }
+}
+
+/// Limits `SendUdpHolePunchPacket` (spec §20.2 step 3): the call makes this
+/// node send a packet to an address the caller names, so it is limited per
+/// caller and in total.
+#[derive(Default)]
+pub struct PunchLimiter {
+    peers: BTreeMap<u32, (Instant, u32)>,
+    minute: Option<(Instant, u32)>,
+}
+
+impl PunchLimiter {
+    /// Whether `peer` may have a packet sent now; counts it when it may.
+    pub fn allow(&mut self, peer: u32, now: Instant) -> bool {
+        let total = match self.minute {
+            Some((start, count))
+                if now.saturating_duration_since(start) < Duration::from_secs(60) =>
+            {
+                (start, count)
+            }
+            _ => (now, 0),
+        };
+        if total.1 >= PUNCH_PER_MINUTE {
+            self.minute = Some(total);
+            return false;
+        }
+        if self.peers.len() >= PUNCH_PEERS {
+            self.peers.retain(|_, (start, _)| {
+                now.saturating_duration_since(*start) < Duration::from_secs(1)
+            });
+        }
+        let own = match self.peers.get(&peer) {
+            Some(&(start, count))
+                if now.saturating_duration_since(start) < Duration::from_secs(1) =>
+            {
+                (start, count)
+            }
+            _ => (now, 0),
+        };
+        if own.1 >= PUNCH_PER_PEER_PER_SECOND {
+            self.peers.insert(peer, own);
+            return false;
+        }
+        if !self.peers.contains_key(&peer) && self.peers.len() >= PUNCH_PEERS {
+            return false;
+        }
+        self.peers.insert(peer, (own.0, own.1 + 1));
+        self.minute = Some((total.0, total.1 + 1));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn net(text: &str) -> IpNet {
+        IpNet::parse(text).unwrap()
+    }
+
+    #[test]
+    fn the_address_list_round_trips_with_the_specified_field_numbers() {
+        let list = IpList {
+            public_ipv4: Some("203.0.113.9".parse().unwrap()),
+            interface_ipv4: vec!["192.168.1.5".parse().unwrap(), "10.0.0.2".parse().unwrap()],
+            public_ipv6: Some("2001:db8::9".parse().unwrap()),
+            interface_ipv6: vec!["fd00::5".parse().unwrap()],
+            listeners: vec!["tcp://0.0.0.0:11010".into(), "udp://[::]:11010".into()],
+        };
+        let bytes = list.encode();
+        assert_eq!(IpList::decode(&bytes), Ok(list));
+        // Field 1 is a message holding the big-endian address in its field
+        // 1 (spec §2.2): tag 0x0a, length 6, tag 0x08, varint of 0xCB007109.
+        assert_eq!(bytes[0], 0x0a);
+        assert_eq!(&bytes[2..4], &[0x08, 0x89]);
+        // An empty list is an empty message.
+        assert!(IpList::default().encode().is_empty());
+        assert_eq!(IpList::decode(&[]), Ok(IpList::default()));
+    }
+
+    #[test]
+    fn listener_urls_are_the_wire_strings_of_field_five() {
+        let list = IpList {
+            listeners: vec!["tcp://1.2.3.4:11010".into()],
+            ..IpList::default()
+        };
+        // Field 5, length 21: a Url message whose field 1 is the string.
+        let mut expected = vec![0x2a, 21, 0x0a, 19];
+        expected.extend_from_slice(b"tcp://1.2.3.4:11010");
+        assert_eq!(list.encode(), expected);
+        assert_eq!(
+            listener_url(Transport::Udp, "[::]:7".parse().unwrap()),
+            "udp://[::]:7"
+        );
+    }
+
+    #[test]
+    fn a_list_with_too_many_entries_or_a_long_url_is_refused() {
+        let many = IpList {
+            interface_ipv4: vec![Ipv4Addr::new(192, 168, 1, 1); MAX_LIST_ENTRIES + 1],
+            ..IpList::default()
+        };
+        assert_eq!(IpList::decode(&many.encode()), Err(PbError::TooMany(2)));
+        let long = IpList {
+            listeners: vec!["x".repeat(MAX_URL + 1)],
+            ..IpList::default()
+        };
+        assert_eq!(IpList::decode(&long.encode()), Err(PbError::BadValue(1)));
+    }
+
+    #[test]
+    fn the_hole_punch_request_round_trips() {
+        for connector in ["198.51.100.7:40000", "[2001:db8::1]:5"] {
+            let request = HolePunchRequest {
+                connector: connector.parse().unwrap(),
+                listener_port: 11010,
+            };
+            assert_eq!(HolePunchRequest::decode(&request.encode()), Ok(request));
+        }
+        // Field 1 is the SocketAddr message, field 2 the port.
+        let request = HolePunchRequest {
+            connector: "1.2.3.4:5".parse().unwrap(),
+            listener_port: 7,
+        };
+        assert_eq!(
+            request.encode(),
+            vec![0x0a, 9, 0x0a, 5, 0x08, 0x84, 0x86, 0x88, 0x08, 0x18, 5, 0x10, 7]
+        );
+        // No address, or a port that is not 16 bits: refused.
+        assert!(HolePunchRequest::decode(&[0x10, 7]).is_err());
+        let mut writer = Writer::new();
+        writer.message(1, &{
+            let mut address = Writer::new();
+            address.message(1, &encode_ipv4(Ipv4Addr::new(1, 2, 3, 4)));
+            address.u32(3, 70_000);
+            address.finish()
+        });
+        assert!(HolePunchRequest::decode(&writer.finish()).is_err());
+    }
+
+    #[test]
+    fn urls_name_a_transport_a_port_and_maybe_an_address() {
+        assert_eq!(
+            parse_url("tcp://0.0.0.0:11010"),
+            Some((Transport::Tcp, None, 11010))
+        );
+        assert_eq!(
+            parse_url("UDP://[::]:11010"),
+            Some((Transport::Udp, None, 11010))
+        );
+        assert_eq!(
+            parse_url("tcp://192.168.1.5:80/"),
+            Some((Transport::Tcp, Some(ip("192.168.1.5")), 80))
+        );
+        assert_eq!(
+            parse_url("udp://[fd00::5]:9"),
+            Some((Transport::Udp, Some(ip("fd00::5")), 9))
+        );
+        assert_eq!(
+            parse_url("tcp://host.example:5"),
+            Some((Transport::Tcp, None, 5))
+        );
+        for bad in [
+            "ws://1.2.3.4:80",
+            "tcp://1.2.3.4",
+            "tcp://1.2.3.4:0",
+            "1.2.3.4:5",
+            "",
+        ] {
+            assert_eq!(parse_url(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn special_addresses_are_never_candidates() {
+        let filter = Filter {
+            local: &[ip("192.168.1.5")],
+            mesh: &[net("10.144.1.0/24"), net("172.20.0.0/16"), net("fd44::/64")],
+        };
+        for refused in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "224.0.0.1",
+            "239.255.255.250",
+            "255.255.255.255",
+            "240.0.0.1",
+            "169.254.7.7",
+            "::",
+            "::1",
+            "ff02::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            // This machine's own address, the mesh's own space.
+            "192.168.1.5",
+            "::ffff:192.168.1.5",
+            "10.144.1.9",
+            "172.20.3.4",
+            "fd44::7",
+        ] {
+            assert!(!candidate_ok(ip(refused), &filter), "{refused}");
+        }
+        for accepted in [
+            "192.168.1.6",
+            "198.18.1.3",
+            "203.0.113.9",
+            "2001:db8::1",
+            "fd00::1",
+        ] {
+            assert!(candidate_ok(ip(accepted), &filter), "{accepted}");
+        }
+    }
+
+    #[test]
+    fn the_candidates_are_listeners_times_acceptable_addresses() {
+        let filter = Filter {
+            local: &[ip("192.168.1.5")],
+            mesh: &[net("10.144.1.0/24")],
+        };
+        let list = IpList {
+            public_ipv4: Some("203.0.113.9".parse().unwrap()),
+            interface_ipv4: vec![
+                "192.168.1.5".parse().unwrap(),
+                "10.144.1.9".parse().unwrap(),
+                "192.168.1.6".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+                "192.168.1.6".parse().unwrap(),
+            ],
+            public_ipv6: None,
+            interface_ipv6: vec!["fe80::1".parse().unwrap()],
+            listeners: vec![
+                "tcp://0.0.0.0:11010".into(),
+                "udp://[::]:11010".into(),
+                "ws://0.0.0.0:11011".into(),
+            ],
+        };
+        let at = |address: &str, transport| Target {
+            transport,
+            address: address.parse().unwrap(),
+        };
+        assert_eq!(
+            targets(&list, &filter, MAX_CANDIDATES),
+            vec![
+                at("192.168.1.6:11010", Transport::Tcp),
+                at("192.168.1.6:11010", Transport::Udp),
+                at("203.0.113.9:11010", Transport::Tcp),
+                at("203.0.113.9:11010", Transport::Udp),
+            ]
+        );
+        // The cap applies to the endpoints.
+        assert_eq!(targets(&list, &filter, 3).len(), 3);
+        // Without a listener, or without an acceptable address: nothing.
+        let none = IpList {
+            listeners: Vec::new(),
+            ..list.clone()
+        };
+        assert!(targets(&none, &filter, MAX_CANDIDATES).is_empty());
+        assert!(targets(&IpList::default(), &filter, MAX_CANDIDATES).is_empty());
+    }
+
+    #[test]
+    fn a_listener_bound_to_one_address_is_reached_there_only() {
+        let filter = Filter {
+            local: &[],
+            mesh: &[],
+        };
+        let list = IpList {
+            interface_ipv4: vec!["192.168.1.6".parse().unwrap(), "10.9.9.9".parse().unwrap()],
+            listeners: vec!["tcp://10.9.9.9:11010".into()],
+            ..IpList::default()
+        };
+        assert_eq!(
+            targets(&list, &filter, MAX_CANDIDATES),
+            vec![Target {
+                transport: Transport::Tcp,
+                address: "10.9.9.9:11010".parse().unwrap()
+            }]
+        );
+        // The named address is a candidate even when the list lacks it.
+        let named = IpList {
+            listeners: vec!["udp://203.0.113.5:9".into()],
+            ..IpList::default()
+        };
+        assert_eq!(targets(&named, &filter, MAX_CANDIDATES).len(), 1);
+    }
+
+    #[test]
+    fn the_cap_counts_endpoints_not_addresses() {
+        let filter = Filter {
+            local: &[],
+            mesh: &[],
+        };
+        let list = IpList {
+            interface_ipv4: (1..=40).map(|i| Ipv4Addr::new(192, 168, 1, i)).collect(),
+            listeners: vec!["tcp://0.0.0.0:1".into(), "udp://0.0.0.0:1".into()],
+            ..IpList::default()
+        };
+        assert_eq!(
+            targets(&list, &filter, MAX_CANDIDATES).len(),
+            MAX_CANDIDATES
+        );
+    }
+
+    #[test]
+    fn a_legacy_full_node_always_tries_and_the_others_when_in_use() {
+        assert!(always_attempts(NetworkKind::Legacy, Role::Full));
+        assert!(!always_attempts(NetworkKind::Legacy, Role::Access));
+        assert!(!always_attempts(NetworkKind::Managed, Role::Full));
+        assert!(!always_attempts(NetworkKind::Managed, Role::Access));
+    }
+
+    #[test]
+    fn the_wait_doubles_to_ten_minutes_with_a_fifth_of_jitter() {
+        let secs = |failures, jitter| backoff_delay(failures, jitter).as_secs_f64();
+        // Middle of the spread: the plain value.
+        let mid = u32::MAX / 2;
+        assert!((secs(1, mid) - 30.0).abs() < 0.1);
+        assert!((secs(2, mid) - 60.0).abs() < 0.1);
+        assert!((secs(3, mid) - 120.0).abs() < 0.1);
+        assert!((secs(5, mid) - 480.0).abs() < 0.1);
+        assert!(secs(6, mid) >= 479.0 && secs(6, mid) <= 600.0);
+        // Never beyond the limit, however many failures.
+        for failures in [6, 10, 100, u32::MAX] {
+            assert!(backoff_delay(failures, mid) <= BACKOFF_MAX);
+            assert!(backoff_delay(failures, u32::MAX) <= BACKOFF_MAX);
+        }
+        // The spread is 80 % to 120 % of the plain wait.
+        assert!((secs(1, 0) - 24.0).abs() < 0.1);
+        assert!((secs(1, u32::MAX) - 36.0).abs() < 0.1);
+        assert!((secs(2, 0) - 48.0).abs() < 0.1);
+        // No failure counts as the first.
+        assert_eq!(backoff_delay(0, mid), backoff_delay(1, mid));
+    }
+
+    fn member(peer: u32) -> MemberFacts {
+        MemberFacts {
+            peer,
+            neighbour: false,
+            known: true,
+            peer_disables: false,
+            peer_needs: false,
+        }
+    }
+
+    #[test]
+    fn a_legacy_full_node_asks_every_member_that_allows_it() {
+        let now = Instant::now();
+        let mut connector = Connector::new(true);
+        let members = [
+            member(1),
+            MemberFacts {
+                neighbour: true,
+                ..member(2)
+            },
+            MemberFacts {
+                peer_disables: true,
+                ..member(3)
+            },
+            MemberFacts {
+                known: false,
+                ..member(4)
+            },
+        ];
+        let plan = connector.round(now, &members);
+        assert_eq!(plan.ask.len(), 1);
+        assert_eq!(plan.ask[0].0, 1);
+        assert!(plan.cancel.is_empty());
+        let shown = |peer| connector.status(peer).map(|s| (s.state, s.reason));
+        assert_eq!(shown(1), Some((State::Trying, None)));
+        assert_eq!(shown(2), Some((State::Connected, None)));
+        assert_eq!(
+            shown(3),
+            Some((State::Disabled, Some(Reason::PeerDisableP2p)))
+        );
+        assert_eq!(
+            shown(4),
+            Some((State::NotAttempted, Some(Reason::NoRouteInfo)))
+        );
+        // Nothing new while the attempt runs.
+        assert!(connector.round(now, &members).ask.is_empty());
+    }
+
+    #[test]
+    fn an_on_demand_node_asks_only_members_with_recent_traffic() {
+        let start = Instant::now();
+        let mut connector = Connector::new(false);
+        let members = [member(1), member(2)];
+        let plan = connector.round(start, &members);
+        assert!(plan.ask.is_empty());
+        for peer in [1, 2] {
+            let status = connector.status(peer).unwrap();
+            assert_eq!(
+                (status.state, status.reason),
+                (State::NotAttempted, Some(Reason::OnDemandIdle))
+            );
+        }
+        connector.note_traffic(2, start);
+        let plan = connector.round(start + Duration::from_secs(1), &members);
+        assert_eq!(
+            plan.ask.iter().map(|(peer, _)| *peer).collect::<Vec<_>>(),
+            vec![2]
+        );
+        // The window closes: a member without further traffic is idle again
+        // once its attempt is over.
+        let (peer, attempt) = plan.ask[0];
+        connector.failed(peer, attempt, Reason::NoCandidates, start, 0);
+        let later = start + ON_DEMAND_WINDOW + Duration::from_secs(1);
+        assert!(connector.round(later, &members).ask.is_empty());
+        let status = connector.status(2).unwrap();
+        assert_eq!(
+            (status.state, status.reason),
+            (State::NotAttempted, Some(Reason::OnDemandIdle))
+        );
+        // A member that asks for it is tried without traffic.
+        let mut asked = Connector::new(false);
+        let plan = asked.round(
+            start,
+            &[MemberFacts {
+                peer_needs: true,
+                ..member(5)
+            }],
+        );
+        assert_eq!(plan.ask.len(), 1);
+        // A node that always tries ignores traffic records.
+        let mut always = Connector::new(true);
+        always.note_traffic(1, start);
+        assert!(always.traffic.is_empty());
+    }
+
+    #[test]
+    fn a_failed_attempt_waits_and_waits_longer_each_time() {
+        let start = Instant::now();
+        let mut connector = Connector::new(true);
+        let members = [member(1)];
+        let mid = u32::MAX / 2;
+        let mut now = start;
+        let mut waits = Vec::new();
+        for round in 0..4 {
+            let plan = connector.round(now, &members);
+            assert_eq!(plan.ask.len(), 1, "round {round}");
+            let (peer, attempt) = plan.ask[0];
+            connector.dialing(peer, attempt);
+            assert!(connector.is_current(peer, attempt));
+            connector.failed(peer, attempt, Reason::AllCandidatesFailed, now, mid);
+            let status = connector.status(1).unwrap();
+            assert_eq!(status.state, State::Backoff);
+            assert_eq!(status.reason, Some(Reason::AllCandidatesFailed));
+            assert_eq!(status.failures, round + 1);
+            // Not before the wait is over.
+            let wait = backoff_delay(round + 1, mid);
+            waits.push(wait);
+            assert!(connector
+                .round(now + wait - Duration::from_millis(1), &members)
+                .ask
+                .is_empty());
+            assert_eq!(connector.status(1).unwrap().state, State::Backoff);
+            now += wait;
+        }
+        assert!(waits.windows(2).all(|pair| pair[1] > pair[0]));
+        // A late answer of an old attempt changes nothing.
+        let plan = connector.round(now, &members);
+        let (peer, attempt) = plan.ask[0];
+        connector.failed(peer, attempt - 1, Reason::RpcFailed, now, mid);
+        assert_eq!(connector.status(1).unwrap().state, State::Trying);
+    }
+
+    #[test]
+    fn a_member_that_became_a_neighbour_or_left_cancels_the_attempt() {
+        let now = Instant::now();
+        let mut connector = Connector::new(true);
+        let plan = connector.round(now, &[member(1), member(2)]);
+        assert_eq!(plan.ask.len(), 2);
+        let plan = connector.round(
+            now,
+            &[MemberFacts {
+                neighbour: true,
+                ..member(1)
+            }],
+        );
+        let mut cancelled = plan.cancel.clone();
+        cancelled.sort_unstable();
+        assert_eq!(cancelled, vec![1, 2]);
+        assert_eq!(connector.trying(), 0);
+        assert_eq!(connector.status(1).unwrap().state, State::Connected);
+        assert!(connector.status(2).is_none());
+        // The failure count starts over with a connection.
+        assert_eq!(connector.status(1).unwrap().failures, 0);
+    }
+
+    #[test]
+    fn a_connection_that_ended_is_dialled_again_after_a_wait() {
+        let now = Instant::now();
+        let mut connector = Connector::new(true);
+        let up = MemberFacts {
+            neighbour: true,
+            ..member(1)
+        };
+        connector.round(now, &[up]);
+        assert_eq!(connector.status(1).unwrap().state, State::Connected);
+        let down = [member(1)];
+        let later = now + Duration::from_secs(10);
+        assert!(connector.round(later, &down).ask.is_empty());
+        let status = connector.status(1).unwrap();
+        assert_eq!(
+            (status.state, status.reason),
+            (State::Backoff, Some(Reason::ConnectionEnded))
+        );
+        assert!(connector
+            .round(
+                later + REDIAL_AFTER_SUCCESS - Duration::from_millis(1),
+                &down
+            )
+            .ask
+            .is_empty());
+        assert_eq!(
+            connector
+                .round(later + REDIAL_AFTER_SUCCESS, &down)
+                .ask
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn at_most_eight_members_are_tried_at_once() {
+        let now = Instant::now();
+        let mut connector = Connector::new(true);
+        let members: Vec<MemberFacts> = (1..=12).map(member).collect();
+        let plan = connector.round(now, &members);
+        assert_eq!(plan.ask.len(), MAX_CONCURRENT);
+        assert_eq!(connector.trying(), MAX_CONCURRENT);
+        let status = connector.status(12).unwrap();
+        assert_eq!(
+            (status.state, status.reason),
+            (State::NotAttempted, Some(Reason::Queued))
+        );
+        // A place frees up: the next member goes.
+        let (peer, attempt) = plan.ask[0];
+        connector.failed(peer, attempt, Reason::RpcFailed, now, 0);
+        let next = connector.round(now, &members);
+        assert_eq!(next.ask.len(), 1);
+        assert_eq!(next.ask[0].0, 9);
+    }
+
+    #[test]
+    fn an_established_connection_that_ended_is_not_dialled_again_at_once() {
+        let now = Instant::now();
+        let mut connector = Connector::new(true);
+        let members = [member(1)];
+        let plan = connector.round(now, &members);
+        let (peer, attempt) = plan.ask[0];
+        connector.dialing(peer, attempt);
+        connector.succeeded(peer, attempt, now);
+        assert_eq!(connector.status(1).unwrap().failures, 0);
+        assert!(connector
+            .round(now + Duration::from_secs(1), &members)
+            .ask
+            .is_empty());
+        assert_eq!(
+            connector
+                .round(now + REDIAL_AFTER_SUCCESS, &members)
+                .ask
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn hole_punching_is_limited_per_peer_and_in_total() {
+        let start = Instant::now();
+        let mut limiter = PunchLimiter::default();
+        // Two a second for one peer.
+        assert!(limiter.allow(7, start));
+        assert!(limiter.allow(7, start));
+        assert!(!limiter.allow(7, start + Duration::from_millis(500)));
+        assert!(limiter.allow(7, start + Duration::from_millis(1000)));
+        // Another peer has its own allowance.
+        assert!(limiter.allow(8, start + Duration::from_millis(500)));
+        // The total per minute: four grants so far, so 56 more.
+        let mut now = start + Duration::from_secs(2);
+        let mut granted = 0;
+        for peer in 100..200 {
+            if limiter.allow(peer, now) {
+                granted += 1;
+            }
+            now += Duration::from_millis(1);
+        }
+        // The four above plus those granted here reach the limit.
+        assert_eq!(granted, PUNCH_PER_MINUTE - 4);
+        assert!(!limiter.allow(300, now));
+        // The minute is over.
+        assert!(limiter.allow(300, start + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn hole_punch_targets_must_be_real_unicast_addresses() {
+        for refused in [
+            "0.0.0.0:5",
+            "127.0.0.1:5",
+            "224.0.0.1:5",
+            "255.255.255.255:5",
+            "[::]:5",
+            "[::1]:5",
+            "[ff02::1]:5",
+            "[::ffff:127.0.0.1]:5",
+            "198.51.100.7:0",
+        ] {
+            assert!(!punch_target_ok(refused.parse().unwrap()), "{refused}");
+        }
+        for accepted in ["198.51.100.7:5", "192.168.1.5:40000", "[2001:db8::1]:5"] {
+            assert!(punch_target_ok(accepted.parse().unwrap()), "{accepted}");
+        }
+    }
+}
