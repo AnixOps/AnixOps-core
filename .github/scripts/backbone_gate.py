@@ -13,7 +13,8 @@ modified (never added, removed or renamed) Cargo.toml or Cargo.lock (any directo
 the core pin lines (rev/version; see check_patch), so the workflow, scenarios and test code are
 byte-identical to main and the dependency graph cannot be forged on a branch. A file whose patch
 is absent (GitHub omits large diffs) fails closed. The repository is private and its name is not kept in this public repo: it
-comes from the BACKBONE_REPO variable, and the gate needs BACKBONE_TOKEN (a fine-grained
+comes from the BACKBONE_REPO repository secret (a secret, not a variable, so Actions logs mask it;
+this repo is public and its logs are public), and the gate needs BACKBONE_TOKEN (a fine-grained
 PAT with read-only "Actions" and read-only "Contents" on that repository). Without either the gate fails closed.
 """
 import io
@@ -33,7 +34,7 @@ MAIN = "main"
 PIN_FILES = ("Cargo.toml", "Cargo.lock")
 COMPARE_FILE_LIMIT = 300  # the compare API lists at most 300 files
 SETUP = (
-    "Set the repository variable BACKBONE_REPO (owner/name of the closed-source repository) and "
+    "Set the repository secret BACKBONE_REPO (owner/name of the closed-source repository) and "
     "the repository secret BACKBONE_READ_TOKEN (a fine-grained PAT limited to that repository "
     "with both read-only Actions and read-only Contents permissions) in this repository's Actions settings."
 )
@@ -41,6 +42,13 @@ SETUP = (
 
 class GateError(Exception):
     pass
+
+
+def redact(text, repo):
+    """Remove the closed-repository name (any case) from text bound for the public logs."""
+    if not repo:
+        return text
+    return re.sub(re.escape(repo), "<closed-repo>", text, flags=re.IGNORECASE)
 
 
 HEX40 = r"[0-9a-f]{40}"
@@ -140,8 +148,11 @@ def gh_api(path, params=None, binary=False):
     proc = subprocess.run(cmd, env=env, capture_output=True)
     if proc.returncode != 0:
         detail = proc.stderr.decode(errors="replace").strip()
+        repo = os.environ.get("BACKBONE_REPO", "").strip()
+        shown = redact(path, repo)
+        detail = redact(detail, repo)
         raise GateError(
-            f"cannot read the closed-source repository ({path}): {detail}. The token may lack read "
+            f"cannot read the closed-source repository ({shown}): {detail}. The token may lack read "
             f"access to its Actions and Contents data. {SETUP}"
         )
     return proc.stdout if binary else json.loads(proc.stdout)
@@ -235,9 +246,10 @@ def main(argv):
     try:
         run = verify(argv[2])
     except GateError as exc:
-        print(f"::error::Backbone acceptance missing: {exc}", file=sys.stderr)
+        message = redact(str(exc), os.environ.get("BACKBONE_REPO", "").strip())
+        print(f"::error::Backbone acceptance missing: {message}", file=sys.stderr)
         return 1
-    print(f"Backbone acceptance for {argv[2]}: {run['html_url']} (P01-P03, repeat=10)")
+    print(f"Backbone acceptance for {argv[2]}: closed-repository run {run['id']} (P01-P03, repeat=10)")
     return 0
 
 

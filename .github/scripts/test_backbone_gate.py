@@ -101,6 +101,54 @@ def accepts(api, sha=SHA):
         return False
 
 
+def check_no_repo_in_output():
+    """The public Actions logs must never contain the closed-repository name."""
+    import contextlib
+    import subprocess
+
+    os.environ["BACKBONE_TOKEN"] = "x"
+    os.environ["BACKBONE_REPO"] = REPO
+    real_verify, real_run = gate.verify, subprocess.run
+
+    def capture():
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.main(["backbone_gate.py", "verify", SHA])
+        return code, out.getvalue() + err.getvalue()
+
+    try:
+        # success line: run id only, no URL and no repo name
+        gate.verify = lambda sha: run(html_url=f"https://github.com/{REPO}/actions/runs/7")
+        code, text = capture()
+        assert code == 0 and "closed-repository run 7" in text, text
+        assert REPO not in text and "github.com" not in text, "success line leaks the repo"
+
+        # failure line: GateError text that carries the repo (any case) is redacted
+        def failing(sha):
+            raise gate.GateError(f"cannot read {REPO.upper()} at repos/{REPO}/actions/runs/7")
+        gate.verify = failing
+        code, text = capture()
+        assert code == 1 and REPO.lower() not in text.lower(), "error line leaks the repo"
+
+        # gh api failure: path and stderr both carry the repo
+        class Proc:
+            returncode = 1
+            stdout = b""
+            stderr = f"HTTP 404: Not Found (https://api.github.com/repos/{REPO}/actions/runs)".encode()
+        subprocess.run = lambda *a, **k: Proc()
+        gate.verify = real_verify
+        try:
+            gate.gh_api(f"repos/{REPO}/actions/runs")
+        except gate.GateError as exc:
+            assert REPO not in str(exc), "gh api error leaks the repo"
+        else:
+            raise AssertionError("gh api failure must raise")
+        code, text = capture()
+        assert code == 1 and REPO not in text, "end-to-end failure output leaks the repo"
+    finally:
+        gate.verify, subprocess.run = real_verify, real_run
+
+
 def main():
     os.environ["BACKBONE_TOKEN"] = "x"
     os.environ["BACKBONE_REPO"] = REPO
@@ -186,6 +234,7 @@ def main():
         assert "BACKBONE_REPO" in str(exc)
     else:
         raise AssertionError("missing repo variable must fail closed")
+    check_no_repo_in_output()
     print("backbone_gate self-test passed")
 
 
