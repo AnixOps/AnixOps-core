@@ -376,10 +376,20 @@ fn status_line(snapshot: &Snapshot, interface: &str) -> String {
                         "state": direct.state,
                         "reason": direct.reason,
                         "failures": direct.failures,
+                        "method": direct.method,
                     })),
                 })
             })
             .collect::<Vec<_>>(),
+        // This node's NAT as measured (spec §20.1; mesh-status.md,
+        // `self.nat`).
+        "nat": snapshot.nat.map(|nat| serde_json::json!({
+            "type": nat.class,
+            "code": nat.code,
+            "mapped_v4": nat.mapped_v4.map(|address| address.to_string()),
+            "mapped_v6": nat.mapped_v6.map(|address| address.to_string()),
+            "checked_at": nat.checked_at,
+        })),
         "local_networks_read": snapshot.local_networks_read,
         "foreign_overlaps": snapshot
             .foreign_overlaps
@@ -1933,6 +1943,7 @@ mod tests {
                         state: "connected",
                         reason: None,
                         failures: 0,
+                        method: Some("punch"),
                     }),
                     ..Default::default()
                 },
@@ -1944,6 +1955,7 @@ mod tests {
                         state: "backoff",
                         reason: Some("all_candidates_failed"),
                         failures: 1,
+                        method: None,
                     }),
                     ..Default::default()
                 },
@@ -1957,11 +1969,12 @@ mod tests {
             serde_json::json!([
                 {"peer_id": 3, "connection": "direct", "hops": 0, "via": [],
                  "transport": "tcp",
-                 "direct": {"state": "connected", "reason": null, "failures": 0}},
+                 "direct": {"state": "connected", "reason": null, "failures": 0,
+                            "method": "punch"}},
                 {"peer_id": 12, "connection": "relay", "hops": 1, "via": [3],
                  "transport": null,
                  "direct": {"state": "backoff", "reason": "all_candidates_failed",
-                            "failures": 1}},
+                            "failures": 1, "method": null}},
             ])
         );
         let carried = Snapshot {

@@ -47,6 +47,8 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_NETWORK_NAME_BYTES: usize = 255;
 /// Most bootstrap peers one node may list.
 pub const MAX_PEERS: usize = 64;
+/// Most STUN servers one node may list.
+pub const MAX_STUN: usize = 8;
 /// Most entries in each subnet list.
 pub const MAX_SUBNETS: usize = 256;
 /// Most custom paths.
@@ -333,6 +335,11 @@ pub struct NodeConfig {
     /// Listening sockets; full nodes only.
     #[serde(default)]
     pub listen: Vec<ListenConfig>,
+    /// STUN servers (`host:port`, `[v6]:port`) this node asks for its NAT
+    /// mapping besides its connected neighbours' UDP listening ports (spec
+    /// §20.1). None are built in; absent or empty: only the neighbours.
+    #[serde(default)]
+    pub stun: Vec<String>,
     /// The name other nodes and the intranet DNS show (requirement R28): one
     /// DNS label. Absent: the system host name, read when the node starts.
     #[serde(default)]
@@ -623,6 +630,8 @@ pub struct MeshSettings {
     /// §17.2.4); never without `relay`.
     pub waypoint_relay: bool,
     pub listen: Vec<ListenConfig>,
+    /// The `node.stun` servers, `host:port` each.
+    pub stun: Vec<String>,
     pub peers: Vec<PeerEndpoint>,
     /// Masked networks; empty means no extra limit.
     pub accept_subnets: Vec<IpNet>,
@@ -686,6 +695,7 @@ impl PartialEq for MeshSettings {
             relay,
             waypoint_relay,
             listen,
+            stun,
             peers,
             accept_subnets,
             advertise_subnets,
@@ -717,6 +727,7 @@ impl PartialEq for MeshSettings {
             && *relay == other.relay
             && *waypoint_relay == other.waypoint_relay
             && *listen == other.listen
+            && *stun == other.stun
             && *peers == other.peers
             && *accept_subnets == other.accept_subnets
             && *advertise_subnets == other.advertise_subnets
@@ -968,6 +979,20 @@ impl MeshConfig {
             }
         }
 
+        if node.stun.len() > MAX_STUN {
+            return Err("mesh node stun lists too many servers");
+        }
+        let mut stun: Vec<String> = Vec::with_capacity(node.stun.len());
+        for server in &node.stun {
+            let server = server.trim();
+            if !is_stun_server(server) {
+                return Err("mesh node stun server is not host:port");
+            }
+            if !stun.iter().any(|known| known == server) {
+                stun.push(server.to_owned());
+            }
+        }
+
         // A full node that listens may wait for others to connect (a hub);
         // every other node needs somewhere to connect to.
         if self.peers.is_empty() && (role == Role::Access || node.listen.is_empty()) {
@@ -1084,6 +1109,7 @@ impl MeshConfig {
             relay,
             waypoint_relay,
             listen: node.listen,
+            stun,
             peers,
             accept_subnets,
             advertise_subnets,
@@ -1121,6 +1147,29 @@ impl MeshConfig {
         settings.paths = validate_paths(self.routing.paths, &settings)?;
         Ok(settings)
     }
+}
+
+/// `host:port` or `[v6]:port` with a port from 1 and a host that is an IP
+/// address or a plausible name (letters, digits, `-`, `.`; at most 253
+/// bytes).
+fn is_stun_server(text: &str) -> bool {
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return false;
+    };
+    if !port.parse::<u16>().is_ok_and(|port| port != 0) {
+        return false;
+    }
+    if let Some(inner) = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
 }
 
 /// Validates a `routing.paths` list against `settings` (spec §17.2.2):
