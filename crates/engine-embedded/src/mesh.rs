@@ -723,11 +723,7 @@ fn local_networks(own: &[IpAddr]) -> Option<Vec<IpNet>> {
 /// The address of a Windows socket address, `None` for a family other than
 /// IPv4 and IPv6.
 #[cfg(windows)]
-<<<<<<< HEAD
 pub(crate) fn sockaddr_ip(
-=======
-fn sockaddr_ip(
->>>>>>> origin/main
     sockaddr: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET,
 ) -> Option<IpAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -751,11 +747,7 @@ fn sockaddr_ip(
 /// preferred nor deprecated (`NL_DAD_STATE` 4 and 3: the others are
 /// tentative, invalid or duplicate, as on an adapter without a link).
 #[cfg(windows)]
-<<<<<<< HEAD
 pub(crate) fn windows_entry(
-=======
-fn windows_entry(
->>>>>>> origin/main
     interface_index: u32,
     address: IpAddr,
     prefix: u8,
