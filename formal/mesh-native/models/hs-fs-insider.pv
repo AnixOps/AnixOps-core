@@ -1,5 +1,5 @@
 (* hs-fs-insider：前向保密（F3，规格 §16 F3；§3.9 第 1 点）。握手在相位 0 完成；进入相位 1 后，把双方的静态 X25519 私钥
-   与网络 CA 签名私钥全部交给攻击者（长期密钥日后泄露）。单向拓扑（A 发起、B 响应）；场景里还有一个合法的内部成员 C（静态私钥一开始就泄露，A 会主动连 C、B 作为响应方接受 C 的握手，不对 C 发送秘密）。握手里的临时 X25519 密钥与临时 ML-KEM 私钥不泄露
+   与网络 CA 签名私钥全部交给攻击者（长期密钥日后泄露）。双向拓扑（A、B 各自既是发起方也是响应方）；场景里还有一个合法的内部成员 C（静态私钥一开始就泄露，A、B 也会主动连 C、也接受 C 的握手，不对 C 发送秘密）。握手里的临时 X25519 密钥与临时 ML-KEM 私钥不泄露
    （规格要求握手后销毁）。已完成会话的传输密钥仍须保密。 *)
 
 (* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
@@ -19,6 +19,10 @@ query attacker(sec_r).
 (* EXPECT: false *)
 query n: bitstring, s: bitstring, sr: bitstring, k1: bitstring, k2: bitstring;
   event(RConfirmed(nodeA, nodeB, n, s, sr, k1, k2)) ==> false.
+
+(* EXPECT: false *)
+query n: bitstring, s: bitstring, sr: bitstring, k1: bitstring, k2: bitstring;
+  event(RConfirmed(nodeB, nodeA, n, s, sr, k1, k2)) ==> false.
 
 process
   new sA: scalar;
@@ -40,7 +44,10 @@ process
   out(c, (vkof(kca), certA, certB, recA, recB));
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeA, true, true, true, true, false)
   | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeC, false, true, true, true, false)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeC, false, true, true, true, false)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
   | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
   | (phase 1; out(c, sA); out(c, sB))
   | (phase 1; CASignOracle(kca))
