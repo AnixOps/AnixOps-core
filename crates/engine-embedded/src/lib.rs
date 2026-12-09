@@ -57,6 +57,7 @@ pub mod dns_policy;
 #[cfg(feature = "dns-quic")]
 pub mod dns_quic;
 pub mod dns_resolver;
+pub(crate) mod echo;
 pub mod fake_ip;
 pub(crate) mod fd_budget;
 #[cfg(feature = "local-proxy")]
@@ -66,7 +67,6 @@ pub mod first_payload;
 pub mod host_resolver;
 #[cfg(any(feature = "local-proxy", feature = "dns-tls"))]
 pub mod http1;
-pub(crate) mod echo;
 pub(crate) mod icmp;
 pub mod interface;
 pub mod lan_guard;
