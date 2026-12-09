@@ -55,6 +55,18 @@ on:
         description: Time limit per query in minutes (empty = 10)
         type: string
         default: ""
+      mem_mib:
+        description: Memory limit per ProVerif process in MiB (empty = 4096)
+        type: string
+        default: ""
+      jobs:
+        description: Number of parallel ProVerif processes (empty = automatic)
+        type: string
+        default: ""
+      queries:
+        description: Query numbers to run inside each selected model, space separated (empty = all)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -113,12 +125,16 @@ jobs:
           FORMAL_VERBOSE: ${{ inputs.verbose && '1' || '0' }}
           FORMAL_MODELS: ${{ inputs.models }}
           TIMEOUT_MIN: ${{ inputs.timeout_min }}
+          MEM_MIB: ${{ inputs.mem_mib }}
+          FORMAL_JOBS: ${{ inputs.jobs }}
+          FORMAL_QUERIES: ${{ inputs.queries }}
           # Total budget for all queries, in seconds (110 min), see the header comment.
           FORMAL_DEADLINE: "6600"
         run: |
           set -euo pipefail
           # 10# forces base 10: a leading zero (e.g. "08") must not be read as octal.
           case "${TIMEOUT_MIN:-}" in ""|*[!0-9]*) ;; *) export FORMAL_TIMEOUT=$(( 10#$TIMEOUT_MIN * 60 )) ;; esac
+          case "${MEM_MIB:-}" in ""|*[!0-9]*) ;; *) export FORMAL_MEM_KB=$(( 10#$MEM_MIB * 1024 )) ;; esac
           bash formal/mesh-native/run.sh
 
       - name: Upload ProVerif logs

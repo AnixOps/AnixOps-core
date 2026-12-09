@@ -14,6 +14,7 @@
 #   FORMAL_MEM_KB    单个 ProVerif 进程的虚拟内存上限（KiB，ulimit -v），默认 4194304（4 GiB）
 #   FORMAL_JOBS      并行进程数；默认取 CPU 数与「物理内存的 3/4 ÷ 单进程上限」中较小者，至少 1
 #   FORMAL_MODELS    空格分隔的模型名；命令行参数优先
+#   FORMAL_QUERIES   空格分隔的 query 序号（每个模型内从 1 起）；只运行这些，其余不运行也不比对（调试用，默认全部）
 #
 # 拼装方式：每个模型 = lib/prims.pvl + lib/handshake.pvl + models/<名字>.pv。
 # 模型里每条 query 的**紧邻上一行**（中间只许有空行）写 (* EXPECT: true *)、(* EXPECT: false *) 或 (* EXPECT: cannot *)：
@@ -100,6 +101,7 @@ for name in "${names[@]}"; do
     continue
   fi
   for (( q = 1; q <= nq; q++ )); do
+    if [ -n "${FORMAL_QUERIES:-}" ]; then case " $FORMAL_QUERIES " in *" $q "*) ;; *) continue ;; esac; fi
     # 保留除 query 以外的全部内容，以及第 q 条 query（query 声明从行首的 "query " 起，到第一个以 "." 结尾的行止）。
     awk -v keep="$q" '
       /^query / { n++; inq = 1 }
@@ -162,6 +164,7 @@ for name in "${names[@]}"; do
   secs_all=0
   lines=()
   for (( i = 0; i < ${#expect[@]}; i++ )); do
+    if [ -n "${FORMAL_QUERIES:-}" ]; then case " $FORMAL_QUERIES " in *" $(( i + 1 )) "*) ;; *) continue ;; esac; fi
     base="$dir/q$(( i + 1 ))"
     rc=1; secs=0
     [ -f "$base.rc" ] && read -r rc secs < "$base.rc"
