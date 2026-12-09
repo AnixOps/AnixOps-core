@@ -1482,7 +1482,9 @@ fn read_system_hostname() -> Option<String> {
     if ok == 0 {
         return None;
     }
-    Some(String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]))
+    Some(String::from_utf16_lossy(
+        &buf[..(len as usize).min(buf.len())],
+    ))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1833,15 +1835,24 @@ mod tests {
     #[test]
     fn normalizes_system_hostname() {
         assert_eq!(normalize_hostname("Build-01").as_deref(), Some("Build-01"));
-        assert_eq!(normalize_hostname("host.example.com").as_deref(), Some("host"));
+        assert_eq!(
+            normalize_hostname("host.example.com").as_deref(),
+            Some("host")
+        );
         assert_eq!(normalize_hostname(" My_PC \n").as_deref(), Some("My-PC"));
         assert_eq!(normalize_hostname("-a-").as_deref(), Some("a"));
-        assert_eq!(normalize_hostname("\u{5f20}\u{4e09}-pc").as_deref(), Some("pc"));
+        assert_eq!(
+            normalize_hostname("\u{5f20}\u{4e09}-pc").as_deref(),
+            Some("pc")
+        );
         assert_eq!(normalize_hostname("localhost"), None);
         assert_eq!(normalize_hostname(""), None);
         assert_eq!(normalize_hostname("___"), None);
         let long = "a".repeat(100);
-        assert_eq!(normalize_hostname(&long).map(|n| n.len()), Some(MAX_HOSTNAME_BYTES));
+        assert_eq!(
+            normalize_hostname(&long).map(|n| n.len()),
+            Some(MAX_HOSTNAME_BYTES)
+        );
         let cut = format!("{}-b", "a".repeat(62));
         assert_eq!(normalize_hostname(&cut), Some("a".repeat(62)));
     }
