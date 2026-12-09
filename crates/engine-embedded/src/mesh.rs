@@ -1236,22 +1236,17 @@ mod tests {
 
         // SAFETY: an all-zero `SOCKADDR_INET` is valid for every member.
         let mut v4: SOCKADDR_INET = unsafe { std::mem::zeroed() };
-        // SAFETY: writes plain integers into the union.
-        unsafe {
-            v4.Ipv4.sin_family = AF_INET;
-            v4.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 168, 1, 20]);
-        }
+        // Writing a union field is safe; only reading one needs `unsafe`.
+        v4.Ipv4.sin_family = AF_INET;
+        v4.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 168, 1, 20]);
         assert_eq!(
             super::sockaddr_ip(&v4),
             Some("192.168.1.20".parse::<IpAddr>().unwrap())
         );
         // SAFETY: as above.
         let mut v6: SOCKADDR_INET = unsafe { std::mem::zeroed() };
-        // SAFETY: as above.
-        unsafe {
-            v6.Ipv6.sin6_family = AF_INET6;
-            v6.Ipv6.sin6_addr.u.Byte = [0xfd, 0, 0x4e, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        }
+        v6.Ipv6.sin6_family = AF_INET6;
+        v6.Ipv6.sin6_addr.u.Byte = [0xfd, 0, 0x4e, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         assert_eq!(
             super::sockaddr_ip(&v6),
             Some("fd00:4e43::1".parse::<IpAddr>().unwrap())
