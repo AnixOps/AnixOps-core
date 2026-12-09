@@ -47,7 +47,7 @@
 //! adapter go through a [`WindowsTunWriter`], from any thread.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -522,6 +522,67 @@ pub fn unicast_if_option_value(index: u32, ipv6: bool) -> u32 {
     }
 }
 
+/// An unicast address with its on-link prefix length.
+pub type ExtraAddress = (IpAddr, u8);
+
+/// Checks the addresses [`WindowsTun::set_extra_addresses`] puts on the
+/// adapter: unicast addresses with a prefix that fits their family, none of
+/// them unspecified, loopback, multicast or IPv4 link-local, and no
+/// address twice.
+pub fn validate_extra_addresses(addresses: &[ExtraAddress]) -> io::Result<()> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+    for (index, &(address, prefix)) in addresses.iter().enumerate() {
+        let (max, unicast) = match address {
+            IpAddr::V4(v4) => (
+                32,
+                !(v4.is_unspecified()
+                    || v4.is_loopback()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || is_ipv4_link_local(v4)),
+            ),
+            IpAddr::V6(v6) => (
+                128,
+                !(v6.is_unspecified() || v6.is_loopback() || v6.is_multicast()),
+            ),
+        };
+        if !unicast {
+            return Err(invalid(format!("{address} is not a unicast address")));
+        }
+        if prefix == 0 || prefix > max {
+            return Err(invalid(format!(
+                "the prefix length {prefix} of {address} is not valid"
+            )));
+        }
+        if addresses[..index]
+            .iter()
+            .any(|(other, _)| *other == address)
+        {
+            return Err(invalid(format!("{address} is listed twice")));
+        }
+    }
+    Ok(())
+}
+
+/// What turns the extra addresses `current` into `next`: the ones to delete
+/// (gone, or kept with another prefix length) and the ones to add.
+pub fn plan_extra_addresses(
+    current: &[ExtraAddress],
+    next: &[ExtraAddress],
+) -> (Vec<ExtraAddress>, Vec<ExtraAddress>) {
+    let remove = current
+        .iter()
+        .filter(|entry| !next.contains(entry))
+        .copied()
+        .collect();
+    let add = next
+        .iter()
+        .filter(|entry| !current.contains(entry))
+        .copied()
+        .collect();
+    (remove, add)
+}
+
 /// Where `wintun.dll` is expected: next to the running executable.
 pub fn default_wintun_dll_path() -> io::Result<std::path::PathBuf> {
     let exe = std::env::current_exe()?;
@@ -577,6 +638,14 @@ mod unsupported {
 
         pub fn set_routes(&mut self, _routes: &[CaptureRoute]) -> io::Result<()> {
             Err(unsupported())
+        }
+
+        pub fn set_extra_addresses(&mut self, _addresses: &[ExtraAddress]) -> io::Result<()> {
+            Err(unsupported())
+        }
+
+        pub fn extra_addresses(&self) -> &[ExtraAddress] {
+            &[]
         }
 
         pub fn routes(&self) -> &[CaptureRoute] {
@@ -862,6 +931,9 @@ mod native {
         ipv6: bool,
         /// The routes the adapter carries now ([`Self::set_routes`]).
         routes: Vec<CaptureRoute>,
+        /// The addresses beyond the adapter's own that it carries now
+        /// ([`Self::set_extra_addresses`]).
+        extra_addresses: Vec<ExtraAddress>,
         interface_index: u32,
         physical: Arc<PhysicalInterfaceTracker>,
         watch: Option<RouteWatch>,
@@ -975,6 +1047,7 @@ mod native {
                 luid,
                 ipv6: settings.ipv6.is_some(),
                 routes,
+                extra_addresses: Vec::new(),
                 interface_index,
                 physical,
                 watch: Some(watch),
@@ -1018,6 +1091,40 @@ mod native {
         /// The routes the adapter carries now.
         pub fn routes(&self) -> &[CaptureRoute] {
             &self.routes
+        }
+
+        /// Makes `addresses` the only addresses the adapter carries besides
+        /// its own ones: the ones that went away are deleted and the new ones
+        /// added, so a kept address is not interrupted, and the same list
+        /// again changes nothing. The mesh node's virtual address goes here:
+        /// Windows answers a ping to it itself, and the connected route of
+        /// its prefix comes from the system (an existing route is not an
+        /// error in [`Self::set_routes`]). The adapter's own address and
+        /// DNS stay as they are. IPv6 addresses are refused when the adapter
+        /// has no IPv6.
+        pub fn set_extra_addresses(&mut self, addresses: &[ExtraAddress]) -> io::Result<()> {
+            validate_extra_addresses(addresses)?;
+            if !self.ipv6 && addresses.iter().any(|(address, _)| address.is_ipv6()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the TUN adapter has no IPv6 for an IPv6 address",
+                ));
+            }
+            let (remove, add) = plan_extra_addresses(&self.extra_addresses, addresses);
+            for entry in remove {
+                delete_address(&self.luid, entry.0)?;
+                self.extra_addresses.retain(|kept| *kept != entry);
+            }
+            for entry in add {
+                add_address(&self.luid, sockaddr_inet(entry.0), entry.1)?;
+                self.extra_addresses.push(entry);
+            }
+            Ok(())
+        }
+
+        /// The extra addresses the adapter carries now.
+        pub fn extra_addresses(&self) -> &[ExtraAddress] {
+            &self.extra_addresses
         }
 
         /// The interfaces the engine's own sockets must use now. It changes
@@ -1463,6 +1570,26 @@ mod native {
             return Ok(());
         }
         win32(result, "the TUN adapter address could not be set")
+    }
+
+    fn sockaddr_inet(address: IpAddr) -> SOCKADDR_INET {
+        match address {
+            IpAddr::V4(v4) => ipv4_sockaddr(v4),
+            IpAddr::V6(v6) => ipv6_sockaddr(v6),
+        }
+    }
+
+    /// Deletes an address of the adapter; one that is already gone is fine.
+    fn delete_address(luid: &NET_LUID_LH, address: IpAddr) -> io::Result<()> {
+        let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { zeroed() };
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+        row.InterfaceLuid = *luid;
+        row.Address = sockaddr_inet(address);
+        let result = unsafe { DeleteUnicastIpAddressEntry(&row) };
+        if result == ERROR_NOT_FOUND {
+            return Ok(());
+        }
+        win32(result, "the TUN adapter address could not be removed")
     }
 
     /// Sets the adapter's IPv4 address statically with netsh from System32, which
@@ -2116,5 +2243,52 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         stop.store(true, Ordering::Release);
         storm.join().unwrap();
+    }
+
+    #[test]
+    fn extra_addresses_are_validated() {
+        let ok: Vec<ExtraAddress> = vec![
+            ("10.100.0.2".parse().unwrap(), 24),
+            ("fd00::2".parse().unwrap(), 64),
+        ];
+        assert!(validate_extra_addresses(&ok).is_ok());
+        assert!(validate_extra_addresses(&[]).is_ok());
+        for bad in [
+            ("0.0.0.0", 24),
+            ("127.0.0.1", 8),
+            ("224.0.0.1", 24),
+            ("169.254.1.1", 16),
+            ("::1", 128),
+            ("ff02::1", 64),
+            ("10.100.0.2", 0),
+            ("10.100.0.2", 33),
+            ("fd00::2", 129),
+        ] {
+            let entry: ExtraAddress = (bad.0.parse().unwrap(), bad.1);
+            assert!(validate_extra_addresses(&[entry]).is_err(), "{bad:?}");
+        }
+        let twice: Vec<ExtraAddress> = vec![
+            ("10.100.0.2".parse().unwrap(), 24),
+            ("10.100.0.2".parse().unwrap(), 32),
+        ];
+        assert!(validate_extra_addresses(&twice).is_err());
+    }
+
+    #[test]
+    fn extra_addresses_are_reconciled_without_touching_kept_ones() {
+        let a: ExtraAddress = ("10.100.0.2".parse().unwrap(), 24);
+        let b: ExtraAddress = ("10.100.1.2".parse().unwrap(), 24);
+        let a_wider: ExtraAddress = ("10.100.0.2".parse().unwrap(), 16);
+        let c: ExtraAddress = ("fd00::2".parse().unwrap(), 64);
+        assert_eq!(plan_extra_addresses(&[], &[a]), (vec![], vec![a]));
+        // The same list again changes nothing.
+        assert_eq!(plan_extra_addresses(&[a, c], &[c, a]), (vec![], vec![]));
+        assert_eq!(plan_extra_addresses(&[a, c], &[]), (vec![a, c], vec![]));
+        assert_eq!(plan_extra_addresses(&[a, c], &[a, b]), (vec![c], vec![b]));
+        // Another prefix length is a delete and an add.
+        assert_eq!(
+            plan_extra_addresses(&[a], &[a_wider]),
+            (vec![a], vec![a_wider])
+        );
     }
 }

@@ -1,0 +1,1 @@
+- 组网：桌面客户端（嵌入式引擎的 TUN）现在可以 ping 通组网成员。TUN 上发往组网路由内地址的 ICMPv4/ICMPv6 回显请求由该网络的组网协议栈代发，收到应答后向 TUN 写入回显应答，超时则丢弃；发往本节点自己虚拟地址的请求立即应答。出站特性 `TcpOutbound::ping` 与网络实例的 `Instance::ping` 为新增接口；`platform-windows` 的 `WindowsTun::set_extra_addresses` 可把额外的单播地址（如本节点的虚拟地址）配置到 TUN 网卡。
