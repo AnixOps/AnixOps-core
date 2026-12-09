@@ -8,21 +8,29 @@
 
 ## v0.5.2-rc.1 - 2026-12-09
 
-内核 0.5 的补丁线候选版，从维护分支 `release/0.5` 发布。本版是维护分支破例带入的新功能：把 `main` 上的组网直连与打洞（#618、#620）回移到 0.5 稳定线并先发 RC（用户 2026-12-09 08:39 London 决定）；补丁版通常不收新功能，此为一次性例外，除此之外不含其他变化。默认行为：
+内核 0.5 的补丁线候选版，从维护分支 `release/0.5` 发布。本版是维护分支破例带入的新功能：把 `main` 上的组网直连与打洞（#618、#620）回移到 0.5 稳定线并先发 RC（用户 2026-12-09 08:39 London 决定）。按发布策略补丁版「不收」新功能，本版是用户批准的例外，一次性，不作先例；例外的范围是 #618、#620，以及随它们一起带入、让这些行为可以在现场关闭的开关 `node.p2p`（负责人 2026-12-09 决定，打 tag 前加入，默认值不变），除此之外不含其他变化。默认行为：
 
 - 旧网完整节点主动直连：对路由表里没有直连的成员尝试直连。
 - 受管网络与接入端按需直连：只对近 60 秒有流量的成员尝试。
 - STUN 不内置第三方服务器：`node.stun` 未配置时只用已连接对端的 UDP 监听端口探测。
 - 只做锥形 NAT 打洞，不做对称 NAT 与 TCP 打洞。
 - 桌面客户端默认只直连、不转发（客户端侧行为，由 AnixOps/anixops-net 实现，本仓库不变）。
+- 以上直连、打洞与 STUN 应答默认开启（受管网络也是），可用 `node.p2p = false` 在现场关闭，见下文「升级与回退」。
+
+### 升级与回退
+
+- 从 0.5.1 升级：不需要改配置、命令行或接口；新增的 `node.stun`、`node.p2p` 都是可选项，缺省行为见上。状态 JSON 与 `anixops-mesh` 状态行新增的 `members[].direct`、`self.nat`、状态行 `members` 与 `nat` 是兼容的新增字段；路由信息的 `disable_p2p`、`udp_nat` 会变化：与 0.5.1 节点混跑时，0.5.1 节点仍声明 `disable_p2p`，新节点不会主动直连它们，它们之间仍经中转互通。
+- 回退到 0.5.1：先从配置里删掉 `node.stun` 与 `node.p2p`，再换回 0.5.1 的程序。内核 `NodeConfig` 带 `deny_unknown_fields`，0.5.1 不认识这两个字段，带着它们回退会在解析配置时被拒绝，节点起不来。没有写过这两个字段的配置可以直接回退。
+- 在现场关闭直连与 STUN：在节点配置的 `node` 里写 `"p2p": false`（布尔，缺省 `true`），重启节点或让网络按新设置重建后生效。关闭后该节点不对成员尝试直连，不发也不应答打洞请求，UDP 监听端口不应答 STUN，不测量 NAT，也不把对端当 STUN 服务器，并在路由信息里置 `disable_p2p`，别的新节点因此不会对它直连或打洞；状态里 `members[].direct` 为 `disabled`、原因 `local_disable_p2p`，对端看到的原因是 `peer_disable_p2p`。配置的对端与经中转的收发不受影响，成员之间走中转。要整网关闭，在每个节点上都写 `"p2p": false`。回退到 0.5.1 前同样要先删掉这个字段。
 
 ### Mesh
 
-- 组网：主动直连（规范 §20.2）。完整节点对路由表里没有直连的成员经 `DirectConnectorRpc.GetIpList` 取地址并逐个拨号：旧网完整节点对所有成员尝试，受管网络与接入端只对近 60 秒有流量的成员尝试；候选跳过回环、链路本地、本机地址与组网自己的地址空间，失败后 30 秒起指数退避（上限 10 分钟），同时最多尝试 8 个成员。完整节点且有监听时路由信息不再置 `disable_p2p`，原版节点也会来连；新增服务端 `GetIpList` 与带限速、只发一个包的 `SendUdpHolePunchPacket`。状态新增可选的 `members[].direct`（`state`、`reason`、`failures`），`anixops-mesh` 状态行新增 `members`。STUN 与锥形打洞留待后续。
+- 组网：主动直连（规范 §20.2）。完整节点对路由表里没有直连的成员经 `DirectConnectorRpc.GetIpList` 取地址并逐个拨号：旧网完整节点对所有成员尝试，受管网络与接入端只对近 60 秒有流量的成员尝试；候选跳过回环、链路本地、本机地址与组网自己的地址空间，失败后 30 秒起指数退避（上限 10 分钟），同时最多尝试 8 个成员。完整节点且有监听时路由信息不再置 `disable_p2p`，原版节点也会来连；新增服务端 `GetIpList` 与带限速、只发一个包的 `SendUdpHolePunchPacket`。状态新增可选的 `members[].direct`（`state`、`reason`、`failures`），`anixops-mesh` 状态行新增 `members`。STUN 与锥形打洞见下一条。
 - 组网：STUN 探测与锥形 NAT 打洞（规范 §20.1、§20.3）。UDP 监听端口应答 STUN Binding（同一来源每秒最多 5 个，畸形与含未知必需属性的请求直接丢弃）；节点用 `node.stun` 与已连接对端的 UDP 监听端口探测映射地址并判断 NAT 类型（开放、锥形、对称），定时与网络变化时重测，结果写入路由信息的 `udp_nat` 与 `GetIpList` 的公网地址；直连的 UDP 候选在 Syn 之前调用 `SendUdpHolePunchPacket`。候选都失败后，至少一方在锥形 NAT 后且双方不都是对称时经 `UdpHolePunchRpc`（方法 1、2；3–5 返回错误 2）打洞，没有监听的节点只在按需窗口内、且只接受该次打洞对端的 Syn。状态新增 `self.nat`、`members[].direct.method` 与原因 `symmetric_nat`、`punch_failed`、`nat_unknown`；配置新增 `node.stun`。对称 NAT 与 TCP 打洞不实现。打洞拨号在第一个 Syn 之前先从同一套接字向对端映射地址发 2 个 HolePunch 包，收到 Sack 前每 200 毫秒重发同一个 Syn（最长 3 秒，规范 §20.3.1 第 7 条），避免 Syn 先于对端的打洞包到达其 NAT 而被丢弃；设置环境变量 `ANIXOPS_MESH_DEBUG=punch` 时在标准错误输出打洞步骤。
 - 组网：直连状态的 `reason` 在打洞失败时细分为 `punch_no_socket`、`punch_select_failed`、`punch_cone_failed`（原先都是 `punch_failed`）；`ANIXOPS_MESH_DEBUG=punch` 额外输出直连各步的 RPC 结果、NAT 类型原始值与未应答的 STUN 请求。
 - 组网：UDP 监听端口的 STUN 应答接受带 `CHANGE-REQUEST` 的 Binding 请求（规范 §20.1.1）：change-IP、change-port 两位都为 0 时照常应答，并同时带 `XOR-MAPPED-ADDRESS` 与 `MAPPED-ADDRESS`；任一位为 1（我方没有备用地址）、值长度不是 4 或带 `RESPONSE-ADDRESS` 等其他必需属性时仍不应答。
 - 组网：修正 `members[].direct.method` 的归因。拨号任务在连接建立后立即报告成功，先于状态轮询看到邻居，成功记录把尝试阶段清掉，导致经打洞或经监听口建立的直连也报 `null`；现在成功记录时按尝试阶段记下 `punch` 或 `listener`，被动接受对端打洞的连接一律为 `punch`。
+- 组网：新增配置 `node.p2p`（布尔，缺省 `true`，行为不变），可在现场关闭直连与打洞（规范 §20.1.1 第 7 条、§20.2.1 第 7 条、§20.3.1 第 8 条）。设为 `false` 时本节点不对成员尝试直连、不发也不应答打洞请求（`DirectConnectorRpc`、`UdpHolePunchRpc` 的调用返回 RPC 错误 2）、UDP 监听端口不应答 STUN、不测量 NAT 也不把对端当 STUN 服务器，并在路由信息里置 `disable_p2p`，其他新节点因此不对它直连或打洞；配置的对端与经中转的收发不受影响。成员状态 `members[].direct` 新增原因 `local_disable_p2p`（本节点关闭），对端看到的是 `peer_disable_p2p`。0.5.1 不认识该字段，回退前先删掉（见「升级与回退」）。
 
 ## v0.5.1 - 2026-12-09
 
