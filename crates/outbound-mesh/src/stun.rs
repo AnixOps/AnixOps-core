@@ -216,9 +216,7 @@ impl Limiter {
     pub fn allow(&mut self, source: IpAddr, now: Instant) -> bool {
         let second = Duration::from_secs(1);
         let total = match self.total {
-            Some((start, count)) if now.saturating_duration_since(start) < second => {
-                (start, count)
-            }
+            Some((start, count)) if now.saturating_duration_since(start) < second => (start, count),
             _ => (now, 0),
         };
         if total.1 >= TOTAL_PER_SECOND {
@@ -344,11 +342,10 @@ pub fn classify(local_port: u16, local_ips: &[IpAddr], samples: &[Sample]) -> i3
         return nat_type::UNKNOWN;
     }
     let first = used[0].mapped;
-    if used
-        .iter()
-        .all(|sample| sample.mapped.ip().to_canonical() == first.ip().to_canonical()
-            && sample.mapped.port() == first.port())
-    {
+    if used.iter().all(|sample| {
+        sample.mapped.ip().to_canonical() == first.ip().to_canonical()
+            && sample.mapped.port() == first.port()
+    }) {
         nat_type::PORT_RESTRICTED_CONE
     } else {
         nat_type::SYMMETRIC
@@ -424,7 +421,10 @@ mod tests {
         assert_eq!(&response[8..20], &TX);
         // RFC 5769's IPv4 vector: 192.0.2.1:32853 is 0xa147 and e112a643.
         assert_eq!(&response[20..24], &[0x00, 0x20, 0x00, 0x08]);
-        assert_eq!(&response[24..32], &[0x00, 0x01, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43]);
+        assert_eq!(
+            &response[24..32],
+            &[0x00, 0x01, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43]
+        );
         assert_eq!(parse_response(&response), Some((TX, sa("192.0.2.1:32853"))));
     }
 
@@ -447,7 +447,10 @@ mod tests {
     fn an_ipv4_mapped_source_is_answered_as_ipv4() {
         let response = binding_response(&TX, sa("[::ffff:203.0.113.7]:4000"));
         assert_eq!(response.len(), 32);
-        assert_eq!(parse_response(&response), Some((TX, sa("203.0.113.7:4000"))));
+        assert_eq!(
+            parse_response(&response),
+            Some((TX, sa("203.0.113.7:4000")))
+        );
     }
 
     #[test]
@@ -471,15 +474,23 @@ mod tests {
         let mut response = vec![0x01, 0x01, 0x00, 0x0c];
         response.extend_from_slice(&COOKIE);
         response.extend_from_slice(&TX);
-        response.extend_from_slice(&[0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x0f, 0xa0, 203, 0, 113, 9]);
-        assert_eq!(parse_response(&response), Some((TX, sa("203.0.113.9:4000"))));
+        response.extend_from_slice(&[
+            0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x0f, 0xa0, 203, 0, 113, 9,
+        ]);
+        assert_eq!(
+            parse_response(&response),
+            Some((TX, sa("203.0.113.9:4000")))
+        );
     }
 
     #[test]
     fn requests_that_are_not_plain_bindings_are_dropped() {
         let request = binding_request(&TX);
         // A response is not a request, nor a request a response.
-        assert_eq!(parse_request(&binding_response(&TX, sa("192.0.2.1:1"))), None);
+        assert_eq!(
+            parse_request(&binding_response(&TX, sa("192.0.2.1:1"))),
+            None
+        );
         assert_eq!(parse_response(&request), None);
         // Wrong cookie, short, long, a length that does not match.
         let mut bad = request.clone();
@@ -532,9 +543,7 @@ mod tests {
         let mut limiter = Limiter::default();
         let start = Instant::now();
         let source: IpAddr = "192.0.2.5".parse().unwrap();
-        let answered = (0..50)
-            .filter(|_| limiter.allow(source, start))
-            .count();
+        let answered = (0..50).filter(|_| limiter.allow(source, start)).count();
         assert_eq!(answered, PER_SOURCE_PER_SECOND as usize);
         // Another source is not held back by the first.
         assert!(limiter.allow("192.0.2.6".parse().unwrap(), start));
@@ -639,7 +648,10 @@ mod tests {
             sample("198.18.1.4:11010", "203.0.113.5:40000"),
             sample("[2001:db8::1]:11010", "[2001:db8:5::7]:1"),
         ];
-        assert_eq!(classify(40000, &ips, &mixed), nat_type::PORT_RESTRICTED_CONE);
+        assert_eq!(
+            classify(40000, &ips, &mixed),
+            nat_type::PORT_RESTRICTED_CONE
+        );
     }
 
     #[test]

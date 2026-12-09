@@ -170,7 +170,8 @@ impl Nat {
         self.slots
             .retain(|endpoint, _| !matches!(endpoint, Endpoint::Listener(_)));
         for port in ports {
-            self.slots.insert(Endpoint::Listener(*port), Slot::new(*port));
+            self.slots
+                .insert(Endpoint::Listener(*port), Slot::new(*port));
         }
         self.dirty = true;
     }
@@ -213,7 +214,8 @@ impl Nat {
     /// A punch socket is open on `local_port`.
     pub fn punch_opened(&mut self, id: u32, local_port: u16) {
         self.opening.remove(&id);
-        self.slots.insert(Endpoint::Punch(id), Slot::new(local_port));
+        self.slots
+            .insert(Endpoint::Punch(id), Slot::new(local_port));
         // A new socket is measured soon; the primary one also starts the
         // node's own measurement.
         if Endpoint::Punch(id) == self.primary() {
@@ -398,9 +400,7 @@ impl Nat {
         let unmeasured = self
             .slots
             .iter()
-            .find(|(endpoint, slot)| {
-                **endpoint != self.primary() && slot.any_mapped().is_none()
-            })
+            .find(|(endpoint, slot)| **endpoint != self.primary() && slot.any_mapped().is_none())
             .map(|(endpoint, _)| *endpoint);
         let primary = self.primary();
         if !self.slots.contains_key(&primary) {
@@ -500,18 +500,10 @@ impl Nat {
             mapped_v6,
             checked_at: unix,
         };
-        self.next_at = Some(
-            now + jittered(
-                if samples.is_empty() { RETRY } else { REFRESH },
-                jitter,
-            ),
-        );
+        self.next_at =
+            Some(now + jittered(if samples.is_empty() { RETRY } else { REFRESH }, jitter));
         let changed = (next.nat_type, next.mapped_v4, next.mapped_v6)
-            != (
-                self.info.nat_type,
-                self.info.mapped_v4,
-                self.info.mapped_v6,
-            );
+            != (self.info.nat_type, self.info.mapped_v4, self.info.mapped_v6);
         self.info = next;
         changed
     }
@@ -556,7 +548,7 @@ mod tests {
         }
     }
 
-    fn base_nat(now: Instant) -> Nat {
+    fn base_nat() -> Nat {
         let mut nat = Nat::new(Vec::new());
         nat.set_listeners(&[]);
         nat
@@ -565,7 +557,7 @@ mod tests {
     #[test]
     fn nothing_is_measured_without_a_server_or_without_the_machines_addresses() {
         let now = Instant::now();
-        let mut nat = base_nat(now);
+        let mut nat = base_nat();
         assert_eq!(nat.plan(&[], &[ip("192.168.1.2")], now, 0), Plan::default());
         let servers = [sa("198.18.1.1:11010")];
         assert_eq!(nat.plan(&servers, &[], now, 0), Plan::default());
@@ -574,7 +566,7 @@ mod tests {
     #[test]
     fn the_base_punch_socket_is_opened_once_a_server_exists_and_measured_after() {
         let now = Instant::now();
-        let mut nat = base_nat(now);
+        let mut nat = base_nat();
         let servers = [sa("198.18.1.1:11010")];
         let locals = [ip("192.168.1.2")];
         let plan = nat.plan(&servers, &locals, now, 0);
@@ -594,7 +586,7 @@ mod tests {
     #[test]
     fn a_cone_is_found_with_two_servers_and_the_result_is_kept() {
         let now = Instant::now();
-        let mut nat = base_nat(now);
+        let mut nat = base_nat();
         let servers = [sa("198.18.1.1:11010"), sa("198.18.1.4:11010")];
         let locals = [ip("192.168.1.2")];
         nat.plan(&servers, &locals, now, 0);
@@ -622,27 +614,43 @@ mod tests {
         // The same result again is no change.
         let later = now + Duration::from_secs(400);
         let probe = nat.plan(&servers, &locals, later, 0).probe.unwrap();
-        assert!(!nat.finished(probe.endpoint, probe.round, &samples, &locals, later, None, 0));
+        assert!(!nat.finished(
+            probe.endpoint,
+            probe.round,
+            &samples,
+            &locals,
+            later,
+            None,
+            0
+        ));
     }
 
     #[test]
     fn a_report_of_an_old_round_is_ignored() {
         let now = Instant::now();
-        let mut nat = base_nat(now);
+        let mut nat = base_nat();
         let servers = [sa("198.18.1.1:11010")];
         let locals = [ip("192.168.1.2")];
         nat.plan(&servers, &locals, now, 0);
         nat.punch_opened(BASE_PUNCH, 40000);
         let probe = nat.plan(&servers, &locals, now, 0).probe.unwrap();
         let stale = [sample("198.18.1.1:11010", "198.18.1.9:1")];
-        assert!(!nat.finished(probe.endpoint, probe.round + 5, &stale, &locals, now, None, 0));
+        assert!(!nat.finished(
+            probe.endpoint,
+            probe.round + 5,
+            &stale,
+            &locals,
+            now,
+            None,
+            0
+        ));
         assert_eq!(nat.info(), NatInfo::default());
     }
 
     #[test]
     fn a_probe_that_is_never_reported_is_given_up_and_the_type_is_unknown() {
         let now = Instant::now();
-        let mut nat = base_nat(now);
+        let mut nat = base_nat();
         let servers = [sa("198.18.1.1:11010")];
         let locals = [ip("192.168.1.2")];
         nat.plan(&servers, &locals, now, 0);
@@ -657,7 +665,7 @@ mod tests {
     #[test]
     fn a_change_of_addresses_or_a_new_server_brings_the_next_measurement_forward() {
         let now = Instant::now();
-        let mut nat = base_nat(now);
+        let mut nat = base_nat();
         let locals = [ip("192.168.1.2")];
         let one = [sa("198.18.1.1:11010")];
         nat.plan(&one, &locals, now, 0);
@@ -675,7 +683,10 @@ mod tests {
         // One server: type unknown; a second one is worth measuring again,
         // but not within the minimum gap.
         let two = [sa("198.18.1.1:11010"), sa("198.18.1.4:11010")];
-        assert!(nat.plan(&two, &locals, now + Duration::from_secs(1), 0).probe.is_none());
+        assert!(nat
+            .plan(&two, &locals, now + Duration::from_secs(1), 0)
+            .probe
+            .is_none());
         let soon = now + MIN_GAP + Duration::from_secs(1);
         assert!(nat.plan(&two, &locals, soon, 0).probe.is_some());
     }
@@ -683,7 +694,10 @@ mod tests {
     #[test]
     fn listeners_are_measured_before_anything_else_and_are_the_primary_socket() {
         let now = Instant::now();
-        let mut nat = Nat::new(vec!["198.18.1.9:3478".into(), "stun.example.net:3478".into()]);
+        let mut nat = Nat::new(vec![
+            "198.18.1.9:3478".into(),
+            "stun.example.net:3478".into(),
+        ]);
         nat.set_listeners(&[11010]);
         assert_eq!(nat.primary(), Endpoint::Listener(11010));
         let plan = nat.plan(&[sa("198.18.1.1:11010")], &[ip("192.168.1.2")], now, 0);
@@ -700,7 +714,7 @@ mod tests {
     #[test]
     fn at_most_six_servers_are_asked() {
         let now = Instant::now();
-        let mut nat = base_nat(now);
+        let mut nat = base_nat();
         let servers: Vec<SocketAddr> = (1..=10)
             .map(|n| sa(&format!("198.18.1.{n}:11010")))
             .collect();
@@ -714,7 +728,7 @@ mod tests {
     }
 
     fn punchable_nat(now: Instant) -> Nat {
-        let mut nat = base_nat(now);
+        let mut nat = base_nat();
         let locals = [ip("192.168.1.2")];
         let servers = [sa("198.18.1.1:11010"), sa("198.18.1.4:11010")];
         nat.plan(&servers, &locals, now, 0);
@@ -745,13 +759,16 @@ mod tests {
         assert_eq!(nat.socket_of(sa("203.0.113.5:40000")), Some(endpoint));
         assert_eq!(nat.socket_of(sa("203.0.113.5:40001")), None);
         // The mapped IPv4 address also matches as a mapped IPv6 one.
-        assert_eq!(nat.socket_of(sa("[::ffff:203.0.113.5]:40000")), Some(endpoint));
+        assert_eq!(
+            nat.socket_of(sa("[::ffff:203.0.113.5]:40000")),
+            Some(endpoint)
+        );
     }
 
     #[test]
     fn select_without_a_mapped_address_fails() {
         let now = Instant::now();
-        let mut nat = base_nat(now);
+        let mut nat = base_nat();
         assert_eq!(nat.select(false), Err(SelectError::NoMapping));
         assert_eq!(nat.select(true), Err(SelectError::NoMapping));
     }

@@ -87,7 +87,8 @@ const STUN_WAITS: [Duration; 3] = [
 
 /// Binding requests in flight, by transaction: where the answer goes (a
 /// measurement's channel and the server's place in it).
-type StunWaiters = Arc<std::sync::Mutex<HashMap<stun::TransactionId, (mpsc::Sender<(usize, SocketAddr)>, usize)>>>;
+type StunWaiters =
+    Arc<std::sync::Mutex<HashMap<stun::TransactionId, (mpsc::Sender<(usize, SocketAddr)>, usize)>>>;
 
 /// Sockets bound before the driver starts, so a caller can learn the ports
 /// (a configured port 0) and fail early on a port in use.
@@ -343,7 +344,9 @@ enum Event {
         samples: Vec<Sample>,
     },
     /// A punch socket closed itself after standing idle.
-    PunchClosed { id: u32 },
+    PunchClosed {
+        id: u32,
+    },
 }
 
 struct Open {
@@ -1929,7 +1932,9 @@ async fn stun_probe(socket: Arc<UdpSocket>, probe: nat::Probe, shared: Shared) {
                 continue;
             }
             if let Some(to) = socket_target(&socket, *server) {
-                let _ = socket.send_to(&stun::binding_request(&ids[index]), to).await;
+                let _ = socket
+                    .send_to(&stun::binding_request(&ids[index]), to)
+                    .await;
             }
         }
         let deadline = Instant::now() + wait;
@@ -2523,7 +2528,15 @@ async fn serve_endpoint(
                     continue;
                 }
                 if !open_session(
-                    &socket, &shared, &mut sessions, &gone_tx, from, conn_id, magic, true, None,
+                    &socket,
+                    &shared,
+                    &mut sessions,
+                    &gone_tx,
+                    from,
+                    conn_id,
+                    magic,
+                    true,
+                    None,
                     None,
                 )
                 .await
@@ -3886,26 +3899,36 @@ mod tests {
         );
         // The listener saw an inbound session from the dialer's address,
         // the dialer its own outbound one.
-        match listener_events.recv().await {
-            Some(Event::Opened { inbound, remote, .. }) => {
+        // The writers stay alive: dropping one closes its session, and the
+        // Closed event would then reach the listener's channel.
+        let _listener_writer = match listener_events.recv().await {
+            Some(Event::Opened {
+                inbound,
+                remote,
+                writer,
+                ..
+            }) => {
                 assert_eq!(remote, Some(dialer_address));
                 assert_eq!(inbound, Some((dialer_address, link::Transport::Udp)));
+                writer
             }
             _ => panic!("the listener opened no session"),
-        }
-        match dialer_events.recv().await {
+        };
+        let _dialer_writer = match dialer_events.recv().await {
             Some(Event::Opened {
                 inbound,
                 remote,
                 up: opened_up,
+                writer,
                 ..
             }) => {
                 assert_eq!(inbound, None);
                 assert_eq!(remote, Some(listener_address));
                 assert!(Arc::ptr_eq(&opened_up.unwrap(), &up));
+                writer
             }
             _ => panic!("the dialler opened no session"),
-        }
+        };
         // A hole punching packet reaches nobody.
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         peer.send_to(&udp::hole_punch(3, [9; 16]), listener_address)
@@ -3976,7 +3999,10 @@ mod tests {
             names: Vec::new(),
         };
         tokio::spawn(stun_probe(prober, probe, shared));
-        match timeout(Duration::from_secs(5), events.recv()).await.unwrap() {
+        match timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+        {
             Some(Event::StunDone {
                 endpoint,
                 round,

@@ -56,7 +56,6 @@ use crate::route::messages::{
 use crate::route::sync::{Failure, Notice, RouteSync};
 use crate::route::topology::{Metric, Route};
 use crate::routes::{self, Denied, PeerId, RouteTable};
-use crate::stun::{NatClass, Sample};
 use crate::rpc::packet::{
     reassembly_timeout_ms, route_sync_timeout_ms, split, Descriptor, RpcError, RpcPacket,
     RpcRequest, RpcResponse, DEFAULT_TIMEOUT_MS,
@@ -68,6 +67,7 @@ use crate::secure::handshake::{
 use crate::secure::messages::Action as SessionAction;
 use crate::secure::noise::{KeyPair, LEN};
 use crate::secure::session::{Namespace, SessionKey, Sessions};
+use crate::stun::{NatClass, Sample};
 use crate::waypoint::{self, Capabilities, Payload};
 use crate::wire::header::{relay_in_place, LATENCY_FIRST_MAX_COUNTER};
 use crate::wire::{flags, packet_type, NodeHeader, HEADER_LEN};
@@ -2790,13 +2790,9 @@ impl Node {
         }
         match self.direct.phase(peer, attempt) {
             Some(direct::Phase::Punching) => self.punch_failed(peer, attempt, rng, now),
-            _ => self.candidates_failed(
-                peer,
-                attempt,
-                direct::Reason::AllCandidatesFailed,
-                rng,
-                now,
-            ),
+            _ => {
+                self.candidates_failed(peer, attempt, direct::Reason::AllCandidatesFailed, rng, now)
+            }
         }
     }
 
@@ -3197,7 +3193,10 @@ impl Node {
             }
         }
         let measured = self.nat.info();
-        for mapped in [measured.mapped_v4, measured.mapped_v6].into_iter().flatten() {
+        for mapped in [measured.mapped_v4, measured.mapped_v6]
+            .into_iter()
+            .flatten()
+        {
             let address = mapped.ip().to_canonical();
             if !direct::candidate_ok(address, &filter) {
                 continue;
@@ -3415,8 +3414,7 @@ impl Node {
         };
         let mut ports: Vec<u16> = Vec::new();
         for target in targets {
-            let same_family =
-                target.address.ip().to_canonical().is_ipv4() == mapped.ip().is_ipv4();
+            let same_family = target.address.ip().to_canonical().is_ipv4() == mapped.ip().is_ipv4();
             if target.transport == ListenTransport::Udp
                 && same_family
                 && !ports.contains(&target.address.port())

@@ -12,10 +12,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::config::{NetworkKind, Role, Transport};
-use crate::net::IpNet;
 use crate::nat::Endpoint;
-use crate::stun::NatClass;
+use crate::net::IpNet;
 use crate::route::messages::{decode_ipv4, decode_ipv6, encode_ipv4, encode_ipv6};
+use crate::stun::NatClass;
 use crate::wire::pb::{PbError, Reader, Writer};
 
 /// Service name (spec §11.4).
@@ -953,14 +953,12 @@ impl Connector {
 
     /// Where `attempt` is, if it is the one in progress for `peer`.
     pub fn phase(&self, peer: u32, attempt: u64) -> Option<Phase> {
-        self.entries
-            .get(&peer)
-            .and_then(|entry| match entry.stage {
-                Stage::Asking(current) if current == attempt => Some(Phase::Asking),
-                Stage::Dialing(current) if current == attempt => Some(Phase::Dialing),
-                Stage::Punching(current) if current == attempt => Some(Phase::Punching),
-                _ => None,
-            })
+        self.entries.get(&peer).and_then(|entry| match entry.stage {
+            Stage::Asking(current) if current == attempt => Some(Phase::Asking),
+            Stage::Dialing(current) if current == attempt => Some(Phase::Dialing),
+            Stage::Punching(current) if current == attempt => Some(Phase::Punching),
+            _ => None,
+        })
     }
 
     /// The candidates failed and the attempt goes on with hole punching.
