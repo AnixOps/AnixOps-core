@@ -1079,7 +1079,7 @@ impl MeshConfig {
             address,
             address_v6,
             role,
-            hostname: node.hostname,
+            hostname: node.hostname.or_else(system_hostname),
             mtu,
             relay,
             waypoint_relay,
@@ -1429,6 +1429,67 @@ fn is_dns_label(text: &str) -> bool {
         && !text.ends_with('-')
 }
 
+/// The system host name as a DNS label, read once per process so that
+/// settings built twice compare equal (a changing host name never restarts a
+/// network). `None` when it cannot be read or nothing usable remains.
+pub(crate) fn system_hostname() -> Option<String> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| read_system_hostname().and_then(|raw| normalize_hostname(&raw)))
+        .clone()
+}
+
+/// Turns a raw host name into a DNS label: drops any domain part, keeps a
+/// name that is already a label unchanged (case included), replaces other
+/// bytes with `-`, trims `-` at both ends and cuts to
+/// [`MAX_HOSTNAME_BYTES`]. `None` when nothing is left, or for `localhost`
+/// (what Android and some phones report instead of a name).
+pub(crate) fn normalize_hostname(raw: &str) -> Option<String> {
+    let first = raw.trim().split('.').next().unwrap_or("");
+    let mut name: String = first
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    name.truncate(MAX_HOSTNAME_BYTES); // ASCII only, so any cut is on a boundary
+    let name = name.trim_matches('-');
+    if name.is_empty() || name.eq_ignore_ascii_case("localhost") || !is_dns_label(name) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+#[cfg(unix)]
+fn read_system_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for `buf.len()` bytes; one is kept back so
+    // a truncated name is still NUL-terminated.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+#[cfg(windows)]
+fn read_system_hostname() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` UTF-16 units; the call writes at most that.
+    let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_system_hostname() -> Option<String> {
+    None
+}
+
 fn advertise_subnets_overlap_virtual(settings: &MeshSettings) -> bool {
     let virtual_subnets = settings.virtual_subnets();
     settings
@@ -1508,7 +1569,7 @@ mod tests {
         assert!(settings.encrypted());
         assert_eq!(settings.route_policy, RoutePolicy::Hops);
         assert_eq!(settings.role, Role::Access);
-        assert_eq!(settings.hostname, None);
+        assert_eq!(settings.hostname, system_hostname());
         assert_eq!(settings.mtu, DEFAULT_MTU);
         assert!(!settings.relay);
         assert_eq!(settings.system_routes, None);
@@ -1767,6 +1828,22 @@ mod tests {
     #[test]
     fn phones_cannot_be_full_nodes() {
         assert!(validate(with("node.role", json!("full"))).is_err());
+    }
+
+    #[test]
+    fn normalizes_system_hostname() {
+        assert_eq!(normalize_hostname("Build-01").as_deref(), Some("Build-01"));
+        assert_eq!(normalize_hostname("host.example.com").as_deref(), Some("host"));
+        assert_eq!(normalize_hostname(" My_PC \n").as_deref(), Some("My-PC"));
+        assert_eq!(normalize_hostname("-a-").as_deref(), Some("a"));
+        assert_eq!(normalize_hostname("\u{5f20}\u{4e09}-pc").as_deref(), Some("pc"));
+        assert_eq!(normalize_hostname("localhost"), None);
+        assert_eq!(normalize_hostname(""), None);
+        assert_eq!(normalize_hostname("___"), None);
+        let long = "a".repeat(100);
+        assert_eq!(normalize_hostname(&long).map(|n| n.len()), Some(MAX_HOSTNAME_BYTES));
+        let cut = format!("{}-b", "a".repeat(62));
+        assert_eq!(normalize_hostname(&cut), Some("a".repeat(62)));
     }
 
     #[test]
