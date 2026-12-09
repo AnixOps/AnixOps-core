@@ -74,11 +74,13 @@ if [ -n "${BISECT_SRC:-}" ]; then
   d="$(mktemp -d)"; cd "$d"
   curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz | tar xz
   cd proverif2.05
-  echo "=== precise/name params in src"
-  grep -n -i "precise" src/pitparser.mly src/pitsyntax.ml src/param.ml 2>/dev/null | head -40
-  echo "=== examples with new x[...]"
-  grep -rn -E "new [a-zA-Z0-9_]+ *\[[^]]*\] *:" examples 2>/dev/null | head -10
-  echo "=== grammar new"
-  grep -n -E "NEW|PRestr|restr" src/pitparser.mly | head -20
-  ls doc* docs 2>/dev/null | head
+  echo "=== PRestr in pitsyntax"
+  grep -n "PRestr\|PPRestr" src/pitsyntax.ml | head
+  echo "=== newarg in parser"
+  grep -n -B2 -A8 "^newarg" src/pitparser.mly | head -30
+  echo "=== Restr translation"
+  n=$(grep -n "| PRestr" src/pitsyntax.ml | sed -n 2p | cut -d: -f1)
+  sed -n "$((n)),$((n+40))p" src/pitsyntax.ml
+  echo "=== docs"
+  ls docs; ls; grep -rn -i "name.*parameter\|nameDepend" src/param.ml | head
 fi
