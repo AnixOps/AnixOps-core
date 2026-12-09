@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# TEMPORARY: bisect ProVerif saturation blow-up. Removed before the final commit.
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"; root="$here/.."
+PV="${PROVERIF:-proverif}"; T="${BISECT_T:-60}"
+out="$here/out"; rm -rf "$out"; mkdir -p "$out"
+mk() { # name  (reads transformation from function tf_<name>)
+  local n="$1"; local f="$out/$n.pv"
+  cat "$root/lib/prims.pvl" "$root/lib/handshake.pvl" "$here/base.pv" > "$f"
+  "tf_$n" "$f"
+}
+tf_base() { :; }
+tf_noflags() { sed -i -E 's/true, true, true, true\)/true, false, false, false)/; s/hn2, true, true, true, false\)/hn2, false, false, false, false)/' "$1"; }
+tf_resp() { tf_noflags "$1"; sed -i -E '/^    !Initiator/d; s/^  \| !Responder/    !Responder/' "$1"; sed -i -E 's/event\(RConfirmed\(nodeA, nodeB, n, s, sr, k1, k2\)\) ==> false/event(RAccept(tg, nodeA, nodeB, n, su, s, ka, kb)) ==> false/; s/^query n: bitstring, s: bitstring, sr: bitstring, k1: bitstring, k2: bitstring;/query tg: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;/' "$1"; }
+tf_init() { tf_noflags "$1"; sed -i -E '/^  \| !Responder/d' "$1"; sed -i -E 's/event\(RConfirmed\(nodeA, nodeB, n, s, sr, k1, k2\)\) ==> false/event(IBegin(nodeA, nodeB, n, s, k1, k2, sr)) ==> false/' "$1"; }
+tf_noeq() { sed -i -E '/^equation forall a: scalar/d' "$1"; }
+tf_noinwin() { sed -i -E '/let wok = inwin/d' "$1"; }
+tf_selterm() { sed -i '1i set selFun = Term.' "$1"; }
+tf_selmax() { sed -i '1i set selFun = TermMaxsize.' "$1"; }
+tf_verb() { sed -i '1i set verboseRules = true.' "$1"; }
+names="${BISECT_NAMES:-base noflags resp init noeq noinwin selterm selmax verb}"
+for n in $names; do mk "$n"; done
+run() {
+  local n="$1" s e rc
+  s=$(date +%s)
+  /usr/bin/time -f "%M KB maxrss" -o "$out/$n.time" timeout "$T" "$PV" "$out/$n.pv" > "$out/$n.log" 2>&1
+  rc=$?; e=$(date +%s)
+  echo "$n rc=$rc $((e-s))s $(cat "$out/$n.time" | tail -n1) | $(grep -E '^RESULT ' "$out/$n.log" | grep -v '^RESULT (' | head -n1 | cut -c1-150) | $(grep 'rules inserted' "$out/$n.log" | tail -n1)"
+}
+export -f run; export out PV T
+printf '%s\n' $names | xargs -P 4 -I{} bash -c 'run {}' | tee "$out/summary.txt"
