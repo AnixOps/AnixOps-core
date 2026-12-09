@@ -6,7 +6,8 @@ PV="${PROVERIF:-proverif}"; T="${BISECT_T:-120}"
 out="$here/out"; rm -rf "$out"; mkdir -p "$out"
 mk() { # name  (reads transformation from function tf_<name>)
   local n="$1"; local f="$out/$n.pv"
-  cat "$root/lib/prims.pvl" "$root/lib/handshake.pvl" "$here/base.pv" > "$f"
+  local bf="$here/base.pv"; case "$n" in h_*) bf="$here/base2.pv";; esac
+  cat "$root/lib/prims.pvl" "$root/lib/handshake.pvl" "$bf" > "$f"
   "tf_$n" "$f"
 }
 tf_base() { :; }
@@ -30,17 +31,23 @@ tf_A() { sed -i '1i set preciseActions = yesWithoutArgsInNames.' "$1"; }
 tf_B() { sed -i '1i set preciseActions = yes.' "$1"; }
 tf_A_psign() { tf_psign "$1"; tf_A "$1"; }
 tf_A_trans() { tf_trans "$1"; tf_A "$1"; }
-names="${BISECT_NAMES:-A A_psign A_trans B}"
+tf_h_full() { :; }
+tf_h_noC() { sed -i -E '/sC|certC|recC|spC|nodeC/d' "$1"; }
+tf_h_noC_noBA() { tf_h_noC "$1"; sed -i -E '/!Initiator.*sB, certB, nodeB, nodeA/d; /!Responder.*sA, certA, nodeA, ph0/d; s/^  \| !Responder/    !Responder/' "$1"; }
+tf_h_noC_norec() { tf_h_noC "$1"; sed -i -E 's/true, true, true, true, false\)/true, true, false, true, false)/; s/hn2, true, true, true, false, false, true\)/hn2, true, false, true, false, false, true)/' "$1"; }
+tf_h_noC_noid() { tf_h_noC "$1"; sed -i -E 's/true, true, true, true, false\)/true, false, true, false, false)/; s/hn2, true, true, true, false, false, true\)/hn2, false, true, false, false, false, true)/' "$1"; }
+tf_h_noC_resp1() { tf_h_noC "$1"; sed -i -E '/!Responder.*sA, certA, nodeA, ph0/d' "$1"; }
+names="${BISECT_NAMES:-h_full h_noC h_noC_noBA h_noC_norec h_noC_noid h_noC_resp1}"
 for n in $names; do mk "$n"; done
 run() {
-  local n="$1" s e rc
+  local n="$1" s e rc; ulimit -v 7500000
   s=$(date +%s)
   /usr/bin/time -f "%M KB maxrss" -o "$out/$n.time" timeout "$T" "$PV" "$out/$n.pv" > "$out/$n.log" 2>&1
   rc=$?; e=$(date +%s)
   echo "$n rc=$rc $((e-s))s $(cat "$out/$n.time" | tail -n1) | $(grep -E '^RESULT ' "$out/$n.log" | grep -v '^RESULT (' | head -n1 | cut -c1-150) | $(grep 'rules inserted' "$out/$n.log" | tail -n1)"
 }
 export -f run; export out PV T
-printf '%s\n' $names | xargs -P 4 -I{} bash -c 'run {}' | tee "$out/summary.txt"
+printf '%s\n' $names | xargs -P 2 -I{} bash -c 'run {}' | tee "$out/summary.txt"
 
 for n in $names; do
   case "$n" in verb*)

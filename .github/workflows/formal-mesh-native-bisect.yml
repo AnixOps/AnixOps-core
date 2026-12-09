@@ -39,7 +39,7 @@ jobs:
           key: ${{ steps.pv-cache.outputs.cache-primary-key }}
 
       - name: Bisect
-        run: BISECT_T=150 bash formal/mesh-native/bisect/bisect.sh
+        run: BISECT_T=300 bash formal/mesh-native/bisect/bisect.sh
 
       - name: Upload
         if: ${{ always() }}
