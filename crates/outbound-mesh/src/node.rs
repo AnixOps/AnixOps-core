@@ -709,8 +709,8 @@ fn own_info(
     });
     let relays = settings.role == Role::Full && settings.relay;
     // Other nodes may connect on their own only to a node that listens
-    // (spec §20.2).
-    let direct = settings.role == Role::Full && !settings.listen.is_empty();
+    // (spec §20.2), and never to one with `node.p2p` off (spec §20.2.1).
+    let direct = settings.p2p && settings.role == Role::Full && !settings.listen.is_empty();
     let advertise = advertise.iter().map(|net| net.to_string()).collect();
     RoutePeerInfo {
         peer_id: identity.peer_id,
@@ -863,7 +863,8 @@ impl Node {
             neighbours_since: None,
             withdrawn: false,
             paths,
-            direct: Connector::new(direct::always_attempts(settings.kind, settings.role)),
+            direct: Connector::new(direct::always_attempts(settings.kind, settings.role))
+                .with_p2p(settings.p2p),
             listeners: Vec::new(),
             punch: direct::PunchLimiter::default(),
             nat: Nat::new(settings.stun.clone()),
@@ -3125,11 +3126,12 @@ impl Node {
     /// Puts this node's NAT type into its route information, and whether
     /// others may try to reach it: a node that listens always may, one that
     /// does not only when hole punching can work for it (a measured cone or
-    /// no NAT; spec §20.3). The version goes up when this changes.
+    /// no NAT; spec §20.3). With `node.p2p` off it always asks not to be
+    /// reached (spec §20.3.1). The version goes up when this changes.
     fn announce_nat(&mut self, now: Instant) {
         let nat_type = self.nat.info().nat_type;
         let listens = self.settings.role == Role::Full && !self.settings.listen.is_empty();
-        let disable = !(listens || self.nat.punchable());
+        let disable = !self.settings.p2p || !(listens || self.nat.punchable());
         let own = self.sync.own();
         if own.udp_nat == nat_type && own.features.disable_p2p == disable {
             return;
@@ -3165,7 +3167,9 @@ impl Node {
     /// Asks new neighbours for their listening ports and has the driver
     /// measure the NAT when it is due (spec §20.1).
     fn nat_round(&mut self, rng: &dyn SecureRandom, now: Instant) {
-        if self.withdrawn || self.waits_for_native_keys() {
+        // With `node.p2p` off nothing is measured: no neighbour is asked
+        // for its ports, no STUN request goes out, no punch socket opens.
+        if !self.settings.p2p || self.withdrawn || self.waits_for_native_keys() {
             return;
         }
         // Only connections whose underlay address the driver told: the
@@ -3706,6 +3710,17 @@ impl Node {
         now: Instant,
     ) -> Result<Vec<u8>, RpcError> {
         let request = RpcRequest::decode(body).map_err(|_| RpcError::Decode)?;
+        // With `node.p2p` off the direct connector and hole punching
+        // services are not offered: the same answer as for a method this
+        // node does not implement (spec §20.2.1, §20.3).
+        if !self.settings.p2p
+            && matches!(
+                descriptor.service.as_str(),
+                direct::SERVICE | direct::PUNCH_SERVICE
+            )
+        {
+            return Err(RpcError::InvalidMethod);
+        }
         match (descriptor.service.as_str(), descriptor.method_index) {
             (ROUTE_SERVICE, METHOD_SYNC_ROUTE_INFO) => {
                 // Only a direct neighbour synchronises with this node.
@@ -7124,6 +7139,120 @@ mod tests {
         .encode();
         let now = net.now;
         net.nodes[node].serve(101, &descriptor, &request, now)
+    }
+
+    /// A listening node with `node.p2p` set as given.
+    fn listening_p2p(address: &str, p2p: bool) -> MeshSettings {
+        let mut settings = listening(address, false);
+        settings.p2p = p2p;
+        settings
+    }
+
+    #[test]
+    fn with_p2p_off_a_listening_node_announces_disable_p2p() {
+        let net = Net::with(vec![
+            listening_p2p("10.144.0.1/24", true),
+            listening_p2p("10.144.0.2/24", false),
+        ]);
+        assert!(!net.nodes[0].own_info().features.disable_p2p);
+        assert!(net.nodes[1].own_info().features.disable_p2p);
+    }
+
+    #[test]
+    fn with_p2p_off_the_direct_and_punch_services_are_not_offered() {
+        let mut net = Net::with(vec![listening_p2p("10.144.0.1/24", false)]);
+        net.nodes[0].set_listeners(&bound());
+        net.nodes[0].set_local_networks(&[IpNet::parse("192.168.1.7/24").unwrap()]);
+        let hole = direct::HolePunchRequest {
+            connector: "198.51.100.7:40000".parse().unwrap(),
+            listener_port: 11010,
+        };
+        for (method, body) in [
+            (direct::METHOD_GET_IP_LIST, Vec::new()),
+            (direct::METHOD_SEND_UDP_HOLE_PUNCH_PACKET, hole.encode()),
+        ] {
+            assert_eq!(
+                ask(&mut net, 0, method, body),
+                Err(RpcError::InvalidMethod),
+                "method {method}"
+            );
+        }
+        for method in [
+            direct::METHOD_SELECT_PUNCH_LISTENER,
+            direct::METHOD_SEND_PUNCH_PACKET_CONE,
+        ] {
+            assert_eq!(
+                ask_punch(&mut net, 0, method, Vec::new()),
+                Err(RpcError::InvalidMethod),
+                "method {method}"
+            );
+        }
+        // Nothing was sent as a result.
+        net.settle();
+        assert!(net.punches.is_empty() && net.cones.is_empty());
+        // The same node with the switch on answers the first call.
+        let mut on = Net::with(vec![listening_p2p("10.144.0.1/24", true)]);
+        on.nodes[0].set_listeners(&bound());
+        assert!(ask(&mut on, 0, direct::METHOD_GET_IP_LIST, Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn with_p2p_off_no_nat_is_measured_and_no_punch_socket_opens() {
+        for (p2p, measures) in [(true, true), (false, false)] {
+            let mut settings = settings("10.144.0.2/24", false);
+            settings.stun = vec!["192.0.2.1:3478".into()];
+            settings.p2p = p2p;
+            let mut net = Net::with(vec![settings]);
+            net.nodes[0].set_local_networks(&[IpNet::parse("192.168.1.7/24").unwrap()]);
+            for _ in 0..3 {
+                net.tick(Duration::from_secs(1));
+            }
+            assert_eq!(
+                !net.opens.is_empty() || !net.probes.is_empty(),
+                measures,
+                "p2p {p2p}"
+            );
+            assert!(net.nodes[0].own_info().features.disable_p2p);
+        }
+    }
+
+    #[test]
+    fn with_p2p_off_a_member_is_not_tried_and_shows_the_local_reason() {
+        // 0 and 1 are legacy full nodes (they try every member); 2 has the
+        // switch off. 0 and 2 are not neighbours: 1 relays between them.
+        let mut net = Net::with(vec![
+            listening_p2p("10.144.0.1/24", true),
+            listening_p2p("10.144.0.2/24", true),
+            listening_p2p("10.144.0.3/24", false),
+        ]);
+        for node in 0..3 {
+            net.nodes[node].set_listeners(&bound());
+            net.nodes[node].set_local_networks(&[IpNet::parse("192.168.1.7/24").unwrap()]);
+        }
+        net.link(0, 1);
+        net.link(1, 2);
+        net.settle();
+        for _ in 0..10 {
+            net.tick(Duration::from_secs(1));
+        }
+        let shown = |net: &Net, node: usize, peer: u32| {
+            let status = net.nodes[node].direct_status(peer).unwrap();
+            (status.state, status.reason)
+        };
+        // 2 tries nobody and names its own setting; its configured link
+        // stays up.
+        assert_eq!(
+            shown(&net, 2, 100),
+            (direct::State::Disabled, Some(direct::Reason::LocalDisableP2p))
+        );
+        assert_eq!(shown(&net, 2, 101), (direct::State::Connected, None));
+        assert!(net.dials.iter().all(|(node, ..)| *node != 2));
+        // 0 sees that 2 asks not to be connected to and does not try it.
+        assert_eq!(
+            shown(&net, 0, 102),
+            (direct::State::Disabled, Some(direct::Reason::PeerDisableP2p))
+        );
+        assert!(net.dials.iter().all(|(_, peer, ..)| *peer != 102));
     }
 
     #[test]
