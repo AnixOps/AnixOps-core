@@ -36,6 +36,9 @@
 //!   the embedded engine, on a private TCP/IP stack per network.
 //! - [`node`]: one node of one network without I/O: connections,
 //!   keep-alive, RPC, route synchronisation, forwarding and traffic checks.
+//! - [`direct`]: direct connections to members learned from the route
+//!   table (spec §20.2): the `DirectConnectorRpc` messages, the candidate
+//!   filter, the retry schedule and the per-member state, without I/O.
 //! - [`dns`]: intranet names (requirement R28): the `dns` section, the name
 //!   list and the answers, including the resolver address on the virtual
 //!   interface.
@@ -47,6 +50,17 @@
 //!   management API (`/v1/mesh`), and the trait that API drives the mesh
 //!   through.
 
+/// Writes one hole punching diagnostic line to stderr when the environment
+/// variable `ANIXOPS_MESH_DEBUG` names `punch` (spec §20.3.1 item 7). Only
+/// addresses, counts, codes and results are written, never keys.
+macro_rules! punch_trace {
+    ($($arg:tt)*) => {
+        if $crate::direct::punch_debug() {
+            eprintln!("mesh: debug: punch: {}", format_args!($($arg)*));
+        }
+    };
+}
+
 pub mod address_allocations;
 pub mod backbone;
 pub mod bridge;
@@ -54,12 +68,14 @@ pub mod bridge;
 pub mod claims;
 pub mod config;
 pub mod control_device;
+pub mod direct;
 pub mod dns;
 #[cfg(feature = "runtime")]
 pub mod driver;
 pub mod legacy;
 pub mod legacy_forwarding;
 pub mod link;
+pub mod nat;
 pub mod net;
 pub mod node;
 #[cfg(feature = "outbound")]
@@ -73,6 +89,7 @@ pub mod rpc;
 pub mod scope;
 pub mod secure;
 pub mod status;
+pub mod stun;
 pub mod waypoint;
 pub mod wire;
 

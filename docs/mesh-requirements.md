@@ -46,7 +46,7 @@
 | R3 | 采纳：首批支持 TCP 与 UDP。 | `crates/outbound-mesh/`；E01、E02。 | 规范与实现均待独立审计；列出的 E2E 场景不代替逐项审计。 |
 | R4 | 采纳：各客户端平台共用内核实现，无 Agent 部署另含 OpenWrt。 | `crates/engine-embedded/`、`crates/outbound-mesh/`、`apps/mesh-node/`；多平台构建在 CI，OpenWrt 为 R32/R35。 | 规范与实现均待独立审计；须以同一候选提交的各平台 CI 与实际客户端验收补证。 |
 | R5 | 采纳：组网仅承载虚拟网段与已接受通告子网，不作为公网出口。 | `crates/outbound-mesh/`；E07。 | 规范与实现均待独立审计。 |
-| R7 | 采纳：默认按延迟或跳数选路。 | `crates/outbound-mesh/src/`；E03。 | 规范与实现均待独立审计。 |
+| R7 | 采纳：默认按延迟或跳数选路；成员之间能直连时自动直连（规范 §20.2）。 | `crates/outbound-mesh/src/`（`direct.rs`）；E03、E16–E18。 | 规范与实现均待独立审计。 |
 | R8、R9 | 采纳：0.4.0 正式版随 `mesh_paths` 默认开启交付（决定见下注；以 `GET /v1/status` 实际列出的能力为准）。 | `crates/outbound-mesh/`；P07/P08 已启用，覆盖独立 `anixops-mesh` 的严格路径、不可达回落与报告；不覆盖 managed 开关、Agent 或 UI。 | R8 的独立审计见项目审计记录 `2026-12-05-r8-paths-release-0.4.md`（有条件通过，其中 M-1、M-2 待修）；R9 与 managed/Agent/UI 验收待补；场景结果不代替审计。 |
 | R10 | 采纳：桌面/服务器完整节点，iOS/Android 接入端。 | `apps/mesh-node/`、`crates/outbound-mesh/`；E03–E06、E13、P04；客户端实现见 `anixops-net`。 | 规范与实现均待独立审计；跨平台与客户端 RC 验收待补。 |
 | R11 | 采纳：不新增本机或远程管理监听，使用现有内核控制接口。 | `docs/architecture/mesh-status.md`、`crates/engine-embedded/`；各场景通过现有控制接口下发/读取。 | 规范与实现均待独立审计；需复核所有目标平台无新增监听。 |

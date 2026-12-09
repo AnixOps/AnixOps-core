@@ -48,13 +48,13 @@ impl std::fmt::Display for Uuid {
     }
 }
 
-fn encode_ipv4(address: Ipv4Addr) -> Vec<u8> {
+pub(crate) fn encode_ipv4(address: Ipv4Addr) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.u32(1, u32::from(address));
     writer.finish()
 }
 
-fn decode_ipv4(message: &[u8]) -> Result<Ipv4Addr, PbError> {
+pub(crate) fn decode_ipv4(message: &[u8]) -> Result<Ipv4Addr, PbError> {
     let mut address = 0;
     let mut reader = Reader::new(message);
     while let Some((field, value)) = reader.next()? {
@@ -65,7 +65,7 @@ fn decode_ipv4(message: &[u8]) -> Result<Ipv4Addr, PbError> {
     Ok(Ipv4Addr::from(address))
 }
 
-fn encode_ipv6(address: Ipv6Addr) -> Vec<u8> {
+pub(crate) fn encode_ipv6(address: Ipv6Addr) -> Vec<u8> {
     let mut writer = Writer::new();
     for (i, chunk) in address.octets().as_chunks::<4>().0.iter().enumerate() {
         writer.u32(i as u32 + 1, u32::from_be_bytes(*chunk));
@@ -73,7 +73,7 @@ fn encode_ipv6(address: Ipv6Addr) -> Vec<u8> {
     writer.finish()
 }
 
-fn decode_ipv6(message: &[u8]) -> Result<Ipv6Addr, PbError> {
+pub(crate) fn decode_ipv6(message: &[u8]) -> Result<Ipv6Addr, PbError> {
     let mut out = [0u8; 16];
     let mut reader = Reader::new(message);
     while let Some((field, value)) = reader.next()? {
@@ -123,16 +123,19 @@ pub struct FeatureFlags {
 }
 
 impl FeatureFlags {
-    /// What this node announces (spec §12.3): no KCP or QUIC, no direct
-    /// connections yet, and a node that does not relay (every access node,
-    /// and a full node with `relay: false`) asks not to be used as one.
-    /// `relays` is [`crate::config::MeshSettings::relay`].
-    pub fn ours(relays: bool) -> Self {
+    /// What this node announces (spec §12.3): no KCP or QUIC, and a node
+    /// that does not relay (every access node, and a full node with
+    /// `relay: false`) asks not to be used as one. `relays` is
+    /// [`crate::config::MeshSettings::relay`]. `direct`: other nodes may
+    /// connect to this node on their own (spec §20.2): a full node with at
+    /// least one listener; any other node announces `disable_p2p`, since
+    /// without hole punching nothing could reach it.
+    pub fn ours(relays: bool, direct: bool) -> Self {
         Self {
             avoid_relay_data: !relays,
             no_relay_kcp: true,
             no_relay_quic: true,
-            disable_p2p: true,
+            disable_p2p: !direct,
             ..Self::default()
         }
     }
@@ -665,7 +668,7 @@ mod tests {
             last_update: (1_700_000_000, 5),
             version: 4,
             version_string: "2.6.4-compat".into(),
-            features: FeatureFlags::ours(false),
+            features: FeatureFlags::ours(false, false),
             route_id: 0xdead_beef_0000_0001,
             network_length: 24,
             ipv6: Some(("fd00::7".parse().unwrap(), 64)),
@@ -678,8 +681,11 @@ mod tests {
     #[test]
     fn nodes_that_do_not_relay_say_so() {
         // Access nodes and full nodes with `relay: false` alike.
-        assert!(FeatureFlags::ours(false).avoid_relay_data);
-        assert!(!FeatureFlags::ours(true).avoid_relay_data);
+        assert!(FeatureFlags::ours(false, false).avoid_relay_data);
+        assert!(!FeatureFlags::ours(true, false).avoid_relay_data);
+        // A node others can connect to does not announce `disable_p2p`.
+        assert!(FeatureFlags::ours(true, false).disable_p2p);
+        assert!(!FeatureFlags::ours(true, true).disable_p2p);
     }
 
     #[test]

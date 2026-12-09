@@ -47,6 +47,8 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_NETWORK_NAME_BYTES: usize = 255;
 /// Most bootstrap peers one node may list.
 pub const MAX_PEERS: usize = 64;
+/// Most STUN servers one node may list.
+pub const MAX_STUN: usize = 8;
 /// Most entries in each subnet list.
 pub const MAX_SUBNETS: usize = 256;
 /// Most custom paths.
@@ -333,6 +335,11 @@ pub struct NodeConfig {
     /// Listening sockets; full nodes only.
     #[serde(default)]
     pub listen: Vec<ListenConfig>,
+    /// STUN servers (`host:port`, `[v6]:port`) this node asks for its NAT
+    /// mapping besides its connected neighbours' UDP listening ports (spec
+    /// §20.1). None are built in; absent or empty: only the neighbours.
+    #[serde(default)]
+    pub stun: Vec<String>,
     /// The name other nodes and the intranet DNS show (requirement R28): one
     /// DNS label. Absent: the system host name, read when the node starts.
     #[serde(default)]
@@ -623,6 +630,8 @@ pub struct MeshSettings {
     /// §17.2.4); never without `relay`.
     pub waypoint_relay: bool,
     pub listen: Vec<ListenConfig>,
+    /// The `node.stun` servers, `host:port` each.
+    pub stun: Vec<String>,
     pub peers: Vec<PeerEndpoint>,
     /// Masked networks; empty means no extra limit.
     pub accept_subnets: Vec<IpNet>,
@@ -686,6 +695,7 @@ impl PartialEq for MeshSettings {
             relay,
             waypoint_relay,
             listen,
+            stun,
             peers,
             accept_subnets,
             advertise_subnets,
@@ -717,6 +727,7 @@ impl PartialEq for MeshSettings {
             && *relay == other.relay
             && *waypoint_relay == other.waypoint_relay
             && *listen == other.listen
+            && *stun == other.stun
             && *peers == other.peers
             && *accept_subnets == other.accept_subnets
             && *advertise_subnets == other.advertise_subnets
@@ -968,6 +979,20 @@ impl MeshConfig {
             }
         }
 
+        if node.stun.len() > MAX_STUN {
+            return Err("mesh node stun lists too many servers");
+        }
+        let mut stun: Vec<String> = Vec::with_capacity(node.stun.len());
+        for server in &node.stun {
+            let server = server.trim();
+            if !is_stun_server(server) {
+                return Err("mesh node stun server is not host:port");
+            }
+            if !stun.iter().any(|known| known == server) {
+                stun.push(server.to_owned());
+            }
+        }
+
         // A full node that listens may wait for others to connect (a hub);
         // every other node needs somewhere to connect to.
         if self.peers.is_empty() && (role == Role::Access || node.listen.is_empty()) {
@@ -1079,11 +1104,12 @@ impl MeshConfig {
             address,
             address_v6,
             role,
-            hostname: node.hostname,
+            hostname: node.hostname.or_else(system_hostname),
             mtu,
             relay,
             waypoint_relay,
             listen: node.listen,
+            stun,
             peers,
             accept_subnets,
             advertise_subnets,
@@ -1121,6 +1147,29 @@ impl MeshConfig {
         settings.paths = validate_paths(self.routing.paths, &settings)?;
         Ok(settings)
     }
+}
+
+/// `host:port` or `[v6]:port` with a port from 1 and a host that is an IP
+/// address or a plausible name (letters, digits, `-`, `.`; at most 253
+/// bytes).
+fn is_stun_server(text: &str) -> bool {
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return false;
+    };
+    if !port.parse::<u16>().is_ok_and(|port| port != 0) {
+        return false;
+    }
+    if let Some(inner) = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
 }
 
 /// Validates a `routing.paths` list against `settings` (spec §17.2.2):
@@ -1429,6 +1478,69 @@ fn is_dns_label(text: &str) -> bool {
         && !text.ends_with('-')
 }
 
+/// The system host name as a DNS label, read once per process so that
+/// settings built twice compare equal (a changing host name never restarts a
+/// network). `None` when it cannot be read or nothing usable remains.
+pub(crate) fn system_hostname() -> Option<String> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| read_system_hostname().and_then(|raw| normalize_hostname(&raw)))
+        .clone()
+}
+
+/// Turns a raw host name into a DNS label: drops any domain part, keeps a
+/// name that is already a label unchanged (case included), replaces other
+/// bytes with `-`, trims `-` at both ends and cuts to
+/// [`MAX_HOSTNAME_BYTES`]. `None` when nothing is left, or for `localhost`
+/// (what Android and some phones report instead of a name).
+pub(crate) fn normalize_hostname(raw: &str) -> Option<String> {
+    let first = raw.trim().split('.').next().unwrap_or("");
+    let mut name: String = first
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    name.truncate(MAX_HOSTNAME_BYTES); // ASCII only, so any cut is on a boundary
+    let name = name.trim_matches('-');
+    if name.is_empty() || name.eq_ignore_ascii_case("localhost") || !is_dns_label(name) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+#[cfg(unix)]
+fn read_system_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for `buf.len()` bytes; one is kept back so
+    // a truncated name is still NUL-terminated.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+#[cfg(windows)]
+fn read_system_hostname() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` UTF-16 units; the call writes at most that.
+    let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(
+        &buf[..(len as usize).min(buf.len())],
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_system_hostname() -> Option<String> {
+    None
+}
+
 fn advertise_subnets_overlap_virtual(settings: &MeshSettings) -> bool {
     let virtual_subnets = settings.virtual_subnets();
     settings
@@ -1508,7 +1620,7 @@ mod tests {
         assert!(settings.encrypted());
         assert_eq!(settings.route_policy, RoutePolicy::Hops);
         assert_eq!(settings.role, Role::Access);
-        assert_eq!(settings.hostname, None);
+        assert_eq!(settings.hostname, system_hostname());
         assert_eq!(settings.mtu, DEFAULT_MTU);
         assert!(!settings.relay);
         assert_eq!(settings.system_routes, None);
@@ -1767,6 +1879,31 @@ mod tests {
     #[test]
     fn phones_cannot_be_full_nodes() {
         assert!(validate(with("node.role", json!("full"))).is_err());
+    }
+
+    #[test]
+    fn normalizes_system_hostname() {
+        assert_eq!(normalize_hostname("Build-01").as_deref(), Some("Build-01"));
+        assert_eq!(
+            normalize_hostname("host.example.com").as_deref(),
+            Some("host")
+        );
+        assert_eq!(normalize_hostname(" My_PC \n").as_deref(), Some("My-PC"));
+        assert_eq!(normalize_hostname("-a-").as_deref(), Some("a"));
+        assert_eq!(
+            normalize_hostname("\u{5f20}\u{4e09}-pc").as_deref(),
+            Some("pc")
+        );
+        assert_eq!(normalize_hostname("localhost"), None);
+        assert_eq!(normalize_hostname(""), None);
+        assert_eq!(normalize_hostname("___"), None);
+        let long = "a".repeat(100);
+        assert_eq!(
+            normalize_hostname(&long).map(|n| n.len()),
+            Some(MAX_HOSTNAME_BYTES)
+        );
+        let cut = format!("{}-b", "a".repeat(62));
+        assert_eq!(normalize_hostname(&cut), Some("a".repeat(62)));
     }
 
     #[test]

@@ -355,6 +355,24 @@ fn own(view: &NetworkView<'_>, now: SystemTime) -> Value {
         "staticKey".into(),
         json!(view.static_key.as_ref().map(encode_key)),
     );
+    // This node's NAT (spec §20.1): `null` until a running node has a
+    // snapshot.
+    if let Some(nat) = view
+        .joined
+        .as_ref()
+        .and_then(|joined| joined.snapshot.nat.as_ref())
+    {
+        own.insert(
+            "nat".into(),
+            json!({
+                "type": nat.class,
+                "code": nat.code,
+                "mappedV4": nat.mapped_v4.map(|address| address.to_string()),
+                "mappedV6": nat.mapped_v6.map(|address| address.to_string()),
+                "checkedAt": nat.checked_at,
+            }),
+        );
+    }
     Value::Object(own)
 }
 
@@ -449,6 +467,19 @@ fn member_value(
         "subnets": member.subnets.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridgesExternal": bridging.contains(&member.peer_id),
     });
+    // This node's own attempts to connect to the member directly
+    // (spec §20.2); absent for a member it has no record of yet.
+    if let Some(direct) = &member.direct {
+        value["direct"] = json!({
+            "state": direct.state,
+            "reason": direct.reason,
+            "failures": direct.failures,
+        });
+        // How the connection that is up came up, when this node knows.
+        if let Some(method) = direct.method {
+            value["direct"]["method"] = json!(method);
+        }
+    }
     // `role` is only given for a border node, which only the configured
     // `region_info` can tell (no flag on the wire).
     if is_border(settings, member) {
@@ -738,6 +769,7 @@ mod tests {
             via,
             path_state: "auto",
             unreachable: None,
+            direct: None,
         }
     }
 
@@ -1137,6 +1169,12 @@ mod tests {
         let nine = Member {
             path_state: "fallback",
             unreachable: Some("10.144.0.3".parse().unwrap()),
+            direct: Some(crate::driver::DirectInfo {
+                state: "backoff",
+                reason: Some("all_candidates_failed"),
+                failures: 2,
+                method: None,
+            }),
             ..member(9, "10.144.0.9", &[], vec![3])
         };
         let current = Snapshot {
@@ -1194,6 +1232,13 @@ mod tests {
         assert_eq!(value["members"][0]["pathState"], "auto");
         assert_eq!(value["members"][0]["unreachable"], Value::Null);
         assert_eq!(value["members"][1]["pathState"], "fallback");
+        // The attempts to connect directly are shown when this node has a
+        // record; a member without one has no `direct`.
+        assert_eq!(
+            value["members"][1]["direct"],
+            json!({"state": "backoff", "reason": "all_candidates_failed", "failures": 2})
+        );
+        assert!(value["members"][0].get("direct").is_none());
         assert_eq!(value["members"][1]["unreachable"], id(3));
     }
 

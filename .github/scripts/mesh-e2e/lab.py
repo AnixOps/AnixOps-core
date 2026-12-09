@@ -85,8 +85,12 @@ def x25519_keypair(workdir, name):
 class Node:
     """One `anixops-mesh run` process inside a machine's namespace."""
 
-    def __init__(self, lab, machine, name, config, interface):
+    def __init__(self, lab, machine, name, config, interface, debug=False):
         self.lab = lab
+        # Whether the node writes the hole punching steps to stderr
+        # (`ANIXOPS_MESH_DEBUG=punch`, spec §20.3.1 item 7). Only the
+        # scenarios about NAT traversal turn it on.
+        self.debug = debug
         self.machine = machine
         self.name = name
         self.config = config
@@ -110,6 +114,7 @@ class Node:
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
+            env={**os.environ, "ANIXOPS_MESH_DEBUG": "punch"} if self.debug else None,
         )
         stdout.close()
         stderr.close()
@@ -160,10 +165,17 @@ class Node:
                 return line
         return None
 
+    def stderr_lines(self):
+        """The non-empty stderr lines without the diagnostic ones
+        (`mesh: debug: ...`), which only a node started with `debug` writes;
+        every assertion about what a node says on stderr counts these."""
+        with open(self.stderr_path, encoding="utf-8") as handle:
+            return [line.rstrip("\n") for line in handle
+                    if line.strip() and not line.startswith("mesh: debug:")]
+
     def stderr_json(self):
         """The last stderr line as JSON (the exit contract), or None."""
-        with open(self.stderr_path, encoding="utf-8") as handle:
-            lines = [line.strip() for line in handle if line.strip()]
+        lines = [line.strip() for line in self.stderr_lines()]
         if not lines:
             return None
         try:
@@ -712,8 +724,8 @@ class Lab:
         self.nodes.append(node)
         return node
 
-    def node(self, machine, name, config, interface="anixmesh0"):
-        node = Node(self, machine, name, config, interface)
+    def node(self, machine, name, config, interface="anixmesh0", debug=False):
+        node = Node(self, machine, name, config, interface, debug)
         self.nodes.append(node)
         return node
 
