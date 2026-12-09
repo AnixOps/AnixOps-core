@@ -160,9 +160,9 @@ check_extended_checks() {
   require_post_merge_run mesh-e2e.yml "Mesh end-to-end"
 }
 
-# Closed-source backbone acceptance (anx "Mesh backbone end-to-end", P01-P03, repeat=10,
+# Closed-source backbone acceptance ("Mesh backbone end-to-end", P01-P03, repeat=10,
 # release_candidate=true, core_ref == the exact release commit) is a blocking gate for every
-# tag from 0.5 on (docs/release-strategy.md). Fails closed without ANX_BACKBONE_TOKEN.
+# tag from 0.5 on (docs/release-strategy.md). Fails closed without BACKBONE_REPO / BACKBONE_TOKEN.
 check_backbone_acceptance() {
   if [[ "${release_minor}" =~ ^0\.[0-4]$ ]]; then
     return 0
@@ -216,7 +216,7 @@ verify_candidate() {
     echo "- Dry run: \`${DRY_RUN}\`"
     echo "- Post-merge layer (Extended checks, Mesh end-to-end): green on this commit"
     if [[ ! "${release_minor}" =~ ^0\.[0-4]$ ]]; then
-      echo "- Backbone acceptance (anx Mesh backbone end-to-end, P01-P03 x10): passed on this commit"
+      echo "- Backbone acceptance (closed-source Mesh backbone end-to-end, P01-P03 x10): passed on this commit"
     fi
   } >> "${GITHUB_STEP_SUMMARY}"
 }

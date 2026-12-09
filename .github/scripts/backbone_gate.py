@@ -2,11 +2,14 @@
 """Blocking release gate: closed-source backbone acceptance for the exact core commit.
 
 Release tag (release-tag.sh) calls `backbone_gate.py verify SHA`. It requires a passing
-AnixOps/anx "Mesh backbone end-to-end" run with release_candidate=true, repeat=10,
-P01-P03 all passed in 10 rounds, and core_ref == core testbed commit == SHA.
+closed-source repository "Mesh backbone end-to-end" run with release_candidate=true,
+repeat=10, P01-P03 all passed in 10 rounds, and core_ref == core testbed commit == SHA.
 
-The anx repository is private, so the gate needs ANX_BACKBONE_TOKEN (a fine-grained PAT
-with read-only "Actions" on AnixOps/anx). Without it the gate fails closed.
+The run must come from the closed repository's main (head_branch, workflow ref and an
+ancestor check on head_sha), otherwise a modified workflow on another branch could forge
+the evidence. The repository is private and its name is not kept in this public repo: it
+comes from the BACKBONE_REPO variable, and the gate needs BACKBONE_TOKEN (a fine-grained
+PAT with read-only "Actions" on that repository). Without either the gate fails closed.
 """
 import io
 import json
@@ -15,15 +18,16 @@ import subprocess
 import sys
 import zipfile
 
-ANX_REPO = "AnixOps/anx"
 WORKFLOW_PATH = ".github/workflows/mesh-backbone-e2e.yml"
 ARTIFACT = "backbone-e2e-rc"
 SCENARIOS = ("P01", "P02", "P03")
 ROUNDS = 10
 MAX_CANDIDATES = 60
+MAIN = "main"
 SETUP = (
-    "Set the repository secret ANX_BACKBONE_READ_TOKEN in AnixOps/AnixOps-core to a "
-    f"fine-grained PAT limited to {ANX_REPO} with read-only Actions permission."
+    "Set the repository variable BACKBONE_REPO (owner/name of the closed-source repository) and "
+    "the repository secret BACKBONE_READ_TOKEN (a fine-grained PAT limited to that repository "
+    "with read-only Actions permission) in this repository's Actions settings."
 )
 
 
@@ -31,9 +35,16 @@ class GateError(Exception):
     pass
 
 
+def backbone_repo():
+    repo = os.environ.get("BACKBONE_REPO", "").strip()
+    if repo.count("/") != 1 or not all(repo.split("/")):
+        raise GateError(f"BACKBONE_REPO is not set to owner/name, so backbone acceptance cannot be checked. {SETUP}")
+    return repo
+
+
 def gh_api(path, params=None, binary=False):
-    """Call the GitHub REST API with `gh api` using the anx read token."""
-    token = os.environ.get("ANX_BACKBONE_TOKEN", "")
+    """Call the GitHub REST API with `gh api` using the closed-repository read token."""
+    token = os.environ.get("BACKBONE_TOKEN", "")
     env = {**os.environ, "GH_TOKEN": token}
     cmd = ["gh", "api", "--method", "GET", path]
     for key, value in (params or {}).items():
@@ -42,8 +53,8 @@ def gh_api(path, params=None, binary=False):
     if proc.returncode != 0:
         detail = proc.stderr.decode(errors="replace").strip()
         raise GateError(
-            f"cannot read {ANX_REPO} ({path}): {detail}. The token may lack read access to its "
-            f"Actions data. {SETUP}"
+            f"cannot read the closed-source repository ({path}): {detail}. The token may lack read "
+            f"access to its Actions data. {SETUP}"
         )
     return proc.stdout if binary else json.loads(proc.stdout)
 
@@ -67,50 +78,54 @@ def check_artifact(zip_bytes, sha):
     return None
 
 
-def check_run(run, anx_commit):
-    if run.get("path", "").split("@")[0] != WORKFLOW_PATH:
+def check_run(run, repo, api):
+    path = run.get("path", "")
+    if path.split("@")[0] != WORKFLOW_PATH:
         return "wrong workflow"
-    if (run.get("repository") or {}).get("full_name") != ANX_REPO:
+    if not path.endswith(f"@refs/heads/{MAIN}"):
+        return f"workflow file is not from {MAIN} ({path})"
+    if run.get("head_branch") != MAIN:
+        return f"run is from branch {run.get('head_branch')!r}, not {MAIN}"
+    if (run.get("repository") or {}).get("full_name", "").lower() != repo.lower():
         return "wrong repository"
     if run.get("event") != "workflow_dispatch":
         return "not a manual dispatch"
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         return f"run is {run.get('conclusion') or run.get('status')}"
-    if run.get("head_sha") != anx_commit:
-        return "run commit differs from the commit recorded in the evidence"
+    head_sha = run.get("head_sha") or ""
+    # Branch names can be rewritten after dispatch: the run commit must also be reachable from main.
+    status = api(f"repos/{repo}/compare/{head_sha}...{MAIN}").get("status")
+    if status not in ("ahead", "identical"):
+        return f"run commit is not an ancestor of {MAIN} (compare status {status!r})"
     return None
 
 
 def verify(sha, api=gh_api):
     if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
         raise GateError("the release SHA must be 40 lowercase hex characters")
-    if not os.environ.get("ANX_BACKBONE_TOKEN") and api is gh_api:
-        raise GateError(f"ANX_BACKBONE_TOKEN is not configured, so backbone acceptance cannot be checked. {SETUP}")
-    listing = api(f"repos/{ANX_REPO}/actions/artifacts", {"name": ARTIFACT, "per_page": 100})
+    repo = backbone_repo()
+    if not os.environ.get("BACKBONE_TOKEN") and api is gh_api:
+        raise GateError(f"BACKBONE_TOKEN is not configured, so backbone acceptance cannot be checked. {SETUP}")
+    listing = api(f"repos/{repo}/actions/artifacts", {"name": ARTIFACT, "per_page": 100})
     artifacts = [a for a in listing.get("artifacts", []) if not a.get("expired")]
     reasons = []
     for artifact in artifacts[:MAX_CANDIDATES]:
         run_id = (artifact.get("workflow_run") or {}).get("id")
         if not run_id:
             continue
-        run = api(f"repos/{ANX_REPO}/actions/runs/{run_id}")
-        data = api(f"repos/{ANX_REPO}/actions/artifacts/{artifact['id']}/zip", binary=True)
+        run = api(f"repos/{repo}/actions/runs/{run_id}")
+        data = api(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip", binary=True)
         problem = check_artifact(data, sha)
         if problem is None:
-            try:
-                provenance = json.loads(zipfile.ZipFile(io.BytesIO(data)).read("source-provenance.json"))
-            except (KeyError, ValueError, zipfile.BadZipFile) as exc:
-                reasons.append(f"run {run_id}: unreadable provenance ({exc})")
-                continue
-            problem = check_run(run, provenance.get("anx_commit"))
+            problem = check_run(run, repo, api)
             if problem is None:
                 return run
         reasons.append(f"run {run_id}: {problem}")
     detail = "; ".join(reasons[:5]) if reasons else "no unexpired backbone-e2e-rc artifact exists"
     raise GateError(
-        f"no passing {ANX_REPO} 'Mesh backbone end-to-end' run for core commit {sha}. Dispatch it in "
-        f"{ANX_REPO} with release_candidate=true, repeat=10, only empty and core_ref={sha}, and "
-        f"wait for it to succeed. Checked: {detail}"
+        f"no passing closed-source 'Mesh backbone end-to-end' run for core commit {sha}. Dispatch it "
+        f"from the closed repository's {MAIN} branch with release_candidate=true, repeat=10, only "
+        f"empty and core_ref={sha}, and wait for it to succeed. Checked: {detail}"
     )
 
 
