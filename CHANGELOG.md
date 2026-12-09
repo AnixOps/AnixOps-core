@@ -30,6 +30,7 @@
 - 组网：直连状态的 `reason` 在打洞失败时细分为 `punch_no_socket`、`punch_select_failed`、`punch_cone_failed`（原先都是 `punch_failed`）；`ANIXOPS_MESH_DEBUG=punch` 额外输出直连各步的 RPC 结果、NAT 类型原始值与未应答的 STUN 请求。
 - 组网：UDP 监听端口的 STUN 应答接受带 `CHANGE-REQUEST` 的 Binding 请求（规范 §20.1.1）：change-IP、change-port 两位都为 0 时照常应答，并同时带 `XOR-MAPPED-ADDRESS` 与 `MAPPED-ADDRESS`；任一位为 1（我方没有备用地址）、值长度不是 4 或带 `RESPONSE-ADDRESS` 等其他必需属性时仍不应答。
 - 组网：修正 `members[].direct.method` 的归因。拨号任务在连接建立后立即报告成功，先于状态轮询看到邻居，成功记录把尝试阶段清掉，导致经打洞或经监听口建立的直连也报 `null`；现在成功记录时按尝试阶段记下 `punch` 或 `listener`，被动接受对端打洞的连接一律为 `punch`。
+- 组网：新增配置 `node.p2p`（布尔，缺省 `true`，行为不变），可在现场关闭直连与打洞（规范 §20.1.1 第 7 条、§20.2.1 第 7 条、§20.3.1 第 8 条）。设为 `false` 时本节点不对成员尝试直连、不发也不应答打洞请求（`DirectConnectorRpc`、`UdpHolePunchRpc` 的调用返回 RPC 错误 2）、UDP 监听端口不应答 STUN、不测量 NAT 也不把对端当 STUN 服务器，并在路由信息里置 `disable_p2p`，其他我方节点因此不对它直连或打洞；配置的对端与经中转的收发不受影响。成员状态 `members[].direct` 新增原因 `local_disable_p2p`（本节点关闭），对端看到的是 `peer_disable_p2p`。不认识该字段的旧内核（0.5.1 及更早）会拒收带 `node.p2p` 的配置，回退前先删掉。
 
 ## v0.5.1 - 2026-12-09
 
