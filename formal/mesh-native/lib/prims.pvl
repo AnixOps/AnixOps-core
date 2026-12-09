@@ -32,6 +32,11 @@ fun pubof(scalar): point.
 fun dh(point, scalar): shared.
 equation forall a: scalar, b: scalar; dh(pubof(a), b) = dh(pubof(b), a).
 
+(* 选择函数提示：ProVerif 对本模型的每一次运行都打印 "Selecting an hypothesis matching the conclusion ... try a noselect declaration
+   implying the following one: noselect a:scalar; attacker(pubof(a))"（终止性警告）。「攻击者知道标量 a」这一假设不参与规则选择，
+   这只改变饱和的求解策略，不改变规则集合，也就不改变攻击者能力与查询含义，见 README §3 第 13 条。 *)
+noselect a: scalar; attacker(pubof(a)).
+
 fun sb(shared): bitstring [data].      (* 共享秘密进入 Noise 的 MixKey 字节串 *)
 fun pb(point): bitstring [data].       (* 点放进 Noise 字节串 *)
 

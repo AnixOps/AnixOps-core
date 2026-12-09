@@ -31,5 +31,5 @@ process
   event CAIssued(nodeC, spC);
   out(c, (sC, certC, recC));
   (
-    !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, false, false, true, false, false, true)
+    !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, false, false, true, false, false, false)
   )

@@ -1,5 +1,5 @@
 (* hs-replay-restart：F5 的残余。时间戳 restriction 按「响应方实例纪元」声明：同一纪元内同一时间戳至多接受一次。
-   响应方重启且没有持久化时间戳状态时（相位 1 起换新纪元 ep1），相位 0 记录下来的消息 1 在绝对时间窗口内（±1 小时，§3.7）
+   响应方重启且没有持久化时间戳状态时（重启后的实例是另一个纪元 ep1 的响应方；符号模型没有时间，所以不用相位，让两个纪元的实例并存即可：旧实例接受过的消息 1 可以被新实例再接受），相位 0 记录下来的消息 1 在绝对时间窗口内（±1 小时，§3.7）
    可被重放并再次被接受。对应规格 §15.3 第 13 点「重启后重放消息 1 的小窗口」。预期结果 false，作为已接受的残余记录。
    绝对时间窗口本身在符号模型里没有时间，模型假设重放发生在窗口之内。 *)
 
@@ -27,6 +27,6 @@ process
   out(c, (vkof(kca), certA, certB, recA, recB));
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
-  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
-  | (phase 1; !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph1, ep1, nodeA, nodeB, true, true, true, false, false, true))
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, false)
+  | (!Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph1, ep1, nodeA, nodeB, true, true, true, false, false, false))
   )
