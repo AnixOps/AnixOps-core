@@ -310,7 +310,7 @@ impl MeshBinding {
                 return Err(profile_conflict(error));
             }
             // The tunnel started: this machine's networks are read again.
-            if !engine.read_local_networks(Arc::new(local_networks)) {
+            if !start_readers(engine) {
                 engine.reread_local_networks();
             }
         }
@@ -497,9 +497,21 @@ impl MeshBinding {
         }
         let engine = hold.as_ref().map(|hold| hold.engine().clone())?;
         // A network saved while only the proxy runs needs them too.
-        engine.read_local_networks(Arc::new(local_networks));
+        start_readers(&engine);
         Some(engine)
     }
+}
+
+/// Starts the two reads of this machine, once each: its interfaces'
+/// networks and the routes of its other interfaces (spec §15.4). Whether
+/// this call started them.
+fn start_readers(engine: &Arc<MeshEngine>) -> bool {
+    let started = engine.read_local_networks(Arc::new(local_networks));
+    // Only Windows reads other interfaces' routes (the other platforms'
+    // node programs read them with their own tools).
+    #[cfg(windows)]
+    engine.read_host_sources(Arc::new(crate::mesh_host::read_host_sources));
+    started
 }
 
 fn profile_conflict(error: outbound_mesh::outbound::registry::RegistryError) -> RuntimeError {
@@ -711,7 +723,7 @@ fn local_networks(own: &[IpAddr]) -> Option<Vec<IpNet>> {
 /// The address of a Windows socket address, `None` for a family other than
 /// IPv4 and IPv6.
 #[cfg(windows)]
-fn sockaddr_ip(
+pub(crate) fn sockaddr_ip(
     sockaddr: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET,
 ) -> Option<IpAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -735,7 +747,7 @@ fn sockaddr_ip(
 /// preferred nor deprecated (`NL_DAD_STATE` 4 and 3: the others are
 /// tentative, invalid or duplicate, as on an adapter without a link).
 #[cfg(windows)]
-fn windows_entry(
+pub(crate) fn windows_entry(
     interface_index: u32,
     address: IpAddr,
     prefix: u8,

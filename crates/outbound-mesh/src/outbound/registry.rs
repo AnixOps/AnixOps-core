@@ -19,6 +19,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use super::host::{self, HostSource};
 use super::name_book::{NameBook, Place};
 use super::same_but_labels;
 use super::stack::{Failure, Instance};
@@ -370,6 +371,10 @@ pub struct Registry {
     claims: HostRoutes,
     /// The networks of this machine's interfaces; `None` until read once.
     machine: watch::Sender<Option<Vec<IpNet>>>,
+    /// What the other interfaces of this machine carry, read apart from
+    /// `machine`: their routes count as this machine's networks, and the
+    /// whole list names the cause of a subnet kept local.
+    foreign: watch::Sender<Vec<HostSource>>,
     /// Numbers the instances' owners in [`Self::claims`].
     owners: AtomicU64,
     /// The intranet names of the running networks, for the engine's split
@@ -387,6 +392,7 @@ impl Registry {
             inner: Mutex::new(Inner::default()),
             claims: HostRoutes::reclaiming(),
             machine: watch::channel(None).0,
+            foreign: watch::channel(Vec::new()).0,
             owners: AtomicU64::new(0),
             names: NameBook::for_registry(publication),
         }
@@ -1011,6 +1017,25 @@ impl Registry {
         });
     }
 
+    /// What the other interfaces of this machine carry, read last (empty
+    /// before the first read or where it is not read).
+    pub fn host_sources(&self) -> Vec<HostSource> {
+        self.foreign.borrow().clone()
+    }
+
+    /// The sources of the other interfaces, read again. A read that failed
+    /// is not reported: the last ones stay. Their routes are treated like
+    /// the interface networks (spec §15.4, 与其他组网软件共存).
+    pub fn set_host_sources(&self, sources: Vec<HostSource>) {
+        self.foreign.send_if_modified(|current| {
+            let changed = *current != sources;
+            if changed {
+                *current = sources;
+            }
+            changed
+        });
+    }
+
     /// The running instance of `name` for an outbound built with
     /// `settings`. Looked up and taken under one lock, so that a commit
     /// cannot hand out an instance it is replacing. An outbound of a draft
@@ -1241,6 +1266,7 @@ impl Registry {
             owner.clone(),
             self.claims.clone(),
             self.machine.subscribe(),
+            self.foreign.subscribe(),
             self.publication.clone(),
             Published {
                 book: self.names.clone(),
@@ -1299,6 +1325,7 @@ async fn follow_claims(
     owner: String,
     claims: HostRoutes,
     mut machine: watch::Receiver<Option<Vec<IpNet>>>,
+    mut foreign: watch::Receiver<Vec<HostSource>>,
     publication: Arc<Publication>,
     names: Published,
 ) {
@@ -1358,6 +1385,7 @@ async fn follow_claims(
                     networks
                 });
                 instance.set_local_networks(local);
+                instance.set_foreign_routes(host::routes(&foreign.borrow_and_update()));
                 look = false;
             }
         }
@@ -1366,6 +1394,7 @@ async fn follow_claims(
             changed = changes.changed() => if changed.is_err() { return },
             _ = others.changed() => look = true,
             _ = machine.changed() => look = true,
+            _ = foreign.changed() => look = true,
         }
     }
 }
@@ -1794,6 +1823,7 @@ mod tests {
         let claims = HostRoutes::reclaiming();
         let publication = Arc::new(Publication::default());
         let (machine, _) = watch::channel(None);
+        let (foreign, _) = watch::channel(Vec::new());
         let book = NameBook::default();
         let settings = settings("office", "10.157.0.2/24", "legacy");
         let key = KeyPair::generate(&SystemRandom::new()).unwrap();
@@ -1804,6 +1834,7 @@ mod tests {
             "3/office".to_owned(),
             claims.clone(),
             machine.subscribe(),
+            foreign.subscribe(),
             publication.clone(),
             Published {
                 book: book.clone(),
@@ -1920,6 +1951,7 @@ mod tests {
         let claims = HostRoutes::reclaiming();
         let publication = Arc::new(Publication::default());
         let (machine, _) = watch::channel(None);
+        let (foreign, _) = watch::channel(Vec::new());
         let net = |text: &str| IpNet::parse(text).unwrap();
         let address = |text: &str| text.parse::<IpAddr>().unwrap();
         let make = |name: &str, address: &str, kind: &str| {
@@ -1936,6 +1968,7 @@ mod tests {
                 name.to_owned(),
                 claims.clone(),
                 machine.subscribe(),
+                foreign.subscribe(),
                 publication.clone(),
                 Published {
                     book: NameBook::default(),
@@ -2005,6 +2038,7 @@ mod tests {
                 "hq".to_owned(),
                 claims.clone(),
                 machine.subscribe(),
+                foreign.subscribe(),
                 publication.clone(),
                 Published {
                     book: NameBook::default(),
