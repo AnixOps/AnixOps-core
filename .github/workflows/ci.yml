@@ -216,6 +216,7 @@ jobs:
         run: |
           bash .github/scripts/test-release-source.sh
           bash .github/scripts/test-release-exact-ci.sh
+          python3 .github/scripts/test_backbone_gate.py
 
       - name: Artifact cleanup contract
         run: bash .github/scripts/test-artifact-cleanup.sh

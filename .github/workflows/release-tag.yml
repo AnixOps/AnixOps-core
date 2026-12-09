@@ -59,6 +59,10 @@ jobs:
       - name: Verify version, branch, tag and workflows
         env:
           GH_TOKEN: ${{ github.token }}
+          # Closed-source repository (variable) and its read-only Actions token (secret); the
+          # backbone acceptance gate fails closed without them (docs/manual-intervention.md).
+          BACKBONE_REPO: ${{ vars.BACKBONE_REPO }}
+          BACKBONE_TOKEN: ${{ secrets.BACKBONE_READ_TOKEN }}
         run: bash .github/scripts/release-tag.sh verify
 
   create:

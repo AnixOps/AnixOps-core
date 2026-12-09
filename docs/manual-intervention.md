@@ -2,6 +2,15 @@
 
 本文件记录当前无法由本地自动化完成、需要人工处理的事项。
 
+## 闭源骨干验收门禁需要的仓库变量与读取令牌
+
+**Release tag**（`.github/workflows/release-tag.yml`，含 `dry_run`）从 0.5 起阻断式核验同一提交的闭源骨干验收（`.github/scripts/backbone_gate.py`）。核内核工作流的 `GITHUB_TOKEN` 读不到私有的闭源仓库，现有仓库密钥也都无此权限，所以需要一次性配置；任一项未配置时门禁失败（不放行），Release tag 无法验证 0.5 及以后的版本。
+
+- [ ] 在本仓库的 Settings → Secrets and variables → Actions → Variables 新增仓库变量 `BACKBONE_REPO`，值为闭源仓库的 `owner/name`。公开仓库的代码和文档不记录该名称。
+- [ ] 在同处 Secrets 新增仓库密钥 `BACKBONE_READ_TOKEN`，值为只授权该闭源仓库、权限为 `Actions: Read-only` 与 `Contents: Read-only` 两项（Metadata 只读为默认）的 fine-grained PAT，两项都必须授予且都只读。令牌只能读取运行、产物与提交比较，不能写入。
+
+配置后，对每个候选提交先在闭源仓库建一个基于当前 `main`、唯一差异是把 Cargo 内核锁定改到候选提交（只改 `Cargo.toml` / `Cargo.lock`，且只有内核锁定行（rev/version）可以不同；比较结果中的每个文件都必须是已修改状态，新增、删除、重命名、复制的文件一律拒绝）的分支，从该分支派发「Mesh backbone end-to-end」：`release_candidate=true`、`repeat=10`、`only` 留空、`core_ref` 为候选完整 SHA，成功后再运行 Release tag。门禁拒绝运行提交不承接当前 `main`（`main` 已前进则变基后重跑）的运行，也拒绝改动了锁定文件以外任何文件（含工作流、场景、测试代码）的运行。`backbone-e2e-rc` 产物保留 30 天，过期须重跑。
+
 ## 内核 0.4 RC 现场验收记录
 
 公开与闭源命名空间实验床的 RC 十轮结果及升级/回退回执，按 [发布策略](release-strategy.md) 在受保护的发布验收记录中归档；本页不复制私有运行标识、SHA 或实验数据。公开 P01–P03 仍为待启用，不代表闭源实验结果缺失，也不作为真实异地链路证明。
