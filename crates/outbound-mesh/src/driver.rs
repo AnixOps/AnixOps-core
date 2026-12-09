@@ -307,7 +307,7 @@ pub struct NatStatus {
 pub struct DirectInfo {
     /// `connected`, `trying`, `backoff`, `disabled` or `not_attempted`.
     pub state: &'static str,
-    /// Why, when there is a reason: `peer_disable_p2p`, `no_candidates`,
+    /// Why, when there is a reason: `peer_disable_p2p`, `local_disable_p2p`, `no_candidates`,
     /// `all_candidates_failed`, `rpc_failed`, `connection_ended`,
     /// `on_demand_idle`, `no_route_info`, `queued`, `symmetric_nat`,
     /// `punch_failed`, `punch_no_socket`, `punch_select_failed`,
@@ -388,6 +388,9 @@ struct Shared {
     next_conn: Arc<AtomicU64>,
     /// The answers the UDP sockets hand to the NAT measurements.
     stun: StunWaiters,
+    /// `node.p2p`: with `false` the UDP listeners answer no STUN request
+    /// (spec §20.1.1).
+    p2p: bool,
 }
 
 impl Shared {
@@ -717,6 +720,7 @@ pub async fn run_with_migration_and_witness(
         events,
         next_conn: Arc::new(AtomicU64::new(1)),
         stun: StunWaiters::default(),
+        p2p: node.settings().p2p,
     };
     // The listeners as bound (the ports of a configured port 0), for the
     // address list other members ask for, and the UDP sockets hole

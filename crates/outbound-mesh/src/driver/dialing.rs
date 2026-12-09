@@ -1128,8 +1128,9 @@ pub(super) async fn serve_endpoint(
             Datagram::Stun(bytes) => {
                 if let Some(request) = stun::parse_request(bytes) {
                     // Only a listening socket answers, and only so often
-                    // (spec §20.1).
-                    if kind == EndpointKind::Listener && limiter.allow(from.ip(), now) {
+                    // (spec §20.1); not at all with `node.p2p` off.
+                    if kind == EndpointKind::Listener && shared.p2p && limiter.allow(from.ip(), now)
+                    {
                         let response = stun::answer(&request, from);
                         let _ = socket.send_to(&response, from).await;
                         punch_log!("STUN Binding from {from} answered");

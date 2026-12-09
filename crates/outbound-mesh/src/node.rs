@@ -700,8 +700,8 @@ fn own_info(
     });
     let relays = settings.role == Role::Full && settings.relay;
     // Other nodes may connect on their own only to a node that listens
-    // (spec §20.2).
-    let direct = settings.role == Role::Full && !settings.listen.is_empty();
+    // (spec §20.2), and never to one with `node.p2p` off (spec §20.2.1).
+    let direct = settings.p2p && settings.role == Role::Full && !settings.listen.is_empty();
     let advertise = advertise.iter().map(|net| net.to_string()).collect();
     RoutePeerInfo {
         peer_id: identity.peer_id,
@@ -854,7 +854,8 @@ impl Node {
             neighbours_since: None,
             withdrawn: false,
             paths,
-            direct: Connector::new(direct::always_attempts(settings.kind, settings.role)),
+            direct: Connector::new(direct::always_attempts(settings.kind, settings.role))
+                .with_p2p(settings.p2p),
             listeners: Vec::new(),
             punch: direct::PunchLimiter::default(),
             nat: Nat::new(settings.stun.clone()),

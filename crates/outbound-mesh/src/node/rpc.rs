@@ -202,6 +202,17 @@ impl Node {
         now: Instant,
     ) -> Result<Vec<u8>, RpcError> {
         let request = RpcRequest::decode(body).map_err(|_| RpcError::Decode)?;
+        // With `node.p2p` off the direct connector and hole punching
+        // services are not offered: the same answer as for a method this
+        // node does not implement (spec §20.2.1, §20.3).
+        if !self.settings.p2p
+            && matches!(
+                descriptor.service.as_str(),
+                direct::SERVICE | direct::PUNCH_SERVICE
+            )
+        {
+            return Err(RpcError::InvalidMethod);
+        }
         match (descriptor.service.as_str(), descriptor.method_index) {
             (ROUTE_SERVICE, METHOD_SYNC_ROUTE_INFO) => {
                 // Only a direct neighbour synchronises with this node.

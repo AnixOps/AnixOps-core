@@ -406,11 +406,12 @@ impl Node {
     /// Puts this node's NAT type into its route information, and whether
     /// others may try to reach it: a node that listens always may, one that
     /// does not only when hole punching can work for it (a measured cone or
-    /// no NAT; spec §20.3). The version goes up when this changes.
+    /// no NAT; spec §20.3). With `node.p2p` off it always asks not to be
+    /// reached (spec §20.3.1). The version goes up when this changes.
     pub(super) fn announce_nat(&mut self, now: Instant) {
         let nat_type = self.nat.info().nat_type;
         let listens = self.settings.role == Role::Full && !self.settings.listen.is_empty();
-        let disable = !(listens || self.nat.punchable());
+        let disable = !self.settings.p2p || !(listens || self.nat.punchable());
         let own = self.sync.own();
         if own.udp_nat == nat_type && own.features.disable_p2p == disable {
             return;
@@ -446,7 +447,9 @@ impl Node {
     /// Asks new neighbours for their listening ports and has the driver
     /// measure the NAT when it is due (spec §20.1).
     pub(super) fn nat_round(&mut self, rng: &dyn SecureRandom, now: Instant) {
-        if self.withdrawn || self.waits_for_native_keys() {
+        // With `node.p2p` off nothing is measured: no neighbour is asked
+        // for its ports, no STUN request goes out, no punch socket opens.
+        if !self.settings.p2p || self.withdrawn || self.waits_for_native_keys() {
             return;
         }
         // Only connections whose underlay address the driver told: the

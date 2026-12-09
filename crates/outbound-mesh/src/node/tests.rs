@@ -2727,6 +2727,126 @@ fn ask_punch(net: &mut Net, node: usize, method: u32, body: Vec<u8>) -> Result<V
     net.nodes[node].serve(101, &descriptor, &request, now)
 }
 
+/// A listening node with `node.p2p` set as given.
+fn listening_p2p(address: &str, p2p: bool) -> MeshSettings {
+    let mut settings = listening(address, false);
+    settings.p2p = p2p;
+    settings
+}
+
+#[test]
+fn with_p2p_off_a_listening_node_announces_disable_p2p() {
+    let net = Net::with(vec![
+        listening_p2p("10.144.0.1/24", true),
+        listening_p2p("10.144.0.2/24", false),
+    ]);
+    assert!(!net.nodes[0].own_info().features.disable_p2p);
+    assert!(net.nodes[1].own_info().features.disable_p2p);
+}
+
+#[test]
+fn with_p2p_off_the_direct_and_punch_services_are_not_offered() {
+    let mut net = Net::with(vec![listening_p2p("10.144.0.1/24", false)]);
+    net.nodes[0].set_listeners(&bound());
+    net.nodes[0].set_local_networks(&[IpNet::parse("192.168.1.7/24").unwrap()]);
+    let hole = direct::HolePunchRequest {
+        connector: "198.51.100.7:40000".parse().unwrap(),
+        listener_port: 11010,
+    };
+    for (method, body) in [
+        (direct::METHOD_GET_IP_LIST, Vec::new()),
+        (direct::METHOD_SEND_UDP_HOLE_PUNCH_PACKET, hole.encode()),
+    ] {
+        assert_eq!(
+            ask(&mut net, 0, method, body),
+            Err(RpcError::InvalidMethod),
+            "method {method}"
+        );
+    }
+    for method in [
+        direct::METHOD_SELECT_PUNCH_LISTENER,
+        direct::METHOD_SEND_PUNCH_PACKET_CONE,
+    ] {
+        assert_eq!(
+            ask_punch(&mut net, 0, method, Vec::new()),
+            Err(RpcError::InvalidMethod),
+            "method {method}"
+        );
+    }
+    // Nothing was sent as a result.
+    net.settle();
+    assert!(net.punches.is_empty() && net.cones.is_empty());
+    // The same node with the switch on answers the first call.
+    let mut on = Net::with(vec![listening_p2p("10.144.0.1/24", true)]);
+    on.nodes[0].set_listeners(&bound());
+    assert!(ask(&mut on, 0, direct::METHOD_GET_IP_LIST, Vec::new()).is_ok());
+}
+
+#[test]
+fn with_p2p_off_no_nat_is_measured_and_no_punch_socket_opens() {
+    for (p2p, measures) in [(true, true), (false, false)] {
+        let mut settings = settings("10.144.0.2/24", false);
+        settings.stun = vec!["192.0.2.1:3478".into()];
+        settings.p2p = p2p;
+        let mut net = Net::with(vec![settings]);
+        net.nodes[0].set_local_networks(&[IpNet::parse("192.168.1.7/24").unwrap()]);
+        for _ in 0..3 {
+            net.tick(Duration::from_secs(1));
+        }
+        assert_eq!(
+            !net.opens.is_empty() || !net.probes.is_empty(),
+            measures,
+            "p2p {p2p}"
+        );
+        assert!(net.nodes[0].own_info().features.disable_p2p);
+    }
+}
+
+#[test]
+fn with_p2p_off_a_member_is_not_tried_and_shows_the_local_reason() {
+    // 0 and 1 are legacy full nodes (they try every member); 2 has the
+    // switch off. 0 and 2 are not neighbours: 1 relays between them.
+    let mut net = Net::with(vec![
+        listening_p2p("10.144.0.1/24", true),
+        listening_p2p("10.144.0.2/24", true),
+        listening_p2p("10.144.0.3/24", false),
+    ]);
+    for node in &mut net.nodes {
+        node.set_listeners(&bound());
+        node.set_local_networks(&[IpNet::parse("192.168.1.7/24").unwrap()]);
+    }
+    net.link(0, 1);
+    net.link(1, 2);
+    net.settle();
+    for _ in 0..10 {
+        net.tick(Duration::from_secs(1));
+    }
+    let shown = |net: &Net, node: usize, peer: u32| {
+        let status = net.nodes[node].direct_status(peer).unwrap();
+        (status.state, status.reason)
+    };
+    // 2 tries nobody and names its own setting; its configured link
+    // stays up.
+    assert_eq!(
+        shown(&net, 2, 100),
+        (
+            direct::State::Disabled,
+            Some(direct::Reason::LocalDisableP2p)
+        )
+    );
+    assert_eq!(shown(&net, 2, 101), (direct::State::Connected, None));
+    assert!(net.dials.iter().all(|(node, ..)| *node != 2));
+    // 0 sees that 2 asks not to be connected to and does not try it.
+    assert_eq!(
+        shown(&net, 0, 102),
+        (
+            direct::State::Disabled,
+            Some(direct::Reason::PeerDisableP2p)
+        )
+    );
+    assert!(net.dials.iter().all(|(_, peer, ..)| *peer != 102));
+}
+
 #[test]
 fn the_punch_service_serves_methods_one_and_two_only() {
     let mut net = Net::with(vec![listening("10.144.0.1/24", false)]);

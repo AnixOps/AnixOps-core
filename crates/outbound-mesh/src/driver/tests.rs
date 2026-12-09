@@ -934,6 +934,7 @@ async fn a_repeated_syn_gets_the_same_sack_and_no_new_session() {
         events,
         next_conn: Arc::new(AtomicU64::new(1)),
         stun: StunWaiters::default(),
+        p2p: true,
     };
     let server = tokio::spawn(serve_udp(Arc::new(socket), shared));
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1131,6 +1132,7 @@ fn test_shared() -> (Shared, mpsc::Receiver<Event>) {
             events,
             next_conn: Arc::new(AtomicU64::new(1)),
             stun: StunWaiters::default(),
+            p2p: true,
         },
         event_rx,
     )
@@ -1178,6 +1180,35 @@ async fn a_listener_answers_binding_requests_with_the_source_address_and_not_too
     sleep(Duration::from_millis(1100)).await;
     client.send(&bad).await.unwrap();
     assert_eq!(stun_answer(&client, id).await, None);
+    server.abort();
+}
+
+#[tokio::test]
+async fn with_p2p_off_a_listener_answers_no_binding_request_but_still_takes_a_syn() {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let (mut shared, _events) = test_shared();
+    shared.p2p = false;
+    let server = tokio::spawn(serve_udp(Arc::new(socket), shared));
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    client.connect(address).await.unwrap();
+    let id = [9u8; 12];
+    client.send(&stun::binding_request(&id)).await.unwrap();
+    assert_eq!(stun_answer(&client, id).await, None);
+    // A configured peer still connects: the Syn gets its Sack.
+    let mut buffer = [0u8; 64];
+    client.send(&udp::syn(7, 99)).await.unwrap();
+    let n = timeout(Duration::from_secs(2), client.recv(&mut buffer))
+        .await
+        .expect("a Sack")
+        .unwrap();
+    assert_eq!(
+        udp::parse(&buffer[..n]),
+        Datagram::Sack {
+            conn_id: 7,
+            magic: 99
+        }
+    );
     server.abort();
 }
 
