@@ -13,11 +13,6 @@ restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stam
 query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
   inj-event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> inj-event(IBegin(a, b, n, su, s, ka, kb)).
 
-(* 发起方也会被骗：攻击者伪造 B 的成员记录（换成自己的静态密钥）*)
-(* EXPECT: false *)
-query a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
-  inj-event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(a, b, n, su, s, sr, ka, kb, k1, k2)).
-
 (* 新会话的秘密泄露 *)
 (* EXPECT: false *)
 query attacker(sec_i).

@@ -8,7 +8,7 @@
 #
 # 环境变量：
 #   PROVERIF         ProVerif 可执行文件，默认取 PATH 里的 proverif
-#   FORMAL_TIMEOUT   单条 query 的时限（秒），默认 600（10 分钟）；超时记为「超时」，算不符
+#   FORMAL_TIMEOUT   单条 query 的时限（秒），默认 900（15 分钟）；超时记为「超时」，算不符
 #   FORMAL_DEADLINE  全部 query 的总预算（秒），默认 0（不限）；超出后不再派发新的 query，已派发的时限缩到剩余时间，
 #                    没来得及运行的记为「预算」，算不符。CI 用它保证整个 job 在 timeout-minutes 内跑完并留出收尾时间
 #   FORMAL_MEM_KB    单个 ProVerif 进程的虚拟内存上限（KiB，ulimit -v），默认 4194304（4 GiB）
@@ -29,7 +29,7 @@ set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
 export PROVERIF="${PROVERIF:-proverif}"
-export FORMAL_TIMEOUT="${FORMAL_TIMEOUT:-600}"
+export FORMAL_TIMEOUT="${FORMAL_TIMEOUT:-900}"
 case "$FORMAL_TIMEOUT" in ""|*[!0-9]*) echo "error: FORMAL_TIMEOUT 必须是非负整数（秒）" >&2; exit 2 ;; esac
 FORMAL_TIMEOUT=$(( 10#$FORMAL_TIMEOUT ))
 export FORMAL_TIMEOUT

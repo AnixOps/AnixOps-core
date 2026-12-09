@@ -18,7 +18,7 @@
 
 ## 2. 建模内容
 
-**参与者**：网络 CA（私钥 `kca`）、诚实节点 A、B（各自既是发起方也是响应方，进程可复制任意多次）、按场景加入的内部成员 C（泄露了静态私钥的合法成员：`hs-base`、`hs-fs`、`f8-identity`）、响应方 R 与带吊销状态的节点 F、G、H、E（证书与网络图场景）。攻击者控制全部信道，知道所有公开数据（证书、成员记录、过渡项都是网络 CA 的签名数据），除场景明确泄露的以外没有任何私钥。
+**参与者**：网络 CA（私钥 `kca`）、诚实节点 A、B（`hs-base` 里各自既是发起方也是响应方；其余带泄露的场景是单向拓扑，见 §3 第 16 条；进程可复制任意多次）、按场景加入的内部成员 C（泄露了静态私钥的合法成员：`hs-insider`、`hs-insider-rev`、`hs-fs-insider`、`f8-identity`）、响应方 R 与带吊销状态的节点 F、G、H、E（证书与网络图场景）。攻击者控制全部信道，知道所有公开数据（证书、成员记录、过渡项都是网络 CA 的签名数据），除场景明确泄露的以外没有任何私钥。
 
 **握手**（§3.3、§3.4）：`<- s … -> e, es, e1, s, ss <- e, ee, ekem1, se` 的全部 token，以及 `MixHash`、`MixKey`（HKDF 输出的链密钥与 AEAD 密钥分开建模）、`EncryptAndHash`（AEAD 的 nonce、AD 为当前 `h`；`e1` 与 `s` 使用 nonce 0 与 1，与 §3.3 一致）、`Split`。prologue 为 `"mesh-native" ‖ version ‖ suite_id ‖ network_id`（§3.4.1），标签与版本字节是固定常量。消息 1 载荷含 `suite_id`、`sender_index`、`timestamp`、证书；消息 2 载荷含 `suite_id`、`sender_index`、`receiver_index`、证书；包头 `sender_index` / `receiver_index` 与载荷中的认证值逐一核对。密钥确认（§3.10）：发起方发出第一个用新密钥加密的包，响应方收到后才发送数据。
 
@@ -55,16 +55,29 @@
 5. **小阶点、非规范编码、全 0 DH 输出的拒绝**（§2.2 规则 11、§3.6）不建模；DH 在符号模型里是理想群。`sign_pub` 只进入证书与 `core_hash`，握手不使用（§2.1：它签的是候选集等握手之外的消息）。
 6. **不建模**：分片与重组、MAC1 / MAC2 / cookie 与限速（§3.5、§3.7）、会话计时器与重握手（§3.10）、计数器与重放窗口（§4.4）、同时发起（glare）、握手载荷里的 `graph_version` 与保留字段、转发帧。§16「局限」已写明这些由测试与限速证明，不由 ProVerif 证明。MAC1 只依赖公开信息，不提供认证，不影响本目录的任何结论。
 7. **`es` / `se` token 按 Noise 约定**：`es = DH(e_I, s_R)`（发起方 `DH(e, rs)`，响应方 `DH(s, re)`），`se = DH(s_I, e_R)`（发起方 `DH(s, re)`，响应方 `DH(e, rs_I)`）。§3.3 的表格已按两侧视角写明，模型的每个 DH 与表格一一对应。
-8. **会话数不设上限，但参与者数量固定**（每个场景至多 6 个节点；`hs-base`、`hs-fs` 含内部成员 C）。
+8. **会话数不设上限，但参与者数量固定**（每个场景至多 6 个节点）。
 9. **不建模的 §3.8 检查**：第 5 点末尾「`rec` 已启用的通告前缀被证书 `advertise` 包含」（前缀是授权内容 `auth` 的一部分，模型把授权内容抽象成一个常量，包含关系无从表达）；第 5 点 (a) 里「`role`、`caps`、虚拟地址与记录中的副本相同」（并入 `auth_hash` 的抽象：`auth_hash` 相等即视为这些相同）。这两项由测试向量 V23 覆盖。
 10. **prologue 里 `"mesh-native"` 标签与 version 字节是固定常量**，建模为进入 prologue 的两个常量；v1 里它们不变，所以不影响结论，版本升级才有意义。
 11. **只检查符号层面**：结论为 `true` 表示在该抽象与场景里没有攻击，不是计算安全性证明。
-12. **内部成员 C**：`hs-base`、`hs-fs`、`f8-identity` 里 C 是持有有效证书与记录、静态私钥对攻击者公开的合法成员；A、B 主动连 C、也接受 C 的握手，但不向 C 发送秘密（`tell = false`，响应方的 `hn1` / `hn2` 只含 A、B）。认证查询限定在诚实节点常量 A、B 上（ProVerif 不便表达「节点不等于 C」，所以按两个方向各写一条）。
+12. **内部成员 C**：`hs-insider`、`hs-insider-rev`、`hs-fs-insider`、`f8-identity` 里 C 是持有有效证书与记录、静态私钥对攻击者公开的合法成员；A、B 主动连 C、也接受 C 的握手，但不向 C 发送秘密（`tell = false`，响应方的 `hn1` / `hn2` 只含 A、B）。认证查询限定在诚实节点常量 A、B 上（ProVerif 不便表达「节点不等于 C」，所以按节点各写一条）。
 13. **ProVerif 设置与签名抽象（让饱和终止，不改变攻击者能力）**。第一版模型在最小的场景里也饱和不终止（几万条子句、内存耗尽）。定位用二分法在 CI 里做：只有同时做下面两件事才终止，单做一件都不行，所以两者缺一不可：
     - `set preciseActions = yesWithoutArgsInNames.`（`lib/prims.pvl`）：ProVerif 默认让 `new` 出来的名字带上此前**全部输入**作参数（`new er[st2 = …, srec = …, c3 = …]`），多轮输入的握手里每条子句因此带着层层嵌套的项，攻击者对每个输入的各种实例化相乘。该设置去掉名字的输入参数（仍保留会话号），输入的依赖改由 ProVerif 的「精确动作」事件记录；这是 ProVerif 自带的设置，不是对模型的削弱。
-    - `sign` 是私有函数，CA 泄露场景改用签名预言机。`kca` 在非泄露场景里从不进入攻击者知识，攻击者没有它就造不出签名，所以「sign 公开」与「sign 私有」等价；但 `sign` 公开时 ProVerif 为「攻击者自造签名」生成大量带 `attacker(kca)` 假设的子句，这些子句永远不可满足却被不断扩展。泄露场景（`hs-ca-compromise`、`hs-classical-realtime`、`hs-fs`、`hs-pq-classical-broken`、`hs-pq-both-broken-ctrl`）里原来的 `out(c, kca)` 换成 `CASignOracle(kca)`：攻击者可让 CA 对任意内容签名。`kca` 在模型里只用来签名和导出验签公钥，所以二者等价（攻击者持有 `kca` 的全部用处就是签名）。
+    - `sign` 是私有函数，CA 泄露场景改用签名预言机。`kca` 在非泄露场景里从不进入攻击者知识，攻击者没有它就造不出签名，所以「sign 公开」与「sign 私有」等价；但 `sign` 公开时 ProVerif 为「攻击者自造签名」生成大量带 `attacker(kca)` 假设的子句，这些子句永远不可满足却被不断扩展。泄露场景（`hs-ca-compromise`、`hs-ca-compromise-init`、`hs-fs`、`hs-fs-insider`、`hs-pq-classical-broken`、`hs-pq-both-broken-ctrl`）里原来的 `out(c, kca)` 换成 `CASignOracle(kca)`：攻击者可让 CA 对任意内容签名。`kca` 在模型里只用来签名和导出验签公钥，所以二者等价（攻击者持有 `kca` 的全部用处就是签名）。
 14. **证书与网络图场景的发起方化简**。`cert-graph`、`cert-revoke`、`cert-revoke-ctrl` 的查询都只问响应方 R 接受了什么证书（`RAcceptC`，在 R 处理完消息 1 与图记录时就已发生），所以场景里的诚实发起方用 `InitM1`：只做到发出消息 1。发起方之后的步骤（验 R 的证书、处理消息 2、密钥确认包）不影响 R 对消息 1 的判定，也不泄露影响该判定的秘密。发起方一侧的证书检查由 `hs-base`、`cert-rot-old-graph` 等完整的 `Initiator` 覆盖。
 15. **过渡项路径开关 `trans`**。`Initiator` / `Responder` 的最后一个布尔参数控制是否包含「过渡项」路径（§3.8 第 5 点 (b)）。`cert-*` 场景为真；没有过渡项的场景（`hs-*`、`f7-*`、`f8-*`）为假：这些场景里攻击者没有任何 `mtrans` 签名，该路径不可达，去掉只是少生成永不可满足的子句。当前证书路径对成员记录的四项比较写成一次元组相等，避免 `&&` 的 else 分支被复制四份。
+16. **单向拓扑（饱和代价）**。同一份模型里「双向拓扑（A、B 互为发起方与响应方）」叠加「攻击者持有至少一把静态私钥或 CA 私钥」，ProVerif 2.05 在 4–7 GiB 内存与 25 分钟内不终止：CI 的实验运行里，双向 + 内部成员 C（认证类查询）、双向 + 阶段泄露（`attacker(sec_i)`）、双向 + 实时破解、双向 + 签名预言机都以内存耗尽或超时告终（run 48293694131、48293698677、48293703389）；同样的攻击者能力放进单向拓扑（A 发起、B 响应）后，每条查询 2–9 分钟、≤ 3.2 GiB。所以：
+    - 没有任何泄露的双向场景只有 `hs-base`（A→B、B→A 两个方向，两个响应方，认证与保密都证明），覆盖反射、跨方向混用会话与密钥；
+    - 带内部成员的认证与保密拆成 `hs-insider`（A 发起、B 响应）与 `hs-insider-rev`（B 发起、A 响应）两个单向场景，两个方向的同一组查询各证明一遍；
+    - 带泄露的场景（`hs-fs*`、`hs-pq-*`、`hs-kci-*`、`hs-classical-realtime`、`hs-ca-compromise*`）都是单向（A 发起、B 响应；`hs-kci-resp` 只有响应方）。
+    **后果**：带泄露的 `true` 结论（F3、F4、KCI 发起方侧）只对「A 发起、B 响应」这一方向证明；B 发起、A 响应的方向由对称性论证（两个节点的证书与记录除授权内容外同构，进程是同一个宏），没有在带泄露的场景里再跑一遍。带泄露、双向混用（例如泄露后同一节点同时是发起方与响应方）的联合场景**不在证明范围内**。这不是削弱攻击者：每个场景里攻击者的能力不变，只是诚实进程少了一个方向。
+17. **`sender_index` 与内部成员**：内部成员（攻击者持有其静态私钥）可以自选 `sender_index`，用同一个 index 发两条不同的消息 1（时间戳不同，不违反时间戳规则）。那是该成员自己的行为，不是对诚实发起方消息的重放。所以「一条消息 1 至多一个会话」的查询（`RSess`）只限定在诚实发起方（证书里的节点名为 `nodeA` 或 `nodeB`）上，事件 `RSess(sender_index, 证书节点名, 标记)` 带着节点名；`hs-insider`、`hs-insider-rev` 各只问自己方向的诚实发起方（`RSess` 的节点参数写成常量）。
+18. **ProVerif 设置与场景裁剪（让饱和终止的其余手段）**：
+    - `noselect a: scalar; attacker(pubof(a)).`（`lib/prims.pvl`）：ProVerif 对每次运行都提示「选择函数在 `attacker(pubof(a))` 上不终止，试试 noselect」。该声明只改变规则选择的求解策略，不增删规则，也就不改变攻击者能力与查询含义。
+    - 证书 / 网络图场景的 `InitM1`、`tail` 开关、`trans` 开关见第 14、15 条；只做到消息 1 或只检查接受事件的场景，其查询只涉及已发生的接受事件。
+    - **否定结论的单调性**：查询预期为 `false`（找到攻击）时，在更弱的攻击者（或更少的诚实进程）里就找到的攻击，在更强的攻击者里同样存在。下面两处据此裁剪，只对 `false` 结论使用，从不用于 `true` 结论：
+      - `hs-classical-realtime`：只交出双方静态 X25519 标量；不再交出握手临时标量和 CA 私钥（交出它们时每条查询耗尽 4–7 GiB）。三条攻击（冒充发起方、冒充响应方、作为中间人读出 `sec_i`）只需静态私钥即可完成，所以结论仍是 `false`。CA 私钥的泄露由 `hs-ca-compromise*` 单独记录。
+      - `hs-ca-compromise` 与 `hs-ca-compromise-init`：CA 私钥泄露（`CASignOracle`）时，「响应方被冒充」与「会话秘密泄露」放在有响应方的场景；「发起方被冒充」拆到只有发起方 A 的场景：攻击只经过 A 的进程，加上响应方 B 的进程后 ProVerif 饱和耗尽 7 GiB（该查询单独约 8 秒）。拆开不削弱攻击者，只是去掉与该攻击无关的诚实进程。
+    - 单条 query 的默认时限是 15 分钟（`FORMAL_TIMEOUT`）：最慢的 `true` 查询在 CI 里约 9–10 分钟（两个进程并行）。
 
 ## 4. 性质 → 模型 → 查询 → 预期
 
@@ -72,29 +85,30 @@
 
 | 性质 | 模型与查询 | 预期 |
 | --- | --- | --- |
-| **F1** 双向认证（含内部成员 C；限定在攻击者不能破解经典 DH 与签名的模型内） | `hs-base` #1–#2 响应方认证发起方（非内射，A→B、B→A）、#3–#4 同上的内射版；#5–#6 发起方认证响应方（非内射）、#7–#8 内射版；#9–#10 密钥确认（响应方收到第一个包 ⇒ 发起方以同一对传输密钥完成握手） | true |
-| F1 的负面结果（§16 要求记录） | `hs-classical-realtime` #1、#2（握手时 X25519 与 Ed25519 已被实时破解，攻击者可冒充任一方）；#3（会话秘密也泄露） | false |
-| F1 的补充：CA 密钥泄露（T2） | `hs-ca-compromise` #1、#2、#3（新会话可被中间人） | false |
+| **F1** 双向认证（限定在攻击者不能破解经典 DH 与签名的模型内） | `hs-base` #1–#2 响应方认证发起方（非内射，A→B、B→A）、#3–#4 同上的内射版；#5–#6 发起方认证响应方（非内射）、#7–#8 内射版；#9–#10 密钥确认（响应方收到第一个包 ⇒ 发起方以同一对传输密钥完成握手） | true |
+| F1 含内部成员 C（单向，见 §3 第 16 条） | `hs-insider`（A 发起、B 响应）与 `hs-insider-rev`（B 发起、A 响应）各 #1–#5：响应方认证发起方（非内射、内射）、发起方认证响应方（非内射、内射）、密钥确认 | true |
+| F1 的负面结果（§16 要求记录） | `hs-classical-realtime` #1、#2（握手时双方静态 X25519 私钥已泄露，攻击者可冒充任一方，见 §3 第 18 条）；#3（会话秘密也泄露） | false |
+| F1 的补充：CA 密钥泄露（T2） | `hs-ca-compromise` #1（响应方被冒充）、#2（新会话的秘密泄露）；`hs-ca-compromise-init` #1（发起方被冒充） | false |
 | F1 的补充：KCI | `hs-kci-init` #1（内射）、#2（非内射孪生）：发起方静态密钥泄露，仍不能在其发起的会话里冒充响应方；`hs-kci-resp` #1：响应方静态密钥泄露，可向它冒充任一发起方（Noise IK 消息 1 的认证级别，已接受的残余，§15.3 第 23 点） | true / false |
-| **F2** 密钥保密（含内部成员 C） | `hs-base` #11（`sec_i`）、#12（`sec_r`） | true |
-| **F3** 前向保密：握手后泄露双方静态密钥（以及 CA 签名私钥）；场景含内部成员 C | `hs-fs` #1、#2 | true |
+| **F2** 密钥保密 | `hs-base` #11（`sec_i`）、#12（`sec_r`）；含内部成员 C：`hs-insider`、`hs-insider-rev` 各 #6、#7 | true |
+| **F3** 前向保密：握手后泄露双方静态密钥（以及 CA 签名私钥） | `hs-fs` #1、#2；场景含内部成员 C：`hs-fs-insider` #1、#2 | true |
 | **F4** 混合：经典全部破解、ML-KEM 安全 | `hs-pq-classical-broken` #1、#2（相位 1 泄露全部 X25519 标量与 CA 私钥） | true |
 | F4：ML-KEM 私钥泄露、X25519 安全 | `hs-pq-kem-broken` #1、#2 | true |
 | F4 对照：两者同时泄露 | `hs-pq-both-broken-ctrl` #1、#2 | false |
-| **F5** 抗重放（一条消息 1 至多建立一个会话；以时间戳不变式 restriction 为前提，见 §3 第 1 条） | `hs-base` #13 | true |
+| **F5** 抗重放（一条消息 1 至多建立一个会话；以时间戳不变式 restriction 为前提，见 §3 第 1 条） | `hs-base` #13；`hs-insider` #8、`hs-insider-rev` #8（限定诚实发起方，§3 第 17 条） | true |
 | F5 对照与残余 | `hs-replay-ctrl` #1（无时间戳规则，重放得第二个会话）；`hs-replay-restart` #1（响应方重启丢失状态，§15.3 第 13 点） | false |
 | **F6** 吊销后不可建连 | `cert-graph` #1（已吊销节点的证书不被接受）、#2（过期窗口的证书不被接受，含有过渡项的节点）；`cert-revoke` #1（代数号低于 `min_generation` 的旧证书，即使续签项错误地列出它） | true |
 | F6 对照 | `cert-revoke-ctrl` #1（不检查吊销状态，旧证书经续签项被接受） | false |
 | **F7** 套件与网络绑定 | `f7-binding` #1（内射）、#2（非内射孪生）（证书网络 ID 检查与记录检查都关掉，仅靠 prologue） | true |
 | F7 对照 | `f7-binding-ctrl` #1（prologue 不绑定网络与套件） | false |
-| **F8** 身份映射 | `hs-base` #14、#15（节点与静态公钥确由 CA 签发）、#16（同一次接受里握手静态公钥等于证书静态公钥，F8 的字面形式）；`f8-identity` #1（含合法内部成员 C 拿 A 的证书配自己的静态密钥） | true |
+| **F8** 身份映射 | `hs-base` #14、#15（节点与静态公钥确由 CA 签发）、#16（同一次接受里握手静态公钥等于证书静态公钥，F8 的字面形式）；`hs-insider*` 各 #9–#11（同三条，含内部成员 C）；`f8-identity` #1（含合法内部成员 C 拿 A 的证书配自己的静态密钥） | true |
 | F8 对照 | `f8-identity-ctrl` #1（关掉第 3 点与第 5 点的检查） | false |
 | **F9** 证书与网络图一致 | `cert-graph` #4（被接受的证书只能是当前记录的证书，或过渡项列出的旧证书）；`cert-revoke` #2（被吊销的静态公钥不能靠换证书建立会话）、#3（被吊销的旧密钥不能经轮换项复活旧证书） | true |
 | F9 对照 | `cert-revoke-ctrl` #2、#3 | false |
 | **F10** 授权收回后旧证书不可用 | `cert-graph` #3（授权内容为旧值的证书，既不能经当前证书路径，也不能经被错误写入的续签过渡项路径；`auth_hash` 一支）；`cert-revoke` #1（`min_generation` 一支） | true |
 | 轮换期间的发起方侧（§2.6 第 4 点补充） | `cert-rot-old-graph` #1（旧图的发起方接受轮换节点：节点按 `rs` 对应的旧证书出示）；#2（被接受的静态公钥确由 CA 签发） | false / true |
 | 同上的对照（补充前的行为） | `cert-rot-old-graph-ctrl` #1（节点出示新证书，旧图发起方在 §3.8 第 3 点拒绝）；#2（节点作为响应方确实接受了消息 1，保证 #1 不是别处断了） | true / false |
-| 可达性对照（保证上面的 true 不是空真） | `hs-base` #17–#19（A↔B 握手走得完、A 与 C 的握手也走得通）；`hs-fs` #3、#4；`hs-kci-init` #3；`hs-pq-classical-broken` #3、`hs-pq-kem-broken` #3；`f7-binding` #3–#5（三个（网络, 套件）组合各自的诚实握手）；`f8-identity` #2、#3；`cert-graph` #5（新证书被接受）、#6（续签过渡项让旧证书可用）、#7（轮换项让旧证书与旧密钥可用）；`cert-revoke` #4–#6（F 的新证书、H 的新证书、E 经轮换项的旧证书） | false |
+| 可达性对照（保证上面的 true 不是空真） | `hs-base` #17–#18（A→B、B→A 握手走得完）；`hs-insider*` 各 #12（诚实握手）、#13（与内部成员 C 的握手也走得通）；`hs-fs` #3、`hs-fs-insider` #3；`hs-kci-init` #3；`hs-pq-classical-broken` #3、`hs-pq-kem-broken` #3；`f7-binding` #3–#5（三个（网络, 套件）组合各自的诚实握手）；`f8-identity` #2、#3；`cert-graph` #5（新证书被接受）、#6（续签过渡项让旧证书可用）、#7（轮换项让旧证书与旧密钥可用）；`cert-revoke` #4–#6（F 的新证书、H 的新证书、E 经轮换项的旧证书） | false |
 
 与 §16 的出入：
 
@@ -119,7 +133,7 @@ PROVERIF="$(bash formal/mesh-native/install-proverif.sh | tail -n 1)" bash forma
 PROVERIF=... FORMAL_VERBOSE=1 bash formal/mesh-native/run.sh hs-base cert-graph
 ```
 
-`run.sh` 的环境变量：`PROVERIF`、`FORMAL_TIMEOUT`（单条 query 秒数，默认 600）、`FORMAL_DEADLINE`（全部 query 的总预算秒数，默认不限，CI 设 6600：超出后不再派发新的 query，没来得及运行的记为「预算」，算不符）、`FORMAL_MEM_KB`（单个进程的 `ulimit -v`，默认 4 GiB）、`FORMAL_JOBS`、`FORMAL_MODELS`、`FORMAL_VERBOSE`。每条 query 单独起一个 ProVerif 进程，其余 query 删去、声明与 restriction 保留；拆开不改变结论，但内存不跨 query 累积，也能并行。
+`run.sh` 的环境变量：`PROVERIF`、`FORMAL_TIMEOUT`（单条 query 秒数，默认 900）、`FORMAL_DEADLINE`（全部 query 的总预算秒数，默认不限，CI 设 6600：超出后不再派发新的 query，没来得及运行的记为「预算」，算不符）、`FORMAL_MEM_KB`（单个进程的 `ulimit -v`，默认 4 GiB）、`FORMAL_JOBS`、`FORMAL_MODELS`、`FORMAL_QUERIES`、`FORMAL_VERBOSE`。每条 query 单独起一个 ProVerif 进程，其余 query 删去、声明与 restriction 保留；拆开不改变结论，但内存不跨 query 累积，也能并行。
 
 书写约定：每条 `query` 的紧邻上一行（中间只许有空行）必须是 EXPECT 标注，`run.sh` 检查这一点；query 的切分依赖「行尾为 `.`」，所以 query 内部不得出现以 `.` 结尾的注释行。
 

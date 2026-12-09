@@ -23,7 +23,7 @@ name: Formal mesh-native handshake
 #
 # Time budget: ProVerif job timeout 150 min = toolchain build (cached afterwards)
 # + FORMAL_DEADLINE 110 min for all queries (run.sh stops dispatching and marks the
-# rest as over budget) + upload. Per-query limit defaults to 10 min.
+# rest as over budget) + upload. Per-query limit defaults to 15 min.
 
 on:
   push:
@@ -52,7 +52,7 @@ on:
         type: boolean
         default: false
       timeout_min:
-        description: Time limit per query in minutes (empty = 10)
+        description: Time limit per query in minutes (empty = 15)
         type: string
         default: ""
       mem_mib:

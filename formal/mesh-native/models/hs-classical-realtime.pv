@@ -1,7 +1,9 @@
 (* hs-classical-realtime：规格 §16 要求记录的负面结果。握手进行时攻击者已能实时破解经典原语：
-   所有 X25519 标量（静态与临时）与网络 CA 签名私钥在相位 0 就交给攻击者（即握手进行时，
-   不是握手之后）。HFS 不提供后量子认证（§3.9 第 3 点、§15.3 第 1 点），所以 F1 不成立、攻击者可以冒充一方。
-   这些「false」是预期的，用来证明模型能看到这类攻击。 *)
+   这里给攻击者双方的静态 X25519 标量（相位 0 就交出）。HFS 不提供后量子认证（§3.9 第 3 点、§15.3 第 1 点），所以 F1 不成立、攻击者可以冒充一方。
+   这些「false」是预期的，用来证明模型能看到这类攻击。
+   攻击者的能力只取静态私钥：三条查询的攻击（用 sB 冒充 B 给 A，用 sA 冒充 A 给 B，作为中间人读出 sec_i）只用静态私钥就能完成；
+   结论 false 表示「存在攻击」，对更弱的攻击者成立就对更强的攻击者成立（单调），所以不再额外交出握手临时标量与 CA 签名私钥
+   （交出它们时 ProVerif 的饱和不终止，见 README §3 第 18 条；CA 私钥泄露见 hs-ca-compromise*）。 *)
 
 (* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
    规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
@@ -39,6 +41,4 @@ process
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
   | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
   | (out(c, sA); out(c, sB))
-  | (!(get tab_eph(y: scalar) in out(c, y)))
-  | CASignOracle(kca)
   )
