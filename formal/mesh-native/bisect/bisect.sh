@@ -23,7 +23,7 @@ tf_psign_noflags() { tf_psign "$1"; tf_noflags "$1"; }
 tf_psign_resp() { tf_psign "$1"; tf_resp "$1"; }
 tf_psign_noinwin() { tf_psign "$1"; tf_noinwin "$1"; }
 tf_psign_noflags_noinwin() { tf_psign "$1"; tf_noflags "$1"; tf_noinwin "$1"; }
-names="${BISECT_NAMES:-psign psign_noflags psign_resp psign_noinwin psign_noflags_noinwin}"
+names="${BISECT_NAMES:-base psign noflags psign_noflags psign_noinwin}"
 for n in $names; do mk "$n"; done
 run() {
   local n="$1" s e rc

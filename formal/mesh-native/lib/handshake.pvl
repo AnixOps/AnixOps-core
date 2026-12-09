@@ -102,7 +102,7 @@ let Initiator(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
   let h2 = mixh(h1, rspubb) in
   let epb = pb(pubof(e)) in
   let h3 = mixh(h2, epb) in
-  let esv = pb(dh(rs, e)) in
+  let esv = sb(dh(rs, e)) in
   let ck1 = kdf_ck(h0, esv) in
   let k1 = kdf_k(h0, esv) in
   let c1 = aenc(k1, n0, h3, kpkb(kempub(ksk))) in
@@ -110,7 +110,7 @@ let Initiator(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
   let spubI = pb(pubof(sI)) in
   let c2 = aenc(k1, n1, h4, spubI) in
   let h5 = mixh(h4, c2) in
-  let ssv = pb(dh(rs, sI)) in
+  let ssv = sb(dh(rs, sI)) in
   let ck2 = kdf_ck(ck1, ssv) in
   let k2 = kdf_k(ck1, ssv) in
   let c3 = aenc(k2, n0, h5, p1(suite, sidx, ts, certI)) in
@@ -121,14 +121,14 @@ let Initiator(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
   if rcv = sidx then
   let pb(er) = erb in
   let h7 = mixh(h6, erb) in
-  let eev = pb(dh(er, e)) in
+  let eev = sb(dh(er, e)) in
   let ck3 = kdf_ck(ck2, eev) in
   let k3 = kdf_k(ck2, eev) in
   let kctb(ct) = adec(k3, n0, h7, c4) in
   let h8 = mixh(h7, c4) in
   let kssv = decaps(ksk, ct) in
   let ck4 = kdf_ck(ck3, kssv) in
-  let sev = pb(dh(er, sI)) in
+  let sev = sb(dh(er, sI)) in
   let ck5 = kdf_ck(ck4, sev) in
   let k5 = kdf_k(ck4, sev) in
   let p2(suite2, sidxr2, rcv2, certRr) = adec(k5, n0, h8, c5) in
@@ -186,13 +186,13 @@ let RFin2(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: b
   insert tab_eph(er);
   let erb = pb(pubof(er)) in
   let h7 = mixh(h6, erb) in
-  let eev = pb(dh(ei, er)) in
+  let eev = sb(dh(ei, er)) in
   let ck3 = kdf_ck(ck2, eev) in
   let k3 = kdf_k(ck2, eev) in
   let c4 = aenc(k3, n0, h7, kctb(kct(kpk, kr))) in
   let h8 = mixh(h7, c4) in
   let ck4 = kdf_ck(ck3, kss(kpk, kr)) in
-  let sev = pb(dh(si, er)) in
+  let sev = sb(dh(si, er)) in
   let ck5 = kdf_ck(ck4, sev) in
   let k5 = kdf_k(ck4, sev) in
   let c5 = aenc(k5, n0, h8, p2(suite, sidxr, sidx, certRr)) in
@@ -245,7 +245,7 @@ let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
   let myb = pb(pubof(sR)) in
   let h2 = mixh(h1, myb) in
   let h3 = mixh(h2, epb) in
-  let esv = pb(dh(ei, sR)) in
+  let esv = sb(dh(ei, sR)) in
   let ck1 = kdf_ck(h0, esv) in
   let k1 = kdf_k(h0, esv) in
   let kpkb(kpk) = adec(k1, n0, h3, c1) in
@@ -253,7 +253,7 @@ let Responder(vkca: spkey, nid: bitstring, suite: bitstring, pr: bitstring, curv
   let spubIb = adec(k1, n1, h4, c2) in
   let h5 = mixh(h4, c2) in
   let pb(si) = spubIb in
-  let ssv = pb(dh(si, sR)) in
+  let ssv = sb(dh(si, sR)) in
   let ck2 = kdf_ck(ck1, ssv) in
   let k2 = kdf_k(ck1, ssv) in
   let p1(suite1, sidx, ts, certI) = adec(k2, n0, h5, c3) in

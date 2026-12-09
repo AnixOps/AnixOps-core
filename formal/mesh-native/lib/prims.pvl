@@ -22,11 +22,12 @@ free sec_r: bitstring [private].   (* 响应方经 响应→发起 方向发送 
 
 (* ---------- X25519（§3.1）：只建模为标准 DH 等式；小阶点由规格 §2.2 规则 11 与 §3.6 排除，模型不含 ---------- *)
 
-const g: point.
-fun dh(point, scalar): point.
-equation forall a: scalar, b: scalar; dh(dh(g, a), b) = dh(dh(g, b), a).
-letfun pubof(a: scalar) = dh(g, a).
+type shared.     (* DH 共享秘密：与点分属不同类型，DH 输出不会再被当作点使用（Noise 从不这样做） *)
+fun pubof(scalar): point.
+fun dh(point, scalar): shared.
+equation forall a: scalar, b: scalar; dh(pubof(a), b) = dh(pubof(b), a).
 
+fun sb(shared): bitstring [data].      (* 共享秘密进入 Noise 的 MixKey 字节串 *)
 fun pb(point): bitstring [data].       (* 点放进 Noise 字节串 *)
 
 (* ---------- ML-KEM-768：抽象为封装 / 解封装（§3.1 第 3 点，§16 建模范围第 3 点）----------
