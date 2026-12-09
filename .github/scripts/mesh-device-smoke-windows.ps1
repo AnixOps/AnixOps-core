@@ -82,11 +82,36 @@ New-Item -ItemType Directory -Force -Path $mock | Out-Null
 # The workflow makes the certificates first (mesh-device-certs.sh, in Git
 # Bash): `bash` from here could be another one.
 if (-not (Test-Path -LiteralPath (Join-Path $certs "leaf.pem"))) { Fail "no certificates in $certs" }
-$server = Start-Process -PassThru -NoNewWindow python -ArgumentList @(
-    (Join-Path $root ".github\scripts\mesh-device-mock-control.py"),
+# Unbuffered, with the output in files: a start that fails or hangs on a slow
+# runner leaves something to read (the wait below prints it).
+$mockOut = Join-Path $Work "mock-control.out.log"
+$mockErr = Join-Path $Work "mock-control.err.log"
+function Show-Mock([string]$Header) {
+    Write-Host "::group::$Header"
+    foreach ($file in @($mockOut, $mockErr)) {
+        Write-Host "--- $file"
+        if (Test-Path -LiteralPath $file) { Get-Content -Tail 50 -LiteralPath $file }
+    }
+    Write-Host "::endgroup::"
+}
+$server = Start-Process -PassThru -NoNewWindow python `
+    -RedirectStandardOutput $mockOut -RedirectStandardError $mockErr -ArgumentList @(
+    "-u", (Join-Path $root ".github\scripts\mesh-device-mock-control.py"),
     "--cert", (Join-Path $certs "leaf.pem"), "--key", (Join-Path $certs "leaf.key"), "--dir", $mock)
 try {
-    Wait-For "the mock Control" 20 { Test-Path -LiteralPath (Join-Path $mock "port") }
+    $portFile = Join-Path $mock "port"
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $portFile)) {
+        if ($server.HasExited) {
+            Show-Mock "the mock Control exited"
+            Fail "the mock Control exited with code $($server.ExitCode) before it listened"
+        }
+        if ($stopwatch.Elapsed.TotalSeconds -ge 20) {
+            Show-Mock "the mock Control did not listen"
+            Fail "timed out waiting for the mock Control (process alive: $(-not $server.HasExited), pid $($server.Id))"
+        }
+        Start-Sleep -Milliseconds 250
+    }
     $control = "https://localhost:" + (Get-Content -Raw -LiteralPath (Join-Path $mock "port")).Trim()
     $binarySha = (Get-FileHash -Algorithm SHA256 -LiteralPath $Binary).Hash
     $wintunSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $Wintun).Hash
