@@ -145,9 +145,15 @@ mod tests {
         ];
         let subnet = net("100.65.4.0/24");
         let local = overlap_source(&subnet, true, &sources).unwrap();
-        assert_eq!((local.kind, local.interface.as_str()), (SourceKind::InterfaceAddress, "WLAN"));
+        assert_eq!(
+            (local.kind, local.interface.as_str()),
+            (SourceKind::InterfaceAddress, "WLAN")
+        );
         let foreign = overlap_source(&subnet, false, &sources).unwrap();
-        assert_eq!((foreign.kind, foreign.interface.as_str()), (SourceKind::Route, "Tailscale"));
+        assert_eq!(
+            (foreign.kind, foreign.interface.as_str()),
+            (SourceKind::Route, "Tailscale")
+        );
         // A local overlap without a read address falls back to a route.
         let only_route = &sources[..1];
         assert_eq!(

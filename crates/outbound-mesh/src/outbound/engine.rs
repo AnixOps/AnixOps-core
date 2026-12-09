@@ -145,11 +145,7 @@ impl MeshEngine {
     }
 
     /// [`Self::read_host_sources`] on `timing`.
-    pub fn read_host_sources_with(
-        self: &Arc<Self>,
-        read: HostReader,
-        timing: LocalTiming,
-    ) -> bool {
+    pub fn read_host_sources_with(self: &Arc<Self>, read: HostReader, timing: LocalTiming) -> bool {
         let mut reader = lock(&self.host_reader);
         if reader.is_some() {
             return false;
@@ -460,11 +456,13 @@ mod tests {
         };
         let read: HostReader = {
             let (calls, route) = (calls.clone(), route.clone());
-            Arc::new(move |_own: &[IpAddr]| match calls.fetch_add(1, Ordering::SeqCst) {
-                0 => None,
-                1 => Some(vec![route.clone()]),
-                _ => None,
-            })
+            Arc::new(
+                move |_own: &[IpAddr]| match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => None,
+                    1 => Some(vec![route.clone()]),
+                    _ => None,
+                },
+            )
         };
         let timing = LocalTiming {
             retry: Duration::from_millis(10),

@@ -227,11 +227,16 @@ pub(crate) fn conflicts_with(routes: &[String], sources: &[HostSource]) -> Vec<R
                 .iter()
                 .filter(|source| source.prefix.overlaps(&net))
                 .min_by(|a, b| {
-                    (a.kind as u8, std::cmp::Reverse(a.prefix.prefix()), &a.interface).cmp(&(
-                        b.kind as u8,
-                        std::cmp::Reverse(b.prefix.prefix()),
-                        &b.interface,
-                    ))
+                    (
+                        a.kind as u8,
+                        std::cmp::Reverse(a.prefix.prefix()),
+                        &a.interface,
+                    )
+                        .cmp(&(
+                            b.kind as u8,
+                            std::cmp::Reverse(b.prefix.prefix()),
+                            &b.interface,
+                        ))
                 })?;
             Some(RouteConflict {
                 route: route.clone(),
@@ -287,7 +292,8 @@ pub(crate) fn read_host_sources(own: &[IpAddr]) -> Option<Vec<HostSource>> {
     }
     // SAFETY: a valid table of `NumEntries` rows until `FreeMibTable`.
     let links: HashMap<u32, Link> = unsafe {
-        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
         rows.iter()
             .map(|row| {
                 let end = row
@@ -430,7 +436,14 @@ mod tests {
             (4, link("WLAN", false)),
             (7, link("Tailscale", true)),
             (9, link("AnixOps Mesh", true)),
-            (1, Link { alias: "Loopback".into(), is_virtual: false, is_loopback: true }),
+            (
+                1,
+                Link {
+                    alias: "Loopback".into(),
+                    is_virtual: false,
+                    is_loopback: true,
+                },
+            ),
         ])
     }
 
@@ -462,7 +475,11 @@ mod tests {
     }
 
     fn pair(source: &HostSource) -> (SourceKind, String, String) {
-        (source.kind, source.interface.clone(), source.prefix.to_string())
+        (
+            source.kind,
+            source.interface.clone(),
+            source.prefix.to_string(),
+        )
     }
 
     #[test]
@@ -473,9 +490,14 @@ mod tests {
             .map(pair)
             .collect();
         let address = |name: &str, prefix: &str| {
-            (SourceKind::InterfaceAddress, name.to_owned(), prefix.to_owned())
+            (
+                SourceKind::InterfaceAddress,
+                name.to_owned(),
+                prefix.to_owned(),
+            )
         };
-        let route = |name: &str, prefix: &str| (SourceKind::Route, name.to_owned(), prefix.to_owned());
+        let route =
+            |name: &str, prefix: &str| (SourceKind::Route, name.to_owned(), prefix.to_owned());
         assert_eq!(
             found,
             vec![
@@ -503,7 +525,9 @@ mod tests {
             &["10.100.0.5".parse().unwrap()],
             &[],
         );
-        assert!(found.iter().all(|source| source.interface != "AnixOps Mesh"));
+        assert!(found
+            .iter()
+            .all(|source| source.interface != "AnixOps Mesh"));
         // Without either, its routes would read as another program's.
         let unknown = host_sources(&routes, &links(), &machine().1, &[], &[]);
         assert!(unknown
@@ -535,10 +559,22 @@ mod tests {
 
     #[test]
     fn an_interface_without_a_name_is_named_by_its_index() {
-        let found = host_sources(&[route("100.64.0.0/10", 77, false)], &HashMap::new(), &[], &[], &[]);
+        let found = host_sources(
+            &[route("100.64.0.0/10", 77, false)],
+            &HashMap::new(),
+            &[],
+            &[],
+            &[],
+        );
         // Not known as virtual and no gateway: nothing.
         assert!(found.is_empty());
-        let found = host_sources(&[route("100.64.0.0/10", 77, true)], &HashMap::new(), &[], &[], &[]);
+        let found = host_sources(
+            &[route("100.64.0.0/10", 77, true)],
+            &HashMap::new(),
+            &[],
+            &[],
+            &[],
+        );
         assert_eq!(found[0].interface, "77");
     }
 
@@ -564,7 +600,12 @@ mod tests {
         assert_eq!(
             found
                 .iter()
-                .map(|c| (c.route.as_str(), c.kind, c.interface.as_str(), c.prefix.as_str()))
+                .map(|c| (
+                    c.route.as_str(),
+                    c.kind,
+                    c.interface.as_str(),
+                    c.prefix.as_str()
+                ))
                 .collect::<Vec<_>>(),
             vec![
                 ("100.65.9.0/24", "route", "Tailscale", "100.64.0.0/10"),
