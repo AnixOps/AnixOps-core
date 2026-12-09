@@ -1,0 +1,32 @@
+(* hs-replay-restart：F5 的残余。时间戳 restriction 按「响应方实例纪元」声明：同一纪元内同一时间戳至多接受一次。
+   响应方重启且没有持久化时间戳状态时（重启后的实例是另一个纪元 ep1 的响应方；符号模型没有时间，所以不用相位，让两个纪元的实例并存即可：旧实例接受过的消息 1 可以被新实例再接受），相位 0 记录下来的消息 1 在绝对时间窗口内（±1 小时，§3.7）
+   可被重放并再次被接受。对应规格 §15.3 第 13 点「重启后重放消息 1 的小窗口」。预期结果 false，作为已接受的残余记录。
+   绝对时间窗口本身在符号模型里没有时间，模型假设重放发生在窗口之内。 *)
+
+(* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
+   规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
+   ProVerif 不能表达带状态的集合检查与大小比较，所以把该不变式作为 restriction 声明（假设）；模型证明的是：
+   在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
+  event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
+(* EXPECT: false *)
+query s: bitstring, a: bitstring, st1: stamp, st2: stamp;
+  event(RSess(s, a, st1)) && event(RSess(s, a, st2)) ==> st1 = st2.
+
+process
+  new sA: scalar;
+  new sB: scalar;
+  let spA = pb(pubof(sA)) in
+  let spB = pb(pubof(sB)) in
+  let certA = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certB = mkcert(kca, nid1, nodeB, spB, sgB, auB, gen1, wBoth) in
+  let recA = mkrec(kca, v1, nid1, nodeA, spA, sgA, auRW, certA) in
+  let recB = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB) in
+  event CAIssued(nodeA, spA);
+  event CAIssued(nodeB, spB);
+  out(c, (vkof(kca), certA, certB, recA, recB));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, false)
+  | (!Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph1, ep1, nodeA, nodeB, true, true, true, false, false, false))
+  )

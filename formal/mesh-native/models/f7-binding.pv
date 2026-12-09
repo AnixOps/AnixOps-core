@@ -1,0 +1,53 @@
+(* f7-binding：套件与网络绑定（F7，规格 §16 F7；§3.4.1、§3.1 第 4 点）。同一对节点（同一批静态密钥、同一个 CA、同一张证书）
+   同时在三个「网络 ID / 套件 ID」组合下运行：(nid1, su1)、(nid2, su1)、(nid1, su2)。为只考察 prologue 这一道屏障，
+   把证书网络 ID 检查与成员记录检查都关闭（最坏情况：别的屏障全部失效）。
+   不同套件或不同网络 ID 的握手不能互相接受：响应方以某个（网络, 套件）接受，则发起方确实以同一（网络, 套件）发起。 *)
+
+(* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
+   规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
+   ProVerif 不能表达带状态的集合检查与大小比较，所以把该不变式作为 restriction 声明（假设）；模型证明的是：
+   在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
+  event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
+(* EXPECT: true *)
+query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  inj-event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> inj-event(IBegin(a, b, n, su, s, ka, kb)).
+
+(* 非内射的孪生查询：认证结论不依赖内射性引擎对 restriction 的处理 *)
+(* EXPECT: true *)
+query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> event(IBegin(a, b, n, su, s, ka, kb)).
+
+(* 可达性对照：三个（网络, 套件）组合各自的诚实握手都走得通，所以上面的 true 不是空真 *)
+(* EXPECT: false *)
+query tg: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  event(RAccept(tg, nodeA, nodeB, nid1, su1, s, ka, kb)) ==> false.
+
+(* EXPECT: false *)
+query tg: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  event(RAccept(tg, nodeA, nodeB, nid2, su1, s, ka, kb)) ==> false.
+
+(* EXPECT: false *)
+query tg: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  event(RAccept(tg, nodeA, nodeB, nid1, su2, s, ka, kb)) ==> false.
+
+process
+  new sA: scalar;
+  new sB: scalar;
+  let spA = pb(pubof(sA)) in
+  let spB = pb(pubof(sB)) in
+  let certA = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certB = mkcert(kca, nid1, nodeB, spB, sgB, auB, gen1, wBoth) in
+  let recA = mkrec(kca, v1, nid1, nodeA, spA, sgA, auRW, certA) in
+  let recB = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB) in
+  event CAIssued(nodeA, spA);
+  event CAIssued(nodeB, spB);
+  out(c, (vkof(kca), certA, certB, recA, recB));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, false, true, false, false, false)
+  | !Initiator(vkof(kca), nid2, su1, pro(nid2, su1), v1, t1, sA, certA, nodeA, nodeB, false, true, false, false, false)
+  | !Initiator(vkof(kca), nid1, su2, pro(nid1, su2), v1, t1, sA, certA, nodeA, nodeB, false, true, false, false, false)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false, false, false, true)
+  | !Responder(vkof(kca), nid2, su1, pro(nid2, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false, false, false, true)
+  | !Responder(vkof(kca), nid1, su2, pro(nid1, su2), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, false, false, false, false, true)
+  )

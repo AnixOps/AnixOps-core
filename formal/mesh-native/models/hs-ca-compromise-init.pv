@@ -1,0 +1,32 @@
+(* hs-ca-compromise-init：网络 CA 签名私钥在相位 0 泄露（T2，规格 §15.1、§15.3 第 7 点）时的发起方侧。
+   攻击者可令 CA 对任意内容签名（CASignOracle）：伪造 B 的成员记录与证书（换成自己的静态密钥），发起方 A 就会接受一个并非 B 发出的消息 2。
+   场景里只有发起方 A（没有响应方 B 的进程）：这条查询只涉及 A 的接受，攻击不需要 B 的任何进程，去掉 B 的进程不削弱攻击者，
+   只是少了一个与攻击无关的诚实进程（与 hs-ca-compromise 同时放着响应方时 ProVerif 的饱和不终止，见 README §3 第 18 条）。 *)
+
+(* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
+   规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
+   ProVerif 不能表达带状态的集合检查与大小比较，所以把该不变式作为 restriction 声明（假设）；模型证明的是：
+   在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
+  event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
+(* 发起方一侧的认证失效：攻击者伪造诚实节点 B 的成员记录与证书（换成自己的静态密钥），A 接受了一个并非 B 发出的消息 2 *)
+(* EXPECT: false *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  inj-event(IAccept(nodeA, nodeB, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(nodeA, nodeB, n, su, s, sr, ka, kb, k1, k2)).
+
+process
+  new sA: scalar;
+  new sB: scalar;
+  let spA = pb(pubof(sA)) in
+  let spB = pb(pubof(sB)) in
+  let certA = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certB = mkcert(kca, nid1, nodeB, spB, sgB, auB, gen1, wBoth) in
+  let recA = mkrec(kca, v1, nid1, nodeA, spA, sgA, auRW, certA) in
+  let recB = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB) in
+  event CAIssued(nodeA, spA);
+  event CAIssued(nodeB, spB);
+  out(c, (vkof(kca), certA, certB, recA, recB));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
+  | CASignOracle(kca)
+  )

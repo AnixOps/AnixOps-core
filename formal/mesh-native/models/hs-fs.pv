@@ -1,0 +1,46 @@
+(* hs-fs：前向保密（F3，规格 §16 F3；§3.9 第 1 点）。握手在相位 0 完成（双向拓扑：A、B 各自既是发起方也是响应方，不含内部成员）；进入相位 1 后，把双方的静态 X25519 私钥
+   与网络 CA 签名私钥全部交给攻击者（长期密钥日后泄露）。合法内部成员 C 在场的同一性质见 hs-fs-insider.pv。握手里的临时 X25519 密钥与临时 ML-KEM 私钥不泄露
+   （规格要求握手后销毁）。已完成会话的传输密钥仍须保密。 *)
+
+(* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
+   规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
+   ProVerif 不能表达带状态的集合检查与大小比较，所以把该不变式作为 restriction 声明（假设）；模型证明的是：
+   在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
+  event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
+(* F3：相位 1 泄露全部长期密钥后，两个方向的会话秘密仍然保密 *)
+(* EXPECT: true *)
+query attacker(sec_i).
+
+(* EXPECT: true *)
+query attacker(sec_r).
+
+(* 对照：握手能走完 *)
+(* EXPECT: false *)
+query n: bitstring, s: bitstring, sr: bitstring, k1: bitstring, k2: bitstring;
+  event(RConfirmed(nodeA, nodeB, n, s, sr, k1, k2)) ==> false.
+
+(* EXPECT: false *)
+query n: bitstring, s: bitstring, sr: bitstring, k1: bitstring, k2: bitstring;
+  event(RConfirmed(nodeB, nodeA, n, s, sr, k1, k2)) ==> false.
+
+process
+  new sA: scalar;
+  new sB: scalar;
+  let spA = pb(pubof(sA)) in
+  let spB = pb(pubof(sB)) in
+  let certA = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certB = mkcert(kca, nid1, nodeB, spB, sgB, auB, gen1, wBoth) in
+  let recA = mkrec(kca, v1, nid1, nodeA, spA, sgA, auRW, certA) in
+  let recB = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB) in
+  event CAIssued(nodeA, spA);
+  event CAIssued(nodeB, spB);
+  out(c, (vkof(kca), certA, certB, recA, recB));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeA, true, true, true, true, false)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
+  | (phase 1; out(c, sA); out(c, sB))
+  | (phase 1; CASignOracle(kca))
+  )

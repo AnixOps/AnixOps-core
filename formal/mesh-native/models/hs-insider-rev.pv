@@ -1,0 +1,96 @@
+(* hs-insider-rev：内部成员 C 在场的握手场景（B 发起、A 响应）。攻击者完全控制网络，是一个合法的内部成员 C：
+   C 的静态私钥已泄露给攻击者，证书与记录公开；响应方 A 接受 C 的握手，发起方 B 也会主动连 C（不对 C 发送秘密）。
+   F1、F2 的查询限定在诚实节点常量 A、B 上。除 C 的密钥外，攻击者没有任何私钥。
+   这是单向拓扑，是双向场景 hs-insider-bidi 的较小对照（后者的进程包含本场景的全部进程，同一组查询在两处都为 true）；保留它是因为它终止得快、内存小。 *)
+
+(* 时间戳规则（规格 §3.7 第 2、3 点）的不变式：同一实例纪元内，同一响应方对同一发起方的同一时间戳至多接受一次。
+   规格用「下界 floor + 最近 4 个已接受值」保证它：已接受的值要么仍在集合里，要么不高于 floor，两种情形都拒绝再次接受。
+   ProVerif 不能表达带状态的集合检查与大小比较，所以把该不变式作为 restriction 声明（假设）；模型证明的是：
+   在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
+restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
+  event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
+
+(* ---------- F1 双向认证（B 发起、A 响应）：响应方认证发起方（非内射、内射）、发起方认证响应方（非内射、内射）、密钥确认 ---------- *)
+
+(* EXPECT: true *)
+query tg: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  event(RAccept(tg, nodeB, nodeA, n, su, s, ka, kb)) ==> event(IBegin(nodeB, nodeA, n, su, s, ka, kb)).
+
+(* EXPECT: true *)
+query tg: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  inj-event(RAccept(tg, nodeB, nodeA, n, su, s, ka, kb)) ==> inj-event(IBegin(nodeB, nodeA, n, su, s, ka, kb)).
+
+(* EXPECT: true *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(nodeB, nodeA, n, su, s, sr, ka, kb, k1, k2)) ==> event(RRespond(nodeB, nodeA, n, su, s, sr, ka, kb, k1, k2)).
+
+(* EXPECT: true *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  inj-event(IAccept(nodeB, nodeA, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(nodeB, nodeA, n, su, s, sr, ka, kb, k1, k2)).
+
+(* EXPECT: true *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(RConfirmed(nodeB, nodeA, n, s, sr, k1, k2)) ==> event(IAccept(nodeB, nodeA, n, su, s, sr, ka, kb, k1, k2)).
+
+(* ---------- F2 密钥保密 ---------- *)
+
+(* EXPECT: true *)
+query attacker(sec_i).
+
+(* EXPECT: true *)
+query attacker(sec_r).
+
+(* ---------- F5 一条消息 1 至多建立一个会话 ---------- *)
+
+(* EXPECT: true *)
+query s: bitstring, st1: stamp, st2: stamp;
+  event(RSess(s, nodeB, st1)) && event(RSess(s, nodeB, st2)) ==> st1 = st2.
+
+(* ---------- F8 身份映射 ---------- *)
+
+(* EXPECT: true *)
+query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> event(CAIssued(a, ka)).
+
+(* EXPECT: true *)
+query a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> event(CAIssued(b, kb)).
+
+(* EXPECT: true *)
+query st: stamp, ka: bitstring, sp: bitstring;
+  event(RIdent(st, ka, sp)) ==> ka = sp.
+
+(* ---------- 可达性对照（否则上面的 true 可能是空真）---------- *)
+
+(* EXPECT: false *)
+query n: bitstring, s: bitstring, sr: bitstring, k1: bitstring, k2: bitstring;
+  event(RConfirmed(nodeB, nodeA, n, s, sr, k1, k2)) ==> false.
+
+(* B 与内部成员 C 的握手（C 为响应方）也走得通 *)
+(* EXPECT: false *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(nodeB, nodeC, n, su, s, sr, ka, kb, k1, k2)) ==> false.
+
+process
+  new sA: scalar;
+  new sB: scalar;
+  new sC: scalar;
+  let spA = pb(pubof(sA)) in
+  let spB = pb(pubof(sB)) in
+  let spC = pb(pubof(sC)) in
+  let certA = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certB = mkcert(kca, nid1, nodeB, spB, sgB, auB, gen1, wBoth) in
+  let certC = mkcert(kca, nid1, nodeC, spC, sgC, auRW, gen1, wBoth) in
+  let recA = mkrec(kca, v1, nid1, nodeA, spA, sgA, auRW, certA) in
+  let recB = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB) in
+  let recC = mkrec(kca, v1, nid1, nodeC, spC, sgC, auRW, certC) in
+  event CAIssued(nodeA, spA);
+  event CAIssued(nodeB, spB);
+  event CAIssued(nodeC, spC);
+  out(c, (vkof(kca), certA, certB, recA, recB));
+  out(c, (sC, certC, recC));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeA, true, true, true, true, false)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, nodeC, false, true, true, true, false)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
+  )

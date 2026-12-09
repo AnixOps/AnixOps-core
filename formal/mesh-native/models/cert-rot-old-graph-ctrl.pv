@@ -1,0 +1,37 @@
+(* cert-rot-old-graph-ctrl：cert-rot-old-graph 的对照组，记录规格 §2.6 第 4 点补充之前的缺口。场景相同，但轮换节点 E 在
+   `CERT_SWITCH_DELAY` 内收到以旧静态公钥为 `rs` 的消息 1 时，出示的是**新**证书（只按「当前证书」出示，不看 `rs` 对应哪一张）。
+   发起方 R 仍用旧图 v1（E 的记录是旧密钥与旧证书），在 §3.8 第 3 点（证书静态公钥等于握手静态公钥）失败，握手不成：
+   E 在这段时间内对旧图的对端不可达。 *)
+
+(* 发起方 R（旧图）永远不会接受 E：E 出示的新证书与握手用的旧静态公钥不符 *)
+(* EXPECT: true *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(nodeR, nodeE, n, su, s, sr, ka, kb, k1, k2)) ==> false.
+
+(* 对照：E 作为响应方确实接受了消息 1（所以上面的 true 不是因为握手在别处断了） *)
+(* EXPECT: false *)
+query tg: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
+  event(RAccept(tg, nodeR, nodeE, n, su, s, ka, kb)) ==> false.
+
+process
+  new sR: scalar;
+  new sE1: scalar;
+  new sE2: scalar;
+  let spR = pb(pubof(sR)) in
+  let spE1 = pb(pubof(sE1)) in
+  let spE2 = pb(pubof(sE2)) in
+  let certR = mkcert(kca, nid1, nodeR, spR, sgR, auR, gen1, wBoth) in
+  let certE1 = mkcert(kca, nid1, nodeE, spE1, sgE1, auE, gen1, wBoth) in
+  let certE2 = mkcert(kca, nid1, nodeE, spE2, sgE2, auE, gen2, wBoth) in
+  let recR2 = mkrec(kca, v2, nid1, nodeR, spR, sgR, auR, certR) in
+  let recE1 = mkrec(kca, v1, nid1, nodeE, spE1, sgE1, auE, certE1) in
+  let recE2 = mkrec(kca, v2, nid1, nodeE, spE2, sgE2, auE, certE2) in
+  let trE = mktrans(kca, v2, nodeE, certE1, krot, spE1, sgE1) in
+  event CAIssued(nodeE, spE1);
+  event CAIssued(nodeE, spE2);
+  out(c, (vkof(kca), certR, certE1, certE2));
+  out(c, (recR2, recE1, recE2, trE));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t2, sR, certR, nodeR, nodeE, false, true, true, true, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sE1, certE2, nodeE, ph0, ep0, nodeA, nodeB, true, true, true, false, true, true)
+  )

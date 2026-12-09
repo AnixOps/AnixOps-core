@@ -1,0 +1,47 @@
+(* cert-init-trans-ctrl：发起方一侧的过渡项路径（§3.8 第 5 点 (b)，发起方部分）。发起方 R 已采纳网络图 v2、当前时间点 t2，
+   网络图里两个节点的记录与过渡项都是公开数据：
+   - 节点 D：纯续签（密钥与授权不变）。v2 记录指向新证书 D2，面板为旧证书 D1 写了续签项。响应方 D 在 `CERT_SWITCH_DELAY` 内仍出示 D1，
+     所以 R 只能走 (b)：续签项的 core_hash 相等、auth_hash 相等；
+   - 节点 A：授权收窄。v2 记录指向新证书 A2（授权 auRO），面板**错误地**为旧证书 A1（授权 auRW）写了续签项（最坏情形）。响应方 A 出示 A1。
+     续签项还要求 core_hash 相等，而 core_hash 含授权内容，所以被拒；
+   发起方的轮换项分支在 idchk 之下不可达：发起方的 `rs` 取自 v2 记录（新密钥），出示旧密钥的旧证书会先在「证书公钥等于握手公钥」处被拒，
+   所以这里只覆盖续签项分支；轮换项与 auth_hash 相等检查的独立覆盖在响应方一侧（cert-graph 的节点 F 与 cert-graph-ctrl）。
+   对照组：发起方的 trans 开关为假（没有 (b) 路径），D 的旧证书不再被接受（第一条变为 true），证明 cert-init-trans 里的可达性确实来自 (b)。 *)
+
+(* D：没有 (b) 路径时，旧证书不被发起方接受 *)
+(* EXPECT: true *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(nodeR, nodeD, n, su, s, sr, ka, kb, k1, k2)) ==> false.
+
+(* A：授权收窄后的旧证书不被发起方接受，即使续签项（错误地）列着它 *)
+(* EXPECT: true *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  event(IAccept(nodeR, nodeA, n, su, s, sr, ka, kb, k1, k2)) ==> false.
+
+process
+  new sR: scalar;
+  new sD: scalar;
+  new sA: scalar;
+  let spR = pb(pubof(sR)) in
+  let spD = pb(pubof(sD)) in
+  let spA = pb(pubof(sA)) in
+  let certR = mkcert(kca, nid1, nodeR, spR, sgR, auR, gen1, wBoth) in
+  let certD1 = mkcert(kca, nid1, nodeD, spD, sgD, auD, gen1, wBoth) in
+  let certD2 = mkcert(kca, nid1, nodeD, spD, sgD, auD, gen2, wNew) in
+  let certA1 = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certA2 = mkcert(kca, nid1, nodeA, spA, sgA, auRO, gen3, wNew) in
+  let recR2 = mkrec(kca, v2, nid1, nodeR, spR, sgR, auR, certR) in
+  let recD2 = mkrec(kca, v2, nid1, nodeD, spD, sgD, auD, certD2) in
+  let recA2 = mkrec(kca, v2, nid1, nodeA, spA, sgA, auRO, certA2) in
+  let trD = mktrans(kca, v2, nodeD, certD1, krenew, spD, sgD) in
+  let trA = mktrans(kca, v2, nodeA, certA1, krenew, spA, sgA) in
+  event CAIssued(nodeD, spD);
+  event CAIssued(nodeA, spA);
+  out(c, (vkof(kca), certR, certD1, certD2, certA1, certA2));
+  out(c, (recR2, recD2, recA2, trD, trA));
+  (
+    !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, nodeD, false, true, true, true, false)
+  | !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, nodeA, false, true, true, true, false)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sD, certD1, nodeD, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
+  | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sA, certA1, nodeA, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
+  )

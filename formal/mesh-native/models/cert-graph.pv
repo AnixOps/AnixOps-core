@@ -1,0 +1,157 @@
+(* cert-graph：证书与网络图一致、吊销与授权收回、有效期（F6、F9、F10，规格 §16；§2.5–§2.7、§3.8 第 4、5 点）。
+
+   场景：响应方 R 已采纳网络图版本 2（v2）、当前时间点为 t2。网络图版本 1（v1）的记录与所有旧证书是公开数据，
+   攻击者全部持有（版本回滚由 §11.4 的单调规则挡住，模型里表现为 R 只采纳版本号等于 v2 的记录；该规则本身不在 ProVerif 证明范围内）。
+   图从 v1 到 v2 的变化（都由网络 CA 签名）：
+
+   - 节点 A：授权收窄（auRW → auRO）。新证书代数号 gen3。面板**还错误地**为旧证书写了一条续签过渡项（最坏情况）。
+     `core_hash` 含授权内容，所以续签项的 `core_hash` 相等检查与 `auth_hash` 相等检查都会拒绝旧证书（两道屏障，F10）。
+   - 节点 F：授权收窄（auRW → auRO）同时轮换静态密钥。面板**还错误地**为旧证书写了一条轮换项（最坏情况）。轮换项只要求
+     「公钥与项一致、`core_hash` 不等于记录」，授权变化恰好满足后者，所以这里**只有** `auth_hash` 相等检查能挡住旧证书（F10 的 `auth_hash` 一支，
+     对照组 cert-graph-ctrl 关掉该检查后旧证书被接受）。
+   - 节点 B：被吊销，v2 里没有它的记录（吊销在符号模型里表现为「正向记录已不存在」，见 README 的限制）（F6）。
+   - 节点 D：只续签（密钥与授权不变，新代数号、新有效期）。写了续签过渡项。旧证书经过渡项仍可被接受（正常路径）。
+   - 节点 E：静态密钥轮换（授权不变）。写了轮换项。旧证书与旧密钥经过渡项仍可被接受（正常路径）。
+   - 节点 X：旧证书的有效期窗口只覆盖 t1（t2 时已过期），写了续签过渡项；过渡项不能使过期证书复活（F6 的有效期部分）。
+
+   每个节点在 v2 下都有「旧证书」与「新证书」两个发起方实例（B 只有旧证书）。事件 RAcceptC 记录被接受的证书内容。 *)
+
+(* ---------- F6 证书吊销后不可建连 ---------- *)
+
+(* F6：B 在 v2 中已被吊销，任何出示 B 的证书的握手都不能被响应方接受 *)
+(* EXPECT: true *)
+query ch: bitstring, au: bitstring, w: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeB, ch, au, w, sp)) ==> false.
+
+(* F6（有效期）：有效期窗口为 wOld（t2 时已过期）的证书，任何节点都不能被接受，包括有过渡项的 X *)
+(* EXPECT: true *)
+query n: bitstring, ch: bitstring, au: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, n, ch, au, wOld, sp)) ==> false.
+
+(* ---------- F10 授权收回后旧证书不可用 ---------- *)
+
+(* F10：A 的授权已收窄，授权内容为旧值 auRW 的证书不能被接受，既不能经当前证书路径，也不能经（错误写入的）过渡项路径 *)
+(* EXPECT: true *)
+query ch: bitstring, w: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeA, ch, auRW, w, sp)) ==> false.
+
+(* F10（auth_hash 一支）：F 的授权收窄并轮换密钥，轮换项（错误地）列着旧证书：授权内容为旧值 auRW 的证书不能被接受；
+   这里 core_hash 不能挡（轮换项要求它与记录不同），只有 auth_hash 相等检查能挡 *)
+(* EXPECT: true *)
+query ch: bitstring, w: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeF, ch, auRW, w, sp)) ==> false.
+
+(* ---------- F9 证书与网络图一致 ---------- *)
+
+(* F9：被接受的证书只能是当前记录的证书（cert_hash 等于记录），或者过渡项列出的旧证书 *)
+(* EXPECT: true *)
+query n: bitstring, ch: bitstring, au: bitstring, w: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, n, ch, au, w, sp)) ==> event(CurCert(n, ch)) || event(TransOk(n, ch)).
+
+(* ---------- 可达性对照：正常路径确实能走通（否则上面的 true 可能是空真）---------- *)
+
+(* A 的新证书经当前证书路径被接受 *)
+(* EXPECT: false *)
+query ch: bitstring, w: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeA, ch, auRO, w, sp)) ==> false.
+
+(* D 的旧证书（窗口 wBoth）经续签过渡项被接受 *)
+(* EXPECT: false *)
+query ch: bitstring, au: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeD, ch, au, wBoth, sp)) ==> false.
+
+(* E 的旧证书与旧密钥（窗口 wBoth）经轮换项被接受 *)
+(* EXPECT: false *)
+query ch: bitstring, au: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeE, ch, au, wBoth, sp)) ==> false.
+
+(* F 的新证书经当前证书路径被接受（授权为新值 auRO） *)
+(* EXPECT: false *)
+query ch: bitstring, w: bitstring, sp: bitstring;
+  event(RAcceptC(ph1, nodeF, ch, auRO, w, sp)) ==> false.
+
+process
+  new sR: scalar;
+  new sA: scalar;
+  new sB: scalar;
+  new sD: scalar;
+  new sE1: scalar;
+  new sE2: scalar;
+  new sX: scalar;
+  new sF1: scalar;
+  new sF2: scalar;
+  let spR = pb(pubof(sR)) in
+  let spA = pb(pubof(sA)) in
+  let spB = pb(pubof(sB)) in
+  let spD = pb(pubof(sD)) in
+  let spE1 = pb(pubof(sE1)) in
+  let spE2 = pb(pubof(sE2)) in
+  let spX = pb(pubof(sX)) in
+  let spF1 = pb(pubof(sF1)) in
+  let spF2 = pb(pubof(sF2)) in
+  (* 证书 *)
+  let certR = mkcert(kca, nid1, nodeR, spR, sgR, auR, gen1, wBoth) in
+  let certA1 = mkcert(kca, nid1, nodeA, spA, sgA, auRW, gen1, wBoth) in
+  let certA2 = mkcert(kca, nid1, nodeA, spA, sgA, auRO, gen3, wNew) in
+  let certB1 = mkcert(kca, nid1, nodeB, spB, sgB, auB, gen1, wBoth) in
+  let certD1 = mkcert(kca, nid1, nodeD, spD, sgD, auD, gen1, wBoth) in
+  let certD2 = mkcert(kca, nid1, nodeD, spD, sgD, auD, gen2, wNew) in
+  let certE1 = mkcert(kca, nid1, nodeE, spE1, sgE1, auE, gen1, wBoth) in
+  let certE2 = mkcert(kca, nid1, nodeE, spE2, sgE2, auE, gen2, wNew) in
+  let certX1 = mkcert(kca, nid1, nodeX, spX, sgX, auX, gen1, wOld) in
+  let certX2 = mkcert(kca, nid1, nodeX, spX, sgX, auX, gen2, wNew) in
+  let certF1 = mkcert(kca, nid1, nodeF, spF1, sgF, auRW, gen1, wBoth) in
+  let certF2 = mkcert(kca, nid1, nodeF, spF2, sgF, auRO, gen2, wNew) in
+  (* 图版本 1 的记录（公开、已过时）*)
+  let recR1 = mkrec(kca, v1, nid1, nodeR, spR, sgR, auR, certR) in
+  let recA1 = mkrec(kca, v1, nid1, nodeA, spA, sgA, auRW, certA1) in
+  let recB1 = mkrec(kca, v1, nid1, nodeB, spB, sgB, auB, certB1) in
+  let recD1 = mkrec(kca, v1, nid1, nodeD, spD, sgD, auD, certD1) in
+  let recE1 = mkrec(kca, v1, nid1, nodeE, spE1, sgE1, auE, certE1) in
+  let recX1 = mkrec(kca, v1, nid1, nodeX, spX, sgX, auX, certX1) in
+  let recF1 = mkrec(kca, v1, nid1, nodeF, spF1, sgF, auRW, certF1) in
+  (* 图版本 2 的记录与过渡项 *)
+  let recR2 = mkrec(kca, v2, nid1, nodeR, spR, sgR, auR, certR) in
+  let recA2 = mkrec(kca, v2, nid1, nodeA, spA, sgA, auRO, certA2) in
+  let recD2 = mkrec(kca, v2, nid1, nodeD, spD, sgD, auD, certD2) in
+  let recE2 = mkrec(kca, v2, nid1, nodeE, spE2, sgE2, auE, certE2) in
+  let recX2 = mkrec(kca, v2, nid1, nodeX, spX, sgX, auX, certX2) in
+  let recF2 = mkrec(kca, v2, nid1, nodeF, spF2, sgF, auRO, certF2) in
+  let trA = mktrans(kca, v2, nodeA, certA1, krenew, spA, sgA) in
+  let trD = mktrans(kca, v2, nodeD, certD1, krenew, spD, sgD) in
+  let trE = mktrans(kca, v2, nodeE, certE1, krot, spE1, sgE1) in
+  let trX = mktrans(kca, v2, nodeX, certX1, krenew, spX, sgX) in
+  let trF = mktrans(kca, v2, nodeF, certF1, krot, spF1, sgF) in
+  event CAIssued(nodeA, spA);
+  event CAIssued(nodeB, spB);
+  event CurCert(nodeR, certhash(certR));
+  event CurCert(nodeA, certhash(certA2));
+  event CurCert(nodeD, certhash(certD2));
+  event CurCert(nodeE, certhash(certE2));
+  event CurCert(nodeX, certhash(certX2));
+  event CurCert(nodeF, certhash(certF2));
+  event TransOk(nodeA, certhash(certA1));
+  event TransOk(nodeD, certhash(certD1));
+  event TransOk(nodeE, certhash(certE1));
+  event TransOk(nodeX, certhash(certX1));
+  event TransOk(nodeF, certhash(certF1));
+  out(c, (vkof(kca), certR, certA1, certA2, certB1, certD1, certD2, certE1, certE2, certX1, certX2, certF1, certF2));
+  out(c, (recR1, recA1, recB1, recD1, recE1, recX1, recF1));
+  out(c, (recR2, recA2, recD2, recE2, recX2, recF2));
+  out(c, (trA, trD, trE, trX, trF));
+  (* 被吊销节点 B 的静态私钥已泄露 *)
+  out(c, sB);
+  (
+    !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, ph1, ep0, nodeA, nodeB, true, true, true, false, true, false)
+  | !InitM1(nid1, su1, pro(nid1, su1), sA, certA1, nodeA, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sA, certA2, nodeA, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sB, certB1, nodeB, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sD, certD1, nodeD, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sD, certD2, nodeD, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sE1, certE1, nodeE, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sE2, certE2, nodeE, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sX, certX1, nodeX, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sX, certX2, nodeX, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sF1, certF1, nodeF, nodeR, pubof(sR))
+  | !InitM1(nid1, su1, pro(nid1, su1), sF2, certF2, nodeF, nodeR, pubof(sR))
+  )
