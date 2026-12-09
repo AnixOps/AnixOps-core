@@ -2,7 +2,7 @@
 # TEMPORARY: bisect ProVerif saturation blow-up. Removed before the final commit.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"; root="$here/.."
-PV="${PROVERIF:-proverif}"; T="${BISECT_T:-120}"
+PV="${PROVERIF:-proverif}"; T="${BISECT_T:-45}"
 out="$here/out"; rm -rf "$out"; mkdir -p "$out"
 mk() { # name  (reads transformation from function tf_<name>)
   local n="$1"; local f="$out/$n.pv"
@@ -23,7 +23,9 @@ tf_psign_noflags() { tf_psign "$1"; tf_noflags "$1"; }
 tf_psign_resp() { tf_psign "$1"; tf_resp "$1"; }
 tf_psign_noinwin() { tf_psign "$1"; tf_noinwin "$1"; }
 tf_psign_noflags_noinwin() { tf_psign "$1"; tf_noflags "$1"; tf_noinwin "$1"; }
-names="${BISECT_NAMES:-base psign noflags psign_noflags psign_noinwin}"
+tf_verb_psign() { tf_psign "$1"; tf_verb "$1"; }
+tf_verb_psign_resp() { tf_psign "$1"; tf_resp "$1"; tf_verb "$1"; }
+names="${BISECT_NAMES:-verb_psign verb_psign_resp}"
 for n in $names; do mk "$n"; done
 run() {
   local n="$1" s e rc
@@ -34,3 +36,36 @@ run() {
 }
 export -f run; export out PV T
 printf '%s\n' $names | xargs -P 4 -I{} bash -c 'run {}' | tee "$out/summary.txt"
+
+for n in $names; do
+  case "$n" in verb*)
+    echo "=== histogram of conclusions: $n"
+    python3 - "$out/$n.log" <<'PY'
+import sys,re,collections
+txt=open(sys.argv[1],errors='replace').read()
+blocks=txt.split('\n\n')
+hist=collections.Counter(); hyp=collections.Counter(); samples=[]
+for b in blocks:
+    if not b.startswith('Rule with'): continue
+    lines=b.split('\n')
+    rule=' '.join(lines[1:-1])
+    m=rule.rsplit('->',1)
+    concl=(m[-1] if len(m)>1 else rule).strip()
+    # strip name indices [...] to shorten
+    c=re.sub(r'\[[^\[\]]*\]','[]',concl)
+    c=re.sub(r'\[[^\[\]]*\]','[]',c)
+    hist[c[:70]]+=1
+    nh=rule.count('&&')+ (1 if len(m)>1 else 0)
+    hyp[nh]+=1
+    samples.append(rule)
+print('rules',len(samples)); 
+for k,v in hist.most_common(40): print(v,k)
+print('hyp-count histogram',sorted(hyp.items())[:40])
+import random
+random.seed(1)
+for r in random.sample(samples,min(6,len(samples))):
+    r=re.sub(r'\[[^\[\]]*\]','[]',r); r=re.sub(r'\[[^\[\]]*\]','[]',r)
+    print('SAMPLE',r[:900])
+PY
+  ;; esac
+done
