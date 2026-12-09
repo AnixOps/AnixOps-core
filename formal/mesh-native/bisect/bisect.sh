@@ -26,7 +26,7 @@ tf_psign_noflags_noinwin() { tf_psign "$1"; tf_noflags "$1"; tf_noinwin "$1"; }
 tf_verb_psign() { tf_psign "$1"; tf_verb "$1"; }
 tf_verb_psign_resp() { tf_psign "$1"; tf_resp "$1"; tf_verb "$1"; }
 tf_trans() { sed -i -E "s/true, false\)\$/true, true)/; s/false, false\)\$/false, true)/" "$1"; }
-names="${BISECT_NAMES:-base psign trans noflags}"
+names="${BISECT_NAMES:-base}"
 for n in $names; do mk "$n"; done
 run() {
   local n="$1" s e rc
@@ -70,3 +70,15 @@ for r in random.sample(samples,min(6,len(samples))):
 PY
   ;; esac
 done
+if [ -n "${BISECT_SRC:-}" ]; then
+  d="$(mktemp -d)"; cd "$d"
+  curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz | tar xz
+  cd proverif2.05
+  echo "=== precise/name params in src"
+  grep -n -i "precise" src/pitparser.mly src/pitsyntax.ml src/param.ml 2>/dev/null | head -40
+  echo "=== examples with new x[...]"
+  grep -rn -E "new [a-zA-Z0-9_]+ *\[[^]]*\] *:" examples 2>/dev/null | head -10
+  echo "=== grammar new"
+  grep -n -E "NEW|PRestr|restr" src/pitparser.mly | head -20
+  ls doc* docs 2>/dev/null | head
+fi
