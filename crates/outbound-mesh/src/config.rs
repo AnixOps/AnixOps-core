@@ -1991,7 +1991,7 @@ mod tests {
         assert!(validate(with("node.p2p", json!(true))).unwrap().p2p);
         assert!(!validate(with("node.p2p", json!(false))).unwrap().p2p);
         // Only a bool is accepted.
-        assert!(validate(with("node.p2p", json!("off"))).is_err());
+        assert!(parse(with("node.p2p", json!("off"))).is_err());
         // A changed switch is a changed setting.
         assert!(validate(with("node.p2p", json!(false))).unwrap() != validate(base()).unwrap());
     }
