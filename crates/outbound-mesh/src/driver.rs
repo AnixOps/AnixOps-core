@@ -305,7 +305,7 @@ pub struct NatStatus {
 pub struct DirectInfo {
     /// `connected`, `trying`, `backoff`, `disabled` or `not_attempted`.
     pub state: &'static str,
-    /// Why, when there is a reason: `peer_disable_p2p`, `no_candidates`,
+    /// Why, when there is a reason: `peer_disable_p2p`, `local_disable_p2p`, `no_candidates`,
     /// `all_candidates_failed`, `rpc_failed`, `connection_ended`,
     /// `on_demand_idle`, `no_route_info`, `queued`, `symmetric_nat`,
     /// `punch_failed`, `punch_no_socket`, `punch_select_failed`,
@@ -386,6 +386,9 @@ struct Shared {
     next_conn: Arc<AtomicU64>,
     /// The answers the UDP sockets hand to the NAT measurements.
     stun: StunWaiters,
+    /// `node.p2p`: with `false` the UDP listeners answer no STUN request
+    /// (spec §20.1.1).
+    p2p: bool,
 }
 
 impl Shared {
@@ -715,6 +718,7 @@ pub async fn run_with_migration_and_witness(
         events,
         next_conn: Arc::new(AtomicU64::new(1)),
         stun: StunWaiters::default(),
+        p2p: node.settings().p2p,
     };
     // The listeners as bound (the ports of a configured port 0), for the
     // address list other members ask for, and the UDP sockets hole
@@ -2686,8 +2690,11 @@ async fn serve_endpoint(
             Datagram::Stun(bytes) => {
                 if let Some(request) = stun::parse_request(bytes) {
                     // Only a listening socket answers, and only so often
-                    // (spec §20.1).
-                    if kind == EndpointKind::Listener && limiter.allow(from.ip(), now) {
+                    // (spec §20.1); not at all with `node.p2p` off.
+                    if kind == EndpointKind::Listener
+                        && shared.p2p
+                        && limiter.allow(from.ip(), now)
+                    {
                         let response = stun::answer(&request, from);
                         let _ = socket.send_to(&response, from).await;
                         punch_log!("STUN Binding from {from} answered");
@@ -3651,6 +3658,7 @@ mod tests {
             events,
             next_conn: Arc::new(AtomicU64::new(1)),
             stun: StunWaiters::default(),
+            p2p: true,
         };
         let server = tokio::spawn(serve_udp(Arc::new(socket), shared));
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3848,6 +3856,7 @@ mod tests {
                 events,
                 next_conn: Arc::new(AtomicU64::new(1)),
                 stun: StunWaiters::default(),
+                p2p: true,
             },
             event_rx,
         )
@@ -3895,6 +3904,35 @@ mod tests {
         sleep(Duration::from_millis(1100)).await;
         client.send(&bad).await.unwrap();
         assert_eq!(stun_answer(&client, id).await, None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn with_p2p_off_a_listener_answers_no_binding_request_but_still_takes_a_syn() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let (mut shared, _events) = test_shared();
+        shared.p2p = false;
+        let server = tokio::spawn(serve_udp(Arc::new(socket), shared));
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        client.connect(address).await.unwrap();
+        let id = [9u8; 12];
+        client.send(&stun::binding_request(&id)).await.unwrap();
+        assert_eq!(stun_answer(&client, id).await, None);
+        // A configured peer still connects: the Syn gets its Sack.
+        let mut buffer = [0u8; 64];
+        client.send(&udp::syn(7, 99)).await.unwrap();
+        let n = timeout(Duration::from_secs(2), client.recv(&mut buffer))
+            .await
+            .expect("a Sack")
+            .unwrap();
+        assert_eq!(
+            udp::parse(&buffer[..n]),
+            Datagram::Sack {
+                conn_id: 7,
+                magic: 99
+            }
+        );
         server.abort();
     }
 

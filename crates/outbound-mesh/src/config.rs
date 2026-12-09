@@ -340,6 +340,14 @@ pub struct NodeConfig {
     /// §20.1). None are built in; absent or empty: only the neighbours.
     #[serde(default)]
     pub stun: Vec<String>,
+    /// Whether this node takes part in direct connection and hole punching
+    /// beyond its configured peers (spec §20, "我方设计"). Absent: `true`.
+    /// `false`: it makes no direct attempts, sends and answers no punch
+    /// requests, answers no STUN, uses no peer as a STUN server and
+    /// announces `disable_p2p`; relayed and configured-peer traffic is
+    /// unaffected.
+    #[serde(default)]
+    pub p2p: Option<bool>,
     /// The name other nodes and the intranet DNS show (requirement R28): one
     /// DNS label. Absent: the system host name, read when the node starts.
     #[serde(default)]
@@ -632,6 +640,8 @@ pub struct MeshSettings {
     pub listen: Vec<ListenConfig>,
     /// The `node.stun` servers, `host:port` each.
     pub stun: Vec<String>,
+    /// `node.p2p` (absent: `true`); see [`NodeConfig::p2p`].
+    pub p2p: bool,
     pub peers: Vec<PeerEndpoint>,
     /// Masked networks; empty means no extra limit.
     pub accept_subnets: Vec<IpNet>,
@@ -696,6 +706,7 @@ impl PartialEq for MeshSettings {
             waypoint_relay,
             listen,
             stun,
+            p2p,
             peers,
             accept_subnets,
             advertise_subnets,
@@ -728,6 +739,7 @@ impl PartialEq for MeshSettings {
             && *waypoint_relay == other.waypoint_relay
             && *listen == other.listen
             && *stun == other.stun
+            && *p2p == other.p2p
             && *peers == other.peers
             && *accept_subnets == other.accept_subnets
             && *advertise_subnets == other.advertise_subnets
@@ -1110,6 +1122,7 @@ impl MeshConfig {
             waypoint_relay,
             listen: node.listen,
             stun,
+            p2p: node.p2p.unwrap_or(true),
             peers,
             accept_subnets,
             advertise_subnets,
@@ -1969,6 +1982,18 @@ mod tests {
             validate(with("node.waypoint_relay", json!(true))).err(),
             Some("mesh node waypoint_relay needs relay")
         );
+    }
+
+    #[test]
+    fn p2p_is_on_unless_turned_off() {
+        // On by default, and `true` is the same as absent (spec §20).
+        assert!(validate(base()).unwrap().p2p);
+        assert!(validate(with("node.p2p", json!(true))).unwrap().p2p);
+        assert!(!validate(with("node.p2p", json!(false))).unwrap().p2p);
+        // Only a bool is accepted.
+        assert!(validate(with("node.p2p", json!("off"))).is_err());
+        // A changed switch is a changed setting.
+        assert!(validate(with("node.p2p", json!(false))).unwrap() != validate(base()).unwrap());
     }
 
     #[test]

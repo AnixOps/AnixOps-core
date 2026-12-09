@@ -93,6 +93,7 @@
 | `node.role` | `full` 或 `access`；缺省按平台：桌面与服务器 `full`，iOS、Android 只能 `access`（R10） |
 | `node.listen` | 监听，只有完整节点可以配置；端口默认 11010 |
 | `node.stun` | STUN 服务器列表，`host:port` 或 `[v6]:port`，最多 8 项；探测 NAT 类型时与已连接对端的 UDP 监听端口一起使用（规范 §20.1.1），至少要有两个不同服务器 IP 才能判断类型。没有内置默认值，缺省为空 |
+| `node.p2p` | 布尔，缺省 `true`（与 `node.relay` 等开关一样可省略，写非布尔值整份配置被拒）。`false`：本节点退出直连与打洞（规范 §20.1.1 第 7 条、§20.2.1 第 7 条、§20.3.1 第 8 条）：不对成员尝试直连、不发也不应答打洞请求（`DirectConnectorRpc`、`UdpHolePunchRpc` 的调用返回 RPC 错误 2）、UDP 监听端口不应答 STUN、不测量 NAT 也不把对端当 STUN 服务器，路由信息置 `disable_p2p`，对端因此不对它打洞。配置的对端与中转收发不受影响。命名沿用路由信息的 `disable_p2p` / `need_p2p` 与规范 §20 的「P2」；与 `node.relay`、`node.waypoint_relay` 一样，写 `Option<bool>`、缺省取默认值。**升级与回退：** 0.5.1 及更早的内核不认识该字段（`node` 带 `deny_unknown_fields`），带 `node.p2p`（以及 `node.stun`）的配置在旧内核上整份被拒、节点起不来，回退前先删掉。该开关只在启动时读取，改动后需要重启网络。 |
 | `node.hostname` | 其他节点和内网域名（R28）显示的名称，一个 DNS 标签（1–63 位字母、数字、连字符，不以连字符开头或结尾）；缺省取系统主机名 |
 | `node.mtu` | 虚拟网卡 MTU，1280–9000，默认 1380 |
 | `node.relay` | 是否替其他节点中转；完整节点默认 `true`，接入节点固定 `false`（写 `true` 报错）。`false` 时仍可作为目的节点 |

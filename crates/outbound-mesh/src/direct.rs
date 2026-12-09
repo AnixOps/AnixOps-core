@@ -666,6 +666,9 @@ impl State {
 pub enum Reason {
     /// The member announces `disable_p2p`.
     PeerDisableP2p,
+    /// This node's own `node.p2p` is `false`: it makes no direct attempts
+    /// (spec §20.2.1).
+    LocalDisableP2p,
     /// Its answer held no candidate this node may try.
     NoCandidates,
     /// Every candidate failed to connect or to complete the handshake.
@@ -704,6 +707,7 @@ impl Reason {
     pub fn as_str(self) -> &'static str {
         match self {
             Reason::PeerDisableP2p => "peer_disable_p2p",
+            Reason::LocalDisableP2p => "local_disable_p2p",
             Reason::NoCandidates => "no_candidates",
             Reason::AllCandidatesFailed => "all_candidates_failed",
             Reason::RpcFailed => "rpc_failed",
@@ -844,6 +848,8 @@ impl Entry {
 /// state of each.
 pub struct Connector {
     always: bool,
+    /// `node.p2p` is `false`: no member is ever tried.
+    switched_off: bool,
     entries: BTreeMap<u32, Entry>,
     traffic: BTreeMap<u32, Instant>,
     next_attempt: u64,
@@ -854,10 +860,18 @@ impl Connector {
     pub fn new(always: bool) -> Self {
         Self {
             always,
+            switched_off: false,
             entries: BTreeMap::new(),
             traffic: BTreeMap::new(),
             next_attempt: 1,
         }
+    }
+
+    /// With `p2p` false (`node.p2p`, spec §20.2.1) no member is tried and
+    /// each shows as disabled by this node's own setting.
+    pub fn with_p2p(mut self, p2p: bool) -> Self {
+        self.switched_off = !p2p;
+        self
     }
 
     /// A packet went to, or came from, `peer`.
@@ -927,6 +941,11 @@ impl Connector {
                 entry.failures = 0;
                 entry.retry_at = None;
                 entry.show(State::Connected, None);
+                continue;
+            }
+            // `node.p2p` is off: nothing is tried, whatever the member says.
+            if self.switched_off {
+                entry.show(State::Disabled, Some(Reason::LocalDisableP2p));
                 continue;
             }
             // The direct connection ended: the next attempt waits, so that
@@ -1415,6 +1434,48 @@ mod tests {
             peer_disables: false,
             peer_needs: false,
         }
+    }
+
+    #[test]
+    fn with_p2p_off_no_member_is_tried_and_each_shows_the_local_reason() {
+        let now = Instant::now();
+        // The strictest setting, a legacy full node, still asks nobody.
+        let mut connector = Connector::new(true).with_p2p(false);
+        let members = [
+            member(1),
+            MemberFacts {
+                neighbour: true,
+                ..member(2)
+            },
+            MemberFacts {
+                peer_disables: true,
+                ..member(3)
+            },
+            MemberFacts {
+                known: false,
+                ..member(4)
+            },
+            MemberFacts {
+                peer_needs: true,
+                ..member(5)
+            },
+        ];
+        for round in 0..3 {
+            let plan = connector.round(now + Duration::from_secs(round * 40), &members);
+            assert!(plan.ask.is_empty());
+            assert!(plan.cancel.is_empty());
+            let shown = |peer| connector.status(peer).map(|s| (s.state, s.reason));
+            let off = Some((State::Disabled, Some(Reason::LocalDisableP2p)));
+            for peer in [1, 3, 4, 5] {
+                assert_eq!(shown(peer), off, "member {peer}");
+            }
+            // A connection that exists (a configured peer) is not touched.
+            assert_eq!(shown(2), Some((State::Connected, None)));
+        }
+        assert_eq!(Reason::LocalDisableP2p.as_str(), "local_disable_p2p");
+        // On: the same members are asked again.
+        let mut on = Connector::new(true).with_p2p(true);
+        assert_eq!(on.round(now, &members).ask.len(), 2);
     }
 
     #[test]
