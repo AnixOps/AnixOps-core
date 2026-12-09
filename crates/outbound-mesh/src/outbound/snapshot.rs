@@ -26,6 +26,7 @@ use crate::driver::{Member, Snapshot};
 use crate::net::IpNet;
 use crate::node::RefusalInfo;
 
+use super::host::{overlap_source_value, HostSource};
 use super::Failure;
 
 /// The snapshot format this module writes (`statusVersion`).
@@ -58,6 +59,9 @@ pub struct Tunnel<'a> {
     pub routes_version: u64,
     /// `tunnel.dns.matchDomains`; `tunnel.dns` is `null` when empty.
     pub dns_domains: &'a [String],
+    /// What other interfaces of this machine carry, to name the cause of a
+    /// subnet kept local (`subnets[].overlapSource`).
+    pub host_sources: &'a [HostSource],
 }
 
 /// `tunnel.dns.servers`: the DNS addresses inside the tunnel that the
@@ -182,7 +186,7 @@ fn snapshot_at(
         "members": known(current)
             .map(|member| member_value(member, current, view.settings, &bridging, now))
             .collect::<Vec<_>>(),
-        "subnets": subnets(current, view.settings),
+        "subnets": subnets(current, view.settings, tunnel.host_sources),
         "regions": regions(current, view.settings),
         "links": [],
         "paths": paths(current),
@@ -662,13 +666,14 @@ fn bridging_members(current: &Snapshot, settings: &MeshSettings) -> BTreeSet<u32
 /// `tunnel.routes` lists; every other subnet stays on this machine's own
 /// networks. `kind` and its fields come from the settings
 /// ([`subnet_kind`]) and change nothing else.
-fn subnets(current: &Snapshot, settings: &MeshSettings) -> Vec<Value> {
+fn subnets(current: &Snapshot, settings: &MeshSettings, sources: &[HostSource]) -> Vec<Value> {
     advertised(current)
         .into_iter()
         .map(|cidr| {
             let advertisers = advertisers(current, &cidr);
             let routed = current.local_networks_read && current.system_routes.contains(&cidr);
             let overlaps = current.overlaps.contains(&cidr);
+            let local_overlap = overlaps && !current.foreign_overlaps.contains(&cidr);
             let mut value = json!({
                 "cidr": cidr.to_string(),
                 "advertisers": advertisers
@@ -697,7 +702,8 @@ fn subnets(current: &Snapshot, settings: &MeshSettings) -> Vec<Value> {
                 }),
                 "state": "ok",
                 "overlaps": overlaps,
-                "localOverlap": overlaps && !current.foreign_overlaps.contains(&cidr),
+                "localOverlap": local_overlap,
+                "overlapSource": overlap_source_value(&cidr, overlaps, local_overlap, sources),
                 "route": if routed { "mesh" } else { "local" },
             });
             value["region"] = json!(settings.region_info.as_ref().map(|info| info.code.clone()));
@@ -798,6 +804,7 @@ mod tests {
             routes: &[],
             routes_version: 0,
             dns_domains: &[],
+            host_sources: &[],
         };
         let read = |settings: &MeshSettings, now| {
             let view = NetworkView {
@@ -980,6 +987,7 @@ mod tests {
             routes: &[],
             routes_version: 1,
             dns_domains: &[],
+            host_sources: &[],
         };
         let entry = |value: &Value, name: &str| {
             value["names"]
@@ -1092,6 +1100,7 @@ mod tests {
             routes: &[],
             routes_version: 1,
             dns_domains: &[],
+            host_sources: &[],
         };
         let value = snapshot(&view, std::slice::from_ref(&view), &tunnel);
         assert_eq!(value["statusVersion"], 1);
@@ -1141,6 +1150,7 @@ mod tests {
             routes: &[],
             routes_version: 1,
             dns_domains: &[],
+            host_sources: &[],
         };
         let value = snapshot(&view, std::slice::from_ref(&view), &tunnel);
         let advertisers = &value["subnets"][0]["advertisers"];
@@ -1205,6 +1215,7 @@ mod tests {
             routes: &[],
             routes_version: 0,
             dns_domains: &[],
+            host_sources: &[],
         };
         let value = snapshot(&view, std::slice::from_ref(&view), &tunnel);
         let id = |peer: u32| format!("00000000-0000-0000-0000-{peer:012}");
@@ -1281,6 +1292,7 @@ mod tests {
             routes: &routes,
             routes_version: 4,
             dns_domains: &domains,
+            host_sources: &[],
         };
         let value = snapshot(&view, std::slice::from_ref(&view), &tunnel);
         assert_eq!(
@@ -1342,6 +1354,8 @@ mod tests {
             .unwrap();
         assert_eq!(home["route"], "local");
         assert_eq!(home["localOverlap"], true);
+        // No source was read: the field is there and empty.
+        assert_eq!(home["overlapSource"], Value::Null);
         // Not overlapping, but not routed either (for instance beyond
         // `routing.system_routes`): it is not in the tunnel, so not `mesh`.
         let beyond = subnets
@@ -1410,6 +1424,7 @@ mod tests {
             routes: &[],
             routes_version: 1,
             dns_domains: &[],
+            host_sources: &[],
         };
         let build = |settings: &MeshSettings| {
             let view = NetworkView {
@@ -1559,6 +1574,7 @@ mod tests {
             routes: &[],
             routes_version: 1,
             dns_domains: &[],
+            host_sources: &[],
         };
         let value = snapshot(&view, std::slice::from_ref(&view), &tunnel);
         let subnet = |cidr: &str| {
@@ -1705,6 +1721,7 @@ mod tests {
             routes: &[],
             routes_version: 1,
             dns_domains: &[],
+            host_sources: &[],
         };
         let text = snapshot(&view, std::slice::from_ref(&view), &tunnel).to_string();
         assert!(!text.contains("s3cr3t"));

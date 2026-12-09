@@ -17,6 +17,7 @@
 
 pub mod control;
 pub mod engine;
+pub mod host;
 pub mod name_book;
 mod ping;
 pub mod registry;
