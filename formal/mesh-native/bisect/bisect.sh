@@ -26,7 +26,11 @@ tf_psign_noflags_noinwin() { tf_psign "$1"; tf_noflags "$1"; tf_noinwin "$1"; }
 tf_verb_psign() { tf_psign "$1"; tf_verb "$1"; }
 tf_verb_psign_resp() { tf_psign "$1"; tf_resp "$1"; tf_verb "$1"; }
 tf_trans() { sed -i -E "s/true, false\)\$/true, true)/; s/false, false\)\$/false, true)/" "$1"; }
-names="${BISECT_NAMES:-base}"
+tf_A() { sed -i '1i set preciseActions = yesWithoutArgsInNames.' "$1"; }
+tf_B() { sed -i '1i set preciseActions = yes.' "$1"; }
+tf_A_psign() { tf_psign "$1"; tf_A "$1"; }
+tf_A_trans() { tf_trans "$1"; tf_A "$1"; }
+names="${BISECT_NAMES:-A A_psign A_trans B}"
 for n in $names; do mk "$n"; done
 run() {
   local n="$1" s e rc
@@ -70,17 +74,3 @@ for r in random.sample(samples,min(6,len(samples))):
 PY
   ;; esac
 done
-if [ -n "${BISECT_SRC:-}" ]; then
-  d="$(mktemp -d)"; cd "$d"
-  curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz | tar xz
-  cd proverif2.05
-  echo "=== PRestr in pitsyntax"
-  grep -n "PRestr\|PPRestr" src/pitsyntax.ml | head
-  echo "=== newarg in parser"
-  grep -n -B2 -A8 "^newarg" src/pitparser.mly | head -30
-  echo "=== Restr translation"
-  n=$(grep -n "| PRestr" src/pitsyntax.ml | sed -n 2p | cut -d: -f1)
-  sed -n "$((n)),$((n+40))p" src/pitsyntax.ml
-  echo "=== docs"
-  ls docs; ls; grep -rn -i "name.*parameter\|nameDepend" src/param.ml | head
-fi
