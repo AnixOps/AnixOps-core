@@ -6,10 +6,12 @@ name: Formal mesh-native handshake
 # - Spec pin (seconds): fails when section 2, 3 or 16 of the spec changes without
 #   formal/mesh-native/SPEC-PIN being updated, so a handshake change cannot ship
 #   without somebody looking at the model.
-# - ProVerif: runs every model and compares each query result with the EXPECT
-#   annotation next to it (formal/mesh-native/run.sh). Expected "false" results
-#   (control runs, accepted residuals, the post-quantum authentication limit) are
-#   annotated too, so any change of verdict in either direction fails the job.
+# - ProVerif: every query of every model is its own job (plan -> prove matrix -> summary).
+#   Each job runs exactly one query (formal/mesh-native/run.sh with FORMAL_MODELS and
+#   FORMAL_QUERIES) and compares the result with the EXPECT annotation next to the query.
+#   Expected "false" results (control runs, accepted residuals, the post-quantum
+#   authentication limit) are annotated too, so a change of verdict in either direction
+#   fails that job. The final job named "ProVerif" collects the per-query results.
 #
 # This workflow uses GitHub-hosted runners only (this repository is public; no
 # self-hosted runner is used here). ProVerif (GPL) runs as an external program in
@@ -21,9 +23,12 @@ name: Formal mesh-native handshake
 # is ever made required, add a merge_group trigger together with a cheap early exit
 # for changes that do not touch the paths above.
 #
-# Time budget: ProVerif job timeout 150 min = toolchain build (cached afterwards)
-# + FORMAL_DEADLINE 110 min for all queries (run.sh stops dispatching and marks the
-# rest as over budget) + upload. Per-query limit defaults to 15 min.
+# Time budget: the plan job lists the queries (run.sh --list, at most 256 because of the
+# matrix limit) and builds the ProVerif binary once (cached afterwards). Every matrix job
+# has its own 16 GiB runner: memory limit 14 GiB per process (ulimit -v), per-query time
+# limit 60 min (job timeout 75 min), so the wall clock of the whole run is about the
+# slowest single query plus queueing (max-parallel 64). Both limits can be changed through
+# the dispatch inputs.
 
 on:
   push:
@@ -52,19 +57,15 @@ on:
         type: boolean
         default: false
       timeout_min:
-        description: Time limit per query in minutes (empty = 15)
+        description: Time limit per query in minutes (empty = 60)
         type: string
         default: ""
       mem_mib:
-        description: Memory limit per ProVerif process in MiB (empty = 4096)
-        type: string
-        default: ""
-      jobs:
-        description: Number of parallel ProVerif processes (empty = automatic)
+        description: Memory limit per ProVerif process in MiB (empty = 14336)
         type: string
         default: ""
       queries:
-        description: Query numbers to run inside each selected model, space separated (empty = all)
+        description: Query numbers to run inside each selected model, space separated (empty = all); one job per selected query
         type: string
         default: ""
 
@@ -90,14 +91,40 @@ jobs:
       - name: Spec sections match SPEC-PIN
         run: bash formal/mesh-native/spec-pin.sh
 
-  proverif:
-    name: ProVerif
+  plan:
+    name: ProVerif plan
     needs: spec-pin
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+      count: ${{ steps.list.outputs.count }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: List queries
+        id: list
+        env:
+          FORMAL_MODELS: ${{ inputs.models }}
+          FORMAL_QUERIES: ${{ inputs.queries }}
+        run: |
+          set -euo pipefail
+          json="$(bash formal/mesh-native/run.sh --list | jq -c .)"
+          count="$(jq 'length' <<< "$json")"
+          echo "$count queries"
+          jq -r '.[] | "\(.model) #\(.query) expect \(.expect)"' <<< "$json"
+          if [ "$count" -lt 1 ]; then
+            echo "::error::no query selected"
+            exit 1
+          fi
+          # GitHub allows at most 256 entries in one matrix.
+          if [ "$count" -gt 256 ]; then
+            echo "::error::$count queries exceed the 256-entry matrix limit; split the models or select a subset"
+            exit 1
+          fi
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
 
       - name: Restore ProVerif build cache
         id: pv-cache
@@ -108,10 +135,7 @@ jobs:
           key: proverif-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('formal/mesh-native/install-proverif.sh') }}
 
       - name: Install ProVerif (pinned version, checksum verified)
-        run: |
-          set -euo pipefail
-          bin="$(bash formal/mesh-native/install-proverif.sh | tail -n 1)"
-          echo "PROVERIF=$bin" >> "$GITHUB_ENV"
+        run: bash formal/mesh-native/install-proverif.sh
 
       - name: Save ProVerif build cache
         if: steps.pv-cache.outputs.cache-hit != 'true'
@@ -120,30 +144,97 @@ jobs:
           path: ~/.cache/mesh-native-formal
           key: ${{ steps.pv-cache.outputs.cache-primary-key }}
 
+  prove:
+    name: ProVerif ${{ matrix.model }} #${{ matrix.query }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 64
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore ProVerif build cache
+        id: pv-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/mesh-native-formal
+          key: proverif-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('formal/mesh-native/install-proverif.sh') }}
+
+      - name: Locate ProVerif (installs it when the cache missed)
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.pv-cache.outputs.cache-hit }}" != "true" ]; then
+            echo "::warning::ProVerif cache miss, building it in this job"
+          fi
+          bin="$(bash formal/mesh-native/install-proverif.sh | tail -n 1)"
+          echo "PROVERIF=$bin" >> "$GITHUB_ENV"
+
       - name: Prove
         env:
           FORMAL_VERBOSE: ${{ inputs.verbose && '1' || '0' }}
-          FORMAL_MODELS: ${{ inputs.models }}
+          FORMAL_MODELS: ${{ matrix.model }}
+          FORMAL_QUERIES: ${{ matrix.query }}
           TIMEOUT_MIN: ${{ inputs.timeout_min }}
           MEM_MIB: ${{ inputs.mem_mib }}
-          FORMAL_JOBS: ${{ inputs.jobs }}
-          FORMAL_QUERIES: ${{ inputs.queries }}
-          # Total budget for all queries, in seconds (110 min), see the header comment.
-          FORMAL_DEADLINE: "6600"
+          FORMAL_JOBS: "1"
         run: |
           set -euo pipefail
           # 10# forces base 10: a leading zero (e.g. "08") must not be read as octal.
+          export FORMAL_TIMEOUT=3600
           case "${TIMEOUT_MIN:-}" in ""|*[!0-9]*) ;; *) export FORMAL_TIMEOUT=$(( 10#$TIMEOUT_MIN * 60 )) ;; esac
+          # 14 GiB of the 16 GiB runner.
+          export FORMAL_MEM_KB=$(( 14336 * 1024 ))
           case "${MEM_MIB:-}" in ""|*[!0-9]*) ;; *) export FORMAL_MEM_KB=$(( 10#$MEM_MIB * 1024 )) ;; esac
           bash formal/mesh-native/run.sh
 
-      - name: Upload ProVerif logs
+      - name: Upload log and result
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: formal-mesh-native-logs
+          name: formal-${{ matrix.model }}-q${{ matrix.query }}
           path: |
-            formal/mesh-native/build/**/*.log
-            formal/mesh-native/build/summary.md
+            formal/mesh-native/build/results.tsv
+            formal/mesh-native/build/${{ matrix.model }}/q${{ matrix.query }}.log
           if-no-files-found: ignore
           retention-days: 7
+
+  summary:
+    name: ProVerif
+    needs: [plan, prove]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Plan succeeded
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          if [ "$PLAN_RESULT" != "success" ]; then
+            echo "::error::plan job result: $PLAN_RESULT"
+            exit 1
+          fi
+
+      - name: Download results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: formal-*
+          path: results
+
+      - name: Summary
+        env:
+          PLAN_JSON: ${{ needs.plan.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          rc=0
+          bash formal/mesh-native/summary.sh results > summary.md || rc=$?
+          cat summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

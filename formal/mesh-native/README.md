@@ -77,7 +77,7 @@
     - **否定结论的单调性**：查询预期为 `false`（找到攻击）时，在更弱的攻击者（或更少的诚实进程）里就找到的攻击，在更强的攻击者里同样存在。下面两处据此裁剪，只对 `false` 结论使用，从不用于 `true` 结论：
       - `hs-classical-realtime`：只交出双方静态 X25519 标量；不再交出握手临时标量和 CA 私钥（交出它们时每条查询耗尽 4–7 GiB）。三条攻击（冒充发起方、冒充响应方、作为中间人读出 `sec_i`）只需静态私钥即可完成，所以结论仍是 `false`。CA 私钥的泄露由 `hs-ca-compromise*` 单独记录。
       - `hs-ca-compromise` 与 `hs-ca-compromise-init`：CA 私钥泄露（`CASignOracle`）时，「响应方被冒充」与「会话秘密泄露」放在有响应方的场景；「发起方被冒充」拆到只有发起方 A 的场景：攻击只经过 A 的进程，加上响应方 B 的进程后 ProVerif 饱和耗尽 7 GiB（该查询单独约 8 秒）。拆开不削弱攻击者，只是去掉与该攻击无关的诚实进程。
-    - 单条 query 的默认时限是 15 分钟（`FORMAL_TIMEOUT`）：最慢的 `true` 查询在 CI 里约 9–10 分钟（两个进程并行）。
+    - 单条 query 的默认时限是 15 分钟（`FORMAL_TIMEOUT`）：最慢的 `true` 查询在 CI 里约 9–10 分钟（两个进程并行）。矩阵 job 的默认时限放宽到 60 分钟（`timeout_min` 输入可改）。
 
 ## 4. 性质 → 模型 → 查询 → 预期
 
@@ -123,7 +123,7 @@
 CI 是 [`formal-mesh-native.yml`](../../.github/workflows/formal-mesh-native.yml)（GitHub 托管的 `ubuntu-latest`）：
 
 - **Spec pin**（几秒）：`docs/protocols/mesh-native.md` 的 §2、§3、§11.2（页、校验规则）、§11.4、§16 与 `SPEC-PIN` 不一致时失败。
-- **ProVerif**：安装固定版本（编好的二进制按安装脚本的哈希缓存），运行全部模型，结论与 EXPECT 不符、超时、超预算、内存不足、出错都使 job 失败。改 `formal/mesh-native/**`、`docs/protocols/mesh-native.md` 或该 workflow 的 PR、`main` 上的 push、每周一次的定时和手动触发都会运行。手动触发可以只跑指定模型、打印完整输出（含攻击迹）或调整单条时限。日志与摘要总是上传（`if: always()`）。
+- **ProVerif**：三段式。`ProVerif plan` 用 `run.sh --list` 列出全部 (模型, query 序号) 并生成矩阵（不超过 GitHub 的 256 项上限，超出即失败），同时编好 ProVerif 2.05 并按安装脚本的哈希缓存；`ProVerif <模型> #<序号>` 是矩阵 job，**每条 query 一个 job**（`fail-fast: false`，`max-parallel: 64`），各自一台 16 GiB 的 runner，内存上限 14 GiB、单条时限 60 分钟（job 超时 75 分钟），缓存未命中时在 job 内回退到现场编译；最后名为 `ProVerif` 的汇总 job（`if: always()`）下载各 job 的 `results.tsv`，用 `summary.sh` 对照计划生成表写入 step summary，任何一条不符、超时、内存不足、出错或没有结果（job 被取消、被杀）都使它失败。整个运行的墙钟时间约等于最慢的那一条加排队。改 `formal/mesh-native/**`、`docs/protocols/mesh-native.md` 或该 workflow 的 PR、`main` 上的 push、每周一次的定时和手动触发都会运行。手动触发可以只跑指定模型与 query 序号、打印完整输出（含攻击迹）或调整单条时限与内存上限。每个 job 的日志与结果行总是上传（`if: always()`，artifact 名 `formal-<模型>-q<序号>`）。
 - **不是 required check**，也没有 `merge_group` 触发：路径过滤不适用于合并队列，加了触发就会让每个队列条目都跑一遍完整证明；设为 required 前须同时加 `merge_group` 触发与对不相关改动的快速退出。
 
 本仓库的约定是只在 CI 里验证；下面是在自己的机器上看模型时的用法：
@@ -133,7 +133,7 @@ PROVERIF="$(bash formal/mesh-native/install-proverif.sh | tail -n 1)" bash forma
 PROVERIF=... FORMAL_VERBOSE=1 bash formal/mesh-native/run.sh hs-base cert-graph
 ```
 
-`run.sh` 的环境变量：`PROVERIF`、`FORMAL_TIMEOUT`（单条 query 秒数，默认 900）、`FORMAL_DEADLINE`（全部 query 的总预算秒数，默认不限，CI 设 6600：超出后不再派发新的 query，没来得及运行的记为「预算」，算不符）、`FORMAL_MEM_KB`（单个进程的 `ulimit -v`，默认 4 GiB）、`FORMAL_JOBS`、`FORMAL_MODELS`、`FORMAL_QUERIES`、`FORMAL_VERBOSE`。每条 query 单独起一个 ProVerif 进程，其余 query 删去、声明与 restriction 保留；拆开不改变结论，但内存不跨 query 累积，也能并行。
+`run.sh` 的环境变量：`PROVERIF`、`FORMAL_TIMEOUT`（单条 query 秒数，默认 900）、`FORMAL_DEADLINE`（全部 query 的总预算秒数，默认不限；单 job 本地运行时用，CI 的矩阵 job 每条一个进程，不设）、`FORMAL_MEM_KB`（单个进程的 `ulimit -v`，默认 4 GiB）、`FORMAL_JOBS`、`FORMAL_MODELS`、`FORMAL_QUERIES`、`FORMAL_VERBOSE`；`run.sh --list` 只解析模型、打印 JSON 计划（不需要 proverif），运行后 `build/results.tsv` 每条 query 一行，`summary.sh` 汇总它们。每条 query 单独起一个 ProVerif 进程，其余 query 删去、声明与 restriction 保留；拆开不改变结论，但内存不跨 query 累积，也能并行。
 
 书写约定：每条 `query` 的紧邻上一行（中间只许有空行）必须是 EXPECT 标注，`run.sh` 检查这一点；query 的切分依赖「行尾为 `.`」，所以 query 内部不得出现以 `.` 结尾的注释行。
 

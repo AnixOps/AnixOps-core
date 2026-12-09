@@ -5,6 +5,8 @@
 #   bash formal/mesh-native/run.sh hs-base cert-graph  只运行指定模型（不带 .pv）
 #   FORMAL_MODELS="hs-base hs-fs" bash formal/mesh-native/run.sh   同上，用环境变量指定
 #   FORMAL_VERBOSE=1 bash formal/mesh-native/run.sh    同时打印每条 query 的完整 ProVerif 输出（含攻击迹）
+#   bash formal/mesh-native/run.sh --list              只解析模型，在标准输出打印 JSON：[{"model":"hs-base","query":1,"expect":"true"},...]
+#                                                      （遵守 FORMAL_MODELS / FORMAL_QUERIES，不需要 proverif；CI 用它生成并行矩阵）
 #
 # 环境变量：
 #   PROVERIF         ProVerif 可执行文件，默认取 PATH 里的 proverif
@@ -14,7 +16,10 @@
 #   FORMAL_MEM_KB    单个 ProVerif 进程的虚拟内存上限（KiB，ulimit -v），默认 4194304（4 GiB）
 #   FORMAL_JOBS      并行进程数；默认取 CPU 数与「物理内存的 3/4 ÷ 单进程上限」中较小者，至少 1
 #   FORMAL_MODELS    空格分隔的模型名；命令行参数优先
-#   FORMAL_QUERIES   空格分隔的 query 序号（每个模型内从 1 起）；只运行这些，其余不运行也不比对（调试用，默认全部）
+#   FORMAL_QUERIES   空格分隔的 query 序号（每个模型内从 1 起）；只运行这些，其余不运行也不比对（CI 的每个矩阵 job 用它只跑一条）
+#
+# 运行后 build/results.tsv 每条 query 一行（制表符分隔）：模型、序号、期望、得到、用时秒、最大常驻内存 MiB（未知为空）；
+# summary.sh 汇总各矩阵 job 的这个文件。
 #
 # 拼装方式：每个模型 = lib/prims.pvl + lib/handshake.pvl + models/<名字>.pv。
 # 模型里每条 query 的**紧邻上一行**（中间只许有空行）写 (* EXPECT: true *)、(* EXPECT: false *) 或 (* EXPECT: cannot *)：
@@ -27,6 +32,14 @@
 # 退出码：全部相符为 0；有任何一条不符、超时、超预算、内存不足、出错或标注条数与 query 条数对不上、EXPECT 不紧邻 query，为 1；缺少 proverif 为 2。
 set -u
 
+list_mode=0
+if [ "${1:-}" = "--list" ]; then
+  list_mode=1
+  shift
+  # 标准输出只留给 JSON：其余输出（含 ::error::）改走标准错误。
+  exec 3>&1 1>&2
+fi
+
 here="$(cd "$(dirname "$0")" && pwd)"
 export PROVERIF="${PROVERIF:-proverif}"
 export FORMAL_TIMEOUT="${FORMAL_TIMEOUT:-900}"
@@ -38,7 +51,7 @@ case "$FORMAL_DEADLINE" in ""|*[!0-9]*) echo "error: FORMAL_DEADLINE 必须是�
 FORMAL_DEADLINE=$(( 10#$FORMAL_DEADLINE ))
 export FORMAL_MEM_KB="${FORMAL_MEM_KB:-4194304}"
 
-if ! command -v "$PROVERIF" >/dev/null 2>&1; then
+if [ "$list_mode" -eq 0 ] && ! command -v "$PROVERIF" >/dev/null 2>&1; then
   echo "error: 找不到 proverif（PROVERIF=$PROVERIF）。先运行 formal/mesh-native/install-proverif.sh，见 README.md。" >&2
   exit 2
 fi
@@ -117,6 +130,24 @@ for name in "${names[@]}"; do
   done
 done
 
+if [ "$list_mode" -eq 1 ]; then
+  [ "$fail" -eq 0 ] || exit 1
+  # tasks 里每行是 build/<模型>/q<序号>，期望值在 build/<模型>/expect 的第 <序号> 行。
+  first=1
+  printf '[' >&3
+  while IFS= read -r base; do
+    [ -n "$base" ] || continue
+    q="${base##*/q}"
+    m="$(basename "$(dirname "$base")")"
+    want="$(sed -n "${q}p" "$(dirname "$base")/expect")"
+    [ "$first" -eq 1 ] || printf ',' >&3
+    first=0
+    printf '{"model":"%s","query":%s,"expect":"%s"}' "$m" "$q" "$want" >&3
+  done < "$tasks"
+  printf ']\n' >&3
+  exit 0
+fi
+
 # ---- 第二步：并行运行 ----
 run_one() {
   local base="$1" start rc limit left
@@ -152,6 +183,8 @@ xargs -P "$jobs" -I{} bash -c 'run_one "$1"' _ {} < "$tasks"
 
 # ---- 第三步：比对 ----
 summary="$build/summary.md"
+results="$build/results.tsv"
+: > "$results"
 {
   echo "| 模型 | 条数 | 结果 | CPU 用时 |"
   echo "| --- | --- | --- | --- |"
@@ -187,7 +220,12 @@ for name in "${names[@]}"; do
     esac
     want="${expect[$i]}"
     if [ "$want" = "$got" ]; then mark="ok  "; else mark="FAIL"; bad=1; fi
-    rss=""; [ -s "$base.mem" ] && rss=" $(( $(tail -n 1 "$base.mem") / 1024 ))MiB"
+    rss=""; rss_mib=""
+    if [ -s "$base.mem" ]; then
+      rss_mib="$(( $(tail -n 1 "$base.mem") / 1024 ))"
+      rss=" ${rss_mib}MiB"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$(( i + 1 ))" "$want" "$got" "$secs" "$rss_mib" >> "$results"
     lines+=("$(printf '  %s #%-2d 期望 %-6s 得到 %-6s %5ss%s  %s' "$mark" "$(( i + 1 ))" "$want" "$got" "$secs" "$rss" "$(cut -c1-110 "$base.txt")")")
     if [ "$mark" = "FAIL" ]; then
       lines+=("       ---- $base.log 末尾 ----")
