@@ -109,8 +109,7 @@ const wOld: bitstring.    (* 只覆盖 t1 *)
 const wBoth: bitstring.   (* 覆盖 t1 与 t2 *)
 const wNew: bitstring.    (* 只覆盖 t2 *)
 const okw: bitstring.
-fun inwin(bitstring, bitstring): bitstring
-  reduc inwin(wOld, t1) = okw;
+reduc inwin(wOld, t1) = okw;
   inwin(wBoth, t1) = okw;
   inwin(wBoth, t2) = okw;
   inwin(wNew, t2) = okw.
@@ -129,8 +128,8 @@ const gen1: bitstring.
 const gen2: bitstring.
 const gen3: bitstring.
 const okg: bitstring.
-fun geq(bitstring, bitstring): bitstring     (* geq(x, y) = okg 当且仅当 x ≥ y *)
-  reduc geq(gen0, gen0) = okg;
+(* geq(x, y) = okg 当且仅当 x ≥ y。下面是只含常量的互不重叠的规则，不用 otherwise（otherwise 会给每条规则加上对前面各条的不等约束，规则一多子句就成倍增加）。 *)
+reduc geq(gen0, gen0) = okg;
   geq(gen1, gen0) = okg;
   geq(gen1, gen1) = okg;
   geq(gen2, gen0) = okg;
