@@ -32,6 +32,12 @@ while IFS=$'\t' read -r model q want; do
     continue
   fi
   IFS=$'\t' read -r _ _ w got secs mem <<< "$(printf '%s\n' "$rows" | head -n 1)"
+  if [ "$n" -gt 1 ]; then
+    echo "| $model | $q | $want | $got（重复 $n 行） | ${secs}s | ${mem:+${mem} MiB} | **重复** |"
+    echo "::error::$model #$q: 有 $n 行结果（重复上传）"
+    bad=$(( bad + 1 ))
+    continue
+  fi
   if [ "$w" = "$want" ] && [ "$got" = "$want" ]; then
     verdict="相符"
   else

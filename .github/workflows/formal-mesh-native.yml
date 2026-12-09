@@ -3,7 +3,7 @@ name: Formal mesh-native handshake
 # ProVerif symbolic model of the native mesh protocol handshake
 # (docs/protocols/mesh-native.md section 16, models in formal/mesh-native/).
 #
-# - Spec pin (seconds): fails when section 2, 3 or 16 of the spec changes without
+# - Spec pin (seconds): fails when section 2, 3, 16, 11.2 (pages, validation rules) or 11.4 of the spec changes without
 #   formal/mesh-native/SPEC-PIN being updated, so a handshake change cannot ship
 #   without somebody looking at the model.
 # - ProVerif: every query of every model is its own job (plan -> prove matrix -> summary).

@@ -98,6 +98,8 @@ process
   out(c, (trF, trH, trE));
   out(c, (rvR, rvF, rvG, rvH, rvE));
   out(c, (kR, kF, kG1, kH1, kH2, kE1, kE2));
+  (* G、H 的旧静态私钥已泄露（它们被吊销的原因）：攻击者可用它们作发起方 *)
+  out(c, (sG1, sH1));
   (
     !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v2, t2, sR, certR, nodeR, ph1, ep0, nodeA, nodeB, true, true, true, true, true, false)
   | !InitM1(nid1, su1, pro(nid1, su1), sF, certF1, nodeF, nodeR, pubof(sR))

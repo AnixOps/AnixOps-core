@@ -114,10 +114,14 @@ const wOld: bitstring.    (* 只覆盖 t1 *)
 const wBoth: bitstring.   (* 覆盖 t1 与 t2 *)
 const wNew: bitstring.    (* 只覆盖 t2 *)
 const okw: bitstring.
+const tAny: bitstring.    (* 只有对照组用：对任何窗口都算「在有效期内」，等价于关掉有效期检查 *)
 reduc inwin(wOld, t1) = okw;
   inwin(wBoth, t1) = okw;
   inwin(wBoth, t2) = okw;
-  inwin(wNew, t2) = okw.
+  inwin(wNew, t2) = okw;
+  inwin(wOld, tAny) = okw;
+  inwin(wBoth, tAny) = okw;
+  inwin(wNew, tAny) = okw.
 
 (* 吊销状态的正向表达（§2.7、§3.8 第 4、5 点）：ProVerif 不能表达「吊销表里不存在」，所以面板对每个图版本为每个节点签一条
    带 min_generation 的记录 rvk(ver, node, mingen)（没有吊销时 mingen = gen0），再对节点用到的每个静态公钥哈希签一条状态记录

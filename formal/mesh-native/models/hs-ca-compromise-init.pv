@@ -9,12 +9,10 @@
    在该不变式成立的前提下，没有别的途径让同一条消息 1 再产生一个被接受的会话。放宽它的对照组见 hs-replay-ctrl.pv、hs-replay-restart.pv。 *)
 restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
   event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
-(* 新会话的认证失效：攻击者伪造 A 的证书与记录（用自己的静态密钥）即可被 B 接受 *)
+(* 发起方一侧的认证失效：攻击者伪造诚实节点 B 的成员记录与证书（换成自己的静态密钥），A 接受了一个并非 B 发出的消息 2 *)
 (* EXPECT: false *)
-query a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
-  inj-event(IAccept(a, b, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(a, b, n, su, s, sr, ka, kb, k1, k2)).
-
-(* 新会话的秘密泄露 *)
+query n: bitstring, su: bitstring, s: bitstring, sr: bitstring, ka: bitstring, kb: bitstring, k1: bitstring, k2: bitstring;
+  inj-event(IAccept(nodeA, nodeB, n, su, s, sr, ka, kb, k1, k2)) ==> inj-event(RRespond(nodeA, nodeB, n, su, s, sr, ka, kb, k1, k2)).
 
 process
   new sA: scalar;
