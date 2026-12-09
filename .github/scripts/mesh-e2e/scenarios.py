@@ -761,6 +761,74 @@ print(sent, answers, round(time.monotonic() - start, 1))
         raise LabError(f"{answers} answers to {sent} requests in {seconds} s: not rate limited")
 
 
+BINDING_PROBE = r"""
+import select, socket, struct, sys
+host, port = sys.argv[1], int(sys.argv[2])
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("0.0.0.0", 0))
+answers = 0
+for index in range(3):
+    txid = struct.pack(">I", index + 1) * 3
+    sock.sendto(struct.pack(">HHI", 1, 0, 0x2112A442) + txid, (host, port))
+    if select.select([sock], [], [], 1)[0]:
+        data, _ = sock.recvfrom(2048)
+        if len(data) >= 20 and data[:2] == b"\x01\x01":
+            answers += 1
+print(answers)
+"""
+
+
+def e22_p2p_off(lab):
+    """A node with `node.p2p = false` tries no member, is tried by none,
+    answers no STUN and keeps its configured peer; the pair stays relayed
+    and the status names the reason on both sides."""
+    a, b, c, x = lab.machine("a"), lab.machine("b"), lab.machine("c"), lab.machine("x")
+    lab.segment("wan1", WAN1)
+    _, wa = lab.attach(a, "wan1", 1)
+    lab.attach(b, "wan1", 2)
+    _, wc = lab.attach(c, "wan1", 3)
+    lab.attach(x, "wan1", 5)
+    legacy = dict(kind="legacy", secure=False, cipher="aes-gcm")
+    na = lab.node(a, "A", mesh_config(lab, "A", NETWORK, va(VA), **legacy)).start()
+    nb = lab.node(b, "B", mesh_config(lab, "B", NETWORK, va(VB), peers=[(wa, "tcp")],
+                                      **legacy)).start()
+    nc = lab.node(c, "C", mesh_config(lab, "C", NETWORK, va(VC), peers=[(wa, "tcp")],
+                                      node_extra={"p2p": False}, **legacy)).start()
+    b.reach(VC, REACH)
+    c.reach(VB, REACH)
+    id_a, id_b, id_c = peer_id_of(na), peer_id_of(nb), peer_id_of(nc)
+    nb.wait_status(lambda status: direct_state(status, id_c) == ("disabled", "peer_disable_p2p"),
+                   DIRECT, "B to show C as peer_disable_p2p")
+    nc.wait_status(lambda status: direct_state(status, id_b) == ("disabled", "local_disable_p2p"),
+                   DIRECT, "C to show B as local_disable_p2p")
+    # The pair stays relayed through A while both keep trying.
+    quiet = time.monotonic() + 15
+    while time.monotonic() < quiet:
+        for node, peer in ((nb, id_c), (nc, id_b)):
+            status = node.last_status()
+            member = member_of(status, peer)
+            direct = (member or {}).get("direct") or {}
+            if (member is None or member["connection"] != "relay" or member["hops"] != 1
+                    or direct.get("failures") != 0):
+                raise LabError(f"{node.name} did not stay relayed with failures 0: {member}")
+        time.sleep(0.5)
+    b.reach(VC, 10)
+    c.reach(VB, 10)
+    # The configured peer is unaffected: C is a direct neighbour of A.
+    nc.wait_status(lambda status: is_direct(status, id_a), DIRECT, "A as a direct neighbour of C")
+    if direct_state(nc.last_status(), id_a)[0] != "connected":
+        raise LabError(f"C's link to its configured peer A is not connected: {nc.last_status()}")
+    # C's UDP listener answers no STUN; A's does (the probe itself works).
+    asked = int(x.exec(["python3", "-c", BINDING_PROBE, wa, str(LISTEN_PORT)],
+                       timeout=20).stdout.split()[0])
+    if asked < 1:
+        raise LabError("the control probe got no answer from A's STUN responder")
+    answered = int(x.exec(["python3", "-c", BINDING_PROBE, wc, str(LISTEN_PORT)],
+                          timeout=20).stdout.split()[0])
+    if answered != 0:
+        raise LabError(f"C answered {answered} Binding requests with p2p off")
+
+
 # -- 0.4 / 0.5 scenarios ----------------------------------------------------
 
 GROUP = "172.20.0.0/24"
@@ -1669,6 +1737,7 @@ ENABLED = {
     "E19": (e19_cone_punch, "两个锥形 NAT 后的无监听节点经打洞直连，A 停止后仍可达", ["R7"]),
     "E20": (e20_symmetric_nat, "对称 NAT 后的节点保持中转并说明原因；两个对称 NAT 不尝试直连", ["R7"]),
     "E21": (e21_stun_rate_limit, "STUN 反射对同一来源限速，洪泛请求不被放大", ["R7"]),
+    "E22": (e22_p2p_off, "关闭 node.p2p 的节点与成员保持中转，说明原因，不应答 STUN，配置的对端不受影响", ["R7"]),
     "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R10", "R21", "R25"]),
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),

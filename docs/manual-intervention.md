@@ -618,3 +618,9 @@ CI 通过仓库的 `rules/branches/main` 接口检测 `merge_queue` 规则；检
 6. 从 `v0.5.0` 正式标签起，检查 Actions 里的 `Build signed OpenWrt feed` 与 `Deploy OpenWrt feed` 两个任务成功，并在一台 OpenWrt 设备上按 `docs/deploy/openwrt.md` 首次安装一遍（opkg 与 apk 各一次）。Pages 地址形如 `https://anixops.github.io/AnixOps-core/`，与仓库名一致；仓库改名后地址随之变化，需同步文档中的地址。
 
 密钥泄露或丢失：把变量 `OPENWRT_FEED` 设回非 `1`，生成新密钥对，替换环境机密与提交的公钥（旧公钥是否保留取决于是否泄露，泄露则移除），发布新版本；设备上需要带外更换公钥（密钥环不能为已泄露的旧密钥提供更换通道）。
+
+## 维护分支破例：内核 0.5.2-rc.1 带入组网直连与打洞（负责人，发布）
+
+- 发布策略（[Release Strategy](release-strategy.md)）写明补丁版「不收」新功能、维护分支不接受新功能。`v0.5.2-rc.1` 把 `main` 上的组网直连、STUN 应答与锥形打洞（#618、#620，回移为 #625）带入 `release/0.5`，是用户批准的例外（2026-12-09 08:39 London 决定），并经负责人决定在打 tag 前随它们加入关闭开关 `node.p2p`（2026-12-09，默认值不变）。
+- 范围只限上面这几项改动，一次性，不作先例：以后维护分支遇到新功能请求仍按发布策略拒绝，除非用户再次明确批准并在本文件另记一条。
+- 依据与条件：审计 core #633（M-2：受管网络的内核默认行为变化且现场没有开关）。放行条件见审计报告「打 tag 前的条件」：`release/0.5` 上 CI、Core 0.5 升级/回退门禁、Mesh end-to-end 十轮（含 E16–E22）、Mesh interop、OpenWrt packages、Extended checks 全绿，再按 Release tag 流程批准确切的 `0.5.2-rc.1@SHA`。出问题时的现场处置是在节点配置写 `"p2p": false`；回退到 0.5.1 前须先删掉 `node.stun` 与 `node.p2p`（0.5.1 拒绝未知字段，见 CHANGELOG 的「升级与回退」）。
