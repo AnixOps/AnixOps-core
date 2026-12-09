@@ -30,6 +30,7 @@
 | `self` | `backbone` | 0.4（规划中，内核尚未给出；只在边界节点上给出） |
 | `self` | `regionRequest`、`regionSuggestion` | 0.4（`regionRequest` 的 `rejected` 需能力 `mesh_region_request_state`） |
 | `members[]` | `id`、`name`、`role`、`state`、`address`、`domain`、`connection`、`hops`、`transport`、`latencyMs`、`path`、`pathState`、`unreachable`、`subnets`、`duplicateOf` | 0.3 |
+| `members[]` | `direct` | 0.5.x 之后（可选：节点自己尝试直连成员的状态；旧客户端忽略未知字段，没有该对象的成员按原样显示） |
 | `members[]` | `region`、`vms` | 0.4 |
 | `self`、`members[]` | `addressManaged` | 0.4（能力 `mesh_address_allocations`） |
 | `members[]` | `bridgesExternal` | 0.4（能力 `mesh_external_routes`） |
@@ -66,6 +67,7 @@
 | `member.state` | `online`、`unreachable` |
 | `connection` | `self`、`direct`、`relay`（`hops` 为中转次数）、`unreachable`；0.4 起另有 `cross_region`、`via_host`、`via_gateway`。`cross_region` 为保留值：区域之间不传递节点信息（规范 §15.6 第 8 条），`members[]` 只列本区域成员，0.4 内核不产生该值；其他地区只以 `subnets[]` 中 `kind = summary` 的汇总网段出现（`path` 止于出口边界节点），其他地区的主机名只经 `names[]` 出现，不进入 `members[]`。客户端遇到该值时按「经边界节点」显示 |
 | `transport` | `tcp`、`udp`：与该成员直连的链路承载（0.3 列入，0.5.x 起实际给出）；同时有 TCP 与 UDP 连接时取往返时间较小的一条（都未测到时取先建立的一条）；经中继的成员、`unreachable` 的成员为 `null` |
+| `direct`（可选） | 本节点对该成员主动直连的状态（规范 `docs/protocols/intranet-mesh.md` §20.2「我方策略」）：`{ "state", "reason", "failures" }`。`state`：`connected`（已有直连，此时 `connection` 为 `direct`）、`trying`（正在取对端地址或拨号）、`backoff`（上次尝试失败，等待下一次；等待从 30 秒起每次翻倍，最长 10 分钟）、`disabled`（对端声明不接受直连）、`not_attempted`（现在不尝试）。`reason`：`peer_disable_p2p`（`disabled`）；`no_candidates`（对端给出的地址没有可用的）、`all_candidates_failed`（所有候选都连不上或握手失败）、`rpc_failed`（取不到对端的地址列表）、`connection_ended`（直连曾建立又断开，稍后重试）（`backoff`）；`on_demand_idle`（按需网络里近 60 秒没有发往或来自该成员的数据包）、`no_route_info`（该成员的路由信息还没到）、`queued`（同时尝试的成员已满 8 个，排队）（`not_attempted`）；其余状态为 `null`。`failures`：连续失败的次数，建立直连后清零。旧网（`kind = legacy`）的完整节点对所有成员尝试；受管网络与接入端只对近 60 秒有流量的成员尝试，所以没有流量时 `not_attempted` 与 `on_demand_idle` 是正常状态。成员尚未被本节点记录（刚出现）时没有该对象。`connection` 为 `relay` 而 `direct.state` 为 `backoff` 说明经中继可达但直连没有成功，不是故障 |
 | `latencyMs` | 整数毫秒；未测到为 `null`。直连成员为该链路的往返时间；经中继的成员为当前路径（即 `path`）上各段链路延迟之和，任何一段未测到（延迟中心尚未给出该段，或本机到第一跳的往返时间还没有）则为 `null`。各段延迟取自延迟中心的全网延迟表（规范 §13.3），只用于显示，不改变选路（选路策略为 `hops` 时同样按所选路径求和） |
 | `path` | 成员 `id` 列表，从第一跳到目的 |
 | `pathState` | `auto`；0.5 起另有 `custom`、`fallback`（`unreachable` 为连不上的成员 `id`，需求 R9）、`first_hop_only` |

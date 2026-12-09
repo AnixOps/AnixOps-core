@@ -410,6 +410,37 @@ def i10_explicit_unencrypted(lab):
     ours_dials(lab, "tcp", encryption=False, cipher="none", with_stream=False)
 
 
+def i12_automatic_direct(lab):
+    """X (original) and Y (ours) share a segment and name only Z (ours) as a
+    peer. They still end up connected to each other: the original's own
+    direct connections, and ours (spec §20.2), need no configuration. Our
+    status line shows two direct neighbours, and with Z gone the two still
+    reach each other."""
+    x_m, y_m, z_m = lab.machine("x"), lab.machine("y"), lab.machine("z")
+    lab.segment("wan1", WAN1)
+    lab.attach(x_m, "wan1", 1)
+    lab.attach(y_m, "wan1", 2)
+    _, wz = lab.attach(z_m, "wan1", 3)
+    z = ours(lab, z_m, "Z", V3, listen=True)
+    start_peer(lab, x_m, "X", va(V1), dial=[(wz, "tcp")])
+    y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=True)
+    both_ways(lab, x_m, V1, y_m, V2)
+    id_z = z.wait_status(lambda status: "peer_id" in status, REACH, "a status line")["peer_id"]
+    status = y.wait_status(
+        lambda status: len(status.get("neighbours", [])) == 2 and id_z in status["neighbours"],
+        60, "X as a direct neighbour of Y next to Z")
+    for member in status.get("members", []):
+        if member["connection"] != "direct" or member["hops"] != 0:
+            raise LabError(f"Y reaches a member through a relay: {status.get('members')}")
+    stream(lab, x_m, y_m, V2)
+    # Without Z the link between the two is still there.
+    z.stop()
+    y.wait_status(lambda status: len(status.get("neighbours", [])) == 1, 30,
+                  "Z gone from Y's neighbours")
+    x_m.reach(V2, 20)
+    y_m.reach(V1, 20)
+
+
 # Management API: the failure codes docs/architecture/mesh-status.md lists.
 MODE_CODES = {"security_mismatch"}
 SECRET_CODES = {"secret_mismatch"}
@@ -545,6 +576,7 @@ ENABLED = {
     "I08": (i08_mode_mismatch, "加密模式不一致：不通，且我方节点明确报告原因", ["R2"]),
     "I09": (i09_secret_mismatch, "网络密钥不一致：不通，且我方节点明确报告原因", ["R2"]),
     "I10": (i10_explicit_unencrypted, "显式不加密：两端都选择不加密时互通", ["R1", "R14"]),
+    "I12": (i12_automatic_direct, "原版节点与我方节点只配同一个引导对端，仍自动直连", ["R1", "R7"]),
 }
 
 # id: (title, requirements, why it cannot run in this lab)

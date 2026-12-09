@@ -36,7 +36,9 @@ use ring::rand::SecureRandom;
 
 use crate::config::{
     CustomPath, GatewayRole, HostGroup, MeshSettings, NetworkKind, Role, RoutePolicy, SecurityMode,
+    Transport as ListenTransport,
 };
+use crate::direct::{self, Connector, IpList, MemberFacts};
 use crate::dns::intercept::Interceptor;
 use crate::dns::{DnsSettings, MemberNames, Names, NetworkView};
 use crate::legacy::keys::digest;
@@ -194,6 +196,20 @@ pub enum Action {
         reason: CloseReason,
         peer: Option<u32>,
     },
+    /// Connect to the member `peer` on its own, trying `targets` one after
+    /// the other (spec §20.2 step 2). The driver reports the end of the
+    /// attempt with [`Node::direct_finished`], `attempt` as given.
+    DirectDial {
+        peer: u32,
+        attempt: u64,
+        targets: Vec<direct::Target>,
+    },
+    /// Stop the attempt to connect to `peer`, unless a connection is open
+    /// already.
+    DirectCancel { peer: u32 },
+    /// Send one hole punching datagram from this node's UDP listener on
+    /// `port` to `to` (spec §20.2 step 3).
+    HolePunch { port: u16, to: SocketAddr },
 }
 
 /// Counters for the status (requirement R16).
@@ -326,13 +342,16 @@ enum CallKind {
     GetPeerMap,
     /// `MeshPathRpc.Capabilities` (spec §17.2.4).
     PathCaps,
+    /// `DirectConnectorRpc.GetIpList` (spec §20.2 step 1).
+    GetIpList,
 }
 
 struct Outgoing {
     peer: u32,
     kind: CallKind,
     deadline: Instant,
-    /// The route sync batch the call carries (0 for other calls).
+    /// The route sync batch the call carries, or the direct connection
+    /// attempt it belongs to (0 for other calls).
     batch: u64,
 }
 
@@ -426,6 +445,13 @@ pub struct Node {
     withdrawn: bool,
     /// Custom paths and the capability cache (spec §17.2).
     paths: PathRuntime,
+    /// Which members are connected to on this node's own initiative, and
+    /// the state of each (spec §20.2).
+    direct: Connector,
+    /// The listeners the driver bound, with their actual ports.
+    listeners: Vec<(ListenTransport, SocketAddr)>,
+    /// Limits `SendUdpHolePunchPacket` (spec §20.2 step 3).
+    punch: direct::PunchLimiter,
     /// Cached shortest-path routing tables (invalidated on topology/peer_map changes).
     route_cache: std::sync::Mutex<RouteCache>,
 }
@@ -620,6 +646,9 @@ fn own_info(
         IpAddr::V4(_) => None,
     });
     let relays = settings.role == Role::Full && settings.relay;
+    // Other nodes may connect on their own only to a node that listens
+    // (spec §20.2).
+    let direct = settings.role == Role::Full && !settings.listen.is_empty();
     let advertise = advertise.iter().map(|net| net.to_string()).collect();
     RoutePeerInfo {
         peer_id: identity.peer_id,
@@ -632,7 +661,7 @@ fn own_info(
         // (spec §12.3).
         version: 1,
         version_string: VERSION_STRING.into(),
-        features: FeatureFlags::ours(relays),
+        features: FeatureFlags::ours(relays, direct),
         route_id: identity.route_id,
         network_length: u32::from(settings.address.prefix()),
         ipv6,
@@ -651,6 +680,12 @@ fn admitted_keys(settings: &MeshSettings) -> Option<Vec<[u8; LEN]>> {
         NetworkKind::Managed => Some(settings.native_keys.clone().unwrap_or_default()),
         NetworkKind::Legacy => None,
     }
+}
+
+fn random_u32(rng: &dyn SecureRandom) -> u32 {
+    let mut bytes = [0u8; 4];
+    let _ = rng.fill(&mut bytes);
+    u32::from_le_bytes(bytes)
 }
 
 fn random_i64(rng: &dyn SecureRandom) -> Result<i64, Unspecified> {
@@ -766,6 +801,9 @@ impl Node {
             neighbours_since: None,
             withdrawn: false,
             paths,
+            direct: Connector::new(direct::always_attempts(settings.kind, settings.role)),
+            listeners: Vec::new(),
+            punch: direct::PunchLimiter::default(),
             route_cache: std::sync::Mutex::new(RouteCache::default()),
             settings,
         })
@@ -2005,6 +2043,7 @@ impl Node {
             packet_type::PONG => self.pong(conn, &inbound.payload, now),
             packet_type::DATA => match self.routes.check_incoming(PeerId(from), &inbound.payload) {
                 Ok(()) => {
+                    self.direct.note_traffic(from, now);
                     let delivered = self.clamp_inbound(from, inbound.payload);
                     if self.routes.for_backbone(&delivered) {
                         self.actions.push_back(Action::ToBackbone(delivered));
@@ -2256,6 +2295,7 @@ impl Node {
     /// An IP packet for node `to`, on the custom path it matches if any
     /// (spec §17.2.2, §17.2.5).
     fn send_data(&mut self, to: u32, packet: &[u8], now: Instant) -> bool {
+        self.direct.note_traffic(to, now);
         if self.paths.paths().is_empty() {
             return self.originate(to, packet_type::DATA, packet, now);
         }
@@ -2607,6 +2647,214 @@ impl Node {
         self.paths.counters()
     }
 
+    /// The listeners the driver bound, with their actual ports; what
+    /// `GetIpList` announces (spec §20.2). A node that does not listen
+    /// keeps none.
+    pub fn set_listeners(&mut self, listeners: &[(ListenTransport, SocketAddr)]) {
+        self.listeners = if self.settings.role == Role::Full {
+            listeners.to_vec()
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// The state of the direct connection to a member, for the status.
+    pub fn direct_status(&self, peer: u32) -> Option<direct::Status> {
+        self.direct.status(peer)
+    }
+
+    /// The attempt to connect to `peer` ended: `connected` when a
+    /// connection to it was established (and has ended since), else every
+    /// candidate failed.
+    pub fn direct_finished(
+        &mut self,
+        peer: u32,
+        attempt: u64,
+        connected: bool,
+        rng: &dyn SecureRandom,
+        now: Instant,
+    ) {
+        if connected {
+            self.direct.succeeded(peer, attempt, now);
+        } else {
+            self.direct.failed(
+                peer,
+                attempt,
+                direct::Reason::AllCandidatesFailed,
+                now,
+                random_u32(rng),
+            );
+        }
+    }
+
+    /// The address space the mesh itself carries: an address inside it is
+    /// reached through the tunnel, never underneath it.
+    fn mesh_space(&self) -> Vec<IpNet> {
+        let mut nets = self.settings.virtual_subnets();
+        nets.extend(self.routes.system_routes());
+        nets.extend(self.foreign_routes.iter().copied());
+        nets.extend(self.migration_subnets.iter().copied());
+        nets
+    }
+
+    /// This node's `DirectConnectorRpc.GetIpList` answer (spec §20.2): the
+    /// listeners as bound, and the addresses of this machine's interfaces
+    /// outside the mesh's own space. The public addresses stay empty until
+    /// this node learns them from STUN. A node that does not listen has
+    /// nothing to announce.
+    fn ip_list(&self) -> IpList {
+        let mut list = IpList::default();
+        if self.settings.role != Role::Full || self.listeners.is_empty() {
+            return list;
+        }
+        list.listeners = self
+            .listeners
+            .iter()
+            .map(|(transport, address)| direct::listener_url(*transport, *address))
+            .collect();
+        let mesh = self.mesh_space();
+        let filter = direct::Filter {
+            local: &[],
+            mesh: &mesh,
+        };
+        for network in &self.local_networks {
+            let address = network.address().to_canonical();
+            if !direct::candidate_ok(address, &filter) {
+                continue;
+            }
+            match address {
+                IpAddr::V4(address) => {
+                    if !list.interface_ipv4.contains(&address)
+                        && list.interface_ipv4.len() < direct::MAX_LIST_ENTRIES
+                    {
+                        list.interface_ipv4.push(address);
+                    }
+                }
+                IpAddr::V6(address) => {
+                    if !list.interface_ipv6.contains(&address)
+                        && list.interface_ipv6.len() < direct::MAX_LIST_ENTRIES
+                    {
+                        list.interface_ipv6.push(address);
+                    }
+                }
+            }
+        }
+        list
+    }
+
+    /// `DirectConnectorRpc.SendUdpHolePunchPacket` (spec §20.2 step 3): one
+    /// packet from a UDP listener of this node to an address the caller
+    /// names. The call makes this node send to an address a member chose,
+    /// so it is refused unless the port is one of this node's UDP
+    /// listeners and the address is a real unicast address, and each caller
+    /// and all callers together are limited ([`direct::PunchLimiter`]).
+    fn serve_hole_punch(
+        &mut self,
+        from: u32,
+        body: &[u8],
+        now: Instant,
+    ) -> Result<Vec<u8>, RpcError> {
+        let request = direct::HolePunchRequest::decode(body).map_err(|_| RpcError::Decode)?;
+        let port = u16::try_from(request.listener_port).map_err(|_| RpcError::Execution)?;
+        let listening = self.listeners.iter().any(|(transport, address)| {
+            *transport == ListenTransport::Udp && address.port() == port
+        });
+        if !listening || !direct::punch_target_ok(request.connector) {
+            return Err(RpcError::Execution);
+        }
+        if !self.punch.allow(from, now) {
+            return Err(RpcError::Execution);
+        }
+        self.actions.push_back(Action::HolePunch {
+            port,
+            to: request.connector,
+        });
+        Ok(Vec::new())
+    }
+
+    /// One round of the direct connector (spec §20.2): members this node
+    /// should connect to on its own are asked for their addresses.
+    fn direct_round(&mut self, now: Instant) {
+        if self.withdrawn || self.waits_for_native_keys() {
+            return;
+        }
+        let own = self.local.id;
+        let members: Vec<MemberFacts> = self
+            .compute_routes(Metric::Hops)
+            .keys()
+            .copied()
+            .filter(|peer| *peer != own)
+            .map(|peer| {
+                let info = self.sync.info(peer);
+                MemberFacts {
+                    peer,
+                    neighbour: self.is_neighbour(peer),
+                    known: info.is_some(),
+                    peer_disables: info.is_some_and(|info| info.features.disable_p2p),
+                    peer_needs: info.is_some_and(|info| info.features.need_p2p),
+                }
+            })
+            .collect();
+        let plan = self.direct.round(now, &members);
+        for peer in plan.cancel {
+            self.actions.push_back(Action::DirectCancel { peer });
+        }
+        for (peer, attempt) in plan.ask {
+            let transaction = self.call(peer, CallKind::GetIpList, Vec::new(), now);
+            if let Some(call) = self.calls.get_mut(&transaction) {
+                call.batch = attempt;
+            }
+        }
+    }
+
+    /// The address list of `peer` arrived (or did not decode).
+    fn ip_list_answered(
+        &mut self,
+        peer: u32,
+        attempt: u64,
+        result: Option<Vec<u8>>,
+        rng: &dyn SecureRandom,
+        now: Instant,
+    ) {
+        let Some(list) = result.and_then(|bytes| IpList::decode(&bytes).ok()) else {
+            self.direct.failed(
+                peer,
+                attempt,
+                direct::Reason::RpcFailed,
+                now,
+                random_u32(rng),
+            );
+            return;
+        };
+        let mut local: Vec<IpAddr> = self.local_networks.iter().map(IpNet::address).collect();
+        local.extend(self.settings.local_addresses());
+        let mesh = self.mesh_space();
+        let targets = direct::targets(
+            &list,
+            &direct::Filter {
+                local: &local,
+                mesh: &mesh,
+            },
+            direct::MAX_CANDIDATES,
+        );
+        if targets.is_empty() {
+            self.direct.failed(
+                peer,
+                attempt,
+                direct::Reason::NoCandidates,
+                now,
+                random_u32(rng),
+            );
+        } else if self.direct.is_current(peer, attempt) {
+            self.direct.dialing(peer, attempt);
+            self.actions.push_back(Action::DirectDial {
+                peer,
+                attempt,
+                targets,
+            });
+        }
+    }
+
     fn next_transaction(&mut self) -> i64 {
         self.next_transaction = self.next_transaction.wrapping_add(1).max(1);
         self.next_transaction
@@ -2668,6 +2916,11 @@ impl Node {
                 waypoint::RPC_SERVICE,
                 waypoint::RPC_CAPABILITIES,
                 PATH_QUERY_TIMEOUT_MS,
+            ),
+            CallKind::GetIpList => (
+                direct::SERVICE,
+                direct::METHOD_GET_IP_LIST,
+                DEFAULT_TIMEOUT_MS,
             ),
         };
         let transaction = self.next_transaction();
@@ -2797,6 +3050,11 @@ impl Node {
                 Ok(self.centre.get(digest).encode())
             }
             (center::SERVICE, _) => Err(RpcError::InvalidMethod),
+            (direct::SERVICE, direct::METHOD_GET_IP_LIST) => Ok(self.ip_list().encode()),
+            (direct::SERVICE, direct::METHOD_SEND_UDP_HOLE_PUNCH_PACKET) => {
+                self.serve_hole_punch(from, &request.request, now)
+            }
+            (direct::SERVICE, _) => Err(RpcError::InvalidMethod),
             (waypoint::RPC_SERVICE, _) if !self.paths_on() => Err(RpcError::InvalidService),
             (waypoint::RPC_SERVICE, waypoint::RPC_CAPABILITIES) => Ok(self.capabilities().encode()),
             (waypoint::RPC_SERVICE, _) => Err(RpcError::InvalidMethod),
@@ -2853,6 +3111,7 @@ impl Node {
                     }
                 }
             }
+            CallKind::GetIpList => self.ip_list_answered(from, outgoing.batch, result, rng, now),
             CallKind::PathCaps => {
                 let answer = match RpcResponse::decode(body).map(|response| response.result) {
                     Ok(Ok(bytes)) => {
@@ -2932,6 +3191,7 @@ impl Node {
         self.refresh_names();
         self.path_round(rng, now);
         self.centre_round(now);
+        self.direct_round(now);
         self.reassembler.expire(now);
         self.sessions.reclaim(now);
         if self
@@ -3246,6 +3506,13 @@ impl Node {
                         );
                     }
                     CallKind::PathCaps => self.paths.answered(call.peer, Answer::Failed, now),
+                    CallKind::GetIpList => self.direct.failed(
+                        call.peer,
+                        call.batch,
+                        direct::Reason::RpcFailed,
+                        now,
+                        random_u32(rng),
+                    ),
                     CallKind::ReportPeers | CallKind::GetPeerMap => {}
                 }
             }
@@ -3473,6 +3740,12 @@ mod tests {
         /// A node that silently drops type-40 packets addressed to it, as
         /// an implementation without custom paths does.
         drops_type_40: Option<usize>,
+        /// Direct connection attempts the nodes asked for: (node index,
+        /// member, attempt, candidates).
+        dials: Vec<(usize, u32, u64, Vec<direct::Target>)>,
+        /// Hole punching packets the nodes asked for: (node index, port,
+        /// destination).
+        punches: Vec<(usize, u16, SocketAddr)>,
     }
 
     impl Net {
@@ -3514,6 +3787,8 @@ mod tests {
                 to_backbone: Vec::new(),
                 now,
                 drops_type_40: None,
+                dials: Vec::new(),
+                punches: Vec::new(),
             }
         }
 
@@ -3549,7 +3824,13 @@ mod tests {
                             }
                             Action::Deliver(packet) => self.delivered.push((i, packet)),
                             Action::ToBackbone(packet) => self.to_backbone.push((i, packet)),
-                            Action::Close { .. } => {}
+                            Action::DirectDial {
+                                peer,
+                                attempt,
+                                targets,
+                            } => self.dials.push((i, peer, attempt, targets)),
+                            Action::HolePunch { port, to } => self.punches.push((i, port, to)),
+                            Action::Close { .. } | Action::DirectCancel { .. } => {}
                         }
                     }
                 }
@@ -5819,5 +6100,340 @@ mod tests {
         // Node 100 serves the map; node 102 fetched it through node 101.
         assert!(net.nodes[2].peer_map.digest.is_some());
         assert!(net.nodes[2].peer_map.map.contains_key(&101));
+    }
+    /// `settings`, listening on TCP and UDP.
+    fn listening(address: &str, secure: bool) -> MeshSettings {
+        let mut settings = settings(address, secure);
+        settings.listen = [ListenTransport::Tcp, ListenTransport::Udp]
+            .into_iter()
+            .map(|transport| crate::config::ListenConfig {
+                transport,
+                port: 11010,
+                address: None,
+            })
+            .collect();
+        settings
+    }
+
+    fn bound() -> Vec<(ListenTransport, SocketAddr)> {
+        vec![
+            (ListenTransport::Tcp, "0.0.0.0:11010".parse().unwrap()),
+            (ListenTransport::Udp, "[::]:11010".parse().unwrap()),
+        ]
+    }
+
+    /// Three listening nodes in a row (0-1-2); node 2 has its listeners and
+    /// an interface address set before anything runs.
+    fn listening_row(secure: bool) -> Net {
+        let mut net = Net::with(vec![
+            listening("10.144.0.1/24", secure),
+            listening("10.144.0.2/24", secure),
+            listening("10.144.0.3/24", secure),
+        ]);
+        net.nodes[2].set_listeners(&bound());
+        net.nodes[2].set_local_networks(&[IpNet::parse("192.168.1.7/24").unwrap()]);
+        net.link(0, 1);
+        net.link(1, 2);
+        net.settle();
+        net
+    }
+
+    fn tick_for(net: &mut Net, seconds: u32) {
+        for _ in 0..seconds {
+            net.tick(Duration::from_secs(1));
+        }
+    }
+
+    fn ask(net: &mut Net, node: usize, method: u32, body: Vec<u8>) -> Result<Vec<u8>, RpcError> {
+        let descriptor = net.nodes[node].descriptor(direct::SERVICE, method);
+        let request = RpcRequest {
+            request: body,
+            timeout_ms: 5000,
+        }
+        .encode();
+        let now = net.now;
+        net.nodes[node].serve(101, &descriptor, &request, now)
+    }
+
+    #[test]
+    fn only_a_node_that_listens_lets_others_connect_to_it() {
+        let net = Net::with(vec![
+            listening("10.144.0.1/24", false),
+            settings("10.144.0.2/24", false),
+        ]);
+        assert!(!net.nodes[0].own_info().features.disable_p2p);
+        assert!(net.nodes[1].own_info().features.disable_p2p);
+        // An access node never listens.
+        let config = serde_json::json!({
+            "config_version": 1,
+            "network": {"name": "office", "secret": "s3cr3t", "kind": "legacy"},
+            "node": {"address": "10.144.0.9/24", "role": "access"},
+            "peers": [{"server": "peer.example", "port": 40000}],
+        });
+        let config: MeshConfig = serde_json::from_value(config).unwrap();
+        let access = Net::with(vec![config.validate().unwrap()]);
+        assert!(access.nodes[0].own_info().features.disable_p2p);
+    }
+
+    #[test]
+    fn get_ip_list_names_the_bound_listeners_and_the_interfaces_outside_the_mesh() {
+        let mut net = Net::with(vec![listening("10.144.0.1/24", false)]);
+        // Nothing is announced before the driver bound the listeners.
+        let empty = ask(&mut net, 0, direct::METHOD_GET_IP_LIST, Vec::new()).unwrap();
+        assert_eq!(IpList::decode(&empty), Ok(IpList::default()));
+        net.nodes[0].set_listeners(&[
+            (ListenTransport::Tcp, "0.0.0.0:41234".parse().unwrap()),
+            (ListenTransport::Udp, "192.168.1.5:41234".parse().unwrap()),
+        ]);
+        net.nodes[0].set_local_networks(
+            &[
+                // Interfaces: a LAN address twice, a public one, the mesh's
+                // own subnet, link-local ones and an IPv6 address.
+                "192.168.1.5/24",
+                "192.168.1.5/24",
+                "203.0.113.7/24",
+                "10.144.0.1/24",
+                "169.254.3.3/16",
+                "fe80::1/64",
+                "fd00::5/64",
+            ]
+            .map(|text| IpNet::parse(text).unwrap()),
+        );
+        let list =
+            IpList::decode(&ask(&mut net, 0, direct::METHOD_GET_IP_LIST, Vec::new()).unwrap())
+                .unwrap();
+        assert_eq!(
+            list.listeners,
+            vec!["tcp://0.0.0.0:41234", "udp://192.168.1.5:41234"]
+        );
+        assert_eq!(
+            list.interface_ipv4,
+            vec![
+                "192.168.1.5".parse::<std::net::Ipv4Addr>().unwrap(),
+                "203.0.113.7".parse().unwrap(),
+            ]
+        );
+        assert_eq!(
+            list.interface_ipv6,
+            vec!["fd00::5".parse::<std::net::Ipv6Addr>().unwrap()]
+        );
+        // The public addresses wait for STUN.
+        assert_eq!((list.public_ipv4, list.public_ipv6), (None, None));
+    }
+
+    #[test]
+    fn an_access_node_answers_get_ip_list_with_nothing() {
+        let config = serde_json::json!({
+            "config_version": 1,
+            "network": {"name": "office", "secret": "s3cr3t", "kind": "legacy"},
+            "node": {"address": "10.144.0.9/24", "role": "access"},
+            "peers": [{"server": "peer.example", "port": 40000}],
+        });
+        let config: MeshConfig = serde_json::from_value(config).unwrap();
+        let mut net = Net::with(vec![config.validate().unwrap()]);
+        // Even if a caller handed it listeners, an access node announces none.
+        net.nodes[0].set_listeners(&bound());
+        net.nodes[0].set_local_networks(&[IpNet::parse("192.168.1.5/24").unwrap()]);
+        let answer = ask(&mut net, 0, direct::METHOD_GET_IP_LIST, Vec::new()).unwrap();
+        assert!(answer.is_empty());
+        // And it has no listener to punch from.
+        let request = direct::HolePunchRequest {
+            connector: "198.51.100.7:40000".parse().unwrap(),
+            listener_port: 11010,
+        };
+        assert_eq!(
+            ask(
+                &mut net,
+                0,
+                direct::METHOD_SEND_UDP_HOLE_PUNCH_PACKET,
+                request.encode()
+            ),
+            Err(RpcError::Execution)
+        );
+    }
+
+    #[test]
+    fn a_hole_punch_packet_is_sent_only_for_a_real_listener_and_a_real_address() {
+        let mut net = Net::with(vec![listening("10.144.0.1/24", false)]);
+        net.nodes[0].set_listeners(&bound());
+        let call = |net: &mut Net, connector: &str, port: u32| {
+            let request = direct::HolePunchRequest {
+                connector: connector.parse().unwrap(),
+                listener_port: port,
+            };
+            ask(
+                net,
+                0,
+                direct::METHOD_SEND_UDP_HOLE_PUNCH_PACKET,
+                request.encode(),
+            )
+        };
+        // Not a UDP listener of this node: the TCP port is not one, nor is
+        // an unused port or one past 16 bits.
+        assert_eq!(
+            call(&mut net, "198.51.100.7:40000", 80),
+            Err(RpcError::Execution)
+        );
+        assert_eq!(
+            call(&mut net, "198.51.100.7:40000", 70_000),
+            Err(RpcError::Execution)
+        );
+        // Addresses no packet is sent to.
+        for refused in [
+            "127.0.0.1:40000",
+            "0.0.0.0:40000",
+            "224.0.0.1:40000",
+            "255.255.255.255:40000",
+            "[::1]:40000",
+            "198.51.100.7:0",
+        ] {
+            assert_eq!(
+                call(&mut net, refused, 11010),
+                Err(RpcError::Execution),
+                "{refused}"
+            );
+        }
+        // A request that does not decode.
+        assert_eq!(
+            ask(
+                &mut net,
+                0,
+                direct::METHOD_SEND_UDP_HOLE_PUNCH_PACKET,
+                vec![0x10, 7]
+            ),
+            Err(RpcError::Decode)
+        );
+        net.settle();
+        assert!(net.punches.is_empty());
+        // The real thing: one packet, from the listener on that port.
+        assert_eq!(call(&mut net, "198.51.100.7:40000", 11010), Ok(Vec::new()));
+        net.settle();
+        assert_eq!(
+            net.punches,
+            vec![(0, 11010, "198.51.100.7:40000".parse().unwrap())]
+        );
+        // One caller may ask twice a second, not three times.
+        assert_eq!(call(&mut net, "198.51.100.8:40000", 11010), Ok(Vec::new()));
+        assert_eq!(
+            call(&mut net, "198.51.100.9:40000", 11010),
+            Err(RpcError::Execution)
+        );
+        net.settle();
+        assert_eq!(net.punches.len(), 2);
+        // The next second it may again.
+        net.now += Duration::from_secs(1);
+        assert_eq!(call(&mut net, "198.51.100.9:40000", 11010), Ok(Vec::new()));
+        // An unknown method of the service is an error of its own.
+        assert_eq!(
+            ask(&mut net, 0, 3, Vec::new()),
+            Err(RpcError::InvalidMethod)
+        );
+    }
+
+    #[test]
+    fn a_legacy_full_node_connects_to_every_member_and_waits_longer_after_each_failure() {
+        let mut net = listening_row(false);
+        tick_for(&mut net, 12);
+        // Node 0 asked node 2 (through node 1) and has its candidates.
+        let dials: Vec<_> = net.dials.iter().filter(|dial| dial.0 == 0).collect();
+        assert_eq!(dials.len(), 1);
+        let (_, peer, attempt, targets) = dials[0].clone();
+        assert_eq!(peer, 102);
+        let at = |transport| direct::Target {
+            transport,
+            address: "192.168.1.7:11010".parse().unwrap(),
+        };
+        assert_eq!(
+            targets,
+            vec![at(ListenTransport::Tcp), at(ListenTransport::Udp)]
+        );
+        let status = net.nodes[0].direct_status(102).unwrap();
+        assert_eq!(status.state, direct::State::Trying);
+        // Its neighbour is shown as connected.
+        assert_eq!(
+            net.nodes[0].direct_status(101).unwrap().state,
+            direct::State::Connected
+        );
+        // Node 0 announces no listener, so node 2 finds nothing to try.
+        let status = net.nodes[2].direct_status(100).unwrap();
+        assert_eq!(
+            (status.state, status.reason),
+            (direct::State::Backoff, Some(direct::Reason::NoCandidates))
+        );
+        // Every candidate failed: the member waits at least 24 s.
+        let rng = SystemRandom::new();
+        let now = net.now;
+        net.nodes[0].direct_finished(102, attempt, false, &rng, now);
+        let status = net.nodes[0].direct_status(102).unwrap();
+        assert_eq!(
+            (status.state, status.reason, status.failures),
+            (
+                direct::State::Backoff,
+                Some(direct::Reason::AllCandidatesFailed),
+                1
+            )
+        );
+        tick_for(&mut net, 20);
+        assert_eq!(net.dials.iter().filter(|dial| dial.0 == 0).count(), 1);
+        // And at most 36 s; the second wait is twice as long.
+        tick_for(&mut net, 20);
+        let again: Vec<_> = net.dials.iter().filter(|dial| dial.0 == 0).collect();
+        assert_eq!(again.len(), 2);
+        let attempt = again[1].2;
+        let now = net.now;
+        net.nodes[0].direct_finished(102, attempt, false, &rng, now);
+        assert_eq!(net.nodes[0].direct_status(102).unwrap().failures, 2);
+        tick_for(&mut net, 40);
+        assert_eq!(net.dials.iter().filter(|dial| dial.0 == 0).count(), 2);
+    }
+
+    #[test]
+    fn a_member_that_became_a_neighbour_is_connected_and_its_attempt_is_cancelled() {
+        let mut net = listening_row(false);
+        tick_for(&mut net, 12);
+        assert_eq!(
+            net.nodes[0].direct_status(102).unwrap().state,
+            direct::State::Trying
+        );
+        // The link comes up some other way (node 2 dials node 0).
+        net.link(2, 0);
+        net.settle();
+        tick_for(&mut net, 2);
+        let status = net.nodes[0].direct_status(102).unwrap();
+        assert_eq!(
+            (status.state, status.reason, status.failures),
+            (direct::State::Connected, None, 0)
+        );
+        assert_eq!(net.nodes[0].direct.trying(), 0);
+    }
+
+    #[test]
+    fn a_managed_node_connects_only_to_members_it_exchanges_packets_with() {
+        let mut net = listening_row(true);
+        tick_for(&mut net, 15);
+        assert!(net.dials.is_empty());
+        let status = net.nodes[0].direct_status(102).unwrap();
+        assert_eq!(
+            (status.state, status.reason),
+            (
+                direct::State::NotAttempted,
+                Some(direct::Reason::OnDemandIdle)
+            )
+        );
+        // A packet to node 2 makes it worth a direct connection.
+        send(&mut net, 0, &ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]));
+        tick_for(&mut net, 5);
+        let dials: Vec<_> = net.dials.iter().filter(|dial| dial.0 == 0).collect();
+        assert_eq!(dials.len(), 1);
+        assert_eq!(dials[0].1, 102);
+        assert_eq!(
+            net.nodes[0].direct_status(102).unwrap().state,
+            direct::State::Trying
+        );
+        // Node 1 is a neighbour and never needs one.
+        assert_eq!(
+            net.nodes[0].direct_status(101).unwrap().state,
+            direct::State::Connected
+        );
     }
 }
