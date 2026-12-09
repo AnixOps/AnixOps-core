@@ -6,7 +6,11 @@
 
 本节不直接编辑：未发布的条目以片段文件放在 [`changelog.d/`](changelog.d/README.md)，发布准备时编译进版本小节。
 
-## v0.5.1-rc.1 - 2026-12-09
+## v0.5.1 - 2026-12-09
+
+内核 0.5 的补丁版，从维护分支 `release/0.5` 发布；代码与 `v0.5.1-rc.1` 相同，只改了版本号与发布说明，本节即 `v0.5.1-rc.1` 的发布说明定稿。本版只含修复与组网状态的补充字段，相对 `v0.5.0` 的变化见下列条目，主要是 Windows 桌面客户端纯组网模式的修复（本机网段、系统主机名、ping 组网成员、与其他组网软件共存）。
+
+验收：正式版的 tag 要求在确切的提交上通过与候选版相同的门禁，且以该提交的运行为准，`v0.5.1-rc.1` 的运行记录不用于本版验收。（1）`release/0.5` 上 CI 全绿，包括 Core 0.5 升级/回退门禁的四个步骤（`release.yml` 的 `--exact-mesh` 逐一要求）、Linux、macOS、Windows 三个 Rust 测试作业与 CI summary。（2）Mesh end-to-end 手动触发（`workflow_dispatch`，`repeat=10`，`only` 留空）全部场景各十轮成功。（3）Mesh interop、OpenWrt packages 与 Extended checks 工作流在该提交上成功。
 
 ### Mesh
 
