@@ -12,7 +12,7 @@ restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stam
 (* B 的静态密钥泄露后，攻击者可向 B 冒充 A *)
 (* EXPECT: false *)
 query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
-  inj-event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> inj-event(IBegin(a, b, n, su, s, ka, kb)).
+  event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> event(IBegin(a, b, n, su, s, ka, kb)).
 
 process
   new sA: scalar;
@@ -26,9 +26,8 @@ process
   event CAIssued(nodeA, spA);
   event CAIssued(nodeB, spB);
   out(c, (vkof(kca), certA, certB, recA, recB));
-  insert tab_static(sB);
   (
     !Initiator(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sA, certA, nodeA, nodeB, true, true, true, true, false)
   | !Responder(vkof(kca), nid1, su1, pro(nid1, su1), v1, t1, sB, certB, nodeB, ph0, ep0, nodeA, nodeB, true, true, true, false, false, true)
-  | (!(get tab_static(x: scalar) in out(c, x)))
+  | out(c, sB)
   )

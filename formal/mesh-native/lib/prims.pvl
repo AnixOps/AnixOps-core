@@ -160,8 +160,10 @@ event RRespond(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring,
 event IAccept(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
 (* 响应方收到发起方用新密钥发来的第一个有效包（密钥确认，§3.10）：(发起方节点, 响应方节点, 网络 ID, 发起方索引, 响应方索引, 密钥 i→r, 密钥 r→i) *)
 event RConfirmed(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
-(* 响应方为一次被接受的消息 1 建立会话：(发起方 sender_index, 本次出现的唯一标记)，用于「一条消息 1 至多建立一个会话」 *)
-event RSess(bitstring, stamp).
+(* 响应方为一次被接受的消息 1 建立会话：(发起方 sender_index, 证书里的发起方节点名, 本次出现的唯一标记)，用于「一条消息 1 至多建立一个会话」。
+   节点名让查询能限定在诚实发起方上：内部成员（攻击者持有其私钥）可以自选 sender_index 并用同一个 index 发两条不同的消息 1
+   （时间戳不同，不违反时间戳规则），那是该成员自己的行为，不是对诚实发起方消息的重放，见 README §3 第 17 条。 *)
+event RSess(bitstring, bitstring, stamp).
 (* 网络 CA 签发证书：(节点, static_pub) *)
 event CAIssued(bitstring, bitstring).
 (* 握手时间戳规则：(响应方实例纪元, 响应方静态公钥, 发起方静态公钥, 时间戳, 本次出现的唯一标记) *)

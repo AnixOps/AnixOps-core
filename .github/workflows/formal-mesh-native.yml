@@ -72,7 +72,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: formal-mesh-native-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ github.event_name }}
+  group: formal-mesh-native-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

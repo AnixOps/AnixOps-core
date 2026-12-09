@@ -216,7 +216,7 @@ let RFin2(tg: bitstring, nid: bitstring, suite: bitstring, sR: scalar, certRr: b
   event TsAccept(ep, myb, spubIb, ts, st);
   event RAccept(tg, cnode, nodeRr, nid, suite, sidx, spubIb, myb);
   event RAcceptC(tg, cnode, certhv, cau, cwin, csp);
-  event RSess(sidx, st);
+  event RSess(sidx, cnode, st);
   event RIdent(st, spubIb, csp);
   (* tail 为假时到此为止：只问「响应方接受了什么」的场景（cert-graph、cert-revoke 系列）不需要后面的消息 2 与密钥确认，见 README §3 第 14 条 *)
   if tail then

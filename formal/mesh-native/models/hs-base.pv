@@ -71,8 +71,8 @@ query attacker(sec_r).
 (* ---------- F5 抗重放（§16 F5）：同一条消息 1（同一 sender_index）至多建立一个会话；在上面的时间戳规则下成立 ---------- *)
 
 (* EXPECT: true *)
-query s: bitstring, st1: stamp, st2: stamp;
-  event(RSess(s, st1)) && event(RSess(s, st2)) ==> st1 = st2.
+query s: bitstring, a: bitstring, st1: stamp, st2: stamp;
+  event(RSess(s, a, st1)) && event(RSess(s, a, st2)) ==> st1 = st2.
 
 (* ---------- F8 身份映射（§16 F8；§3.8 第 3 点）：被接受的（节点, 握手静态公钥）确由网络 CA 签发 ---------- *)
 

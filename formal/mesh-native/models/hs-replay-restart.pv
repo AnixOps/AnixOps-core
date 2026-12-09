@@ -10,8 +10,8 @@
 restriction ep: bitstring, rb: bitstring, ib: bitstring, ts: bitstring, s1: stamp, s2: stamp;
   event(TsAccept(ep, rb, ib, ts, s1)) && event(TsAccept(ep, rb, ib, ts, s2)) ==> s1 = s2.
 (* EXPECT: false *)
-query tg: bitstring, a: bitstring, b: bitstring, n: bitstring, su: bitstring, s: bitstring, ka: bitstring, kb: bitstring;
-  inj-event(RAccept(tg, a, b, n, su, s, ka, kb)) ==> inj-event(IBegin(a, b, n, su, s, ka, kb)).
+query s: bitstring, a: bitstring, st1: stamp, st2: stamp;
+  event(RSess(s, a, st1)) && event(RSess(s, a, st2)) ==> st1 = st2.
 
 process
   new sA: scalar;

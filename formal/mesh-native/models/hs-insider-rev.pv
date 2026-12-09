@@ -45,7 +45,7 @@ query attacker(sec_r).
 
 (* EXPECT: true *)
 query s: bitstring, st1: stamp, st2: stamp;
-  event(RSess(s, st1)) && event(RSess(s, st2)) ==> st1 = st2.
+  event(RSess(s, nodeB, st1)) && event(RSess(s, nodeB, st2)) ==> st1 = st2.
 
 (* ---------- F8 身份映射 ---------- *)
 
