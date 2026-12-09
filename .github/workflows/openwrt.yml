@@ -13,7 +13,43 @@ on:
   pull_request:
     paths:
       - apps/mesh-node/**
+      - crates/config-core/**
+      - crates/control-domain/**
+      - crates/engine-inbound/**
+      - crates/engine-outbound/**
+      - crates/inbound-anytls/**
+      - crates/inbound-forward/**
+      - crates/inbound-hysteria2/**
+      - crates/inbound-iwan/**
+      - crates/inbound-naive/**
+      - crates/inbound-reverse-proxy/**
+      - crates/inbound-shadowsocks/**
+      - crates/inbound-snell/**
+      - crates/inbound-socks/**
+      - crates/inbound-transport/**
+      - crates/inbound-trojan/**
+      - crates/inbound-tuic/**
+      - crates/inbound-vless/**
+      - crates/inbound-vmess/**
+      - crates/mesh-bridge/**
+      - crates/netstack-smoltcp/**
+      - crates/node-runtime/**
+      - crates/outbound-hysteria2/**
+      - crates/outbound-iwan/**
       - crates/outbound-mesh/**
+      - crates/outbound-shadowsocks/**
+      - crates/outbound-snell/**
+      - crates/outbound-trojan/**
+      - crates/outbound-tuic/**
+      - crates/outbound-vless/**
+      - crates/outbound-vmess/**
+      - crates/platform-windows/**
+      - crates/tls-mimic/**
+      - crates/transport-grpc/**
+      - crates/transport-quic/**
+      - crates/transport-tls/**
+      - crates/transport-ws/**
+      - crates/transport-xhttp/**
       - Cargo.lock
       - .github/scripts/build-mesh-node.sh
       - .github/scripts/package-openwrt.sh
@@ -21,11 +57,48 @@ on:
       - .github/scripts/openwrt-i18n.py
       - .github/workflows/openwrt.yml
       - .github/workflows/release.yml
+      - Cargo.toml
   push:
     branches: [main]
     paths:
       - apps/mesh-node/**
+      - crates/config-core/**
+      - crates/control-domain/**
+      - crates/engine-inbound/**
+      - crates/engine-outbound/**
+      - crates/inbound-anytls/**
+      - crates/inbound-forward/**
+      - crates/inbound-hysteria2/**
+      - crates/inbound-iwan/**
+      - crates/inbound-naive/**
+      - crates/inbound-reverse-proxy/**
+      - crates/inbound-shadowsocks/**
+      - crates/inbound-snell/**
+      - crates/inbound-socks/**
+      - crates/inbound-transport/**
+      - crates/inbound-trojan/**
+      - crates/inbound-tuic/**
+      - crates/inbound-vless/**
+      - crates/inbound-vmess/**
+      - crates/mesh-bridge/**
+      - crates/netstack-smoltcp/**
+      - crates/node-runtime/**
+      - crates/outbound-hysteria2/**
+      - crates/outbound-iwan/**
       - crates/outbound-mesh/**
+      - crates/outbound-shadowsocks/**
+      - crates/outbound-snell/**
+      - crates/outbound-trojan/**
+      - crates/outbound-tuic/**
+      - crates/outbound-vless/**
+      - crates/outbound-vmess/**
+      - crates/platform-windows/**
+      - crates/tls-mimic/**
+      - crates/transport-grpc/**
+      - crates/transport-quic/**
+      - crates/transport-tls/**
+      - crates/transport-ws/**
+      - crates/transport-xhttp/**
       - Cargo.lock
       - .github/scripts/build-mesh-node.sh
       - .github/scripts/package-openwrt.sh
@@ -33,6 +106,7 @@ on:
       - .github/scripts/openwrt-i18n.py
       - .github/workflows/openwrt.yml
       - .github/workflows/release.yml
+      - Cargo.toml
   workflow_dispatch:
     inputs:
       scope:

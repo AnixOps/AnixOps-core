@@ -195,6 +195,10 @@ jobs:
       - name: Workflow action pinning
         run: python3 .github/scripts/workflow_policy.py --self-test .
 
+      # Every top-level module directory (apps/, crates/, third_party/) has a row in docs/MAINTAINERS.md.
+      - name: Module maintainers table
+        run: python3 .github/scripts/check-maintainers.py
+
       # Release version preconditions used by release.yml (Cargo version and CHANGELOG section).
       - name: Release version check self-test
         run: bash .github/scripts/release-version-check.sh --self-test
@@ -433,6 +437,19 @@ jobs:
           )
           grep -qx 'full_matrix=true' "${shared_verified_output}"
           grep -Fqx 'validation_matrix={"include":[{"os":"ubuntu-latest","timeout":30},{"os":"windows-latest","timeout":45}]}' "${shared_verified_output}"
+          # Docs read by Rust tests (include_bytes!) run the Rust jobs although they sit under docs/.
+          base_sha="${head_sha}"
+          mkdir -p "${fixture}/docs/contracts"
+          echo '{}' > "${fixture}/docs/contracts/maintenance-event.fixture.json"
+          git -C "${fixture}" add docs/contracts/maintenance-event.fixture.json
+          git -C "${fixture}" commit --quiet -m contracts
+          head_sha="$(git -C "${fixture}" rev-parse HEAD)"
+          contracts_output="${fixture}/contracts.output"
+          classify_commit "${base_sha}" "${head_sha}" "${contracts_output}"
+          grep -qx 'rust=true' "${contracts_output}"
+          grep -qx 'unknown=false' "${contracts_output}"
+          grep -qx 'full_matrix=true' "${contracts_output}"
+
           # Scheduled cache refresh: the full matrix, never deferred or verified.
           schedule_output="${fixture}/schedule.output"
           classify_event schedule "${schedule_output}" MACOS_DEFER=true VERIFIED_RUN_ID=123456
