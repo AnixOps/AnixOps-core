@@ -131,7 +131,10 @@ run_one() {
     [ "$left" -lt "$limit" ] && limit="$left"
   fi
   # ulimit 放在子 shell 里：模型发散时只有该 ProVerif 进程被杀，不拖垮 runner。
-  ( ulimit -v "$FORMAL_MEM_KB" 2>/dev/null; exec timeout "$limit" "$PROVERIF" "$base.pv" ) > "$base.log" 2>&1
+  # /usr/bin/time（若有）记下最大常驻内存到 $base.mem，供调内存上限时参考。
+  local timer=()
+  if [ -x /usr/bin/time ]; then timer=(/usr/bin/time -f '%M' -o "$base.mem"); fi
+  ( ulimit -v "$FORMAL_MEM_KB" 2>/dev/null; exec "${timer[@]}" timeout "$limit" "$PROVERIF" "$base.pv" ) > "$base.log" 2>&1
   rc=$?
   echo "$rc $(( $(date +%s) - start ))" > "$base.rc"
 }
@@ -184,7 +187,8 @@ for name in "${names[@]}"; do
     esac
     want="${expect[$i]}"
     if [ "$want" = "$got" ]; then mark="ok  "; else mark="FAIL"; bad=1; fi
-    lines+=("$(printf '  %s #%-2d 期望 %-6s 得到 %-6s %5ss  %s' "$mark" "$(( i + 1 ))" "$want" "$got" "$secs" "$(cut -c1-110 "$base.txt")")")
+    rss=""; [ -s "$base.mem" ] && rss=" $(( $(tail -n 1 "$base.mem") / 1024 ))MiB"
+    lines+=("$(printf '  %s #%-2d 期望 %-6s 得到 %-6s %5ss%s  %s' "$mark" "$(( i + 1 ))" "$want" "$got" "$secs" "$rss" "$(cut -c1-110 "$base.txt")")")
     if [ "$mark" = "FAIL" ]; then
       lines+=("       ---- $base.log 末尾 ----")
       while IFS= read -r l; do lines+=("       ${l:0:300}"); done < <(grep -v 'rules inserted' "$base.log" 2>/dev/null | tail -n 15)
