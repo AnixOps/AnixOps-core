@@ -757,9 +757,12 @@ pub struct Status {
     pub reason: Option<Reason>,
     /// Failed attempts in a row.
     pub failures: u32,
-    /// How the connection came up, while `state` is `connected` and this
-    /// node's own attempt made it; `None` otherwise (a connection the
-    /// member opened to this node is not told apart).
+    /// How the connection came up, while `state` is `connected`: `punch`
+    /// for any connection made by hole punching (this node's Syn, or the
+    /// member's after this node was asked to punch towards it), `listener`
+    /// for one this node dialled to a listening address; `None` for a
+    /// connection the member opened to this node's own listener (not told
+    /// apart) and when unknown.
     pub method: Option<Method>,
 }
 
@@ -971,6 +974,7 @@ impl Connector {
             let attempt = self.next_attempt;
             self.next_attempt += 1;
             entry.stage = Stage::Asking(attempt);
+            entry.method = None;
             entry.show(State::Trying, None);
             trying += 1;
             plan.ask.push((member.peer, attempt));
@@ -982,7 +986,10 @@ impl Connector {
     /// node's own did (see [`Status::method`]); only while it is up.
     pub fn note_method(&mut self, peer: u32, method: Method) {
         if let Some(entry) = self.entries.get_mut(&peer) {
-            if entry.method.is_none() && entry.shown.state == State::Connected {
+            // A punched connection stays punched whichever side's Syn made
+            // it; a listener one is only noted when nothing else says.
+            let wins = entry.method.is_none() || method == Method::Punch;
+            if wins && entry.method != Some(method) && entry.shown.state == State::Connected {
                 entry.method = Some(method);
                 entry.show(State::Connected, None);
             }
@@ -1048,6 +1055,14 @@ impl Connector {
             return;
         }
         if let Some(entry) = self.entries.get_mut(&peer) {
+            // The driver reports the attempt as soon as its connection is
+            // up, usually before `round` sees the neighbour: take the
+            // method from the stage that made it now, before it is reset.
+            match entry.stage {
+                Stage::Punching(_) => entry.method = Some(Method::Punch),
+                Stage::Asking(_) | Stage::Dialing(_) => entry.method = Some(Method::Listener),
+                Stage::Idle => {}
+            }
             entry.stage = Stage::Idle;
             entry.failures = 0;
             entry.retry_at = Some(now + REDIAL_AFTER_SUCCESS);
@@ -1623,6 +1638,71 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_punched_connection_reported_before_the_neighbour_shows_is_punch() {
+        let now = Instant::now();
+        let mut connector = Connector::new(true);
+        let mut members = [member(1)];
+        let plan = connector.round(now, &members);
+        let (peer, attempt) = plan.ask[0];
+        connector.dialing(peer, attempt);
+        assert!(connector.punching(peer, attempt));
+        // The driver reports the attempt first, then the neighbour shows.
+        connector.succeeded(peer, attempt, now);
+        members[0].neighbour = true;
+        connector.round(now, &members);
+        let status = connector.status(1).unwrap();
+        assert_eq!(status.state, State::Connected);
+        assert_eq!(status.method, Some(Method::Punch));
+    }
+
+    #[test]
+    fn a_dialled_connection_reported_before_the_neighbour_shows_is_listener() {
+        let now = Instant::now();
+        let mut connector = Connector::new(true);
+        let mut members = [member(1)];
+        let plan = connector.round(now, &members);
+        let (peer, attempt) = plan.ask[0];
+        connector.dialing(peer, attempt);
+        connector.succeeded(peer, attempt, now);
+        members[0].neighbour = true;
+        connector.round(now, &members);
+        assert_eq!(connector.status(1).unwrap().method, Some(Method::Listener));
+    }
+
+    #[test]
+    fn a_punch_asked_by_the_member_wins_over_a_concurrent_dial() {
+        let now = Instant::now();
+        let mut connector = Connector::new(true);
+        let mut members = [member(1)];
+        connector.round(now, &members);
+        members[0].neighbour = true;
+        connector.round(now, &members);
+        // Came up while an own attempt was dialling: listener, then the
+        // member's punch request says it was a punch.
+        assert_eq!(connector.status(1).unwrap().method, Some(Method::Listener));
+        connector.note_method(1, Method::Punch);
+        assert_eq!(connector.status(1).unwrap().method, Some(Method::Punch));
+        // Both sides punching: still punch; a later listener note does not
+        // take it back.
+        connector.note_method(1, Method::Listener);
+        assert_eq!(connector.status(1).unwrap().method, Some(Method::Punch));
+    }
+
+    #[test]
+    fn a_connection_with_no_attempt_of_ours_is_punch_only_when_the_member_punched() {
+        let now = Instant::now();
+        let mut connector = Connector::new(false);
+        let mut members = [member(1)];
+        connector.round(now, &members);
+        members[0].neighbour = true;
+        connector.round(now, &members);
+        let status = connector.status(1).unwrap();
+        assert_eq!((status.state, status.method), (State::Connected, None));
+        connector.note_method(1, Method::Punch);
+        assert_eq!(connector.status(1).unwrap().method, Some(Method::Punch));
     }
 
     #[test]

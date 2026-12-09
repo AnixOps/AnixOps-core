@@ -3397,15 +3397,16 @@ impl Node {
                 }
             })
             .collect();
+        let plan = self.direct.round(now, &members);
         // A connection with a member that asked this node to punch towards
-        // it came up by punching, whichever side's Syn made it.
+        // it came up by punching, whichever side's Syn made it. After the
+        // round, so that it overrides the stage-derived method.
         let punched: Vec<u32> = self.punched.keys().copied().collect();
         for peer in punched {
             if self.is_neighbour(peer) {
                 self.direct.note_method(peer, direct::Method::Punch);
             }
         }
-        let plan = self.direct.round(now, &members);
         for peer in plan.cancel {
             self.punches.remove(&peer);
             self.actions.push_back(Action::DirectCancel { peer });
