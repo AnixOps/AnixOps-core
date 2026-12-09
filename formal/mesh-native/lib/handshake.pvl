@@ -67,6 +67,10 @@ letfun mkrec(k: sskey, ver: bitstring, nid: bitstring, node: bitstring, sp: bits
 letfun mktrans(k: sskey, ver: bitstring, node: bitstring, prevcert: bitstring, kind: bitstring, psp: bitstring, psg: bitstring) =
   sign(k, mtrans(ver, node, certhash(prevcert), kind, psp, psg)).
 
+(* CA 签名私钥泄露的抽象：攻击者可令 CA 对任意内容签名。kca 在模型里只用来签名与导出验签公钥，
+   所以「攻击者知道 kca」与「攻击者拥有一个签名预言机」等价；用预言机表达是因为 sign 是私有函数（见 prims.pvl）。 *)
+let CASignOracle(k: sskey) = !(in(c, m: bitstring); out(c, sign(k, m))).
+
 (* ---------- 发起方收尾：接受消息 2 之后 ---------- *)
 
 let IFin(nid: bitstring, suite: bitstring, nodeI: bitstring, nodeRr: bitstring, sidx: bitstring, sidxr: bitstring,

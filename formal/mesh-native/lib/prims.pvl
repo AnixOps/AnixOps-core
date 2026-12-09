@@ -2,6 +2,11 @@
    对应规格 docs/protocols/mesh-native.md §2、§3；抽象与限制见 formal/mesh-native/README.md。
    本文件由 run.sh 拼在每个模型前面，不能单独运行。 *)
 
+(* ProVerif 设置：名字不再带「此前全部输入」作参数（默认的 new e[srec = …, st2 = …, c3 = …] 会让每条子句里的项随输入层层嵌套，
+   握手这种多轮输入的协议会使饱和不终止）；输入的依赖改由 ProVerif 的「精确动作」事件记录。这是 ProVerif 自带的设置
+   （yesWithoutArgsInNames），不改变攻击者能力与查询含义，见 README §3 第 13 条。 *)
+set preciseActions = yesWithoutArgsInNames.
+
 (* ---------- 类型与信道 ---------- *)
 
 type scalar.     (* X25519 标量（私钥） *)
@@ -71,7 +76,11 @@ const pro0: bitstring.    (* 对照组用：不绑定网络与套件的 prologue
 (* ---------- 签名（Ed25519，§2.2）：带消息恢复的抽象，验签通过即取回被签内容 ---------- *)
 
 fun vkof(sskey): spkey.
-fun sign(sskey, bitstring): bitstring.
+fun sign(sskey, bitstring): bitstring [private].
+(* sign 是私有函数：攻击者不能自己调用 sign，只能验签（checksig 是公开的析构）并转发进程发出的签名。
+   网络 CA 私钥 kca 从不进入攻击者知识的场景里，这与 sign 公开等价（攻击者没有 kca 就造不出签名），
+   但能避免 ProVerif 为「攻击者自造签名」生成大量永不可满足（带 attacker(kca) 假设）的子句，那是原先饱和不终止的两个主因之一。
+   CA 私钥泄露的场景改用 handshake.pvl 的 CASignOracle：攻击者可让 CA 对任意内容签名，与「攻击者持有 kca」等价（kca 只用于签名）。 *)
 fun checksig(bitstring, spkey): bitstring
   reduc forall k: sskey, m: bitstring; checksig(sign(k, m), vkof(k)) = m.
 

@@ -36,5 +36,5 @@ process
   | (phase 1; !(get tab_static(x: scalar) in out(c, x)))
   | (phase 1; !(get tab_eph(y: scalar) in out(c, y)))
   | (phase 1; !(get tab_kem(z: kemsk) in out(c, z)))
-  | (phase 1; out(c, kca))
+  | (phase 1; CASignOracle(kca))
   )
