@@ -110,10 +110,10 @@ const wBoth: bitstring.   (* 覆盖 t1 与 t2 *)
 const wNew: bitstring.    (* 只覆盖 t2 *)
 const okw: bitstring.
 fun inwin(bitstring, bitstring): bitstring
-  reduc inwin(wOld, t1) = okw
-  otherwise inwin(wBoth, t1) = okw
-  otherwise inwin(wBoth, t2) = okw
-  otherwise inwin(wNew, t2) = okw.
+  reduc inwin(wOld, t1) = okw;
+  inwin(wBoth, t1) = okw;
+  inwin(wBoth, t2) = okw;
+  inwin(wNew, t2) = okw.
 
 (* 吊销状态的正向表达（§2.7、§3.8 第 4、5 点）：ProVerif 不能表达「吊销表里不存在」，所以面板对每个图版本为每个节点签一条
    带 min_generation 的记录 rvk(ver, node, mingen)（没有吊销时 mingen = gen0），再对节点用到的每个静态公钥哈希签一条状态记录
@@ -130,16 +130,16 @@ const gen2: bitstring.
 const gen3: bitstring.
 const okg: bitstring.
 fun geq(bitstring, bitstring): bitstring     (* geq(x, y) = okg 当且仅当 x ≥ y *)
-  reduc geq(gen0, gen0) = okg
-  otherwise geq(gen1, gen0) = okg
-  otherwise geq(gen1, gen1) = okg
-  otherwise geq(gen2, gen0) = okg
-  otherwise geq(gen2, gen1) = okg
-  otherwise geq(gen2, gen2) = okg
-  otherwise geq(gen3, gen0) = okg
-  otherwise geq(gen3, gen1) = okg
-  otherwise geq(gen3, gen2) = okg
-  otherwise geq(gen3, gen3) = okg.
+  reduc geq(gen0, gen0) = okg;
+  geq(gen1, gen0) = okg;
+  geq(gen1, gen1) = okg;
+  geq(gen2, gen0) = okg;
+  geq(gen2, gen1) = okg;
+  geq(gen2, gen2) = okg;
+  geq(gen3, gen0) = okg;
+  geq(gen3, gen1) = okg;
+  geq(gen3, gen2) = okg;
+  geq(gen3, gen3) = okg.
 
 (* ---------- 由泄露场景使用的表（表在相位之间保留）---------- *)
 
