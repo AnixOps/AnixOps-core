@@ -98,6 +98,15 @@ else
             ;;
         esac
 
+        # Contract fixtures and schemas under docs/contracts/ are read by Rust tests (include_bytes! in
+        # crates/control-domain/tests/maintenance_contracts.rs), so a change runs the Rust jobs.
+        case "${path}" in
+          docs/contracts/*)
+            mark rust
+            recognized=true
+            ;;
+        esac
+
         case "${path}" in
           AGENT.md|AGENTS.md|CLAUDE.md|CONTRIBUTING.md|README.md|ROADMAP.md|TODO.md|CHANGELOG.md|docs/ci-cd-policy.md|.github/copilot-instructions.md)
             mark governance

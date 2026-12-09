@@ -344,6 +344,19 @@ jobs:
           grep -qx 'unknown=false' "${openwrt_output}"
           grep -qx 'full_matrix=false' "${openwrt_output}"
 
+          # Docs read by Rust tests (include_bytes!) run the Rust jobs although they sit under docs/.
+          base_sha="${head_sha}"
+          mkdir -p "${fixture}/docs/contracts"
+          echo '{}' > "${fixture}/docs/contracts/maintenance-event.fixture.json"
+          git -C "${fixture}" add docs/contracts/maintenance-event.fixture.json
+          git -C "${fixture}" commit --quiet -m contracts
+          head_sha="$(git -C "${fixture}" rev-parse HEAD)"
+          contracts_output="${fixture}/contracts.output"
+          classify_commit "${base_sha}" "${head_sha}" "${contracts_output}"
+          grep -qx 'rust=true' "${contracts_output}"
+          grep -qx 'unknown=false' "${contracts_output}"
+          grep -qx 'full_matrix=true' "${contracts_output}"
+
           base_sha="${head_sha}"
           mkdir -p "${fixture}/crates/platform-windows/src"
           echo windows-platform > "${fixture}/crates/platform-windows/src/lib.rs"
