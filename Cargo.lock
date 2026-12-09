@@ -2395,12 +2395,14 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "engine-outbound",
+ "libc",
  "ring",
  "ruzstd",
  "serde",
  "serde_json",
  "smoltcp",
  "tokio",
+ "windows-sys 0.61.2",
  "x25519-dalek 3.0.0",
  "zeroize",
 ]
