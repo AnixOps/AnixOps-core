@@ -449,8 +449,13 @@ def i12_automatic_direct(lab):
 
 def nat_router(lab, name, wan_host, lan_base, host_name):
     """A host behind its own masquerading router on wan1. The router keeps
-    source ports (an endpoint-independent mapping, a cone NAT). Returns the
-    host's machine."""
+    source ports (an endpoint-independent mapping, a cone NAT) and, like a
+    home router, drops what reaches its own WAN address unasked. Without
+    that rule a punching packet that arrives before the host's own packet
+    is confirmed as a connection of the router itself; the host's Syn then
+    finds its source port taken, is masqueraded to another one, and no
+    answer can find its way back (a Linux conntrack artefact, not part of
+    the protocol under test). Returns the host's machine."""
     router, host = lab.machine(f"r{name}"), lab.machine(host_name)
     wan, _ = lab.attach(router, "wan1", wan_host)
     lab.lan(router, host, lan_base)
@@ -459,6 +464,11 @@ def nat_router(lab, name, wan_host, lan_base, host_name):
     router.exec(["nft", "add", "chain", "ip", "nat", "post",
                  "{ type nat hook postrouting priority 100 ; }"])
     router.exec(["nft", "add", "rule", "ip", "nat", "post", "oifname", wan, "masquerade"])
+    router.exec(["nft", "add", "table", "ip", "filter"])
+    router.exec(["nft", "add", "chain", "ip", "filter", "input",
+                 "{ type filter hook input priority 0 ; policy accept ; }"])
+    router.exec(["nft", "add", "rule", "ip", "filter", "input", "iifname", wan,
+                 "ct", "state", "new", "drop"])
     return host
 
 
@@ -475,7 +485,7 @@ def i13_nat_punch(lab):
     y_m = nat_router(lab, "y", 12, "192.168.22", "y")
     stun = [f"{wz}:{LISTEN_PORT}", f"{ww}:{LISTEN_PORT}"]
     z = ours(lab, z_m, "Z", V3, listen=True)
-    ours(lab, w_m, "W", "10.126.126.4", peers=[(wz, "tcp")], listen=True)
+    w = ours(lab, w_m, "W", "10.126.126.4", peers=[(wz, "tcp")], listen=True)
     start_peer(lab, x_m, "X", va(V1), listeners=(), dial=[(wz, "tcp")], punch=stun)
     config = mesh_config(lab, "Y", NETWORK, va(V2), kind="legacy", secure=False,
                          cipher="aes-gcm", peers=[(wz, "tcp")], listen=False,
@@ -483,12 +493,19 @@ def i13_nat_punch(lab):
     y = lab.node(y_m, "Y", config).start()
     both_ways(lab, x_m, V1, y_m, V2)
     id_z = z.wait_status(lambda status: "peer_id" in status, REACH, "a status line")["peer_id"]
-    # Direct: Y has X as a neighbour next to Z (and W, a bootstrap peer's
-    # peer, which it may connect to as well).
-    y.wait_status(lambda status: any(member.get("connection") == "direct" and member.get("hops") == 0
-                                     and member.get("peer_id") != id_z
-                                     for member in status.get("members", []))
-                  and len(status.get("neighbours", [])) >= 2, 90, "X as a direct neighbour of Y")
+    id_w = w.wait_status(lambda status: "peer_id" in status, REACH, "a status line")["peer_id"]
+    # Direct by a punched hole: a member that is neither Z nor W (Y connects
+    # to W through its listener, which proves nothing about X) is a direct
+    # neighbour of Y, and its connection came up by punching. The punch is
+    # given the time of a few attempts (spec §20.2.1 item 3: the first retry
+    # waits 30 s).
+    def punched(status):
+        return any(member.get("connection") == "direct" and member.get("hops") == 0
+                   and member.get("peer_id") not in (id_z, id_w)
+                   and (member.get("direct") or {}).get("method") == "punch"
+                   for member in status.get("members", []))
+
+    y.wait_status(punched, 90, "X as a member Y punched a direct connection to")
     nat = (y.last_status().get("nat") or {}).get("type")
     if nat != "cone":
         raise LabError(f"Y's NAT is {nat!r}, not cone: {y.last_status()}")
