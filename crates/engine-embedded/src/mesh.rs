@@ -639,7 +639,8 @@ fn local_networks(own: &[IpAddr]) -> Option<Vec<IpNet>> {
     target_os = "ios",
     target_os = "macos",
     target_os = "linux",
-    target_os = "android"
+    target_os = "android",
+    windows
 ))]
 fn interface_networks(found: Vec<(String, IpAddr, u8)>, own: &[IpAddr]) -> Vec<IpNet> {
     let tunnel: std::collections::BTreeSet<&str> = found
@@ -660,11 +661,98 @@ fn interface_networks(found: Vec<(String, IpAddr, u8)>, own: &[IpAddr]) -> Vec<I
         .collect()
 }
 
+/// Windows: every unicast address of `GetUnicastIpAddressTable` with its
+/// on-link prefix length, keyed by interface index (the adapter's name
+/// stands for it), then the same rules as the other platforms: loopback
+/// addresses and addresses not usable yet (a tentative or invalid one, as
+/// on a disconnected adapter) are left out, the tunnel's adapter is the
+/// one that carries any of `own`, and wider networks go. `None` when the
+/// table cannot be read.
+#[cfg(windows)]
+fn local_networks(own: &[IpAddr]) -> Option<Vec<IpNet>> {
+    use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    // SAFETY: the function fills `table`, freed below.
+    let code = unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) };
+    if code == ERROR_NOT_FOUND {
+        // No unicast address at all: a successful, empty read.
+        return Some(Vec::new());
+    }
+    if code != NO_ERROR || table.is_null() {
+        return None;
+    }
+    // SAFETY: the call returned a valid table of `NumEntries` rows, which
+    // stay valid until `FreeMibTable` below.
+    let found: Vec<(String, IpAddr, u8)> = unsafe {
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        rows.iter()
+            .filter_map(|row| {
+                let dad: i32 = row.DadState;
+                windows_entry(
+                    row.InterfaceIndex,
+                    sockaddr_ip(&row.Address)?,
+                    row.OnLinkPrefixLength,
+                    dad,
+                )
+            })
+            .collect()
+    };
+    // SAFETY: `table` came from `GetUnicastIpAddressTable`, freed once.
+    unsafe { FreeMibTable(table.cast()) };
+    Some(interface_networks(found, own))
+}
+
+/// The address of a Windows socket address, `None` for a family other than
+/// IPv4 and IPv6.
+#[cfg(windows)]
+fn sockaddr_ip(sockaddr: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET) -> Option<IpAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    // SAFETY: the family tells which member of the union is valid.
+    unsafe {
+        match sockaddr.si_family {
+            AF_INET => Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                sockaddr.Ipv4.sin_addr.S_un.S_addr,
+            )))),
+            AF_INET6 => Some(IpAddr::V6(Ipv6Addr::from(sockaddr.Ipv6.sin6_addr.u.Byte))),
+            _ => None,
+        }
+    }
+}
+
+/// One row of the unicast address table as an entry for
+/// `interface_networks` (the interface index as its name), `None` for a
+/// loopback address or one whose duplicate-address state is neither
+/// preferred nor deprecated (`NL_DAD_STATE` 4 and 3: the others are
+/// tentative, invalid or duplicate, as on an adapter without a link).
+#[cfg(windows)]
+fn windows_entry(
+    interface_index: u32,
+    address: IpAddr,
+    prefix: u8,
+    dad_state: i32,
+) -> Option<(String, IpAddr, u8)> {
+    const DEPRECATED: i32 = 3;
+    const PREFERRED: i32 = 4;
+    if address.is_loopback() || !matches!(dad_state, DEPRECATED | PREFERRED) {
+        return None;
+    }
+    Some((interface_index.to_string(), address, prefix))
+}
+
 #[cfg(not(any(
     target_os = "ios",
     target_os = "macos",
     target_os = "linux",
-    target_os = "android"
+    target_os = "android",
+    windows
 )))]
 fn local_networks(_own: &[IpAddr]) -> Option<Vec<IpNet>> {
     None
@@ -1073,7 +1161,8 @@ mod tests {
         target_os = "ios",
         target_os = "macos",
         target_os = "linux",
-        target_os = "android"
+        target_os = "android",
+        windows
     ))]
     #[test]
     fn the_tunnels_interface_and_empty_masks_are_left_out() {
@@ -1107,6 +1196,55 @@ mod tests {
         );
         // Real interfaces can be read here.
         assert!(super::local_networks(&[]).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rows_keep_usable_non_loopback_addresses() {
+        let entry =
+            |address: &str, dad: i32| super::windows_entry(12, address.parse().unwrap(), 24, dad);
+        assert_eq!(
+            entry("192.168.1.20", 4),
+            Some(("12".to_owned(), "192.168.1.20".parse().unwrap(), 24))
+        );
+        assert!(entry("fe80::1", 3).is_some());
+        assert!(entry("127.0.0.1", 4).is_none());
+        assert!(entry("::1", 4).is_none());
+        // Tentative and invalid: an adapter without a link.
+        assert!(entry("169.254.3.4", 1).is_none());
+        assert!(entry("10.0.0.5", 0).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_socket_addresses_become_ip_addresses() {
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
+
+        // SAFETY: an all-zero `SOCKADDR_INET` is valid for every member.
+        let mut v4: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        // SAFETY: writes plain integers into the union.
+        unsafe {
+            v4.Ipv4.sin_family = AF_INET;
+            v4.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 168, 1, 20]);
+        }
+        assert_eq!(
+            super::sockaddr_ip(&v4),
+            Some("192.168.1.20".parse::<IpAddr>().unwrap())
+        );
+        // SAFETY: as above.
+        let mut v6: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        unsafe {
+            v6.Ipv6.sin6_family = AF_INET6;
+            v6.Ipv6.sin6_addr.u.Byte = [0xfd, 0, 0x4e, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        }
+        assert_eq!(
+            super::sockaddr_ip(&v6),
+            Some("fd00:4e43::1".parse::<IpAddr>().unwrap())
+        );
+        // SAFETY: as above.
+        let unspec: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        assert_eq!(super::sockaddr_ip(&unspec), None);
     }
 
     /// One test for the process's engine slot, so that no other test
