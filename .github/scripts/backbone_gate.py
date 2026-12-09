@@ -257,6 +257,9 @@ def main(argv):
         message = redact(str(exc), os.environ.get("BACKBONE_REPO", "").strip())
         print(f"::error::Backbone acceptance missing: {message}", file=sys.stderr)
         return 1
+    except Exception as exc:  # fail closed; never echo the message or a traceback
+        print(f"::error::Backbone acceptance check failed: unexpected {type(exc).__name__}", file=sys.stderr)
+        return 1
     print(f"Backbone acceptance for {argv[2]}: closed-repository run {run['id']} (P01-P03, repeat=10)")
     return 0
 

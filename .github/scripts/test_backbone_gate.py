@@ -155,6 +155,28 @@ def check_messages():
     assert "KeyError" in msg and "secret-entry" not in msg, msg
 
 
+def check_unexpected_exception():
+    """An unexpected exception fails closed and only its type name reaches stderr."""
+    import contextlib
+
+    class Boom(RuntimeError):
+        pass
+
+    def boom(sha):
+        raise Boom("cannot open crates/secret-core/src/lib.rs key=hunter2")
+    real = gate.verify
+    gate.verify = boom
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.main(["backbone_gate.py", "verify", SHA])
+    finally:
+        gate.verify = real
+    assert code != 0, code
+    assert err.getvalue().strip() == "::error::Backbone acceptance check failed: unexpected Boom", err.getvalue()
+    assert out.getvalue() == "", out.getvalue()
+
+
 def check_no_repo_in_output():
     """The public Actions logs must never contain the closed-repository name."""
     import contextlib
@@ -290,6 +312,7 @@ def main():
     else:
         raise AssertionError("missing repo variable must fail closed")
     check_no_repo_in_output()
+    check_unexpected_exception()
     print("backbone_gate self-test passed")
 
 
