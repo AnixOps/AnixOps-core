@@ -767,7 +767,6 @@ mod tests {
 
     #[test]
     fn select_without_a_mapped_address_fails() {
-        let now = Instant::now();
         let mut nat = base_nat();
         assert_eq!(nat.select(false), Err(SelectError::NoMapping));
         assert_eq!(nat.select(true), Err(SelectError::NoMapping));
