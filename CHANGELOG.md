@@ -6,6 +6,24 @@
 
 本节不直接编辑：未发布的条目以片段文件放在 [`changelog.d/`](changelog.d/README.md)，发布准备时编译进版本小节。
 
+## v0.5.2-rc.1 - 2026-12-09
+
+内核 0.5 的补丁线候选版，从维护分支 `release/0.5` 发布。本版是维护分支破例带入的新功能：把 `main` 上的组网直连与打洞（#618、#620）回移到 0.5 稳定线并先发 RC（用户 2026-12-09 08:39 London 决定）；补丁版通常不收新功能，此为一次性例外，除此之外不含其他变化。默认行为：
+
+- 旧网完整节点主动直连：对路由表里没有直连的成员尝试直连。
+- 受管网络与接入端按需直连：只对近 60 秒有流量的成员尝试。
+- STUN 不内置第三方服务器：`node.stun` 未配置时只用已连接对端的 UDP 监听端口探测。
+- 只做锥形 NAT 打洞，不做对称 NAT 与 TCP 打洞。
+- 桌面客户端默认只直连、不转发（客户端侧行为，由 AnixOps/anixops-net 实现，本仓库不变）。
+
+### Mesh
+
+- 组网：主动直连（规范 §20.2）。完整节点对路由表里没有直连的成员经 `DirectConnectorRpc.GetIpList` 取地址并逐个拨号：旧网完整节点对所有成员尝试，受管网络与接入端只对近 60 秒有流量的成员尝试；候选跳过回环、链路本地、本机地址与组网自己的地址空间，失败后 30 秒起指数退避（上限 10 分钟），同时最多尝试 8 个成员。完整节点且有监听时路由信息不再置 `disable_p2p`，原版节点也会来连；新增服务端 `GetIpList` 与带限速、只发一个包的 `SendUdpHolePunchPacket`。状态新增可选的 `members[].direct`（`state`、`reason`、`failures`），`anixops-mesh` 状态行新增 `members`。STUN 与锥形打洞留待后续。
+- 组网：STUN 探测与锥形 NAT 打洞（规范 §20.1、§20.3）。UDP 监听端口应答 STUN Binding（同一来源每秒最多 5 个，畸形与含未知必需属性的请求直接丢弃）；节点用 `node.stun` 与已连接对端的 UDP 监听端口探测映射地址并判断 NAT 类型（开放、锥形、对称），定时与网络变化时重测，结果写入路由信息的 `udp_nat` 与 `GetIpList` 的公网地址；直连的 UDP 候选在 Syn 之前调用 `SendUdpHolePunchPacket`。候选都失败后，至少一方在锥形 NAT 后且双方不都是对称时经 `UdpHolePunchRpc`（方法 1、2；3–5 返回错误 2）打洞，没有监听的节点只在按需窗口内、且只接受该次打洞对端的 Syn。状态新增 `self.nat`、`members[].direct.method` 与原因 `symmetric_nat`、`punch_failed`、`nat_unknown`；配置新增 `node.stun`。对称 NAT 与 TCP 打洞不实现。打洞拨号在第一个 Syn 之前先从同一套接字向对端映射地址发 2 个 HolePunch 包，收到 Sack 前每 200 毫秒重发同一个 Syn（最长 3 秒，规范 §20.3.1 第 7 条），避免 Syn 先于对端的打洞包到达其 NAT 而被丢弃；设置环境变量 `ANIXOPS_MESH_DEBUG=punch` 时在标准错误输出打洞步骤。
+- 组网：直连状态的 `reason` 在打洞失败时细分为 `punch_no_socket`、`punch_select_failed`、`punch_cone_failed`（原先都是 `punch_failed`）；`ANIXOPS_MESH_DEBUG=punch` 额外输出直连各步的 RPC 结果、NAT 类型原始值与未应答的 STUN 请求。
+- 组网：UDP 监听端口的 STUN 应答接受带 `CHANGE-REQUEST` 的 Binding 请求（规范 §20.1.1）：change-IP、change-port 两位都为 0 时照常应答，并同时带 `XOR-MAPPED-ADDRESS` 与 `MAPPED-ADDRESS`；任一位为 1（我方没有备用地址）、值长度不是 4 或带 `RESPONSE-ADDRESS` 等其他必需属性时仍不应答。
+- 组网：修正 `members[].direct.method` 的归因。拨号任务在连接建立后立即报告成功，先于状态轮询看到邻居，成功记录把尝试阶段清掉，导致经打洞或经监听口建立的直连也报 `null`；现在成功记录时按尝试阶段记下 `punch` 或 `listener`，被动接受对端打洞的连接一律为 `punch`。
+
 ## v0.5.1 - 2026-12-09
 
 内核 0.5 的补丁版，从维护分支 `release/0.5` 发布；代码与 `v0.5.1-rc.1` 相同，只改了版本号与发布说明，本节即 `v0.5.1-rc.1` 的发布说明定稿。本版只含修复与组网状态的补充字段，相对 `v0.5.0` 的变化见下列条目，主要是 Windows 桌面客户端纯组网模式的修复（本机网段、系统主机名、ping 组网成员、与其他组网软件共存）。
