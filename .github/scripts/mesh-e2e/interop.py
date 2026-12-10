@@ -470,8 +470,11 @@ def access_direct(lab, x_ours):
     reach(lab, y_m, V1)
 
     def x_member(status):
+        # Members carry no virtual address in the status line. Z is Y's
+        # configured peer (direct.method null); X is the member Y reached by
+        # its own attempt (direct.method listener or punch).
         for member in (status or {}).get("members", []):
-            if f'"{V1}' in json.dumps(member):
+            if (member.get("direct") or {}).get("method") in ("listener", "punch"):
                 return member
         return None
 
