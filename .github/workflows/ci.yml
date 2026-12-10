@@ -227,6 +227,22 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 -I .github/scripts/check-pr-size.py "${BASE_SHA}" "${HEAD_SHA}"
 
+      # Hint only, never fails: touched functions over 80 lines or 20 branches get a warning and a summary row.
+      - name: Function size self-test
+        run: python3 -I .github/scripts/check-function-size.py --self-test
+
+      - name: Function size (hint)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -I .github/scripts/check-function-size.py "${BASE_SHA}" "${HEAD_SHA}"
+
+      # Artifact size budgets (.github/artifact-budget.toml); the checks run after the builds (mesh-node-static,
+      # openwrt.yml), this validates the budget file itself.
+      - name: Artifact size budget self-test
+        run: python3 -I .github/scripts/check-artifact-budget.py --self-test
+
       # Internal dependencies must be allowed by the docs/MAINTAINERS.md row ("允许依赖").
       - name: Module dependency direction self-test
         run: python3 -I .github/scripts/check-module-deps.py --self-test
@@ -1084,6 +1100,23 @@ jobs:
               '{candidate_sha: $candidate_sha, run_id: $run_id, run_attempt: $run_attempt, binary_sha256: $binary_sha256}' \
               > "${RUNNER_TEMP}/mesh-upgrade-build.json"
           fi
+
+      # Size budgets of the shippable programs (.github/artifact-budget.toml): over budget or more than 10%
+      # larger than the latest release fails. Not on tags and release branches, so a release in progress is
+      # never blocked by it.
+      - name: Artifact size budget (programs)
+        if: github.ref_type != 'tag' && !startsWith(github.ref, 'refs/heads/release/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=()
+          for file in dist/mesh-node/anixops-mesh-ci-*; do
+            case "${file}" in *.sha256 | *.json) continue ;; esac
+            files+=("${file}")
+          done
+          python3 -I .github/scripts/check-artifact-budget.py "${files[@]}"
 
       # release-ci-gate.sh accepts only push/dispatch on this maintenance branch.
       # Ordinary PRs and the 0.4 release line run the offline policy tests instead.

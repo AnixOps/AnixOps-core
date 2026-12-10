@@ -5,6 +5,8 @@
 [limits]
 hard = 1500 # lines; above it a file fails unless it has an [[oversize]] entry
 soft = 800  # lines; pull requests get a ::warning for changed files above it
+function_lines = 80     # lines; pull requests get a ::warning for touched functions above it (check-function-size.py, hint only)
+function_branches = 20  # if/else if/match arms/for/while/loop/&&/|| (Go: if/for/case/&&/||); same hint, never fails
 # Hand-written source extensions that are counted.
 extensions = [".rs", ".go", ".swift", ".kt", ".c", ".h", ".py", ".sh", ".ps1", ".js", ".uc", ".cs"]
 

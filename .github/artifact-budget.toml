@@ -1,0 +1,130 @@
+# Build artifact size budgets, read by .github/scripts/check-artifact-budget.py (see AGENT.md "代码规模与临时代码").
+#
+# Each entry: `match` (fnmatch globs on the file name, first match wins), `max_bytes` (hard budget), `baseline`
+# (measured size) and `source` (where the baseline came from). max_bytes is the baseline plus 10% headroom,
+# rounded up to a KiB; the largest file of a group sets the group's baseline.
+#
+# Raising a budget: change `max_bytes` in the same pull request and add a `raise_reason = "..."` line to the
+# entry (a max_bytes more than 10% over the baseline fails without it). Update `baseline` and `source` too.
+# A release comparison failure (growth above growth_limit_percent against the latest published release)
+# is waived per entry with `release_growth_ok = "<release tag>"` plus a `raise_reason` line; the waiver
+# applies to that release only. Never loosen a budget to make a failing build pass without a reason.
+#
+# OpenWrt flash: the smallest supported device has 32 MiB of flash (owner decision of 2026-12-08, previously
+# 16 MiB). Flash holds the whole firmware image (kernel, root file system with LuCI and the other base packages)
+# plus our installed packages; the program is a static binary of 6.6 to 8.3 MB uncompressed (about 3.5 to 3.9 MB
+# once the overlay compresses it, the 5 MiB compressed cap of openwrt.yml "Size on flash" stays) and a package
+# is that compressed again. So the packages here must stay near 4 MB each: every MB we add leaves less room
+# for the user's own packages and for the image itself. The `flash32` job of openwrt.yml builds the real
+# image of a 32 MiB router and checks the fit; these budgets catch growth before that job does.
+#
+# Baselines are from the latest successful OpenWrt packages workflow on main (openwrt.yml run 48285117325 (push to main, sha 2e369c2c, 2026-12-09, workspace version 0.2.0))
+# unless an entry says otherwise: program sizes are the "program N bytes" line of the "Size on flash" step of each
+# "Static program" job, package sizes the files of its `openwrt-packages` artifact. The ci.yml
+# "Mesh node static build" job builds the same programs with the same script (the version string is the only
+# difference), so the program entries serve both workflows.
+#
+# Not budgeted here: the macOS and Windows desktop programs of ci.yml (mesh-node-desktop) and the
+# release-only builds (anixcore, linux-cli, installers): they are not built as shippable files outside
+# release.yml, and no baseline from main exists yet.
+
+growth_limit_percent = 10 # latest published release comparison, see check-artifact-budget.py
+
+[[artifact]]
+name = "anixops-mesh x86_64 package"
+match = ["anixops-mesh_*_x86_64.ipk", "anixops-mesh_*_x86_64.apk"]
+max_bytes = 4344832
+baseline = 3949791
+source = "openwrt-packages artifact of openwrt.yml run 48285117325, x86_64.apk (version 0.2.0-r1)"
+
+[[artifact]]
+name = "anixops-mesh aarch64 packages"
+match = ["anixops-mesh_*_aarch64_*.ipk", "anixops-mesh_*_aarch64_*.apk"]
+max_bytes = 3921920
+baseline = 3564625
+source = "openwrt-packages artifact of openwrt.yml run 48285117325, aarch64_cortex-a53/a76.apk (version 0.2.0-r1)"
+
+[[artifact]]
+name = "anixops-mesh ARM soft-float packages (cortex-a7, cortex-a9)"
+match = ["anixops-mesh_*_arm_cortex-a7.ipk", "anixops-mesh_*_arm_cortex-a7.apk", "anixops-mesh_*_arm_cortex-a9.ipk", "anixops-mesh_*_arm_cortex-a9.apk"]
+max_bytes = 3913728
+baseline = 3557124
+source = "openwrt-packages artifact of openwrt.yml run 48285117325, arm_cortex-a9.apk (version 0.2.0-r1)"
+
+[[artifact]]
+name = "anixops-mesh ARM hard-float armv7 packages (cortex-a5/a7/a8/a9/a15 with vfp or neon)"
+match = ["anixops-mesh_*_arm_cortex-*_*.ipk", "anixops-mesh_*_arm_cortex-*_*.apk"]
+max_bytes = 3944448
+baseline = 3585337
+source = "openwrt-packages artifact of openwrt.yml run 48285117325, arm_cortex-a5_vfpv4.apk (version 0.2.0-r1)"
+
+[[artifact]]
+name = "anixops-mesh ARM1176 package"
+match = ["anixops-mesh_*_arm_arm1176jzf-s_vfp.ipk", "anixops-mesh_*_arm_arm1176jzf-s_vfp.apk"]
+max_bytes = 4133888
+baseline = 3757563
+source = "openwrt-packages artifact of openwrt.yml run 48285117325, arm_arm1176jzf-s_vfp.apk (version 0.2.0-r1)"
+
+[[artifact]]
+name = "anixops-mesh ARM mpcore package"
+match = ["anixops-mesh_*_arm_mpcore.ipk", "anixops-mesh_*_arm_mpcore.apk"]
+max_bytes = 4082688
+baseline = 3711390
+source = "openwrt-packages artifact of openwrt.yml run 48285117325, arm_mpcore.apk (version 0.2.0-r1)"
+
+[[artifact]]
+name = "luci-app-anixops-mesh"
+match = ["luci-app-anixops-mesh_*_all.ipk", "luci-app-anixops-mesh_*_all.apk"]
+max_bytes = 22528
+baseline = 20275
+source = "openwrt-packages artifact of openwrt.yml run 48285117325, all.apk (version 0.2.0-r1)"
+
+[[artifact]]
+name = "anixops-mesh-keyring"
+match = ["anixops-mesh-keyring_*_all.ipk", "anixops-mesh-keyring_*_all.apk"]
+max_bytes = 4096
+baseline = 972
+source = "openwrt-packages artifact of openwrt.yml run 48285117325, all.ipk (version 0.2.0-r1)"
+raise_reason = "4 KiB floor: the keyring holds only the public keys of the feed, 10% of 972 bytes is below one page"
+
+[[artifact]]
+name = "anixops-mesh program x86_64-unknown-linux-musl"
+match = ["anixops-mesh-ci-x86_64-unknown-linux-musl"]
+max_bytes = 9075712
+baseline = 8250600
+source = "Size on flash step, Static program (x86_64-unknown-linux-musl) job of openwrt.yml run 48285117325"
+
+[[artifact]]
+name = "anixops-mesh program aarch64-unknown-linux-musl"
+match = ["anixops-mesh-ci-aarch64-unknown-linux-musl"]
+max_bytes = 7324672
+baseline = 6658280
+source = "Size on flash step, Static program (aarch64-unknown-linux-musl) job of openwrt.yml run 48285117325"
+
+[[artifact]]
+name = "anixops-mesh program armv7-unknown-linux-musleabihf"
+match = ["anixops-mesh-ci-armv7-unknown-linux-musleabihf"]
+max_bytes = 7513088
+baseline = 6829620
+source = "Size on flash step, Static program (armv7-unknown-linux-musleabihf) job of openwrt.yml run 48285117325"
+
+[[artifact]]
+name = "anixops-mesh program armv7-unknown-linux-musleabi"
+match = ["anixops-mesh-ci-armv7-unknown-linux-musleabi"]
+max_bytes = 7549952
+baseline = 6863452
+source = "Size on flash step, Static program (armv7-unknown-linux-musleabi) job of openwrt.yml run 48285117325"
+
+[[artifact]]
+name = "anixops-mesh program arm-unknown-linux-musleabihf"
+match = ["anixops-mesh-ci-arm-unknown-linux-musleabihf"]
+max_bytes = 7892992
+baseline = 7174696
+source = "Size on flash step, Static program (arm-unknown-linux-musleabihf) job of openwrt.yml run 48285117325"
+
+[[artifact]]
+name = "anixops-mesh program arm-unknown-linux-musleabi"
+match = ["anixops-mesh-ci-arm-unknown-linux-musleabi"]
+max_bytes = 7892992
+baseline = 7175436
+source = "Size on flash step, Static program (arm-unknown-linux-musleabi) job of openwrt.yml run 48285117325"

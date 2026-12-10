@@ -55,6 +55,8 @@ on:
       - .github/scripts/package-openwrt.sh
       - .github/scripts/openwrt-feed.sh
       - .github/scripts/openwrt-i18n.py
+      - .github/scripts/check-artifact-budget.py
+      - .github/artifact-budget.toml
       - .github/workflows/openwrt.yml
       - .github/workflows/release.yml
       - Cargo.toml
@@ -104,6 +106,8 @@ on:
       - .github/scripts/package-openwrt.sh
       - .github/scripts/openwrt-feed.sh
       - .github/scripts/openwrt-i18n.py
+      - .github/scripts/check-artifact-budget.py
+      - .github/artifact-budget.toml
       - .github/workflows/openwrt.yml
       - .github/workflows/release.yml
       - Cargo.toml
@@ -382,6 +386,18 @@ jobs:
           test -s "dist/openwrt-rc/anixops-mesh_${base}-rc.1-r1_x86_64.apk"
           # A later version, for the upgrade test of the install jobs.
           .github/scripts/package-openwrt.sh 99.0.0 dist/bin dist/openwrt/upgrade
+
+      # Size budgets of the packages (.github/artifact-budget.toml; OpenWrt devices have 32 MiB of flash at
+      # least). Only in this workflow's own runs: the release workflow and the nightly run call this workflow
+      # too (github.workflow then names the caller) and are never blocked by it.
+      - name: Artifact size budget (packages)
+        if: github.workflow == 'OpenWrt packages'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/check-artifact-budget.py dist/openwrt/*.ipk dist/openwrt/*.apk
 
       - name: Package contents
         shell: bash
