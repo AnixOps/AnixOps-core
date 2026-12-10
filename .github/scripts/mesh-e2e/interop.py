@@ -448,7 +448,7 @@ def i12_automatic_direct(lab):
     y_m.reach(V1, 20)
 
 
-def access_direct(lab, x_ours):
+def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listeners=("tcp", "udp")):
     """Y (ours, role access, no listener, only peer Z) wants a direct link to
     X, a listening full node on the same segment, while Z (original, the
     bootstrap) is the only relay. Access nodes try on demand (spec §20.2): Y
@@ -459,13 +459,17 @@ def access_direct(lab, x_ours):
     x_m, y_m, z_m = lab.machine("x"), lab.machine("y"), lab.machine("z")
     lab.segment("wan1", WAN1)
     _, wx = lab.attach(x_m, "wan1", 1)
-    lab.attach(y_m, "wan1", 2)
+    if nat:
+        # Y behind a cone NAT router on wan1; X and Z are public on wan1.
+        y_m = nat_router(lab, "y", 12, "192.168.22", "y")
+    else:
+        lab.attach(y_m, "wan1", 2)
     _, wz = lab.attach(z_m, "wan1", 3)
-    start_peer(lab, z_m, "Z", va(V3))
+    start_peer(lab, z_m, "Z", va(V3), listeners=z_listeners)
     if x_ours:
         ours(lab, x_m, "X", V1, peers=[(wz, "tcp")], listen=True)
     else:
-        start_peer(lab, x_m, "X", va(V1), dial=[(wz, "tcp")])
+        start_peer(lab, x_m, "X", va(V1), dial=[(wz, "tcp")], listeners=x_listeners)
     y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=False, role="access", debug=True)
     reach(lab, y_m, V1)
 
@@ -495,6 +499,7 @@ def access_direct(lab, x_ours):
     tail = "\n".join(y.stderr_lines_all()[-80:])
     raise LabError(
         f"Y never reached X directly within 75 s. X member entry: {json.dumps(x_member(status))}; "
+        f"nat: {json.dumps(status.get('nat'))}; direct: {json.dumps(status.get('direct'))}; "
         f"neighbours: {status.get('neighbours')}; all members: {json.dumps(status.get('members'))}\n"
         f"--- last 80 stderr lines of Y\n{tail}")
 
@@ -508,6 +513,29 @@ def i15_access_direct_ours(lab):
     """As I14 with X ours (full, legacy, listening): tells whether the
     problem is specific to the original peer."""
     access_direct(lab, x_ours=True)
+
+
+def i16_nat_access_both(lab):
+    """As I14 with Y behind a cone NAT router; X (original, tcp + udp
+    listeners) and Z (original) are public on wan1."""
+    access_direct(lab, x_ours=False, nat=True)
+
+
+def i17_nat_access_udp(lab):
+    """As I16 with X listening on UDP only."""
+    access_direct(lab, x_ours=False, nat=True, x_listeners=("udp",))
+
+
+def i18_nat_access_no_listener(lab):
+    """As I16 with X having no listener (it only dials Z): Y needs NAT
+    measurement and a punch."""
+    access_direct(lab, x_ours=False, nat=True, x_listeners=())
+
+
+def i19_nat_access_tcp_relay(lab):
+    """As I16 with Z listening on TCP only: NAT measurement when the only
+    peer link is TCP."""
+    access_direct(lab, x_ours=False, nat=True, z_listeners=("tcp",))
 
 
 def nat_router(lab, name, wan_host, lan_base, host_name):
@@ -725,6 +753,10 @@ ENABLED = {
     "I13": (i13_nat_punch, "原版节点与我方节点各在锥形 NAT 后，经打洞直连", ["R1", "R7"]),
     "I14": (i14_access_direct_original, "我方 access 节点经原版中转，自动直连原版监听的完整节点", ["R1", "R7", "R10"]),
     "I15": (i15_access_direct_ours, "我方 access 节点经原版中转，自动直连我方监听的完整节点", ["R1", "R7", "R10"]),
+    "I16": (i16_nat_access_both, "我方 access 节点在锥形 NAT 后，自动直连公网上原版监听（TCP+UDP）的完整节点", ["R1", "R7", "R10"]),
+    "I17": (i17_nat_access_udp, "同 I16，原版完整节点只监听 UDP", ["R1", "R7", "R10"]),
+    "I18": (i18_nat_access_no_listener, "同 I16，原版完整节点无监听（只拨 Z）：需要 NAT 测量与打洞", ["R1", "R7", "R10"]),
+    "I19": (i19_nat_access_tcp_relay, "同 I16，Z 只监听 TCP：唯一的对端链路为 TCP 时 NAT 测量是否可行", ["R1", "R7", "R10"]),
     "I12": (i12_automatic_direct, "原版节点与我方节点只配同一个引导对端，仍自动直连", ["R1", "R7"]),
 }
 
