@@ -1369,6 +1369,17 @@ impl Dispatcher {
         route
     }
 
+    /// The mesh outbound that answers an ICMP echo to `target`: a managed
+    /// flow (including routes withdrawn since the snapshot), else the node
+    /// of a user-saved mesh network. The profile nodes apply in every mode:
+    /// Direct and Global take them through `route`, the rule mode through
+    /// the routed outbound's own mesh step, so echo is answered exactly
+    /// when a TCP flow to the address would go to the mesh.
+    pub(crate) fn mesh_echo_flow(&self, target: &TargetAddr) -> Option<ManagedMeshFlow> {
+        self.managed_mesh_flow(target)
+            .or_else(|| self.routed.as_ref()?.mesh_flow(target))
+    }
+
     /// Picks the outbound for one flow in `mode` and records the decision.
     /// Returns the route too, so a failed connect can ask its groups to
     /// retest.

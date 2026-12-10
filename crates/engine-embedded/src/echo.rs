@@ -171,7 +171,7 @@ impl EchoProxy {
             return false;
         };
         let target = TargetAddr::Ip(SocketAddr::new(request.dst, 0));
-        let Some((_, outbound)) = dispatcher.managed_mesh_flow(&target) else {
+        let Some((_, outbound)) = dispatcher.mesh_echo_flow(&target) else {
             return false;
         };
         // Taken, but dropped: too large, or too many already waiting.
