@@ -14,10 +14,10 @@
 - 受管网络与接入端按需直连：只对近 60 秒有流量的成员尝试。
 - STUN 不内置第三方服务器：`node.stun` 未配置时只用已连接对端的 UDP 监听端口探测。
 - 只做锥形 NAT 打洞，不做对称 NAT 与 TCP 打洞。
-- 桌面客户端默认只直连、不转发（客户端侧行为，由 AnixOps/anixops-net 实现，本仓库不变）。
+- 桌面客户端默认不为其他成员中转（客户端侧行为，由 AnixOps/anixops-net 实现，本仓库不变）。
 - 以上直连、打洞与 STUN 应答默认开启（受管网络也是），可用 `node.p2p = false` 在现场关闭，见下文「升级与回退」。
 
-验收：正式版的 tag 要求在确切的提交上通过与候选版相同的门禁，且以该提交的运行为准，`v0.5.2-rc.1` 的运行记录不用于本版验收。（1）`release/0.5` 上 CI 全绿，包括 Core 0.5 升级/回退门禁的四个步骤（`release.yml` 的 `--exact-mesh` 逐一要求）、Linux、macOS、Windows 三个 Rust 测试作业与 CI summary。（2）Mesh end-to-end 手动触发（`workflow_dispatch`，`repeat=10`，`only` 留空）全部场景各十轮成功，包含 E16–E22。（3）Mesh interop、OpenWrt packages 与 Extended checks 工作流在该提交上成功。
+验收：正式版的 tag 要求在确切的提交上通过与候选版相同的门禁，且以该提交的运行为准，`v0.5.2-rc.1` 的运行记录不用于本版验收。（1）`release/0.5` 上 CI 全绿，包括 Core 0.5 升级/回退门禁的四个步骤（`release.yml` 的 `--exact-mesh` 逐一要求）、Linux、macOS、Windows 三个 Rust 测试作业与 CI summary。（2）Mesh end-to-end 手动触发（`workflow_dispatch`，`repeat=10`，`only` 留空）全部场景各十轮成功，包含 E16–E22。（3）Mesh interop、OpenWrt packages 与 Extended checks 工作流在该提交上成功。（4）闭源骨干验收：`core_ref` 为该提交完整 SHA 的「Mesh backbone end-to-end」RC 运行（`release_candidate=true`、`repeat=10`）成功，由 Release tag 的骨干门禁核验（见 `docs/manual-intervention.md`）；`v0.5.2-rc.1` 的骨干运行不沿用。
 
 ### 升级与回退
 
