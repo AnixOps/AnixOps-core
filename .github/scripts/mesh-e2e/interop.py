@@ -456,13 +456,14 @@ def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listener
     X as connection `direct`, hops 0, `direct.state = connected`. On failure
     the error carries Y's `members`/`direct` entry and the end of Y's stderr
     (punch debug lines)."""
-    x_m, y_m, z_m = lab.machine("x"), lab.machine("y"), lab.machine("z")
+    x_m, z_m = lab.machine("x"), lab.machine("z")
     lab.segment("wan1", WAN1)
     _, wx = lab.attach(x_m, "wan1", 1)
     if nat:
         # Y behind a cone NAT router on wan1; X and Z are public on wan1.
         y_m = nat_router(lab, "y", 12, "192.168.22", "y")
     else:
+        y_m = lab.machine("y")
         lab.attach(y_m, "wan1", 2)
     _, wz = lab.attach(z_m, "wan1", 3)
     start_peer(lab, z_m, "Z", va(V3), listeners=z_listeners)
