@@ -18,7 +18,7 @@ use std::time::Duration;
 use engine_outbound::TargetAddr;
 use tokio::sync::Semaphore;
 
-use crate::connections::Dispatcher;
+use crate::connections::{Dispatcher, ManagedMeshFlow};
 use crate::icmp::{checksum, ipv4_header, ipv6_header};
 use crate::tunnel::{PacketWriter, TunnelStats};
 
@@ -149,6 +149,18 @@ pub(crate) struct EchoProxy {
     permits: Arc<Semaphore>,
 }
 
+/// The mesh outbound that answers an ICMP echo to `target`: a managed
+/// flow (including routes withdrawn since the snapshot), else the node
+/// of a user-saved mesh network. The profile nodes apply in every mode:
+/// Direct and Global take them through `route`, the rule mode through
+/// the routed outbound's own mesh step, so echo is answered exactly
+/// when a TCP flow to the address would go to the mesh.
+fn echo_flow(dispatcher: &Dispatcher, target: &TargetAddr) -> Option<ManagedMeshFlow> {
+    dispatcher
+        .managed_mesh_flow(target)
+        .or_else(|| dispatcher.routed_outbound()?.mesh_flow(target))
+}
+
 impl EchoProxy {
     pub(crate) fn new() -> Self {
         Self {
@@ -171,7 +183,7 @@ impl EchoProxy {
             return false;
         };
         let target = TargetAddr::Ip(SocketAddr::new(request.dst, 0));
-        let Some((_, outbound)) = dispatcher.mesh_echo_flow(&target) else {
+        let Some((_, outbound)) = echo_flow(dispatcher, &target) else {
             return false;
         };
         // Taken, but dropped: too large, or too many already waiting.
@@ -330,3 +342,6 @@ mod tests {
         assert!(parse_request(&udp).is_none());
     }
 }
+
+#[cfg(all(test, feature = "mesh"))]
+mod tunnel_tests;
