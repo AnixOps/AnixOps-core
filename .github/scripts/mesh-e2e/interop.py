@@ -281,12 +281,13 @@ def stream(lab, client, server, address, port=STREAM_PORT):
 
 
 def ours(lab, machine, name, address, *, network=NETWORK, secure=False, cipher="aes-gcm",
-         peers=(), listen=True, relay=None, secret=None, advertise=(), debug=False):
+         peers=(), listen=True, relay=None, secret=None, advertise=(), debug=False,
+         role="full"):
     """An `anixops-mesh run` node in the original's mode: a legacy network,
     default handshake or secure mode."""
     config = mesh_config(lab, name, network, va(address), kind="legacy", secure=secure,
                          cipher=None if secure else cipher, peers=peers, listen=listen,
-                         relay=relay, secret=secret, advertise=advertise)
+                         relay=relay, secret=secret, advertise=advertise, role=role)
     return lab.node(machine, name, config, debug=debug).start()
 
 
@@ -445,6 +446,65 @@ def i12_automatic_direct(lab):
                   "Z gone from Y's neighbours")
     x_m.reach(V2, 20)
     y_m.reach(V1, 20)
+
+
+def access_direct(lab, x_ours):
+    """Y (ours, role access, no listener, only peer Z) wants a direct link to
+    X, a listening full node on the same segment, while Z (original, the
+    bootstrap) is the only relay. Access nodes try on demand (spec §20.2): Y
+    pings X, which makes X a member with recent traffic. Y's status must show
+    X as connection `direct`, hops 0, `direct.state = connected`. On failure
+    the error carries Y's `members`/`direct` entry and the end of Y's stderr
+    (punch debug lines)."""
+    x_m, y_m, z_m = lab.machine("x"), lab.machine("y"), lab.machine("z")
+    lab.segment("wan1", WAN1)
+    _, wx = lab.attach(x_m, "wan1", 1)
+    lab.attach(y_m, "wan1", 2)
+    _, wz = lab.attach(z_m, "wan1", 3)
+    start_peer(lab, z_m, "Z", va(V3))
+    if x_ours:
+        ours(lab, x_m, "X", V1, peers=[(wz, "tcp")], listen=True)
+    else:
+        start_peer(lab, x_m, "X", va(V1), dial=[(wz, "tcp")])
+    y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=False, role="access", debug=True)
+    reach(lab, y_m, V1)
+
+    def x_member(status):
+        for member in (status or {}).get("members", []):
+            if f'"{V1}' in json.dumps(member):
+                return member
+        return None
+
+    def is_direct_x(status):
+        member = x_member(status)
+        return bool(member) and member.get("connection") == "direct" and member.get("hops") == 0 \
+            and (member.get("direct") or {}).get("state") == "connected"
+
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline:
+        y_m.ping(V1)  # traffic keeps X inside the on-demand window
+        if is_direct_x(y.last_status()):
+            return
+        if exited(y):
+            raise LabError(f"Y exited {y.process.returncode}")
+        time.sleep(1)
+    status = y.last_status() or {}
+    tail = "\n".join(y.stderr_lines_all()[-80:])
+    raise LabError(
+        f"Y never reached X directly within 75 s. X member entry: {json.dumps(x_member(status))}; "
+        f"neighbours: {status.get('neighbours')}; all members: {json.dumps(status.get('members'))}\n"
+        f"--- last 80 stderr lines of Y\n{tail}")
+
+
+def i14_access_direct_original(lab):
+    """Our access node, an original relay, an original listening full node."""
+    access_direct(lab, x_ours=False)
+
+
+def i15_access_direct_ours(lab):
+    """As I14 with X ours (full, legacy, listening): tells whether the
+    problem is specific to the original peer."""
+    access_direct(lab, x_ours=True)
 
 
 def nat_router(lab, name, wan_host, lan_base, host_name):
@@ -660,6 +720,8 @@ ENABLED = {
     "I09": (i09_secret_mismatch, "网络密钥不一致：不通，且我方节点明确报告原因", ["R2"]),
     "I10": (i10_explicit_unencrypted, "显式不加密：两端都选择不加密时互通", ["R1", "R14"]),
     "I13": (i13_nat_punch, "原版节点与我方节点各在锥形 NAT 后，经打洞直连", ["R1", "R7"]),
+    "I14": (i14_access_direct_original, "我方 access 节点经原版中转，自动直连原版监听的完整节点", ["R1", "R7", "R10"]),
+    "I15": (i15_access_direct_ours, "我方 access 节点经原版中转，自动直连我方监听的完整节点", ["R1", "R7", "R10"]),
     "I12": (i12_automatic_direct, "原版节点与我方节点只配同一个引导对端，仍自动直连", ["R1", "R7"]),
 }
 
