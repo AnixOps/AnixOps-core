@@ -115,7 +115,7 @@ else
         esac
 
         case "${path}" in
-          .github/workflows/*|.github/scripts/*|.github/dependabot.yml|.github/code-limits.toml)
+          .github/workflows/*|.github/scripts/*|.github/dependabot.yml|.github/code-limits.toml|.github/artifact-budget.toml)
             mark workflow
             mark full_matrix
             recognized=true
