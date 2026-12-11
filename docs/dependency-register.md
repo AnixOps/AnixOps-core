@@ -73,3 +73,5 @@
 | cargo | windows-sys | `engine-embedded`、`mesh-node`、`outbound-mesh`、`platform-windows` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | x25519-dalek | `inbound-vless`、`mesh-native-core`、`outbound-mesh`、`outbound-vless`、`tls-mimic` | BSD-3-Clause | 既有依赖（2026-12-09 前引入）；原生握手的 X25519 |
 | cargo | zeroize | `mesh-native-core`、`mesh-node`、`outbound-mesh`、`tls-mimic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入）；清除原生握手的密钥材料 |
+
+原生握手 V4 的 Linux CI 向量校验使用 Debian 的 `python3-cryptography`（Apache-2.0 OR BSD-3-Clause）独立计算 X25519 和 ChaCha20-Poly1305 结果。此依赖仅安装在 CI 向量校验容器中。

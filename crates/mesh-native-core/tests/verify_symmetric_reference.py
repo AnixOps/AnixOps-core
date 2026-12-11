@@ -5,6 +5,8 @@ from ctypes.util import find_library
 from pathlib import Path
 from subprocess import run
 
+import verify_handshake_reference
+
 VECTORS = Path(__file__).with_name("vectors")
 SODIUM = ctypes.CDLL(find_library("sodium") or "libsodium.so.23")
 
@@ -127,3 +129,4 @@ def check_probe_vectors(v4, net):
 
 if __name__ == "__main__":
     check_vectors()
+    verify_handshake_reference.check_vectors(*verify_handshake_reference.reference())
