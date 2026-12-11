@@ -1,0 +1,27 @@
+# threshold input expected
+# Each row starts with fresh state. Ages are milliseconds, and counters are
+# decimal counts, with receive counters taken directly from the packet header.
+initiator-send-age 119999 live
+initiator-send-age 120000 rekey
+initiator-receive-age 119999 live
+initiator-receive-age 120000 rekey
+responder-send-age 164999 live
+responder-send-age 165000 rekey
+initiator-send-age 179999 rekey
+initiator-send-age 180000 reject
+initiator-receive-age 179999 rekey
+initiator-receive-age 180000 reject
+responder-send-age 179999 rekey
+responder-send-age 180000 reject
+responder-receive-age 179999 live
+responder-receive-age 180000 reject
+previous-receive-age 179999 live
+previous-receive-age 180000 reject
+initiator-send-count 1152921504606846975 live
+initiator-send-count 1152921504606846976 rekey
+initiator-send-count 18446744073709543422 rekey
+initiator-send-count 18446744073709543423 reject
+receive-count 18446744073709543422 live
+receive-count 18446744073709543423 reject
+passive-keepalive-delay 9999 idle
+passive-keepalive-delay 10000 keepalive

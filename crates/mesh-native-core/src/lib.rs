@@ -9,6 +9,9 @@ pub mod asymmetric;
 pub mod handshake;
 pub mod symmetric;
 
+pub mod session;
+mod session_retry;
+
 /// An owned 32-byte hash, key, or secret input cleared on drop.
 pub struct SecretBytes(Zeroizing<[u8; 32]>);
 
