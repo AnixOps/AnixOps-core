@@ -29,7 +29,7 @@
 | R21、R25 | 宿主组：同一物理机上的虚拟机由一到两台网关代表入网，网关通告组地址段（地区虚拟网段之外）；组内成员随网关路径。 |
 | R22（开源部分） | 地区之间的链路经「骨干链路」接口接入（PR #291）；路由、代价与绕行由组网模块决定，链路的加密与承载由链路实现负责。开源构建不包含专线实现。 |
 | R28 | 内网域名：`主机名.地区.mesh.internal`，同地区可只写主机名；在内核 DNS 模块按后缀本机应答（含反向解析），不发网络查询；重名时返回全部地址并标出。 |
-| R29 | 基础节点使用固定地址；个人设备地址由面板分配并按设备身份保持不变。发现地址冲突时固定地址节点只告警不让出；发现自行分配地址的现有程序节点时告警「地址未受管」。 |
+| R29 | 受管网络的基础节点使用固定地址，发现冲突时告警并保留地址。受管网络的个人设备由面板按设备身份分配地址，发现地址未受管的节点时告警。自行添加网络（Profile）中，不通告子网、不担任网关、桥接节点或边界节点且未启用 `node.waypoint_relay` 的设备可留空虚拟 IPv4 地址或显式申请自动 IPv6，由内核在本网络虚拟网段内选址、保存并处理冲突。资格与 `node.role` 无关，涵盖符合条件的手机接入端和采用默认完整节点角色的桌面终端（规范 §15.10.3）。 |
 | R32、R35（OpenWrt） | OpenWrt 软件包只含独立组网程序（不带代理、MITM、脚本等其他功能），musl 静态构建，注册 procd 服务，配置使用 OpenWrt 标准 UCI；体积以 32 MB 闪存路由器可安装为准（机主 2026-12-08 决定：最低支持闪存由 16 MB 放宽到 32 MB）。另提供 LuCI 网页插件：显示成员、子网、路径与延迟，可填入入网凭据、选择要通告的局域网网段；复杂设置由面板下发，插件以查看为主。插件读取状态不新增网络监听端口（R11）。 |
 
 ## 结论、成果与审计
@@ -58,7 +58,7 @@
 | R21、R25 | 采纳：同宿主虚拟机经一到两台网关加入，备用网关按状态接替。 | `crates/outbound-mesh/`、`apps/mesh-node/`；宿主组场景 P04（`.github/scripts/mesh-e2e/scenarios.py` 的 `p04_host_group`，PR #449 启用）已启用，覆盖网关切换、转发失败回退及相关状态；`crates/node-runtime/tests/mesh_api.rs` 的 `a_node_with_host_groups_off_refuses_them_and_keeps_its_networks` 与 `a_node_with_host_groups_on_takes_them` 覆盖 `mesh_host_groups` 开关；`crates/outbound-mesh/src/routes.rs` 的 `nobody_singles_out_a_member_of_a_host_group`、`border_prefixes_leave_host_groups_to_their_gateways` 覆盖组地址段选路；`managed_switches.py` 的 `mesh_host_groups` 开关回归见 PR #542。组内设备由管理员手工命名，不扫描发现（R26）。PR #549 不属于宿主组证据，只覆盖 R36 的同宿主双节点外部桥接锁与就绪（见 R36 行）。 | 公开候选十轮 run 中 P04 为 10/10；宿主组网关实现的独立审计与复审见项目审计记录 `2026-11-29-host-groups-387.md`、`2026-11-29-host-groups-454-reaudit.md`（复审仍记 1 项中危，未据此改为通过）；规范审计待补。 |
 | R22（开源部分） | 采纳：公开内核定义骨干接口，链路承载与专线实现不进入公开构建。 | `crates/engine-outbound/` 的 backbone 接口；协议/接口 PR #289、#291。 | 接口规范与调用实现均待独立审计；私有链路另需独立审计与 E2E。 |
 | R28 | 采纳：内网域名由内核本机应答，重名时返回全部地址并标出。 | `crates/outbound-mesh/src/dns/`、`docs/architecture/mesh-status.md`；P10 已启用。 | DNS 实现的独立审计见项目审计记录 `2026-11-26-dns-350.md`、`2026-11-27-dns-434.md`；跨网络短名重名修复见 PR #439，0.3.1 回挑状态按发布记录核验。 |
-| R29 | 采纳：基础节点固定地址，个人设备地址按身份粘滞分配；固定地址冲突不让位。 | `crates/outbound-mesh/src/address_allocations.rs`、`claims.rs` 与地址冲突状态/测试；客户端、面板分配职责见相应仓库。 | 内核部分（PR #522、#530、#531）的独立审计为项目审计记录 `2026-12-05/core-mesh-b.md`（通过，附 N-1、N-6）；此前没有 R29 审计记录。规范审计待补；面板地址分配见对应项目记录。 |
+| R29 | 采纳：受管网络的基础节点使用固定地址，个人设备地址按身份粘滞分配；固定地址冲突不让位。 | `crates/outbound-mesh/src/address_allocations.rs`、`claims.rs` 与地址冲突状态/测试；客户端、面板分配职责见相应仓库。 | 内核部分（PR #522、#530、#531）的独立审计为项目审计记录 `2026-12-05/core-mesh-b.md`（通过，附 N-1、N-6）；此前没有 R29 审计记录。规范审计待补；面板地址分配见对应项目记录。 |
 | R32、R35 | 采纳：OpenWrt 仅交付独立组网包、UCI/procd 与 LuCI；ARMv5/MIPS 按本次范围推迟。 | `docs/deploy/openwrt.md`、`docs/deploy/mesh-device.md`；P11 已启用（官方 x86_64 rootfs 容器，共用宿主内核，非整机模拟）。 | 包构建与设备安装验收分开记录；32 MiB 体积（两种情形）与 P11 单轮已通过，回执见 `docs/deploy/openwrt-acceptance.md`（2026-12-08，PR #607 提交 `546a83ee`）。P11 十轮结果、真机（整机）安装/回滚和签名 feed 回执待补。 |
 | R36（后续需求） | 采纳：受管场景外部桥接只允许指定来源访问指定地址。 | `docs/architecture/mesh-bridge.md`、`CHANGELOG.md`；P09 已启用，覆盖受管节点、白名单与入站限制；外部桥接开关 `mesh_external_bridge` 自内核 0.4.0 起默认开启（决定见下注，写 `false` 关闭），进程只在装入带 `external_bridge` 的网络时取主机锁；`managed_switches.py`（含 PR #544、#549 的桥接宿主锁回归：空配置不占锁；同宿主双节点只有显式开启的一方声明就绪并持锁）、E15、`anixcore-upgrade-rollback.py` 覆盖。#544、#549 不属于 `v0.4.0-rc.1`。 | 公开候选十轮 run 中 P09 为 10/10；真实部署防火墙及 IPv6 转发配置须另附现场证据。 |
 | 0.3.1 R28 N-7 | 采纳：本地区没有可应答记录时，同一网络内合并其他地区的短名应标重名。 | 嵌入式引擎和独立节点共用名字表（`crates/outbound-mesh/src/dns/mod.rs`）及 DNS 与快照回归；PR #439。 | 待独立审计；回挑与 RC 验收见 [0.3.x 路线](roadmap-0.5.md#32-03x-剩余补丁版只收修复)。 |
