@@ -104,6 +104,30 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
         admit: impl FnOnce(&Self, &S, &Fragment<'_>) -> Option<A>,
         authorize_tail: impl FnOnce(&Fragment<'_>, &A) -> bool,
     ) -> Receive<'_, A> {
+        self.receive_with_slot_availability(
+            source,
+            authenticated,
+            now_ms,
+            |pool, source, fragment, available| {
+                if available {
+                    admit(pool, source, fragment)
+                } else {
+                    None
+                }
+            },
+            authorize_tail,
+        )
+    }
+
+    /// Report slot availability to responder admission so it can challenge even when full.
+    pub(crate) fn receive_with_slot_availability(
+        &mut self,
+        source: S,
+        authenticated: AuthenticatedFragment<'_>,
+        now_ms: MonoMs,
+        admit: impl FnOnce(&Self, &S, &Fragment<'_>, bool) -> Option<A>,
+        authorize_tail: impl FnOnce(&Fragment<'_>, &A) -> bool,
+    ) -> Receive<'_, A> {
         self.expire(now_ms);
         let fragment = authenticated.0;
         let existing = self.slots.iter().position(|slot| {
@@ -121,10 +145,9 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
             self.unbound_tail_drops = self.unbound_tail_drops.saturating_add(1);
             return Receive::Dropped;
         }
-        let Some(index) = self.slots.iter().position(|slot| slot.active.is_none()) else {
-            return Receive::Dropped;
-        };
-        let Some(context) = admit(self, &source, &fragment) else {
+        let index = self.slots.iter().position(|slot| slot.active.is_none());
+        let context = admit(self, &source, &fragment, index.is_some());
+        let (Some(index), Some(context)) = (index, context) else {
             return Receive::Dropped;
         };
         let timeout_ms = slot_timeout(self.active().count() + 1, self.slots.len());

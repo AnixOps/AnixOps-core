@@ -6,13 +6,12 @@ use super::{Admission, HandshakeMac, StageB};
 use crate::asymmetric::X25519Secret;
 use crate::data::DataSession;
 use crate::handshake::{CompletedResponder, Initiation, PendingAdmission, Responder, Response};
-use crate::session::IndexReservation;
+use crate::session::{after, IndexReservation, REJECT_AFTER_TIME};
 use crate::{MonoMs, WallTime};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use ConnectionAction::Drop;
 
-const SESSION_LIFETIME_MS: u64 = 180_000;
 const REKEY_INTERVAL_MS: u128 = 10_000;
 
 /// Caller-supplied monotonic rate-limit time and effective §2.5 wall time.
@@ -34,6 +33,12 @@ pub enum ConnectionAction {
 #[derive(Clone)]
 pub(crate) struct PendingConfirmation(Arc<Binding>);
 
+impl PendingConfirmation {
+    pub(crate) fn created_ms(&self) -> MonoMs {
+        self.0.created_ms
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Binding {
     node: u32,
@@ -41,11 +46,12 @@ struct Binding {
 }
 
 impl Binding {
+    fn expires_at(self) -> MonoMs {
+        after(self.created_ms, REJECT_AFTER_TIME)
+    }
+
     fn is_live(self, now_ms: MonoMs) -> bool {
-        now_ms
-            .0
-            .checked_sub(self.created_ms.0)
-            .is_some_and(|age| age < SESSION_LIFETIME_MS)
+        now_ms >= self.created_ms && now_ms < self.expires_at()
     }
 }
 
@@ -137,9 +143,10 @@ impl ConnectionState {
     }
 
     fn expire_if_due(&mut self, now_ms: MonoMs) {
-        if self.binding.is_some_and(|binding| {
-            now_ms.0.saturating_sub(binding.created_ms.0) >= SESSION_LIFETIME_MS
-        }) {
+        if self
+            .binding
+            .is_some_and(|binding| now_ms >= binding.expires_at())
+        {
             let pending = core::mem::take(&mut self.pending);
             self.expire();
             self.pending = pending.map(|entry| entry.filter(|pending| pending.0.is_live(now_ms)));
@@ -148,7 +155,7 @@ impl ConnectionState {
 
     pub(super) fn ingress_epoch(&self, now_ms: MonoMs) -> Option<&Arc<()>> {
         let allowed = match self.binding {
-            Some(binding) => now_ms.0.saturating_sub(binding.created_ms.0) < SESSION_LIFETIME_MS,
+            Some(binding) => now_ms < binding.expires_at(),
             None => self.permit.is_some(),
         };
         allowed.then_some(&self.epoch)
@@ -441,6 +448,7 @@ impl Finish {
 
 impl CompletedAdmission {
     /// Return the reply and its pending confirmation on the original ingress.
+    /// For connected replies, the confirmation carries the session's creation time.
     pub fn release(
         self,
         state: &mut StageState<'_>,
@@ -464,6 +472,8 @@ mod tests {
     use crate::handshake::{Initiator, Timestamp};
     use crate::session::IndexTable;
     use std::{num::NonZeroU32, time::Duration};
+
+    const SESSION_LIFETIME_MS: u64 = 180_000;
 
     fn peer(id: u32, key: u8) -> ReplayPeer {
         ReplayPeer {

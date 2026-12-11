@@ -192,7 +192,16 @@ impl<'a> Fragment<'a> {
         self,
         verify_mac1: impl FnOnce(&Self) -> bool,
     ) -> Option<AuthenticatedFragment<'a>> {
-        verify_mac1(&self).then_some(AuthenticatedFragment(self))
+        self.authenticate_with(|fragment| verify_mac1(fragment).then_some(()))
+            .map(|(fragment, ())| fragment)
+    }
+
+    pub(crate) fn authenticate_with<T>(
+        self,
+        verify_mac1: impl FnOnce(&Self) -> Option<T>,
+    ) -> Option<(AuthenticatedFragment<'a>, T)> {
+        let verified = verify_mac1(&self)?;
+        Some((AuthenticatedFragment(self), verified))
     }
 }
 

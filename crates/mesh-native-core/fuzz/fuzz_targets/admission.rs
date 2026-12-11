@@ -2,8 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use mesh_native_core::admission::{
-    Action, Admission, AdmissionConfig, AdmittedSlot, CookieSecrets, Disposition, HandshakeMac,
-    IngressKey, InitiatorCookie, Known, Source,
+    Action, Admission, AdmissionConfig, AdmittedSlot, CookieSecrets, Disposition, FirstReceive,
+    HandshakeMac, IngressKey, InitiatorCookie, Known, Source,
 };
 use mesh_native_core::fragment::{
     Carrier, Fragment, Fragments, MessageKind, ReassemblyPool, Receive,
@@ -68,34 +68,19 @@ fn receive_first(
     wire: &[u8],
     has_cookie: bool,
 ) {
-    let mut slot = None;
-    let first = Fragment::parse(wire, CARRIER)
-        .unwrap()
-        .authenticate(|fragment| {
-            let Disposition::Proceed(admitted) = gate.inspect_first(
-                MonoMs(0),
-                ingress,
-                &|_| Known::Unknown,
-                fragment,
-                &mut |out| out.copy_from_slice(&SALT),
-            ) else {
-                return false;
-            };
-            assert_eq!(admitted.mac2_verified(), has_cookie);
-            slot = Some(admitted);
-            true
-        })
-        .expect("valid first fragment must be admitted");
+    let first = Fragment::parse(wire, CARRIER).unwrap();
     assert!(matches!(
-        pool.receive(
-            ingress.clone(),
-            first,
+        gate.receive_first(
+            pool,
             MonoMs(0),
-            |_, _, _| slot,
-            |_, _| false
+            ingress,
+            &|_| Known::Unknown,
+            first,
+            &mut |out| out.copy_from_slice(&SALT),
         ),
-        Receive::Pending
+        FirstReceive::Reassembly(Receive::Pending)
     ));
+    assert_eq!(pool.active().next().unwrap().1.mac2_verified(), has_cookie);
 }
 
 fn challenge(gate: &mut Admission, ingress: &IngressKey, body: &[u8]) -> InitiatorCookie {

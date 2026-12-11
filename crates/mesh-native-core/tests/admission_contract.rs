@@ -2,7 +2,7 @@ use mesh_native_core::admission::limits::{ConnectedTransport, InboundConnections
 use mesh_native_core::admission::Known;
 use mesh_native_core::admission::{
     Action, Admission, AdmissionConfig, AdmittedSlot, ConnectionState, CookieSecrets, Disposition,
-    HandshakeMac, IngressKey, InitiatorCookie, Source, SourceClassifier,
+    FirstReceive, HandshakeMac, IngressKey, InitiatorCookie, Source, SourceClassifier,
 };
 use mesh_native_core::fragment::{Fragment, ReassemblyPool, Receive};
 use mesh_native_core::MonoMs;
@@ -132,6 +132,81 @@ fn with_mac2(mut wire: Vec<u8>, cookie: &InitiatorCookie, now: u64) -> Vec<u8> {
     wire
 }
 
+fn receive_first<'p>(
+    gate: &mut Admission,
+    pool: &'p mut ReassemblyPool<IngressKey, AdmittedSlot>,
+    source: Source,
+    evidence: &dyn SourceClassifier,
+    wire: &[u8],
+) -> FirstReceive<'p> {
+    let now = MonoMs(0);
+    let ingress = source.ingress_key(now, None).unwrap();
+    let fragment = Fragment::parse(wire, source.carrier(1200)).unwrap();
+    gate.receive_first(pool, now, &ingress, evidence, fragment, &mut salt)
+}
+
+#[test]
+fn full_reassembly_pool_still_challenges_eligible_first_fragments() {
+    let mut gate = gate();
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
+    for host in 1..=8 {
+        let addr = (Ipv4Addr::new(203, 0, 113, host), 3000).into();
+        let source = Source::Udp(addr);
+        let evidence = EndpointEvidence {
+            sessions: &[(addr, u32::from(host))],
+            ..EndpointEvidence::default()
+        };
+        let index = u32::from(host) * 2;
+        let wire = packet(index, 0);
+        let Disposition::Cookie(reply) = inspect(&mut gate, 0, source, &evidence, &wire) else {
+            panic!("known UDP source needs a cookie");
+        };
+        let cookie = key()
+            .open_reply(MonoMs(0), index, wire[976..992].try_into().unwrap(), &reply)
+            .unwrap();
+        let verified = with_mac2(packet(index + 1, 0), &cookie, 0);
+        assert!(matches!(
+            receive_first(&mut gate, &mut pool, source, &evidence, &verified),
+            FirstReceive::Reassembly(Receive::Pending)
+        ));
+    }
+    assert_eq!(pool.active().count(), 8);
+
+    let source = Source::Udp("192.0.2.15:5353".parse().unwrap());
+    let other = Source::Udp("192.0.2.16:5353".parse().unwrap());
+    let evidence = EndpointEvidence::default();
+    let wire = packet(INDEX, 0);
+    let mut invalid = wire.clone();
+    invalid[976] ^= 1;
+    assert!(matches!(
+        receive_first(&mut gate, &mut pool, source, &evidence, &invalid),
+        FirstReceive::Reassembly(Receive::Dropped)
+    ));
+    let FirstReceive::Cookie(reply) = receive_first(&mut gate, &mut pool, source, &evidence, &wire)
+    else {
+        panic!("a full pool must still return a cookie");
+    };
+    let cookie = key()
+        .open_reply(MonoMs(0), INDEX, wire[976..992].try_into().unwrap(), &reply)
+        .unwrap();
+    // Use a different address to isolate deduplication from the source rate limit.
+    assert!(matches!(
+        receive_first(&mut gate, &mut pool, other, &evidence, &wire),
+        FirstReceive::Reassembly(Receive::Dropped)
+    ));
+    let fresh = packet(INDEX + 1, 0);
+    assert!(matches!(
+        receive_first(&mut gate, &mut pool, source, &evidence, &fresh),
+        FirstReceive::Reassembly(Receive::Dropped)
+    ));
+    let retry = with_mac2(packet(INDEX + 2, 0), &cookie, 0);
+    assert!(matches!(
+        receive_first(&mut gate, &mut pool, source, &evidence, &retry),
+        FirstReceive::Reassembly(Receive::Dropped)
+    ));
+    assert_eq!(pool.active().count(), 8);
+}
+
 #[test]
 fn v7_cookie_round_trip_vectors_and_first_fragment_dedup() {
     for (label, source) in [
@@ -195,7 +270,6 @@ fn v7_cookie_round_trip_vectors_and_first_fragment_dedup() {
     }
 }
 
-// The two callbacks share admission by routing first fragments and tails independently.
 fn receive<'a>(
     gate: &mut Admission,
     pool: &'a mut ReassemblyPool<IngressKey, AdmittedSlot>,
@@ -221,27 +295,17 @@ fn receive_at<'a>(
     gate.refresh_load(MonoMs(now_ms));
     let fragment = Fragment::parse(wire, source.carrier(1200)).unwrap();
     if fragment.frag_idx() == 0 {
-        let Some(authenticated) =
-            fragment.authenticate(|f| key().verifies_mac1(f.mac1_input(), f.mac1()))
-        else {
-            return Receive::Dropped;
-        };
-        pool.receive(
-            ingress.clone(),
-            authenticated,
+        match gate.receive_first(
+            pool,
             MonoMs(now_ms),
-            |_, source, first| match gate.inspect_first(
-                MonoMs(now_ms),
-                source,
-                &EndpointEvidence::default(),
-                first,
-                &mut |_| panic!("unexpected cookie"),
-            ) {
-                Disposition::Proceed(slot) => Some(slot),
-                _ => None,
-            },
-            |_, _| panic!("first fragment checked as a tail"),
-        )
+            ingress,
+            &EndpointEvidence::default(),
+            fragment,
+            &mut |_| panic!("unexpected cookie"),
+        ) {
+            FirstReceive::Reassembly(result) => result,
+            FirstReceive::Cookie(_) => panic!("unexpected cookie"),
+        }
     } else {
         gate.receive_tail(pool, MonoMs(now_ms), ingress, fragment)
     }
@@ -562,25 +626,19 @@ fn check_known_cookie_budget(config: AdmissionConfig, shared: u32, replies_per_s
     let retry = with_mac2(packet(INDEX + 1, 0), &cookie, 9000);
     let mut pool = ReassemblyPool::new(config);
     let ingress = source.ingress_key(MonoMs(9000), None).unwrap();
-    let parsed = Fragment::parse(&retry, source.carrier(1200)).unwrap();
-    let first = parsed
-        .authenticate(|f| key().verifies_mac1(f.mac1_input(), f.mac1()))
-        .unwrap();
+    let first = Fragment::parse(&retry, source.carrier(1200)).unwrap();
     assert!(matches!(
-        pool.receive(
-            ingress.clone(),
-            first,
+        gate.receive_first(
+            &mut pool,
             MonoMs(9000),
-            |_, source, first| {
-                let slot =
-                    proceed(gate.inspect_first(MonoMs(9000), source, &evidence, first, &mut salt));
-                assert!(slot.mac2_verified());
-                Some(slot)
-            },
-            |_, _| false
+            &ingress,
+            &evidence,
+            first,
+            &mut salt,
         ),
-        Receive::Pending
+        FirstReceive::Reassembly(Receive::Pending)
     ));
+    assert!(pool.active().all(|(_, slot)| slot.mac2_verified()));
     let wire = with_mac2(packet(INDEX + 1, 1), &cookie, 9000);
     let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
     let Receive::Complete(message) = gate.receive_tail(&mut pool, MonoMs(9000), &ingress, tail)

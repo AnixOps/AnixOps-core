@@ -1,5 +1,7 @@
 //! Responder work scheduling for the native mesh protocol.
 //!
+//! Route incoming message 1 fragments through [`Admission::receive_first`] and
+//! [`Admission::receive_tail`]. Return any cookie on the triggering path.
 //! After reassembly, pass the context and message to [`Driver::try_enqueue_with`].
 //! The queue serves one message per active origin in turn and preserves each
 //! origin's arrival order. [`executor::WorkerPool`] dispatches to idle threads.

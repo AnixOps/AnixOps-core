@@ -7,7 +7,7 @@ use index_entropy::fixed_index;
 use libfuzzer_sys::fuzz_target;
 use mesh_native_core::admission::replay::{ReplayPeer, ResponderReplay};
 use mesh_native_core::admission::{
-    Action, Admission, AdmissionConfig, AdmissionTime, Authorize, CookieSecrets, Disposition,
+    Action, Admission, AdmissionConfig, AdmissionTime, Authorize, CookieSecrets, FirstReceive,
     HandshakeMac, Known, Source, StageState,
 };
 use mesh_native_core::asymmetric::X25519Secret;
@@ -74,24 +74,17 @@ fn receive(
         let wire = part.write(&mut buffer, |bytes| key.mac1(bytes), |_| [0; 16])?;
         let fragment = Fragment::parse(wire, carrier)?;
         let result = if fragment.frag_idx() == 0 {
-            let authenticated =
-                fragment.authenticate(|f| key.verifies_mac1(f.mac1_input(), f.mac1()))?;
-            pool.receive(
-                ingress.clone(),
-                authenticated,
+            match state.admission.receive_first(
+                &mut pool,
                 now,
-                |_, source, first| match state.admission.inspect_first(
-                    now,
-                    source,
-                    &|_| Known::Unknown,
-                    first,
-                    &mut |out| out.fill(0),
-                ) {
-                    Disposition::Proceed(slot) => Some(slot),
-                    Disposition::Drop | Disposition::Cookie(_) => None,
-                },
-                |_, _| false,
-            )
+                &ingress,
+                &|_| Known::Unknown,
+                fragment,
+                &mut |out| out.fill(0),
+            ) {
+                FirstReceive::Reassembly(result) => result,
+                FirstReceive::Cookie(_) => return None,
+            }
         } else {
             state
                 .admission

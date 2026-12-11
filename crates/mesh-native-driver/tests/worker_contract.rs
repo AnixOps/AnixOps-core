@@ -7,7 +7,7 @@ use mesh_native_core::admission::limits::{ConnectedTransport, InboundConnections
 use mesh_native_core::admission::replay::{ReplayPeer, ResponderReplay};
 use mesh_native_core::admission::{
     AdmissionConfig, AdmissionTime, AdmittedSlot, ConnectionAction, ConnectionState, CookieSecrets,
-    Disposition, HandshakeMac, Known, Source,
+    Disposition, FirstReceive, HandshakeMac, Known, Source,
 };
 use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::data::{DataPayload, Padding};
@@ -300,23 +300,14 @@ fn tcp_slot<Message>(
     let ingress = source
         .ingress_key(MonoMs(now_ms), Some(connection))
         .expect("live connection");
-    let context = proceed(gate.admission_mut().inspect_first(
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
+    let FirstReceive::Reassembly(Receive::Complete(message)) = gate.admission_mut().receive_first(
+        &mut pool,
         MonoMs(now_ms),
         &ingress,
         &unknown,
-        &parsed,
+        parsed,
         &mut salt,
-    ));
-    let fragment = parsed
-        .authenticate(|f| key().verifies_mac1(f.mac1_input(), f.mac1()))
-        .unwrap();
-    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
-    let Receive::Complete(message) = pool.receive(
-        ingress,
-        fragment,
-        MonoMs(now_ms),
-        |_, _, _| Some(context),
-        |_, _| false,
     ) else {
         panic!("expected complete TCP message 1");
     };
@@ -542,31 +533,16 @@ fn reassembled_message_runs_through_the_driver_and_is_replay_protected() {
         let mac1 = key().mac1(&wire[..976]);
         wire[976..992].copy_from_slice(&mac1);
         let fragment = Fragment::parse(&wire, source.carrier(1200)).unwrap();
-        let mut slot = None;
-        let first = fragment
-            .authenticate(|f| {
-                slot = match driver.admission_mut().inspect_first(
-                    MonoMs(now),
-                    &ingress,
-                    &unknown,
-                    f,
-                    &mut salt,
-                ) {
-                    Disposition::Proceed(context) => Some(context),
-                    _ => None,
-                };
-                slot.is_some()
-            })
-            .unwrap();
         assert!(matches!(
-            pool.receive(
-                ingress.clone(),
-                first,
+            driver.admission_mut().receive_first(
+                &mut pool,
                 MonoMs(now),
-                |_, _, _| slot,
-                |_, _| false
+                &ingress,
+                &unknown,
+                fragment,
+                &mut salt,
             ),
-            Receive::Pending
+            FirstReceive::Reassembly(Receive::Pending)
         ));
 
         let mut wire = first_packet::<618>(index, 2, 1530);

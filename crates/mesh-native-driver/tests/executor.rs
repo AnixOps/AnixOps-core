@@ -6,14 +6,14 @@ use mesh_native_core::admission::limits::{ConnectedTransport, InboundConnections
 use mesh_native_core::admission::replay::{ReplayPeer, ResponderReplay};
 use mesh_native_core::admission::{
     AdmissionConfig, AdmissionTime, ConnectionAction, ConnectionState, CookieSecrets, Disposition,
-    HandshakeMac, Known, Source, StageState,
+    FirstReceive, HandshakeMac, Known, Source, StageState,
 };
 use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::data::{DataPayload, Padding};
 use mesh_native_core::fragment::{Fragment, ReassemblyPool, Receive};
 use mesh_native_core::handshake::{Initiation, Initiator, Response as NoiseResponse, Timestamp};
 use mesh_native_core::session::{
-    Carrier, IndexReservation, IndexTable, PeerSessions, ReceiveDrop, Session,
+    Carrier, IndexReservation, IndexTable, PeerSessions, ReceiveDrop, Session, Slot,
 };
 use mesh_native_core::{MonoMs, SecretBytes, WallTime};
 use mesh_native_driver::executor::{Dispatch, WorkerPool};
@@ -85,27 +85,16 @@ fn enqueue_body<M>(
         .unwrap();
     let wire = packet(index, false, body);
     let first = Fragment::parse(&wire, source.carrier(1200)).unwrap();
-    let first = first
-        .authenticate(|f| key().verifies_mac1(f.mac1_input(), f.mac1()))
-        .unwrap();
     assert!(matches!(
-        pool.receive(
-            ingress.clone(),
-            first,
+        driver.admission_mut().receive_first(
+            &mut pool,
             MonoMs(0),
-            |_, source, first| match driver.admission_mut().inspect_first(
-                MonoMs(0),
-                source,
-                &|_| Known::Unknown,
-                first,
-                &mut |out| out.fill(7),
-            ) {
-                Disposition::Proceed(slot) => Some(slot),
-                _ => panic!("first fragment rejected"),
-            },
-            |_, _| false
+            &ingress,
+            &|_| Known::Unknown,
+            first,
+            &mut |out| out.fill(7),
         ),
-        Receive::Pending
+        FirstReceive::Reassembly(Receive::Pending)
     ));
     let wire = packet(index, true, body);
     let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
@@ -411,20 +400,23 @@ fn threaded_responder_keeps_same_source_connections_distinct_and_loans_state_bet
         };
         assert_eq!((route, authorized.1 as usize), (expected, expected + 1));
         let (reservation, remote) = authorized;
-        let completed = initiators[route]
-            .finish(reservation.index().get(), remote, &reply.message)
-            .unwrap();
-        let confirmation = completed
+        let index = reservation.index();
+        let confirmation = initiators[route]
+            .finish(index.get(), remote, &reply.message)
+            .unwrap()
             .into_data_session()
             .send(DataPayload::Keepalive, Padding::None, 1200)
             .unwrap();
-        let mut sessions = PeerSessions::default();
-        let session = Session::new(reservation, Carrier::Quic, MonoMs(0), reply.session).unwrap();
-        assert!(sessions.install_responder(MonoMs(0), session));
+        let mut sessions = PeerSessions::new(0).unwrap();
+        let install_at = MonoMs(5_000);
+        let expiry = MonoMs(180_000);
+        let session = Session::new(reservation, Carrier::Quic, install_at, reply.session).unwrap();
+        assert!(sessions.install_responder(install_at, session));
+        assert_eq!(sessions.next_deadline(), Some(expiry));
         let mut network = network.lock().unwrap();
         assert!(matches!(
             sessions.receive(
-                MonoMs(0),
+                install_at,
                 &confirmation,
                 1200,
                 Some(&mut network.connections[1 - route])
@@ -433,12 +425,22 @@ fn threaded_responder_keeps_same_source_connections_distinct_and_loans_state_bet
         ));
         assert!(sessions
             .receive(
-                MonoMs(0),
+                install_at,
                 &confirmation,
                 1200,
                 Some(&mut network.connections[route])
             )
             .is_ok());
-        assert!(network.connections[route].is_authenticated());
+        let connection = &mut network.connections[route];
+        assert!(connection.is_authenticated());
+        let before_expiry = MonoMs(expiry.0 - 1);
+        assert_eq!(
+            connection.refresh(before_expiry, || panic!("binding expires with the session")),
+            ConnectionAction::Allow
+        );
+        assert_eq!(sessions.slot(before_expiry, index), Some(Slot::Current));
+        assert_eq!(connection.refresh(expiry, || None), ConnectionAction::Close);
+        assert!(!connection.is_authenticated());
+        assert_eq!(sessions.slot(expiry, index), None);
     }
 }

@@ -8,7 +8,7 @@ use mesh_native_core::{
     admission::{
         replay::{ReplayPeer, ResponderReplay},
         Action, Admission, AdmissionConfig, AdmissionTime, AdmittedSlot, CookieSecrets,
-        Disposition, HandshakeMac, IngressKey, Known, Source, StageB, StageState,
+        FirstReceive, HandshakeMac, IngressKey, Known, Source, StageB, StageState,
     },
     asymmetric::X25519Secret,
     authorization::{
@@ -248,7 +248,6 @@ fn fragments(
 
 fn admit_fragment(
     admission: &mut Admission,
-    mac: &HandshakeMac,
     pool: &mut ReassemblyPool<IngressKey, AdmittedSlot>,
     at: MonoMs,
     source: Source,
@@ -259,25 +258,17 @@ fn admit_fragment(
     admission.refresh_load(at);
     let fragment = Fragment::parse(wire, CARRIER)?;
     let result = if fragment.frag_idx() == 0 {
-        let authenticated =
-            fragment.authenticate(|f| mac.verifies_mac1(f.mac1_input(), f.mac1()))?;
-        pool.receive(
-            ingress,
-            authenticated,
+        match admission.receive_first(
+            pool,
             at,
-            |_, source, first| match admission.inspect_first(
-                at,
-                source,
-                &|_| Known::Unknown,
-                first,
-                &mut |out| out.fill(0),
-            ) {
-                Disposition::Proceed(slot) => Some(slot),
-                Disposition::Drop => None,
-                Disposition::Cookie(_) => panic!("fixture exceeds unloaded admission budget"),
-            },
-            |_, _| false,
-        )
+            &ingress,
+            &|_| Known::Unknown,
+            fragment,
+            &mut |out| out.fill(0),
+        ) {
+            FirstReceive::Reassembly(result) => result,
+            FirstReceive::Cookie(_) => panic!("fixture exceeds unloaded admission budget"),
+        }
     } else {
         admission.receive_tail(pool, at, &ingress, fragment)
     };
@@ -431,7 +422,6 @@ fn attempt(
     for offset in link.flight(&frames, reliable) {
         if let Some((stage, message)) = admit_fragment(
             &mut right.admission,
-            &HandshakeMac::new(&NETWORK, &right.identity.public),
             &mut right.init_pool,
             clock.admission().monotonic_ms,
             left.identity.source,

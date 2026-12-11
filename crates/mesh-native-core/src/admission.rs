@@ -1,11 +1,9 @@
 //! Handshake MACs, cookies, and responder admission (§§3.5–3.7).
 //!
 //! Pair each admission instance with one reassembly pool using the same platform.
-//! Expire that pool before inspecting an incoming packet. For a first
-//! fragment, use [`Admission::inspect_first`] in the admission callback once the
-//! pool locates a free slot. Send any [`Disposition::Cookie`] on the triggering
-//! path. Give the reassembler the [`AdmittedSlot`] from [`Disposition::Proceed`]
-//! as its slot context.
+//! Route first fragments through [`Admission::receive_first`]. Send any
+//! [`FirstReceive::Cookie`] on the triggering path. Eligible first fragments
+//! can receive a cookie even while all reassembly buffers are in use.
 //! Route later fragments through [`Admission::receive_tail`]. The T3 pool locates
 //! the slot and calls the T4 policy before checking coverage or copying bytes.
 //! Pass the completed message's original [`AdmittedSlot`] to
@@ -295,17 +293,18 @@ impl Admission {
         self.cookies.rotate(now_ms, entropy);
     }
 
-    fn requires_cookie(&mut self, now_ms: MonoMs, first: bool) -> bool {
+    fn requires_cookie(&mut self, now_ms: MonoMs, first: bool, pool_full: bool) -> bool {
         let pool = self.resources.pool_limit();
         let hard = self.resources.unverified() >= pool / 4
             || self.resources.occupied() >= pool / 2
-            || self.backpressured;
+            || self.backpressured
+            || pool_full;
         self.load.requires_cookie(now_ms, first, hard)
     }
 
     /// Refresh load when transport state changes and at caller-driven timer ticks.
     pub fn refresh_load(&mut self, now_ms: MonoMs) {
-        self.requires_cookie(now_ms, false);
+        self.requires_cookie(now_ms, false, false);
     }
 
     /// Report whether the worker queue can no longer accept a complete message.
@@ -318,6 +317,48 @@ impl Admission {
         self.keys
             .iter()
             .position(|key| key.verifies_mac1(fragment.mac1_input(), fragment.mac1()))
+    }
+
+    /// Authenticate and admit a first message 1 fragment, or issue a rate-limited cookie.
+    /// Supply a fragment parsed with the source's carrier and a CSPRNG callback.
+    pub fn receive_first<'p>(
+        &mut self,
+        pool: &'p mut ReassemblyPool<IngressKey, AdmittedSlot>,
+        now_ms: MonoMs,
+        ingress: &IngressKey,
+        classifier: &dyn SourceClassifier,
+        fragment: Fragment<'_>,
+        entropy: &mut dyn FnMut(&mut [u8]),
+    ) -> FirstReceive<'p> {
+        if fragment.kind() != MessageKind::Init || fragment.frag_idx() != 0 {
+            return FirstReceive::Reassembly(Receive::Dropped);
+        }
+        let Some((fragment, local_key)) = fragment.authenticate_with(|f| self.mac1_key(f)) else {
+            return FirstReceive::Reassembly(Receive::Dropped);
+        };
+        let mut cookie = None;
+        let result = pool.receive_with_slot_availability(
+            ingress.clone(),
+            fragment,
+            now_ms,
+            |_, source, first, available| match self.inspect_verified_first(
+                now_ms,
+                source,
+                classifier,
+                (first, local_key),
+                entropy,
+                available,
+            ) {
+                Disposition::Proceed(slot) => Some(slot),
+                Disposition::Cookie(reply) => {
+                    cookie = Some(reply);
+                    None
+                }
+                Disposition::Drop => None,
+            },
+            |_, _| false,
+        );
+        cookie.map_or(FirstReceive::Reassembly(result), FirstReceive::Cookie)
     }
 
     /// Authenticate a tail, then ask T3 to locate its first-fragment context.
@@ -360,11 +401,12 @@ impl Admission {
         }
         let source = key.source;
         source.connected()
-            || (!slot.mac2_verified && !self.requires_cookie(now_ms, false))
+            || (!slot.mac2_verified && !self.requires_cookie(now_ms, false, false))
             || self.cookies.verifies(now_ms, source, fragment)
     }
 
-    /// Supply a T3 fragment parsed with the source's carrier and a CSPRNG callback.
+    /// Inspect a first fragment with a buffer already available.
+    /// Use [`Self::receive_first`] for reassembly pools.
     pub fn inspect_first(
         &mut self,
         now_ms: MonoMs,
@@ -379,7 +421,26 @@ impl Admission {
         let Some(local_key) = self.mac1_key(fragment) else {
             return Disposition::Drop;
         };
-        let required = self.requires_cookie(now_ms, true);
+        self.inspect_verified_first(
+            now_ms,
+            ingress,
+            classifier,
+            (fragment, local_key),
+            entropy,
+            true,
+        )
+    }
+
+    fn inspect_verified_first(
+        &mut self,
+        now_ms: MonoMs,
+        ingress: &IngressKey,
+        classifier: &dyn SourceClassifier,
+        (fragment, local_key): (&Fragment<'_>, usize),
+        entropy: &mut dyn FnMut(&mut [u8]),
+        slot_available: bool,
+    ) -> Disposition {
+        let required = self.requires_cookie(now_ms, true, !slot_available);
         let sender_index = fragment.sender_index();
         let key = DedupKey(sender_index, *fragment.mac1());
         if !self.recent.fresh(now_ms, key) {
@@ -420,6 +481,9 @@ impl Admission {
                 .map_or(Disposition::Drop, Disposition::Cookie);
         }
 
+        if !slot_available {
+            return Disposition::Drop;
+        }
         self.open_slot(
             now_ms,
             StageB {
@@ -487,6 +551,13 @@ impl Admission {
         }
         Action::StageB(first)
     }
+}
+
+/// The result of processing a first fragment at the responder.
+#[must_use]
+pub enum FirstReceive<'a> {
+    Cookie([u8; COOKIE_REPLY_LEN]),
+    Reassembly(Receive<'a, AdmittedSlot>),
 }
 
 /// Stage A decides whether to continue the handshake or close the transport.

@@ -155,6 +155,8 @@ pub struct Session {
 impl Session {
     /// Bind freshly split codec state and its connection confirmation, if any,
     /// to the index reserved for the handshake.
+    /// A connected responder session ages from reply release, even if the
+    /// caller installs the session later.
     pub fn new(
         reservation: IndexReservation,
         carrier: Carrier,
@@ -175,11 +177,14 @@ impl Session {
         {
             return None;
         }
+        let born = confirmation
+            .as_ref()
+            .map_or(now, PendingConfirmation::created_ms);
         Some(Self {
             role,
             carrier,
-            born: now,
-            expiry: after(now, REJECT_AFTER_TIME),
+            born,
+            expiry: after(born, REJECT_AFTER_TIME),
             last_sent: now,
             passive_since: None,
             graced: false,
