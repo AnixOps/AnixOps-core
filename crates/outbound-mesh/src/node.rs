@@ -49,6 +49,7 @@ use crate::net::IpNet;
 use crate::paths::{
     Answer, Facts, Outer, PathCounters, PathRuntime, PathStatus, Route as PathRoute,
 };
+use crate::proactive;
 use crate::route::center::{self, CentreServer, GlobalPeerMap, PeerMap, ReportPeers};
 use crate::route::messages::{
     FeatureFlags, RoutePeerInfo, SyncRouteRequest, SyncRouteResponse, Uuid,
@@ -3387,8 +3388,28 @@ impl Node {
             return;
         }
         let own = self.local.id;
-        let members: Vec<MemberFacts> = self
-            .compute_routes(Metric::Hops)
+        let routes = self.compute_routes(Metric::Hops);
+        if proactive::applies(self.settings.kind, self.settings.role) {
+            // What ranks the members for the budget of an access node
+            // (spec §20.2.1 item 8): access points first, then the nearest.
+            let ranks = routes
+                .iter()
+                .filter(|(peer, _)| **peer != own)
+                .map(|(peer, route)| {
+                    let features = self.sync.info(*peer).map(|info| info.features);
+                    let rank = proactive::Rank {
+                        relays: features.is_some_and(|f| !f.avoid_relay_data),
+                        public: features.is_some_and(|f| f.is_public_server),
+                        rtt: self
+                            .path_latency(&route.path)
+                            .map(|ms| Duration::from_millis(u64::from(ms))),
+                    };
+                    (*peer, rank)
+                })
+                .collect();
+            self.direct.set_ranks(ranks);
+        }
+        let members: Vec<MemberFacts> = routes
             .keys()
             .copied()
             .filter(|peer| *peer != own)

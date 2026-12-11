@@ -441,8 +441,12 @@ def i12_automatic_direct(lab):
 
 
 def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listeners=("tcp", "udp"),
-                  stun_server=False):
-    """Y (ours, role access, no listener, only peer Z) wants a direct link to
+                  stun_server=False, proactive=False):
+    """With `proactive` Y sends no packet to X at all: it must get the link
+    on its own (a legacy access node tries members within its budget,
+    spec §20.2.1 item 8); X's path is only checked after the link is up.
+
+    Y (ours, role access, no listener, only peer Z) wants a direct link to
     X, a listening full node on the same segment, while Z (original, the
     bootstrap) is the only relay. Access nodes try on demand (spec §20.2): Y
     pings X, which makes X a member with recent traffic. Y's status must show
@@ -482,7 +486,8 @@ def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listener
         y = lab.node(y_m, "Y", config, debug=True).start()
     else:
         y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=False, role="access", debug=True)
-    reach(lab, y_m, V1)
+    if not proactive:
+        reach(lab, y_m, V1)
 
     def x_member(status):
         # Members carry no virtual address in the status line. Z is Y's
@@ -500,8 +505,12 @@ def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listener
 
     deadline = time.monotonic() + 75
     while time.monotonic() < deadline:
-        y_m.ping(V1)  # traffic keeps X inside the on-demand window
+        if not proactive:
+            y_m.ping(V1)  # traffic keeps X inside the on-demand window
         if is_direct_x(y.last_status()):
+            if proactive:
+                # Only now is a packet sent to X, through the direct link.
+                reach(lab, y_m, V1)
             return
         if exited(y):
             raise LabError(f"Y exited {y.process.returncode}")
@@ -524,6 +533,17 @@ def i15_access_direct_ours(lab):
     """As I14 with X ours (full, legacy, listening): tells whether the
     problem is specific to the original peer."""
     access_direct(lab, x_ours=True)
+
+
+def i20_access_proactive_original(lab):
+    """As I14 but Y sends nothing to X: the legacy access node connects to
+    the listening member on its own (spec §20.2.1 item 8)."""
+    access_direct(lab, x_ours=False, proactive=True)
+
+
+def i21_access_proactive_ours(lab):
+    """As I20 with X ours."""
+    access_direct(lab, x_ours=True, proactive=True)
 
 
 def i16_nat_access_both(lab):
@@ -768,6 +788,8 @@ ENABLED = {
     "I17": (i17_nat_access_udp, "同 I16，原版完整节点只监听 UDP", ["R1", "R7", "R10"]),
     "I18": (i18_nat_access_no_listener, "同 I16，原版完整节点无监听（只拨 Z）：需要 NAT 测量与打洞", ["R1", "R7", "R10"]),
     "I19": (i19_nat_access_tcp_relay, "同 I16，Z 只监听 TCP：唯一的对端链路为 TCP 时 NAT 测量是否可行", ["R1", "R7", "R10"]),
+    "I20": (i20_access_proactive_original, "我方 access 节点不向原版完整节点发任何包，也自动直连它（旧网接入端主动直连，预算内）", ["R1", "R7", "R10"]),
+    "I21": (i21_access_proactive_ours, "同 I20，对方是我方监听的完整节点", ["R1", "R7", "R10"]),
     "I12": (i12_automatic_direct, "原版节点与我方节点只配同一个引导对端，仍自动直连", ["R1", "R7"]),
 }
 

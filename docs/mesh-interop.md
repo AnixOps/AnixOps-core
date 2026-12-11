@@ -49,6 +49,8 @@
 | I17 | 同 I16，原版完整节点只监听 UDP | R1、R7、R10 | 启用 | 同 I16，X 只开 UDP 监听 |
 | I18 | 同 I16，原版完整节点无监听 | R1、R7、R10 | 启用 | 同 I16，X 无监听（只拨 Z）；需要我方节点做 NAT 测量并打洞；失败时报告 `direct.state` / 原因（如 nat_unknown） |
 | I19 | 同 I16，Z 只监听 TCP | R1、R7、R10 | 启用 | 同 I16，Z 只开 TCP 监听；检查唯一对端链路为 TCP 时 NAT 测量是否可行 |
+| I20 | 我方 access 节点不向原版完整节点发任何包，也自动直连它（旧网接入端主动直连，预算内） | R1、R7、R10 | 启用 | 同 I14，但 Y 全程不向 X 发包（不 ping）：75 秒内 Y 状态里 X 为 `direct`、`hops = 0`、`direct.state = connected`、`direct.method` 为 `listener` 或 `punch`；直连建立后才 ping X。规范 §20.2.1 第 8 条 |
+| I21 | 同 I20，对方是我方监听的完整节点 | R1、R7、R10 | 启用 | 同 I20，X 换成我方节点（`role = full`、旧网、监听） |
 
 I08、I09 对应的失败码目前只写在 [状态文档](architecture/mesh-status.md)「失败与冲突原因」中，实现还没有给出：作服务端或拨号方在握手前被拒时，节点没有记录原因（见 `crates/outbound-mesh/src/node.rs` 的 `close`、`driver.rs` 处理 `Action::Close` 处只在已知对端节点时才写标准错误）。这两个场景按文档约定的行为断言，所以在实现补上之前会失败；失败即说明我方节点把一次被拒的握手悄悄留在「加入中」，应当作为产品问题处理，而不是放宽场景。
 
