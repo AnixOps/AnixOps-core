@@ -859,6 +859,14 @@ impl Instance {
         }
         core.running = false;
         core.failure = Some(failure);
+        // 保留诊断信息，在下一次启动前清除本次会话认证的成员公钥。
+        self.snapshot.send_if_modified(|snapshot| {
+            let mut changed = false;
+            for member in &mut snapshot.members {
+                changed |= member.authenticated_static_key.take().is_some();
+            }
+            changed
+        });
         core.shutdown = None;
         core.to_driver = None;
         core.stack.abort_all();
@@ -1218,6 +1226,30 @@ mod tests {
         }))
         .unwrap();
         config.validate().unwrap()
+    }
+
+    #[tokio::test]
+    async fn stopped_driver_does_not_carry_member_keys_into_the_next_run() {
+        let instance = Instance::new(settings()).unwrap();
+        let member = driver::Member {
+            authenticated_static_key: Some(driver::MemberStaticKey([7; 32])),
+            ..Default::default()
+        };
+        instance.pretend(Snapshot {
+            members: vec![member.clone(), member],
+            ..Default::default()
+        });
+        let snapshots = instance.snapshot();
+        let run = instance.lock().run;
+        instance.stopped(run, Failure::Stopped);
+        assert!(snapshots.has_changed().unwrap());
+        instance.ensure_running().unwrap();
+        let current = snapshots.borrow();
+        assert_eq!(current.members.len(), 2);
+        assert!(current
+            .members
+            .iter()
+            .all(|member| member.authenticated_static_key.is_none()));
     }
 
     /// The values in force start as the settings' and change while the

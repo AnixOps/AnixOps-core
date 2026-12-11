@@ -278,6 +278,16 @@ async fn call_with_token(
     token: &str,
 ) -> (u16, String, Value) {
     let body = body.map(|body| body.to_string()).unwrap_or_default();
+    call_raw(api, method, path, &body, token).await
+}
+
+async fn call_raw(
+    api: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    token: &str,
+) -> (u16, String, Value) {
     let mut stream = TcpStream::connect(api).await.unwrap();
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: node\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -982,6 +992,16 @@ async fn check_bidirectional_replacement(mut routed: Value) {
         .unwrap()
         .remove("bidirectional_waypoint");
     routed["routing"]["paths"] = json!([]);
+    // 若只检查转换后的对象，后一个 node 会覆盖前一个并清空授权。
+    let clear = json!({"networks": [routed]});
+    let ambiguous = clear.to_string().replacen(
+        r#""node":"#,
+        r#""node":{"bidirectional_waypoint":{"enabled":true}},"node":"#,
+        1,
+    );
+    let (status, raw, _) = call_raw(api, "PUT", "/v1/mesh", &ambiguous, TOKEN).await;
+    assert_eq!(status, 400);
+    assert!(!raw.contains(SECRET));
     for grant in [
         json!({"member_key": "invalid", "to_peer": target}),
         json!({"member_key": key, "to_peer": "192.0.2.22"}),
@@ -997,7 +1017,6 @@ async fn check_bidirectional_replacement(mut routed: Value) {
     let (_, raw, after) = call(api, "GET", "/v1/mesh", None).await;
     assert_eq!(before, after);
     assert!(!raw.contains(&key) && !raw.contains("grants"));
-    let clear = json!({"networks": [routed]});
     let (status, _, _) = call(api, "PUT", "/v1/mesh", Some(clear)).await;
     assert_eq!(status, 200);
     assert_eq!(

@@ -55,10 +55,7 @@ pub struct Tunnel<'a> {
     pub host_sources: &'a [HostSource],
 }
 
-/// `tunnel.dns.servers`: the DNS addresses inside the tunnel that the
-/// embedded engine answers itself (the client's tunnel DNS, IPv4 first):
-/// never a member's address or a public resolver, so that a query for an
-/// intranet name never leaves the tunnel.
+/// 隧道内部的解析服务地址，IPv4 在前。内网查询不得发往外部。
 pub const TUNNEL_DNS_SERVERS: [&str; 2] = ["198.18.0.2", "fd00::53"];
 
 /// `tunnel.dns`: `null` while no network answers names.
@@ -69,21 +66,15 @@ fn tunnel_dns(domains: &[String]) -> Value {
     json!({"servers": TUNNEL_DNS_SERVERS, "matchDomains": domains})
 }
 
-/// The name list `view` answers from: its driver runs and its names are
-/// on.
+/// 仅运行中的网络提供已启用的名称列表。
 fn running_names<'a>(view: &NetworkView<'a>) -> Option<&'a Names> {
     let joined = view.joined.as_ref().filter(|joined| joined.running)?;
     let snapshot: &'a Snapshot = joined.snapshot;
     snapshot.names.as_deref().filter(|names| names.enabled())
 }
 
-/// `names[]` and `refusedNames[]` of `view` (requirement R28): empty while
-/// its names are off. A network that does not run lists only the entries
-/// its config skipped. A name is a duplicate too when a query that reaches
-/// it is also answered with addresses by another running network whose
-/// names are on, whatever its suffix: the tunnel merges the addresses of
-/// all of them (`mesh-status.md`). `duplicateNetworks` lists those
-/// networks, sorted by id.
+/// 停止的网络只列出配置中跳过的名称。隧道合并不同网络的名称，
+/// 因此按网络标识列出同名应答，不区分各网络的域名后缀（R28）。
 fn names(view: &NetworkView<'_>, networks: &[NetworkView<'_>]) -> (Value, Value) {
     if !view.settings.dns.enabled {
         return (json!([]), json!([]));
@@ -175,7 +166,7 @@ fn snapshot_at(
         "network": network(view),
         "self": own(view, now),
         "members": known(current)
-            .map(|member| member_value(member, current, view.settings, &bridging, now))
+            .map(|member| member_value(member, current, view, &bridging, now))
             .collect::<Vec<_>>(),
         "subnets": subnets(current, view.settings, tunnel.host_sources),
         "regions": regions(current, view.settings),
@@ -427,7 +418,7 @@ fn paths(current: &Snapshot) -> Vec<Value> {
 fn member_value(
     member: &Member,
     current: &Snapshot,
-    settings: &MeshSettings,
+    view: &NetworkView<'_>,
     bridging: &BTreeSet<u32>,
     now: SystemTime,
 ) -> Value {
@@ -456,11 +447,11 @@ fn member_value(
         "subnets": member.subnets.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridgesExternal": bridging.contains(&member.peer_id),
     });
-    if let Some(key) = member.authenticated_static_key {
+    let live = matches!(&view.joined, Some(j) if j.running && j.failure.is_none());
+    if let Some(key) = member.authenticated_static_key.filter(|_| live) {
         value["authenticatedStaticKey"] = json!(encode_key(&key.0));
     }
-    // This node's own attempts to connect to the member directly
-    // (spec §20.2); absent for a member it has no record of yet.
+    // 无直连尝试记录时省略该字段（§20.2）。
     if let Some(direct) = &member.direct {
         value["direct"] = json!({
             "state": direct.state,
@@ -472,12 +463,12 @@ fn member_value(
             value["direct"]["method"] = json!(method);
         }
     }
-    // `role` is only given for a border node, which only the configured
-    // `region_info` can tell (no flag on the wire).
-    if is_border(settings, member) {
+    // 仅根据区域配置标出边界节点。
+    if is_border(view.settings, member) {
         value["role"] = json!("border");
     }
-    if let Some(allocated) = settings
+    if let Some(allocated) = view
+        .settings
         .address_allocations
         .as_ref()
         .and_then(|evidence| evidence.allocated(address?, now))
@@ -1198,7 +1189,7 @@ mod tests {
             ],
             ..Snapshot::default()
         };
-        let view = NetworkView {
+        let mut view = NetworkView {
             device_managed: false,
             settings: &settings,
             joined: Some(Joined {
@@ -1232,14 +1223,21 @@ mod tests {
         assert_eq!(value["members"][1]["pathState"], "fallback");
         let encoded = json!(encode_key(&key));
         assert_eq!(value["members"][1]["authenticatedStaticKey"], encoded);
-        // The attempts to connect directly are shown when this node has a
-        // record; a member without one has no `direct`.
+        // 仅有直连尝试记录的成员包含 `direct`。
         assert_eq!(
             value["members"][1]["direct"],
             json!({"state": "backoff", "reason": "all_candidates_failed", "failures": 2})
         );
         assert!(value["members"][0].get("direct").is_none());
         assert_eq!(value["members"][1]["unreachable"], id(3));
+        for (running, failure) in [(false, None), (true, Some(Failure::Stopped))] {
+            let joined = view.joined.as_mut().unwrap();
+            joined.running = running;
+            joined.failure = failure;
+            let stale = snapshot(&view, std::slice::from_ref(&view), &tunnel);
+            assert_eq!(stale["members"][1]["id"], id(9));
+            assert!(stale["members"][1].get("authenticatedStaticKey").is_none());
+        }
     }
 
     #[test]

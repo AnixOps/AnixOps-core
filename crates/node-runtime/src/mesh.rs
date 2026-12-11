@@ -371,14 +371,16 @@ fn parse_with_bidirectional(body: &[u8], bidirectional: bool) -> Result<MeshRequ
             "at most {MAX_MANAGED_NETWORKS} mesh networks are allowed"
         ));
     }
-    let has_bidirectional = body.networks.iter().any(has_bidirectional_config);
-    if has_bidirectional {
-        if !bidirectional {
-            return Err(BIDIRECTIONAL_UNSUPPORTED.into());
+    // 同名父字段可能覆盖整段授权，不能根据转换后的字段决定是否检查。
+    forwarding::require_unique_keys(raw).map_err(|_| {
+        if body.legacy_forwarding.is_some() {
+            "legacy_forwarding: network settings must have unique keys"
+        } else {
+            "组网请求中的字段名不得重复"
         }
-        // 对象转换会覆盖同名字段，须用原始请求检查授权及路径的唯一性。
-        forwarding::require_unique_network_keys(raw)
-            .map_err(|_| "双向配置中的网络字段名不得重复")?;
+    })?;
+    if !bidirectional && body.networks.iter().any(has_bidirectional_config) {
+        return Err(BIDIRECTIONAL_UNSUPPORTED.into());
     }
     let mut tags = BTreeSet::new();
     let mut names = BTreeSet::new();
@@ -450,9 +452,6 @@ fn parse_with_bidirectional(body: &[u8], bidirectional: bool) -> Result<MeshRequ
         Some(section) => forwarding_wire::decode(section.get(), &networks, &declared)
             .map_err(|reason| format!("legacy_forwarding: {reason}"))?,
     };
-    if !legacy_forwarding.is_empty() && !has_bidirectional {
-        forwarding::require_unique_network_keys(raw)?;
-    }
     Ok(MeshRequest {
         networks,
         backbone,
@@ -555,7 +554,7 @@ mod tests {
         let error = parse_with_bidirectional(duplicate.as_bytes(), true)
             .err()
             .unwrap();
-        assert_eq!(error, "双向配置中的网络字段名不得重复");
+        assert_eq!(error, "组网请求中的字段名不得重复");
     }
 
     fn put_region(networks: Vec<Value>, region: Value) -> Result<MeshRequest, String> {
