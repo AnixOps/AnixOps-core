@@ -177,6 +177,60 @@
   - **没有内核时**：可按上面的识别规则删除路由表，并清除相应的连接跟踪条目，同规范 §15.12 第 9 条「没有内核时」。
 - Windows 主机改动（`platform-windows::mesh_host`；防火墙规则（`add_mesh_firewall_rules`）在网络运行期间一直持有，所有在监听的完整节点都加，接口转发与 WinNAT 只在用户打开「通告子网」或「中继」时调用；#335 审计及其复核后修订）：一台主机只有一个进程做这些改动。首次调用时创建全局命名对象 `Global\AnixOpsMeshHost`（只授予 SYSTEM 与 Administrators），持有到进程退出；第二个进程不论用什么参数启动都被拒绝。普通用户既不能在全局命名空间建这个名字，也打不开它，所以无法抢占。状态目录固定为 `%ProgramData%\AnixOps\mesh-host`（`mesh_host_state_dir()`，不由调用方传入），按 `managed_files` 建立或修复受保护的访问控制（属主 Administrators，只授予 SYSTEM 与 Administrators，不允许重解析点）；状态文件经随机名、独占创建的临时文件写入，读取时只接受属主为 SYSTEM 或 Administrators 的文件。`enable_mesh_forwarding(mesh_adapter, lan_interfaces, ipv6)` 只对组网网卡和所选局域网接口（按接口别名）开接口级转发（`ForwardingEnabled`），默认只开 IPv4，`ipv6` 为真时才开 IPv6；不动全局 `IPEnableRouter`。Windows 会在所有已开转发的接口之间互转，所以本机其他已开转发的接口（虚拟交换机、连接共享）也能到达所选局域网：`ForwardingGuard::other_forwarding_interfaces()` 列出这些接口，调用方在列表非空时告警。原值（接口 LUID 与 GUID）先写入 `mesh-forwarding.json` 再改，多个 Guard 持有同一接口时最后一个释放才恢复；恢复失败（接口不存在除外）的记录留给下次恢复，期间再次持有该接口时沿用记录中的原值，不读取仍处于开启状态的当前值。`add_mesh_firewall_rules(network, program_path, listen_ports, mesh_adapter)` 在规则组 `AnixOps Mesh`（持久存储）中先加 `AnixOpsMesh-<网络名>-adapter-block`，阻止经组网网卡到本程序的入站，使本程序的其他服务（代理入站、控制端口）对组网成员不可达（R5）；再加 `-listen-udp`、`-listen-tcp`，放行本程序监听端口（底层连接，来源不限）。组网自身从网卡读包，不需要在网卡上监听。网卡别名拒绝通配符字符，脚本中再按字面量转义，并要求只匹配一块网卡。每个网络同时只能有一个防火墙 Guard。释放 Guard 时在单独线程中删除规则，不阻塞异步运行时；删除完成前同一网络不能再次添加。失败信息（含脚本错误输出的前 512 字节）留给 `last_firewall_error()`；`FirewallGuard::remove()` 同步删除并返回错误。`add_mesh_nat(network, address, prefix, external)` 新建 WinNAT 对象 `AnixOpsMesh-<网络名>`（`nat_name`），内部前缀为 `address` 所在的 IPv4 网段（/1 到 /30），外部前缀为 `external`（通告的 IPv4 网段，/1 到 /30），同名残留对象先删除；每个网络同时只能有一个 `NatGuard`，释放方式与防火墙 Guard 相同（单独线程删除，失败记入 `last_firewall_error()`，`NatGuard::remove()` 同步删除）。R5 的出口限制由引擎收包检查保证：只把目的为本机虚拟地址或本机通告网段的包交给网卡（`outbound-mesh` `routes.rs` 的 `is_ours`，#337）；系统层面的转发过滤（WFP 转发层）尚未实现。进程异常退出后，下次启动先调 `recover_mesh_host()`，卸载程序也应调用一次：按状态文件恢复 GUID 仍对应原接口的转发值。状态文件无法解析或属主不可信时改名为 `.corrupt` 留证后继续，并删除该规则组中名称以 `AnixOpsMesh-` 开头的规则，以及名称以 `AnixOpsMesh-` 开头的 WinNAT 对象。脚本内容固定，所有取值都经环境变量传入。
 
+## 桌面本地代理与组网共存（内核 0.6 / 客户端 1.4.0，T4a 设计待审）
+
+适用平台为 Windows 和 Linux。当前桌面本地代理由 `LocalProxy` 持有混合监听器和代理分流器，其控制入口固定以 `mesh = false` 应答。仅组网时，客户端另有 `MeshOnly`，负责把嵌入式引擎接到仅承载组网的网卡。T4b 拟让**当前本地代理实例**按需持有组网绑定和这条网卡收发路径。两种入站共用一份已提交的网络配置、一个组网引擎和一个控制入口；客户端复用仅组网的网卡管理逻辑，不在代理旁再启动一份运行时。现状见[本地代理](../../crates/engine-embedded/src/local_proxy.rs)、[隧道运行时与能力应答](../../crates/engine-embedded/src/lib.rs)、[组网绑定](../../crates/engine-embedded/src/mesh.rs)，以及客户端仓库 `crates/client-core/src/backend/engine.rs` 中的 `MeshOnly` 和 `Engine::carries_mesh`。
+
+### 配置与能力上报
+
+沿用版本 1 配置信封。代理的监听地址、端口及认证仍由本地代理启动入口提供。允许组网时设顶层 `allow_mesh: true`，保留已有代理出站及规则，在 `routing.outbounds` 中按网络加入具名的 `type: "mesh"` 出站。组网开关与代理模式由客户端分别保存，无需新增入站类型或由用户填写网卡名、路由和 DNS。缺省的 `allow_mesh` 为 `false`，携带组网出站仍按原合同返回 `config_rejected`。只有当前用户连接的实例、已获授权且有待加入网络时才申请网卡；仅授权、编辑草稿或临时测速均不占用网卡。见[配置信封与校验](../../crates/engine-embedded/src/config.rs)及[隧道生命周期](mesh-status.md#隧道生命周期需求-r23)。
+
+普通 `{"cmd":"capabilities"}` 沿用现有三个字段。组合模式初始化时先由宿主从当前实例读取内部候选路由和分域 DNS 快照，再准备网卡、防火墙及快照所需的主机设置。全部就绪后发布 `ready`，此时才开放对外组网命令并报告 `mesh: true`。`mesh_features` 列出支持的配置节，`mesh_commands` 列出实际支持的命令。就绪前、暂停或启动失败时，`mesh` 为 `false`，两表为空，对外组网命令返回 `unsupported`。已加入网络的运行状态仍读 `mesh_status`。
+
+T4b 拟允许客户端在同一查询中附加 `"include_mesh_adapter":true`，应答在 `capabilities` 内增设 `mesh_local_proxy` 和 `mesh_adapter`。前者表示构建与当前宿主支持组合模式，供首次加入或重试前探测。后者的 `state` 为 `idle`（未请求）、`starting`、`ready` 或 `failed`。支持组合模式但建卡权限不足时返回以下应答。
+
+```json
+{
+  "capabilities": {
+    "mesh": false,
+    "mesh_features": [],
+    "mesh_commands": [],
+    "mesh_local_proxy": true,
+    "mesh_adapter": {"state": "failed", "error_code": "permission_denied"}
+  }
+}
+```
+
+旧内核缺少扩展字段按不支持组合模式处理。客户端从已保存的加入意图启动适配器，收到 `ready` 后再经当前实例下发组网命令。共享 Rust 层 `client-core` 负责校验、重试和状态归并，`client-view` 将固定原因码显示为“组网已暂停，代理仍在运行”等状态。
+
+### 三种模式的切换
+
+| 模式 | 代理入口 | 组网报文入口 |
+|---|---|---|
+| TUN 模式 | 现有代理隧道 | 在同一隧道中按组网前缀分流 |
+| 仅组网 | 关闭 | 仅组网网卡 |
+| 本地代理与组网 | 原 HTTP / SOCKS5 监听器 | 同一实例的仅组网网卡 |
+
+从仅组网进入组合模式前，客户端确认代理监听成功；绑定端口失败时继续仅组网。两者互切时，增删代理监听器，保留网卡及组网会话。组合模式中退出最后一个网络时只撤组网资源；再次加入时在原监听器旁恢复网卡。与全量 TUN 双向切换时，先封住旧包入口、停止旧的主机设置更新，再交接网卡用途和对应路由。每次交接绑定网卡标识与运行时代次，拒收旧代次的路由、DNS 和收包回调；旧入口可能仍捕获的组网目的只允许交给当前网络或丢弃。新入口就绪后才发布其能力，同一前缀始终只有一个安装者。
+
+同进程切换保留组网引擎的持有权，沿用相同网络标识和配置；必须先释放旧绑定的平台，使用现有的 5 秒接手期。模式切换不发送 `mesh_engine_stop`，不提交用于过渡的空网络清单。网卡更换期间报文可能丢失。配置实质变化、进程重启或超过接手期时按保存的意图重新加入，客户端显示正在加入；用户明确关闭全部组网时立即释放。见[组网绑定的提交与释放](../../crates/engine-embedded/src/mesh.rs)及[引擎持有期](../../crates/outbound-mesh/src/outbound/engine.rs)。
+
+### 主机设置、隔离与回退
+
+- **路由和 DNS**。以同一实例的 `mesh_status.tunnel` 为输入，随 `routesVersion` 更新精确的 `routes`，以及 `dns.matchDomains` 对应的分域解析和抵达组网 DNS 地址所需的主机路由。匹配域为空时撤下分域设置。排除本机重叠路由，保留系统默认路由、普通 DNS 和系统代理设置。网卡接收路径对已撤销或范围外的目标丢包；普通代理连接继续使用原监听器、分流规则和出站。适配器启停不得替换代理连接的套接字绑定策略。
+- **Windows**。系统服务沿用仅组网配置：以 `routes: Some([])` 建卡，由 `set_routes` 增删前缀，关闭全局 DNS 宣告及外部 DNS 封锁。复用按域解析规则和按网络持有的防火墙规则，仅放行组网传输监听端口，阻止经组网接口访问本程序的代理与控制监听器。全量 TUN 与仅组网网卡使用同一标识，须串行释放和重开。见[网卡配置](../../crates/platform-windows/src/tun.rs)、[主机防火墙](../../crates/platform-windows/src/mesh_host.rs)以及客户端 `crates/client-core/src/backend/` 下的 `tun_windows.rs`、`mesh_dns.rs` 和 `mesh_firewall.rs`。
+- **Linux**。桌面守护进程以 `CAP_NET_ADMIN` 创建持有到描述符关闭的专用 TUN，与代理 TUN 的描述符分开管理。沿用链路级分域 DNS 和接口入站过滤：允许本机发起连接的返回流量，丢弃从该接口新发起的入站及转发流量。清理按网卡和规则所有者执行。见客户端 `crates/client-core/src/client.rs` 和 `crates/client-core/src/backend/` 下的 `tun.rs`、`mesh_device.rs`、`mesh_only.rs`。
+- **macOS**。客户端由系统网络扩展持有引擎并提交隧道网络设置，本地代理监听也在扩展内。Windows 服务与 Linux 守护进程的建卡路径不适用；扩展生命周期和分域设置需另行设计、验收，本次不报告组合能力。见[嵌入式运行时边界](ios-embedded-runtime-ffi-boundary-design.md)及客户端 `apps/ios/Sources/NetworkCorePacketTunnel/PacketTunnelProvider.swift`。
+
+本地代理启动成功后独立提供服务。客户端以网卡关闭收发、路由表为空的状态开始配置；先装入站防火墙，确认本代次的路由和 DNS 已应用，再开放组网收发。建卡、装入防火墙、应用路由或分域 DNS 失败时，先关闭组网包入口，仅撤销本次持有的主机设置，最后释放防火墙。回滚未完成则保持入口关闭，记录待清理资源，重试前或下次启动时恢复。保留加入意图和原代理监听器、现有连接与出站；不得把组网包改投代理或直连。通过扩展能力应答报告 `failed` 及固定的 `permission_denied`、`adapter_unavailable`、`firewall_failed`、`route_failed` 或 `dns_failed`，不传系统命令输出。客户端在权限恢复或用户重试后重新协调，成功时清除故障。配置校验或代理自身监听失败仍由启动入口返回错误。
+
+### T4b 验收（仅在 CI 运行）
+
+1. 扩展[授权合同](../../crates/engine-embedded/tests/allow_mesh.rs)和[本地代理合同](../../crates/engine-embedded/tests/local_proxy.rs)。覆盖未编入组网、缺省授权、旧请求和旧应答、已授权但未加入、首次加入、就绪及故障。核对能力列表与实际命令返回值，确保临时代理无法接管组网。
+2. 对三种模式逐一做双向切换，核对未变网络的会话标识和接手次数；覆盖超过接手期后重新加入、配置变更、最后一个网络退出、旧代次回调晚到和重复清理。
+3. 在同一代理监听器上保持一条连接，另建 HTTP 和 SOCKS5 请求，分别在组网加入、退出、重试期间核对端口、规则命中、出站与传输结果。网卡侧验证双栈精确路由、重叠与撤销、匹配域及反向区、非组网查询继续走原解析器、入站过滤阻止访问代理与控制端口。
+4. Windows 和 Linux 分别验证主机设置的申请顺序、更新和释放；逐步注入权限、建卡、防火墙、路由和 DNS 故障，检查仅组网暂停、原因码可读、重启清理和恢复后无重复规则。用受控适配器验证部分成功与迟到回调，在具备相应权限的 CI 作业核对真实网卡、系统路由和分域 DNS 的最终状态。
+
 ## 节点程序 `anixops-mesh` 的退出约定
 
 `apps/mesh-node` 的 `run` 子命令（M2）启动节点；部署层（安装器、Agent）按下面的约定判断是否回滚，约定保持稳定：
