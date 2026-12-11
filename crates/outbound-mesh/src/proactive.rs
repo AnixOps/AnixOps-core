@@ -171,7 +171,9 @@ mod tests {
     }
 
     fn budgeted() -> Connector {
-        Connector::new(false).with_budget(true)
+        let mut connector = Connector::new(false);
+        connector.set_ranks(Default::default());
+        connector
     }
 
     #[test]
@@ -257,7 +259,6 @@ mod tests {
     fn without_the_budget_idle_members_are_left_alone() {
         let now = Instant::now();
         let mut connector = Connector::new(false);
-        connector.set_ranks(Default::default());
         let members: Vec<MemberFacts> = (1..=20).map(|peer| facts(peer, false)).collect();
         assert!(connector.round(now, &members).ask.is_empty());
     }

@@ -856,15 +856,11 @@ impl Connector {
         }
     }
 
-    /// Tries idle members on its own, within the budget (an access node of
-    /// a legacy network).
-    pub fn with_budget(mut self, budgeted: bool) -> Self {
-        self.budgeted = budgeted;
-        self
-    }
-
-    /// What ranks the members for the budget; see [`proactive::Rank`].
+    /// What ranks the members for the budget; see [`proactive::Rank`]. The
+    /// node of a legacy network's access node calls it every round, which
+    /// is what makes the connector try idle members within the budget.
     pub fn set_ranks(&mut self, ranks: BTreeMap<u32, proactive::Rank>) {
+        self.budgeted = true;
         self.ranks = ranks;
     }
 
