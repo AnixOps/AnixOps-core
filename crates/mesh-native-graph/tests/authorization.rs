@@ -46,6 +46,7 @@ impl Denials {
 }
 
 struct Graph {
+    cache: SigningKeyCache,
     network: [u8; 16],
     rooted: bool,
     keys: BTreeMap<u8, CertificateAuthority>,
@@ -72,6 +73,7 @@ impl Graph {
             })
             .collect();
         Self {
+            cache: SigningKeyCache::default(),
             network: f.network_id,
             rooted: true,
             keys,
@@ -111,7 +113,8 @@ impl Graph {
 
     fn decision(&self, c: &Certificate) -> Result<PeerPermissions, RejectReason> {
         let mut reason = None;
-        let decision = authorize_peer(self, NOW, request(c), |r| reason = Some(r)).unwrap();
+        let decision =
+            authorize_peer(&self.cache, self, NOW, request(c), |r| reason = Some(r)).unwrap();
         match decision {
             AuthorizationDecision::Accept(p) => {
                 assert!(reason.is_none());
@@ -159,7 +162,7 @@ fn rejection(graph: &Graph, now: u64, request: PeerAuthorization<'_>, expected: 
     let result = handshake(
         request,
         |r| {
-            authorize_peer(graph, now, r, |reason| {
+            authorize_peer(&graph.cache, graph, now, r, |reason| {
                 *local.lock().unwrap() = Some(reason)
             })
         },
@@ -180,7 +183,12 @@ fn both_roles_bind_a_signed_certificate_to_the_network_noise_and_selected_node()
     ] {
         let mut r = request(&c);
         r.identity = identity;
-        let permissions = handshake(r, |r| authorize_peer(&g, NOW, r, |_| panic!()), Ok).unwrap();
+        let permissions = handshake(
+            r,
+            |r| authorize_peer(&g.cache, &g, NOW, r, |_| panic!()),
+            Ok,
+        )
+        .unwrap();
         assert_eq!(permissions.groups, c.fields().groups);
         assert_eq!(permissions.allowed_src, c.fields().allowed_src);
     }
@@ -321,6 +329,44 @@ fn rotation_requires_the_bound_old_keys_and_the_configured_page_authority() {
 }
 
 #[test]
+fn single_key_rotations_accept_the_previous_and_current_certificates() {
+    let old = cert("typical");
+    for (name, static_rotated) in [("static_key_rotated", true), ("signing_key_rotated", false)] {
+        let current = cert(name);
+        assert_eq!(
+            current.fields().static_pub != old.fields().static_pub,
+            static_rotated
+        );
+        assert_eq!(
+            current.fields().sign_pub == old.fields().sign_pub,
+            static_rotated
+        );
+        let mut graph = Graph::new(&current);
+        graph.transition(&old, rotation(&old, PageAuthority::RootSigned));
+        assert!(graph.decision(&old).is_ok(), "{name}: previous");
+        assert!(graph.decision(&current).is_ok(), "{name}: current");
+    }
+}
+
+#[test]
+fn rotation_binds_old_keys_to_the_transition_and_requires_a_different_core_hash() {
+    let old = cert("typical");
+    let current = cert("static_key_rotated");
+    let mut graph = Graph::new(&current);
+    graph.transition(&old, rotation(&old, PageAuthority::RootSigned));
+
+    // Give the member record the old key copies to isolate the rotation rule
+    // from the adopted key checks used by the current and renewal paths.
+    graph.member.static_pub = old.fields().static_pub;
+    graph.member.sign_pub = old.fields().sign_pub;
+    assert!(graph.decision(&old).is_ok());
+
+    graph.member.static_pub = current.fields().static_pub;
+    graph.member.hashes.core_hash = old.hashes().core_hash;
+    rejection(&graph, NOW, request(&old), RejectReason::CertificateBinding);
+}
+
+#[test]
 fn renewal_cannot_resurrect_permissions_or_adopt_a_newer_certificate() {
     let old = cert("typical");
     let renewed = cert("typical_renewed");
@@ -444,4 +490,40 @@ fn a_transition_is_scoped_to_its_node_and_the_old_certificates_expiry() {
     );
     graph.transitions[0].node_id += 1;
     rejection(&graph, NOW, request(&old), RejectReason::CertificateBinding);
+}
+
+#[test]
+fn rehandshake_with_an_admitted_key_rechecks_the_certificate_and_graph() {
+    let c = cert("typical");
+    let mut graph = Graph::new(&c);
+    graph.member.enabled = false;
+    rejection(&graph, NOW, request(&c), RejectReason::Suspended);
+    assert!(graph.cache.lookup(&c.fields().sign_pub).is_none());
+    graph.member.enabled = true;
+    assert!(graph.decision(&c).is_ok());
+    assert!(graph.cache.lookup(&c.fields().sign_pub).is_some());
+    assert!(graph.decision(&c).is_ok());
+
+    let mut forged = c.as_bytes().to_vec();
+    *forged.last_mut().unwrap() ^= 1;
+    let mut r = request(&c);
+    r.certificate = &forged;
+    rejection(&graph, NOW, r, RejectReason::CertificateSignature);
+    rejection(
+        &graph,
+        c.fields().not_after + 301,
+        request(&c),
+        RejectReason::Validity,
+    );
+
+    graph.member.hashes.auth_hash[0] ^= 1;
+    rejection(&graph, NOW, request(&c), RejectReason::CertificateBinding);
+    graph.member.hashes.auth_hash[0] ^= 1;
+
+    graph.pending.keys.push(c.static_key_hash());
+    rejection(&graph, NOW, request(&c), RejectReason::Revoked);
+    graph.pending.keys.clear();
+
+    graph.keys.remove(&c.fields().ca_key_id);
+    rejection(&graph, NOW, request(&c), RejectReason::CertificateSignature);
 }

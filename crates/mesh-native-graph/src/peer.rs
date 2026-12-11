@@ -1,7 +1,7 @@
 //! §3.8 decision shared by both handshake roles.
 use crate::{
-    certificate_valid_at, Capabilities, Certificate, Member, PageAuthority, Prefix, Role,
-    Transition, TransitionKind, VerifiedGraph,
+    certificate_valid_at, Capabilities, Certificate, Ed25519PublicKey, Member, PageAuthority,
+    Prefix, Role, SigningKeyCache, Transition, TransitionKind, VerifiedGraph,
 };
 use mesh_native_core::authorization::{AuthorizationDecision, PeerAuthorization, PeerIdentity};
 use std::convert::Infallible;
@@ -40,15 +40,16 @@ pub struct PeerPermissions {
     pub vaddr6: [u8; 16],
 }
 
-/// Callback for mesh_native_core::authorization::authorize_peer. Supply §2.5
-/// effective time and a local diagnostic sink. No graph I/O on the drop path.
+/// Callback for mesh_native_core::authorization::authorize_peer. Reuse the
+/// signing-key cache across calls and supply §2.5 effective time and a local diagnostic sink.
 pub fn authorize_peer(
+    cache: &SigningKeyCache,
     graph: &impl VerifiedGraph,
     now: u64,
     request: PeerAuthorization<'_>,
     record_rejection: impl FnOnce(RejectReason),
 ) -> Result<AuthorizationDecision<PeerPermissions>, Infallible> {
-    Ok(match check(graph, now, request) {
+    Ok(match check(cache, graph, now, request) {
         Ok(parameters) => AuthorizationDecision::Accept(parameters),
         Err(reason) => {
             record_rejection(reason);
@@ -58,12 +59,15 @@ pub fn authorize_peer(
 }
 
 fn check(
+    cache: &SigningKeyCache,
     graph: &impl VerifiedGraph,
     now: u64,
     request: PeerAuthorization<'_>,
 ) -> Result<PeerPermissions, RejectReason> {
-    let certificate =
-        Certificate::decode(request.certificate).map_err(|_| RejectReason::CertificateEncoding)?;
+    let certificate = Certificate::decode_with_signing_key(request.certificate, |bytes| {
+        cache.admit(bytes, Ed25519PublicKey::from_bytes)
+    })
+    .map_err(|_| RejectReason::CertificateEncoding)?;
     certificate
         .verify_signature(|id| {
             graph
@@ -92,6 +96,7 @@ fn check(
     if node_id.get() != f.node_id {
         return Err(RejectReason::PeerIdentity);
     }
+    cache.remember(*certificate.signing_key());
     Ok(PeerPermissions {
         node_id: member.node_id,
         generation: f.generation,
@@ -194,7 +199,6 @@ fn transition_matches(
         } => {
             let f = certificate.fields();
             !same_core
-                && !same_keys
                 && (!requires_root || matches!(authority, PageAuthority::RootSigned))
                 && bool::from(f.static_pub.ct_eq(prev_static_pub) & f.sign_pub.ct_eq(prev_sign_pub))
         }

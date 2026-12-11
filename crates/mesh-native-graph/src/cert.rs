@@ -154,6 +154,13 @@ pub struct Certificate {
 impl Certificate {
     /// Decodes and checks canonical fields and embedded public keys.
     pub fn decode(bytes: &[u8]) -> Result<Self, CertificateError> {
+        Self::decode_with_signing_key(bytes, Ed25519PublicKey::from_bytes)
+    }
+
+    pub(crate) fn decode_with_signing_key(
+        bytes: &[u8],
+        admit_key: impl FnOnce(&[u8; 32]) -> Result<Ed25519PublicKey, SignatureError>,
+    ) -> Result<Self, CertificateError> {
         if !(MIN_WIRE_LEN..=MAX_WIRE_LEN).contains(&bytes.len()) {
             return Err(CertificateError::Length);
         }
@@ -197,8 +204,7 @@ impl Certificate {
         if !valid_x25519_key(&fields.static_pub) {
             return Err(CertificateError::StaticKey);
         }
-        let signing_key = Ed25519PublicKey::from_bytes(&fields.sign_pub)
-            .map_err(|_| CertificateError::SigningKey)?;
+        let signing_key = admit_key(&fields.sign_pub).map_err(|_| CertificateError::SigningKey)?;
         Ok(Self {
             bytes: bytes.to_vec(),
             fields,

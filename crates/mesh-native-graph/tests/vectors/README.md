@@ -7,7 +7,7 @@ These fixtures follow [Mesh Native §§2.2–2.4 and §17](../../../../docs/prot
 
 Byte fields use lowercase hexadecimal. Lines starting with `#` record the column names. The V1 fixtures include the 204-byte structural minimum, which is rejected because its empty source list cannot cover a virtual address. The shortest accepted fixture is 222 bytes. The typical and maximum fixtures are 236 and 746 bytes.
 
-The `typical`, `typical_renewed`, `typical_rotated`, `signing_key_rotated`, and `typical_authorization_changed` cases encode the same node. At Unix time `1700001800`, all five are inside their certificate validity intervals. The renewal changes the CA key ID, generation, and validity. `typical_rotated` changes both public keys, while `signing_key_rotated` keeps the static key. Both rotations update the generation and validity. The authorization change replaces one group and increases the generation.
+The `typical`, `typical_renewed`, `typical_rotated`, `signing_key_rotated`, `static_key_rotated`, and `typical_authorization_changed` cases encode the same node. At Unix time `1700001800`, all six are inside their certificate validity intervals. The renewal changes the CA key ID, generation, and validity. `typical_rotated` changes both public keys. `signing_key_rotated` keeps the static key, and `static_key_rotated` keeps the signing key. All three rotations update the generation and validity. The authorization change replaces one group and increases the generation.
 
 For §2.7, the first 16 bytes of BLAKE2s-256 over the `typical` static public key are `2589dc40aa1e63d993806c7dccf5d533`.
 

@@ -145,6 +145,8 @@ def make_v1_positives():
                                    not_before=START + 60, not_after=START + 7200),
         "signing_key_rotated": replace(typical, signing=ed.key(b"rotated member")[2], generation=4,
                                        not_before=START + 60, not_after=START + 7200),
+        "static_key_rotated": replace(typical, static=ed.little32(doubled), generation=4,
+                                      not_before=START + 60, not_after=START + 7200),
         "typical_authorization_changed": replace(typical, groups=(0x1235,), generation=4),
         "advertising": replace(typical, advertised=("10.20.4.0/24",)),
         "maximum": replace(typical, instance=b"A1" + b"-x" * 31, region=b"regionsample0001",
@@ -465,7 +467,7 @@ def check_v1(rows, keys):
     cert, core, auth = cases["typical"][2:]
     for name, same_hashes in (
         ("typical_renewed", (False, True, True)), ("typical_rotated", (False, False, True)),
-        ("signing_key_rotated", (False, False, True)),
+        ("signing_key_rotated", (False, False, True)), ("static_key_rotated", (False, False, True)),
         ("typical_authorization_changed", (False, False, False)),
     ):
         hashes = cases[name][2:]
