@@ -747,6 +747,55 @@ fi
 host_reset
 end
 
+step "Legacy active markers block startup"
+(
+	set -- /run/anixops-mesh-bridge-active /var/run/anixops-mesh-bridge-active
+	lock=/var/run/anixops-mesh-host.lock
+	for path in "$@" "${lock}"; do
+		[ ! -e "${path}" ] && [ ! -L "${path}" ] || fail "unexpected existing fixture: ${path}"
+	done
+	made_run=0
+	if [ ! -d /run ]; then
+		mkdir /run || fail "create /run to exercise both runtime roots"
+		made_run=1
+	fi
+	trap '
+		rm -f "$@" "${lock}"
+		if [ "${made_run}" = 1 ]; then
+			if [ -d /run/anixops-mesh-host ]; then rmdir /run/anixops-mesh-host; fi
+			rmdir /run
+		fi
+	' EXIT
+	reject_legacy_file() {
+		start_logged
+		if calls | grep -q '"command"'; then fail "a legacy active marker must prevent startup"; fi
+		grep -Fq "legacy active marker $1; follow the upgrade runbook in docs/deploy/openwrt.md" /tmp/fakebin/log ||
+			fail "the legacy active marker and runbook must be logged"
+	}
+	if [ "$(cd /run && pwd -P)" = "$(cd /var/run && pwd -P)" ]; then
+		set -- "$1"
+	fi
+	for path in "$@"; do
+		echo fixture > "${path}"
+		reject_legacy_file "${path}"
+		[ "$(cat "${path}")" = fixture ] || fail "the legacy file must stay intact"
+		rm "${path}"
+	done
+	path=/run/anixops-mesh-bridge-active
+	target="${path}.missing"
+	[ ! -e "${target}" ] && [ ! -L "${target}" ] || fail "the symlink fixture target must be absent"
+	ln -s "${target}" "${path}"
+	reject_legacy_file "${path}"
+	[ "$(readlink "${path}")" = "${target}" ] && [ ! -e "${path}" ] || fail "the dangling link must stay intact"
+	rm "${path}"
+	echo fixture > "${lock}"
+	start_logged
+	started || fail "the service must start with only a legacy lock file"
+	[ "$(cat "${lock}")" = fixture ] || fail "the legacy lock must stay intact"
+)
+host_reset
+end
+
 step "procd wrapper exit codes"
 stub_install
 echo 8 > /tmp/stub/code

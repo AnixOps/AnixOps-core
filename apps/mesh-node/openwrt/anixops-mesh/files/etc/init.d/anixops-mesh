@@ -217,7 +217,7 @@ bridge-active
 }
 
 start_service() {
-	local enabled
+	local enabled root path
 
 	config_load anixops-mesh
 	config_get_bool enabled main enabled 0
@@ -227,6 +227,17 @@ start_service() {
 		"${FIREWALL}" clear
 		return 0
 	fi
+	# A previous version may have used either runtime root. Leave its
+	# marker in place so an operator can recover the previous host state.
+	for root in /run /var/run; do
+		path="${root}/anixops-mesh-bridge-active"
+		if [ -e "${path}" ] || [ -L "${path}" ]; then
+			logger -t anixops-mesh -p daemon.err "not started: legacy active marker ${path}; follow the upgrade runbook in docs/deploy/openwrt.md#主机目录"
+			"${FIREWALL}" clear
+			return 1
+		fi
+	done
+
 	# The directory's owner decides who the program runs as: settle it
 	# before anything reads the directory.
 	if ! prepare_state_dir; then

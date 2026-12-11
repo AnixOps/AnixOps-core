@@ -599,6 +599,8 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 2. 有旧文件时，在原节点的挂载与网络命名空间中，以 root 使用与主机架构匹配的 **v0.5.2** 发布二进制，按绝对路径执行 `/path/to/v0.5.2/anixops-mesh restore-host`。若 `/run` 为目录（包括指向目录的符号链接），该命令读取 `/run` 下的旧标记，否则读取 `/var/run` 下的旧标记。持锁后，命令清理残留桥接和路由表及相关连接跟踪条目，按标记恢复 IPv4 转发，并删除已清理的活动标记。旧锁文件可以保留。
 3. 确认命令退出码为 0、输出含 `"restored": true`，并确认 `/run/anixops-mesh-bridge-active` 与 `/var/run/anixops-mesh-bridge-active` 均不存在（含符号链接），再启动新版。若命令失败或任一标记仍存在，保持服务停止。按诊断检查锁、标记可读性、nftables、连接跟踪和 IPv4 转发恢复情况。若标记位于命令未选用的独立运行时目录，先在能看到原运行时目录的挂载命名空间中执行清理。若诊断含 `lost`，还须按[外部网络桥接清理步骤](#外部网络桥接节点的主机防火墙与-ipv6-转发管理员)处理残留连接，旧标记中的记录可能已转移到主机目录内的 `bridge-active`。
 
+回退到仅使用旧式标记的节点前，先停止 0.6 节点及其自动重启。在原节点的挂载与网络命名空间内，以 root 运行仍安装的 0.6 `anixops-mesh restore-host`。确认命令退出码为 0 后，再替换程序并启动旧节点。若清理失败，保持服务停止并按诊断处理。
+
 ## 合并队列的一次性设置（机主）
 
 CI 已支持合并队列（`merge_group` 事件；见 `AGENT.md`「合并队列」）。在仓库设置里做一次下列操作后才会生效；在此之前 CI 与以前完全一致（PR 上照常运行 macOS 任务）：
