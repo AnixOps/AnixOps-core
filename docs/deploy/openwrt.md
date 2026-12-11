@@ -169,7 +169,7 @@ config device 'main'
 
 `device` 以服务用户身份在主机目录中获取锁和写入活动标记。`nft` 子进程通过继承的 ambient `CAP_NET_ADMIN` 建立路由表，支持通告子网的 full 节点以服务用户身份运行。
 
-从 0.6 起，软件包只使用主机目录内的锁和活动标记。仅使用旧锁的进程与新版在同一主机上运行时无法互斥。升级前若主机曾有节点仅使用旧式路径，或发现 `/run/anixops-mesh-host.lock`、`/run/anixops-mesh-bridge-active`、`/var/run/anixops-mesh-host.lock` 或 `/var/run/anixops-mesh-bridge-active`，先停用节点服务及其自动重启（包括 procd 管理的实例），并确认所有节点进程已退出。存在旧文件时，以 root 从绝对路径运行适配本机的 v0.5.2 `anixops-mesh restore-host`，确认命令退出码为 0 且上述两个旧活动标记路径均无残留后，再升级并启动新版。完整步骤与失败处理见[旧式主机锁与活动标记清理](../manual-intervention.md#旧式主机锁与活动标记清理运维)。
+从 0.6 起，软件包只使用主机目录内的锁和活动标记。仅使用旧锁的进程与新版在同一主机上运行时无法互斥。升级前若主机曾有节点仅使用旧式路径，或发现 `/run/anixops-mesh-host.lock`、`/run/anixops-mesh-bridge-active`、`/var/run/anixops-mesh-host.lock` 或 `/var/run/anixops-mesh-bridge-active`，先停用节点服务及其自动重启（包括 procd 管理的实例），并确认所有节点进程已退出。存在旧文件时，以 root 从绝对路径运行适配本机的 0.5.x 系列最新正式版（不低于 v0.5.2）的 `anixops-mesh restore-host`，确认命令退出码为 0 且上述两个旧活动标记路径均无残留后，再升级并启动新版。完整步骤与失败处理见[旧式主机锁与活动标记清理](../manual-intervention.md#旧式主机锁与活动标记清理运维)。
 
 服务启用时，init 脚本检查 `/run/anixops-mesh-bridge-active` 和 `/var/run/anixops-mesh-bridge-active`。任一路径仍有活动标记或符号链接（包括悬空链接）时，脚本拒绝启动，日志会给出标记路径。按上文完成清理后再试。清理成功后若仅剩旧锁文件，可正常启动服务。
 

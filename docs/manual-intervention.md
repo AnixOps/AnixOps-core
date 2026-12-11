@@ -596,14 +596,14 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 从 0.6 起，节点只使用主机目录内的锁和活动标记。仅使用旧锁的进程与新版在同一主机上运行时无法互斥。若同机曾有节点仅使用旧式路径，或发现 `/run/anixops-mesh-host.lock`、`/run/anixops-mesh-bridge-active`、`/var/run/anixops-mesh-host.lock` 或 `/var/run/anixops-mesh-bridge-active`，升级前按以下步骤处理。
 
 1. 停止同机所有节点服务和手工运行的节点进程，暂停服务管理器、容器编排器等负责拉起它们的管理程序或相关自动重启配置，确认所有节点进程已退出。
-2. 在原节点的挂载与网络命名空间中，以 root 使用与主机架构匹配的 **v0.5.2** 发布二进制。它在 `/run` 为目录时选择 `/run`，否则选择 `/var/run`。若所选目录有旧锁、旧标记或主机目录内的活动标记，执行 `/path/to/v0.5.2/anixops-mesh restore-host`。它持锁清理主机规则、连接跟踪条目和标记中记录的转发状态。仅剩无人持有的旧锁文件时可保留。
-3. 若两个目录独立且 `/var/run/anixops-mesh-bridge-active` 仍存在（含悬空链接），在原节点网络命名空间内执行下列命令。将示例路径换成两个运行时目录之外的 v0.5.2 二进制绝对路径。私有挂载命名空间中的 `/run` 将指向原来的 `/var/run`。
+2. 在原节点的挂载与网络命名空间中，以 root 使用与主机架构匹配的 **0.5.x 系列的最新正式版（不低于 v0.5.2）** 二进制。它在 `/run` 为目录时选择 `/run`，否则选择 `/var/run`。若所选目录有旧锁、旧标记或主机目录内的活动标记，执行 `/path/to/recovery/anixops-mesh restore-host`。它持锁清理主机规则、连接跟踪条目和标记中记录的转发状态。仅剩无人持有的旧锁文件时可保留。
+3. 若两个目录独立且 `/var/run/anixops-mesh-bridge-active` 仍存在（含悬空链接），在原节点网络命名空间内执行下列命令。将示例路径换成第 2 步所用的同一恢复二进制的绝对路径，确保该路径位于两个运行时目录之外。私有挂载命名空间中的 `/run` 将指向原来的 `/var/run`。
 
    ```sh
    unshare -m -- sh -ec '
        mount --make-rprivate /
        mount -o bind /var/run /run
-       exec /path/to/v0.5.2/anixops-mesh restore-host
+       exec /path/to/recovery/anixops-mesh restore-host
    '
    ```
 
