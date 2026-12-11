@@ -2,11 +2,9 @@ use super::dialing::{
     endpoint_dial, redial_wait, serve_udp, stun_probe, Cancel, DialDelay, UdpCmd,
 };
 use super::*;
-use crate::config::PeerEndpoint;
-use crate::config::{HostGroup, ListenConfig, MeshConfig};
+use crate::config::{HostGroup, ListenConfig, MeshConfig, PeerEndpoint};
 use crate::nat;
-use crate::wire::udp;
-use crate::wire::udp::Datagram;
+use crate::wire::udp::{self, Datagram};
 use std::net::Ipv4Addr;
 use tokio::time::timeout;
 
