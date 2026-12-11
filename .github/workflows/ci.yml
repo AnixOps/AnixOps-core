@@ -216,6 +216,17 @@ jobs:
             python3 -I .github/scripts/check-code-limits.py
           fi
 
+      - name: Install tokei
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: tokei@12.1.2
+
+      - name: Mesh native core line budget self-test
+        run: python3 -I .github/scripts/check-core-lines.py --self-test
+
+      - name: Mesh native core line budget
+        run: python3 -I .github/scripts/check-core-lines.py
+
       # Hint only, never fails: large pull requests get a warning and a step summary line.
       - name: Pull request size self-test
         run: python3 -I .github/scripts/check-pr-size.py --self-test
