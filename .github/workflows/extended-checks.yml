@@ -8,10 +8,10 @@ name: Extended checks
 #   - before every tag: release-tag.sh requires a successful run on the exact
 #     release commit, and ci.yml runs the fuzz and client interop jobs for tags,
 #     release/* branches and manual runs,
-#   - on pull requests that change this workflow or its scripts, to validate it.
+#   - on pull requests that change this workflow, its scripts or the native mesh core.
 #
 # What moved here:
-#   1. HTTP/2 MITM fuzz (nine cargo-fuzz targets, formerly in ci.yml).
+#   1. Protocol and parser fuzzing (including the targets formerly in ci.yml).
 #   2. Capture gates, overhead part only (throughput and memory with capture on);
 #      the decryption part still runs on pull requests (capture-gates.yml).
 #   3. OpenWrt installation tests on every release and architecture
@@ -41,6 +41,7 @@ on:
       - .github/workflows/extended-checks.yml
       - .github/workflows/extended-checks-report.yml
       - .github/scripts/reality-interop.sh
+      - crates/mesh-native-core/**
 
 permissions:
   contents: read
@@ -76,6 +77,11 @@ jobs:
           - { target: config_document, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
           - { target: rule_text, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
           - { target: loon_plugin, crate: crates/node-import, max_len: 16384, dict: fuzz/dict/import_text.dict }
+          # Native mesh core: both handshake readers, stateful reassembly and replay, Stage A.
+          - { target: handshake, crate: crates/mesh-native-core, max_len: 4096, dict: "" }
+          - { target: fragment, crate: crates/mesh-native-core, max_len: 4096, dict: fuzz/dict/fragment.dict }
+          - { target: data, crate: crates/mesh-native-core, max_len: 4096, dict: fuzz/dict/data.dict }
+          - { target: admission, crate: crates/mesh-native-core, max_len: 4096, dict: "" }
     env:
       CARGO_INCREMENTAL: "0"
       # Pull requests (the workflow's own path filter) fuzz each target for 30 s; nightly, tag and manual runs for 60 s.
