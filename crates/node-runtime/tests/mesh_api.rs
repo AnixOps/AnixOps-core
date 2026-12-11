@@ -38,6 +38,7 @@ struct FakeMesh {
     regions: bool,
     /// Lists `mesh_host_groups`, as a node with host groups on.
     host_groups: bool,
+    paths: bool,
     /// Lists `mesh_address_allocations` when the controller takes evidence.
     address_allocations: bool,
     /// Accepts the legacy forwarding contract.
@@ -66,6 +67,9 @@ impl MeshControl for FakeMesh {
         }
         if self.host_groups {
             features.push("mesh_host_groups");
+        }
+        if self.paths {
+            features.push("mesh_paths");
         }
         if self.address_allocations {
             features.push("mesh_address_allocations");
@@ -919,4 +923,37 @@ async fn a_node_with_custom_paths_off_refuses_them_and_keeps_its_networks() {
     let (status, _, after) = call(api, "GET", "/v1/mesh", None).await;
     assert_eq!(status, 200);
     assert_eq!(after, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bidirectional_fields_require_separate_managed_support() {
+    let mesh = Arc::new(FakeMesh {
+        paths: true,
+        ..FakeMesh::default()
+    });
+    let api = start_api(Some(mesh.clone())).await;
+    let (_, _, status) = call(api, "GET", "/v1/status", None).await;
+    let listed = features(&status);
+    assert!(listed.iter().any(|name| name == "mesh_paths"));
+    assert!(!listed.iter().any(|name| name == "mesh_path_bidirectional"));
+    let (_, _, before) = call(api, "GET", "/v1/mesh", None).await;
+    let base = network("mesh-aa", "willow", "192.0.2.10/24");
+    for flag in [json!(true), json!(false), Value::Null] {
+        let mut routed = base.clone();
+        routed["routing"]["paths"] = json!([{
+            "to_peer": "192.0.2.30", "via": ["192.0.2.20"], "bidirectional": flag
+        }]);
+        let mut waypoint = base.clone();
+        waypoint["node"]["bidirectional_waypoint"] = json!({"enabled": flag, "grants": []});
+        for item in [routed, waypoint] {
+            let body = json!({"networks": [network("mesh-bb", "birch", "198.51.100.1/24"), item]});
+            let (status, raw, answer) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+            assert_eq!(status, 400);
+            assert_eq!(answer["error"], "mesh_path_bidirectional_unsupported");
+            assert!(!raw.contains(SECRET));
+        }
+    }
+    assert!(mesh.applied.lock().unwrap().is_empty());
+    let (_, _, after) = call(api, "GET", "/v1/mesh", None).await;
+    assert_eq!(before, after);
 }

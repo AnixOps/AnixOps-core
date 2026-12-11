@@ -2,27 +2,21 @@
 use super::bridging::RouterRefusal;
 #[cfg(target_os = "linux")]
 use super::host::route_side;
-use super::host::undoing_side;
-use super::host::withdrawn_alert;
-use super::host::withheld_why;
-use super::host::UNDOING;
-use super::report::bridge_status;
-use super::report::fill_running;
+use super::host::{undoing_side, withdrawn_alert, withheld_why, UNDOING};
+use super::report::{bridge_status, fill_running};
 use super::*;
 #[cfg(target_os = "linux")]
 use mesh_bridge::lock::LOCK_RETRY;
 use mesh_bridge::Host as BridgeHost;
 #[cfg(target_os = "linux")]
 use mesh_bridge::HostLock;
-use outbound_mesh::config::HostGroup;
-use outbound_mesh::config::PathTarget;
+use outbound_mesh::config::{HostGroup, PathTarget};
 use outbound_mesh::driver::Member;
 use outbound_mesh::node::SyncOversize;
 use outbound_mesh::paths::PathStatus;
-use outbound_mesh::status::HostGroupState;
-use outbound_mesh::status::ManagedNetworkStatus;
-use outbound_mesh::status::ManagedPathTarget;
-use outbound_mesh::status::NetworkFailure;
+use outbound_mesh::status::{
+    HostGroupState, ManagedNetworkStatus, ManagedPathTarget, NetworkFailure,
+};
 use outbound_mesh::waypoint::Reason;
 use outbound_mesh::{IpNet, MeshConfig};
 use serde_json::json;
@@ -1978,6 +1972,7 @@ async fn custom_paths_are_off_unless_the_operator_turns_them_on() {
     let routed = || {
         let mut settings = settings();
         settings.paths = vec![CustomPath {
+            bidirectional: false,
             target: PathTarget::Peer("10.150.0.7".parse().unwrap()),
             via: vec!["10.150.0.3".parse().unwrap()],
         }];
@@ -1987,14 +1982,9 @@ async fn custom_paths_are_off_unless_the_operator_turns_them_on() {
         }
     };
     let before = mesh.apply(vec![plain()], None).await.unwrap();
-    // Refused as a whole: the running network stays as it was and
-    // takes no path.
-    match mesh.apply(vec![routed()], None).await.unwrap_err() {
-        ApplyError::Invalid(message) => {
-            assert!(message.starts_with(PATHS_DISABLED), "{message}");
-        }
-        ApplyError::Failed(message) => panic!("not invalid: {message}"),
-    }
+    // 整份拒绝，原网络保持不变。
+    let error = mesh.apply(vec![routed()], None).await.unwrap_err();
+    assert!(matches!(error, ApplyError::Invalid(code) if code.starts_with(PATHS_DISABLED)));
     assert_eq!(mesh.status(), before);
     assert!(lock(&mesh.inner.networks)
         .iter()
@@ -2024,9 +2014,13 @@ async fn custom_paths_are_off_unless_the_operator_turns_them_on() {
     assert_eq!(mesh.features().last(), Some(&PATHS_FEATURE));
     let status = mesh.apply(vec![routed()], None).await.unwrap();
     assert_eq!(status.networks.len(), 1);
-    assert!(lock(&mesh.inner.networks)
-        .iter()
-        .all(|instance| instance.settings.paths.len() == 1));
+    let mut changed = routed();
+    changed.settings.paths[0].bidirectional = true;
+    let error = mesh.apply(vec![changed], None).await.unwrap_err();
+    let expected = "mesh_path_bidirectional_unsupported";
+    assert!(matches!(error, ApplyError::Invalid(code) if code == expected));
+    let original = routed().settings.paths;
+    assert_eq!(lock(&mesh.inner.networks)[0].settings.paths, original);
     let _ = mesh.apply(Vec::new(), None).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2330,6 +2324,7 @@ fn only_native_key_dns_and_host_group_changes_keep_a_network_running() {
     assert!(same_but_hot(&base, &grouped));
     let mut routed = listed.clone();
     routed.paths = vec![CustomPath {
+        bidirectional: false,
         target: PathTarget::Peer("10.150.0.7".parse().unwrap()),
         via: vec!["10.150.0.3".parse().unwrap()],
     }];
@@ -2510,6 +2505,7 @@ fn a_running_status_names_members_by_address() {
         ],
         paths: vec![
             PathStatus {
+                bidirectional: true,
                 id: "peer:10.150.0.9".into(),
                 target: PathTarget::Peer("10.150.0.9".parse().unwrap()),
                 via: vec!["10.150.0.3".parse().unwrap()],
@@ -2518,6 +2514,7 @@ fn a_running_status_names_members_by_address() {
                 unreachable: Some("10.150.0.3".parse().unwrap()),
             },
             PathStatus {
+                bidirectional: false,
                 id: "subnet:192.168.20.0/24".into(),
                 target: PathTarget::Subnet(IpNet::parse("192.168.20.0/24").unwrap()),
                 via: vec!["10.150.0.3".parse().unwrap()],
@@ -2568,6 +2565,8 @@ fn a_running_status_names_members_by_address() {
         Some("10.150.0.3".parse::<IpAddr>().unwrap())
     );
     assert_eq!(status.paths.len(), 2);
+    assert!(status.paths[0].bidirectional);
+    assert!(!status.paths[1].bidirectional);
     assert_eq!(status.paths[0].id, "peer:10.150.0.9");
     assert_eq!(
         status.paths[0].target,

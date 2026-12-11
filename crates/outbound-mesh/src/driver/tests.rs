@@ -1,10 +1,4 @@
-use super::dialing::endpoint_dial;
-use super::dialing::redial_wait;
-use super::dialing::serve_udp;
-use super::dialing::stun_probe;
-use super::dialing::Cancel;
-use super::dialing::DialDelay;
-use super::dialing::UdpCmd;
+use super::dialing::{endpoint_dial, redial_wait, serve_udp, stun_probe, Cancel, DialDelay, UdpCmd};
 use super::*;
 use crate::config::PeerEndpoint;
 use crate::config::{HostGroup, ListenConfig, MeshConfig};
@@ -29,6 +23,7 @@ fn settings(address: &str, role: &str) -> MeshSettings {
 fn a_member_takes_the_state_of_its_to_peer_path() {
     let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
     let path = |target, state, unreachable| PathStatus {
+        bidirectional: false,
         id: String::new(),
         target,
         via: vec![ip("10.144.0.3")],
@@ -861,6 +856,7 @@ async fn routing_changes_sent_before_the_driver_runs_are_applied() {
     node.instance_id = Some("test-gateway".into());
     let listeners = Listeners::bind(&node).await.unwrap();
     let path = CustomPath {
+        bidirectional: false,
         target: PathTarget::Peer("10.144.0.7".parse().unwrap()),
         via: vec!["10.144.0.3".parse().unwrap()],
     };

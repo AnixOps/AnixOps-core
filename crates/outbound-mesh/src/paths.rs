@@ -571,6 +571,8 @@ pub trait Facts {
     /// Secure mode without `native_keys`: a direct destination falls back
     /// (spec §17.2.5, inner packet).
     fn unverified_direct(&self) -> bool;
+    /// 旧模式使用共享密钥时仍不属于安全模式（§8）。
+    fn secure_mode(&self) -> bool;
     /// Listed in the topology (route information known).
     fn in_topology(&self, id: u32) -> bool;
     /// Route information version (spec §12.3 field 9).
@@ -630,12 +632,20 @@ struct Entry {
 impl Entry {
     fn new(path: CustomPath, now: Instant) -> Self {
         let ids = vec![None; path.via.len()];
+        let plan = if path.bidirectional {
+            Plan::Fallback {
+                reason: Reason::BidirectionalUnsupported,
+                culprit: Culprit::Waypoint(0),
+            }
+        } else {
+            Plan::Pending
+        };
         Self {
-            path,
             destination: None,
-            plan: Plan::Pending,
+            plan,
             since: now,
-            pending_since: Some(now),
+            pending_since: (!path.bidirectional).then_some(now),
+            path,
             timed_out: None,
             error_hold: None,
             by_error: false,
@@ -731,6 +741,7 @@ pub struct PathStatus {
     pub id: String,
     pub target: PathTarget,
     pub via: Vec<IpAddr>,
+    pub bidirectional: bool,
     pub state: &'static str,
     pub reason: Option<Reason>,
     /// The node the reason names.
@@ -779,8 +790,7 @@ impl PathRuntime {
         &self.paths
     }
 
-    /// Replaces the path list (spec §17.2.8). A path whose target and
-    /// waypoints did not change keeps its state; new ones start `pending`.
+    /// 仅保留目标、途经点和方向均未改变的路径状态（§17.2.8）。
     pub fn set_paths(&mut self, paths: Vec<CustomPath>, now: Instant) {
         let mut old: Vec<Entry> = std::mem::take(&mut self.entries);
         self.entries = paths
@@ -1312,6 +1322,7 @@ impl PathRuntime {
                     id: waypoint::status_id(&entry.path.target),
                     target: entry.path.target,
                     via: entry.path.via.clone(),
+                    bidirectional: entry.path.bidirectional,
                     state: entry.plan.state(),
                     reason,
                     unreachable: culprit.and_then(named),
@@ -1346,6 +1357,19 @@ fn judge(
             .or_else(|| facts.advertiser(&subnet)),
     };
     entry.destination = destination;
+    if entry.path.bidirectional {
+        // 仅在安全模式下判定途经点截短后是否为空（§17.2.9）。
+        let empty_after_cut = facts.secure_mode()
+            && destination.is_some()
+            && entry.ids.first() == Some(&destination);
+        let (reason, culprit) = if empty_after_cut {
+            (Reason::BidirectionalUnavailable, Culprit::Destination)
+        } else {
+            (Reason::BidirectionalUnsupported, Culprit::Waypoint(0))
+        };
+        entry.plan = Plan::Fallback { reason, culprit };
+        return;
+    }
     if entry
         .destination_down
         .is_some_and(|at| now.saturating_duration_since(at) >= ERROR_HOLD)
@@ -1550,6 +1574,8 @@ fn commit(entry: &mut Entry, candidate: Plan, by_error: bool, now: Instant) {
 
 #[cfg(test)]
 mod tests {
+    mod mode;
+
     use super::*;
     use crate::waypoint::{Body, EchoStatus, ErrorCode};
 
@@ -1558,8 +1584,7 @@ mod tests {
     const B: u32 = 3;
     const X: u32 = 4;
 
-    /// A network seen from node 1, every node reachable and one hop away
-    /// unless changed.
+    /// 默认各节点一跳可达。
     struct World {
         addresses: BTreeMap<u32, IpAddr>,
         unreachable: BTreeSet<u32>,
@@ -1567,10 +1592,11 @@ mod tests {
         /// Nodes whose route information says they do not relay.
         not_relaying: BTreeSet<u32>,
         unverified_direct: bool,
+        secure_mode: bool,
     }
 
     fn address(id: u32) -> IpAddr {
-        IpAddr::from([10, 144, 0, id as u8])
+        IpAddr::from([192, 0, 2, id as u8])
     }
 
     impl World {
@@ -1581,6 +1607,7 @@ mod tests {
                 direct: [W].into_iter().collect(),
                 not_relaying: BTreeSet::new(),
                 unverified_direct: false,
+                secure_mode: true,
             }
         }
     }
@@ -1614,6 +1641,9 @@ mod tests {
         fn unverified_direct(&self) -> bool {
             self.unverified_direct
         }
+        fn secure_mode(&self) -> bool {
+            self.secure_mode
+        }
         fn in_topology(&self, id: u32) -> bool {
             self.addresses.contains_key(&id)
         }
@@ -1629,6 +1659,7 @@ mod tests {
         CustomPath {
             target: PathTarget::Peer(address(B)),
             via: via.iter().map(|id| address(*id)).collect(),
+            bidirectional: false,
         }
     }
 
@@ -1719,46 +1750,6 @@ mod tests {
         assert!(runtime
             .outbound(address(X), true, X, &[address(X)], &world, t0)
             .is_none());
-    }
-
-    #[test]
-    fn a_waypoint_that_never_answers_times_out_and_comes_back_slowly() {
-        let world = World::new();
-        let t0 = Instant::now();
-        let mut runtime = PathRuntime::new(vec![path(&[W])], true, t0);
-        runtime.evaluate(&world, t0);
-        assert_eq!(runtime.take_queries(&world, t0), vec![W]);
-        let t59 = t0 + Duration::from_secs(59);
-        runtime.evaluate(&world, t59);
-        assert_eq!(state(&runtime, &world, t59).0, "pending");
-        let t60 = t0 + PENDING_LIMIT;
-        runtime.evaluate(&world, t60);
-        let status = runtime.status(&world, t60);
-        assert_eq!(status[0].state, "fallback");
-        assert_eq!(status[0].reason, Some(Reason::PendingTimeout));
-        assert_eq!(status[0].unreachable, Some(address(W)));
-        // The answer arrives: no warm-up and no pending again; two clean
-        // probe rounds and 10 s are needed.
-        runtime.answered(W, supported(), t60);
-        runtime.evaluate(&world, t60);
-        assert_eq!(state(&runtime, &world, t60).1, Some(Reason::PendingTimeout));
-        let mut random = counter();
-        let mut now = t60;
-        let mut rounds = 0;
-        while state(&runtime, &world, now).0 == "fallback" {
-            now += Duration::from_secs(1);
-            runtime.close_rounds(now);
-            for probe in runtime.probes(&mut random, now) {
-                echo_all(&mut runtime, &probe);
-                rounds += 1;
-            }
-            runtime.evaluate(&world, now);
-            assert_ne!(state(&runtime, &world, now).0, "pending");
-            assert!(now < t60 + Duration::from_secs(60));
-        }
-        assert_eq!(state(&runtime, &world, now), ("active", None));
-        assert!(rounds >= 2);
-        assert!(now >= t60 + RECOVERY);
     }
 
     #[test]

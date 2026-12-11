@@ -1,12 +1,9 @@
 use super::*;
-use crate::config::CustomPath;
-use crate::config::MeshConfig;
+use crate::config::{CustomPath, MeshConfig};
 use crate::direct::IpList;
 use crate::route::messages::SyncRouteRequest;
 use crate::route::messages::SyncRouteResponse;
-use crate::rpc::packet::RpcError;
-use crate::rpc::packet::RpcRequest;
-use crate::rpc::packet::RpcResponse;
+use crate::rpc::packet::{RpcError, RpcRequest, RpcResponse};
 use ring::rand::SystemRandom;
 
 /// `secure`: a managed network (secure mode); otherwise a legacy
@@ -508,6 +505,7 @@ fn square(secure: bool) -> Net {
 fn path_through_node_3(net: &mut Net) {
     let rng = SystemRandom::new();
     let path = CustomPath {
+        bidirectional: false,
         target: crate::config::PathTarget::Peer(IpAddr::from([10, 144, 0, 3])),
         via: vec![IpAddr::from([10, 144, 0, 4])],
     };
@@ -1862,6 +1860,7 @@ fn a_subnet_packet_goes_to_the_nearest_advertiser() {
     let rng = SystemRandom::new();
     net.nodes[0].set_paths(
         vec![CustomPath {
+            bidirectional: false,
             target: crate::config::PathTarget::Subnet(prefix),
             via: vec![IpAddr::from([10, 144, 0, 2])],
         }],
@@ -1976,6 +1975,7 @@ fn subnet_path_lowers_the_mss_both_ways(secure: bool) {
     }
     let rng = SystemRandom::new();
     let path = CustomPath {
+        bidirectional: false,
         target: crate::config::PathTarget::Subnet(IpNet::parse("192.168.40.0/24").unwrap()),
         via: vec![IpAddr::from([10, 144, 0, 4])],
     };
