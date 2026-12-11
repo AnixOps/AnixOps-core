@@ -215,6 +215,32 @@ fn a_failed_confirmation_and_an_occupied_standby_leave_live_sessions_intact() {
 }
 
 #[test]
+fn initiator_follows_only_authenticated_data_on_standby() {
+    let mut peer = PeerSessions::new(0).unwrap();
+    assert!(peer.install_initiator(seconds(0), initiator(1, Carrier::Udp, 0), 0, Codec::seal));
+    assert!(peer.install_initiator(seconds(1), initiator(2, Carrier::Quic, 1), 0, Codec::seal));
+
+    assert!(peer.receive(seconds(2), index(2), 0, |_| None).is_none());
+    assert_eq!(peer.slot(seconds(2), index(2)), Some(Slot::Standby));
+    assert!(peer
+        .receive(seconds(3), index(2), 0, |_| Some(PacketKind::Keepalive))
+        .is_some());
+    assert_eq!(peer.slot(seconds(3), index(2)), Some(Slot::Standby));
+    assert_eq!(peer.slot(seconds(3), index(1)), Some(Slot::Current));
+
+    assert!(peer
+        .receive(seconds(4), index(2), 1, |_| Some(PacketKind::Data))
+        .is_some());
+    assert_eq!(peer.slot(seconds(4), index(1)), Some(Slot::Previous));
+    let sent = peer
+        .send(seconds(61), PacketKind::Data, Codec::seal)
+        .unwrap();
+    assert_eq!(sent.index, index(2));
+    assert_eq!(peer.slot(seconds(180), index(2)), Some(Slot::Current));
+    assert_eq!(peer.slot(seconds(181), index(2)), None);
+}
+
+#[test]
 fn cookie_rotation_and_glare() {
     let mut cookie = CookieTimer::new(seconds(10));
     assert!(!cookie.due(seconds(129)));
@@ -305,8 +331,12 @@ fn responder_confirmation_requires_authentication_and_a_vacant_loser_slot() {
     }
     assert_eq!(peer.slot(seconds(2), index(1)), Some(Slot::Previous));
     assert_eq!(peer.slot(seconds(2), index(2)), Some(Slot::Standby));
-    assert_eq!(peer.slot(seconds(2), index(3)), Some(Slot::Current));
-    assert_eq!(peer.slot(seconds(2), index(4)), None);
+    assert!(peer
+        .receive(seconds(3), index(2), 1, |_| Some(PacketKind::Data))
+        .is_some());
+    assert_eq!(peer.slot(seconds(3), index(2)), Some(Slot::Standby));
+    assert_eq!(peer.slot(seconds(3), index(3)), Some(Slot::Current));
+    assert_eq!(peer.slot(seconds(3), index(4)), None);
 }
 
 #[test]

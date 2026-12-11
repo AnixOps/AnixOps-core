@@ -350,10 +350,16 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
         let pending = position(&self.next, index);
         let session = self.slots().flatten().find(|s| s.index() == index)?;
         let kind = open(&mut session.state)?;
-        if kind == PacketKind::Data && matches!(slot, Slot::Current | Slot::Next) {
+        let follow_peer =
+            slot == Slot::Standby && session.role == Role::Initiator && kind == PacketKind::Data;
+        if kind == PacketKind::Data && (matches!(slot, Slot::Current | Slot::Next) || follow_peer) {
             session.passive_since.get_or_insert(now);
         }
-        let rekey = slot == Slot::Current && session.rekey(now, false);
+        let rekey = (slot == Slot::Current || follow_peer) && session.rekey(now, false);
+        let carrier = session.carrier;
+        if follow_peer && !self.promote_standby(now, carrier) {
+            return None;
+        }
         if pending.is_some_and(|pending| !self.confirm_responder(now, pending)) {
             return None;
         }

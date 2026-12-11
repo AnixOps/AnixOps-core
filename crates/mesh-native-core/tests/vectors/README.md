@@ -24,7 +24,9 @@ the old session. Age-based rejection retires the session and clears its keys.
   Responder rows use `-`. In `late-stage`, the second carrier's message 1
   arrives after the first session is confirmed. The responder promotes the
   newly staged session when it confirms and moves the old current to previous.
-  The initiator keeps the second session in standby.
+  Under the §3.10 convergence rule, the initiator promotes B on its first
+  authenticated non-keepalive data on B. At B's former standby deadline both
+  peers still use B. In `race-split`, data on responder standby A leaves B current.
   `stage` represents the responder creating `next` and sending message 2. `response` delivers a valid message 2
   at the initiator. `confirm` delivers an authenticated confirmation packet at
   the responder. `receive` accepts a later authenticated packet by session ID.
