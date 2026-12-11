@@ -65,8 +65,13 @@ fn v8_wire_headers_and_carrier_limits() {
             let wire = &packets[index];
             let expected_len = fields.next().unwrap().parse::<usize>().unwrap();
             let header = fields.next().unwrap().as_bytes();
+            let (pairs, remainder) = header.as_chunks::<2>();
+            assert!(
+                remainder.is_empty(),
+                "{name} fragment {index} header hex must have even length"
+            );
             assert_eq!(wire.len(), expected_len, "{name} fragment {index}");
-            for (pair, actual) in header.chunks_exact(2).zip(wire) {
+            for (pair, actual) in pairs.iter().zip(wire) {
                 let digits = std::str::from_utf8(pair).unwrap();
                 assert_eq!(*actual, u8::from_str_radix(digits, 16).unwrap());
             }
