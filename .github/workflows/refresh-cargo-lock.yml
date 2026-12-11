@@ -42,8 +42,13 @@ jobs:
           echo "----- BEGIN CARGO.LOCK DIFF -----"
           git diff -- Cargo.lock
           echo "----- END CARGO.LOCK DIFF -----"
-          # Re-sync the cargo-fuzz workspaces' lockfiles to the new root lock.
-          python3 .github/scripts/fuzz_lockfiles.py sync
+          # Re-sync the cargo-fuzz workspaces' lockfiles to the new root lock; a full
+          # refresh also updates the crates only the fuzz workspaces use.
+          if [ "${LOCK_STRATEGY}" = "add-missing" ]; then
+            python3 .github/scripts/fuzz_lockfiles.py sync
+          else
+            python3 .github/scripts/fuzz_lockfiles.py sync --update-fuzz-only
+          fi
           echo "----- BEGIN FUZZ CARGO.LOCK DIFF -----"
           git diff -- 'crates/*/fuzz/Cargo.lock'
           echo "----- END FUZZ CARGO.LOCK DIFF -----"

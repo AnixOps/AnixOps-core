@@ -7,7 +7,7 @@
 - 本地只负责：编写代码与文档、修改配置、查看差异、提交和推送、触发和观察 GitHub Actions。
 - 本地不承担：单元/集成测试、编译、打包、发布或任何形式的构建验证。
 - `Cargo.lock` 必须随源码受版本控制；CI、依赖审计与 tag 发布均使用 `--locked`，发布工作流不得临时生成或改写依赖图。
-- cargo-fuzz 工作区（`crates/*/fuzz/`）各有自己的 `Cargo.lock`，同样受版本控制、以 `--locked` 构建，且与根 `Cargo.lock` 保持一致：与根锁共有的 crates.io/git 包版本必须相同，并记录路径 crate 当前的 workspace 版本与依赖集合。PR 上由 `rust-security-audit` 的 `python3 .github/scripts/fuzz_lockfiles.py check` 核对并逐个 `cargo audit -f`；根锁、workspace 版本或相关 crate 依赖变化后，运行 `python3 .github/scripts/fuzz_lockfiles.py sync`（或 `refresh-cargo-lock` 工作流，它会同时产出这些锁文件）刷新。
+- cargo-fuzz 工作区（`crates/*/fuzz/`）各有自己的 `Cargo.lock`，同样受版本控制、以 `--locked` 构建，且与根 `Cargo.lock` 保持一致：与根锁共有的 crates.io/git 包版本必须相同，并记录路径 crate 当前的 workspace 版本与依赖集合。PR 上由 `rust-security-audit` 的 `python3 .github/scripts/fuzz_lockfiles.py check` 核对并逐个 `cargo audit -f`；根锁、workspace 版本或相关 crate 依赖变化后，运行 `python3 .github/scripts/fuzz_lockfiles.py sync`（或 `refresh-cargo-lock` 工作流，它会同时产出这些锁文件）刷新。只有 fuzz 工作区用到的包（`libfuzzer-sys`、`arbitrary` 等）`sync` 默认保持原版本，加 `--update-fuzz-only` 或用 `refresh-cargo-lock` 的 `full` 策略才升级；若根锁也引入了同名包，fuzz 锁须用同一版本。
 
 ## Workflow 分工
 

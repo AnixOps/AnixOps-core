@@ -43,13 +43,27 @@ class FuzzLockfilesTest(unittest.TestCase):
 
     def test_fuzz_only_pins(self):
         fuzz = lock(("fuzz", "0.0.0", None), ("serde", "1.0.200", REGISTRY), ("arbitrary", "1.4.1", REGISTRY))
-        self.assertEqual(fl.fuzz_only_pins(fuzz, ROOT), {"arbitrary": "1.4.1"})
+        self.assertEqual(fl.fuzz_only_pins(fuzz, ROOT), {"arbitrary": {"1.4.1"}})
+
+    def test_fuzz_only_pins_keep_every_version(self):
+        fuzz = lock(("arbitrary", "0.4.7", REGISTRY), ("arbitrary", "1.4.1", REGISTRY))
+        self.assertEqual(fl.fuzz_only_pins(fuzz, ROOT), {"arbitrary": {"0.4.7", "1.4.1"}})
 
     def test_pins_to_restore(self):
         new = lock(("arbitrary", "1.4.2", REGISTRY), ("libfuzzer-sys", "0.4.9", REGISTRY))
-        pins = {"arbitrary": "1.4.1", "libfuzzer-sys": "0.4.9", "gone": "1.0.0"}
+        pins = {"arbitrary": {"1.4.1"}, "libfuzzer-sys": {"0.4.9"}, "gone": {"1.0.0"}}
         self.assertEqual(fl.pins_to_restore(pins, new), [("arbitrary", "1.4.2", "1.4.1")])
 
+    def test_pins_to_restore_with_two_versions(self):
+        new = lock(("arbitrary", "0.4.7", REGISTRY), ("arbitrary", "1.4.2", REGISTRY))
+        pins = {"arbitrary": {"0.4.7", "1.4.1"}}
+        self.assertEqual(fl.pins_to_restore(pins, new), [("arbitrary", "1.4.2", "1.4.1")])
+
+    def test_ambiguous_pins_are_refused(self):
+        new = lock(("arbitrary", "0.4.8", REGISTRY), ("arbitrary", "1.4.2", REGISTRY))
+        pins = {"arbitrary": {"0.4.7", "1.4.1"}}
+        with self.assertRaises(ValueError):
+            fl.pins_to_restore(pins, new)
 
 if __name__ == "__main__":
     unittest.main()

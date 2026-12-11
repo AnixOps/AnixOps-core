@@ -8,6 +8,8 @@ sets of the path crates.
 
   check  verify each fuzz lock (cargo metadata --locked, consistency with the root lock)
   sync   regenerate each fuzz lock from the root lock, keeping fuzz-only pins, then check
+         (--update-fuzz-only lets crates that only the fuzz workspaces use resolve to their
+         newest compatible versions instead; refresh-cargo-lock.yml's full strategy uses it)
 """
 
 import subprocess
@@ -42,24 +44,39 @@ def inconsistent_packages(fuzz_lock_text, root_lock_text):
     )
 
 
+def versions_by_name(lock_text, names=None):
+    """Return {name: {versions}} of sourced packages, optionally only for the given names."""
+    versions = {}
+    for name, version, _ in locked_sources(lock_text):
+        if names is None or name in names:
+            versions.setdefault(name, set()).add(version)
+    return versions
+
+
 def fuzz_only_pins(fuzz_lock_text, root_lock_text):
-    """Return {name: version} of sourced packages that the root lock does not contain."""
-    root_names = lock_names(root_lock_text)
-    return {name: version for name, version, _ in locked_sources(fuzz_lock_text) if name not in root_names}
+    """Return {name: {versions}} of sourced packages that the root lock does not contain."""
+    fuzz_names = lock_names(fuzz_lock_text) - lock_names(root_lock_text)
+    return versions_by_name(fuzz_lock_text, fuzz_names)
 
 
 def pins_to_restore(old_pins, new_text):
-    """Return [(name, new_version, old_version)] for remembered pins that resolved differently."""
-    current = {}
-    for name, version, _ in locked_sources(new_text):
-        current.setdefault(name, set()).add(version)
+    """Return [(name, new_version, old_version)] for remembered pins that resolved differently.
+
+    A crate locked at several versions is restored only when exactly one version moved;
+    anything else is ambiguous and raises ValueError so it is resolved by hand.
+    """
+    current = versions_by_name(new_text, set(old_pins))
     restore = []
-    for name, old in sorted(old_pins.items()):
-        versions = current.get(name)
-        if not versions or old in versions:
+    for name, old_versions in sorted(old_pins.items()):
+        moved_from = old_versions - current.get(name, set())
+        moved_to = current.get(name, set()) - old_versions
+        if not moved_from or not moved_to:
             continue
-        for new in sorted(versions):
-            restore.append((name, new, old))
+        if len(moved_from) != 1 or len(moved_to) != 1:
+            raise ValueError(
+                f"{name} moved from {sorted(moved_from)} to {sorted(moved_to)}; pin it with cargo update --precise"
+            )
+        restore.append((name, moved_to.pop(), moved_from.pop()))
     return restore
 
 
@@ -115,20 +132,27 @@ def check(root):
     return 1 if failed else 0
 
 
-def sync(root):
+def sync(root, keep_pins=True):
     root_lock = Path(root) / "Cargo.lock"
     root_lock_text = root_lock.read_text(encoding="utf-8")
     for workspace in fuzz_workspaces(root):
         lock = workspace / "Cargo.lock"
         old_pins = (
-            fuzz_only_pins(lock.read_text(encoding="utf-8"), root_lock_text) if lock.is_file() else {}
+            fuzz_only_pins(lock.read_text(encoding="utf-8"), root_lock_text)
+            if keep_pins and lock.is_file()
+            else {}
         )
         lock.write_text(root_lock_text, encoding="utf-8", newline="")
         result = metadata(workspace, locked=False)
         if result.returncode != 0:
             print(f"::error file={lock}::cargo metadata failed: {result.stderr.strip()}")
             return 1
-        for name, new, old in pins_to_restore(old_pins, lock.read_text(encoding="utf-8")):
+        try:
+            restore = pins_to_restore(old_pins, lock.read_text(encoding="utf-8"))
+        except ValueError as error:
+            print(f"::error file={lock}::{error}")
+            return 1
+        for name, new, old in restore:
             update = cargo(
                 "update", "--manifest-path", str(workspace / "Cargo.toml"),
                 "-p", f"{name}@{new}", "--precise", old,
@@ -141,11 +165,14 @@ def sync(root):
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in {"check", "sync"}:
+    args = argv[1:]
+    if args not in (["check"], ["sync"], ["sync", "--update-fuzz-only"]):
         print(__doc__)
         return 2
     root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
-    return check(root) if argv[1] == "check" else sync(root)
+    if args[0] == "check":
+        return check(root)
+    return sync(root, keep_pins=len(args) == 1)
 
 
 if __name__ == "__main__":
