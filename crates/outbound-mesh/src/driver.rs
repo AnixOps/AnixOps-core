@@ -25,7 +25,12 @@ use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
 use crate::config::{
+<<<<<<< HEAD
     CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role, RoutePolicy, SecurityMode, Transport,
+=======
+    BidirectionalWaypoint, CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role,
+    RoutePolicy, SecurityMode, Transport,
+>>>>>>> origin/codex/1.4-t17-p2
 };
 use crate::direct;
 use crate::dns::{DnsSettings, Names};
