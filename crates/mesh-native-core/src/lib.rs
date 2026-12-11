@@ -8,7 +8,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub mod admission;
 pub mod asymmetric;
 pub mod authorization;
+pub mod data;
 pub mod fragment;
+pub mod handshake;
 pub mod symmetric;
 
 /// An owned 32-byte hash, key, or secret input cleared on drop.

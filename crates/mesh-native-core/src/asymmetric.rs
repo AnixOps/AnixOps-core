@@ -2,6 +2,8 @@
 
 use crate::SecretBytes;
 use core::fmt;
+#[cfg(test)]
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use ml_kem::kem::Decapsulate;
 use ml_kem::{
@@ -9,7 +11,7 @@ use ml_kem::{
 };
 use subtle::{Choice, ConstantTimeEq, ConstantTimeGreater};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Length of the X25519 public key and shared secret.
 pub const X25519_LEN: usize = 32;
@@ -44,7 +46,12 @@ impl fmt::Display for AsymmetricError {
 impl std::error::Error for AsymmetricError {}
 
 /// An X25519 private key for a static or ephemeral handshake role.
-pub struct X25519Secret(StaticSecret);
+pub struct X25519Secret {
+    private: StaticSecret,
+    public: Zeroizing<[u8; X25519_LEN]>,
+    #[cfg(test)]
+    dh_calls: AtomicUsize,
+}
 
 impl fmt::Debug for X25519Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -55,12 +62,24 @@ impl fmt::Debug for X25519Secret {
 impl X25519Secret {
     /// Import a static private key or construct an ephemeral key from fresh CSPRNG bytes.
     pub fn from_bytes(bytes: &SecretBytes) -> Self {
-        Self(StaticSecret::from(**bytes))
+        let private = StaticSecret::from(**bytes);
+        let public = Zeroizing::new(PublicKey::from(&private).to_bytes());
+        Self {
+            private,
+            public,
+            #[cfg(test)]
+            dh_calls: AtomicUsize::new(0),
+        }
     }
 
-    /// Return the encoded public key.
+    /// Return the public key computed at construction. Stage B only pays for `es`.
     pub fn public_key(&self) -> [u8; X25519_LEN] {
-        PublicKey::from(&self.0).to_bytes()
+        *self.public
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dh_calls(&self) -> usize {
+        self.dh_calls.load(Ordering::Relaxed)
     }
 
     /// Compute DH and reject an all-zero result (§3.6).
@@ -68,7 +87,9 @@ impl X25519Secret {
         let peer_public: [u8; X25519_LEN] = peer_public
             .try_into()
             .map_err(|_| AsymmetricError::InvalidLength)?;
-        let shared = self.0.diffie_hellman(&PublicKey::from(peer_public));
+        #[cfg(test)]
+        self.dh_calls.fetch_add(1, Ordering::Relaxed);
+        let shared = self.private.diffie_hellman(&PublicKey::from(peer_public));
         if bool::from(shared.as_bytes().ct_eq(&[0; X25519_LEN])) {
             return Err(AsymmetricError::AllZeroDh);
         }
@@ -157,7 +178,6 @@ impl MlKemEncapsulationKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroize::Zeroizing;
 
     fn decode_hex<const N: usize>(input: &str) -> Zeroizing<[u8; N]> {
         let mut bytes = Zeroizing::new([0; N]);
