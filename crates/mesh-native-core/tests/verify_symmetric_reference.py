@@ -1,8 +1,9 @@
-"""Reproduce T1 symmetric and DH fixtures using OpenSSL and libsodium in CI."""
+"""Reproduce primitive, transport and handshake fixtures independently in CI."""
 
 import ctypes
 from ctypes.util import find_library
 from pathlib import Path
+from struct import pack
 from subprocess import run
 
 import verify_handshake_reference
@@ -95,6 +96,8 @@ def check_vectors():
     equal("cookie reply", seal(digest(key + salt), 0, salt, bytes(range(32, 48))), protocol["enc_cookie"])
 
     check_data_vectors(protocol)
+    check_transport_datagrams()
+    check_replay_trace()
     check_probe_vectors(v4, net)
 
 
@@ -113,6 +116,61 @@ def check_data_vectors(protocol):
     packet = bytes.fromhex("6000000004d83b40") + endpoint + b"\x01" + endpoint + b"\x02" + bytes(1240)
     expected = bytes.fromhex((VECTORS / "v9_max.hex").read_text())
     equal("MTU 1363 data", seal(key, 2, header + (2).to_bytes(8, "little"), b"\0\0\x05" + packet), expected)
+
+
+def transport_wire(key, counter, plain):
+    header = pack("<B3xIQ", 4, 0x11223344, counter)
+    return header + seal(key, counter, header, plain)
+
+
+def check_transport_datagrams():
+    fixture = fields("v9_datagrams.hex")
+    mtu = int.from_bytes(fixture["mtu"], "little")
+    equal("V9 path MTU", fixture["path_mtu"], pack("<H", 1500))
+    equal("V9 IPv6 bearer", fixture["ip_version"], b"\x06")
+    equal("V9 reported datagram limit", mtu, 1500 - 48)
+    key = bytes(range(32))
+    equal("V9 key", fixture["key"], key)
+    size = mtu - 35
+    src = bytes.fromhex("fd000000000000000000000000000001")
+    dst = bytes.fromhex("fd000000000000000000000000000002")
+    ip = pack("!IHBB16s16s", 6 << 28, size - 40, 59, 64, src, dst)
+    ip += (bytes(range(256)) * 6)[:size - 40]
+    close = bytes.fromhex("0202007001")
+    cases = [
+        ("short", close),
+        ("maximum", pack("<BH", 0, size) + ip),
+        ("keepalive", b""),
+        ("padded", close.ljust(16, b"\0")),
+        ("nonzero_padding", close.ljust(15, b"\0") + b"\x01"),
+    ]
+    for counter, (name, plain) in enumerate(cases):
+        equal("V9 " + name, fixture[name], transport_wire(key, counter, plain))
+
+
+def check_replay_trace():
+    seen = set()
+    highest = -1
+    for line in (VECTORS / "v10_replay.tsv").read_text().splitlines():
+        number, expected, wire = line.split()
+        counter = int(number)
+        authentic = transport_wire(bytes(range(32, 64)), counter, b"")
+        if counter >= (1 << 64) - (1 << 13) - 1:
+            outcome = "exhausted"
+        elif counter <= highest - 4096:
+            outcome = "too_old"
+        elif counter in seen:
+            outcome = "duplicate"
+        elif bytes.fromhex(wire) != authentic:
+            outcome = "bad_tag"
+        else:
+            outcome = "accept"
+            highest = max(highest, counter)
+            seen.add(counter)
+        equal("V10 disposition " + number, outcome, expected)
+        if outcome == "bad_tag":
+            authentic = authentic[:-1] + bytes([authentic[-1] ^ 1])
+        equal("V10 datagram " + number, bytes.fromhex(wire), authentic)
 
 
 def check_probe_vectors(v4, net):

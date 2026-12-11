@@ -6,6 +6,7 @@ use core::{fmt, ops::Deref};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod asymmetric;
+pub mod data;
 pub mod handshake;
 pub mod symmetric;
 
