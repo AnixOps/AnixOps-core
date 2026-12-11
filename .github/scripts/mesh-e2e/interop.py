@@ -448,14 +448,18 @@ def i12_automatic_direct(lab):
     y_m.reach(V1, 20)
 
 
-def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listeners=("tcp", "udp")):
+def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listeners=("tcp", "udp"),
+                  stun_server=False):
     """Y (ours, role access, no listener, only peer Z) wants a direct link to
     X, a listening full node on the same segment, while Z (original, the
     bootstrap) is the only relay. Access nodes try on demand (spec §20.2): Y
     pings X, which makes X a member with recent traffic. Y's status must show
     X as connection `direct`, hops 0, `direct.state = connected`. On failure
     the error carries Y's `members`/`direct` entry and the end of Y's stderr
-    (punch debug lines)."""
+    (punch debug lines). With `stun_server` Y lists one public node of ours
+    (a separate network, not a member) in `node.stun`: the original Z does
+    not answer STUN, so Y's only STUN source is that one server, from which
+    its mapped address is known but cone and symmetric cannot be told apart."""
     x_m, z_m = lab.machine("x"), lab.machine("z")
     lab.segment("wan1", WAN1)
     _, wx = lab.attach(x_m, "wan1", 1)
@@ -471,7 +475,16 @@ def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listener
         ours(lab, x_m, "X", V1, peers=[(wz, "tcp")], listen=True)
     else:
         start_peer(lab, x_m, "X", va(V1), dial=[(wz, "tcp")], listeners=x_listeners)
-    y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=False, role="access", debug=True)
+    if stun_server:
+        s_m = lab.machine("s")
+        _, ws = lab.attach(s_m, "wan1", 4)
+        ours(lab, s_m, "S", "10.126.127.4", network="lab-stun", listen=True)
+        config = mesh_config(lab, "Y", NETWORK, va(V2), kind="legacy", secure=False,
+                             cipher="aes-gcm", peers=[(wz, "tcp")], listen=False,
+                             role="access", node_extra={"stun": [f"{ws}:{LISTEN_PORT}"]})
+        y = lab.node(y_m, "Y", config, debug=True).start()
+    else:
+        y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=False, role="access", debug=True)
     reach(lab, y_m, V1)
 
     def x_member(status):
@@ -530,7 +543,7 @@ def i17_nat_access_udp(lab):
 def i18_nat_access_no_listener(lab):
     """As I16 with X having no listener (it only dials Z): Y needs NAT
     measurement and a punch."""
-    access_direct(lab, x_ours=False, nat=True, x_listeners=())
+    access_direct(lab, x_ours=False, nat=True, x_listeners=(), stun_server=True)
 
 
 def i19_nat_access_tcp_relay(lab):

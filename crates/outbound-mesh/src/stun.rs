@@ -456,6 +456,23 @@ impl NatClass {
     }
 }
 
+/// [`crate::direct::punch_decision`] for a node whose own NAT type may be
+/// unknown but whose mapped address was measured (spec §20.3.1 item 1): it is
+/// behind a NAT and knows where to tell the member to send; only one server
+/// IP answered, so cone and symmetric cannot be told apart. It tries as a
+/// cone would unless the member is symmetric; a failed attempt backs off as
+/// usual.
+pub fn punch_decision_mapped(
+    own: NatClass,
+    own_mapped: bool,
+    peer: NatClass,
+) -> crate::direct::PunchDecision {
+    if own == NatClass::Unknown && own_mapped && peer != NatClass::Symmetric {
+        return crate::direct::PunchDecision::Go;
+    }
+    crate::direct::punch_decision(own, peer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +865,33 @@ mod tests {
         }
         assert_eq!(NatClass::from_wire(10), NatClass::Unknown);
         assert_eq!(NatClass::from_wire(-1), NatClass::Unknown);
+    }
+
+    #[test]
+    fn unknown_nat_with_a_mapping_punches_unless_the_member_is_symmetric() {
+        use crate::direct::{punch_decision, PunchDecision, Reason};
+        use NatClass::{Cone, Open, Symmetric, Unknown};
+        for peer in [Open, Cone, Unknown] {
+            assert_eq!(punch_decision_mapped(Unknown, true, peer), PunchDecision::Go);
+        }
+        assert_eq!(
+            punch_decision_mapped(Unknown, true, Symmetric),
+            PunchDecision::Skip(Some(Reason::NatUnknown))
+        );
+        // Without a mapping nothing changes.
+        assert_eq!(
+            punch_decision_mapped(Unknown, false, Cone),
+            PunchDecision::Skip(Some(Reason::NatUnknown))
+        );
+        assert_eq!(
+            punch_decision_mapped(Unknown, false, Unknown),
+            PunchDecision::Skip(None)
+        );
+        // A classified node is judged as before.
+        assert_eq!(punch_decision_mapped(Open, true, Open), punch_decision(Open, Open));
+        assert_eq!(
+            punch_decision_mapped(Symmetric, true, Symmetric),
+            punch_decision(Symmetric, Symmetric)
+        );
     }
 }

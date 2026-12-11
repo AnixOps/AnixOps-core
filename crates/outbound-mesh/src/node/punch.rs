@@ -100,7 +100,7 @@ impl Node {
         let peer_raw = self.sync.info(peer).map(|info| info.udp_nat);
         let own_info = self.nat.info();
         let own_mapped = own_info.mapped_v4.is_some() || own_info.mapped_v6.is_some();
-        let decision = direct::punch_decision_mapped(own, own_mapped, peer_class);
+        let decision = crate::stun::punch_decision_mapped(own, own_mapped, peer_class);
         punch_trace!(
             "member {peer} attempt {attempt}: candidates failed ({}); own NatType {own_raw} ({}, mapped {own_mapped}), \
              member udp_nat {peer_raw:?} ({}), disable_p2p {:?}: {decision:?}",
