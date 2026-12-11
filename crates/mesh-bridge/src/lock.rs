@@ -156,7 +156,7 @@ mod tests {
         use std::os::unix::fs::DirBuilderExt;
 
         let path = private_dir("lock-old-path");
-        let dir = HostDir::at(path.join(crate::hostdir::HOST_DIR_NAME));
+        let dir = HostDir::for_run_base(&path);
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(dir.path())

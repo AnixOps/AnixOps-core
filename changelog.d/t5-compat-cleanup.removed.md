@@ -1,0 +1,1 @@
+- 内核 0.6 移除了对主机目录外的组网锁与活动标记的兼容。仅使用旧锁的进程与新版在同一主机上运行时无法互斥。若主机曾有节点仅使用旧式路径，或仍存在 `/run/anixops-mesh-host.lock`、`/run/anixops-mesh-bridge-active`、`/var/run/anixops-mesh-host.lock` 或 `/var/run/anixops-mesh-bridge-active`，升级前须停止所有节点进程及其自动重启。存在旧文件时，以 root 运行 v0.5.2 的 `anixops-mesh restore-host`，确认成功且两个旧活动标记路径均无残留后再启动新版。操作步骤见 `docs/manual-intervention.md` 的「旧式主机锁与活动标记清理」。

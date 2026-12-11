@@ -17,7 +17,7 @@ STATE_DIR=/etc/anixops-mesh
 SERVICE=/usr/libexec/anixops-mesh/service
 FIREWALL=/usr/libexec/anixops-mesh/firewall
 PROGRAM=/usr/bin/anixops-mesh
-# 程序通过 host-dir 报告主机锁与活动标记所在的目录。
+# The host-dir command reports the directory containing the host lock and active mark.
 HOST_DIR=
 # The user the program runs as (created by the package from Require-User).
 # It owns the state directory; the program becomes it by itself when root

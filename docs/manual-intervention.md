@@ -589,7 +589,15 @@ checksum/manifest、attestation、release notes、rollback 和 publish eligibili
 
 ## 旧版节点程序读不出新版主机标记（运维）
 
-内核 0.4 起，Linux 完整节点（`anixops-mesh run`）在开启 IPv4 转发前，会在主机标记 `/run/anixops-mesh-host/bridge-active` 中写入字段 `ipv4_forward_was_off`，以便崩溃后的清理或 `restore-host` 把转发恢复为 0。旧版节点程序（包括旧版 `anixcore` 的外部网络桥接）不认识这个字段，会把标记当作读不出：表照常删除，但标记保留，外部网络桥接一直被拒绝启动（`external_bridge_cleanup_failed`）。同一台主机上新旧版本混用，或从新版降级到旧版时，先停止所有节点程序，确认没有进程持有 `/run/anixops-mesh-host/host.lock`，再执行新版的 `anixops-mesh restore-host`（会按标记恢复转发并删除标记）；没有新版程序时手工删除该标记文件，并按需自行确认 `net.ipv4.ip_forward` 的取值。标记位于 `/run`，重启主机后也会消失。从仅使用旧路径的 0.4.x 升级时，须在替换程序前停用旧服务并确认所有旧进程已退出，再用旧版完成主机清理，避免两版同时修改主机规则。
+内核 0.4 起，Linux 完整节点（`anixops-mesh run`）在开启 IPv4 转发前，会在主机标记 `/run/anixops-mesh-host/bridge-active` 中写入字段 `ipv4_forward_was_off`，以便崩溃后的清理或 `restore-host` 把转发恢复为 0。旧版节点程序（包括旧版 `anixcore` 的外部网络桥接）不认识这个字段，会把标记当作读不出：表照常删除，但标记保留，外部网络桥接一直被拒绝启动（`external_bridge_cleanup_failed`）。同一台主机上新旧版本混用，或从新版降级到旧版时，先停止所有节点程序，确认没有进程持有 `/run/anixops-mesh-host/host.lock`，再执行新版的 `anixops-mesh restore-host`（会按标记恢复转发并删除标记）；没有新版程序时手工删除该标记文件，并按需自行确认 `net.ipv4.ip_forward` 的取值。标记位于 `/run`，重启主机后也会消失。
+
+## 旧式主机锁与活动标记清理（运维）
+
+从 0.6 起，节点只使用主机目录内的锁和活动标记。仅使用旧锁的进程与新版在同一主机上运行时无法互斥。若同机曾有节点仅使用旧式路径，或发现 `/run/anixops-mesh-host.lock`、`/run/anixops-mesh-bridge-active`、`/var/run/anixops-mesh-host.lock` 或 `/var/run/anixops-mesh-bridge-active`，升级前按以下步骤处理。
+
+1. 停止同机所有节点服务和手工运行的节点进程，暂停服务管理器、容器编排器等负责拉起它们的管理程序或相关自动重启配置，确认所有节点进程已退出。
+2. 有旧文件时，在原节点的挂载与网络命名空间中，以 root 使用与主机架构匹配的 **v0.5.2** 发布二进制，按绝对路径执行 `/path/to/v0.5.2/anixops-mesh restore-host`。若 `/run` 为目录（包括指向目录的符号链接），该命令读取 `/run` 下的旧标记，否则读取 `/var/run` 下的旧标记。持锁后，命令清理残留桥接和路由表及相关连接跟踪条目，按标记恢复 IPv4 转发，并删除已清理的活动标记。旧锁文件可以保留。
+3. 确认命令退出码为 0、输出含 `"restored": true`，并确认 `/run/anixops-mesh-bridge-active` 与 `/var/run/anixops-mesh-bridge-active` 均不存在（含符号链接），再启动新版。若命令失败或任一标记仍存在，保持服务停止。按诊断检查锁、标记可读性、nftables、连接跟踪和 IPv4 转发恢复情况。若标记位于命令未选用的独立运行时目录，先在能看到原运行时目录的挂载命名空间中执行清理。若诊断含 `lost`，还须按[外部网络桥接清理步骤](#外部网络桥接节点的主机防火墙与-ipv6-转发管理员)处理残留连接，旧标记中的记录可能已转移到主机目录内的 `bridge-active`。
 
 ## 合并队列的一次性设置（机主）
 

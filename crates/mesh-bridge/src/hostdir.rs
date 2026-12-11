@@ -60,7 +60,11 @@ pub fn run_base() -> PathBuf {
 
 /// The host directory of this machine: [`HOST_DIR_NAME`] under [`run_base`].
 pub fn host_dir_path() -> PathBuf {
-    run_base().join(HOST_DIR_NAME)
+    host_dir_under(&run_base())
+}
+
+fn host_dir_under(run_base: &Path) -> PathBuf {
+    run_base.join(HOST_DIR_NAME)
 }
 
 /// The reason this process cannot take the host lock; carried inside an
@@ -118,7 +122,12 @@ pub struct HostDir {
 impl HostDir {
     /// 使用本机的主机目录路径 [`host_dir_path`]，首次使用时才打开目录。
     pub fn host() -> Self {
-        Self::at(host_dir_path())
+        Self::for_run_base(&run_base())
+    }
+
+    /// 根据运行时根目录配置主机目录。
+    pub(crate) fn for_run_base(run_base: &Path) -> Self {
+        Self::at(host_dir_under(run_base))
     }
 
     /// 指定主机目录路径，供测试和工具使用。
@@ -154,7 +163,7 @@ mod run_base_tests {
     fn run_is_used_when_it_is_a_directory() {
         assert_eq!(run_base_for(true), Path::new("/run"));
         assert_eq!(
-            run_base_for(true).join(HOST_DIR_NAME),
+            host_dir_under(run_base_for(true)),
             Path::new("/run/anixops-mesh-host")
         );
     }
@@ -163,7 +172,7 @@ mod run_base_tests {
     fn var_run_is_used_when_run_is_not_a_directory() {
         assert_eq!(run_base_for(false), Path::new("/var/run"));
         assert_eq!(
-            run_base_for(false).join(HOST_DIR_NAME),
+            host_dir_under(run_base_for(false)),
             Path::new("/var/run/anixops-mesh-host")
         );
     }
