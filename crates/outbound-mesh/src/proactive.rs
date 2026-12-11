@@ -155,12 +155,16 @@ mod tests {
     /// Rounds until `ask` is empty, making each asked member a neighbour
     /// in the next round (the attempt succeeded); `up` collects them.
     fn settle(connector: &mut Connector, now: Instant, total: u32, up: &mut Vec<u32>) {
+        let mut quiet = 0;
         for _ in 0..40 {
             let members: Vec<MemberFacts> = (1..=total)
                 .map(|peer| facts(peer, up.contains(&peer)))
                 .collect();
             let plan = connector.round(now, &members);
-            if plan.ask.is_empty() {
+            // The round after an attempt succeeded still counts it as one
+            // in progress: two rounds without a request mean it is settled.
+            quiet = if plan.ask.is_empty() { quiet + 1 } else { 0 };
+            if quiet == 2 {
                 return;
             }
             // Two at a time: the attempt limit.
