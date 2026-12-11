@@ -11,7 +11,10 @@ pub mod authorization;
 pub mod data;
 pub mod fragment;
 pub mod handshake;
+pub mod session;
 pub mod symmetric;
+
+mod session_retry;
 
 /// An owned 32-byte hash, key, or secret input cleared on drop.
 pub struct SecretBytes(Zeroizing<[u8; 32]>);

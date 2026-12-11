@@ -26,7 +26,52 @@ ECMAScript kept the full history, deriving the bound from the fifth-largest
 accepted value before each candidate. Both applied the absolute and lateness
 windows in §3.7. The Rust contract test consumes both columns in CI.
 
-## T1 fixtures
+## V15 session and timer fixtures
+
+The expected values come from §3.10 and the maintainer's T7(a) and T7(b)
+rulings dated 2026-12-11. The session traces were derived by following
+the slots separately at the initiator and responder. For the timer traces,
+the four base waits are 5,000, 10,000, 20,000 and 40,000 milliseconds. Each
+wait is scaled by `(100 + jitter_percent) / 100`, then added to the preceding
+send time. The resulting sequences after the first send are 4,000, 12,000,
+28,000 and 60,000 ms at −20%, and 6,000, 18,000, 42,000 and 90,000 ms at
++20%. The send at 90,000 ms is suppressed. An authenticated response at that
+same instant precedes the window expiration. Count thresholds are exactly
+`2^60` and `2^64 - 2^13 - 1`. Packet-bearing rekey rows still allow traffic on
+the old session. Age-based rejection retires the session and clears its keys.
+
+- `v15-sessions.txt` gives the case, time in milliseconds, side (`I` or `R`),
+  group, operation, session ID, carrier, expected slot, confirmation output,
+  and additional slot assertions. Each case begins with fresh peers. Only the
+  initiator supplies a group to identify its logical attempt or race.
+  Responder rows use `-`. In `late-stage`, the second carrier's message 1
+  arrives after the first session is confirmed. The responder promotes the
+  newly staged session when it confirms and moves the old current to previous.
+  Under the §3.10 convergence rule, the initiator promotes B on its first
+  authenticated non-keepalive data on B. At B's former standby deadline both
+  peers still use B. In `race-split`, data on responder standby A leaves B current.
+  `stage` represents the responder creating `next` and sending message 2. `response` delivers a valid message 2
+  at the initiator. `confirm` delivers an authenticated confirmation packet at
+  the responder. `receive` accepts a later authenticated packet by session ID.
+  `poll` advances timers and inspects the named session. `removed` requires the
+  named session to be absent. The last column contains comma-separated
+  `id:slot` assertions, or `-` when there is no additional assertion.
+- `v15-timers.txt` gives the case, injected jitter percentage, time in
+  milliseconds, input and expected action. `start` starts a new attempt;
+  `tick` services due timers, `traffic` requests a traffic-triggered attempt,
+  and `response` supplies a valid message 2. `send` emits a message 1,
+  `fail` ends the attempt and starts cooldown, `complete` ends the attempt
+  successfully, and `idle` emits nothing. For a case with multiple events
+  at the same instant, the rows specify event order.
+- `v15-thresholds.txt` treats each age, count or delay as an independent case.
+  `live` permits traffic without triggering rekey, `rekey` permits traffic
+  and starts rekey, and `reject` rejects the packet. `keepalive` expects one
+  empty data packet after an authenticated nonempty packet and no intervening
+  outgoing traffic.
+
+## Byte fixtures
+
+### T1 fixtures
 
 | Fixture | Provenance |
 | --- | --- |
