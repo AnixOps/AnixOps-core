@@ -151,11 +151,11 @@ fn two_sided_races_and_retries() {
         let mut emitted = false;
         match op {
             "stage" => {
-                let s = session_at(table, Role::Responder, carrier(bearer), now);
+                let s = session_at(table, id, Role::Responder, carrier(bearer), now);
                 assert!(peer.install_responder(now, s));
             }
             "response" => {
-                let s = session_at(table, Role::Initiator, carrier(bearer), now);
+                let s = session_at(table, id, Role::Initiator, carrier(bearer), now);
                 let kept = peer.install_initiator(now, s, round(group), |codec| {
                     emitted = true;
                     codec.seal()
