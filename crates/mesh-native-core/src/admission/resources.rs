@@ -1,20 +1,13 @@
 //! Bounded responder slot and work budgets (§3.7). Times are monotonic milliseconds.
-use super::limits::{can_reserve, Slots};
+use super::limits::{Permit, Slots};
 use super::{Known, Source};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Platform {
-    Desktop,
-    OpenWrt,
-    Android,
-    Ios,
-}
+pub use crate::fragment::Platform;
 
 impl Platform {
-    fn value(self, values: [u32; 4]) -> u32 {
+    pub(super) fn value(self, values: [u32; 4]) -> u32 {
         values[self as usize]
     }
 }
@@ -23,6 +16,7 @@ impl Platform {
 enum Origin {
     Address(IpAddr),
     Link(u32),
+    ForwardedNode(u32, u32),
 }
 
 pub(super) fn prefixes(ip: IpAddr) -> (IpAddr, IpAddr) {
@@ -39,31 +33,21 @@ pub(super) fn prefixes(ip: IpAddr) -> (IpAddr, IpAddr) {
     }
 }
 
-fn direct(source: Source) -> Option<IpAddr> {
+/// A direct prefix has a subnet cap. A forwarded node shares its link peer's cap.
+fn source_groups(source: Source) -> (Origin, Origin) {
     match source {
-        Source::Udp(addr) | Source::Tcp(addr) | Source::Quic(addr) => Some(addr.ip()),
-        Source::Forwarded { .. } => None,
+        Source::Udp(addr) | Source::Tcp(addr) | Source::Quic(addr) => {
+            let (prefix, subnet) = prefixes(addr.ip());
+            (Origin::Address(prefix), Origin::Address(subnet))
+        }
+        Source::Forwarded { peer, src_node, .. } => {
+            (Origin::ForwardedNode(peer, src_node), Origin::Link(peer))
+        }
     }
 }
 
-struct Charge {
-    source: Source,
-    reservation: Option<Known>,
-    unverified: bool,
-}
-
-/// Hold in the reassembly slot. Dropping it on any exit releases all associated quotas.
-#[must_use]
-pub struct SlotPermit {
-    _token: Arc<()>,
-    reserved: bool,
-}
-
-impl SlotPermit {
-    pub fn is_reserved(&self) -> bool {
-        self.reserved
-    }
-}
+/// Holds the source and address-verification quota for an active reassembly.
+pub type SlotPermit = Permit<(Source, bool)>;
 
 // Units are milliseconds times tokens/second. A stored balance is the virtual time
 // when the bucket will be completely refilled. One token advances it by 1000.
@@ -97,7 +81,7 @@ impl Meters {
 
 pub struct Resources {
     platform: Platform,
-    slots: Slots<Charge>,
+    slots: Slots<(Source, bool)>,
     // Per-node stage C accounting is independent of unauthenticated source cardinality.
     primary: Meters,
     aggregate: Meters,
@@ -110,7 +94,7 @@ impl Resources {
     pub fn new(platform: Platform) -> Self {
         Self {
             platform,
-            slots: Slots::new(platform.value([64, 32, 16, 8]) as usize),
+            slots: Slots::new(platform.reassembly_slots()),
             primary: Meters::default(),
             aggregate: Meters::default(),
             members: Meters::default(),
@@ -132,44 +116,22 @@ impl Resources {
     }
 
     pub fn unverified(&self) -> usize {
-        self.slots.active().filter(|s| s.unverified).count()
+        self.slots
+            .active()
+            .filter(|((_, unverified), _)| *unverified)
+            .count()
     }
 
     fn source_available(&self, source: Source) -> bool {
-        if let Source::Forwarded { peer, src_node, .. } = source {
-            let mut total = 0;
-            let mut claimed = 0;
-            for slot in self.slots.active() {
-                if let Source::Forwarded {
-                    peer: other,
-                    src_node: node,
-                    ..
-                } = slot.source
-                {
-                    if other == peer {
-                        total += 1;
-                        claimed += usize::from(node == src_node);
-                    }
-                }
-            }
-            return total < self.pool_limit() / 8 && claimed < 2;
-        }
-        let Some(ip) = direct(source) else {
-            return false;
+        let (primary, aggregate) = source_groups(source);
+        let cap = if matches!(aggregate, Origin::Link(_)) {
+            self.pool_limit() / 8
+        } else {
+            8
         };
-        let (primary, secondary) = prefixes(ip);
-        let mut local = 0;
-        let mut aggregate = 0;
-        for (p, s) in self
-            .slots
-            .active()
-            .filter_map(|c| direct(c.source))
-            .map(prefixes)
-        {
-            local += usize::from(primary == p);
-            aggregate += usize::from(secondary == s);
-        }
-        local < 2 && aggregate < 8
+        let groups = || self.slots.active().map(|((s, _), _)| source_groups(*s));
+        groups().filter(|(p, _)| *p == primary).count() < 2
+            && groups().filter(|(_, a)| *a == aggregate).count() < cap
     }
 
     /// The caller has already verified MAC1. `verified_address` includes connection
@@ -186,33 +148,12 @@ impl Resources {
             return None;
         }
         let unverified = !source.connected() && !verified_address;
-        let reserved = pool / 4;
-        let owners = self.slots.active().filter_map(|s| s.reservation);
-        let reservation = (!unverified
-            && can_reserve(known, reserved, (reserved / 4).clamp(1, 2), owners))
-        .then_some(known);
-        if reservation.is_none()
-            && self
-                .slots
-                .active()
-                .filter(|s| s.reservation.is_none())
-                .count()
-                >= pool - pool / 4
-        {
-            return None;
-        }
         if unverified && self.unverified() >= pool / 4 {
             return None;
         }
-        let token = self.slots.claim(Charge {
-            source,
-            reservation,
-            unverified,
-        })?;
-        Some(SlotPermit {
-            _token: token,
-            reserved: reservation.is_some(),
-        })
+        let known = if unverified { Known::Unknown } else { known };
+        self.slots
+            .reserve((source, unverified), known, (pool / 16).clamp(1, 2))
     }
 
     pub fn cookie(&mut self, now: u64, source: Source, candidate_known: bool) -> bool {

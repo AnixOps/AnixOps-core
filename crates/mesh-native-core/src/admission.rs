@@ -3,10 +3,9 @@
 //! Expire reassembly slots before inspecting an incoming packet. For a first
 //! fragment, call [`Admission::inspect_first`]. Only [`Disposition::Cookie`]
 //! produces a reply, sent on the triggering path. On admission, give the
-//! reassembler the result of [`Admission::admit_slot`] as its slot context,
-//! together with the first fragment's verified MAC2 flag. Authenticate later
-//! fragments with [`Admission::verifies_mac1`], and use
-//! [`Admission::verifies_tail_mac2`] when the slot requires a MAC2.
+//! reassembler the [`AdmittedSlot`] from [`Disposition::Proceed`] as its slot context.
+//! Route later fragments through [`Admission::receive_tail`]. The T3 pool locates
+//! the slot and calls the T4 policy before checking coverage or copying bytes.
 //! Transfer the completed message and its original [`AdmittedSlot`] to
 //! [`Admission::try_enqueue`]. Dropping the context on expiry or conflict
 //! releases its quota. Report occupancy changes with [`Admission::refresh_load`].
@@ -19,8 +18,12 @@ mod worker;
 
 pub use cookie::{CookieSecrets, HandshakeMac, InitiatorCookie, COOKIE_REPLY_LEN};
 pub use resources::{Platform, Resources, SlotPermit};
-pub use worker::{AdmissionTime, ConnectionAction, ConnectionState, ResponderHandshake, Response};
+pub use worker::{
+    AdmissionTime, ConnectionAction, ConnectionState, PendingConfirmation, ResponderHandshake,
+    Response,
+};
 
+use crate::fragment::{Carrier, Fragment, MessageKind, ReassemblyPool, Receive};
 use std::collections::{HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
@@ -42,6 +45,15 @@ pub enum Source {
 }
 
 impl Source {
+    /// Build the T3 parser's carrier from transport metadata.
+    pub fn carrier(self, mtu: usize) -> Carrier {
+        match self {
+            Self::Tcp(_) => Carrier::Tcp,
+            Self::Forwarded { .. } => Carrier::Forwarded,
+            Self::Udp(_) | Self::Quic(_) => Carrier::Datagram { mtu },
+        }
+    }
+
     fn connected(self) -> bool {
         matches!(self, Self::Tcp(_) | Self::Quic(_))
     }
@@ -75,153 +87,64 @@ impl EndpointEvidence<'_> {
             Source::Udp(address) | Source::Tcp(address) | Source::Quic(address) => address,
         };
         let ip = address.ip();
-        let sessions = self
-            .sessions
-            .iter()
-            .filter(|(endpoint, _)| endpoint.ip() == ip);
-        if let Some(peer) = sole_peer(
-            sessions
-                .clone()
-                .filter(|(endpoint, _)| *endpoint == address)
-                .map(|(_, peer)| *peer),
-        ) {
-            return Known::Member(peer);
+        let sessions = |exact: bool| {
+            self.sessions.iter().filter_map(move |&(endpoint, peer)| {
+                (endpoint.ip() == ip && (!exact || endpoint == address)).then_some(peer)
+            })
+        };
+        let registrations = |verified_only: bool| {
+            self.registered
+                .iter()
+                .filter_map(move |&(endpoint, peer, verified)| {
+                    (endpoint == ip && (!verified_only || verified)).then_some(peer)
+                })
+        };
+        if let Some(owner @ Known::Member(_)) = owner(ip, sessions(true)) {
+            return owner;
         }
-        if let Some(peer) = sole_peer(sessions.clone().map(|(_, peer)| *peer)) {
-            return Known::Member(peer);
-        }
-        let registrations = self
-            .registered
-            .iter()
-            .filter(|(endpoint, _, _)| *endpoint == ip);
-        if let Some(peer) = sole_peer(
-            registrations
-                .clone()
-                .filter(|(_, _, verified)| *verified)
-                .map(|(_, peer, _)| *peer),
-        ) {
-            return Known::Member(peer);
-        }
-        if sessions.count() == 0 {
-            if let Some(peer) = sole_peer(registrations.clone().map(|(_, peer, _)| *peer)) {
-                return Known::Member(peer);
-            }
-            if registrations.count() == 0 {
-                return Known::Unknown;
-            }
-        }
-        Known::Shared(ip)
+        owner(ip, registrations(true))
+            .or_else(|| owner(ip, sessions(false)))
+            .or_else(|| owner(ip, registrations(false)))
+            .unwrap_or(Known::Unknown)
     }
 }
 
-fn sole_peer(mut peers: impl Iterator<Item = u32>) -> Option<u32> {
+/// Empty evidence falls through. Conflicting owners at a given precedence share the address.
+fn owner(ip: IpAddr, mut peers: impl Iterator<Item = u32>) -> Option<Known> {
     let first = peers.next()?;
-    peers.all(|peer| peer == first).then_some(first)
-}
-
-/// Authentication fields borrowed from a checked §3.2 message 1 fragment.
-pub struct FragmentAuthentication<'a> {
-    source: Source,
-    header_and_data: &'a [u8],
-    through_mac1: &'a [u8],
-    mac1: &'a [u8; 16],
-    mac2: &'a [u8; 16],
-    sender_index: u32,
-    frag_idx: u8,
-    frag_count: u8,
-    total_len: u16,
-}
-
-impl<'a> FragmentAuthentication<'a> {
-    /// `mtu` is the available datagram size for UDP and QUIC.
-    pub fn parse(packet: &'a [u8], source: Source, mtu: usize) -> Option<Self> {
-        if packet.len() <= 48 || packet[0] != 1 || packet[3] != 0 || packet[8..12] != [0; 4] {
-            return None;
-        }
-        let (through_mac1, mac2) = packet.split_last_chunk::<16>()?;
-        let (header_and_data, mac1) = through_mac1.split_last_chunk::<16>()?;
-        let sender_index = u32::from_le_bytes(packet[4..8].try_into().ok()?);
-        let (frag_idx, frag_count) = (packet[1], packet[2]);
-        let total_len = u16::from_le_bytes(packet[12..14].try_into().ok()?);
-        let offset = usize::from(u16::from_le_bytes(packet[14..16].try_into().ok()?));
-        let len = header_and_data.len() - 16;
-        if sender_index == 0
-            || frag_idx >= frag_count
-            || frag_count > 3
-            || !(1530..=2072).contains(&total_len)
-            || offset + len > usize::from(total_len)
-        {
-            return None;
-        }
-        let fragment = Self {
-            source,
-            header_and_data,
-            through_mac1,
-            mac1,
-            mac2,
-            sender_index,
-            frag_idx,
-            frag_count,
-            total_len,
-        };
-        fragment.fits_carrier(mtu, len).then_some(fragment)
-    }
-
-    fn fits_carrier(&self, mtu: usize, len: usize) -> bool {
-        let total = usize::from(self.total_len);
-        let max = match self.source {
-            Source::Tcp(_) => {
-                return self.frag_count == 1
-                    && len == total
-                    && bool::from(self.mac2.ct_eq(&[0; 16]));
-            }
-            Source::Forwarded { .. } => 960,
-            Source::Udp(_) | Source::Quic(_) => mtu.saturating_sub(48).min(1152),
-        };
-        self.frag_count >= 2
-            && max >= 691
-            && len <= max
-            && total <= usize::from(self.frag_count) * max
-            && (self.frag_idx + 1 == self.frag_count || len >= 691)
-    }
+    Some(if peers.all(|peer| peer == first) {
+        Known::Member(first)
+    } else {
+        Known::Shared(ip)
+    })
 }
 
 /// The only packet emitted by front-door admission is a rate-limited cookie reply on `Source`.
 pub enum Disposition {
     Drop,
     Cookie([u8; COOKIE_REPLY_LEN]),
-    Proceed(FragmentAdmission),
+    Proceed(AdmittedSlot),
 }
 
-/// Retain the first fragment's admission data in its reassembly slot.
-pub struct FragmentAdmission {
+struct FirstFragment {
     source: Source,
     known: Known,
     sender_index: u32,
     local_key: usize,
-    frag_count: u8,
-    total_len: u16,
-    verified_address: bool,
-    mac2_verified: bool,
-}
-
-impl FragmentAdmission {
-    pub fn mac2_verified(&self) -> bool {
-        self.mac2_verified
-    }
 }
 
 /// First-fragment decisions and the quota lease held by a reassembly slot.
 /// Transfer this value to the work queue only after exact reassembly succeeds.
 #[must_use]
 pub struct AdmittedSlot {
-    first: FragmentAdmission,
+    first: FirstFragment,
     permit: SlotPermit,
+    mac2_verified: bool,
 }
 
 impl AdmittedSlot {
-    pub fn first(&self) -> &FragmentAdmission {
-        &self.first
+    pub fn mac2_verified(&self) -> bool {
+        self.mac2_verified
     }
 }
 
@@ -243,35 +166,53 @@ impl Hash for DedupKey {
 
 struct Recent {
     keys: HashSet<DedupKey, BuildHasherDefault<DefaultHasher>>,
-    entries: VecDeque<(u64, DedupKey)>,
-    limit: usize,
+    entries: [VecDeque<(u64, DedupKey)>; 3],
+    limits: [usize; 3],
+}
+
+enum DedupLane {
+    Shared,
+    KnownChallenge,
+    VerifiedKnown,
 }
 
 impl Recent {
     fn new(limit: usize) -> Self {
+        let reserve = limit / 8;
+        let limits = [limit - 2 * reserve, reserve, reserve];
         Self {
             keys: HashSet::default(),
-            entries: VecDeque::with_capacity(limit),
-            limit,
+            entries: limits.map(VecDeque::with_capacity),
+            limits,
         }
     }
 
-    fn insert(&mut self, now_ms: u64, key: DedupKey) -> bool {
-        while self
-            .entries
-            .front()
-            .is_some_and(|(time, _)| now_ms.saturating_sub(*time) >= 10_000)
-        {
-            if let Some((_, expired)) = self.entries.pop_front() {
-                self.keys.remove(&expired);
+    fn fresh(&mut self, now_ms: u64, key: DedupKey) -> bool {
+        for bucket in &mut self.entries {
+            while bucket
+                .front()
+                .is_some_and(|(time, _)| now_ms.saturating_sub(*time) >= 10_000)
+            {
+                if let Some((_, expired)) = bucket.pop_front() {
+                    self.keys.remove(&expired);
+                }
             }
         }
-        // Preserve the ten-second replay horizon even when the fixed cache is full.
-        if self.entries.len() >= self.limit || !self.keys.insert(key) {
-            return false;
+        !self.keys.contains(&key)
+    }
+
+    fn available(&self, lane: DedupLane) -> Option<usize> {
+        let lane = lane as usize;
+        if self.entries[0].len() < self.limits[0] {
+            Some(0)
+        } else {
+            (lane != 0 && self.entries[lane].len() < self.limits[lane]).then_some(lane)
         }
-        self.entries.push_back((now_ms, key));
-        true
+    }
+
+    fn record(&mut self, now_ms: u64, key: DedupKey, charge: usize) {
+        self.keys.insert(key);
+        self.entries[charge].push_back((now_ms, key));
     }
 }
 
@@ -323,11 +264,7 @@ impl<Message> Admission<Message> {
     pub fn new(platform: Platform, keys: Vec<HandshakeMac>, cookies: CookieSecrets) -> Self {
         let resources = Resources::new(platform);
         let ready = VecDeque::with_capacity(resources.queue_limit());
-        let dedup_limit = match platform {
-            Platform::Desktop => 4096,
-            Platform::OpenWrt | Platform::Android => 1024,
-            Platform::Ios => 512,
-        };
+        let dedup_limit = platform.value([4096, 1024, 1024, 512]) as usize;
         Self {
             keys,
             cookies,
@@ -355,136 +292,138 @@ impl<Message> Admission<Message> {
         self.requires_cookie(now_ms, false);
     }
 
-    /// Check MAC1 without allocating or consulting a reassembly slot.
-    pub fn verifies_mac1(&self, input: &[u8], tag: &[u8; 16]) -> bool {
-        self.keys.iter().any(|key| key.verifies_mac1(input, tag))
+    fn mac1_key(&self, fragment: &Fragment<'_>) -> Option<usize> {
+        self.keys
+            .iter()
+            .position(|key| key.verifies_mac1(fragment.mac1_input(), fragment.mac1()))
     }
 
-    /// Apply the first fragment's MAC2 policy before the pool checks tail consistency.
-    pub fn verifies_tail_mac2(
-        &self,
+    /// Authenticate a tail, then ask T3 to locate its first-fragment context.
+    /// T4 checks the current cookie requirement and any MAC2 requirement the
+    /// first fragment established. A denied tail leaves the slot available for retry.
+    pub fn receive_tail<'p>(
+        &mut self,
+        pool: &'p mut ReassemblyPool<Source, AdmittedSlot>,
         now_ms: u64,
-        first: &FragmentAdmission,
-        input: &[u8],
-        tag: &[u8; 16],
-    ) -> bool {
-        !first.mac2_verified || self.cookies.verifies(now_ms, first.source, input, tag)
+        source: Source,
+        fragment: Fragment<'_>,
+    ) -> Receive<'p, AdmittedSlot> {
+        if fragment.frag_idx() == 0 {
+            return Receive::Dropped;
+        }
+        let Some(fragment) = fragment.authenticate(|f| self.mac1_key(f).is_some()) else {
+            return Receive::Dropped;
+        };
+        pool.receive(
+            source,
+            fragment,
+            now_ms,
+            |_, _, _| None,
+            |tail, slot| self.verifies_tail_mac2(now_ms, slot, tail),
+        )
     }
 
-    /// A reply salt is requested only for a fresh, eligible first fragment. Supply 16 random bytes.
+    /// Check the bound tail before T3 validates consistency or writes fragment data.
+    pub fn verifies_tail_mac2(
+        &mut self,
+        now_ms: u64,
+        slot: &AdmittedSlot,
+        fragment: &Fragment<'_>,
+    ) -> bool {
+        let source = slot.first.source;
+        source.connected()
+            || (!slot.mac2_verified && !self.requires_cookie(now_ms, false))
+            || self
+                .cookies
+                .verifies(now_ms, source, fragment.mac2_input(), fragment.mac2())
+    }
+
+    /// Supply a T3 fragment parsed with the source's carrier and fresh random reply salt.
     pub fn inspect_first(
         &mut self,
         now_ms: u64,
+        source: Source,
         evidence: &EndpointEvidence<'_>,
-        fragment: &FragmentAuthentication<'_>,
+        fragment: &Fragment<'_>,
         salt: impl FnOnce() -> [u8; 16],
     ) -> Disposition {
-        if fragment.frag_idx != 0 {
+        if fragment.kind() != MessageKind::Init || fragment.frag_idx() != 0 {
             return Disposition::Drop;
         }
-        let Some(key) = self
-            .keys
-            .iter()
-            .position(|key| key.verifies_mac1(fragment.header_and_data, fragment.mac1))
-        else {
+        let Some(local_key) = self.mac1_key(fragment) else {
             return Disposition::Drop;
         };
         let required = self.requires_cookie(now_ms, true);
-        if !self
-            .recent
-            .insert(now_ms, DedupKey(fragment.sender_index, *fragment.mac1))
-        {
+        let sender_index = fragment.sender_index();
+        let key = DedupKey(sender_index, *fragment.mac1());
+        if !self.recent.fresh(now_ms, key) {
             return Disposition::Drop;
         }
-        let source = fragment.source;
-        let expected = evidence.classify(source);
-        let known_udp = matches!(source, Source::Udp(_)) && expected != Known::Unknown;
+
+        let known = evidence.classify(source);
+        let known_udp = matches!(source, Source::Udp(_)) && known != Known::Unknown;
         let mac2_verified = !source.connected()
             && self
                 .cookies
-                .verifies(now_ms, source, fragment.through_mac1, fragment.mac2);
-        if (required || known_udp) && !source.connected() && !mac2_verified {
-            return self.challenge(now_ms, expected, fragment, key, salt);
-        }
-        let known = if matches!(source, Source::Udp(_)) && !mac2_verified {
-            Known::Unknown
-        } else {
-            expected
+                .verifies(now_ms, source, fragment.mac2_input(), fragment.mac2());
+        let challenge = !source.connected() && !mac2_verified && (required || known_udp);
+        let lane = match (known, challenge) {
+            (Known::Unknown, _) => DedupLane::Shared,
+            (_, true) => DedupLane::KnownChallenge,
+            (_, false) => DedupLane::VerifiedKnown,
         };
+        let Some(charge) = self.recent.available(lane) else {
+            return Disposition::Drop;
+        };
+        if charge == 0 || !challenge {
+            self.recent.record(now_ms, key, charge);
+        }
+        if challenge {
+            let Some(cookie) = self.cookies.issue(now_ms, source) else {
+                return Disposition::Drop;
+            };
+            if !self
+                .resources
+                .cookie(now_ms, source, known != Known::Unknown)
+            {
+                return Disposition::Drop;
+            }
+            if charge != 0 {
+                self.recent.record(now_ms, key, charge);
+            }
+            return self.keys[local_key]
+                .reply(sender_index, fragment.mac1(), salt(), cookie)
+                .map_or(Disposition::Drop, Disposition::Cookie);
+        }
+
+        self.open_slot(
+            now_ms,
+            FirstFragment {
+                source,
+                known,
+                sender_index,
+                local_key,
+            },
+            mac2_verified,
+        )
+    }
+
+    fn open_slot(&mut self, now_ms: u64, first: FirstFragment, mac2_verified: bool) -> Disposition {
+        let source = first.source;
         let verified_address = source.connected()
             || mac2_verified
             || matches!(source, Source::Forwarded { enabled: true, .. });
-        Disposition::Proceed(FragmentAdmission {
-            source,
-            known,
-            sender_index: fragment.sender_index,
-            local_key: key,
-            frag_count: fragment.frag_count,
-            total_len: fragment.total_len,
-            verified_address,
-            mac2_verified,
-        })
-    }
-
-    /// Verify a later fragment against the MAC policy recorded on its first fragment.
-    pub fn verify_tail(
-        &self,
-        now_ms: u64,
-        first: &FragmentAdmission,
-        tail: &FragmentAuthentication<'_>,
-    ) -> bool {
-        if tail.frag_idx == 0
-            || tail.source != first.source
-            || tail.sender_index != first.sender_index
-            || tail.frag_count != first.frag_count
-            || tail.total_len != first.total_len
-            || !self
-                .keys
-                .get(first.local_key)
-                .is_some_and(|key| key.verifies_mac1(tail.header_and_data, tail.mac1))
-        {
-            return false;
-        }
-        self.verifies_tail_mac2(now_ms, first, tail.through_mac1, tail.mac2)
-    }
-
-    fn challenge(
-        &mut self,
-        now_ms: u64,
-        expected: Known,
-        fragment: &FragmentAuthentication<'_>,
-        key: usize,
-        salt: impl FnOnce() -> [u8; 16],
-    ) -> Disposition {
-        let Some(cookie) = self.cookies.issue(now_ms, fragment.source) else {
+        let Some(permit) = self
+            .resources
+            .admit_slot(now_ms, source, first.known, verified_address)
+        else {
             return Disposition::Drop;
         };
-        if self
-            .resources
-            .cookie(now_ms, fragment.source, expected != Known::Unknown)
-        {
-            if let Some(reply) =
-                self.keys[key].reply(fragment.sender_index, fragment.mac1, salt(), cookie)
-            {
-                return Disposition::Cookie(reply);
-            }
-        }
-        Disposition::Drop
-    }
-
-    /// Acquire this only when the first fragment opens a new reassembly slot.
-    /// Keep the permit in the slot through reassembly, conflict, or expiry.
-    pub fn admit_slot(&mut self, now_ms: u64, fragment: FragmentAdmission) -> Option<AdmittedSlot> {
-        let permit = self.resources.admit_slot(
-            now_ms,
-            fragment.source,
-            fragment.known,
-            fragment.verified_address,
-        );
         self.refresh_load(now_ms);
-        Some(AdmittedSlot {
-            first: fragment,
-            permit: permit?,
+        Disposition::Proceed(AdmittedSlot {
+            first,
+            permit,
+            mac2_verified,
         })
     }
 
@@ -495,7 +434,7 @@ impl<Message> Admission<Message> {
         message: Message,
         connection: Option<&mut ConnectionState>,
     ) -> ConnectionAction {
-        let AdmittedSlot { first, permit } = slot;
+        let AdmittedSlot { first, permit, .. } = slot;
         drop(permit);
         self.refresh_load(now_ms);
         let connection_epoch = if first.source.connected() {
@@ -534,7 +473,7 @@ impl<Message> Admission<Message> {
 /// A complete message 1 admitted through stage A and the bounded queue.
 pub struct Queued<Message> {
     connection_epoch: Option<Arc<()>>,
-    first: FragmentAdmission,
+    first: FirstFragment,
     message: Message,
 }
 
@@ -561,6 +500,16 @@ mod endpoint_tests {
         };
         assert_eq!(evidence.classify(udp), Known::Member(7));
 
+        let verified = [(ip, 8, true)];
+        evidence.registered = &verified;
+        assert_eq!(evidence.classify(udp), Known::Member(8));
+        assert_eq!(evidence.classify(Source::Udp(prior)), Known::Member(7));
+
+        let both_verified = [(ip, 7, true), (ip, 8, true)];
+        evidence.registered = &both_verified;
+        assert_eq!(evidence.classify(udp), Known::Shared(ip));
+        assert_eq!(evidence.classify(Source::Udp(prior)), Known::Member(7));
+
         let sessions = [(prior, 7), (other, 8)];
         let registrations = [(ip, 7, false), (ip, 8, true)];
         evidence.sessions = &sessions;
@@ -573,7 +522,6 @@ mod endpoint_tests {
         let unverified = [(ip, 7, false), (ip, 8, false)];
         evidence.registered = &unverified;
         assert_eq!(evidence.classify(udp), Known::Shared(ip));
-        let both_verified = [(ip, 7, true), (ip, 8, true)];
         evidence.registered = &both_verified;
         assert_eq!(evidence.classify(udp), Known::Shared(ip));
     }

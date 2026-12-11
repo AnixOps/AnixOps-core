@@ -7,31 +7,73 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-pub(super) struct Slots<Owner>(Vec<(Arc<()>, Option<Owner>)>);
+type Slot<T> = Arc<Option<(T, Known)>>;
 
-impl<Owner> Slots<Owner> {
+/// Dropping the last caller-held permit makes the preallocated slot available again.
+#[must_use]
+pub struct Permit<T>(Slot<T>);
+
+impl<T> Permit<T> {
+    pub fn is_reserved(&self) -> bool {
+        self.0
+            .as_ref()
+            .as_ref()
+            .is_some_and(|(_, k)| *k != Known::Unknown)
+    }
+}
+
+pub(super) struct Slots<T>(Vec<Slot<T>>);
+
+impl<T> Slots<T> {
     pub(super) fn new(capacity: usize) -> Self {
-        Self((0..capacity).map(|_| (Arc::new(()), None)).collect())
+        Self((0..capacity).map(|_| Arc::new(None)).collect())
     }
 
     pub(super) fn capacity(&self) -> usize {
         self.0.len()
     }
 
-    pub(super) fn active(&self) -> impl Iterator<Item = &Owner> {
+    pub(super) fn active(&self) -> impl Iterator<Item = &(T, Known)> {
         self.0
             .iter()
-            .filter(|(token, _)| Arc::strong_count(token) > 1)
-            .filter_map(|(_, owner)| owner.as_ref())
+            .filter(|s| Arc::strong_count(s) > 1)
+            .filter_map(|s| s.as_ref().as_ref())
     }
 
-    pub(super) fn claim(&mut self, owner: Owner) -> Option<Arc<()>> {
-        let (token, slot) = self
-            .0
-            .iter_mut()
-            .find(|(token, _)| Arc::strong_count(token) == 1)?;
-        *slot = Some(owner);
-        Some(Arc::clone(token))
+    fn claim(&mut self, owner: T, reservation: Known) -> Option<Permit<T>> {
+        let slot = self.0.iter_mut().find(|s| Arc::strong_count(s) == 1)?;
+        *Arc::get_mut(slot)? = Some((owner, reservation));
+        Some(Permit(Arc::clone(slot)))
+    }
+
+    /// Known owners use their reserved share first, then compete for ordinary slots.
+    pub(super) fn reserve(
+        &mut self,
+        owner: T,
+        known: Known,
+        member_cap: usize,
+    ) -> Option<Permit<T>> {
+        let capacity = self.capacity();
+        let reserved = capacity / 4;
+        let (mut ordinary, mut in_use, mut same, mut shared) = (0, 0, 0, 0);
+        for (_, k) in self.active() {
+            ordinary += usize::from(*k == Known::Unknown);
+            in_use += usize::from(*k != Known::Unknown);
+            same += usize::from(*k == known);
+            shared += usize::from(matches!(k, Known::Shared(_)));
+        }
+        let eligible = match known {
+            Known::Unknown => false,
+            Known::Member(_) => same < member_cap,
+            Known::Shared(_) => same == 0 && shared < reserved.div_ceil(4),
+        };
+        if eligible && in_use < reserved {
+            self.claim(owner, known)
+        } else if ordinary < capacity - reserved {
+            self.claim(owner, Known::Unknown)
+        } else {
+            None
+        }
     }
 }
 
@@ -55,11 +97,7 @@ pub struct PendingInitiations(Slots<(NonZeroU32, InitiatorTransport)>);
 
 impl PendingInitiations {
     pub fn new(platform: Platform) -> Self {
-        let capacity = match platform {
-            Platform::Desktop | Platform::OpenWrt => 8,
-            Platform::Android | Platform::Ios => 4,
-        };
-        Self(Slots::new(capacity))
+        Self(Slots::new(platform.value([8, 8, 4, 4]) as usize))
     }
 
     /// Acquire before starting Noise and keep the permit until completion or cancellation.
@@ -68,29 +106,17 @@ impl PendingInitiations {
         peer: NonZeroU32,
         transport: InitiatorTransport,
     ) -> Option<InitiationPermit> {
-        let mut pending = 0;
-        for &(other_peer, other_transport) in self.0.active() {
-            if peer == other_peer {
-                if transport == other_transport {
-                    return None;
-                }
-                pending += 1;
-            }
-        }
-        if pending >= 3 {
+        let attempts = || self.0.active().map(|(attempt, _)| *attempt);
+        if attempts().any(|a| a == (peer, transport))
+            || attempts().filter(|(id, _)| *id == peer).count() >= 3
+        {
             return None;
         }
-        self.0
-            .claim((peer, transport))
-            .map(|token| InitiationPermit { _token: token })
+        self.0.claim((peer, transport), Known::Unknown)
     }
 }
 
-/// Holds an initiator quota slot until dropped.
-#[must_use]
-pub struct InitiationPermit {
-    _token: Arc<()>,
-}
+pub type InitiationPermit = Permit<(NonZeroU32, InitiatorTransport)>;
 
 /// A preallocated FIFO for one destination's packets while a handshake is pending.
 pub struct PendingPackets<Packet> {
@@ -100,11 +126,7 @@ pub struct PendingPackets<Packet> {
 
 impl<Packet> PendingPackets<Packet> {
     pub fn new(platform: Platform) -> Self {
-        let limit = match platform {
-            Platform::Desktop | Platform::OpenWrt => 16,
-            Platform::Android => 8,
-            Platform::Ios => 4,
-        };
+        let limit = platform.value([16, 16, 8, 4]) as usize;
         Self {
             queue: VecDeque::with_capacity(limit),
             limit,
@@ -127,17 +149,11 @@ impl<Packet> PendingPackets<Packet> {
     }
 }
 
-struct ConnectionCharge {
-    origin: IpAddr,
-    reservation: Option<Known>,
-}
-
 /// Inbound connection quota for one TCP or QUIC carrier instance.
 /// Share the pool across that carrier's listeners.
 pub struct InboundConnections {
-    slots: Slots<ConnectionCharge>,
+    slots: Slots<IpAddr>,
     transport: ConnectedTransport,
-    reserve: usize,
 }
 
 impl InboundConnections {
@@ -151,7 +167,6 @@ impl InboundConnections {
         Some(Self {
             slots: Slots::new(capacity),
             transport,
-            reserve: capacity / 4,
         })
     }
 
@@ -165,7 +180,7 @@ impl InboundConnections {
         evidence: &EndpointEvidence<'_>,
     ) -> Option<ConnectionPermit> {
         let origin = prefixes(address.ip()).0;
-        let from_origin = self.slots.active().filter(|slot| slot.origin == origin);
+        let from_origin = self.slots.active().filter(|(ip, _)| *ip == origin);
         if from_origin.count() >= 4 {
             return None;
         }
@@ -173,66 +188,9 @@ impl InboundConnections {
             ConnectedTransport::Tcp => Source::Tcp(address),
             ConnectedTransport::Quic => Source::Quic(address),
         };
-        let known = evidence.classify(source);
-        let owners = self.slots.active().filter_map(|slot| slot.reservation);
-        let reservation = if can_reserve(known, self.reserve, 2, owners) {
-            Some(known)
-        } else {
-            let unreserved_capacity = self.slots.capacity() - self.reserve;
-            let unreserved = self
-                .slots
-                .active()
-                .filter(|slot| slot.reservation.is_none());
-            if unreserved.count() >= unreserved_capacity {
-                return None;
-            }
-            None
-        };
-        let token = self.slots.claim(ConnectionCharge {
-            origin,
-            reservation,
-        })?;
-        Some(ConnectionPermit {
-            _token: token,
-            reserved: reservation.is_some(),
-        })
+        self.slots.reserve(origin, evidence.classify(source), 2)
     }
 }
 
-pub(super) fn can_reserve(
-    known: Known,
-    capacity: usize,
-    member_cap: usize,
-    owners: impl Iterator<Item = Known>,
-) -> bool {
-    if known == Known::Unknown {
-        return false;
-    }
-    let mut occupied = 0;
-    let mut same_owner = 0;
-    let mut shared = 0;
-    for owner in owners {
-        occupied += 1;
-        same_owner += usize::from(owner == known);
-        shared += usize::from(matches!(owner, Known::Shared(_)));
-    }
-    occupied < capacity
-        && match known {
-            Known::Unknown => false,
-            Known::Member(_) => same_owner < member_cap,
-            Known::Shared(_) => same_owner == 0 && shared < capacity.div_ceil(4),
-        }
-}
-
-/// Holds an unauthenticated connection quota slot until dropped.
-#[must_use]
-pub struct ConnectionPermit {
-    _token: Arc<()>,
-    reserved: bool,
-}
-
-impl ConnectionPermit {
-    pub fn is_reserved(&self) -> bool {
-        self.reserved
-    }
-}
+/// Holds one inbound address quota until authentication or close.
+pub type ConnectionPermit = Permit<IpAddr>;
