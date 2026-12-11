@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use mesh_native_core::session::{
-    Carrier, PacketKind, PeerSessions, Retry, RetryAction, Role, Session, Slot,
+    Carrier, IndexTable, PacketKind, PeerSessions, Retry, RetryAction, Role, Session, Slot,
 };
 use mesh_native_core::SecretBytes;
 use zeroize::ZeroizeOnDrop;
@@ -89,7 +89,13 @@ fn round(group: &str) -> u64 {
     }
 }
 
-fn check_slot(peer: &mut PeerSessions<Codec>, now: Duration, id: &str, expected: &str) {
+fn check_slot(
+    peer: &mut PeerSessions<Codec>,
+    table: &IndexTable,
+    now: Duration,
+    id: &str,
+    expected: &str,
+) {
     let actual = match peer.slot(now, index(id)) {
         Some(Slot::Current) => "current",
         Some(Slot::Previous) => "previous",
@@ -98,19 +104,34 @@ fn check_slot(peer: &mut PeerSessions<Codec>, now: Duration, id: &str, expected:
         None => "removed",
     };
     assert_eq!(actual, expected, "{id} at {now:?}");
+    assert_eq!(table.peer(index(id)), (expected != "removed").then_some(1));
 }
 
-fn session_at(id: &str, role: Role, bearer: Carrier, now: Duration) -> Session<Codec> {
+fn session_at(
+    table: &IndexTable,
+    id: &str,
+    role: Role,
+    bearer: Carrier,
+    now: Duration,
+) -> Session<Codec> {
     let codec = Codec {
         _key: SecretBytes::new([0xab; 32]),
         counter: 0,
     };
-    Session::new(index(id), role, bearer, now, codec, |codec| codec.counter)
+    Session::new(
+        table.reserve(index(id).get(), 1).unwrap(),
+        role,
+        bearer,
+        now,
+        codec,
+        |codec| codec.counter,
+    )
 }
 
 #[test]
 fn two_sided_races_and_retries() {
     let mut peers = [PeerSessions::default(), PeerSessions::default()];
+    let tables = [IndexTable::default(), IndexTable::default()];
     let mut active = "";
     for [case, ms, side, group, op, id, bearer, slot, emission, others] in
         rows(include_str!("vectors/v15-sessions.txt"))
@@ -120,19 +141,21 @@ fn two_sided_races_and_retries() {
             peers = [PeerSessions::default(), PeerSessions::default()];
         }
         let now = millis(ms);
-        let peer = match side {
-            "I" => &mut peers[0],
-            "R" => &mut peers[1],
+        let side_idx = match side {
+            "I" => 0,
+            "R" => 1,
             _ => panic!("unknown side {side}"),
         };
+        let peer = &mut peers[side_idx];
+        let table = &tables[side_idx];
         let mut emitted = false;
         match op {
             "stage" => {
-                let s = session_at(id, Role::Responder, carrier(bearer), now);
-                assert!(peer.install_responder(now, s));
+                let s = session_at(table, Role::Responder, carrier(bearer), now);
+                assert!(peer.install_responder(now, s, round(group)));
             }
             "response" => {
-                let s = session_at(id, Role::Initiator, carrier(bearer), now);
+                let s = session_at(table, Role::Initiator, carrier(bearer), now);
                 let kept = peer.install_initiator(now, s, round(group), |codec| {
                     emitted = true;
                     codec.seal()
@@ -153,11 +176,11 @@ fn two_sided_races_and_retries() {
             _ => panic!("unknown V15 session event {op}"),
         }
         assert_eq!(emitted, emission == "yes", "{case} {ms} {side} {op}");
-        check_slot(peer, now, id, slot);
+        check_slot(peer, table, now, id, slot);
         if others != "-" {
             for item in others.split(',') {
                 let (other, expected) = item.split_once(':').unwrap();
-                check_slot(peer, now, other, expected);
+                check_slot(peer, table, now, other, expected);
             }
         }
     }
@@ -166,11 +189,11 @@ fn two_sided_races_and_retries() {
 fn active_peer(role: Role) -> PeerSessions<Codec> {
     let mut peer = PeerSessions::new(0).unwrap();
     let now = Duration::ZERO;
-    let s = session_at("A", role, Carrier::Udp, now);
+    let s = session_at(&IndexTable::default(), "A", role, Carrier::Udp, now);
     match role {
         Role::Initiator => assert!(peer.install_initiator(now, s, 1, Codec::seal)),
         Role::Responder => {
-            assert!(peer.install_responder(now, s));
+            assert!(peer.install_responder(now, s, 1));
             assert!(peer
                 .receive(now, index("A"), 0, |_| Some(PacketKind::Keepalive))
                 .is_some());
@@ -204,7 +227,13 @@ fn threshold(name: &str, input: u64) -> &'static str {
         }
         "previous-receive-age" => {
             let rekey = Duration::from_secs(120);
-            let fresh = session_at("B", Role::Initiator, Carrier::Udp, rekey);
+            let fresh = session_at(
+                &IndexTable::default(),
+                "B",
+                Role::Initiator,
+                Carrier::Udp,
+                rekey,
+            );
             assert!(peer.install_initiator(rekey, fresh, 2, Codec::seal));
         }
         "initiator-send-count" => {

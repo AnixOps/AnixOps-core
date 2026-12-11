@@ -34,11 +34,14 @@ pub enum RetryAction {
     Failed,
 }
 
+/// Identifies one message 1 within a peer's retry controller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetryMessageId(u64);
+
 struct Attempt {
     ends: Duration,
     next_send: Duration,
     messages: u8,
-    cookie_used: bool,
 }
 
 /// Retry schedule per peer. For each send and successful cookie event,
@@ -47,6 +50,7 @@ struct Attempt {
 pub struct Retry {
     attempt: Option<Attempt>,
     cooldown_until: Duration,
+    last_message_id: u64,
 }
 
 impl Retry {
@@ -59,8 +63,8 @@ impl Retry {
             ends: now.saturating_add(REKEY_ATTEMPT_TIME),
             next_send: now.saturating_add(retry_interval(0, jitter_percent)),
             messages: 1,
-            cookie_used: false,
         });
+        self.advance_message_id();
         true
     }
 
@@ -82,16 +86,21 @@ impl Retry {
         self.attempt = None;
     }
 
-    /// Call after verifying the cookie matches the active message 1. The
-    /// immediate resend leaves the normal retry schedule and budget intact.
-    pub fn cookie(&mut self, now: Duration) -> bool {
-        let Some(attempt) = self.attempt.as_mut() else {
-            return false;
-        };
-        if now >= attempt.ends || attempt.cookie_used {
+    /// Record this ID with the fresh sender index whenever a send is requested.
+    pub fn message_id(&self) -> Option<RetryMessageId> {
+        self.attempt.as_ref()?;
+        Some(RetryMessageId(self.last_message_id))
+    }
+
+    /// After matching the receiver index and verifying the cookie reply with
+    /// that message's MAC1, supply its recorded ID. Success requests a fresh
+    /// message 1 with a new ID and preserves the scheduled retry and budget.
+    pub fn cookie(&mut self, now: Duration, message_id: RetryMessageId) -> bool {
+        let active = self.attempt.as_ref().is_some_and(|a| now < a.ends);
+        if !active || self.last_message_id != message_id.0 {
             return false;
         }
-        attempt.cookie_used = true;
+        self.advance_message_id();
         true
     }
 
@@ -120,8 +129,12 @@ impl Retry {
         }
         attempt.next_send = now.saturating_add(retry_interval(attempt.messages, jitter_percent));
         attempt.messages += 1;
-        attempt.cookie_used = false;
+        self.advance_message_id();
         RetryAction::Send
+    }
+
+    fn advance_message_id(&mut self) {
+        self.last_message_id = self.last_message_id.wrapping_add(1);
     }
 }
 

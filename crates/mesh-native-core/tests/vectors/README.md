@@ -20,7 +20,11 @@ the old session. Age-based rejection retires the session and clears its keys.
 - `v15-sessions.txt` gives the case, time in milliseconds, side (`I` or `R`),
   group, operation, session ID, carrier, expected slot, confirmation output,
   and additional slot assertions. Each case begins with fresh peers. A group
-  identifies one logical attempt or race. `stage` represents the responder
+  identifies one logical attempt or race. The `late-stage` regression applies
+  the T7(a) first-confirmation rule when the second carrier's message 1 reaches
+  the responder after the winner has already been confirmed. Both peers keep
+  the winner as current when the second confirmation arrives.
+  `stage` represents the responder
   creating `next` and sending message 2. `response` delivers a valid message 2
   at the initiator. `confirm` delivers an authenticated confirmation packet at
   the responder. `receive` accepts a later authenticated packet by session ID.

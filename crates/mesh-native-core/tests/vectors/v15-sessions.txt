@@ -23,6 +23,16 @@ race-split 450 R race confirm A udp standby no B:current
 race-split 500 I race receive B quic standby no A:current
 race-split 550 R race receive A udp standby no B:current
 
+# B's message 1 was sent in the same race but reaches R after A is current.
+late-stage 0 R race stage A udp next no -
+late-stage 280 I race response A udp current yes -
+late-stage 300 R race confirm A udp current no -
+late-stage 350 R race stage B quic next no A:current
+late-stage 380 I race response B quic standby yes A:current
+late-stage 400 R race confirm B quic standby no A:current
+late-stage 450 R race receive A udp current no B:standby
+late-stage 500 R race receive B quic standby no A:current
+
 # A second completed UDP standby cannot displace the occupied UDP slot.
 occupied 0 I race response A quic current yes -
 occupied 100 I race response B udp standby yes A:current

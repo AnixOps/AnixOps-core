@@ -2,11 +2,13 @@
 //! process incoming packets before polling timers at the same instant.
 
 use core::{num::NonZeroU32, time::Duration};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use zeroize::ZeroizeOnDrop;
 
 pub use crate::session_retry::{
-    CookieTimer, Retry, RetryAction, COOKIE_ROTATE, REKEY_ATTEMPT_TIME, REKEY_TIMEOUT,
-    RETRY_COOLDOWN,
+    CookieTimer, Retry, RetryAction, RetryMessageId, COOKIE_ROTATE, REKEY_ATTEMPT_TIME,
+    REKEY_TIMEOUT, RETRY_COOLDOWN,
 };
 
 pub const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
@@ -58,12 +60,56 @@ pub struct Timers {
     pub keepalive: bool,
 }
 
-/// Freshly split codec state. It must clear keys on drop and start its send
-/// counter at zero. The caller draws a random index, retries zero or a
-/// collision in the node-wide index table, and reserves it before installation.
-/// Route incoming packets by this index and release the reservation on removal.
-pub struct Session<T: ZeroizeOnDrop> {
+/// A node-wide receiver-index table. Use the same instance for all peers.
+#[derive(Clone, Default)]
+pub struct IndexTable(Arc<Mutex<BTreeMap<NonZeroU32, u32>>>);
+
+impl IndexTable {
+    fn entries(&self) -> MutexGuard<'_, BTreeMap<NonZeroU32, u32>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reserve a caller-generated random candidate. Retry zero or collisions.
+    pub fn reserve(&self, candidate: u32, peer: u32) -> Option<IndexReservation> {
+        let index = NonZeroU32::new(candidate)?;
+        match self.entries().entry(index) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(peer);
+                Some(IndexReservation {
+                    index,
+                    table: self.clone(),
+                })
+            }
+            std::collections::btree_map::Entry::Occupied(_) => None,
+        }
+    }
+
+    pub fn peer(&self, index: NonZeroU32) -> Option<u32> {
+        self.entries().get(&index).copied()
+    }
+}
+
+/// The unique claim moves from the handshake to its session and releases on drop.
+pub struct IndexReservation {
     index: NonZeroU32,
+    table: IndexTable,
+}
+
+impl IndexReservation {
+    pub fn index(&self) -> NonZeroU32 {
+        self.index
+    }
+}
+
+impl Drop for IndexReservation {
+    fn drop(&mut self) {
+        let _ = self.table.entries().remove(&self.index);
+    }
+}
+
+/// Freshly split codec state. It must clear keys on drop and start its send
+/// counter at zero. The claim is released after the owned codec drops.
+pub struct Session<T: ZeroizeOnDrop> {
     role: Role,
     carrier: Carrier,
     born: Duration,
@@ -71,13 +117,14 @@ pub struct Session<T: ZeroizeOnDrop> {
     send_counter: fn(&T) -> u64,
     last_sent: Duration,
     passive_since: Option<Duration>,
-    race_loser: bool,
+    responder_round: u64,
     state: T,
+    reservation: IndexReservation,
 }
 
 impl<T: ZeroizeOnDrop> Session<T> {
     pub fn new(
-        index: NonZeroU32,
+        reservation: IndexReservation,
         role: Role,
         carrier: Carrier,
         now: Duration,
@@ -85,7 +132,6 @@ impl<T: ZeroizeOnDrop> Session<T> {
         send_counter: fn(&T) -> u64,
     ) -> Self {
         Self {
-            index,
             role,
             carrier,
             born: now,
@@ -93,9 +139,14 @@ impl<T: ZeroizeOnDrop> Session<T> {
             send_counter,
             last_sent: now,
             passive_since: None,
-            race_loser: false,
+            responder_round: 0,
             state,
+            reservation,
         }
+    }
+
+    fn index(&self) -> NonZeroU32 {
+        self.reservation.index()
     }
 
     fn record_send(&mut self, now: Duration) {
@@ -120,6 +171,7 @@ pub struct PeerSessions<T: ZeroizeOnDrop> {
     next: [Option<Session<T>>; 2],
     standby: [Option<Session<T>>; 4],
     initiator_round: Option<u64>,
+    responder_winner: Option<(u64, Duration)>,
     persistent: Option<Duration>,
 }
 
@@ -141,6 +193,7 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
             next: [None, None],
             standby: [None, None, None, None],
             initiator_round: None,
+            responder_winner: None,
             persistent: (persistent_keepalive_secs != 0)
                 .then(|| Duration::from_secs(u64::from(persistent_keepalive_secs))),
         })
@@ -163,9 +216,9 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
 
     pub fn slot(&mut self, now: Duration, index: NonZeroU32) -> Option<Slot> {
         self.expire(now);
-        if self.current.as_ref().is_some_and(|s| s.index == index) {
+        if self.current.as_ref().is_some_and(|s| s.index() == index) {
             Some(Slot::Current)
-        } else if self.previous.as_ref().is_some_and(|s| s.index == index) {
+        } else if self.previous.as_ref().is_some_and(|s| s.index() == index) {
             Some(Slot::Previous)
         } else if position(&self.next, index).is_some() {
             Some(Slot::Next)
@@ -174,16 +227,35 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
         }
     }
 
-    /// Stage a response that passed authorization and timestamp checks.
-    /// Reuse the oldest entry when both pending slots are occupied.
-    pub fn install_responder(&mut self, now: Duration, session: Session<T>) -> bool {
+    /// Stage an authorized response under its caller-assigned local round.
+    /// Message 1 has no round field. Reuse the oldest entry if both are full.
+    pub fn install_responder(
+        &mut self,
+        now: Duration,
+        mut session: Session<T>,
+        round: u64,
+    ) -> bool {
         if session.role != Role::Responder
             || (session.send_counter)(&session.state) != 0
             || now >= session.expiry
-            || self.slot(now, session.index).is_some()
+            || self.slot(now, session.index()).is_some()
         {
             return false;
         }
+        if let Some((winner, confirmed)) = self.responder_winner {
+            if round < winner {
+                return false;
+            }
+            if round == winner {
+                session.expiry = session
+                    .expiry
+                    .min(confirmed.saturating_add(CONFIRMATION_GRACE));
+                if now >= session.expiry {
+                    return false;
+                }
+            }
+        }
+        session.responder_round = round;
         if self.next[1].is_some() {
             self.next.rotate_left(1);
         }
@@ -206,7 +278,7 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
     ) -> bool {
         if session.role != Role::Initiator
             || now >= session.expiry
-            || self.slot(now, session.index).is_some()
+            || self.slot(now, session.index()).is_some()
             || (session.send_counter)(&session.state) != 0
             || self.initiator_round.is_some_and(|last| round < last)
         {
@@ -250,12 +322,20 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
         let Some(session) = self.next[pending].take() else {
             return false;
         };
-        if session.race_loser {
-            return self.store_standby(now, session);
+        let round = session.responder_round;
+        if let Some((winner, _)) = self.responder_winner {
+            if round < winner {
+                return false;
+            }
+            if round == winner {
+                return self.store_standby(now, session);
+            }
         }
+        self.responder_winner = Some((round, now));
         for other in self.next.iter_mut().flatten() {
-            other.race_loser = true;
-            other.expiry = other.expiry.min(now.saturating_add(CONFIRMATION_GRACE));
+            if other.responder_round <= round {
+                other.expiry = other.expiry.min(now.saturating_add(CONFIRMATION_GRACE));
+            }
         }
         self.set_current(session);
         true
@@ -275,7 +355,10 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
     /// Remove a session after an authenticated close or local invalidation.
     pub fn invalidate(&mut self, index: NonZeroU32) -> bool {
         for slot in self.slots() {
-            if slot.as_ref().is_some_and(|session| session.index == index) {
+            if slot
+                .as_ref()
+                .is_some_and(|session| session.index() == index)
+            {
                 *slot = None;
                 return true;
             }
@@ -297,7 +380,7 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
             return None;
         }
         let pending = position(&self.next, index);
-        let session = self.slots().flatten().find(|s| s.index == index)?;
+        let session = self.slots().flatten().find(|s| s.index() == index)?;
         let kind = open(&mut session.state)?;
         if kind == PacketKind::Data && matches!(slot, Slot::Current | Slot::Next) {
             session.passive_since.get_or_insert(now);
@@ -328,7 +411,7 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
         }
         session.record_send(now);
         Some(Traffic {
-            index: session.index,
+            index: session.index(),
             rekey,
         })
     }
@@ -354,7 +437,7 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
 fn position<T: ZeroizeOnDrop>(slots: &[Option<Session<T>>], index: NonZeroU32) -> Option<usize> {
     slots
         .iter()
-        .position(|slot| slot.as_ref().is_some_and(|s| s.index == index))
+        .position(|slot| slot.as_ref().is_some_and(|s| s.index() == index))
 }
 
 pub(crate) fn elapsed(now: Duration, since: Duration, interval: Duration) -> bool {
@@ -364,17 +447,4 @@ pub(crate) fn elapsed(now: Duration, since: Duration, interval: Duration) -> boo
 /// During glare, the smaller local node ID keeps its outstanding initiation.
 pub fn yield_initiation(local_node_id: u32, remote_node_id: u32) -> bool {
     local_node_id > remote_node_id
-}
-
-/// Select from a caller-supplied batch of random candidate sender indices.
-/// The node-wide table must atomically reserve a vacant index across all peers
-/// and release it when the handshake or its resulting session is retired.
-pub fn reserve_sender_index(
-    candidates: impl IntoIterator<Item = u32>,
-    mut reserve: impl FnMut(NonZeroU32) -> bool,
-) -> Option<NonZeroU32> {
-    candidates
-        .into_iter()
-        .filter_map(NonZeroU32::new)
-        .find(|index| reserve(*index))
 }
