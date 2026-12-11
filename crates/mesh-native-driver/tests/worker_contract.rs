@@ -224,9 +224,13 @@ fn tcp_slot(
         .authenticate(|f| key().verifies_mac1(f.mac1_input(), f.mac1()))
         .unwrap();
     let mut pool = ReassemblyPool::new(Platform::Ios);
-    let Receive::Complete(message) =
-        pool.receive(ingress, fragment, now_ms, |_, _, _| Some(context), |_, _| false)
-    else {
+    let Receive::Complete(message) = pool.receive(
+        ingress,
+        fragment,
+        now_ms,
+        |_, _, _| Some(context),
+        |_, _| false,
+    ) else {
         panic!("expected complete TCP message 1");
     };
     message.context
