@@ -79,7 +79,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Pull requests into main defer macOS to the merge queue, but only when the
+      # Pull requests into main, and stacked ones whose base is an unprotected
+      # non-release working branch, defer macOS to the merge queue, but only when the
       # main ruleset really has a merge_queue rule and the PR has no ci:apple label.
       # Fails closed: any doubt means macOS runs on the pull request as before.
       - name: Merge queue active (pull request)
