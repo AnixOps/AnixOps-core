@@ -71,9 +71,10 @@ impl WaypointConfig {
             return Err("双向途经点要求安全模式、完整节点及两个中转开关");
         }
         let subnets = settings.virtual_subnets();
+        let local = settings.local_addresses();
         let grants = grants
             .into_iter()
-            .map(|grant| grant.0.validate(&subnets))
+            .map(|grant| grant.0.validate(&subnets, &local))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(BidirectionalWaypoint {
             enabled,
@@ -83,10 +84,13 @@ impl WaypointConfig {
 }
 
 impl GrantFields {
-    fn validate(self, subnets: &[IpNet]) -> Result<WaypointGrant, &'static str> {
+    fn validate(self, subnets: &[IpNet], local: &[IpAddr]) -> Result<WaypointGrant, &'static str> {
         let member_key = decode_key(&self.member_key).ok_or("成员公钥编码无效")?;
         let target = match (self.to_peer, self.to_subnet) {
             (Some(peer), None) if subnets.iter().any(|subnet| subnet.is_host(peer)) => {
+                if local.contains(&peer) {
+                    return Err("双向途经点不能授权本机虚拟地址");
+                }
                 PathTarget::Peer(peer)
             }
             (Some(_), None) => return Err("双向途经点授权的成员地址无效"),
@@ -94,6 +98,9 @@ impl GrantFields {
                 let subnet = IpNet::parse(&text)
                     .filter(|net| net.address() == net.network() && is_intranet_network(net))
                     .ok_or("双向途经点授权的子网前缀无效")?;
+                if subnets.iter().any(|net| net.overlaps(&subnet)) {
+                    return Err("双向途经点授权的子网与虚拟网段重叠");
+                }
                 PathTarget::Subnet(subnet)
             }
             _ => return Err("双向途经点授权须指定一种目标"),
@@ -202,6 +209,7 @@ mod tests {
             json!({"member_key": "invalid", "to_peer": "192.0.2.20"}),
             json!({"member_key": key}),
             json!({"member_key": key, "to_peer": "192.0.2.20", "to_subnet": canonical}),
+            json!({"member_key": key, "to_peer": "192.0.2.10"}),
             json!({"member_key": key, "to_peer": "198.51.100.8"}),
             json!({"member_key": key, "to_peer": "192.0.2.255"}),
             json!({"member_key": key, "to_subnet": "198.51.100.0/24"}),

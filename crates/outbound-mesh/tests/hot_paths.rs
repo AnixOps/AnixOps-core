@@ -365,7 +365,12 @@ fn waypoint_replacement_is_atomic_local_and_redacted() {
     let snapshot = status(&registry).to_string();
     assert!(!snapshot.contains(&key));
     assert!(!snapshot.contains("grants"));
+    let subnet = first.settings().address.trunc().to_string();
+    let nested = format!("{B}/32");
     for invalid in [
+        json!({"grants": [grant(B), grant(A)]}),
+        json!({"grants": [grant(B), {"member_key": key, "to_subnet": subnet}]}),
+        json!({"grants": [grant(B), {"member_key": key, "to_subnet": nested}]}),
         json!({"grants": [grant(B), grant("192.0.2.50")]}),
         json!({"grants": [grant(B), {"member_key": key, "to_peer": null}]}),
         json!([false, []]),

@@ -724,6 +724,7 @@ pub const MESH_CONFIG_FEATURES: &[&str] = &[
     "mesh_region_info",
     "mesh_native_keys",
     "mesh_address_allocations",
+    "mesh_path_bidirectional",
 ];
 
 /// Every `mesh_*` command this engine runs (answers with something other
@@ -810,6 +811,7 @@ mod feature_control_tests {
                     "mesh_region_info",
                     "mesh_native_keys",
                     "mesh_address_allocations",
+                    "mesh_path_bidirectional",
                 ]
             } else {
                 vec![]
@@ -836,7 +838,8 @@ mod feature_control_tests {
             json!([
                 "mesh_region_info",
                 "mesh_native_keys",
-                "mesh_address_allocations"
+                "mesh_address_allocations",
+                "mesh_path_bidirectional"
             ])
         );
         assert_eq!(
