@@ -24,14 +24,6 @@ impl Platform {
     }
 }
 
-/// First-fragment admission provided by the caller.
-pub struct Admission<A> {
-    /// Held until the slot is freed, including on timeout or invalidation.
-    pub context: A,
-    /// Whether the admitted first fragment carried a verified MAC2.
-    pub mac2_verified: bool,
-}
-
 /// A complete Noise message. The data borrows the released slot until the next pool mutation.
 pub struct Complete<'a, A> {
     pub kind: MessageKind,
@@ -64,7 +56,7 @@ struct Slot<S, A> {
 struct Active<S, A> {
     source: S,
     header: MessageHeader,
-    admission: Admission<A>,
+    context: A,
     opened_ms: u64,
     timeout_ms: u64,
     ranges: [Option<(usize, usize)>; MAX_FRAGMENTS],
@@ -93,7 +85,7 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
     pub fn active(&self) -> impl Iterator<Item = (&S, &A)> {
         self.slots.iter().filter_map(|slot| {
             let active = slot.active.as_ref()?;
-            Some((&active.source, &active.admission.context))
+            Some((&active.source, &active.context))
         })
     }
 
@@ -114,17 +106,23 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
         expired
     }
 
-    /// Drop unbound tails and use the admission callback only for first fragments.
-    /// The caller deduplicates first fragments before calling this method and handles quotas and
-    /// cookie replies in admission.
-    /// Ordinarily, the only callback for a bound tail is its required MAC2 check.
+    /// Receive a fragment that has passed MAC1 verification.
+    ///
+    /// The caller deduplicates first fragments and supplies `admit` for a first fragment that
+    /// would open a slot. The returned context is retained until completion, invalidation, or
+    /// expiry. Repeated first fragments and unbound tails are silently dropped.
+    ///
+    /// Every tail with a matching slot goes through `authorize_tail` with the retained context
+    /// before reassembly checks or writes. Responder admission owns the MAC2 decision and
+    /// evaluates its current cookie policy in this callback.
+    /// A denial returns [`Receive::Dropped`] and leaves the slot available for authorized retries.
     pub fn receive(
         &mut self,
         source: S,
         authenticated: AuthenticatedFragment<'_>,
         now_ms: u64,
-        admit: impl FnOnce(&Self, &S, &Fragment<'_>) -> Option<Admission<A>>,
-        verify_mac2: impl FnOnce(&Fragment<'_>, &A) -> bool,
+        admit: impl FnOnce(&Self, &S, &Fragment<'_>) -> Option<A>,
+        authorize_tail: impl FnOnce(&Fragment<'_>, &A) -> bool,
     ) -> Receive<'_, A> {
         self.expire(now_ms);
         let fragment = authenticated.0;
@@ -134,13 +132,16 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
             })
         });
         if let Some(index) = existing {
-            return self.slots[index].receive(&fragment, verify_mac2);
+            if fragment.index == 0 {
+                return Receive::Dropped;
+            }
+            return self.slots[index].receive_tail(&fragment, authorize_tail);
         }
         if fragment.index != 0 {
             self.unbound_tail_drops = self.unbound_tail_drops.saturating_add(1);
             return Receive::Dropped;
         }
-        let Some(admission) = admit(self, &source, &fragment) else {
+        let Some(context) = admit(self, &source, &fragment) else {
             return Receive::Dropped;
         };
         let timeout_ms = slot_timeout(self.active().count() + 1, self.slots.len());
@@ -150,7 +151,7 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
         slot.active = Some(Active {
             source,
             header: fragment.header,
-            admission,
+            context,
             opened_ms: now_ms,
             timeout_ms,
             ranges: [None; MAX_FRAGMENTS],
@@ -160,15 +161,15 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
 }
 
 impl<S, A> Slot<S, A> {
-    fn receive(
+    fn receive_tail(
         &mut self,
         fragment: &Fragment<'_>,
-        verify_mac2: impl FnOnce(&Fragment<'_>, &A) -> bool,
+        authorize_tail: impl FnOnce(&Fragment<'_>, &A) -> bool,
     ) -> Receive<'_, A> {
         let Some(active) = self.active.as_ref() else {
             return Receive::Dropped;
         };
-        if active.admission.mac2_verified && !verify_mac2(fragment, &active.admission.context) {
+        if !authorize_tail(fragment, &active.context) {
             return Receive::Dropped;
         }
         if active.header != fragment.header {
@@ -220,7 +221,7 @@ impl<S, A> Slot<S, A> {
             sender_index: fragment.sender_index(),
             receiver_index: fragment.receiver_index(),
             data: &self.buffer[..total_len],
-            context: active.admission.context,
+            context: active.context,
         })
     }
 }

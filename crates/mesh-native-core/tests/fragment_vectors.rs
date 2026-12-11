@@ -2,8 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use mesh_native_core::fragment::{
-    tcp_frame_limit, Admission, Carrier, Fragment, Fragments, MessageKind, Platform,
-    ReassemblyPool, Receive,
+    tcp_frame_limit, Carrier, Fragment, Fragments, MessageKind, Platform, ReassemblyPool, Receive,
 };
 
 const SENDER: u32 = 0x11223344;
@@ -157,13 +156,8 @@ fn receive<'a>(pool: &'a mut ReassemblyPool<u32, ()>, source: u32, wire: &[u8]) 
             .authenticate(|fragment| fragment.mac1() == &[0xa1; 16])
             .unwrap(),
         0,
-        |_, _, _| {
-            Some(Admission {
-                context: (),
-                mac2_verified: false,
-            })
-        },
-        |_, _| panic!("an unverified first fragment cannot require a tail MAC2"),
+        |_, _, _| Some(()),
+        |_, _| true,
     )
 }
 
@@ -178,6 +172,12 @@ fn v8_reassembly_admits_first_only_and_accepts_reordered_tails() {
     assert_eq!(pool.active().count(), 0);
     assert!(matches!(receive(&mut pool, 1, &wire[0]), Receive::Pending));
     assert!(matches!(receive(&mut pool, 1, &wire[0]), Receive::Dropped));
+    let mut conflicting_first = wire[0].clone();
+    conflicting_first[16] ^= 1;
+    assert!(matches!(
+        receive(&mut pool, 1, &conflicting_first),
+        Receive::Dropped
+    ));
     assert!(matches!(receive(&mut pool, 2, &wire[1]), Receive::Dropped));
     assert!(matches!(receive(&mut pool, 1, &wire[2]), Receive::Pending));
     assert!(matches!(receive(&mut pool, 1, &wire[2]), Receive::Dropped));
@@ -256,10 +256,26 @@ fn v8_tail_headers_are_bound_to_the_first_fragment() {
 }
 
 #[test]
-fn tails_require_mac1_and_inherit_first_fragment_mac2_requirement() {
+fn bound_tails_use_current_policy_and_allow_authorized_retries() {
     let expected = payload(2072);
-    let wire = packets(MessageKind::Init, Carrier::Forwarded, &expected);
+    let mut wire = packets(MessageKind::Init, Carrier::Forwarded, &expected);
+    for packet in &mut wire[..2] {
+        let mac2_start = packet.len() - 16;
+        packet[mac2_start..].fill(0);
+    }
+    let mut denied_tail = wire[2].clone();
+    denied_tail[14..16].copy_from_slice(&1919_u16.to_le_bytes());
+    let mac2_start = denied_tail.len() - 16;
+    denied_tail[mac2_start..].fill(0);
+    wire.push(denied_tail);
     let parse = |index: usize| Fragment::parse(&wire[index], Carrier::Forwarded).unwrap();
+    let require_mac2 = Cell::new(false);
+    let tail_checks = Cell::new(0);
+    let authorize_tail = |tail: &Fragment<'_>, context: &u32| {
+        assert_eq!(*context, 7);
+        tail_checks.set(tail_checks.get() + 1);
+        !require_mac2.get() || tail.mac2() == &[0xb2; 16]
+    };
     let mut pool = ReassemblyPool::new(Platform::Ios);
     assert!(parse(0).authenticate(|_| false).is_none());
     assert!(matches!(
@@ -267,11 +283,11 @@ fn tails_require_mac1_and_inherit_first_fragment_mac2_requirement() {
             1,
             parse(0).authenticate(|_| true).unwrap(),
             0,
-            |_, _, _| Some(Admission {
-                context: 7,
-                mac2_verified: true
-            }),
-            |_, _| panic!("admission owns the first MAC2 check")
+            |_, _, first| {
+                assert_eq!(first.mac2(), &[0; 16]);
+                Some(7)
+            },
+            |_, _| panic!("admission owns the first-fragment checks")
         ),
         Receive::Pending
     ));
@@ -281,34 +297,34 @@ fn tails_require_mac1_and_inherit_first_fragment_mac2_requirement() {
             parse(1).authenticate(|_| true).unwrap(),
             1,
             |_, _, _| panic!("tails cannot use first-fragment admission"),
-            |_, context| {
-                assert_eq!(*context, 7);
-                false
-            }
-        ),
-        Receive::Dropped
-    ));
-    assert!(matches!(
-        pool.receive(
-            1,
-            parse(2).authenticate(|_| true).unwrap(),
-            2,
-            |_, _, _| panic!("tails cannot use first-fragment admission"),
-            |_, _| true
+            authorize_tail
         ),
         Receive::Pending
     ));
+    require_mac2.set(true);
+    assert!(matches!(
+        pool.receive(
+            1,
+            parse(3).authenticate(|_| true).unwrap(),
+            2,
+            |_, _, _| panic!("tails cannot use first-fragment admission"),
+            authorize_tail
+        ),
+        Receive::Dropped
+    ));
+    assert_eq!(pool.active().count(), 1);
     let Receive::Complete(message) = pool.receive(
         1,
-        parse(1).authenticate(|_| true).unwrap(),
+        parse(2).authenticate(|_| true).unwrap(),
         3,
         |_, _, _| panic!("tails cannot use first-fragment admission"),
-        |_, _| true,
+        authorize_tail,
     ) else {
         panic!("all authenticated fragments are now present");
     };
     assert_eq!(message.context, 7);
     assert_eq!(message.data, expected.as_slice());
+    assert_eq!(tail_checks.get(), 3);
 }
 
 struct Permit(Rc<Cell<usize>>);
@@ -334,12 +350,7 @@ fn reassembly_capacity_and_post_allocation_timeouts_stay_fixed() {
             source,
             first,
             0,
-            |_, _, _| {
-                Some(Admission {
-                    context: Permit(Rc::clone(&released)),
-                    mac2_verified: false,
-                })
-            },
+            |_, _, _| Some(Permit(Rc::clone(&released))),
             |_, _| false,
         );
         if source < Platform::Ios.reassembly_slots() {
