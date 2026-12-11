@@ -7,6 +7,7 @@
 - 本地只负责：编写代码与文档、修改配置、查看差异、提交和推送、触发和观察 GitHub Actions。
 - 本地不承担：单元/集成测试、编译、打包、发布或任何形式的构建验证。
 - `Cargo.lock` 必须随源码受版本控制；CI、依赖审计与 tag 发布均使用 `--locked`，发布工作流不得临时生成或改写依赖图。
+- cargo-fuzz 工作区（`crates/*/fuzz/`）各有自己的 `Cargo.lock`，同样受版本控制、以 `--locked` 构建，且与根 `Cargo.lock` 保持一致：与根锁共有的 crates.io/git 包版本必须相同，并记录路径 crate 当前的 workspace 版本与依赖集合。PR 上由 `rust-security-audit` 的 `python3 .github/scripts/fuzz_lockfiles.py check` 核对并逐个 `cargo audit -f`；根锁、workspace 版本或相关 crate 依赖变化后，运行 `python3 .github/scripts/fuzz_lockfiles.py sync`（或 `refresh-cargo-lock` 工作流，它会同时产出这些锁文件）刷新。只有 fuzz 工作区用到的包（`libfuzzer-sys`、`arbitrary` 等）`sync` 默认保持原版本，加 `--update-fuzz-only` 或用 `refresh-cargo-lock` 的 `full` 策略才升级；若根锁也引入了同名包，fuzz 锁须用同一版本。
 
 ## Workflow 分工
 
@@ -158,7 +159,7 @@ sing-box 的 `naive` 出站要从二进制同目录加载 release 包里的 `lib
 
 CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 run。`main`、tag、手动触发和合并队列（`merge_group`）的 run 不会被取消，保证每个合并提交都有完整的验证结果。
 
-启用合并队列后：pull request 上 `changes` 作业输出 `macos=false`、`macos_deferred=true`，去掉 `validation_matrix` 与 `mesh-node-desktop` 里的 macOS 项并跳过 `script-runtime-jsc`、`ios-runtime-static-libs`，`CI summary` 把它们记为“deferred to merge queue”；`merge_group` 运行与 PR 相同的分类（`base_sha..head_sha`），所有选中的任务都必须通过。检测队列（`rules/branches/main` 中存在 `merge_queue` 规则）失败、规则不存在或 PR 带 `ci:apple` 标签时不推迟。推送到 `main` 的提交若已有同一 SHA 且 `CI summary` 成功的 `merge_group` run，则照常分类并运行 Linux 和 Windows 任务（它们在 `main` 上保存构建缓存），只去掉 macOS 任务（`verified_by_merge_queue`，`CI summary` 记为 verified in merge queue run N）；tag、`release/*` 和手动触发不适用。`schedule`（每天 02:47 UTC，仅默认分支）运行与手动触发相同的完整矩阵并允许保存缓存，用来刷新 macOS 缓存。发布门禁（`release-ci-gate`）同样接受该 `merge_group` run，但不接受 `schedule` 的 run。
+启用合并队列后：pull request 上 `changes` 作业输出 `macos=false`、`macos_deferred=true`，去掉 `validation_matrix` 与 `mesh-node-desktop` 里的 macOS 项并跳过 `script-runtime-jsc`、`ios-runtime-static-libs`，`CI summary` 把它们记为“deferred to merge queue”；`merge_group` 运行与 PR 相同的分类（`base_sha..head_sha`），所有选中的任务都必须通过。推迟适用于指向 `main` 的 PR 和叠放 PR（base 不是 `release/*`，且 `rules/branches/<base>` 为空、`branches/<base>` 的 `protected` 为 `false`）；检测队列（`rules/branches/main` 中存在 `merge_queue` 规则）失败、规则不存在、base 受保护或查询失败、或 PR 带 `ci:apple` 标签时不推迟。推送到 `main` 的提交若已有同一 SHA 且 `CI summary` 成功的 `merge_group` run，则照常分类并运行 Linux 和 Windows 任务（它们在 `main` 上保存构建缓存），只去掉 macOS 任务（`verified_by_merge_queue`，`CI summary` 记为 verified in merge queue run N）；tag、`release/*` 和手动触发不适用。`schedule`（每天 02:47 UTC，仅默认分支）运行与手动触发相同的完整矩阵并允许保存缓存，用来刷新 macOS 缓存。发布门禁（`release-ci-gate`）同样接受该 `merge_group` run，但不接受 `schedule` 的 run。
 
 #### 分层 CI（2026-12-06 决定）
 
@@ -168,10 +169,10 @@ CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 ru
    `OpenWrt packages` 的软件包构建、测试软件源与 `Install on OpenWrt 25.12 (x86_64, apk)`、以及不含 client_interop 的
    `REALITY interop (Linux)`。`CI summary` 只要求这一层。
 2. **合并后层（main 每次 push + 每日 03:30 UTC + 手动）**：不阻塞 PR，但每个进入 `main` 的提交都会运行，并按“失败即开 issue”处理。
-   - `extended-checks.yml`（`Extended checks`）：`HTTP/2 MITM fuzz`（9 个 cargo-fuzz target，原 `ci.yml` 作业）、
+   - `extended-checks.yml`（`Extended checks`）：`HTTP/2 MITM fuzz`（13 个 cargo-fuzz target，其中 4 个覆盖原生组网协议核心）、
      `Client interop`（`node-runtime` 的 `client_interop`，原 `REALITY interop (Linux)` 中的步骤）、`Capture gates (overhead)`
      （`capture-gates.yml` 的 `only: overhead`：抓包吞吐与内存）、`OpenWrt installation tests (full)`（`openwrt.yml` 的 `scope: full`：
-     23.05、24.10、25.12 全部发行版与 aarch64、armv7 架构）。作业体与脚本原样搬移。
+     23.05、24.10、25.12 全部发行版与 aarch64、armv7 架构）。修改 `crates/mesh-native-core/**` 的 PR 也触发 Extended checks；每个 fuzz 目标在 PR 上运行 30 秒，每晚运行 60 秒。
    - `mesh-e2e.yml`（`Mesh end-to-end`）：不再在 PR 上运行；每次 push 到 `main`、`release/*`（不再按路径过滤，保证每个提交都有 run）、
      每个 `v*` tag、每日与手动运行。
    - `extended-checks-report.yml`（`Post-merge report`）：`main` 上的 push 或 schedule run 失败时，找出引入该提交的 PR（`commits/{sha}/pulls`，

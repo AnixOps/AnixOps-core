@@ -1,0 +1,60 @@
+# case ms side group op id carrier expected-slot emits-confirmation other-slots
+# A has the first response and the first confirmation. O is the old current.
+race-a 0 R - stage O udp next no -
+race-a 1 R - confirm O udp current no -
+race-a 1000 R - stage A udp next no O:current
+race-a 1250 R - stage B quic next no A:next,O:current
+race-a 1300 I race response A udp current yes -
+race-a 1320 R - confirm A udp current no O:previous,B:next
+race-a 8000 I race response B quic standby yes A:current
+race-a 9000 R - confirm B quic standby no A:current,O:previous
+race-a 67999 I - poll B quic standby no A:current
+race-a 68000 I - poll B quic removed no A:current
+race-a 68999 R - poll B quic standby no A:current
+race-a 69000 R - poll B quic removed no A:current
+
+# Earlier msg2 at I, earlier confirmation at R, then ingress on both standbys.
+race-split 0 R - stage A udp next no -
+race-split 250 R - stage B quic next no A:next
+race-split 300 I race response A udp current yes -
+race-split 350 I race response B quic standby yes A:current
+race-split 400 R - confirm B quic current no A:next
+race-split 450 R - confirm A udp standby no B:current
+race-split 500 I - receive B quic current no A:previous
+race-split 550 R - receive A udp standby no B:current
+
+# B's message 1 was sent in the same race but reaches R after A is current.
+late-stage 0 R - stage A udp next no -
+late-stage 280 I race response A udp current yes -
+late-stage 300 R - confirm A udp current no -
+late-stage 350 R - stage B quic next no A:current
+late-stage 380 I race response B quic standby yes A:current
+late-stage 400 R - confirm B quic current no A:previous
+late-stage 450 R - receive A udp previous no B:current
+late-stage 500 R - receive B quic current no A:previous
+late-stage 550 I - poll A udp current no B:standby
+late-stage 600 I - receive B quic current no A:previous
+late-stage 60380 I - poll B quic current no A:previous
+late-stage 60380 R - poll B quic current no A:previous
+
+# A second completed UDP standby cannot displace the occupied UDP slot.
+occupied 0 I race response A quic current yes -
+occupied 100 I race response B udp standby yes A:current
+occupied 200 I race response C udp removed no A:current,B:standby
+
+# X and Y belong to the same attempt, and X's msg2 is lost.
+retry-overlap 0 R - stage X udp next no -
+retry-overlap 5000 R - stage Y udp next no X:next
+retry-overlap 5010 I retry response Y udp current yes -
+retry-overlap 5020 R - confirm Y udp current no X:next
+retry-overlap 15019 R - poll X udp next no Y:current
+retry-overlap 15020 R - poll X udp removed no Y:current
+
+# X never confirms. Y is installed by a later attempt, so X's own lifetime
+# expires before the post-promotion grace interval.
+retry-expiry 0 R - stage X udp next no -
+retry-expiry 175000 R - stage Y udp next no X:next
+retry-expiry 175010 I second response Y udp current yes -
+retry-expiry 175020 R - confirm Y udp current no X:next
+retry-expiry 179999 R - poll X udp next no Y:current
+retry-expiry 180000 R - poll X udp removed no Y:current
