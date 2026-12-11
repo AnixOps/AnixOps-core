@@ -608,7 +608,7 @@ echo msd_test > /etc/anixops-mesh/token
 as_service /etc/anixops-mesh/token
 end
 
-step "Host directory and leftovers of earlier versions"
+step "Host directory preparation"
 # Where the program puts them: OpenWrt has no /run, so /var/run, and the
 # directory is not the root-owned firewall run directory /var/run/anixops-mesh.
 host_dir="$(/usr/bin/anixops-mesh host-dir)" || fail "host-dir failed"
@@ -616,9 +616,6 @@ case "${host_dir}" in
 /*/anixops-mesh-host) ;;
 *) fail "host-dir printed '${host_dir}'" ;;
 esac
-host_root="${host_dir%/anixops-mesh-host}"
-old_lock="${host_root}/anixops-mesh-host.lock"
-old_mark="${host_root}/anixops-mesh-bridge-active"
 if [ ! -d /run ]; then
 	[ "${host_dir}" = /var/run/anixops-mesh-host ] || fail "without /run the host directory must be /var/run/anixops-mesh-host, not ${host_dir}"
 fi
@@ -626,7 +623,7 @@ fi
 host_reset() {
 	[ -z "${holder:-}" ] || kill "${holder}" 2> /dev/null || true
 	holder=
-	rm -rf "${host_dir}" "${old_lock}" "${old_mark}" /tmp/hd-target
+	rm -rf "${host_dir}" /tmp/hd-target
 }
 # shellcheck disable=SC2012 # BusyBox find has no -printf
 host_info() { ls -lnd "${host_dir}" | while read -r p _ o _; do echo "${p} ${o}"; done; }
@@ -747,80 +744,6 @@ if [ "${native}" = 1 ]; then
 		[ "$(owner "${host_dir}/bridge-active")" = 0:0 ] || fail "the mark must stay root's"
 	done
 fi
-# Under user-mode emulation restore-host cannot work: qemu-user passes no
-# netlink but the route, uevent and audit families, so the nftables tables
-# can be neither listed nor removed. There a leftover must refuse the start
-# and stay (fail-closed); the cleaning itself is verified on native jobs.
-restore_works=1
-if [ "${native}" = 0 ]; then
-	host_reset
-	code=0
-	/usr/bin/anixops-mesh restore-host > /tmp/restore.out 2> /tmp/restore.err || code=$?
-	cat /tmp/restore.out /tmp/restore.err
-	[ "${code}" != 0 ] || fail "restore-host worked under emulation: let the restore-host cases below run here too"
-	restore_works=0
-fi
-# The old mark (an empty one is a valid mark): restore-host removes it.
-host_reset
-: > "${old_mark}"
-start_logged
-if [ "${restore_works}" = 1 ]; then
-	started || { cat /tmp/fakebin/log 2> /dev/null; fail "a leftover old mark must be cleaned and the service started"; }
-	[ ! -e "${old_mark}" ] || fail "restore-host must remove the old mark"
-else
-	if started; then fail "a leftover old mark restore-host cannot clean must not start the service"; fi
-	grep -q 'restore-host failed' /tmp/fakebin/log || fail "the refusal must be logged"
-	[ -e "${old_mark}" ] || fail "an old mark restore-host could not clean must be kept"
-fi
-# A mark restore-host cannot read: refused, kept.
-host_reset
-echo 'not a mark' > "${old_mark}"
-start_logged
-if started; then fail "an unreadable old mark must not start the service"; fi
-grep -q 'restore-host failed' /tmp/fakebin/log || fail "the refusal must be logged"
-[ -e "${old_mark}" ] || fail "an unreadable old mark must be kept"
-# The old lock, not held: removed after the restore. A link is removed as a
-# link and its target stays.
-host_reset
-: > "${old_lock}"
-chmod 0600 "${old_lock}"
-start_logged
-if [ "${restore_works}" = 1 ]; then
-	started || { cat /tmp/fakebin/log 2> /dev/null; fail "an old lock nobody holds must be removed and the service started"; }
-	[ ! -e "${old_lock}" ] || fail "the old lock must be removed"
-else
-	if started; then fail "an old lock must not start the service when restore-host fails"; fi
-	[ -e "${old_lock}" ] || fail "an old lock must be kept when restore-host fails"
-fi
-host_reset
-echo target > /tmp/hd-target
-ln -s /tmp/hd-target "${old_lock}"
-start_logged
-[ "$(cat /tmp/hd-target)" = target ] || fail "a link as the old lock must not be followed"
-if started; then
-	[ ! -L "${old_lock}" ] || fail "a started service must have removed the old lock link"
-else
-	[ -L "${old_lock}" ] || fail "a refused start must leave the old lock link"
-fi
-# The old lock, held by a process: refused, kept.
-host_reset
-: > "${old_lock}"
-flock "${old_lock}" sleep 300 &
-holder=$!
-sleep 1
-start_logged
-if started; then fail "an old lock a process holds must not start the service"; fi
-grep -q 'not started' /tmp/fakebin/log || fail "the refusal must be logged"
-[ -e "${old_lock}" ] || fail "a held old lock must be kept"
-host_reset
-# The order: the host directory comes first, so a refusal there leaves the
-# old lock alone.
-mkdir -m 0700 "${host_dir}"
-chown 45678:45678 "${host_dir}"
-: > "${old_lock}"
-start_logged
-if started; then fail "a wrong host directory must refuse before anything else"; fi
-[ -e "${old_lock}" ] || fail "the old lock must stay while the host directory is refused"
 host_reset
 end
 

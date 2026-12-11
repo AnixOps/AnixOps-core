@@ -163,15 +163,13 @@ config device 'main'
 
 ### 主机目录
 
-`anixops-mesh` 的主机锁 `host.lock` 与活动标记 `bridge-active` 在主机目录 `<根>/anixops-mesh-host/`（规范 §15.12 第 9 条）。`<根>` 是 `/run`（它是目录时，链接指向目录也算），否则 `/var/run`；OpenWrt 没有 `/run`，所以实际是 `/var/run/anixops-mesh-host/`，它不是 root 所有的防火墙运行目录 `/var/run/anixops-mesh/`。init 脚本从 `anixops-mesh host-dir` 取得这个路径（失败或输出不是以 `/anixops-mesh-host` 结尾的绝对路径则拒绝启动），旧锁与旧标记在同一个 `<根>` 下。服务用户建不了这里的目录，所以 init 脚本在启动程序前、状态目录处理之后，以 root 按下面的顺序处理：
+主机锁 `host.lock` 与活动标记 `bridge-active` 位于主机目录 `<运行时根目录>/anixops-mesh-host/`。`/run` 存在且为目录时（包括指向目录的符号链接），采用 `/run`，否则采用 `/var/run`。OpenWrt 的主机目录为 `/var/run/anixops-mesh-host/`，防火墙运行目录为 `/var/run/anixops-mesh/`，后者归 root 所有。init 脚本通过 `anixops-mesh host-dir` 获取主机目录的绝对路径，命令失败或返回的路径无效时拒绝启动。脚本处理状态目录后，以 root 准备主机目录，再启动程序。
 
-1. 预建主机目录。目录不存在时 `mkdir -m 0700` 并 `chown -h` 给服务用户，建前建后都检查不是链接。已存在时必须是真实目录、属服务用户、权限 `drwx------`；root 所有且为空的目录（例如旧包的 root `restore-host` 建的）交给服务用户；root 所有且仅含无人持有的 `host.lock`（普通文件、属 root、仅一个硬链接，例如服务停止时手动以 root 执行 `restore-host` 留下的）的目录，在持锁状态下把该锁交给服务用户后一并交接；含活动标记 `bridge-active` 的 root 目录拒绝启动，需先执行 `anixops-mesh restore-host`（它会移除标记）再启动；其他情况（链接、其他属主、权限不符、root 所有但含其他内容、`host.lock` 被持有或为链接）拒绝启动，记 `daemon.err`，目录保持原样。
-2. 旧版本在 `<根>` 下留下旧锁 `<根>/anixops-mesh-host.lock` 或旧标记 `<根>/anixops-mesh-bridge-active`（含链接）时，以 root 执行 `anixops-mesh restore-host`：它读取并清理旧标记、取旧锁；root 在属主不是自己的主机目录中创建的文件会交给目录属主。失败（例如另有进程持锁、标记读不出）则拒绝启动，记 `daemon.err`。
-3. 旧锁无人持有（`flock -n` 成功）时删除，链接只删链接本身；被持有则拒绝启动。
+目录缺失时，脚本以 `mkdir -m 0700` 创建，并用 `chown -h` 将目录交给服务用户。创建前后均检查符号链接。现有目录须为真实目录，归服务用户所有，权限为 `0700`。对于归 root 所有的空目录，脚本将权限设为 `0700` 后移交。若目录只包含归 root 所有、硬链接数为 1 且当前无人持有的普通锁文件 `host.lock`，脚本先获取锁并移交锁文件，再将目录权限设为 `0700` 并移交。若归 root 所有的目录包含活动标记 `bridge-active`，应先运行 `anixops-mesh restore-host` 清理并移除标记，再启动服务。目录为链接、属主不符、服务用户目录权限不符，或 root 目录不满足上述移交条件时，脚本拒绝启动并记录 `daemon.err`。
 
-这三步的顺序固定：主机目录有问题时旧锁不动。程序以服务用户运行后，`device` 在主机目录中取锁、写标记，`nft` 子进程靠 ambient 中的 `CAP_NET_ADMIN` 建路由表，所以通告子网的 full 节点在服务用户下照常路由。
+`device` 以服务用户身份在主机目录中获取锁和写入活动标记。`nft` 子进程通过继承的 ambient `CAP_NET_ADMIN` 建立路由表，支持通告子网的 full 节点以服务用户身份运行。
 
-软件包卸载（`prerm` 的 remove）先以 root 执行 `restore-host`（尽力而为），再删除主机目录（同样取自 `host-dir`）与 `/var/run/anixops-mesh`；升级不动它们，状态保持。CI 的容器测试还断言这些镜像上 `host-dir` 输出 `/var/run/anixops-mesh-host`。覆盖：目录缺失、链接、其他属主、权限不符、root 所有的空目录与非空目录、旧标记（可读与不可读）、旧锁（无人持有、链接、被持有），以及切换后的 full 节点已建 `anixops_router_*` 表、转发已开、状态无 `advertise_withdrawn` 与锁告警、`host.lock` 与 `bridge-active` 属服务用户（容器以 `--security-opt systempaths=unconfined` 运行，使 `/proc/sys` 可写，转发开关才能打开）。
+软件包卸载（`prerm` 的 remove）先以 root 尝试执行 `restore-host`，再删除 `host-dir` 返回的主机目录和 `/var/run/anixops-mesh/`。升级时保留这两个目录。CI 容器测试验证主机目录路径及缺失、链接、属主不符、权限不符和 root 所有的目录交接等场景。测试还验证 full 节点已创建 `anixops_router_*` 表并开启转发，状态无 `advertise_withdrawn` 或锁相关告警，且锁文件和活动标记均归服务用户所有。容器通过 `--security-opt systempaths=unconfined` 使 `/proc/sys` 可写，以验证转发开关。
 
 ### sysupgrade
 
