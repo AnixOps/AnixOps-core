@@ -1,7 +1,32 @@
-# T1 primitive vectors
+# Native mesh test vectors
 
 The Rust tests read static fixtures without network access or external tools.
 The fixture inputs are public test values.
+
+## T4 handshake admission vectors
+
+`v7_admission.hex` uses Python `hashlib.blake2s` in keyed mode with a 16-byte
+digest and Python `cryptography` ChaCha20-Poly1305. The network ID, receiver
+static public key, cookie secret and salt contain byte ranges 0–15, 32–63,
+64–95 and 96–111. Two fragments use sender index `0x12345678`, total length
+1530 and offsets 0 and 960. Byte `i` of their combined data is
+`(17 * i + 3) mod 256`. The sources are `192.0.2.15:5353`,
+`[2001:db8::9]:5353` and forwarded session `0x11223344` with source node
+`0x55667788`. The fixture includes the MACs for both fragments and complete
+cookie replies under all three bindings. V25 uses deterministic virtual
+arrival times and synthetic endpoint records.
+
+The V7 CI reference recomputes these fields with the OpenSSL BLAKE2SMAC
+provider (16-byte output) and libsodium IETF ChaCha20-Poly1305.
+
+`v22-replay.txt` records timestamps in milliseconds for one peer at wall time
+104000 ms. The two decision columns were generated independently. Python
+retained the four largest accepted timestamps and updated the eviction floor.
+ECMAScript kept the full history, deriving the bound from the fifth-largest
+accepted value before each candidate. Both applied the absolute and lateness
+windows in §3.7. The Rust contract test consumes both columns in CI.
+
+## T1 fixtures
 
 | Fixture | Provenance |
 | --- | --- |

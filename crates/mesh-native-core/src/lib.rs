@@ -5,6 +5,7 @@
 use core::{fmt, ops::Deref};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+pub mod admission;
 pub mod asymmetric;
 pub mod fragment;
 pub mod symmetric;

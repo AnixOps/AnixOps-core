@@ -1,0 +1,152 @@
+use core::num::NonZeroU32;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use mesh_native_core::admission::limits::{
+    ConnectedTransport, InboundConnections, InitiatorTransport, PendingInitiations, PendingPackets,
+};
+use mesh_native_core::admission::{EndpointEvidence, Platform};
+
+fn peer(value: u32) -> NonZeroU32 {
+    NonZeroU32::new(value).unwrap()
+}
+
+fn address(value: u16) -> SocketAddr {
+    let [high, low] = value.to_be_bytes();
+    (Ipv4Addr::new(10, high, low, 1), 1234).into()
+}
+
+#[test]
+fn initiator_quotas_cover_carrier_peer_and_platform_with_raii_release() {
+    let udp = InitiatorTransport::Udp;
+    let quic = InitiatorTransport::Connected(ConnectedTransport::Quic);
+    let tcp = InitiatorTransport::Connected(ConnectedTransport::Tcp);
+    let relay = InitiatorTransport::Relay;
+    for (platform, capacity) in [
+        (Platform::Desktop, 8),
+        (Platform::OpenWrt, 8),
+        (Platform::Android, 4),
+        (Platform::Ios, 4),
+    ] {
+        let mut pending = PendingInitiations::new(platform);
+        let mut permits = vec![pending.try_start(peer(1), udp).unwrap()];
+        assert!(pending.try_start(peer(1), udp).is_none());
+        permits.push(pending.try_start(peer(1), quic).unwrap());
+        permits.push(pending.try_start(peer(1), tcp).unwrap());
+        assert!(pending.try_start(peer(1), relay).is_none());
+        drop(permits.pop());
+        permits.push(pending.try_start(peer(1), relay).unwrap());
+        for i in 2..=capacity - 2 {
+            permits.push(pending.try_start(peer(i), udp).unwrap());
+        }
+        assert_eq!(permits.len(), capacity as usize);
+        assert!(pending.try_start(peer(capacity), udp).is_none());
+        drop(permits.pop());
+        assert!(pending.try_start(peer(capacity), udp).is_some());
+    }
+}
+
+#[test]
+fn per_peer_packet_queue_evicts_only_the_oldest_at_each_platform_limit() {
+    for (platform, capacity) in [
+        (Platform::Desktop, 16),
+        (Platform::OpenWrt, 16),
+        (Platform::Android, 8),
+        (Platform::Ios, 4),
+    ] {
+        let mut pending = PendingPackets::new(platform);
+        for packet in 0..capacity {
+            assert_eq!(pending.push(packet), None);
+        }
+        assert_eq!(pending.push(capacity), Some(0));
+        for packet in 1..=capacity {
+            assert_eq!(pending.pop(), Some(packet));
+        }
+        assert_eq!(pending.pop(), None);
+    }
+}
+
+#[test]
+fn tcp_and_quic_reserve_a_quarter_of_the_openwrt_and_desktop_connection_pools() {
+    for (platform, capacity) in [(Platform::Desktop, 256), (Platform::OpenWrt, 64)] {
+        for transport in [ConnectedTransport::Tcp, ConnectedTransport::Quic] {
+            let mut pool = InboundConnections::new(platform, transport).unwrap();
+            let reserve = capacity / 4;
+            let registrations: Vec<_> = (1..=reserve + 1)
+                .map(|n| (address(300 + n).ip(), u32::from(n), true))
+                .collect();
+            let evidence = EndpointEvidence {
+                registered: &registrations,
+                ..Default::default()
+            };
+            let mut permits = Vec::new();
+            for n in 1..=capacity - reserve {
+                let permit = pool.try_acquire(address(n), &evidence).unwrap();
+                assert!(!permit.is_reserved());
+                permits.push(permit);
+            }
+            assert!(pool.try_acquire(address(299), &evidence).is_none());
+            for n in 1..=reserve {
+                let permit = pool.try_acquire(address(300 + n), &evidence).unwrap();
+                assert!(permit.is_reserved());
+                permits.push(permit);
+            }
+            let candidate = address(301 + reserve);
+            assert!(pool.try_acquire(candidate, &evidence).is_none());
+            drop(permits.pop());
+            assert!(pool
+                .try_acquire(candidate, &evidence)
+                .unwrap()
+                .is_reserved());
+        }
+    }
+    assert!(InboundConnections::new(Platform::Android, ConnectedTransport::Tcp).is_none());
+    assert!(InboundConnections::new(Platform::Ios, ConnectedTransport::Quic).is_none());
+}
+
+#[test]
+fn connection_quota_groups_ipv4_ports_and_ipv6_prefixes() {
+    let mut pool = InboundConnections::new(Platform::OpenWrt, ConnectedTransport::Tcp).unwrap();
+    let evidence = EndpointEvidence::default();
+    let v4 = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let v6 = |host| SocketAddr::from((Ipv6Addr::new(0xfd00, 0, 0, 1, 0, 0, 0, host), 44));
+    let mut held = Vec::new();
+    for n in 1..=4 {
+        held.push(pool.try_acquire(v4(n), &evidence).unwrap());
+        held.push(pool.try_acquire(v6(n), &evidence).unwrap());
+    }
+    assert!(pool.try_acquire(v4(5), &evidence).is_none());
+    assert!(pool.try_acquire(v6(5), &evidence).is_none());
+    let other = SocketAddr::from((Ipv6Addr::new(0xfd00, 0, 0, 2, 0, 0, 0, 1), 44));
+    assert!(pool.try_acquire(other, &evidence).is_some());
+    drop(held.pop());
+    assert!(pool.try_acquire(v6(5), &evidence).is_some());
+}
+
+#[test]
+fn known_members_and_shared_origins_use_only_their_reserved_shares() {
+    let mut pool = InboundConnections::new(Platform::OpenWrt, ConnectedTransport::Quic).unwrap();
+    let mut registrations: Vec<_> = (1..=3).map(|n| (address(n).ip(), 5, true)).collect();
+    for number in 10..=14 {
+        registrations.push((address(number).ip(), 10, false));
+        registrations.push((address(number).ip(), 11, false));
+    }
+    let evidence = EndpointEvidence {
+        registered: &registrations,
+        ..Default::default()
+    };
+    let mut held = Vec::new();
+    for n in 1..=3 {
+        let permit = pool.try_acquire(address(n), &evidence).unwrap();
+        assert_eq!(permit.is_reserved(), n <= 2);
+        held.push(permit);
+    }
+    for n in 10..=14 {
+        let permit = pool.try_acquire(address(n), &evidence).unwrap();
+        assert_eq!(permit.is_reserved(), n <= 13);
+        held.push(permit);
+    }
+    assert!(!pool
+        .try_acquire(address(10), &evidence)
+        .unwrap()
+        .is_reserved());
+}

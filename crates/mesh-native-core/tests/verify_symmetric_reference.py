@@ -92,8 +92,45 @@ def check_vectors():
     equal("mac1 key", digest(b"mesh-native/1 mac1" + binding), protocol["mac1_key"])
     equal("cookie reply", seal(digest(key + salt), 0, salt, bytes(range(32, 48))), protocol["enc_cookie"])
 
+    check_admission_vectors()
     check_data_vectors(protocol)
     check_probe_vectors(v4, net)
+
+
+def check_admission_vectors():
+    from ipaddress import ip_address
+    from struct import pack
+
+    def mac(key, message):
+        args = ["openssl", "mac", "-binary", "-macopt", "size:16",
+                "-macopt", f"hexkey:{key.hex()}", "BLAKE2SMAC"]
+        return run(args, input=message, capture_output=True, check=True).stdout
+
+    expected = fields("v7_admission.hex")
+    binding = bytes(range(16)) + bytes(range(32, 64))
+    salt = bytes(range(96, 112))
+    mac1_key = digest(b"mesh-native/1 mac1" + binding)
+    subkey = digest(digest(b"mesh-native/1 cookie" + binding) + salt)
+    sender = 0x12345678
+    body = bytes((i * 17 + 3) % 256 for i in range(1530))
+    fragments = []
+    for i, (offset, part) in enumerate(((0, body[:960]), (960, body[960:]))):
+        header = pack("<BBBBIIHH", 1, i, 2, 0, sender, 0, len(body), offset)
+        data = header + part
+        tag = mac(mac1_key, data)
+        name = ("first", "tail")[i]
+        equal(name, tag, expected[f"{name}_mac1"])
+        fragments.append((name, data + tag))
+    for name, origin in (
+        ("ipv4", ip_address("192.0.2.15").packed + pack("<H", 5353)),
+        ("ipv6", ip_address("2001:db8::9").packed + pack("<H", 5353)),
+        ("fwd", b"fwd" + pack("<II", 0x11223344, 0x55667788)),
+    ):
+        cookie = mac(bytes(range(64, 96)), origin)
+        for part, transcript in fragments:
+            equal(f"{name} {part} MAC2", mac(cookie, transcript), expected[f"{name}_{part}_mac2"])
+        reply = pack("<II", 3, sender) + salt + aead(subkey, bytes(12), fragments[0][1][-16:], cookie)
+        equal(f"{name} cookie reply", reply, expected[f"{name}_reply"])
 
 
 def check_data_vectors(protocol):

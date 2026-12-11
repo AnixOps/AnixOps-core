@@ -1,0 +1,184 @@
+//! §17 V25 platform limits, quota attribution and token borrowing.
+use mesh_native_core::admission::resources::{Platform, Resources};
+use mesh_native_core::admission::{Known, Source};
+use std::net::{Ipv4Addr, SocketAddr};
+
+fn address(subnet: u8, host: u8) -> SocketAddr {
+    (Ipv4Addr::new(192, 0, subnet, host), 2090).into()
+}
+
+fn udp(subnet: u8, host: u8) -> Source {
+    Source::Udp(address(subnet, host))
+}
+
+fn relay(peer: u32, session: u32, src_node: u32) -> Source {
+    Source::Forwarded {
+        peer,
+        session,
+        src_node,
+        enabled: true,
+    }
+}
+
+#[test]
+fn reservations_follow_member_across_addresses_and_transports() {
+    for (platform, pool, per_peer) in [
+        (Platform::Desktop, 64, 2),
+        (Platform::OpenWrt, 32, 2),
+        (Platform::Android, 16, 1),
+        (Platform::Ios, 8, 1),
+    ] {
+        let mut r = Resources::new(platform);
+        assert_eq!(r.pool_limit(), pool);
+        let peer = Known::Member(7);
+        let mut slots = Vec::new();
+        for (i, source) in [udp(0, 1), Source::Tcp(address(1, 2)), relay(7, 4, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let permit = r.admit_slot(0, source, peer, true).unwrap();
+            assert_eq!(permit.is_reserved(), i < per_peer);
+            slots.push(permit);
+        }
+        slots.clear();
+        assert_eq!(r.occupied(), 0);
+        for i in 0..pool - pool / 4 {
+            slots.push(
+                r.admit_slot(0, udp(i as u8, 1), Known::Unknown, true)
+                    .unwrap(),
+            );
+        }
+        assert!(r.admit_slot(0, udp(200, 1), Known::Unknown, true).is_none());
+        assert!(r
+            .admit_slot(0, udp(201, 1), peer, true)
+            .unwrap()
+            .is_reserved());
+    }
+}
+
+#[test]
+fn unverified_sources_and_ambiguous_nat_have_separate_caps() {
+    let mut r = Resources::new(Platform::Ios);
+    let mut slots = Vec::new();
+    for i in 0..2 {
+        let slot = r
+            .admit_slot(0, udp(i, 1), Known::Member(42), false)
+            .unwrap();
+        assert!(!slot.is_reserved());
+        slots.push(slot);
+    }
+    assert_eq!(r.unverified(), 2);
+    assert!(r.admit_slot(0, udp(2, 1), Known::Unknown, false).is_none());
+    let shared = Known::Shared(address(3, 1).ip());
+    slots.push(r.admit_slot(0, udp(3, 1), shared, true).unwrap());
+    assert!(slots.last().unwrap().is_reserved());
+    assert!(!r
+        .admit_slot(0, udp(3, 1), shared, true)
+        .unwrap()
+        .is_reserved());
+    let second = Known::Shared(address(4, 1).ip());
+    assert!(!r
+        .admit_slot(0, udp(4, 1), second, true)
+        .unwrap()
+        .is_reserved());
+}
+
+#[test]
+fn source_and_secondary_limits_aggregate_across_ports_and_link_sessions() {
+    let mut r = Resources::new(Platform::Desktop);
+    let mut slots = Vec::new();
+    for host in 1..=4 {
+        for _ in 0..2 {
+            slots.push(r.admit_slot(0, udp(0, host), Known::Unknown, true).unwrap());
+        }
+        assert!(r
+            .admit_slot(0, Source::Tcp(address(0, host)), Known::Unknown, true)
+            .is_none());
+    }
+    assert!(r.admit_slot(0, udp(0, 100), Known::Unknown, true).is_none());
+    for i in 0..8 {
+        slots.push(
+            r.admit_slot(0, relay(1, i, i / 2), Known::Member(1), true)
+                .unwrap(),
+        );
+        if i == 1 {
+            assert!(r
+                .admit_slot(0, relay(1, 9, 0), Known::Member(1), true)
+                .is_none());
+        }
+    }
+    assert!(r
+        .admit_slot(0, relay(1, 10, 9), Known::Member(1), true)
+        .is_none());
+    assert!(r
+        .admit_slot(0, relay(2, 11, 9), Known::Member(2), true)
+        .is_some());
+}
+
+#[test]
+fn stage_a_limits_ipv6_prefixes_and_scales_with_relay_profile() {
+    let mut r = Resources::new(Platform::Ios);
+    for subnet in 0..4 {
+        for host in 0..4 {
+            let addr = format!("[2001:db8:1:{subnet}::{host}]:9").parse().unwrap();
+            assert!(r.stage_a(0, Source::Udp(addr), Known::Unknown));
+        }
+        let addr = format!("[2001:db8:1:{subnet}::99]:9").parse().unwrap();
+        assert!(!r.stage_a(0, Source::Udp(addr), Known::Unknown));
+    }
+    let addr = "[2001:db8:1:9::1]:9".parse().unwrap();
+    assert!(!r.stage_a(0, Source::Udp(addr), Known::Unknown));
+    assert!(r.stage_a(125, Source::Udp(addr), Known::Unknown));
+    for (platform, burst) in [
+        (Platform::Desktop, 80),
+        (Platform::OpenWrt, 16),
+        (Platform::Android, 16),
+        (Platform::Ios, 8),
+    ] {
+        let mut r = Resources::new(platform);
+        for i in 0..burst {
+            assert!(r.stage_a(0, relay(7, i, i), Known::Member(7)));
+        }
+        assert!(!r.stage_a(0, relay(7, 99, 99), Known::Member(7)));
+    }
+}
+
+#[test]
+fn only_known_peers_borrow_and_stage_c_is_per_node() {
+    let mut r = Resources::new(Platform::Ios);
+    for _ in 0..40 {
+        assert!(r.stage_b(0, Known::Unknown));
+    }
+    assert!(!r.stage_b(0, Known::Unknown));
+    for _ in 0..40 {
+        assert!(r.stage_b(0, Known::Member(1)));
+    }
+    assert!(!r.stage_b(0, Known::Member(2)));
+    assert!(r.stage_b(50, Known::Member(2)));
+    for _ in 0..40 {
+        assert!(r.stage_d(0, Known::Member(1)));
+    }
+    assert!(!r.stage_d(0, Known::Unknown));
+    assert!(!r.stage_d(0, Known::Member(2)));
+    assert!(r.stage_c(0, 1));
+    assert!(r.stage_c(0, 1));
+    assert!(!r.stage_c(999, 1));
+    assert!(r.stage_c(999, 2));
+    assert!(r.stage_c(1000, 1));
+}
+
+#[test]
+fn cookie_uses_independent_halves_and_one_reply_per_prefix_or_link_session() {
+    let mut r = Resources::new(Platform::Ios);
+    for i in 0..10 {
+        assert!(r.cookie(0, udp(i, 1), false));
+    }
+    assert!(!r.cookie(0, udp(20, 1), false));
+    assert!(r.cookie(0, relay(5, 7, 1), true));
+    assert!(!r.cookie(999, relay(5, 7, 2), true));
+    let a = Source::Udp("[2001:db8::1]:1".parse().unwrap());
+    let b = Source::Udp("[2001:db8::2]:2".parse().unwrap());
+    assert!(r.cookie(0, a, true));
+    assert!(!r.cookie(999, b, false));
+    assert!(r.cookie(1000, b, false));
+}
