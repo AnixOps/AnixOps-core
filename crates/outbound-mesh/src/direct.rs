@@ -879,16 +879,16 @@ impl Connector {
             .iter()
             .filter_map(|m| {
                 let entry = self.entries.get(&m.peer);
-                let up = m.neighbour && entry.is_some_and(|e| e.method.is_some());
-                // A configured peer is already connected, and one that
-                // failed waits out its backoff: neither takes a place.
+                // A member that failed waits out its backoff and takes no
+                // place; every connection that is up counts, whoever made
+                // it (the budget is for what the node holds).
                 let waiting = entry.is_some_and(|e| e.retry_at.is_some_and(|at| now < at));
-                if !m.known || m.peer_disables || (m.neighbour && !up) || (waiting && !up) {
+                if !m.known || m.peer_disables || (waiting && !m.neighbour) {
                     return None;
                 }
                 Some(proactive::Candidate {
                     peer: m.peer,
-                    held: up || entry.is_some_and(|e| e.stage != Stage::Idle),
+                    held: m.neighbour || entry.is_some_and(|e| e.stage != Stage::Idle),
                     in_use: m.peer_needs || self.in_use(m.peer, now),
                     rank: self.ranks.get(&m.peer).copied().unwrap_or(rank),
                 })

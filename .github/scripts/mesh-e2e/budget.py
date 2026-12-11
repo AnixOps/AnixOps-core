@@ -2,9 +2,9 @@
 """E23: the direct budget of a legacy network's access node (spec §20.2.1 item 8).
 
 Only first-party nodes. D (role access) names one peer, the hub A; eleven more
-full nodes listen on the same segment. D must connect to eight of them on its
-own without sending a packet to any, stop there, and still go direct to a
-ninth as soon as it sends traffic to it (a member in use is not limited).
+full nodes listen on the same segment. D must connect to seven of them on its
+own (the budget of eight counts A) without sending a packet to any, stop
+there, and still go direct to an eighth as soon as it sends traffic to it (a member in use is not limited).
 """
 
 import time
@@ -13,7 +13,8 @@ from lab import LabError, mesh_config
 
 NETWORK = "eu"
 WAN1 = "198.18.1"
-BUDGET = 8  # direct links an access node holds for members it does not use
+BUDGET = 8  # direct links an access node holds in all, its configured peer A among them
+OWN = BUDGET - 1  # links of its own attempts: the rest of the budget
 SETTLE = 120  # seconds for the budget to fill (two attempts at a time)
 STEADY = 40  # seconds the count must stay put
 USE = 60  # seconds for a member in use to become direct
@@ -55,25 +56,25 @@ def e23_access_budget(lab):
     deadline = time.monotonic() + SETTLE
     while time.monotonic() < deadline:
         count = len(own_links(nd.last_status()))
-        if count > BUDGET:
-            raise LabError(f"D holds {count} links of its own, over the budget {BUDGET}")
-        if count == BUDGET:
+        if count > OWN:
+            raise LabError(f"D holds {count} links of its own, over the budget ({OWN} besides A)")
+        if count == OWN:
             break
         time.sleep(1)
     else:
-        raise LabError(f"D never reached {BUDGET} links of its own: {nd.last_status()}")
+        raise LabError(f"D never reached {OWN} links of its own: {nd.last_status()}")
     # It stops there; the others stay relayed and idle.
     quiet = time.monotonic() + STEADY
     while time.monotonic() < quiet:
         count = len(own_links(nd.last_status()))
-        if count != BUDGET:
-            raise LabError(f"D's own links went from {BUDGET} to {count} while idle")
+        if count != OWN:
+            raise LabError(f"D's own links went from {OWN} to {count} while idle")
         time.sleep(1)
     status = nd.last_status()
     left = [m for m in status["members"] if m.get("peer_id") in ids
             and (m.get("direct") or {}).get("method") not in ("listener", "punch")]
-    if len(left) != FULL_NODES - BUDGET:
-        raise LabError(f"expected {FULL_NODES - BUDGET} members without a link: {left}")
+    if len(left) != FULL_NODES - OWN:
+        raise LabError(f"expected {FULL_NODES - OWN} members without a link: {left}")
     for member in left:
         if member["connection"] != "relay":
             raise LabError(f"a member without a link is not relayed: {member}")
@@ -94,5 +95,5 @@ def e23_access_budget(lab):
     else:
         raise LabError(f"D never went direct to {name} while pinging it: {nd.last_status()}")
     d.exec(["ping", "-n", "-q", "-c", "2", "-W", "2", address(10 + index)])
-    if len(own_links(nd.last_status())) != BUDGET + 1:
-        raise LabError(f"the member in use was not added to the {BUDGET} held links")
+    if len(own_links(nd.last_status())) != OWN + 1:
+        raise LabError(f"the member in use was not added to the {OWN} held links")
