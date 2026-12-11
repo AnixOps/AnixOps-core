@@ -10,11 +10,6 @@ on:
           - full
           - add-missing
         default: full
-      manifest_dir:
-        description: "Cargo workspace directory relative to the repository root"
-        type: string
-        required: false
-        default: "."
 
 permissions:
   contents: read
@@ -33,19 +28,8 @@ jobs:
         shell: bash
         env:
           LOCK_STRATEGY: ${{ inputs.strategy }}
-          MANIFEST_DIR: ${{ inputs.manifest_dir || '.' }}
         run: |
           set -euo pipefail
-          cd -- "${GITHUB_WORKSPACE}/${MANIFEST_DIR}"
-          workspace_dir="$(pwd -P)"
-          if [[ "${workspace_dir}" != "${GITHUB_WORKSPACE}" && "${workspace_dir}" != "${GITHUB_WORKSPACE}/"* ]]; then
-            echo "::error::manifest_dir must be inside the checkout"
-            exit 1
-          fi
-          if [[ "$(cargo locate-project --workspace --message-format plain)" != "${workspace_dir}/Cargo.toml" ]]; then
-            echo "::error::manifest_dir must select a Cargo workspace root"
-            exit 1
-          fi
           if [ "${LOCK_STRATEGY}" = "add-missing" ]; then
             # Resolving metadata without --locked adds new dependencies to the
             # checked-in lockfile and leaves every existing pin unchanged.
@@ -56,16 +40,24 @@ jobs:
           # Print the full lockfile diff so it can be reviewed and applied from
           # the job log when the artifact store is not reachable.
           echo "----- BEGIN CARGO.LOCK DIFF -----"
-          if ! git ls-files --error-unmatch -- Cargo.lock > /dev/null 2>&1; then
-            git add --intent-to-add -- Cargo.lock
-          fi
           git diff -- Cargo.lock
           echo "----- END CARGO.LOCK DIFF -----"
-          cp -- Cargo.lock "${RUNNER_TEMP}/Cargo.lock"
+          # Re-sync the cargo-fuzz workspaces' lockfiles to the new root lock; a full
+          # refresh also updates the crates only the fuzz workspaces use.
+          if [ "${LOCK_STRATEGY}" = "add-missing" ]; then
+            python3 .github/scripts/fuzz_lockfiles.py sync
+          else
+            python3 .github/scripts/fuzz_lockfiles.py sync --update-fuzz-only
+          fi
+          echo "----- BEGIN FUZZ CARGO.LOCK DIFF -----"
+          git diff -- 'crates/*/fuzz/Cargo.lock'
+          echo "----- END FUZZ CARGO.LOCK DIFF -----"
 
       - name: Upload generated lockfile
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cargo-lock
-          path: ${{ runner.temp }}/Cargo.lock
+          path: |
+            Cargo.lock
+            crates/*/fuzz/Cargo.lock
           if-no-files-found: error

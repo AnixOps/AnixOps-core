@@ -15,6 +15,16 @@ def read_blob(commit, path):
     return git("cat-file", "blob", f"{commit}:{path}").decode()
 
 
+def is_fuzz_lock(path):
+    parts = PurePosixPath(path).parts
+    return len(parts) == 4 and parts[0] == "crates" and parts[2:] == ("fuzz", "Cargo.lock")
+
+
+def fuzz_lock_paths(commit):
+    paths = git("ls-tree", "-r", "--name-only", "-z", commit, "--", "crates").decode().split("\0")
+    return sorted(path for path in paths if path and is_fuzz_lock(path))
+
+
 def check_changed_paths(rc, stable):
     allowed = {b"Cargo.toml", b"Cargo.lock", b"CHANGELOG.md"}
     diff = git(
@@ -25,7 +35,7 @@ def check_changed_paths(rc, stable):
     for details, path in zip(records[::2], records[1::2], strict=True):
         old_mode, new_mode, _, _, status = details[1:].split()
         if (
-            path not in allowed
+            (path not in allowed and not is_fuzz_lock(path.decode(errors="surrogateescape")))
             or status != b"M"
             or old_mode != new_mode
             or old_mode not in {b"100644", b"100755"}
@@ -67,9 +77,17 @@ def replace_lock_line(section, before, after):
     return section
 
 
-def expected_lockfile(before, inherited, rc_version, stable_version):
+def expected_lockfile(before, inherited, rc_version, stable_version, partial=False):
+    """Return the lockfile after the bump; partial lets a fuzz lock hold only some inheriting packages."""
     lockfile = tomllib.loads(before)
     packages = lockfile["package"]
+    if partial:
+        present = {
+            package["name"]
+            for package in packages
+            if "source" not in package and package["version"] == rc_version
+        }
+        inherited = inherited & present
     # Match the Cargo-generated sections, keeping every byte outside of the
     # workspace package version and its version-qualified references.
     sections = re.split(r"(?m)(?=^\[\[package\]\]\r?$)", before)
@@ -92,7 +110,7 @@ def expected_lockfile(before, inherited, rc_version, stable_version):
                 section, f'replace = "{replacement}"', f'replace = "{references[replacement]}"'
             )
         sections[index] = section
-    if not inherited or bumped != inherited:
+    if (not inherited and not partial) or bumped != inherited:
         raise ValueError("the published RC's Cargo.lock must record the RC version of each inheriting workspace package")
     return "".join(sections)
 
@@ -106,6 +124,11 @@ def check_stable_delta(rc, stable, rc_version, stable_version):
     expected = expected_lockfile(read_blob(rc, "Cargo.lock"), inherited, rc_version, stable_version)
     if expected != read_blob(stable, "Cargo.lock"):
         raise ValueError("Cargo.lock must contain only the inherited workspace version updates")
+    # Every cargo-fuzz lockfile of the RC must carry the same bump (none may stay stale).
+    for path in fuzz_lock_paths(rc):
+        expected = expected_lockfile(read_blob(rc, path), inherited, rc_version, stable_version, partial=True)
+        if expected != read_blob(stable, path):
+            raise ValueError(f"{path} must contain only the inherited workspace version updates")
 
 
 if __name__ == "__main__":
