@@ -3,6 +3,7 @@
 use super::*;
 use crate::direct::IpList;
 use crate::direct::MemberFacts;
+use crate::proactive;
 use crate::rpc::packet::RpcError;
 use crate::stun::NatClass;
 use crate::stun::Sample;
