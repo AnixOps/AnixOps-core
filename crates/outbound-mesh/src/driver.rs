@@ -25,8 +25,8 @@ use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
 use crate::config::{
-    BidirectionalWaypoint, CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role, RoutePolicy,
-    SecurityMode, Transport,
+    BidirectionalWaypoint, CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role,
+    RoutePolicy, SecurityMode, Transport,
 };
 use crate::direct;
 use crate::dns::{DnsSettings, Names};

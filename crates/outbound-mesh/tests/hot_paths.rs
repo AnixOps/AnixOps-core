@@ -346,7 +346,10 @@ fn waypoint_replacement_is_atomic_local_and_redacted() {
     registry.commit(vec![profile]).unwrap();
     assert_eq!(replace(enabled.clone())["error"]["code"], "not_allowed");
     start(&registry, network.clone());
-    assert_eq!(replace(enabled.clone())["error"]["code"], "invalid_argument");
+    assert_eq!(
+        replace(enabled.clone())["error"]["code"],
+        "invalid_argument"
+    );
     network["network"]["secure_mode"] = json!(true);
     let first = start(&registry, network.clone());
     let flag = || status(&registry)["network"]["bidirectionalWaypointEnabled"].clone();

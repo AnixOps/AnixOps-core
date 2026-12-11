@@ -1387,7 +1387,10 @@ fn editable_network<'a>(
     if inner.closed {
         return Err(RegistryError::Closed);
     }
-    let row = inner.networks.get_mut(name).ok_or(RegistryError::NotFound)?;
+    let row = inner
+        .networks
+        .get_mut(name)
+        .ok_or(RegistryError::NotFound)?;
     if row.managed_id.is_some() {
         return Err(RegistryError::ManagedOwnerConflict);
     }
