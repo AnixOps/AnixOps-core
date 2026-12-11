@@ -185,18 +185,31 @@ pub struct Responder {
     payload: Zeroizing<Vec<u8>>,
 }
 
+/// A decrypted initiator static key awaiting the caller's admission decision.
+/// The peer has yet to prove possession of that key via the message 1 payload.
+pub struct PendingAdmission<'key, 'message> {
+    noise: SymmetricState,
+    static_secret: &'key X25519Secret,
+    peer_static: [u8; X25519_LEN],
+    peer_ephemeral: [u8; X25519_LEN],
+    encapsulation_key: MlKemEncapsulationKey,
+    expected_sender_index: u32,
+    sealed_payload: &'message [u8],
+}
+
 impl Responder {
-    /// Authenticate message 1 and check its sender index against the header.
+    /// Process the first part of message 1 after outer packet checks and the
+    /// caller's stage B rate limit (§3.6 step 7.1).
     ///
     /// The caller passes the local static key selected by the outer packet
-    /// checks. The returned state carries the peer identity and timestamp for
-    /// the caller's checks before encapsulation.
-    pub fn receive(
+    /// checks. This step validates the encapsulation key and decrypts the
+    /// claimed peer static key for admission before a second DH operation.
+    pub fn receive<'key, 'message>(
         network_id: &[u8; 16],
-        static_secret: &X25519Secret,
+        static_secret: &'key X25519Secret,
         expected_sender_index: u32,
-        message: &[u8],
-    ) -> Result<Self, HandshakeError> {
+        message: &'message [u8],
+    ) -> Result<PendingAdmission<'key, 'message>, HandshakeError> {
         check_message_length(message, INITIATION_PAYLOAD_OFFSET + INITIATION_HEADER_LEN)?;
         if expected_sender_index == 0 {
             return Err(HandshakeError);
@@ -211,22 +224,15 @@ impl Responder {
         let static_bytes = noise
             .decrypt_and_hash(&message[INITIATION_STATIC_OFFSET..INITIATION_PAYLOAD_OFFSET])?;
         let peer_static = read::<X25519_LEN>(&static_bytes, 0)?; // s
-        noise.mix_dh(static_secret, &peer_static)?; // ss
-        let payload = noise.decrypt_and_hash(&message[INITIATION_PAYLOAD_OFFSET..])?;
-        let decoded = Initiation::decode(&payload)?;
-        if decoded.sender_index != expected_sender_index {
-            return Err(HandshakeError);
-        }
 
-        Ok(Self {
+        Ok(PendingAdmission {
             noise,
+            static_secret,
             peer_static,
             peer_ephemeral,
             encapsulation_key,
-            sender_index: decoded.sender_index,
-            timestamp: decoded.timestamp,
-            graph_version: decoded.graph_version,
-            payload,
+            expected_sender_index,
+            sealed_payload: &message[INITIATION_PAYLOAD_OFFSET..],
         })
     }
 
@@ -245,11 +251,13 @@ impl Responder {
         }
     }
 
-    /// Generate message 2 after the caller authorizes the peer.
+    /// Generate message 2 after the caller validates the timestamp and peer
+    /// certificate, updates replay state, and passes the stage D rate limit
+    /// (§3.6 step 7.5–7.7, §3.7).
     ///
-    /// Use a fresh ephemeral key and fresh CSPRNG input for encapsulation.
-    /// Use the local certificate corresponding to the static key selected
-    /// for this handshake.
+    /// Generate a fresh ephemeral key and fresh encapsulation CSPRNG input
+    /// after passing stage D. Use the local certificate corresponding to the
+    /// static key selected for this handshake.
     pub fn respond(
         self,
         ephemeral: X25519Secret,
@@ -282,6 +290,51 @@ impl Responder {
 
         let split = noise.split();
         Ok((message, CompletedResponder { split }))
+    }
+}
+
+impl PendingAdmission<'_, '_> {
+    /// The claimed initiator static key for member lookup, revocation and
+    /// transport identity binding (§3.6 step 7.2).
+    pub fn peer_static(&self) -> &[u8; X25519_LEN] {
+        &self.peer_static
+    }
+
+    /// Apply the caller's peer admission check and stage C rate limit before
+    /// computing `ss` and authenticating the remaining initiation payload
+    /// (§3.6 step 7.2–7.4). Return false to reject the message locally.
+    pub fn admit(
+        self,
+        check: impl FnOnce(&[u8; X25519_LEN]) -> bool,
+    ) -> Result<Responder, HandshakeError> {
+        if !check(self.peer_static()) {
+            return Err(HandshakeError);
+        }
+        let Self {
+            mut noise,
+            static_secret,
+            peer_static,
+            peer_ephemeral,
+            encapsulation_key,
+            expected_sender_index,
+            sealed_payload,
+        } = self;
+        noise.mix_dh(static_secret, &peer_static)?; // ss
+        let payload = noise.decrypt_and_hash(sealed_payload)?;
+        let decoded = Initiation::decode(&payload)?;
+        if decoded.sender_index != expected_sender_index {
+            return Err(HandshakeError);
+        }
+        Ok(Responder {
+            noise,
+            peer_static,
+            peer_ephemeral,
+            encapsulation_key,
+            sender_index: decoded.sender_index,
+            timestamp: decoded.timestamp,
+            graph_version: decoded.graph_version,
+            payload,
+        })
     }
 }
 

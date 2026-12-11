@@ -81,13 +81,20 @@ impl Vector {
         .unwrap()
     }
 
-    fn receive(&self, message: &[u8]) -> Result<Responder, HandshakeError> {
+    fn pending<'key, 'message>(
+        &'key self,
+        message: &'message [u8],
+    ) -> Result<PendingAdmission<'key, 'message>, HandshakeError> {
         Responder::receive(
             &self.network_id,
             &self.responder_static,
             self.initiation().sender_index,
             message,
         )
+    }
+
+    fn receive(&self, message: &[u8]) -> Result<Responder, HandshakeError> {
+        self.pending(message)?.admit(|_| true)
     }
 
     fn reply(&self, responder: Responder) -> (Vec<u8>, CompletedResponder) {
@@ -141,7 +148,11 @@ fn v4_matches_full_handshake_in_both_roles() {
     assert_eq!(prologue(&vector.network_id).as_slice(), field("prologue"));
     let (message1, initiator) = vector.start();
     assert_eq!(message1, field("message1"));
-    let responder = vector.receive(&message1).unwrap();
+    let responder = vector
+        .pending(&message1)
+        .unwrap()
+        .admit(|peer| peer == &vector.initiator_static.public_key())
+        .unwrap();
     assert_eq!(
         responder.peer_static(),
         &vector.initiator_static.public_key()
@@ -249,10 +260,15 @@ fn rejects_tampering_in_every_wire_region() {
     for offset in offsets1 {
         let mut tampered = message1.clone();
         tampered[offset] ^= 1;
-        assert!(
-            vector.receive(&tampered).is_err(),
-            "message 1 byte {offset}"
-        );
+        let pending = vector.pending(&tampered);
+        if offset < payload1 {
+            assert!(pending.is_err(), "message 1 byte {offset}");
+        } else {
+            assert!(
+                pending.unwrap().admit(|_| true).is_err(),
+                "message 1 byte {offset}"
+            );
+        }
     }
 
     let message2 = field("message2");
@@ -298,13 +314,14 @@ fn rejects_wrong_responder_static_key_and_network() {
 fn rejects_mismatched_outer_indexes() {
     let vector = Vector::new();
     let message1 = field("message1");
-    assert!(Responder::receive(
+    let pending = Responder::receive(
         &vector.network_id,
         &vector.responder_static,
         vector.initiation().sender_index ^ 1,
         &message1,
     )
-    .is_err());
+    .unwrap();
+    assert!(pending.admit(|_| true).is_err());
 
     let message2 = field("message2");
     let response = vector.response();
@@ -324,6 +341,29 @@ fn rejects_mismatched_outer_indexes() {
             &message2
         )
         .is_err());
+}
+
+#[test]
+fn rejected_admission_computes_es_only() {
+    let vector = Vector::new();
+    let message1 = field("message1");
+    let pending = vector.pending(&message1).unwrap();
+    let expected_peer = vector.initiator_static.public_key();
+    assert_eq!(pending.peer_static(), &expected_peer);
+    assert_eq!(vector.responder_static.dh_calls(), 1);
+    assert_eq!(pending.noise.dh_outputs[0].as_slice(), field("es"));
+
+    let mut checked = false;
+    assert!(pending
+        .admit(|peer| {
+            checked = true;
+            assert_eq!(peer, &expected_peer);
+            assert_eq!(vector.responder_static.dh_calls(), 1);
+            false
+        })
+        .is_err());
+    assert!(checked);
+    assert_eq!(vector.responder_static.dh_calls(), 1);
 }
 
 #[test]
@@ -392,7 +432,11 @@ fn rejects_authenticated_malformed_payloads() {
         let mut payload = vector.payload1.clone();
         payload[offset] ^= mask;
         let message = reseal_payload(&message1[..1280], &payload, &hash, "ck_es", "ss");
-        assert!(vector.receive(&message).is_err(), "message 1 {field_name}");
+        let before = vector.responder_static.dh_calls();
+        let pending = vector.pending(&message).unwrap();
+        assert_eq!(vector.responder_static.dh_calls(), before + 1);
+        assert!(pending.admit(|_| true).is_err(), "message 1 {field_name}");
+        assert_eq!(vector.responder_static.dh_calls(), before + 2);
     }
 
     for segment in [&message1[1280..], &message2[..32], &message2[32..1136]] {
