@@ -2091,6 +2091,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-native-core"
+version = "0.2.0"
+
+[[package]]
 name = "mesh-node"
 version = "0.2.0"
 dependencies = [
