@@ -7,6 +7,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod admission;
 pub mod asymmetric;
+pub mod authorization;
 pub mod fragment;
 pub mod symmetric;
 
