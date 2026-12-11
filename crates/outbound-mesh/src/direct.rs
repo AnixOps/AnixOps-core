@@ -7,13 +7,16 @@
 //! node, on demand otherwise), how candidates are filtered, how often a
 //! member is tried again, and how `SendUdpHolePunchPacket` is limited.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use crate::config::{NetworkKind, Role, Transport};
+use crate::config::Transport;
 use crate::nat::Endpoint;
 use crate::net::IpNet;
+pub use crate::policy::{always_attempts, backoff_delay};
+use crate::proactive;
+pub use crate::punch_limit::PunchLimiter;
 use crate::route::messages::{decode_ipv4, decode_ipv6, encode_ipv4, encode_ipv6};
 use crate::stun::NatClass;
 use crate::wire::pb::{PbError, Reader, Writer};
@@ -106,7 +109,7 @@ pub const PUNCH_PER_PEER_PER_SECOND: u32 = 2;
 /// Hole punching all peers together may ask for per minute.
 pub const PUNCH_PER_MINUTE: u32 = 60;
 /// Peers the hole punching limit keeps a record of.
-const PUNCH_PEERS: usize = 1024;
+pub(crate) const PUNCH_PEERS: usize = 1024;
 
 /// `GetIpList` answer (spec §20.2): 1 Ipv4Addr public address, 2 `rep`
 /// Ipv4Addr interface addresses, 3 Ipv6Addr public address, 4 `rep`
@@ -618,26 +621,6 @@ pub fn targets(list: &IpList, filter: &Filter<'_>, max: usize) -> Vec<Target> {
     out
 }
 
-/// Whether this node tries every member (a full node of a legacy network,
-/// like the reference behaviour) or only the members in use (spec §20.2,
-/// "我方策略").
-pub fn always_attempts(kind: NetworkKind, role: Role) -> bool {
-    kind == NetworkKind::Legacy && role == Role::Full
-}
-
-/// The wait after the `failures`-th failed attempt in a row: 30 s doubling
-/// up to 10 min, spread by up to 20 % either way with `jitter` (any `u32`).
-pub fn backoff_delay(failures: u32, jitter: u32) -> Duration {
-    let doubled = failures.saturating_sub(1).min(16);
-    let base = (BACKOFF_MIN.as_millis() as u64)
-        .saturating_mul(1u64 << doubled)
-        .min(BACKOFF_MAX.as_millis() as u64);
-    // 800_000..=1_200_000 per million: fine enough that the middle of the
-    // spread is the plain value to well under a millisecond per second.
-    let ppm = 800_000 + u64::from(jitter) * 400_000 / u64::from(u32::MAX);
-    Duration::from_micros(base * ppm / 1000).min(BACKOFF_MAX)
-}
-
 /// What the status shows about the direct connection to a member
 /// (`mesh-status.md`, `members[].direct.state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -853,6 +836,10 @@ pub struct Connector {
     entries: BTreeMap<u32, Entry>,
     traffic: BTreeMap<u32, Instant>,
     next_attempt: u64,
+    /// An access node of a legacy network: idle members are tried within
+    /// the budget of [`proactive`] (spec §20.2.1 item 8).
+    budgeted: bool,
+    ranks: BTreeMap<u32, proactive::Rank>,
 }
 
 impl Connector {
@@ -864,7 +851,54 @@ impl Connector {
             entries: BTreeMap::new(),
             traffic: BTreeMap::new(),
             next_attempt: 1,
+            budgeted: false,
+            ranks: BTreeMap::new(),
         }
+    }
+
+    /// Tries idle members on its own, within the budget (an access node of
+    /// a legacy network).
+    pub fn with_budget(mut self, budgeted: bool) -> Self {
+        self.budgeted = budgeted;
+        self
+    }
+
+    /// What ranks the members for the budget; see [`proactive::Rank`].
+    pub fn set_ranks(&mut self, ranks: BTreeMap<u32, proactive::Rank>) {
+        self.ranks = ranks;
+    }
+
+    /// The idle members within the budget this round (empty when there is
+    /// none).
+    fn within_budget(&self, now: Instant, members: &[MemberFacts]) -> BTreeSet<u32> {
+        if !self.budgeted {
+            return BTreeSet::new();
+        }
+        let rank = proactive::Rank {
+            relays: false,
+            public: false,
+            rtt: None,
+        };
+        let candidates: Vec<proactive::Candidate> = members
+            .iter()
+            .filter_map(|m| {
+                let entry = self.entries.get(&m.peer);
+                let up = m.neighbour && entry.is_some_and(|e| e.method.is_some());
+                // A configured peer is already connected, and one that
+                // failed waits out its backoff: neither takes a place.
+                let waiting = entry.is_some_and(|e| e.retry_at.is_some_and(|at| now < at));
+                if !m.known || m.peer_disables || (m.neighbour && !up) || (waiting && !up) {
+                    return None;
+                }
+                Some(proactive::Candidate {
+                    peer: m.peer,
+                    held: up || entry.is_some_and(|e| e.stage != Stage::Idle),
+                    in_use: m.peer_needs || self.in_use(m.peer, now),
+                    rank: self.ranks.get(&m.peer).copied().unwrap_or(rank),
+                })
+            })
+            .collect();
+        proactive::pick(proactive::MAX_HELD, &candidates)
     }
 
     /// With `p2p` false (`node.p2p`, spec §20.2.1) no member is tried and
@@ -922,8 +956,15 @@ impl Connector {
         self.traffic
             .retain(|_, at| now.saturating_duration_since(*at) < ON_DEMAND_WINDOW);
         let mut trying = self.trying();
+        let within = self.within_budget(now, members);
+        let mut idle_trying = self
+            .entries
+            .iter()
+            .filter(|(peer, e)| e.stage != Stage::Idle && within.contains(peer))
+            .count();
         for member in members {
-            let wanted = self.always || member.peer_needs || self.in_use(member.peer, now);
+            let used = self.always || member.peer_needs || self.in_use(member.peer, now);
+            let wanted = used || within.contains(&member.peer);
             let entry = self.entries.entry(member.peer).or_insert_with(Entry::new);
             let active = entry.stage != Stage::Idle;
             if member.neighbour {
@@ -989,6 +1030,13 @@ impl Connector {
             if trying >= MAX_CONCURRENT {
                 entry.show(State::NotAttempted, Some(Reason::Queued));
                 continue;
+            }
+            if !used {
+                if idle_trying >= proactive::MAX_ATTEMPTS {
+                    entry.show(State::NotAttempted, Some(Reason::Queued));
+                    continue;
+                }
+                idle_trying += 1;
             }
             let attempt = self.next_attempt;
             self.next_attempt += 1;
@@ -1090,59 +1138,10 @@ impl Connector {
     }
 }
 
-/// Limits `SendUdpHolePunchPacket` (spec §20.2 step 3): the call makes this
-/// node send a packet to an address the caller names, so it is limited per
-/// caller and in total.
-#[derive(Default)]
-pub struct PunchLimiter {
-    peers: BTreeMap<u32, (Instant, u32)>,
-    minute: Option<(Instant, u32)>,
-}
-
-impl PunchLimiter {
-    /// Whether `peer` may have a packet sent now; counts it when it may.
-    pub fn allow(&mut self, peer: u32, now: Instant) -> bool {
-        let total = match self.minute {
-            Some((start, count))
-                if now.saturating_duration_since(start) < Duration::from_secs(60) =>
-            {
-                (start, count)
-            }
-            _ => (now, 0),
-        };
-        if total.1 >= PUNCH_PER_MINUTE {
-            self.minute = Some(total);
-            return false;
-        }
-        if self.peers.len() >= PUNCH_PEERS {
-            self.peers.retain(|_, (start, _)| {
-                now.saturating_duration_since(*start) < Duration::from_secs(1)
-            });
-        }
-        let own = match self.peers.get(&peer) {
-            Some(&(start, count))
-                if now.saturating_duration_since(start) < Duration::from_secs(1) =>
-            {
-                (start, count)
-            }
-            _ => (now, 0),
-        };
-        if own.1 >= PUNCH_PER_PEER_PER_SECOND {
-            self.peers.insert(peer, own);
-            return false;
-        }
-        if !self.peers.contains_key(&peer) && self.peers.len() >= PUNCH_PEERS {
-            return false;
-        }
-        self.peers.insert(peer, (own.0, own.1 + 1));
-        self.minute = Some((total.0, total.1 + 1));
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{NetworkKind, Role};
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()

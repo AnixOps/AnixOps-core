@@ -47,6 +47,7 @@ use crate::link::{self, CloseReason, Crypto, Dropped, Handshaking, Link, Refusal
 use crate::nat::{self, Endpoint, Nat};
 use crate::net::IpNet;
 use crate::paths::{Answer, Facts, PathRuntime};
+use crate::proactive;
 use crate::route::center::{self, CentreServer, GlobalPeerMap, PeerMap, ReportPeers};
 use crate::route::messages::{FeatureFlags, RoutePeerInfo, Uuid};
 use crate::route::sync::{Failure, RouteSync};
@@ -855,7 +856,8 @@ impl Node {
             withdrawn: false,
             paths,
             direct: Connector::new(direct::always_attempts(settings.kind, settings.role))
-                .with_p2p(settings.p2p),
+                .with_p2p(settings.p2p)
+                .with_budget(proactive::applies(settings.kind, settings.role)),
             listeners: Vec::new(),
             punch: direct::PunchLimiter::default(),
             nat: Nat::new(settings.stun.clone()),

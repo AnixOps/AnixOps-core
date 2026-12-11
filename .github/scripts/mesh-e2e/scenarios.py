@@ -23,17 +23,16 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from budget import e23_access_budget  # noqa: E402
 from lab import LISTEN_PORT, Lab, LabError, mesh_config, wait_listening  # noqa: E402
 from p11 import p11_openwrt  # noqa: E402
 from r30 import e14_r30  # noqa: E402
 
 NETWORK = "eu"
-# Underlay segments: documentation-free benchmarking space, outside the
-# intranet allow list, so the node never treats it as a mesh overlap.
+# Underlay segments: benchmarking space, outside the intranet allow list (no mesh overlap).
 WAN1, WAN2 = "198.18.1", "198.18.2"
 # Virtual addresses of the region network.
-VA, VB, VC, VD, VX = "10.144.1.1", "10.144.1.2", "10.144.1.3", "10.144.1.4", "10.144.1.9"
-VE = "10.144.1.5"
+VA, VB, VC, VD, VX, VE = "10.144.1.1", "10.144.1.2", "10.144.1.3", "10.144.1.4", "10.144.1.9", "10.144.1.5"
 LAN = "192.168.10"
 
 REACH = 45  # seconds for a first answer after the nodes start
@@ -1742,6 +1741,7 @@ ENABLED = {
     "E20": (e20_symmetric_nat, "对称 NAT 后的节点保持中转并说明原因；两个对称 NAT 不尝试直连", ["R7"]),
     "E21": (e21_stun_rate_limit, "STUN 反射对同一来源限速，洪泛请求不被放大", ["R7"]),
     "E22": (e22_p2p_off, "关闭 node.p2p 的节点与成员保持中转，说明原因，不应答 STUN，配置的对端不受影响", ["R7"]),
+    "E23": (e23_access_budget, "旧网接入端不发任何包就直连 8 个成员后停止，有流量的成员仍可直连", ["R7", "R10"]),
     "P04": (p04_host_group, "宿主组网关通告组地址段，网关下线后改走备用网关", ["R10", "R21", "R25"]),
     "P07": (p07_custom_path, "自定义路径：全为我方途经点时严格按路径转发", ["R8"]),
     "P08": (p08_path_fallback, "自定义路径途经点不可达时回落默认路由并报告", ["R9"]),
