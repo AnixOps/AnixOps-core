@@ -18,6 +18,9 @@ arrival times and synthetic endpoint records.
 
 The V7 CI reference recomputes these fields with the OpenSSL BLAKE2SMAC
 provider (16-byte output) and libsodium IETF ChaCha20-Poly1305.
+The V7/V25 reassembly contract opens a slot before load rises. An unsigned
+tail is then dropped while the slot remains live. A retry with a valid MAC2
+completes that same message.
 
 `v22-replay.txt` records timestamps in milliseconds for one peer at wall time
 104000 ms. The two decision columns were generated independently. Python

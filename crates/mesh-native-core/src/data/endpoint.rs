@@ -1,6 +1,7 @@
 use core::time::Duration;
 
 use super::{DataPayload, Received};
+use crate::{session::elapsed, MonoMs};
 
 const VALID_FOR: Duration = Duration::from_secs(5);
 const RATE_PERIOD: Duration = Duration::from_secs(1);
@@ -27,7 +28,7 @@ impl<A> EndpointChallenge<A> {
 #[derive(Clone, Copy)]
 struct Pending<A> {
     challenge: EndpointChallenge<A>,
-    issued: Duration,
+    issued: MonoMs,
 }
 
 /// Tracks the currently verified endpoint and bounded challenges for one
@@ -35,7 +36,7 @@ struct Pending<A> {
 pub struct EndpointTracker<A> {
     current: A,
     pending: [Option<Pending<A>>; 2],
-    issued: [Option<Duration>; CHALLENGE_LIMIT],
+    issued: [Option<MonoMs>; CHALLENGE_LIMIT],
 }
 
 impl<A: Copy + Eq> EndpointTracker<A> {
@@ -51,15 +52,17 @@ impl<A: Copy + Eq> EndpointTracker<A> {
         self.current
     }
 
-    pub(super) fn observe(
+    /// Process the endpoint evidence in an authenticated datagram.
+    /// Call once for the datagram on its ingress carrier.
+    pub fn observe(
         &mut self,
         received: &Received,
         source: A,
-        now: Duration,
-        tx_id: u64,
+        now: MonoMs,
+        entropy: &mut dyn FnMut(&mut [u8]),
     ) -> Option<EndpointChallenge<A>> {
         for slot in &mut self.pending {
-            if slot.is_some_and(|pending| now.saturating_sub(pending.issued) >= VALID_FOR) {
+            if slot.is_some_and(|pending| elapsed(now, pending.issued, VALID_FOR)) {
                 *slot = None;
             }
         }
@@ -80,26 +83,44 @@ impl<A: Copy + Eq> EndpointTracker<A> {
         if source == self.current {
             return None;
         }
-        self.issue(source, now, tx_id)
+        self.issue(source, now, entropy)
     }
 
-    fn issue(&mut self, source: A, now: Duration, tx_id: u64) -> Option<EndpointChallenge<A>> {
-        if self.pending.iter().flatten().any(|pending| {
-            pending.challenge.destination == source || pending.challenge.tx_id == tx_id
-        }) {
+    fn issue(
+        &mut self,
+        source: A,
+        now: MonoMs,
+        entropy: &mut dyn FnMut(&mut [u8]),
+    ) -> Option<EndpointChallenge<A>> {
+        if self
+            .pending
+            .iter()
+            .flatten()
+            .any(|pending| pending.challenge.destination == source)
+        {
             return None;
         }
-
-        let slot = self.pending.iter_mut().find(|slot| slot.is_none())?;
+        let free_slot = self.pending.iter().position(Option::is_none)?;
         let rate_slot = self
             .issued
             .iter_mut()
-            .find(|time| time.is_none_or(|time| now.saturating_sub(time) >= RATE_PERIOD))?;
+            .find(|time| time.is_none_or(|time| elapsed(now, time, RATE_PERIOD)))?;
+        let mut random = [0; 8];
+        entropy(&mut random);
+        let tx_id = u64::from_le_bytes(random);
+        if self
+            .pending
+            .iter()
+            .flatten()
+            .any(|pending| pending.challenge.tx_id == tx_id)
+        {
+            return None;
+        }
         let challenge = EndpointChallenge {
             destination: source,
             tx_id,
         };
-        *slot = Some(Pending {
+        self.pending[free_slot] = Some(Pending {
             challenge,
             issued: now,
         });

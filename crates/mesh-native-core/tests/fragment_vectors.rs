@@ -1,9 +1,11 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use mesh_native_core::admission::AdmissionConfig;
 use mesh_native_core::fragment::{
-    tcp_frame_limit, Carrier, Fragment, Fragments, MessageKind, Platform, ReassemblyPool, Receive,
+    tcp_frame_limit, Carrier, Fragment, Fragments, MessageKind, ReassemblyPool, Receive,
 };
+use mesh_native_core::MonoMs;
 
 const SENDER: u32 = 0x11223344;
 const RECEIVER: u32 = 0x55667788;
@@ -160,7 +162,7 @@ fn receive<'a>(pool: &'a mut ReassemblyPool<u32, ()>, source: u32, wire: &[u8]) 
             .unwrap()
             .authenticate(|fragment| fragment.mac1() == &[0xa1; 16])
             .unwrap(),
-        0,
+        MonoMs(0),
         |_, _, _| Some(()),
         |_, _| true,
     )
@@ -170,7 +172,7 @@ fn receive<'a>(pool: &'a mut ReassemblyPool<u32, ()>, source: u32, wire: &[u8]) 
 fn v8_reassembly_admits_first_only_and_accepts_reordered_tails() {
     let expected = payload(2072);
     let wire = packets(MessageKind::Init, Carrier::Forwarded, &expected);
-    let mut pool = ReassemblyPool::new(Platform::Ios);
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
 
     assert!(matches!(receive(&mut pool, 1, &wire[2]), Receive::Dropped));
     assert_eq!(pool.unbound_tail_drops(), 1);
@@ -211,7 +213,7 @@ fn v8_invalidates_overlapping_gapped_and_inconsistent_messages() {
     let mut conflicting_duplicate = wire[1].clone();
     conflicting_duplicate[16] ^= 1;
     for invalid in [overlap, gap, changed_total_len, conflicting_duplicate] {
-        let mut pool = ReassemblyPool::new(Platform::Ios);
+        let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
         assert!(matches!(receive(&mut pool, 1, &wire[0]), Receive::Pending));
         assert!(matches!(receive(&mut pool, 1, &wire[1]), Receive::Pending));
         assert!(matches!(receive(&mut pool, 1, &invalid), Receive::Dropped));
@@ -234,7 +236,7 @@ fn v8_tail_headers_are_bound_to_the_first_fragment() {
         (&init[0], &changed_count),
         (&response[0], &changed_receiver),
     ] {
-        let mut pool = ReassemblyPool::new(Platform::Ios);
+        let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
         assert!(matches!(receive(&mut pool, 1, first), Receive::Pending));
         assert!(matches!(
             receive(&mut pool, 1, invalid_tail),
@@ -246,7 +248,7 @@ fn v8_tail_headers_are_bound_to_the_first_fragment() {
 
     let mut changed_sender = init[1].clone();
     changed_sender[4] ^= 1;
-    let mut pool = ReassemblyPool::new(Platform::Ios);
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
     assert!(matches!(receive(&mut pool, 1, &init[0]), Receive::Pending));
     assert!(matches!(
         receive(&mut pool, 1, &changed_sender),
@@ -281,13 +283,13 @@ fn bound_tails_use_current_policy_and_allow_authorized_retries() {
         tail_checks.set(tail_checks.get() + 1);
         !require_mac2.get() || tail.mac2() == &[0xb2; 16]
     };
-    let mut pool = ReassemblyPool::new(Platform::Ios);
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
     assert!(parse(0).authenticate(|_| false).is_none());
     assert!(matches!(
         pool.receive(
             1,
             parse(0).authenticate(|_| true).unwrap(),
-            0,
+            MonoMs(0),
             |_, _, first| {
                 assert_eq!(first.mac2(), &[0; 16]);
                 Some(7)
@@ -300,7 +302,7 @@ fn bound_tails_use_current_policy_and_allow_authorized_retries() {
         pool.receive(
             1,
             parse(1).authenticate(|_| true).unwrap(),
-            1,
+            MonoMs(1),
             |_, _, _| panic!("tails cannot use first-fragment admission"),
             authorize_tail
         ),
@@ -311,7 +313,7 @@ fn bound_tails_use_current_policy_and_allow_authorized_retries() {
         pool.receive(
             1,
             parse(3).authenticate(|_| true).unwrap(),
-            2,
+            MonoMs(2),
             |_, _, _| panic!("tails cannot use first-fragment admission"),
             authorize_tail
         ),
@@ -321,7 +323,7 @@ fn bound_tails_use_current_policy_and_allow_authorized_retries() {
     let Receive::Complete(message) = pool.receive(
         1,
         parse(2).authenticate(|_| true).unwrap(),
-        3,
+        MonoMs(3),
         |_, _, _| panic!("tails cannot use first-fragment admission"),
         authorize_tail,
     ) else {
@@ -345,8 +347,8 @@ fn reassembly_capacity_and_post_allocation_timeouts_stay_fixed() {
     let body = payload(2072);
     let wire = packets(MessageKind::Init, Carrier::Forwarded, &body);
     let released = Rc::new(Cell::new(0));
-    let mut pool = ReassemblyPool::new(Platform::Ios);
-    for source in 0..=Platform::Ios.reassembly_slots() {
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
+    for source in 0..=AdmissionConfig::IOS.reassembly_slots() {
         let first = Fragment::parse(&wire[0], Carrier::Forwarded)
             .unwrap()
             .authenticate(|_| true)
@@ -354,18 +356,18 @@ fn reassembly_capacity_and_post_allocation_timeouts_stay_fixed() {
         let result = pool.receive(
             source,
             first,
-            0,
+            MonoMs(0),
             |_, _, _| Some(Permit(Rc::clone(&released))),
             |_, _| false,
         );
-        if source < Platform::Ios.reassembly_slots() {
+        if source < AdmissionConfig::IOS.reassembly_slots() {
             assert!(matches!(result, Receive::Pending));
         } else {
             assert!(matches!(result, Receive::Dropped));
         }
     }
     assert_eq!(pool.active().count(), 8);
-    assert_eq!(released.get(), 1);
+    assert_eq!(released.get(), 0);
     for (now, expired) in [
         (999, 0),
         (1000, 3),
@@ -374,8 +376,8 @@ fn reassembly_capacity_and_post_allocation_timeouts_stay_fixed() {
         (2999, 0),
         (3000, 3),
     ] {
-        assert_eq!(pool.expire(now), expired);
+        assert_eq!(pool.expire(MonoMs(now)), expired);
     }
     assert_eq!(pool.active().count(), 0);
-    assert_eq!(released.get(), 9);
+    assert_eq!(released.get(), 8);
 }

@@ -2,9 +2,10 @@
 //!
 //! Pair each admission instance with one reassembly pool using the same platform.
 //! Expire that pool before inspecting an incoming packet. For a first
-//! fragment, call [`Admission::inspect_first`]. Only [`Disposition::Cookie`]
-//! produces a reply, sent on the triggering path. On admission, give the
-//! reassembler the [`AdmittedSlot`] from [`Disposition::Proceed`] as its slot context.
+//! fragment, use [`Admission::inspect_first`] in the admission callback once the
+//! pool locates a free slot. Send any [`Disposition::Cookie`] on the triggering
+//! path. Give the reassembler the [`AdmittedSlot`] from [`Disposition::Proceed`]
+//! as its slot context.
 //! Route later fragments through [`Admission::receive_tail`]. The T3 pool locates
 //! the slot and calls the T4 policy before checking coverage or copying bytes.
 //! Pass the completed message's original [`AdmittedSlot`] to
@@ -14,10 +15,15 @@
 //! connection before admitting or reassembling the fragment.
 //!
 //! A scheduler receives [`Action::StageB`] when stage A admits a complete message.
-//! The one-use stages describe which Noise or authorization operation to perform next.
+//! Each stage owns the Noise state for this initiation. Decrypting the payload requires
+//! the token issued by a successful stage C check. Only the token issued after stage D
+//! and the replay commit can construct a response. The driver supplies graph decisions
+//! and cannot substitute a different Noise state, timestamp, or sender index.
 //! Supply current times when resuming deferred work. Stage D rechecks the connection and
-//! commits the timestamp before encapsulation. A connected reply carries a
-//! [`PendingConfirmation`] for [`ConnectionState::confirm`] after transport authentication.
+//! commits the timestamp before encapsulation. For connected carriers,
+//! [`CompletedAdmission::release`] binds pending confirmation to the returned
+//! transport codec. Supply the originating connection when opening the first
+//! authenticated transport packet for that session.
 
 mod cookie;
 pub mod limits;
@@ -27,18 +33,19 @@ mod worker;
 
 pub use cookie::{CookieSecrets, HandshakeMac, InitiatorCookie, COOKIE_REPLY_LEN};
 use resources::COOKIE_RATE_WINDOW_MS;
-pub use resources::{AdmissionConfig, Platform, Resources, SlotPermit};
+pub use resources::{AdmissionConfig, Resources, SlotPermit};
 pub use worker::{
-    AdmissionTime, Authorize, ConnectionAction, ConnectionState, Finish, OpenPayload, OpenStatic,
-    PendingConfirmation, StageState,
+    AdmissionTime, AuthenticatedInitiation, Authorize, CompletedAdmission, ConnectionAction,
+    ConnectionState, Finish, OpenPayload, OpenRequest, OpenStatic, StageState,
 };
 
+pub(crate) use worker::PendingConfirmation;
+
 use crate::fragment::{Carrier, Fragment, MessageKind, ReassemblyPool, Receive};
-use std::collections::{HashSet, VecDeque};
-use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
+use crate::MonoMs;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use subtle::ConstantTimeEq;
 
 /// The carrier-provided origin. Forwarded peer and session come from the authenticated link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,7 +78,7 @@ impl Source {
     /// the connection that received this fragment. Refresh its permit first.
     pub fn ingress_key(
         self,
-        now_ms: u64,
+        now_ms: MonoMs,
         connection: Option<&ConnectionState>,
     ) -> Option<IngressKey> {
         let epoch = if self.connected() {
@@ -166,26 +173,14 @@ impl AdmittedSlot {
     }
 }
 
-#[derive(Clone, Copy, Eq)]
+// Both fields are publicly visible on the wire.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct DedupKey(u32, [u8; 16]);
-
-impl PartialEq for DedupKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && bool::from(self.1.ct_eq(&other.1))
-    }
-}
-
-impl Hash for DedupKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-        self.1.hash(state);
-    }
-}
 
 const FIRST_DEDUP_WINDOW_MS: u64 = 10_000;
 
 struct Recent {
-    keys: HashSet<DedupKey, BuildHasherDefault<DefaultHasher>>,
+    keys: BTreeSet<DedupKey>,
     arrivals: VecDeque<(u64, DedupKey, usize)>,
     available: [usize; 3],
 }
@@ -204,15 +199,15 @@ impl Recent {
         // A cookie reply occupies a dedup entry for the full first-fragment window.
         let challenge = reserve.max(config.cookie_replies_per_class * cookie_windows);
         Self {
-            keys: HashSet::with_capacity_and_hasher(limit, Default::default()),
+            keys: BTreeSet::new(),
             arrivals: VecDeque::with_capacity(limit),
             available: [limit - challenge - reserve, challenge, reserve],
         }
     }
 
-    fn fresh(&mut self, now_ms: u64, key: DedupKey) -> bool {
+    fn fresh(&mut self, now_ms: MonoMs, key: DedupKey) -> bool {
         while let Some(&(at, expired, charge)) = self.arrivals.front() {
-            if now_ms.saturating_sub(at) < FIRST_DEDUP_WINDOW_MS {
+            if now_ms.0.saturating_sub(at) < FIRST_DEDUP_WINDOW_MS {
                 break;
             }
             self.arrivals.pop_front();
@@ -228,10 +223,10 @@ impl Recent {
             .find(|&i| self.available[i] > 0)
     }
 
-    fn record(&mut self, now_ms: u64, key: DedupKey, charge: usize) {
+    fn record(&mut self, now_ms: MonoMs, key: DedupKey, charge: usize) {
         self.keys.insert(key);
         self.available[charge] -= 1;
-        self.arrivals.push_back((now_ms, key, charge));
+        self.arrivals.push_back((now_ms.0, key, charge));
     }
 }
 
@@ -243,24 +238,24 @@ struct Load {
 }
 
 impl Load {
-    fn requires_cookie(&mut self, now_ms: u64, first: bool, hard: bool) -> bool {
+    fn requires_cookie(&mut self, now_ms: MonoMs, first: bool, hard: bool) -> bool {
         // Only an arrival can create a new 51-packet window. Keep its 51 most
         // recent timestamps and carry the resulting deadline across timer ticks.
         if first {
             if self.first.len() == 51 {
                 self.first.pop_front();
             }
-            self.first.push_back(now_ms);
+            self.first.push_back(now_ms.0);
             let oldest = self.first[0];
-            if self.first.len() == 51 && now_ms.saturating_sub(oldest) < 1_000 {
+            if self.first.len() == 51 && now_ms.0.saturating_sub(oldest) < 1_000 {
                 self.until_ms = self.until_ms.max(oldest.saturating_add(11_000));
             }
         }
         if self.hard && !hard {
-            self.until_ms = self.until_ms.max(now_ms.saturating_add(10_000));
+            self.until_ms = self.until_ms.max(now_ms.0.saturating_add(10_000));
         }
         self.hard = hard;
-        hard || now_ms < self.until_ms
+        hard || now_ms.0 < self.until_ms
     }
 }
 
@@ -296,11 +291,11 @@ impl Admission {
         Arc::ptr_eq(&self.owner, &first.owner)
     }
 
-    pub fn rotate_cookie_secret(&mut self, now_ms: u64, fresh: crate::SecretBytes) {
-        self.cookies.rotate(now_ms, fresh);
+    pub fn rotate_cookie_secret(&mut self, now_ms: MonoMs, entropy: &mut dyn FnMut(&mut [u8])) {
+        self.cookies.rotate(now_ms, entropy);
     }
 
-    fn requires_cookie(&mut self, now_ms: u64, first: bool) -> bool {
+    fn requires_cookie(&mut self, now_ms: MonoMs, first: bool) -> bool {
         let pool = self.resources.pool_limit();
         let hard = self.resources.unverified() >= pool / 4
             || self.resources.occupied() >= pool / 2
@@ -309,12 +304,12 @@ impl Admission {
     }
 
     /// Refresh load when transport state changes and at caller-driven timer ticks.
-    pub fn refresh_load(&mut self, now_ms: u64) {
+    pub fn refresh_load(&mut self, now_ms: MonoMs) {
         self.requires_cookie(now_ms, false);
     }
 
     /// Report whether the worker queue can no longer accept a complete message.
-    pub fn set_backpressure(&mut self, now_ms: u64, backpressured: bool) {
+    pub fn set_backpressure(&mut self, now_ms: MonoMs, backpressured: bool) {
         self.backpressured = backpressured;
         self.refresh_load(now_ms);
     }
@@ -327,11 +322,13 @@ impl Admission {
 
     /// Authenticate a tail, then ask T3 to locate its first-fragment context.
     /// T4 checks the current cookie requirement and any MAC2 requirement the
-    /// first fragment established. A denied tail leaves the slot available for retry.
+    /// first fragment established. If load rises after a slot opens, tails also
+    /// need MAC2. This is stricter than §3.5.2. A denied tail leaves the slot
+    /// available for retry.
     pub fn receive_tail<'p>(
         &mut self,
         pool: &'p mut ReassemblyPool<IngressKey, AdmittedSlot>,
-        now_ms: u64,
+        now_ms: MonoMs,
         key: &IngressKey,
         fragment: Fragment<'_>,
     ) -> Receive<'p, AdmittedSlot> {
@@ -353,7 +350,7 @@ impl Admission {
     /// Check the bound tail before T3 validates consistency or writes fragment data.
     pub fn verifies_tail_mac2(
         &mut self,
-        now_ms: u64,
+        now_ms: MonoMs,
         key: &IngressKey,
         slot: &AdmittedSlot,
         fragment: &Fragment<'_>,
@@ -367,14 +364,14 @@ impl Admission {
             || self.cookies.verifies(now_ms, source, fragment)
     }
 
-    /// Supply a T3 fragment parsed with the source's carrier and fresh random reply salt.
+    /// Supply a T3 fragment parsed with the source's carrier and a CSPRNG callback.
     pub fn inspect_first(
         &mut self,
-        now_ms: u64,
+        now_ms: MonoMs,
         ingress: &IngressKey,
         classifier: &dyn SourceClassifier,
         fragment: &Fragment<'_>,
-        salt: impl FnOnce() -> [u8; 16],
+        entropy: &mut dyn FnMut(&mut [u8]),
     ) -> Disposition {
         if fragment.kind() != MessageKind::Init || fragment.frag_idx() != 0 {
             return Disposition::Drop;
@@ -419,7 +416,7 @@ impl Admission {
                 self.recent.record(now_ms, key, charge);
             }
             return self.keys[local_key]
-                .reply(fragment, salt(), cookie)
+                .reply(fragment, entropy, cookie)
                 .map_or(Disposition::Drop, Disposition::Cookie);
         }
 
@@ -436,7 +433,7 @@ impl Admission {
         )
     }
 
-    fn open_slot(&mut self, now_ms: u64, first: StageB, mac2_verified: bool) -> Disposition {
+    fn open_slot(&mut self, now_ms: MonoMs, first: StageB, mac2_verified: bool) -> Disposition {
         let source = first.key.source;
         let verified_address = source.connected()
             || mac2_verified
@@ -459,7 +456,7 @@ impl Admission {
     /// Connected work must still belong to the current connection epoch.
     pub fn stage_a(
         &mut self,
-        now_ms: u64,
+        now_ms: MonoMs,
         slot: AdmittedSlot,
         connection: Option<&mut ConnectionState>,
     ) -> Action {

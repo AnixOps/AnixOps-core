@@ -2,27 +2,9 @@
 
 use super::{AuthenticatedFragment, Fragment, MessageHeader, MessageKind, MAX_FRAGMENTS};
 
+use crate::{admission::AdmissionConfig, MonoMs};
+
 const BUFFER_LEN: usize = 2112;
-
-/// Fixed reassembly capacity from the specification's platform budgets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Platform {
-    Desktop,
-    OpenWrt,
-    Android,
-    Ios,
-}
-
-impl Platform {
-    pub fn reassembly_slots(self) -> usize {
-        match self {
-            Self::Desktop => 64,
-            Self::OpenWrt => 32,
-            Self::Android => 16,
-            Self::Ios => 8,
-        }
-    }
-}
 
 /// A complete Noise message. The data borrows the released slot until the next pool mutation.
 pub struct Complete<'a, A> {
@@ -57,15 +39,15 @@ struct Active<S, A> {
     source: S,
     header: MessageHeader,
     context: A,
-    opened_ms: u64,
+    opened_ms: MonoMs,
     timeout_ms: u64,
     ranges: [Option<(usize, usize)>; MAX_FRAGMENTS],
 }
 
 impl<S: Eq, A> ReassemblyPool<S, A> {
     /// Allocate all slot buffers before receiving packets.
-    pub fn new(platform: Platform) -> Self {
-        let capacity = platform.reassembly_slots();
+    pub fn new(config: AdmissionConfig) -> Self {
+        let capacity = config.reassembly_slots();
         let mut slots = Vec::with_capacity(capacity);
         slots.resize_with(capacity, || Slot {
             active: None,
@@ -91,14 +73,12 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
 
     /// Release expired slots using a monotonic timestamp in milliseconds.
     /// The original timeout is unaffected by later traffic and pool occupancy.
-    pub fn expire(&mut self, now_ms: u64) -> usize {
+    pub fn expire(&mut self, now_ms: MonoMs) -> usize {
         let mut expired = 0;
         for slot in &mut self.slots {
-            if slot
-                .active
-                .as_ref()
-                .is_some_and(|active| now_ms.saturating_sub(active.opened_ms) >= active.timeout_ms)
-            {
+            if slot.active.as_ref().is_some_and(|active| {
+                now_ms.0.saturating_sub(active.opened_ms.0) >= active.timeout_ms
+            }) {
                 slot.active = None;
                 expired += 1;
             }
@@ -120,7 +100,7 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
         &mut self,
         source: S,
         authenticated: AuthenticatedFragment<'_>,
-        now_ms: u64,
+        now_ms: MonoMs,
         admit: impl FnOnce(&Self, &S, &Fragment<'_>) -> Option<A>,
         authorize_tail: impl FnOnce(&Fragment<'_>, &A) -> bool,
     ) -> Receive<'_, A> {
@@ -141,13 +121,14 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
             self.unbound_tail_drops = self.unbound_tail_drops.saturating_add(1);
             return Receive::Dropped;
         }
+        let Some(index) = self.slots.iter().position(|slot| slot.active.is_none()) else {
+            return Receive::Dropped;
+        };
         let Some(context) = admit(self, &source, &fragment) else {
             return Receive::Dropped;
         };
         let timeout_ms = slot_timeout(self.active().count() + 1, self.slots.len());
-        let Some(slot) = self.slots.iter_mut().find(|slot| slot.active.is_none()) else {
-            return Receive::Dropped;
-        };
+        let slot = &mut self.slots[index];
         slot.active = Some(Active {
             source,
             header: fragment.header,

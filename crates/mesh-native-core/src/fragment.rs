@@ -2,7 +2,7 @@
 
 mod reassembly;
 
-pub use reassembly::{Complete, Platform, ReassemblyPool, Receive};
+pub use reassembly::{Complete, ReassemblyPool, Receive};
 use subtle::ConstantTimeEq;
 
 const HEADER_LEN: usize = 16;

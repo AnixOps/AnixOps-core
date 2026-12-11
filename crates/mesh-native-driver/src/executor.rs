@@ -1,5 +1,5 @@
 use super::{Driver, Work};
-use mesh_native_core::admission::Source;
+use mesh_native_core::{admission::Source, MonoMs};
 use std::io;
 use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -99,7 +99,7 @@ impl<Message: Send + 'static, R: Send + 'static> WorkerPool<Message, R> {
 
     /// Dispatch at most one job without blocking. Busy and stopped pools leave
     /// the driver queue and its backpressure unchanged.
-    pub fn try_dispatch(&mut self, driver: &mut Driver<Message>, now_ms: u64) -> Dispatch {
+    pub fn try_dispatch(&mut self, driver: &mut Driver<Message>, now_ms: MonoMs) -> Dispatch {
         if driver
             .worker_pool
             .as_ref()

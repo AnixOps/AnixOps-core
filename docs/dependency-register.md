@@ -43,7 +43,7 @@
 | cargo | pcre2-sys | `mitm-anixops-sys` | Unlicense OR MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | quinn | `outbound-hysteria2`、`outbound-tuic`、`transport-quic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | rand | `netstack-smoltcp` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | rand_core | `tls-mimic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
+| cargo | rand_core | `mesh-native-core`、`tls-mimic` | MIT OR Apache-2.0 | 将宿主提供的随机源适配为 ML-KEM 的 CryptoRng；复用既有版本 0.6 |
 | cargo | rcgen | `engine-embedded`、`engine-native`、`inbound-anytls`、`inbound-hysteria2`、`inbound-naive`、`inbound-reverse-proxy`、`inbound-shadowsocks`、`inbound-transport`、`inbound-trojan`、`inbound-tuic`、`inbound-vless`、`linux-cli`、`node-runtime`、`outbound-hysteria2`、`outbound-trojan`、`outbound-tuic`、`outbound-vless`、`transport-tls` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | regex | `config-core`、`node-runtime` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | reqwest | `linux-cli` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |

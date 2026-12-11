@@ -42,7 +42,7 @@ pub struct HandshakeDrop;
 /// Call this on the responder after authenticating and checking message 1 and checking
 /// its timestamp (§3.6 steps 7.4–7.6). `complete` continues the responder's handshake
 /// according to §3.6, including the replay update in §3.7. The initiator calls this after
-/// authenticating and checking message 2, before Noise split or session creation.
+/// authenticating and checking message 2, before handing over the transport keys or creating a session.
 /// Acceptance makes the effective authorization parameters available to `complete`
 /// for the resulting session.
 ///

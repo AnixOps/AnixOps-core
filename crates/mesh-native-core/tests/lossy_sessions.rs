@@ -1,4 +1,8 @@
-use std::{cell::Cell, collections::BTreeSet, num::NonZeroU32, rc::Rc, time::Duration};
+#[path = "support/index_entropy.rs"]
+mod index_entropy;
+use index_entropy::fixed_index;
+
+use std::{collections::BTreeSet, num::NonZeroU32, time::Duration};
 
 use mesh_native_core::{
     admission::{
@@ -10,40 +14,43 @@ use mesh_native_core::{
     authorization::{
         authorize_peer, AuthorizationDecision, HandshakeDrop, PeerAuthorization, PeerIdentity,
     },
-    data::{DataHeader, DataPayload, DataRole, DataSession, Padding},
+    data::{DataPayload, DataSession, Padding},
     fragment::{
-        Carrier as FragmentCarrier, Fragment, Fragments, MessageKind, Platform, ReassemblyPool,
-        Receive,
+        Carrier as FragmentCarrier, Fragment, Fragments, MessageKind, ReassemblyPool, Receive,
     },
-    handshake::{Initiation, Initiator, Responder, Response, SessionKeys, Timestamp},
+    handshake::{Initiation, Initiator, Response, Timestamp},
     session::{
-        Carrier, IndexTable, PacketKind, PeerSessions, Retry, RetryAction, Role, Session, Slot,
+        Carrier, IndexReservation, IndexTable, PacketKind, PeerSessions, Retry, RetryAction,
+        Session, Slot,
     },
-    SecretBytes,
+    MonoMs, SecretBytes, WallTime,
 };
-use zeroize::ZeroizeOnDrop;
 
 const NETWORK: [u8; 16] = [42; 16];
 const MTU: usize = 1200;
 const CARRIER: FragmentCarrier = FragmentCarrier::Datagram { mtu: MTU };
 
 #[derive(Clone, Copy)]
-struct Clock(Duration);
+struct Clock {
+    monotonic: MonoMs,
+}
 
 impl Clock {
-    fn wall(self) -> Duration {
-        Duration::from_secs(1_800_000_000) + self.0
+    fn wall(self) -> WallTime {
+        WallTime(Duration::from_secs(1_800_000_000) + Duration::from_millis(self.monotonic.0))
     }
 
     fn admission(self) -> AdmissionTime {
         AdmissionTime {
-            monotonic_ms: self.0.as_millis().try_into().unwrap(),
+            monotonic_ms: self.monotonic,
             wall: self.wall(),
         }
     }
 
     fn after(self, seconds: u64) -> Self {
-        Self(self.0 + Duration::from_secs(seconds))
+        Self {
+            monotonic: MonoMs(self.monotonic.0 + seconds * 1000),
+        }
     }
 }
 
@@ -52,11 +59,14 @@ impl Clock {
 fn material(attempt: u32, purpose: u8) -> SecretBytes {
     let mut bytes = [purpose; 32];
     bytes[4..8].copy_from_slice(&attempt.to_le_bytes());
-    SecretBytes::new(bytes)
+    SecretBytes::from_ref(&bytes)
 }
 
-fn ephemeral(attempt: u32, purpose: u8) -> X25519Secret {
-    X25519Secret::from_bytes(&material(attempt, purpose))
+fn entropy(attempt: u32, mut purpose: u8) -> impl FnMut(&mut [u8]) {
+    move |out| {
+        out.copy_from_slice(material(attempt, purpose).as_ref());
+        purpose += 1;
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -102,20 +112,6 @@ impl Link {
         order
     }
 }
-
-// A safe observation of dropping the codec that owns the two ZeroizeOnDrop keys.
-struct Codec {
-    data: DataSession,
-    destroyed: Rc<Cell<usize>>,
-}
-
-impl Drop for Codec {
-    fn drop(&mut self) {
-        self.destroyed.set(self.destroyed.get() + 1);
-    }
-}
-
-impl ZeroizeOnDrop for Codec {}
 
 struct Identity {
     node_id: NonZeroU32,
@@ -167,8 +163,7 @@ struct Node {
     init_pool: ReassemblyPool<IngressKey, AdmittedSlot>,
     response_pool: ReassemblyPool<Source, ()>,
     indices: IndexTable,
-    sessions: PeerSessions<Codec>,
-    destroyed: Rc<Cell<usize>>,
+    sessions: PeerSessions,
     delivered: BTreeSet<u32>,
 }
 
@@ -178,7 +173,7 @@ fn index(id: u32) -> NonZeroU32 {
 
 impl Node {
     fn new(id: u8, now: Clock) -> Self {
-        let secret = ephemeral(0, id);
+        let secret = X25519Secret::from_bytes(&material(0, id));
         let public = secret.public_key();
         Self {
             identity: Identity {
@@ -191,84 +186,44 @@ impl Node {
             admission: Admission::new(
                 AdmissionConfig::DESKTOP,
                 vec![HandshakeMac::new(&NETWORK, &public)],
-                CookieSecrets::new(0, material(0, id + 2)),
+                CookieSecrets::new(now.monotonic, &mut entropy(0, id + 2)),
             ),
             replay: ResponderReplay::volatile(now.wall()),
-            init_pool: ReassemblyPool::new(Platform::Desktop),
-            response_pool: ReassemblyPool::new(Platform::Desktop),
+            init_pool: ReassemblyPool::new(AdmissionConfig::DESKTOP),
+            response_pool: ReassemblyPool::new(AdmissionConfig::DESKTOP),
             indices: IndexTable::default(),
             sessions: PeerSessions::default(),
-            destroyed: Rc::new(Cell::new(0)),
             delivered: BTreeSet::new(),
         }
     }
 
-    fn session(
-        &mut self,
-        clock: Clock,
-        peer: &Identity,
-        ids: [u32; 2],
-        role: Role,
-        keys: SessionKeys,
-    ) -> Session<Codec> {
-        let [local, remote] = ids.map(index);
-        let data_role = match role {
-            Role::Initiator => DataRole::Initiator,
-            Role::Responder => DataRole::Responder,
-        };
-        Session::new(
-            self.indices
-                .reserve(local.get(), peer.node_id.get())
-                .unwrap(),
-            role,
-            Carrier::Udp,
-            clock.0,
-            Codec {
-                data: DataSession::new(keys, data_role, local, remote),
-                destroyed: Rc::clone(&self.destroyed),
-            },
-            |codec| codec.data.send_counter(),
-        )
-    }
-
     fn receive(&mut self, clock: Clock, wire: &[u8]) -> Option<PacketKind> {
-        let header = DataHeader::parse(wire)?;
-        let mut accepted = None;
-        self.sessions
-            .receive(clock.0, header.receiver_index, header.counter, |codec| {
-                let packet = codec.data.receive(wire, MTU)?;
-                let kind = match packet.payload() {
-                    DataPayload::Keepalive => PacketKind::Keepalive,
-                    DataPayload::Forward(body) => {
-                        accepted = Some(u32::from_le_bytes(body.try_into().unwrap()));
-                        PacketKind::Data
-                    }
-                    _ => panic!("unexpected payload in fixture"),
-                };
-                Some(kind)
-            })?;
-        if let Some(id) = accepted {
-            assert!(self.delivered.insert(id), "duplicate plaintext {id}");
-            Some(PacketKind::Data)
-        } else {
-            Some(PacketKind::Keepalive)
+        let (_, opened) = self
+            .sessions
+            .receive(clock.monotonic, wire, MTU, None)
+            .ok()?;
+        match opened.payload() {
+            DataPayload::Keepalive => Some(PacketKind::Keepalive),
+            DataPayload::Forward(body) => {
+                let id = u32::from_le_bytes(body.try_into().unwrap());
+                assert!(self.delivered.insert(id), "duplicate plaintext {id}");
+                Some(PacketKind::Data)
+            }
+            _ => panic!("unexpected payload in fixture"),
         }
     }
 
     fn send(&mut self, clock: Clock, id: u32) -> (Vec<u8>, bool) {
-        let mut wire = None;
-        let traffic = self
+        let (traffic, wire) = self
             .sessions
-            .send(clock.0, PacketKind::Data, |codec| {
-                wire = codec.data.send(
-                    DataPayload::Forward(&id.to_le_bytes()),
-                    Padding::MultipleOf16,
-                    MTU,
-                );
-                wire.is_some()
-            })
+            .send(
+                clock.monotonic,
+                DataPayload::Forward(&id.to_le_bytes()),
+                Padding::MultipleOf16,
+                MTU,
+            )
             .unwrap();
-        (wire.unwrap(), traffic.rekey)
+        (wire, traffic.rekey)
     }
 }
 
@@ -293,8 +248,9 @@ fn fragments(
 
 fn admit_fragment(
     admission: &mut Admission,
+    mac: &HandshakeMac,
     pool: &mut ReassemblyPool<IngressKey, AdmittedSlot>,
-    at: u64,
+    at: MonoMs,
     source: Source,
     wire: &[u8],
 ) -> Option<(StageB, Vec<u8>)> {
@@ -303,18 +259,25 @@ fn admit_fragment(
     admission.refresh_load(at);
     let fragment = Fragment::parse(wire, CARRIER)?;
     let result = if fragment.frag_idx() == 0 {
-        let mut permit = None;
-        let authenticated = fragment.authenticate(|fragment| {
-            match admission.inspect_first(at, &ingress, &|_| Known::Unknown, fragment, || [0; 16]) {
-                Disposition::Proceed(first) => {
-                    permit = Some(first);
-                    true
-                }
-                Disposition::Drop => false,
+        let authenticated =
+            fragment.authenticate(|f| mac.verifies_mac1(f.mac1_input(), f.mac1()))?;
+        pool.receive(
+            ingress,
+            authenticated,
+            at,
+            |_, source, first| match admission.inspect_first(
+                at,
+                source,
+                &|_| Known::Unknown,
+                first,
+                &mut |out| out.fill(0),
+            ) {
+                Disposition::Proceed(slot) => Some(slot),
+                Disposition::Drop => None,
                 Disposition::Cookie(_) => panic!("fixture exceeds unloaded admission budget"),
-            }
-        })?;
-        pool.receive(ingress, authenticated, at, |_, _, _| permit, |_, _| false)
+            },
+            |_, _| false,
+        )
     } else {
         admission.receive_tail(pool, at, &ingress, fragment)
     };
@@ -341,56 +304,51 @@ fn respond(
         replay: &mut node.replay,
         connection: None,
     };
-    let opened = stage.start(&mut state).ok()?;
-    let (local_key, sender_index) = opened.indices();
-    assert_eq!(local_key, 0);
-    let pending = Responder::receive(&NETWORK, &node.secret, sender_index, message).ok()?;
-    let payload = opened
-        .identify(
-            &mut state,
-            *pending.peer_static(),
-            Some(ReplayPeer {
-                node_id: peer.node_id,
-                static_public: peer.public,
-            }),
-        )
+    assert_eq!(stage.local_key(), 0);
+    let pending = stage
+        .start(&mut state)
+        .ok()?
+        .open(&NETWORK, &node.secret, message)
         .ok()?;
-    let responder = pending.admit(|_| true).ok()?;
-    let init = responder.initiation();
-    let authorization = payload.precheck(
-        &state,
-        Duration::new(init.timestamp.seconds, init.timestamp.nanoseconds),
-    )?;
+    let identity = ReplayPeer {
+        node_id: peer.node_id,
+        static_public: peer.public,
+    };
+    let payload = pending
+        .identify(&mut state, Some(identity))
+        .ok()?
+        .open()
+        .ok()?;
+    let authorization = payload.precheck(&state)?;
+    let sender_index = authorization.initiation().sender_index;
     let verdict = peer.authorize(
         PeerIdentity::Initiator {
             node_id: authorization.peer().node_id,
         },
-        responder.peer_static(),
-        init.certificate,
+        &authorization.peer().static_public,
+        authorization.initiation().certificate,
     );
     let (finish, ()) = authorization.admit(&mut state, verdict).ok()?;
-    let result = responder.respond(
-        ephemeral(local_index, 8),
-        material(local_index, 9),
-        Response {
-            sender_index: local_index,
-            receiver_index: sender_index,
-            graph_version: 1,
-            certificate: &node.identity.certificate,
-        },
-    );
-    let ((body, completed), ticket) = finish.complete(&mut state, result.ok()).ok()?;
-    assert!(ticket.is_none(), "UDP has no connected confirmation ticket");
-    let session = node.session(
-        clock,
-        peer,
-        [local_index, sender_index],
-        Role::Responder,
-        completed.into_keys(),
-    );
-    assert!(node.sessions.install_responder(clock.0, session));
+    let reservation = node
+        .indices
+        .reserve(peer.node_id.get(), &mut fixed_index(local_index))?;
+    let response = finish
+        .complete(
+            &reservation,
+            &mut entropy(local_index, 8),
+            Response {
+                sender_index: local_index,
+                receiver_index: sender_index,
+                graph_version: 1,
+                certificate: &node.identity.certificate,
+            },
+        )
+        .ok()?;
+    let (body, data) = response.release(&mut state).ok()?;
+    let session = Session::new(reservation, Carrier::Udp, clock.monotonic, data)?;
+    assert!(node.sessions.install_responder(clock.monotonic, session));
     assert_eq!(
-        node.sessions.slot(clock.0, index(local_index)),
+        node.sessions.slot(clock.monotonic, index(local_index)),
         Some(Slot::Next)
     );
     Some(fragments(
@@ -407,10 +365,10 @@ fn receive_response(
     local: &Identity,
     peer: &Identity,
     clock: Clock,
-    initiation: Initiator<'_>,
+    mut initiation: Initiator<'_>,
     frames: &[Vec<u8>],
     order: Vec<usize>,
-) -> Option<SessionKeys> {
+) -> Option<DataSession> {
     let mac = HandshakeMac::new(&NETWORK, &local.public);
     for offset in order {
         let fragment = Fragment::parse(&frames[offset], CARRIER).unwrap();
@@ -433,7 +391,7 @@ fn receive_response(
                 completed.peer_static(),
                 completed.response().certificate,
             )?;
-            return Some(completed.into_keys());
+            return Some(completed.into_data_session());
         }
     }
     None
@@ -445,20 +403,22 @@ fn attempt(
     ids: [u32; 2],
     link: &mut Link,
     reliable: bool,
-) -> Option<SessionKeys> {
+) -> Option<(IndexReservation, DataSession)> {
     let (left, right) = nodes;
     let [sender_index, receiver_index] = ids;
+    let reservation = left
+        .indices
+        .reserve(right.identity.node_id.get(), &mut fixed_index(sender_index))?;
     let (body, initiation) = Initiator::start(
         &NETWORK,
         &left.secret,
         &right.identity.public,
-        ephemeral(sender_index, 5),
-        material(sender_index, 6),
-        material(sender_index, 7),
+        &reservation,
+        &mut entropy(sender_index, 5),
         Initiation {
             sender_index,
             timestamp: Timestamp {
-                seconds: clock.wall().as_secs(),
+                seconds: clock.wall().0.as_secs(),
                 nanoseconds: 0,
             },
             graph_version: 1,
@@ -471,6 +431,7 @@ fn attempt(
     for offset in link.flight(&frames, reliable) {
         if let Some((stage, message)) = admit_fragment(
             &mut right.admission,
+            &HandshakeMac::new(&NETWORK, &right.identity.public),
             &mut right.init_pool,
             clock.admission().monotonic_ms,
             left.identity.source,
@@ -490,7 +451,7 @@ fn attempt(
     }
     let response = response?;
     let order = link.flight(&response, reliable);
-    receive_response(
+    let data = receive_response(
         &mut left.response_pool,
         &left.identity,
         &right.identity,
@@ -498,7 +459,8 @@ fn attempt(
         initiation,
         &response,
         order,
-    )
+    )?;
+    Some((reservation, data))
 }
 
 fn establish(
@@ -509,21 +471,18 @@ fn establish(
     link: &mut Link,
 ) -> (Clock, [u32; 2]) {
     let mut retry = Retry::default();
-    assert!(retry.start(clock.0, 0));
+    assert!(retry.start(clock.monotonic, 0));
     for attempt_no in 0..=2 {
         let ids = [round * 10 + attempt_no + 1, round * 10 + attempt_no + 101];
         // Two lossy attempts followed by an ordered flight on a recovered link.
-        if let Some(keys) = attempt((left, right), clock, ids, link, attempt_no == 2) {
-            assert!(retry.complete(clock.0));
-            let session = left.session(clock, &right.identity, ids, Role::Initiator, keys);
-            let mut confirmation = None;
-            assert!(left
+        if let Some((reservation, data)) = attempt((left, right), clock, ids, link, attempt_no == 2)
+        {
+            assert!(retry.complete(clock.monotonic));
+            let session = Session::new(reservation, Carrier::Udp, clock.monotonic, data).unwrap();
+            let confirmation = left
                 .sessions
-                .install_initiator(clock.0, session, u64::from(round), |codec| {
-                    confirmation = codec.data.send(DataPayload::Keepalive, Padding::None, MTU);
-                    confirmation.is_some()
-                }));
-            let confirmation = confirmation.unwrap();
+                .install_initiator(clock.monotonic, session, u64::from(round), MTU)
+                .unwrap();
             for offset in link.flight(std::slice::from_ref(&confirmation), false) {
                 assert_eq!(offset, 0);
                 let _ = right.receive(clock, &confirmation);
@@ -532,8 +491,10 @@ fn establish(
             return (clock, ids);
         }
         link.faults.retried += 1;
-        clock = Clock(retry.deadline().unwrap());
-        assert_eq!(retry.tick(clock.0, 0), RetryAction::Send);
+        clock = Clock {
+            monotonic: retry.deadline().unwrap(),
+        };
+        assert_eq!(retry.tick(clock.monotonic, 0), RetryAction::Send);
     }
     panic!("handshake failed after the link recovered");
 }
@@ -567,11 +528,11 @@ fn exchange(sender: &mut Node, receiver: &mut Node, clock: Clock, id: u32, link:
 fn assert_current(nodes: (&mut Node, &mut Node), clock: Clock, ids: [u32; 2]) {
     let (left, right) = nodes;
     assert_eq!(
-        left.sessions.slot(clock.0, index(ids[0])),
+        left.sessions.slot(clock.monotonic, index(ids[0])),
         Some(Slot::Current)
     );
     assert_eq!(
-        right.sessions.slot(clock.0, index(ids[1])),
+        right.sessions.slot(clock.monotonic, index(ids[1])),
         Some(Slot::Current)
     );
 }
@@ -581,23 +542,25 @@ fn expire_current(left: &mut Node, right: &mut Node, born: Clock, ids: [u32; 2])
     let left_wire = left.send(before_expiry, 28).0;
     let right_wire = right.send(before_expiry, 28).0;
     let expired = born.after(180);
-    let destroyed = (left.destroyed.get(), right.destroyed.get());
+    // The index table holds only weak entries. Its mapping vanishes when the
+    // final owner (including the authenticated codec) drops at expiry.
 
     assert!(left.receive(expired, &right_wire).is_none());
     assert!(right.receive(expired, &left_wire).is_none());
     for (node, id) in [(&mut *left, ids[0]), (&mut *right, ids[1])] {
         assert!(!node.delivered.contains(&28));
         assert_eq!(node.indices.peer(index(id)), None);
-        assert_eq!(node.sessions.slot(expired.0, index(id)), None);
+        assert_eq!(node.sessions.slot(expired.monotonic, index(id)), None);
         assert!(node
             .sessions
-            .send(expired.0, PacketKind::Data, |_| panic!(
-                "expired session sealed"
-            ))
+            .send(
+                expired.monotonic,
+                DataPayload::Keepalive,
+                Padding::None,
+                MTU
+            )
             .is_none());
     }
-    assert_eq!(left.destroyed.get(), destroyed.0 + 1);
-    assert_eq!(right.destroyed.get(), destroyed.1 + 1);
 }
 
 fn scenario(seed: u64) -> Faults {
@@ -605,7 +568,9 @@ fn scenario(seed: u64) -> Faults {
         random: seed,
         faults: Faults::default(),
     };
-    let start = Clock(Duration::ZERO);
+    let start = Clock {
+        monotonic: MonoMs(0),
+    };
     let (mut left, mut right) = (Node::new(1, start), Node::new(2, start));
     let (born, old) = establish(&mut left, &mut right, start, 0, &mut link);
     exchange(&mut left, &mut right, born.after(1), 0, &mut link);
@@ -623,7 +588,7 @@ fn scenario(seed: u64) -> Faults {
 
     let before_expiry = born.after(179);
     assert_eq!(
-        right.sessions.slot(before_expiry.0, index(old[1])),
+        right.sessions.slot(before_expiry.monotonic, index(old[1])),
         Some(Slot::Previous)
     );
     assert_eq!(
@@ -633,14 +598,13 @@ fn scenario(seed: u64) -> Faults {
     assert!(right.receive(before_expiry, &before_boundary).is_none());
     assert!(!right.delivered.contains(&9));
 
-    let destroyed = (left.destroyed.get(), right.destroyed.get());
+    // The index table holds only weak entries. Its mapping vanishes when the
+    // final owner (including the authenticated codec) drops at expiry.
     let expired = born.after(180);
-    let _ = left.sessions.tick(expired.0);
+    let _ = left.sessions.tick(expired.monotonic);
     assert!(right.receive(expired, &after_boundary).is_none());
     assert_eq!(left.indices.peer(index(old[0])), None);
     assert_eq!(right.indices.peer(index(old[1])), None);
-    assert_eq!(left.destroyed.get(), destroyed.0 + 1);
-    assert_eq!(right.destroyed.get(), destroyed.1 + 1);
     assert!(!right.delivered.contains(&9));
     assert_current((&mut left, &mut right), expired, current);
     exchange(&mut left, &mut right, expired, 20, &mut link);

@@ -1,10 +1,14 @@
 //! Responder admission decisions and connection confirmation (§§3.6, 3.7, 7.2).
 
 use super::limits::ConnectionPermit;
-use super::replay::{ReplayPeer, ResponderReplay};
-use super::{Admission, StageB};
+use super::replay::{timestamp_from_parts, ReplayPeer, ResponderReplay};
+use super::{Admission, HandshakeMac, StageB};
+use crate::asymmetric::X25519Secret;
+use crate::data::DataSession;
+use crate::handshake::{CompletedResponder, Initiation, PendingAdmission, Responder, Response};
+use crate::session::IndexReservation;
+use crate::{MonoMs, WallTime};
 use std::sync::Arc;
-use std::time::Duration;
 use subtle::ConstantTimeEq;
 use ConnectionAction::Drop;
 
@@ -14,8 +18,8 @@ const REKEY_INTERVAL_MS: u128 = 10_000;
 /// Caller-supplied monotonic rate-limit time and effective §2.5 wall time.
 #[derive(Clone, Copy)]
 pub struct AdmissionTime {
-    pub monotonic_ms: u64,
-    pub wall: Duration,
+    pub monotonic_ms: MonoMs,
+    pub wall: WallTime,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,22 +29,22 @@ pub enum ConnectionAction {
     Close,
 }
 
-/// Keep this ticket with the pending session returned alongside message 2.
-/// It identifies that session on this connection and carries no keys.
+/// Identifies the pending session on its originating connection without retaining its keys.
 #[must_use]
 #[derive(Clone)]
-pub struct PendingConfirmation(Arc<Binding>);
+pub(crate) struct PendingConfirmation(Arc<Binding>);
 
 #[derive(Clone, Copy)]
 struct Binding {
     node: u32,
-    created_ms: u64,
+    created_ms: MonoMs,
 }
 
 impl Binding {
-    fn is_live(self, now_ms: u64) -> bool {
+    fn is_live(self, now_ms: MonoMs) -> bool {
         now_ms
-            .checked_sub(self.created_ms)
+            .0
+            .checked_sub(self.created_ms.0)
             .is_some_and(|age| age < SESSION_LIFETIME_MS)
     }
 }
@@ -67,7 +71,7 @@ impl ConnectionState {
     }
 
     /// Record a session established by an outbound handshake on this same connection.
-    pub fn authenticated(peer: ReplayPeer, now_ms: u64) -> Self {
+    pub fn authenticated(peer: ReplayPeer, now_ms: MonoMs) -> Self {
         Self {
             binding: Some(Binding {
                 node: peer.node_id.get(),
@@ -86,24 +90,25 @@ impl ConnectionState {
         self.binding.is_some()
     }
 
+    pub(crate) fn has_pending_confirmation(&self, ticket: &PendingConfirmation) -> bool {
+        self.pending
+            .iter()
+            .flatten()
+            .any(|p| Arc::ptr_eq(&p.0, &ticket.0))
+    }
+
     /// Call only after authenticating the first transport packet with the keys
     /// of the session that owns this ticket. A successful call binds or rekeys
     /// the connection and invalidates both pending tickets. The session owner
     /// promotes that session and discards its other `next` session (§3.10).
     /// After the active session expires, use `refresh` to reacquire the permit
     /// before confirming a pending session on this connection.
-    pub fn confirm(&mut self, ticket: &PendingConfirmation, now_ms: u64) -> bool {
+    pub(crate) fn confirm(&mut self, ticket: &PendingConfirmation, now_ms: MonoMs) -> bool {
         self.expire_if_due(now_ms);
         if self.binding.is_none() && self.permit.is_none() {
             return false;
         }
-        if !ticket.0.is_live(now_ms)
-            || !self
-                .pending
-                .iter()
-                .flatten()
-                .any(|p| Arc::ptr_eq(&p.0, &ticket.0))
-        {
+        if !ticket.0.is_live(now_ms) || !self.has_pending_confirmation(ticket) {
             return false;
         }
         self.pending = Default::default();
@@ -117,7 +122,7 @@ impl ConnectionState {
     /// pending tickets remain eligible when the connection receives a permit.
     pub fn refresh(
         &mut self,
-        now_ms: u64,
+        now_ms: MonoMs,
         acquire: impl FnOnce() -> Option<ConnectionPermit>,
     ) -> ConnectionAction {
         self.expire_if_due(now_ms);
@@ -131,31 +136,30 @@ impl ConnectionState {
         ConnectionAction::Allow
     }
 
-    fn expire_if_due(&mut self, now_ms: u64) {
-        if self
-            .binding
-            .is_some_and(|binding| now_ms.saturating_sub(binding.created_ms) >= SESSION_LIFETIME_MS)
-        {
+    fn expire_if_due(&mut self, now_ms: MonoMs) {
+        if self.binding.is_some_and(|binding| {
+            now_ms.0.saturating_sub(binding.created_ms.0) >= SESSION_LIFETIME_MS
+        }) {
             let pending = core::mem::take(&mut self.pending);
             self.expire();
             self.pending = pending.map(|entry| entry.filter(|pending| pending.0.is_live(now_ms)));
         }
     }
 
-    pub(super) fn ingress_epoch(&self, now_ms: u64) -> Option<&Arc<()>> {
+    pub(super) fn ingress_epoch(&self, now_ms: MonoMs) -> Option<&Arc<()>> {
         let allowed = match self.binding {
-            Some(binding) => now_ms.saturating_sub(binding.created_ms) < SESSION_LIFETIME_MS,
+            Some(binding) => now_ms.0.saturating_sub(binding.created_ms.0) < SESSION_LIFETIME_MS,
             None => self.permit.is_some(),
         };
         allowed.then_some(&self.epoch)
     }
 
-    pub(super) fn matches_epoch(&mut self, now_ms: u64, epoch: &Arc<()>) -> bool {
+    pub(super) fn matches_epoch(&mut self, now_ms: MonoMs, epoch: &Arc<()>) -> bool {
         self.expire_if_due(now_ms);
         Arc::ptr_eq(&self.epoch, epoch)
     }
 
-    pub(super) fn admit(&mut self, now_ms: u64) -> ConnectionAction {
+    pub(super) fn admit(&mut self, now_ms: MonoMs) -> ConnectionAction {
         self.expire_if_due(now_ms);
         if self.binding.is_none() {
             if self.permit.is_none() || self.attempts == 3 {
@@ -165,7 +169,7 @@ impl ConnectionState {
             self.attempts += 1;
             return ConnectionAction::Allow;
         }
-        let now = u128::from(now_ms);
+        let now = u128::from(now_ms.0);
         // Each accepted initiation advances the time when the bucket is full again.
         let full_at = self.rekey_full_at.max(now) + REKEY_INTERVAL_MS;
         if full_at > now + 3 * REKEY_INTERVAL_MS {
@@ -194,7 +198,7 @@ impl ConnectionState {
         self.binding.is_none_or(|bound| node == Some(bound.node))
     }
 
-    fn wait_for_confirmation(&mut self, peer: ReplayPeer, now_ms: u64) -> PendingConfirmation {
+    fn wait_for_confirmation(&mut self, peer: ReplayPeer, now_ms: MonoMs) -> PendingConfirmation {
         let ticket = PendingConfirmation(Arc::new(Binding {
             node: peer.node_id.get(),
             created_ms: now_ms,
@@ -204,20 +208,44 @@ impl ConnectionState {
     }
 }
 
-/// Stage B passed. Perform `es`, check the KEM public-key encoding and decrypt `s`.
-pub struct OpenStatic(StageB);
-
-/// Stage C passed. Perform `ss` and authenticate and validate the payload.
-pub struct OpenPayload {
+/// Stage B passed. The receiver key and sender index are bound to ingress.
+pub struct OpenRequest {
     stage: StageB,
+    key_binding: [u8; 16],
+}
+
+/// The claimed initiator static key is available for graph lookup.
+pub struct OpenStatic<'key, 'message> {
+    stage: StageB,
+    pending: PendingAdmission<'key, 'message>,
+}
+
+/// Stage C passed. Authenticate the remaining Noise payload.
+pub struct OpenPayload<'key, 'message> {
+    open: OpenStatic<'key, 'message>,
     peer: ReplayPeer,
 }
 
+/// The peer proved possession of its static key.
+pub struct AuthenticatedInitiation {
+    stage: StageB,
+    peer: ReplayPeer,
+    responder: Responder,
+}
+
 /// Timestamp precheck passed. Verify the certificate and its authorization.
-pub struct Authorize(OpenPayload, Duration);
+pub struct Authorize(AuthenticatedInitiation, WallTime);
 
 /// Stage D passed and the timestamp was committed. Complete Noise message 2.
-pub struct Finish(OpenPayload);
+pub struct Finish(AuthenticatedInitiation);
+
+/// A generated reply held until its connection binding is checked again.
+pub struct CompletedAdmission {
+    stage: StageB,
+    peer: ReplayPeer,
+    message: Vec<u8>,
+    responder: CompletedResponder,
+}
 
 /// Lend one network's policy state for a single decision. Supply the same replay
 /// history throughout that network epoch and refresh the times at each worker handoff.
@@ -248,59 +276,105 @@ impl StageState<'_> {
 
     fn bound_connection(
         &mut self,
-        open: &OpenPayload,
+        stage: &StageB,
+        peer: ReplayPeer,
     ) -> Result<Option<&mut ConnectionState>, ConnectionAction> {
-        match self.connection_for(&open.stage)? {
-            Some(state) if !state.matches_peer(Some(open.peer)) => Err(Drop),
+        match self.connection_for(stage)? {
+            Some(state) if !state.matches_peer(Some(peer)) => Err(Drop),
             state => Ok(state),
         }
     }
 }
 
+const KEY_BINDING: &[u8] = b"mesh-native worker receiver";
+
 impl StageB {
+    /// Index into the local keys supplied to `Admission::new`.
+    pub fn local_key(&self) -> usize {
+        self.local_key
+    }
+
     /// Check the queued connection and debit stage B before performing Noise work.
-    pub fn start(self, state: &mut StageState<'_>) -> Result<OpenStatic, ConnectionAction> {
+    pub fn start(self, state: &mut StageState<'_>) -> Result<OpenRequest, ConnectionAction> {
         let _ = state.connection_for(&self)?;
-        let resources = &mut state.admission.resources;
-        resources
+        if !state
+            .admission
+            .resources
             .stage_b(state.at.monotonic_ms, self.known)
-            .then_some(OpenStatic(self))
-            .ok_or(Drop)
+        {
+            return Err(Drop);
+        }
+        Ok(OpenRequest {
+            key_binding: state.admission.keys[self.local_key].mac1(KEY_BINDING),
+            stage: self,
+        })
     }
 }
 
-impl OpenStatic {
-    /// Local key index and sender index authenticated by MAC1.
-    pub fn indices(&self) -> (usize, u32) {
-        (self.0.local_key, self.0.sender_index)
+impl OpenRequest {
+    /// Perform `es`, validate the KEM key and decrypt the claimed static key.
+    pub fn open<'key, 'message>(
+        self,
+        network_id: &[u8; 16],
+        local_static: &'key X25519Secret,
+        message: &'message [u8],
+    ) -> Result<OpenStatic<'key, 'message>, ConnectionAction> {
+        let key = HandshakeMac::new(network_id, &local_static.public_key());
+        if !key.verifies_mac1(KEY_BINDING, &self.key_binding) {
+            return Err(Drop);
+        }
+        let pending =
+            Responder::receive(network_id, local_static, self.stage.sender_index, message)
+                .map_err(|_| Drop)?;
+        Ok(OpenStatic {
+            stage: self.stage,
+            pending,
+        })
+    }
+}
+
+impl<'key, 'message> OpenStatic<'key, 'message> {
+    pub fn peer_static(&self) -> &[u8; 32] {
+        self.pending.peer_static()
     }
 
     /// Bind the graph lookup to the decrypted Noise key and debit stage C.
     pub fn identify(
         self,
         state: &mut StageState<'_>,
-        static_public: [u8; 32],
         peer: Option<ReplayPeer>,
-    ) -> Result<OpenPayload, ConnectionAction> {
-        let peer = peer.filter(|peer| bool::from(peer.static_public.ct_eq(&static_public)));
-        if let Some(state) = state.connection_for(&self.0)? {
+    ) -> Result<OpenPayload<'key, 'message>, ConnectionAction> {
+        let peer = peer.filter(|peer| bool::from(peer.static_public.ct_eq(self.peer_static())));
+        if let Some(state) = state.connection_for(&self.stage)? {
             state.check_peer(peer)?;
         }
         let peer = peer.ok_or(Drop)?;
-        let resources = &mut state.admission.resources;
-        resources
-            .stage_c(state.at.monotonic_ms, peer.node_id.get())
-            .then_some(OpenPayload {
-                stage: self.0,
-                peer,
-            })
+        state
+            .admission
+            .resources
+            .stage_c(state.at.monotonic_ms, peer.node_id.get(), self.stage.known)
+            .then_some(OpenPayload { open: self, peer })
             .ok_or(Drop)
     }
 }
 
-impl OpenPayload {
+impl OpenPayload<'_, '_> {
+    /// Perform `ss` and check the payload using the authenticated sender index.
+    pub fn open(self) -> Result<AuthenticatedInitiation, ConnectionAction> {
+        let responder = self.open.pending.open_payload().map_err(|_| Drop)?;
+        Ok(AuthenticatedInitiation {
+            stage: self.open.stage,
+            peer: self.peer,
+            responder,
+        })
+    }
+}
+
+impl AuthenticatedInitiation {
     /// Check the authenticated timestamp before checking the certificate.
-    pub fn precheck(self, state: &StageState<'_>, timestamp: Duration) -> Option<Authorize> {
+    pub fn precheck(self, state: &StageState<'_>) -> Option<Authorize> {
+        let timestamp = self.responder.initiation().timestamp;
+        let timestamp = timestamp_from_parts(timestamp.seconds, timestamp.nanoseconds)?;
         let valid = state.admission.owns(&self.stage)
             && state.replay.precheck(&self.peer, timestamp, state.at.wall);
         valid.then_some(Authorize(self, timestamp))
@@ -312,6 +386,10 @@ impl Authorize {
         self.0.peer
     }
 
+    pub fn initiation(&self) -> Initiation<'_> {
+        self.0.responder.initiation()
+    }
+
     /// Accept a successful certificate verdict, debit D, and atomically recheck and commit replay.
     pub fn admit<P>(
         self,
@@ -320,9 +398,12 @@ impl Authorize {
     ) -> Result<(Finish, P), ConnectionAction> {
         let authorized = authorized.ok_or(Drop)?;
         let Self(open, timestamp) = self;
-        let _ = state.bound_connection(&open)?;
-        let resources = &mut state.admission.resources;
-        let admitted = resources.stage_d(state.at.monotonic_ms, open.stage.known);
+        let _ = state.bound_connection(&open.stage, open.peer)?;
+        // A failed timestamp recheck leaves the stage D charge in place.
+        let admitted = state
+            .admission
+            .resources
+            .stage_d(state.at.monotonic_ms, open.stage.known);
         if !state
             .replay
             .commit_after_admission(open.peer, timestamp, state.at.wall, admitted)
@@ -334,29 +415,55 @@ impl Authorize {
 }
 
 impl Finish {
-    /// Return the reply and its pending confirmation after Noise succeeds.
-    pub fn complete<R>(
+    /// Produce a Noise reply only after authorization, stage D and the timestamp commit.
+    pub fn complete(
+        self,
+        reservation: &IndexReservation,
+        entropy: &mut dyn FnMut(&mut [u8]),
+        payload: Response<'_>,
+    ) -> Result<CompletedAdmission, ConnectionAction> {
+        let Self(open) = self;
+        if reservation.peer() != open.peer.node_id.get() {
+            return Err(Drop);
+        }
+        let (message, responder) = open
+            .responder
+            .respond(reservation, entropy, payload)
+            .map_err(|_| Drop)?;
+        Ok(CompletedAdmission {
+            stage: open.stage,
+            peer: open.peer,
+            message,
+            responder,
+        })
+    }
+}
+
+impl CompletedAdmission {
+    /// Return the reply and its pending confirmation on the original ingress.
+    pub fn release(
         self,
         state: &mut StageState<'_>,
-        reply: Option<R>,
-    ) -> Result<(R, Option<PendingConfirmation>), ConnectionAction> {
-        let reply = reply.ok_or(Drop)?;
-        let Self(open) = self;
+    ) -> Result<(Vec<u8>, DataSession), ConnectionAction> {
         let now_ms = state.at.monotonic_ms;
         let ticket = state
-            .bound_connection(&open)?
-            .map(|state| state.wait_for_confirmation(open.peer, now_ms));
-        Ok((reply, ticket))
+            .bound_connection(&self.stage, self.peer)?
+            .map(|state| state.wait_for_confirmation(self.peer, now_ms));
+        let mut session = self.responder.into_data_session();
+        session.set_confirmation(ticket);
+        Ok((self.message, session))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{CookieSecrets, IngressKey, Source};
     use super::*;
     use crate::admission::limits::{ConnectedTransport, InboundConnections};
     use crate::admission::{AdmissionConfig, Known};
-    use std::num::NonZeroU32;
+    use crate::admission::{CookieSecrets, IngressKey, Source};
+    use crate::handshake::{Initiator, Timestamp};
+    use crate::session::IndexTable;
+    use std::{num::NonZeroU32, time::Duration};
 
     fn peer(id: u32, key: u8) -> ReplayPeer {
         ReplayPeer {
@@ -365,11 +472,55 @@ mod tests {
         }
     }
 
+    include!("../../tests/support/index_entropy.rs");
+
+    const NETWORK: [u8; 16] = [21; 16];
+    const WALL: WallTime = WallTime(Duration::from_secs(100));
+
+    fn local_key() -> X25519Secret {
+        X25519Secret::from_bytes(&crate::SecretBytes::from_ref(&[22; 32]))
+    }
+
+    fn initiator_key() -> X25519Secret {
+        X25519Secret::from_bytes(&crate::SecretBytes::from_ref(&[23; 32]))
+    }
+
+    fn initiation(index: u32) -> Vec<u8> {
+        let key = initiator_key();
+        let mut indices = IndexTable::default();
+        let reservation = indices.reserve(2, &mut fixed_index(index)).unwrap();
+        let (message, _) = Initiator::start(
+            &NETWORK,
+            &key,
+            &local_key().public_key(),
+            &reservation,
+            &mut |out| out.fill(24),
+            Initiation {
+                sender_index: index,
+                timestamp: Timestamp {
+                    seconds: 100,
+                    nanoseconds: 0,
+                },
+                graph_version: 1,
+                certificate: &[1; 746],
+            },
+        )
+        .unwrap();
+        message
+    }
+
+    fn initiator_peer() -> ReplayPeer {
+        ReplayPeer {
+            node_id: NonZeroU32::MIN,
+            static_public: initiator_key().public_key(),
+        }
+    }
+
     fn admission() -> Admission {
         Admission::new(
             AdmissionConfig::DESKTOP,
-            Vec::new(),
-            CookieSecrets::new(0, crate::SecretBytes::new([1; 32])),
+            vec![HandshakeMac::new(&NETWORK, &local_key().public_key())],
+            CookieSecrets::new(MonoMs(0), &mut |out| out.fill(1)),
         )
     }
 
@@ -388,13 +539,13 @@ mod tests {
 
     #[test]
     fn expired_binding_cannot_mint_ingress_without_resetting_the_connection() {
-        let connection = ConnectionState::authenticated(peer(1, 5), 0);
+        let connection = ConnectionState::authenticated(peer(1, 5), MonoMs(0));
         let source = Source::Quic("192.0.2.9:443".parse().unwrap());
         assert!(source
-            .ingress_key(SESSION_LIFETIME_MS - 1, Some(&connection))
+            .ingress_key(MonoMs(SESSION_LIFETIME_MS - 1), Some(&connection))
             .is_some());
         assert!(source
-            .ingress_key(SESSION_LIFETIME_MS, Some(&connection))
+            .ingress_key(MonoMs(SESSION_LIFETIME_MS), Some(&connection))
             .is_none());
         assert!(connection.is_authenticated());
     }
@@ -406,8 +557,8 @@ mod tests {
     ) -> StageState<'a> {
         StageState {
             at: AdmissionTime {
-                monotonic_ms: 0,
-                wall: Duration::from_secs(100),
+                monotonic_ms: MonoMs(0),
+                wall: WALL,
             },
             admission,
             replay,
@@ -419,24 +570,62 @@ mod tests {
         let open = stage
             .start(state)
             .unwrap()
-            .identify(state, peer.static_public, Some(peer))
+            .open(&NETWORK, &local_key(), &initiation(1))
+            .unwrap()
+            .identify(state, Some(peer))
+            .unwrap()
+            .open()
             .unwrap();
-        open.precheck(state, state.at.wall).unwrap()
+        open.precheck(state).unwrap()
     }
 
     #[test]
     fn open_static_cannot_spend_stage_c_on_a_different_admission() {
         let mut first = admission();
         let mut unrelated = admission();
-        let peer = peer(1, 5);
-        let mut connection = ConnectionState::authenticated(peer, 0);
-        let mut replay = ResponderReplay::volatile(Duration::ZERO);
+        let peer = initiator_peer();
+        let mut connection = ConnectionState::authenticated(peer, MonoMs(0));
+        let mut replay = ResponderReplay::volatile(WallTime::default());
+        let key = local_key();
+        let message = initiation(1);
         let stage = stage_b(&first, &connection)
             .start(&mut state(&mut first, &mut replay, &mut connection))
+            .unwrap()
+            .open(&NETWORK, &key, &message)
             .unwrap();
         let mut wrong = state(&mut unrelated, &mut replay, &mut connection);
         assert!(matches!(
-            stage.identify(&mut wrong, peer.static_public, Some(peer)),
+            stage.identify(&mut wrong, Some(peer)),
+            Err(ConnectionAction::Drop)
+        ));
+    }
+
+    #[test]
+    fn finish_checks_the_reservations_peer_before_drawing_entropy() {
+        let mut admission = admission();
+        let peer = initiator_peer();
+        let mut connection = ConnectionState::authenticated(peer, MonoMs(0));
+        let mut replay = ResponderReplay::volatile(WALL);
+        let stage = stage_b(&admission, &connection);
+        let mut state = state(&mut admission, &mut replay, &mut connection);
+        let (finish, ()) = prechecked(stage, &mut state, peer)
+            .admit(&mut state, Some(()))
+            .unwrap();
+        let reservation = IndexTable::default()
+            .reserve(2, &mut fixed_index(3))
+            .unwrap();
+        let response = Response {
+            sender_index: 3,
+            receiver_index: 1,
+            graph_version: 1,
+            certificate: &[2; 204],
+        };
+        assert!(matches!(
+            finish.complete(
+                &reservation,
+                &mut |_| panic!("unexpected encapsulation"),
+                response
+            ),
             Err(ConnectionAction::Drop)
         ));
     }
@@ -450,14 +639,14 @@ mod tests {
             .try_acquire("192.0.2.9:443".parse().unwrap(), &|_| Known::Unknown)
             .unwrap();
         let mut connection = ConnectionState::open(permit);
-        let original = peer(1, 5);
-        let mut replay = ResponderReplay::volatile(Duration::ZERO);
+        let original = initiator_peer();
+        let mut replay = ResponderReplay::volatile(WallTime::default());
         let stage = stage_b(&admission, &connection);
         let mut state = state(&mut admission, &mut replay, &mut connection);
         let authorize = prechecked(stage, &mut state, original);
         let connection = state.connection.as_deref_mut().unwrap();
-        let ticket = connection.wait_for_confirmation(peer(2, 9), 0);
-        assert!(connection.confirm(&ticket, 0));
+        let ticket = connection.wait_for_confirmation(peer(2, 9), MonoMs(0));
+        assert!(connection.confirm(&ticket, MonoMs(0)));
         assert!(matches!(
             authorize.admit(&mut state, Some(())),
             Err(ConnectionAction::Drop)
@@ -470,18 +659,32 @@ mod tests {
     #[test]
     fn a_finished_noise_reply_cannot_attach_to_a_replacement_connection() {
         let mut admission = admission();
-        let peer = peer(1, 5);
-        let mut connection = ConnectionState::authenticated(peer, 0);
-        let mut replacement = ConnectionState::authenticated(peer, 0);
-        let mut replay = ResponderReplay::volatile(Duration::ZERO);
+        let peer = initiator_peer();
+        let mut connection = ConnectionState::authenticated(peer, MonoMs(0));
+        let mut replacement = ConnectionState::authenticated(peer, MonoMs(0));
+        let mut replay = ResponderReplay::volatile(WallTime::default());
         let stage = stage_b(&admission, &connection);
         let mut state = state(&mut admission, &mut replay, &mut connection);
         let (finish, ()) = prechecked(stage, &mut state, peer)
             .admit(&mut state, Some(()))
             .unwrap();
+        let mut indices = IndexTable::default();
+        let index = indices.reserve(1, &mut fixed_index(2)).unwrap();
+        let reply = finish
+            .complete(
+                &index,
+                &mut |out| out.fill(25),
+                Response {
+                    sender_index: 2,
+                    receiver_index: 1,
+                    graph_version: 1,
+                    certificate: &[2; 746],
+                },
+            )
+            .unwrap();
         state.connection = Some(&mut replacement);
         assert!(matches!(
-            finish.complete(&mut state, Some(())),
+            reply.release(&mut state),
             Err(ConnectionAction::Drop)
         ));
         assert!(!state.replay.precheck(&peer, state.at.wall, state.at.wall));
@@ -495,56 +698,56 @@ mod tests {
         let mut acquire = || pool.try_acquire(address, &|_| Known::Unknown);
         let mut connection = ConnectionState::open(acquire().unwrap());
         for _ in 0..3 {
-            assert_eq!(connection.admit(0), ConnectionAction::Allow);
+            assert_eq!(connection.admit(MonoMs(0)), ConnectionAction::Allow);
         }
-        assert_eq!(connection.admit(0), ConnectionAction::Close);
+        assert_eq!(connection.admit(MonoMs(0)), ConnectionAction::Close);
 
-        let mut connection = ConnectionState::authenticated(peer(1, 5), 0);
+        let mut connection = ConnectionState::authenticated(peer(1, 5), MonoMs(0));
         assert_eq!(
-            connection.refresh(179_999, || panic!("still bound")),
+            connection.refresh(MonoMs(179_999), || panic!("still bound")),
             ConnectionAction::Allow
         );
         assert!(connection.is_authenticated());
         assert_eq!(
-            connection.refresh(180_000, || None),
+            connection.refresh(MonoMs(180_000), || None),
             ConnectionAction::Close
         );
-        assert_eq!(connection.admit(180_000), ConnectionAction::Close);
+        assert_eq!(connection.admit(MonoMs(180_000)), ConnectionAction::Close);
         assert_eq!(
-            connection.refresh(180_000, &mut acquire),
+            connection.refresh(MonoMs(180_000), &mut acquire),
             ConnectionAction::Allow
         );
         assert!(!connection.is_authenticated());
         for _ in 0..3 {
-            assert_eq!(connection.admit(180_000), ConnectionAction::Allow);
+            assert_eq!(connection.admit(MonoMs(180_000)), ConnectionAction::Allow);
         }
-        assert_eq!(connection.admit(180_000), ConnectionAction::Close);
+        assert_eq!(connection.admit(MonoMs(180_000)), ConnectionAction::Close);
     }
 
     #[test]
     fn authenticated_connection_rekeys_follow_rate_and_allow_rotated_key() {
         let current = peer(1, 5);
         let previous = peer(1, 9);
-        let mut connection = ConnectionState::authenticated(current, 0);
+        let mut connection = ConnectionState::authenticated(current, MonoMs(0));
         for _ in 0..3 {
-            assert_eq!(connection.admit(0), ConnectionAction::Allow);
+            assert_eq!(connection.admit(MonoMs(0)), ConnectionAction::Allow);
         }
-        assert_eq!(connection.admit(9_999), ConnectionAction::Drop);
+        assert_eq!(connection.admit(MonoMs(9_999)), ConnectionAction::Drop);
         assert!(connection.is_authenticated());
         for now in [10_000, 20_000, 30_000, 40_000] {
-            assert_eq!(connection.admit(now), ConnectionAction::Allow);
+            assert_eq!(connection.admit(MonoMs(now)), ConnectionAction::Allow);
             assert_eq!(connection.check_peer(Some(previous)), Ok(()));
-            let ticket = connection.wait_for_confirmation(previous, now);
-            assert!(connection.confirm(&ticket, now));
+            let ticket = connection.wait_for_confirmation(previous, MonoMs(now));
+            assert!(connection.confirm(&ticket, MonoMs(now)));
         }
-        assert_eq!(connection.admit(40_000), ConnectionAction::Drop);
+        assert_eq!(connection.admit(MonoMs(40_000)), ConnectionAction::Drop);
     }
 
     #[test]
     fn a_valid_bound_peer_breaks_the_static_mismatch_streak() {
         let bound = peer(1, 5);
         let unrelated = peer(2, 9);
-        let mut connection = ConnectionState::authenticated(bound, 0);
+        let mut connection = ConnectionState::authenticated(bound, MonoMs(0));
         assert_eq!(
             connection.check_peer(Some(unrelated)),
             Err(ConnectionAction::Drop)
@@ -570,49 +773,49 @@ mod tests {
         let mut acquire = || pool.try_acquire(address, &|_| Known::Unknown);
         let mut connection = ConnectionState::open(acquire().unwrap());
         let _other_permits = [acquire().unwrap(), acquire().unwrap(), acquire().unwrap()];
-        let expired = connection.wait_for_confirmation(peer(1, 5), 0);
-        assert!(!connection.confirm(&expired, SESSION_LIFETIME_MS));
+        let expired = connection.wait_for_confirmation(peer(1, 5), MonoMs(0));
+        assert!(!connection.confirm(&expired, MonoMs(SESSION_LIFETIME_MS)));
 
         let now = SESSION_LIFETIME_MS + 1;
-        let old = connection.wait_for_confirmation(peer(1, 5), now);
-        let next = connection.wait_for_confirmation(peer(1, 5), now);
-        let other = connection.wait_for_confirmation(peer(1, 5), now);
+        let old = connection.wait_for_confirmation(peer(1, 5), MonoMs(now));
+        let next = connection.wait_for_confirmation(peer(1, 5), MonoMs(now));
+        let other = connection.wait_for_confirmation(peer(1, 5), MonoMs(now));
         assert!(!connection.is_authenticated());
         assert!(acquire().is_none());
-        assert!(!ConnectionState::default().confirm(&next, now));
-        assert!(!connection.confirm(&old, now));
-        assert!(connection.confirm(&next, now));
+        assert!(!ConnectionState::default().confirm(&next, MonoMs(now)));
+        assert!(!connection.confirm(&old, MonoMs(now)));
+        assert!(connection.confirm(&next, MonoMs(now)));
         assert!(connection.is_authenticated());
-        assert!(!connection.confirm(&next, now));
-        assert!(!connection.confirm(&other, now));
+        assert!(!connection.confirm(&next, MonoMs(now)));
+        assert!(!connection.confirm(&other, MonoMs(now)));
         assert!(acquire().is_some());
     }
 
     #[test]
     fn only_confirmation_of_a_rekey_can_update_the_active_session_deadline() {
         let current = peer(1, 5);
-        let mut connection = ConnectionState::authenticated(current, 0);
-        let rekey = connection.wait_for_confirmation(current, 170_000);
+        let mut connection = ConnectionState::authenticated(current, MonoMs(0));
+        let rekey = connection.wait_for_confirmation(current, MonoMs(170_000));
         assert_eq!(
-            connection.refresh(179_999, || None),
+            connection.refresh(MonoMs(179_999), || None),
             ConnectionAction::Allow
         );
         assert_eq!(
-            connection.refresh(180_000, || None),
+            connection.refresh(MonoMs(180_000), || None),
             ConnectionAction::Close
         );
-        assert!(!connection.confirm(&rekey, 180_000));
+        assert!(!connection.confirm(&rekey, MonoMs(180_000)));
         assert!(!connection.is_authenticated());
 
-        let mut connection = ConnectionState::authenticated(current, 0);
-        let rekey = connection.wait_for_confirmation(current, 170_000);
-        assert!(connection.confirm(&rekey, 175_000));
+        let mut connection = ConnectionState::authenticated(current, MonoMs(0));
+        let rekey = connection.wait_for_confirmation(current, MonoMs(170_000));
+        assert!(connection.confirm(&rekey, MonoMs(175_000)));
         assert_eq!(
-            connection.refresh(349_999, || None),
+            connection.refresh(MonoMs(349_999), || None),
             ConnectionAction::Allow
         );
         assert_eq!(
-            connection.refresh(350_000, || None),
+            connection.refresh(MonoMs(350_000), || None),
             ConnectionAction::Close
         );
     }
@@ -624,27 +827,27 @@ mod tests {
         let address = "192.0.2.9:443".parse().unwrap();
         let mut acquire = || pool.try_acquire(address, &|_| Known::Unknown);
         let current = peer(1, 5);
-        let mut connection = ConnectionState::authenticated(current, 0);
+        let mut connection = ConnectionState::authenticated(current, MonoMs(0));
         let old_epoch = connection.epoch.clone();
-        let expired = connection.wait_for_confirmation(current, 0);
-        let live = connection.wait_for_confirmation(current, 170_000);
+        let expired = connection.wait_for_confirmation(current, MonoMs(0));
+        let live = connection.wait_for_confirmation(current, MonoMs(170_000));
 
-        assert!(!connection.confirm(&live, 180_000));
+        assert!(!connection.confirm(&live, MonoMs(180_000)));
         assert!(!connection.is_authenticated());
         assert!(!Arc::ptr_eq(&old_epoch, &connection.epoch));
         assert_eq!(
-            connection.refresh(180_000, &mut acquire),
+            connection.refresh(MonoMs(180_000), &mut acquire),
             ConnectionAction::Allow
         );
-        assert!(!connection.confirm(&expired, 180_000));
-        assert!(connection.confirm(&live, 180_000));
+        assert!(!connection.confirm(&expired, MonoMs(180_000)));
+        assert!(connection.confirm(&live, MonoMs(180_000)));
         assert!(connection.is_authenticated());
         assert_eq!(
-            connection.refresh(349_999, || None),
+            connection.refresh(MonoMs(349_999), || None),
             ConnectionAction::Allow
         );
         assert_eq!(
-            connection.refresh(350_000, || None),
+            connection.refresh(MonoMs(350_000), || None),
             ConnectionAction::Close
         );
     }
@@ -656,24 +859,24 @@ mod tests {
         let address = "192.0.2.9:443".parse().unwrap();
         let mut acquire = || pool.try_acquire(address, &|_| Known::Unknown);
         let current = peer(1, 5);
-        let mut connection = ConnectionState::authenticated(current, 0);
-        let denied = connection.wait_for_confirmation(current, 170_000);
+        let mut connection = ConnectionState::authenticated(current, MonoMs(0));
+        let denied = connection.wait_for_confirmation(current, MonoMs(170_000));
         assert_eq!(
-            connection.refresh(180_000, || None),
+            connection.refresh(MonoMs(180_000), || None),
             ConnectionAction::Close
         );
         assert_eq!(
-            connection.refresh(180_001, &mut acquire),
+            connection.refresh(MonoMs(180_001), &mut acquire),
             ConnectionAction::Allow
         );
-        assert!(!connection.confirm(&denied, 180_001));
+        assert!(!connection.confirm(&denied, MonoMs(180_001)));
 
-        let reset = connection.wait_for_confirmation(current, 180_001);
+        let reset = connection.wait_for_confirmation(current, MonoMs(180_001));
         connection.expire();
         assert_eq!(
-            connection.refresh(180_002, &mut acquire),
+            connection.refresh(MonoMs(180_002), &mut acquire),
             ConnectionAction::Allow
         );
-        assert!(!connection.confirm(&reset, 180_002));
+        assert!(!connection.confirm(&reset, MonoMs(180_002)));
     }
 }

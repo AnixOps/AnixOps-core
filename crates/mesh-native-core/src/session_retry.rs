@@ -1,6 +1,9 @@
 use core::time::Duration;
 
-use crate::session::elapsed;
+use crate::{
+    session::{after, elapsed},
+    MonoMs,
+};
 
 pub const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
@@ -10,19 +13,19 @@ pub const RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 /// Node-wide cookie rotation alarm. Once due, install fresh key material in
 /// the cookie codec and retain its previous key before advancing the alarm.
 pub struct CookieTimer {
-    rotated: Duration,
+    rotated: MonoMs,
 }
 
 impl CookieTimer {
-    pub fn new(now: Duration) -> Self {
+    pub fn new(now: MonoMs) -> Self {
         Self { rotated: now }
     }
 
-    pub fn due(&self, now: Duration) -> bool {
+    pub fn due(&self, now: MonoMs) -> bool {
         elapsed(now, self.rotated, COOKIE_ROTATE)
     }
 
-    pub fn rotated(&mut self, now: Duration) {
+    pub fn rotated(&mut self, now: MonoMs) {
         self.rotated = now;
     }
 }
@@ -39,8 +42,8 @@ pub enum RetryAction {
 pub struct RetryMessageId(u64);
 
 struct Attempt {
-    ends: Duration,
-    next_send: Duration,
+    ends: MonoMs,
+    next_send: MonoMs,
     messages: u8,
 }
 
@@ -49,19 +52,19 @@ struct Attempt {
 #[derive(Default)]
 pub struct Retry {
     attempt: Option<Attempt>,
-    cooldown_until: Duration,
+    cooldown_until: MonoMs,
     last_message_id: u64,
 }
 
 impl Retry {
     /// True requests the initial message 1. Jitter is in percentage points.
-    pub fn start(&mut self, now: Duration, jitter_percent: i8) -> bool {
+    pub fn start(&mut self, now: MonoMs, jitter_percent: i8) -> bool {
         if self.attempt.is_some() || now < self.cooldown_until {
             return false;
         }
         self.attempt = Some(Attempt {
-            ends: now.saturating_add(REKEY_ATTEMPT_TIME),
-            next_send: now.saturating_add(retry_interval(0, jitter_percent)),
+            ends: after(now, REKEY_ATTEMPT_TIME),
+            next_send: after(now, retry_interval(0, jitter_percent)),
             messages: 1,
         });
         self.advance_message_id();
@@ -69,7 +72,7 @@ impl Retry {
     }
 
     /// Process the valid response before polling the boundary at 90 seconds.
-    pub fn complete(&mut self, now: Duration) -> bool {
+    pub fn complete(&mut self, now: MonoMs) -> bool {
         if self
             .attempt
             .as_ref()
@@ -95,7 +98,7 @@ impl Retry {
     /// After matching the receiver index and verifying the cookie reply with
     /// that message's MAC1, supply its recorded ID. Success requests a fresh
     /// message 1 with a new ID and preserves the scheduled retry and budget.
-    pub fn cookie(&mut self, now: Duration, message_id: RetryMessageId) -> bool {
+    pub fn cookie(&mut self, now: MonoMs, message_id: RetryMessageId) -> bool {
         let active = self.attempt.as_ref().is_some_and(|a| now < a.ends);
         if !active || self.last_message_id != message_id.0 {
             return false;
@@ -104,7 +107,7 @@ impl Retry {
         true
     }
 
-    pub fn deadline(&self) -> Option<Duration> {
+    pub fn deadline(&self) -> Option<MonoMs> {
         let attempt = self.attempt.as_ref()?;
         Some(if attempt.messages < 5 {
             attempt.ends.min(attempt.next_send)
@@ -115,19 +118,19 @@ impl Retry {
 
     /// Failed requests dropping the queue. The cooldown starts at the
     /// scheduled window boundary, including when the caller polls late.
-    pub fn tick(&mut self, now: Duration, jitter_percent: i8) -> RetryAction {
+    pub fn tick(&mut self, now: MonoMs, jitter_percent: i8) -> RetryAction {
         let Some(attempt) = self.attempt.as_mut() else {
             return RetryAction::Idle;
         };
         if now >= attempt.ends {
-            self.cooldown_until = attempt.ends.saturating_add(RETRY_COOLDOWN);
+            self.cooldown_until = after(attempt.ends, RETRY_COOLDOWN);
             self.attempt = None;
             return RetryAction::Failed;
         }
         if attempt.messages == 5 || now < attempt.next_send {
             return RetryAction::Idle;
         }
-        attempt.next_send = now.saturating_add(retry_interval(attempt.messages, jitter_percent));
+        attempt.next_send = after(now, retry_interval(attempt.messages, jitter_percent));
         attempt.messages += 1;
         self.advance_message_id();
         RetryAction::Send

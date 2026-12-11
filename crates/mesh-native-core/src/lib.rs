@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use core::{fmt, ops::Deref};
+use core::{fmt, time::Duration};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod admission;
@@ -16,19 +16,26 @@ pub mod symmetric;
 
 mod session_retry;
 
+/// Effective Unix time (§2.5), with nanosecond precision for handshake timestamps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WallTime(pub Duration);
+
+/// Milliseconds on the host's monotonic clock, relative to this process epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MonoMs(pub u64);
+
 /// An owned 32-byte hash, key, or secret input cleared on drop.
 pub struct SecretBytes(Zeroizing<[u8; 32]>);
 
 impl SecretBytes {
-    pub fn new(bytes: [u8; 32]) -> Self {
-        Self(Zeroizing::new(bytes))
+    /// Copy from a borrowed buffer into storage that is cleared on drop.
+    pub fn from_ref(bytes: &[u8; 32]) -> Self {
+        let mut owned = Zeroizing::new([0; 32]);
+        owned.copy_from_slice(bytes);
+        Self(owned)
     }
-}
 
-impl Deref for SecretBytes {
-    type Target = [u8; 32];
-
-    fn deref(&self) -> &Self::Target {
+    pub fn as_array(&self) -> &[u8; 32] {
         &self.0
     }
 }

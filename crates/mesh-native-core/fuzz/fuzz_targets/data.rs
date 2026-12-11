@@ -43,7 +43,7 @@ fn responder() -> DataSession {
     DataSession::new(
         SessionKeys {
             initiator_to_responder: fixture_key(),
-            responder_to_initiator: SecretBytes::new([0x43; 32]),
+            responder_to_initiator: SecretBytes::from_ref(&[0x43; 32]),
         },
         DataRole::Responder,
         NonZeroU32::new(RECEIVER_INDEX).unwrap(),
@@ -52,7 +52,7 @@ fn responder() -> DataSession {
 }
 
 fn fixture_key() -> SecretBytes {
-    SecretBytes::new(std::array::from_fn(|index| 0x20 + index as u8))
+    SecretBytes::from_ref(&std::array::from_fn(|index| 0x20 + index as u8))
 }
 
 fn seal(key: &SecretBytes, counter: u64, body: &[u8]) -> Vec<u8> {
@@ -64,7 +64,7 @@ fn seal(key: &SecretBytes, counter: u64, body: &[u8]) -> Vec<u8> {
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
 
     let mut ciphertext = body.to_vec();
-    let tag = chachapoly_seal(key, &nonce, &aad, &mut ciphertext).unwrap();
+    let tag = chachapoly_seal(key.as_array(), &nonce, &aad, &mut ciphertext).unwrap();
     [aad.as_slice(), &ciphertext, &tag].concat()
 }
 
@@ -98,7 +98,7 @@ fn check_datagrams(input: &[u8]) {
             0 => Vec::new(),
             1 => vec![0, 2, 0, body[0], body[1], 0],
             2 => vec![1, 2, 0, body[0], body[1]],
-            3 => vec![2, 3, 0, 0x70, body[0], body[1]],
+            3 => vec![2, 3, 0, record[0], body[0], body[1]],
             _ => vec![0, 2, 0, body[0], body[1], 1],
         };
         let packet = seal(&key, counter, &plaintext);

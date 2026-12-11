@@ -1,4 +1,4 @@
-use std::{num::NonZeroU32, time::Duration};
+use std::num::NonZeroU32;
 
 use mesh_native_core::{
     data::{
@@ -6,15 +6,15 @@ use mesh_native_core::{
         EndpointTracker, IpFamily, IpSendError, PacketType, Padding, DEFAULT_VIRTUAL_MTU,
     },
     handshake::SessionKeys,
-    SecretBytes,
+    MonoMs, SecretBytes,
 };
 
 const MTU: usize = 1452;
 
 fn session(role: DataRole, key: [u8; 32]) -> DataSession {
     let keys = SessionKeys {
-        initiator_to_responder: SecretBytes::new(key),
-        responder_to_initiator: SecretBytes::new([0x80; 32]),
+        initiator_to_responder: SecretBytes::from_ref(&key),
+        responder_to_initiator: SecretBytes::from_ref(&[0x80; 32]),
     };
     let initiator_index = NonZeroU32::new(0x55667788).unwrap();
     let responder_index = NonZeroU32::new(0x11223344).unwrap();
@@ -169,6 +169,10 @@ fn keepalive(tx: &mut DataSession) -> Vec<u8> {
     tx.send(DataPayload::Keepalive, Padding::None, MTU).unwrap()
 }
 
+fn challenge_entropy(id: u64) -> impl FnMut(&mut [u8]) {
+    move |bytes| bytes.copy_from_slice(&id.to_le_bytes())
+}
+
 fn pong(tx: &mut DataSession, tx_id: u64) -> Vec<u8> {
     let mut body = [0; 28];
     body[0] = 0x28;
@@ -183,11 +187,18 @@ fn endpoint_changes_only_on_a_matching_authenticated_pong_from_candidate() {
     let mut tx = session(DataRole::Initiator, [3; 32]);
     let mut rx = session(DataRole::Responder, [3; 32]);
     let mut endpoints = EndpointTracker::new(1);
-    let now = Duration::ZERO;
+    let now = MonoMs(0);
     let first = keepalive(&mut tx);
     let newer = keepalive(&mut tx);
     let (_, challenge) = rx
-        .receive_from(&newer, MTU, &mut endpoints, 2, now, 7)
+        .receive_from(
+            &newer,
+            MTU,
+            &mut endpoints,
+            2,
+            now,
+            &mut challenge_entropy(7),
+        )
         .unwrap();
     let challenge = challenge.unwrap();
     assert_eq!(challenge.destination, 2);
@@ -195,27 +206,62 @@ fn endpoint_changes_only_on_a_matching_authenticated_pong_from_candidate() {
     assert_eq!(endpoints.current(), 1);
 
     let (packet, challenge) = rx
-        .receive_from(&first, MTU, &mut endpoints, 3, now, 8)
+        .receive_from(
+            &first,
+            MTU,
+            &mut endpoints,
+            3,
+            now,
+            &mut challenge_entropy(8),
+        )
         .unwrap();
     assert!(!packet.newest);
     assert!(challenge.is_none());
     let wrong_source = pong(&mut tx, 7);
-    rx.receive_from(&wrong_source, MTU, &mut endpoints, 1, now, 8)
-        .unwrap();
+    rx.receive_from(
+        &wrong_source,
+        MTU,
+        &mut endpoints,
+        1,
+        now,
+        &mut challenge_entropy(8),
+    )
+    .unwrap();
     let wrong_id = pong(&mut tx, 8);
-    rx.receive_from(&wrong_id, MTU, &mut endpoints, 2, now, 9)
-        .unwrap();
+    rx.receive_from(
+        &wrong_id,
+        MTU,
+        &mut endpoints,
+        2,
+        now,
+        &mut challenge_entropy(9),
+    )
+    .unwrap();
     assert_eq!(endpoints.current(), 1);
 
     let valid = pong(&mut tx, 7);
     let mut forged = valid.clone();
     *forged.last_mut().unwrap() ^= 1;
     assert!(rx
-        .receive_from(&forged, MTU, &mut endpoints, 2, now, 9)
+        .receive_from(
+            &forged,
+            MTU,
+            &mut endpoints,
+            2,
+            now,
+            &mut challenge_entropy(9)
+        )
         .is_none());
     assert_eq!(endpoints.current(), 1);
-    rx.receive_from(&valid, MTU, &mut endpoints, 2, now, 9)
-        .unwrap();
+    rx.receive_from(
+        &valid,
+        MTU,
+        &mut endpoints,
+        2,
+        now,
+        &mut challenge_entropy(9),
+    )
+    .unwrap();
     assert_eq!(endpoints.current(), 2);
 }
 
@@ -224,7 +270,7 @@ fn reordered_pong_cannot_restore_a_stale_endpoint() {
     let mut tx = session(DataRole::Initiator, [5; 32]);
     let mut rx = session(DataRole::Responder, [5; 32]);
     let mut endpoints = EndpointTracker::new(1);
-    let now = Duration::ZERO;
+    let now = MonoMs(0);
     for (address, tx_id) in [(2, 11), (3, 12)] {
         let (_, challenge) = rx
             .receive_from(
@@ -233,7 +279,7 @@ fn reordered_pong_cannot_restore_a_stale_endpoint() {
                 &mut endpoints,
                 address,
                 now,
-                tx_id,
+                &mut challenge_entropy(tx_id),
             )
             .unwrap();
         assert_eq!(challenge.unwrap().destination, address);
@@ -242,20 +288,41 @@ fn reordered_pong_cannot_restore_a_stale_endpoint() {
     let newer = pong(&mut tx, 12);
 
     let (packet, challenge) = rx
-        .receive_from(&newer, MTU, &mut endpoints, 3, now, 13)
+        .receive_from(
+            &newer,
+            MTU,
+            &mut endpoints,
+            3,
+            now,
+            &mut challenge_entropy(13),
+        )
         .unwrap();
     assert!(packet.newest);
     assert!(challenge.is_none());
     assert_eq!(endpoints.current(), 3);
 
     let (packet, challenge) = rx
-        .receive_from(&older, MTU, &mut endpoints, 2, now, 14)
+        .receive_from(
+            &older,
+            MTU,
+            &mut endpoints,
+            2,
+            now,
+            &mut challenge_entropy(14),
+        )
         .unwrap();
     assert!(!packet.newest);
     assert!(challenge.is_none());
     assert_eq!(endpoints.current(), 3);
     assert!(rx
-        .receive_from(&older, MTU, &mut endpoints, 2, now, 15)
+        .receive_from(
+            &older,
+            MTU,
+            &mut endpoints,
+            2,
+            now,
+            &mut challenge_entropy(15)
+        )
         .is_none());
 }
 
@@ -264,7 +331,7 @@ fn endpoint_validation_enforces_pending_expiry_and_sliding_rate_limit() {
     let mut tx = session(DataRole::Initiator, [4; 32]);
     let mut rx = session(DataRole::Responder, [4; 32]);
     let mut endpoints = EndpointTracker::new(1);
-    let start = Duration::ZERO;
+    let start = MonoMs(0);
     for (address, expected) in [(2, true), (3, true), (4, false)] {
         let (_, challenge) = rx
             .receive_from(
@@ -273,14 +340,21 @@ fn endpoint_validation_enforces_pending_expiry_and_sliding_rate_limit() {
                 &mut endpoints,
                 address,
                 start,
-                address,
+                &mut challenge_entropy(address),
             )
             .unwrap();
         assert_eq!(challenge.is_some(), expected);
     }
-    let expiry = Duration::from_secs(5);
-    rx.receive_from(&pong(&mut tx, 2), MTU, &mut endpoints, 2, expiry, 6)
-        .unwrap();
+    let expiry = MonoMs(5000);
+    rx.receive_from(
+        &pong(&mut tx, 2),
+        MTU,
+        &mut endpoints,
+        2,
+        expiry,
+        &mut challenge_entropy(6),
+    )
+    .unwrap();
     assert_eq!(endpoints.current(), 1);
 
     for (address, tx_id) in [(2, 6), (3, 7), (4, 8), (5, 9)] {
@@ -292,7 +366,7 @@ fn endpoint_validation_enforces_pending_expiry_and_sliding_rate_limit() {
                     &mut endpoints,
                     address,
                     expiry,
-                    tx_id,
+                    &mut challenge_entropy(tx_id),
                 )
                 .unwrap();
             assert!(challenge.is_some());
@@ -303,20 +377,34 @@ fn endpoint_validation_enforces_pending_expiry_and_sliding_rate_limit() {
             &mut endpoints,
             address,
             expiry,
-            10,
+            &mut challenge_entropy(10),
         )
         .unwrap();
         assert_eq!(endpoints.current(), address);
     }
 
-    let since = expiry + Duration::from_millis(999);
+    let since = MonoMs(expiry.0 + 999);
     let (_, challenge) = rx
-        .receive_from(&keepalive(&mut tx), MTU, &mut endpoints, 6, since, 11)
+        .receive_from(
+            &keepalive(&mut tx),
+            MTU,
+            &mut endpoints,
+            6,
+            since,
+            &mut challenge_entropy(11),
+        )
         .unwrap();
     assert!(challenge.is_none());
-    let since = expiry + Duration::from_secs(1);
+    let since = MonoMs(expiry.0 + 1000);
     let (_, challenge) = rx
-        .receive_from(&keepalive(&mut tx), MTU, &mut endpoints, 6, since, 12)
+        .receive_from(
+            &keepalive(&mut tx),
+            MTU,
+            &mut endpoints,
+            6,
+            since,
+            &mut challenge_entropy(12),
+        )
         .unwrap();
     assert!(challenge.is_some());
 }
@@ -340,8 +428,6 @@ fn responder_waits_until_the_first_well_formed_authenticated_packet() {
         &[0],                // truncated length
         &[0, 5, 0, 1],       // body extends past the tag boundary
         &[3, 0, 0],          // reserved kind
-        &[2, 0, 0],          // missing control type
-        &[2, 1, 0, 0x20],    // reserved control type
         &[1, 0, 0, 0, 0xff], // nonzero trailing padding
     ];
     for (counter, plain) in bad.iter().enumerate() {
@@ -400,17 +486,21 @@ fn directions_have_independent_keys_counters_and_replay_windows() {
 }
 
 #[test]
-fn explicit_padding_and_ip_family_obey_the_datagram_limit() {
+fn opaque_controls_and_explicit_padding_obey_the_datagram_limit() {
     let mut alice = session(DataRole::Initiator, [0x2a; 32]);
     let mut bob = session(DataRole::Responder, [0x2a; 32]);
-    let control = DataPayload::Control(&[0x70, 1]);
+    let control = DataPayload::Control(&[0xff, 1]);
     assert!(alice.send(control, Padding::ToLength(4), 100).is_none());
     assert!(alice.send(control, Padding::ToLength(17), 48).is_none());
-    assert!(alice
-        .send(DataPayload::Ip(&[0x60; 40]), Padding::None, 1314)
-        .is_none());
     let wire = alice.send(control, Padding::ToLength(17), 49).unwrap();
     assert_eq!(wire.len(), 49);
     assert_eq!(DataHeader::parse(&wire).unwrap().counter, 0);
     assert!(bob.receive(&wire, 49).unwrap().payload() == control);
+    let empty = alice
+        .send(DataPayload::Control(&[]), Padding::None, 35)
+        .unwrap();
+    assert!(bob.receive(&empty, 35).unwrap().payload() == DataPayload::Control(&[]));
+    let ip = [0x60; 40];
+    let wire = alice.send(DataPayload::Ip(&ip), Padding::None, 75).unwrap();
+    assert!(bob.receive(&wire, 75).unwrap().payload() == DataPayload::Ip(&ip));
 }

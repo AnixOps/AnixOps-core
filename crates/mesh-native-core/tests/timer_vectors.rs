@@ -1,12 +1,21 @@
 //! V15 independent reference traces. All timestamps are caller-supplied.
+#[path = "support/index_entropy.rs"]
+mod index_entropy;
+use index_entropy::fixed_index;
+
 use std::num::NonZeroU32;
-use std::time::Duration;
 
 use mesh_native_core::session::{
     Carrier, IndexTable, PacketKind, PeerSessions, Retry, RetryAction, Role, Session, Slot,
 };
-use mesh_native_core::SecretBytes;
-use zeroize::ZeroizeOnDrop;
+use mesh_native_core::{
+    data::{DataPayload, Padding},
+    MonoMs,
+};
+
+#[path = "support/session.rs"]
+mod support;
+use support::{receive, session, MTU};
 
 fn rows<const N: usize>(text: &str) -> impl Iterator<Item = [&str; N]> {
     text.lines()
@@ -19,8 +28,8 @@ fn rows<const N: usize>(text: &str) -> impl Iterator<Item = [&str; N]> {
         })
 }
 
-fn millis(value: &str) -> Duration {
-    Duration::from_millis(value.parse().unwrap())
+fn millis(value: &str) -> MonoMs {
+    MonoMs(value.parse().unwrap())
 }
 
 #[test]
@@ -50,22 +59,6 @@ fn retry_windows() {
     }
 }
 
-// The timers own codec state. This stand-in permits testing counter boundaries
-// without producing 2^60 packets. SecretBytes exercises the same drop contract.
-struct Codec {
-    _key: SecretBytes,
-    counter: u64,
-}
-
-impl ZeroizeOnDrop for Codec {}
-
-impl Codec {
-    fn seal(&mut self) -> bool {
-        self.counter = self.counter.checked_add(1).unwrap();
-        true
-    }
-}
-
 fn index(id: &str) -> NonZeroU32 {
     assert_eq!(id.len(), 1);
     NonZeroU32::new(u32::from(id.as_bytes()[0])).unwrap()
@@ -89,13 +82,7 @@ fn round(group: &str) -> u64 {
     }
 }
 
-fn check_slot(
-    peer: &mut PeerSessions<Codec>,
-    table: &IndexTable,
-    now: Duration,
-    id: &str,
-    expected: &str,
-) {
+fn check_slot(peer: &mut PeerSessions, table: &IndexTable, now: MonoMs, id: &str, expected: &str) {
     let actual = match peer.slot(now, index(id)) {
         Some(Slot::Current) => "current",
         Some(Slot::Previous) => "previous",
@@ -112,20 +99,16 @@ fn session_at(
     id: &str,
     role: Role,
     bearer: Carrier,
-    now: Duration,
-) -> Session<Codec> {
-    let codec = Codec {
-        _key: SecretBytes::new([0xab; 32]),
-        counter: 0,
-    };
-    Session::new(
-        table.reserve(index(id).get(), 1).unwrap(),
+    now: MonoMs,
+) -> Session {
+    session(
+        table.reserve(1, &mut fixed_index(index(id).get())).unwrap(),
+        index(id),
         role,
         bearer,
         now,
-        codec,
-        |codec| codec.counter,
     )
+    .unwrap()
 }
 
 #[test]
@@ -133,8 +116,8 @@ fn two_sided_races_and_retries() {
     let mut peers = [PeerSessions::default(), PeerSessions::default()];
     let mut tables = [IndexTable::default(), IndexTable::default()];
     let mut active = "";
-    for [case, ms, side, group, op, id, bearer, slot, emission, others] in
-        rows(include_str!("vectors/v15-sessions.txt"))
+    for (counter, [case, ms, side, group, op, id, bearer, slot, emission, others]) in
+        rows(include_str!("vectors/v15-sessions.txt")).enumerate()
     {
         if active != case {
             active = case;
@@ -156,11 +139,8 @@ fn two_sided_races_and_retries() {
             }
             "response" => {
                 let s = session_at(table, id, Role::Initiator, carrier(bearer), now);
-                let kept = peer.install_initiator(now, s, round(group), |codec| {
-                    emitted = true;
-                    codec.seal()
-                });
-                assert_eq!(kept, slot != "removed");
+                emitted = peer.install_initiator(now, s, round(group), MTU).is_some();
+                assert_eq!(emitted, slot != "removed");
             }
             "confirm" | "receive" => {
                 let kind = if op == "confirm" {
@@ -168,7 +148,12 @@ fn two_sided_races_and_retries() {
                 } else {
                     PacketKind::Data
                 };
-                assert!(peer.receive(now, index(id), 0, |_| Some(kind)).is_some());
+                let role = if side == "I" {
+                    Role::Initiator
+                } else {
+                    Role::Responder
+                };
+                assert!(receive(peer, now, index(id), role, counter as u64, kind).is_ok());
             }
             "poll" => {
                 peer.tick(now);
@@ -186,17 +171,23 @@ fn two_sided_races_and_retries() {
     }
 }
 
-fn active_peer(role: Role) -> PeerSessions<Codec> {
+fn active_peer(role: Role) -> PeerSessions {
     let mut peer = PeerSessions::new(0).unwrap();
-    let now = Duration::ZERO;
+    let now = MonoMs(0);
     let s = session_at(&mut IndexTable::default(), "A", role, Carrier::Udp, now);
     match role {
-        Role::Initiator => assert!(peer.install_initiator(now, s, 1, Codec::seal)),
+        Role::Initiator => assert!(peer.install_initiator(now, s, 1, MTU).is_some()),
         Role::Responder => {
             assert!(peer.install_responder(now, s));
-            assert!(peer
-                .receive(now, index("A"), 0, |_| Some(PacketKind::Keepalive))
-                .is_some());
+            assert!(receive(
+                &mut peer,
+                now,
+                index("A"),
+                Role::Responder,
+                0,
+                PacketKind::Keepalive
+            )
+            .is_ok());
         }
     }
     peer
@@ -209,16 +200,14 @@ fn threshold(name: &str, input: u64) -> &'static str {
         Role::Initiator
     };
     let mut peer = active_peer(role);
-    let mut now = Duration::ZERO;
+    let mut now = MonoMs(0);
     if name.ends_with("-age") || name.ends_with("-delay") {
-        now = Duration::from_millis(input);
+        now = MonoMs(input);
     }
     let mut received_counter = 1;
     match name {
         "passive-keepalive-delay" => {
-            assert!(peer
-                .receive(Duration::ZERO, index("A"), 1, |_| Some(PacketKind::Data))
-                .is_some());
+            assert!(receive(&mut peer, MonoMs(0), index("A"), role, 1, PacketKind::Data).is_ok());
             return if peer.tick(now).keepalive {
                 "keepalive"
             } else {
@@ -226,7 +215,7 @@ fn threshold(name: &str, input: u64) -> &'static str {
             };
         }
         "previous-receive-age" => {
-            let rekey = Duration::from_secs(120);
+            let rekey = MonoMs(120_000);
             let fresh = session_at(
                 &mut IndexTable::default(),
                 "B",
@@ -234,15 +223,7 @@ fn threshold(name: &str, input: u64) -> &'static str {
                 Carrier::Udp,
                 rekey,
             );
-            assert!(peer.install_initiator(rekey, fresh, 2, Codec::seal));
-        }
-        "initiator-send-count" => {
-            // Inject a codec whose next packet will have the fixture's counter.
-            peer.receive(now, index("A"), 0, |codec| {
-                codec.counter = input;
-                Some(PacketKind::Keepalive)
-            })
-            .unwrap();
+            assert!(peer.install_initiator(rekey, fresh, 2, MTU).is_some());
         }
         "receive-count" => received_counter = input,
         "initiator-send-age"
@@ -252,11 +233,18 @@ fn threshold(name: &str, input: u64) -> &'static str {
         _ => panic!("unknown V15 threshold {name}"),
     }
     let traffic = if name.contains("-send-") {
-        peer.send(now, PacketKind::Data, Codec::seal)
+        peer.send(now, DataPayload::Forward(&[1]), Padding::None, MTU)
+            .map(|(traffic, _)| traffic)
     } else {
-        peer.receive(now, index("A"), received_counter, |_| {
-            Some(PacketKind::Data)
-        })
+        receive(
+            &mut peer,
+            now,
+            index("A"),
+            role,
+            received_counter,
+            PacketKind::Data,
+        )
+        .ok()
     };
     match traffic {
         Some(traffic) if traffic.rekey => "rekey",
@@ -268,6 +256,10 @@ fn threshold(name: &str, input: u64) -> &'static str {
 #[test]
 fn lifetime_and_counter_thresholds() {
     for [case, value, expected] in rows(include_str!("vectors/v15-thresholds.txt")) {
+        // The session unit test applies these vectors to the actual codec counter.
+        if case == "initiator-send-count" {
+            continue;
+        }
         assert_eq!(
             threshold(case, value.parse().unwrap()),
             expected,

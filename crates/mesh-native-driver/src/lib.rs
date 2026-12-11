@@ -13,13 +13,14 @@ pub mod executor;
 pub mod limits;
 mod worker;
 
-pub use worker::{respond_with, ResponderHandshake, ResponderState, Response};
+pub use worker::{respond_with, ResponderHandshake, ResponderState, Response, WorkerReply};
 
 use mesh_native_core::admission::replay::ResponderReplay;
 use mesh_native_core::admission::{
     Action, Admission, AdmissionConfig, AdmissionTime, AdmittedSlot, ConnectionAction,
     ConnectionState, CookieSecrets, HandshakeMac, Source, StageB, StageState,
 };
+use mesh_native_core::MonoMs;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
@@ -68,7 +69,7 @@ impl<Message> Driver<Message> {
 
     pub fn try_enqueue(
         &mut self,
-        now_ms: u64,
+        now_ms: MonoMs,
         slot: AdmittedSlot,
         message: Message,
         connection: Option<&mut ConnectionState>,
@@ -79,7 +80,7 @@ impl<Message> Driver<Message> {
     /// Run stage A before converting bytes into owned worker data.
     pub fn try_enqueue_with(
         &mut self,
-        now_ms: u64,
+        now_ms: MonoMs,
         slot: AdmittedSlot,
         connection: Option<&mut ConnectionState>,
         build: impl FnOnce() -> Message,
@@ -101,7 +102,7 @@ impl<Message> Driver<Message> {
         ConnectionAction::Allow
     }
 
-    pub fn dequeue(&mut self, now_ms: u64) -> Option<Work<Message>> {
+    pub fn dequeue(&mut self, now_ms: MonoMs) -> Option<Work<Message>> {
         let was_full = self.ready.is_full();
         let work = self.ready.pop()?;
         if was_full {
@@ -118,7 +119,7 @@ impl<Message> Driver<Message> {
         work: Work<Message>,
         connection: Option<&mut ConnectionState>,
         handshake: &mut Handshake,
-    ) -> Response<Handshake::Reply> {
+    ) -> Response<Handshake::Authorized> {
         respond_with(
             &mut StageState {
                 at,

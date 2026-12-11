@@ -1,18 +1,17 @@
 //! Bounded responder slot and work budgets (§3.7). Times are monotonic milliseconds.
 use super::limits::{Permit, Slots};
 use super::{Known, Source};
+use crate::MonoMs;
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
-
-pub use crate::fragment::Platform;
 
 pub(super) const COOKIE_RATE_WINDOW_MS: u64 = 1_000;
 
 /// Fixed responder, initiator and listener budgets from §§3.7, 7.2 and 7.3.
 #[derive(Clone, Copy)]
 pub struct AdmissionConfig {
-    pub(super) platform: Platform,
+    reassembly_slots: usize,
     work_queue: usize,
     pub(super) dedup_entries: usize,
     pub(super) pending_initiations: usize,
@@ -30,20 +29,14 @@ pub struct AdmissionConfig {
 }
 
 impl AdmissionConfig {
-    pub const DESKTOP: Self = Self::for_platform(Platform::Desktop);
-    pub const OPENWRT: Self = Self::for_platform(Platform::OpenWrt);
-    pub const ANDROID: Self = Self::for_platform(Platform::Android);
-    pub const IOS: Self = Self::for_platform(Platform::Ios);
+    pub const DESKTOP: Self = Self::config(0);
+    pub const OPENWRT: Self = Self::config(1);
+    pub const ANDROID: Self = Self::config(2);
+    pub const IOS: Self = Self::config(3);
 
-    pub const fn for_platform(platform: Platform) -> Self {
-        let i = match platform {
-            Platform::Desktop => 0,
-            Platform::OpenWrt => 1,
-            Platform::Android => 2,
-            Platform::Ios => 3,
-        };
+    const fn config(i: usize) -> Self {
         Self {
-            platform,
+            reassembly_slots: [64, 32, 16, 8][i],
             work_queue: [16, 8, 8, 4][i],
             dedup_entries: [4096, 1024, 1024, 512][i],
             pending_initiations: [8, 8, 4, 4][i],
@@ -60,8 +53,8 @@ impl AdmissionConfig {
         }
     }
 
-    pub fn reassembly_slots(self) -> usize {
-        self.platform.reassembly_slots()
+    pub const fn reassembly_slots(self) -> usize {
+        self.reassembly_slots
     }
 
     pub const fn pending_packets_per_peer(self) -> usize {
@@ -114,8 +107,8 @@ pub type SlotPermit = Permit<(Source, bool)>;
 
 // Units are milliseconds times tokens/second. A stored balance is the virtual time
 // when the bucket will be completely refilled. One token advances it by 1000.
-fn spend(full_at: u128, now: u64, rate: u32) -> Option<u128> {
-    let now = u128::from(now) * u128::from(rate);
+fn spend(full_at: u128, now: MonoMs, rate: u32) -> Option<u128> {
+    let now = u128::from(now.0) * u128::from(rate);
     let next = full_at.max(now) + 1000;
     (next <= now + u128::from(rate) * 2000).then_some(next)
 }
@@ -124,29 +117,50 @@ fn spend(full_at: u128, now: u64, rate: u32) -> Option<u128> {
 struct Meters {
     entries: BTreeMap<Origin, (u128, u32)>,
     last_sweep: u64,
+    known_overflow: [u128; 2],
 }
 
 impl Meters {
     /// Prepare a charge without consuming capacity until the caller commits it.
-    fn prepare(&mut self, key: Origin, now: u64, rate: u32) -> Option<impl FnOnce() + '_> {
-        if now.saturating_sub(self.last_sweep) >= 1000 {
+    fn prepare(
+        &mut self,
+        key: Origin,
+        now: MonoMs,
+        rate: u32,
+        known: bool,
+    ) -> Option<impl FnOnce() + '_> {
+        if now.0.saturating_sub(self.last_sweep) >= 1000 {
             self.entries
-                .retain(|_, (full, r)| *full > u128::from(now) * u128::from(*r));
-            self.last_sweep = now;
+                .retain(|_, (full, r)| *full > u128::from(now.0) * u128::from(*r));
+            self.last_sweep = now.0;
         }
-        let full = match self.entries.get(&key) {
-            Some((full, _)) => *full,
-            None if self.entries.len() < 4096 => 0,
-            None => return None,
+        let overflow = usize::from(matches!(key, Origin::Link(_)));
+        let shared = self.known_overflow[overflow];
+        let still_charged = shared > u128::from(now.0) * u128::from(rate);
+        let (full, use_overflow) = if let Some((full, _)) = self.entries.get(&key) {
+            (*full, false)
+        } else if self.entries.len() < 4096 && !still_charged {
+            (0, false)
+        } else if known {
+            // Share a bucket for new verified origins when the table is full.
+            // Keep routing new origins to it until it refills so moving into
+            // an exact bucket cannot reset a charge.
+            (shared, true)
+        } else {
+            return None;
         };
         let next = spend(full, now, rate)?;
         Some(move || {
-            self.entries.insert(key, (next, rate));
+            if use_overflow {
+                self.known_overflow[overflow] = next;
+            } else {
+                self.entries.insert(key, (next, rate));
+            }
         })
     }
 
-    fn take(&mut self, key: Origin, now: u64, rate: u32) -> bool {
-        self.prepare(key, now, rate)
+    fn take(&mut self, key: Origin, now: MonoMs, rate: u32, known: bool) -> bool {
+        self.prepare(key, now, rate, known)
             .map(|commit| commit())
             .is_some()
     }
@@ -211,7 +225,7 @@ impl Resources {
     /// or authenticated link provenance as well as a valid direct UDP MAC2.
     pub fn admit_slot(
         &mut self,
-        _now: u64,
+        _now: MonoMs,
         source: Source,
         known: Known,
         verified_address: bool,
@@ -229,14 +243,14 @@ impl Resources {
             .reserve((source, unverified), known, (pool / 16).clamp(1, 2))
     }
 
-    pub fn cookie(&mut self, now: u64, source: Source, candidate_known: bool) -> bool {
+    pub fn cookie(&mut self, now: MonoMs, source: Source, candidate_known: bool) -> bool {
         let key = match source {
             Source::Udp(addr) => Origin::Address(prefixes(addr.ip()).0),
             Source::Forwarded { session, .. } => Origin::Link(session),
             _ => return false,
         };
         self.replies
-            .retain(|(at, _, _)| now.saturating_sub(*at) < COOKIE_RATE_WINDOW_MS);
+            .retain(|(at, _, _)| now.0.saturating_sub(*at) < COOKIE_RATE_WINDOW_MS);
         let in_class = self
             .replies
             .iter()
@@ -246,30 +260,38 @@ impl Resources {
         {
             return false;
         }
-        self.replies.push_back((now, key, candidate_known));
+        self.replies.push_back((now.0, key, candidate_known));
         true
     }
 
-    pub fn stage_a(&mut self, now: u64, source: Source, known: Known) -> bool {
-        let (origin, group) = source_groups(source, known != Known::Unknown);
+    pub fn stage_a(&mut self, now: MonoMs, source: Source, known: Known) -> bool {
+        // Unknown origins cannot exhaust storage for addresses and link peers
+        // that the caller has verified. Entries expire once their buckets refill.
+        let known = known != Known::Unknown;
+        let (origin, group) = source_groups(source, known);
         let config = &self.config;
         if matches!(group, Origin::Link(_)) {
-            return self.primary.take(group, now, config.stage_a_forwarded_rate);
+            return self
+                .primary
+                .take(group, now, config.stage_a_forwarded_rate, known);
         }
         let Some(primary) = self
             .primary
-            .prepare(origin, now, config.stage_a_direct_rate)
+            .prepare(origin, now, config.stage_a_direct_rate, known)
         else {
             return false;
         };
-        if !self.aggregate.take(group, now, config.stage_a_subnet_rate) {
+        if !self
+            .aggregate
+            .take(group, now, config.stage_a_subnet_rate, known)
+        {
             return false;
         }
         primary();
         true
     }
 
-    fn global(&mut self, now: u64, known: Known, stage: usize, rates: [u32; 2]) -> bool {
+    fn global(&mut self, now: MonoMs, known: Known, stage: usize, rates: [u32; 2]) -> bool {
         for (i, rate) in rates.into_iter().enumerate() {
             if i == 0 && known == Known::Unknown {
                 continue;
@@ -282,16 +304,20 @@ impl Resources {
         false
     }
 
-    pub fn stage_b(&mut self, now: u64, known: Known) -> bool {
+    pub fn stage_b(&mut self, now: MonoMs, known: Known) -> bool {
         self.global(now, known, 0, [self.config.stage_b_per_class_rate; 2])
     }
 
-    pub fn stage_c(&mut self, now: u64, node: u32) -> bool {
-        self.members
-            .take(Origin::Link(node), now, self.config.stage_c_per_member_rate)
+    pub fn stage_c(&mut self, now: MonoMs, node: u32, known: Known) -> bool {
+        self.members.take(
+            Origin::Link(node),
+            now,
+            self.config.stage_c_per_member_rate,
+            known != Known::Unknown,
+        )
     }
 
-    pub fn stage_d(&mut self, now: u64, known: Known) -> bool {
+    pub fn stage_d(&mut self, now: MonoMs, known: Known) -> bool {
         self.global(now, known, 1, self.config.stage_d_rates)
     }
 }

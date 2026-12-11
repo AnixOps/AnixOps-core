@@ -1,20 +1,20 @@
 //! The fixed Noise IKhfs v1 handshake over complete Noise messages (§3.1–§3.4).
 //!
-//! Callers supply fresh entropy, local identity material and indices from the
-//! packet headers. The state machine performs no I/O. It authenticates the
-//! Noise payload and exposes the peer identity for the caller's authorization.
-//! Possession of the directional keys alone does not imply authorization.
-//! Send message 2 and install transport keys only after the appropriate peer
-//! authorization and replay checks (§3.6–§3.8).
+//! Callers supply an entropy source and local identity material. The state
+//! machine performs no I/O. Responder handshakes run through the admission
+//! stages (§3.6–§3.8).
 
 use core::fmt;
+use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
 use crate::asymmetric::{
-    MlKemDecapsulationKey, MlKemEncapsulationKey, X25519Secret, ML_KEM_CIPHERTEXT_LEN,
-    ML_KEM_PUBLIC_KEY_LEN, X25519_LEN,
+    AsymmetricError, MlKemDecapsulationKey, MlKemEncapsulationKey, X25519Secret,
+    ML_KEM_CIPHERTEXT_LEN, ML_KEM_PUBLIC_KEY_LEN, X25519_LEN,
 };
+use crate::data::DataSession;
+use crate::session::{IndexReservation, Role};
 use crate::symmetric::{blake2s_hash, chachapoly_open, chachapoly_seal, noise_hkdf, noise_nonce};
 use crate::SecretBytes;
 
@@ -31,7 +31,45 @@ const RESPONSE_PAYLOAD_OFFSET: usize = X25519_LEN + ML_KEM_CIPHERTEXT_LEN + TAG_
 
 /// A local rejection. Receiving a rejected handshake produces no reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HandshakeError;
+pub struct HandshakeError(Reason);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reason {
+    Length,
+    Index,
+    Payload,
+    DiffieHellman,
+    Kem,
+    Authentication,
+    CipherState,
+    AlreadyCompleted,
+}
+
+impl HandshakeError {
+    /// A fixed label for local rejection counters.
+    pub fn counter_label(&self) -> &'static str {
+        match self.0 {
+            Reason::Length => "length",
+            Reason::Index => "index",
+            Reason::Payload => "payload",
+            Reason::DiffieHellman => "diffie_hellman",
+            Reason::Kem => "kem",
+            Reason::Authentication => "authentication",
+            Reason::CipherState => "cipher_state",
+            Reason::AlreadyCompleted => "already_completed",
+        }
+    }
+}
+
+impl From<AsymmetricError> for HandshakeError {
+    fn from(error: AsymmetricError) -> Self {
+        Self(match error {
+            AsymmetricError::AllZeroDh => Reason::DiffieHellman,
+            AsymmetricError::InvalidLength => Reason::Length,
+            AsymmetricError::NonCanonicalKemKey | AsymmetricError::KemFailure => Reason::Kem,
+        })
+    }
+}
 
 impl fmt::Display for HandshakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -72,36 +110,44 @@ pub struct SessionKeys {
 
 /// An initiator awaiting message 2.
 pub struct Initiator<'key> {
-    noise: SymmetricState,
+    pending: Option<PendingResponse>,
     static_secret: &'key X25519Secret,
     responder_static: [u8; X25519_LEN],
+    sender_index: u32,
+}
+
+struct PendingResponse {
+    noise: SymmetricState,
     ephemeral: X25519Secret,
     kem: MlKemDecapsulationKey,
-    sender_index: u32,
+    reservation: Arc<u32>,
 }
 
 impl<'key> Initiator<'key> {
     /// Produce message 1 and the state needed to authenticate its response.
     ///
-    /// Use a fresh ephemeral key and independent CSPRNG inputs for `kem_d`
-    /// and `kem_z` for each attempt. `responder_static` is the selected peer
-    /// key from the caller's verified network graph.
+    /// The entropy callback must fill each requested buffer with fresh CSPRNG
+    /// bytes. Keep the reservation until the handshake or resulting session
+    /// ends. `responder_static` comes from the verified network graph.
     pub fn start(
         network_id: &[u8; 16],
         static_secret: &'key X25519Secret,
         responder_static: &[u8; X25519_LEN],
-        ephemeral: X25519Secret,
-        kem_d: SecretBytes,
-        kem_z: SecretBytes,
+        reservation: &IndexReservation,
+        entropy: &mut dyn FnMut(&mut [u8]),
         payload: Initiation<'_>,
     ) -> Result<(Vec<u8>, Self), HandshakeError> {
+        if payload.sender_index != reservation.index().get() {
+            return Err(HandshakeError(Reason::Index));
+        }
         let plaintext = payload.encode()?;
+        let ephemeral = X25519Secret::generate(entropy);
         let mut noise = SymmetricState::new(network_id, responder_static);
         let mut message = Vec::with_capacity(INITIATION_PAYLOAD_OFFSET + plaintext.len() + TAG_LEN);
 
         noise.write_ephemeral(&mut message, &ephemeral);
         noise.mix_dh(&ephemeral, responder_static)?; // es
-        let (kem, encapsulation_key) = MlKemDecapsulationKey::generate(&kem_d, &kem_z);
+        let (kem, encapsulation_key) = MlKemDecapsulationKey::generate(entropy);
         noise.encrypt_and_hash(&mut message, &encapsulation_key.to_bytes())?; // e1
         noise.encrypt_and_hash(&mut message, &static_secret.public_key())?; // s
         noise.mix_dh(static_secret, responder_static)?; // ss
@@ -110,60 +156,61 @@ impl<'key> Initiator<'key> {
         Ok((
             message,
             Self {
-                noise,
+                pending: Some(PendingResponse {
+                    noise,
+                    ephemeral,
+                    kem,
+                    reservation: reservation.hold(),
+                }),
                 static_secret,
                 responder_static: *responder_static,
-                ephemeral,
-                kem,
                 sender_index: payload.sender_index,
             },
         ))
     }
 
-    /// Consume the pending state and authenticate the reassembled message 2.
+    /// Authenticate the reassembled message 2. Only success consumes the
+    /// pending state, so a rejected response leaves the attempt live.
     ///
     /// Pass the received header indices. The receiver index must also match
     /// the sender index in the initiation.
     pub fn finish(
-        self,
+        &mut self,
         expected_sender_index: u32,
         expected_receiver_index: u32,
         message: &[u8],
     ) -> Result<CompletedInitiator, HandshakeError> {
+        let pending = self
+            .pending
+            .as_ref()
+            .ok_or(HandshakeError(Reason::AlreadyCompleted))?;
         check_message_length(message, RESPONSE_PAYLOAD_OFFSET + RESPONSE_HEADER_LEN)?;
         if expected_receiver_index != self.sender_index || expected_sender_index == 0 {
-            return Err(HandshakeError);
+            return Err(HandshakeError(Reason::Index));
         }
-        let Self {
-            mut noise,
-            static_secret,
-            responder_static,
-            ephemeral,
-            kem,
-            ..
-        } = self;
-        let peer_ephemeral = &message[..X25519_LEN];
 
+        let mut noise = pending.noise.fork();
+        let peer_ephemeral = &message[..X25519_LEN];
         noise.mix_hash(peer_ephemeral); // e
-        noise.mix_dh(&ephemeral, peer_ephemeral)?; // ee
-        drop(ephemeral);
+        noise.mix_dh(&pending.ephemeral, peer_ephemeral)?; // ee
         let ciphertext = noise.decrypt_and_hash(&message[X25519_LEN..RESPONSE_PAYLOAD_OFFSET])?;
-        let kem_shared = kem.decapsulate(&ciphertext).map_err(|_| HandshakeError)?;
-        drop(kem);
+        let kem_shared = pending.kem.decapsulate(&ciphertext)?;
         noise.mix_key(kem_shared); // ekem1
-        noise.mix_dh(static_secret, peer_ephemeral)?; // se
+        noise.mix_dh(self.static_secret, peer_ephemeral)?; // se
         let payload = noise.decrypt_and_hash(&message[RESPONSE_PAYLOAD_OFFSET..])?;
         let decoded = Response::decode(&payload)?;
         if decoded.sender_index != expected_sender_index
             || decoded.receiver_index != expected_receiver_index
         {
-            return Err(HandshakeError);
+            return Err(HandshakeError(Reason::Index));
         }
 
-        let split = noise.split();
+        let reservation = Arc::clone(&pending.reservation);
+        self.pending = None;
         Ok(CompletedInitiator {
-            split,
-            responder_static,
+            split: noise.split(),
+            reservation,
+            responder_static: self.responder_static,
             sender_index: decoded.sender_index,
             receiver_index: decoded.receiver_index,
             graph_version: decoded.graph_version,
@@ -174,7 +221,7 @@ impl<'key> Initiator<'key> {
 
 /// An authenticated Noise initiation, awaiting the caller's authorization
 /// and generation of message 2.
-pub struct Responder {
+pub(crate) struct Responder {
     noise: SymmetricState,
     peer_static: [u8; X25519_LEN],
     peer_ephemeral: [u8; X25519_LEN],
@@ -187,7 +234,7 @@ pub struct Responder {
 
 /// A decrypted initiator static key awaiting the caller's admission decision.
 /// The peer has yet to prove possession of that key via the message 1 payload.
-pub struct PendingAdmission<'key, 'message> {
+pub(crate) struct PendingAdmission<'key, 'message> {
     noise: SymmetricState,
     static_secret: &'key X25519Secret,
     peer_static: [u8; X25519_LEN],
@@ -204,7 +251,7 @@ impl Responder {
     /// The caller passes the local static key selected by the outer packet
     /// checks. This step validates the encapsulation key and decrypts the
     /// claimed peer static key for admission before a second DH operation.
-    pub fn receive<'key, 'message>(
+    pub(crate) fn receive<'key, 'message>(
         network_id: &[u8; 16],
         static_secret: &'key X25519Secret,
         expected_sender_index: u32,
@@ -212,15 +259,14 @@ impl Responder {
     ) -> Result<PendingAdmission<'key, 'message>, HandshakeError> {
         check_message_length(message, INITIATION_PAYLOAD_OFFSET + INITIATION_HEADER_LEN)?;
         if expected_sender_index == 0 {
-            return Err(HandshakeError);
+            return Err(HandshakeError(Reason::Index));
         }
         let mut noise = SymmetricState::new(network_id, &static_secret.public_key());
         let peer_ephemeral = read::<X25519_LEN>(message, 0)?;
         noise.mix_hash(&peer_ephemeral); // e
         noise.mix_dh(static_secret, &peer_ephemeral)?; // es
         let key_bytes = noise.decrypt_and_hash(&message[X25519_LEN..INITIATION_STATIC_OFFSET])?;
-        let encapsulation_key =
-            MlKemEncapsulationKey::from_bytes(&key_bytes).map_err(|_| HandshakeError)?; // e1
+        let encapsulation_key = MlKemEncapsulationKey::from_bytes(&key_bytes)?; // e1
         let static_bytes = noise
             .decrypt_and_hash(&message[INITIATION_STATIC_OFFSET..INITIATION_PAYLOAD_OFFSET])?;
         let peer_static = read::<X25519_LEN>(&static_bytes, 0)?; // s
@@ -237,12 +283,13 @@ impl Responder {
     }
 
     /// The initiator's authenticated Noise static key.
-    pub fn peer_static(&self) -> &[u8; X25519_LEN] {
+    #[cfg(test)]
+    fn peer_static(&self) -> &[u8; X25519_LEN] {
         &self.peer_static
     }
 
     /// The verified Noise payload for use in the caller's authorization checks.
-    pub fn initiation(&self) -> Initiation<'_> {
+    pub(crate) fn initiation(&self) -> Initiation<'_> {
         Initiation {
             sender_index: self.sender_index,
             timestamp: self.timestamp,
@@ -255,19 +302,20 @@ impl Responder {
     /// certificate, updates replay state, and passes the stage D rate limit
     /// (§3.6 step 7.5–7.7, §3.7).
     ///
-    /// Generate a fresh ephemeral key and fresh encapsulation CSPRNG input
-    /// after passing stage D. Use the local certificate corresponding to the
-    /// static key selected for this handshake.
-    pub fn respond(
+    /// Use the local certificate corresponding to the selected static key.
+    pub(crate) fn respond(
         self,
-        ephemeral: X25519Secret,
-        kem_randomness: SecretBytes,
+        reservation: &IndexReservation,
+        entropy: &mut dyn FnMut(&mut [u8]),
         payload: Response<'_>,
     ) -> Result<(Vec<u8>, CompletedResponder), HandshakeError> {
-        if payload.receiver_index != self.sender_index {
-            return Err(HandshakeError);
+        if payload.receiver_index != self.sender_index
+            || payload.sender_index != reservation.index().get()
+        {
+            return Err(HandshakeError(Reason::Index));
         }
         let plaintext = payload.encode()?;
+        let ephemeral = X25519Secret::generate(entropy);
         let mut message = Vec::with_capacity(RESPONSE_PAYLOAD_OFFSET + plaintext.len() + TAG_LEN);
         let Self {
             mut noise,
@@ -279,9 +327,7 @@ impl Responder {
 
         noise.write_ephemeral(&mut message, &ephemeral);
         noise.mix_dh(&ephemeral, &peer_ephemeral)?; // ee
-        let (ciphertext, kem_shared) = encapsulation_key
-            .encapsulate(&kem_randomness)
-            .map_err(|_| HandshakeError)?;
+        let (ciphertext, kem_shared) = encapsulation_key.encapsulate(entropy)?;
         noise.encrypt_and_hash(&mut message, &ciphertext)?;
         noise.mix_key(kem_shared); // ekem1
         noise.mix_dh(&ephemeral, &peer_static)?; // se
@@ -289,27 +335,27 @@ impl Responder {
         noise.encrypt_and_hash(&mut message, &plaintext)?;
 
         let split = noise.split();
-        Ok((message, CompletedResponder { split }))
+        Ok((
+            message,
+            CompletedResponder {
+                split,
+                reservation: reservation.hold(),
+                local_index: payload.sender_index,
+                remote_index: payload.receiver_index,
+            },
+        ))
     }
 }
 
 impl PendingAdmission<'_, '_> {
     /// The claimed initiator static key for member lookup, revocation and
     /// transport identity binding (§3.6 step 7.2).
-    pub fn peer_static(&self) -> &[u8; X25519_LEN] {
+    pub(crate) fn peer_static(&self) -> &[u8; X25519_LEN] {
         &self.peer_static
     }
 
-    /// Apply the caller's peer admission check and stage C rate limit before
-    /// computing `ss` and authenticating the remaining initiation payload
-    /// (§3.6 step 7.2–7.4). Return false to reject the message locally.
-    pub fn admit(
-        self,
-        check: impl FnOnce(&[u8; X25519_LEN]) -> bool,
-    ) -> Result<Responder, HandshakeError> {
-        if !check(self.peer_static()) {
-            return Err(HandshakeError);
-        }
+    /// Authenticate the payload after stage C (§3.6 step 7.3–7.4).
+    pub(crate) fn open_payload(self) -> Result<Responder, HandshakeError> {
         let Self {
             mut noise,
             static_secret,
@@ -323,7 +369,7 @@ impl PendingAdmission<'_, '_> {
         let payload = noise.decrypt_and_hash(sealed_payload)?;
         let decoded = Initiation::decode(&payload)?;
         if decoded.sender_index != expected_sender_index {
-            return Err(HandshakeError);
+            return Err(HandshakeError(Reason::Index));
         }
         Ok(Responder {
             noise,
@@ -341,6 +387,7 @@ impl PendingAdmission<'_, '_> {
 /// The initiator's completed Noise exchange, pending caller authorization.
 pub struct CompletedInitiator {
     split: Split,
+    reservation: Arc<u32>,
     responder_static: [u8; X25519_LEN],
     sender_index: u32,
     receiver_index: u32,
@@ -364,21 +411,46 @@ impl CompletedInitiator {
         }
     }
 
-    /// Release the directional keys after the caller authorizes the peer.
-    pub fn into_keys(self) -> SessionKeys {
+    /// Create the transport codec after the caller authorizes the peer.
+    pub fn into_data_session(self) -> DataSession {
+        DataSession::from_handshake(
+            self.receiver_index,
+            self.sender_index,
+            Role::Initiator,
+            self.split.keys,
+            self.reservation,
+        )
+    }
+
+    #[cfg(test)]
+    fn into_keys(self) -> SessionKeys {
         self.split.keys
     }
 }
 
 /// The responder's completed Noise exchange. Data transmission is gated on
 /// receipt of the initiator's first valid transport packet (§3.10).
-pub struct CompletedResponder {
+pub(crate) struct CompletedResponder {
     split: Split,
+    reservation: Arc<u32>,
+    local_index: u32,
+    remote_index: u32,
 }
 
 impl CompletedResponder {
-    /// Release the directional keys for the caller's pending session.
-    pub fn into_keys(self) -> SessionKeys {
+    /// Create the transport codec for the pending responder session.
+    pub(crate) fn into_data_session(self) -> DataSession {
+        DataSession::from_handshake(
+            self.local_index,
+            self.remote_index,
+            Role::Responder,
+            self.split.keys,
+            self.reservation,
+        )
+    }
+
+    #[cfg(test)]
+    fn into_keys(self) -> SessionKeys {
         self.split.keys
     }
 }
@@ -415,11 +487,11 @@ impl SymmetricState {
     fn new(network_id: &[u8; 16], responder_static: &[u8; X25519_LEN]) -> Self {
         let chaining_key = blake2s_hash(&[PROTOCOL_NAME]);
         let mut noise = Self {
-            hash: SecretBytes::new(*chaining_key),
+            hash: SecretBytes::from_ref(chaining_key.as_array()),
             #[cfg(test)]
             chaining_keys: {
                 let mut checkpoints = Vec::with_capacity(6);
-                checkpoints.push(SecretBytes::new(*chaining_key));
+                checkpoints.push(SecretBytes::from_ref(chaining_key.as_array()));
                 checkpoints
             },
             #[cfg(test)]
@@ -432,22 +504,43 @@ impl SymmetricState {
         noise
     }
 
+    fn fork(&self) -> Self {
+        fn copy(secret: &SecretBytes) -> SecretBytes {
+            SecretBytes::from_ref(secret.as_array())
+        }
+
+        Self {
+            hash: copy(&self.hash),
+            chaining_key: copy(&self.chaining_key),
+            cipher: self.cipher.as_ref().map(|cipher| CipherState {
+                key: copy(&cipher.key),
+                counter: cipher.counter,
+            }),
+            #[cfg(test)]
+            chaining_keys: self.chaining_keys.iter().map(copy).collect(),
+            #[cfg(test)]
+            dh_outputs: self.dh_outputs.iter().map(copy).collect(),
+        }
+    }
+
     fn mix_hash(&mut self, data: &[u8]) {
         self.hash = blake2s_hash(&[self.hash.as_ref(), data]);
     }
 
     fn mix_key(&mut self, material: SecretBytes) {
-        let (chaining_key, key) = noise_hkdf(&self.chaining_key, material.as_ref());
+        let (chaining_key, key) = noise_hkdf(self.chaining_key.as_array(), material.as_ref());
         #[cfg(test)]
-        self.chaining_keys.push(SecretBytes::new(*chaining_key));
+        self.chaining_keys
+            .push(SecretBytes::from_ref(chaining_key.as_array()));
         self.chaining_key = chaining_key;
         self.cipher = Some(CipherState { key, counter: 0 });
     }
 
     fn mix_dh(&mut self, local: &X25519Secret, peer: &[u8]) -> Result<(), HandshakeError> {
-        let shared = local.diffie_hellman(peer).map_err(|_| HandshakeError)?;
+        let shared = local.diffie_hellman(peer)?;
         #[cfg(test)]
-        self.dh_outputs.push(SecretBytes::new(*shared));
+        self.dh_outputs
+            .push(SecretBytes::from_ref(shared.as_array()));
         self.mix_key(shared);
         Ok(())
     }
@@ -463,11 +556,19 @@ impl SymmetricState {
         message: &mut Vec<u8>,
         plaintext: &[u8],
     ) -> Result<(), HandshakeError> {
-        let cipher = self.cipher.as_mut().ok_or(HandshakeError)?;
+        let cipher = self
+            .cipher
+            .as_mut()
+            .ok_or(HandshakeError(Reason::CipherState))?;
         let nonce = noise_nonce(cipher.counter);
         let mut ciphertext = Zeroizing::new(plaintext.to_vec());
-        let tag = chachapoly_seal(&cipher.key, &nonce, self.hash.as_ref(), &mut ciphertext)
-            .map_err(|_| HandshakeError)?;
+        let tag = chachapoly_seal(
+            cipher.key.as_array(),
+            &nonce,
+            self.hash.as_ref(),
+            &mut ciphertext,
+        )
+        .map_err(|_| HandshakeError(Reason::Authentication))?;
         let offset = message.len();
         message.extend_from_slice(&ciphertext);
         message.extend_from_slice(&tag);
@@ -477,19 +578,31 @@ impl SymmetricState {
     }
 
     fn decrypt_and_hash(&mut self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HandshakeError> {
-        let (ciphertext, tag) = sealed.split_last_chunk::<TAG_LEN>().ok_or(HandshakeError)?;
-        let cipher = self.cipher.as_mut().ok_or(HandshakeError)?;
+        let (ciphertext, tag) = sealed
+            .split_last_chunk::<TAG_LEN>()
+            .ok_or(HandshakeError(Reason::Length))?;
+        let cipher = self
+            .cipher
+            .as_mut()
+            .ok_or(HandshakeError(Reason::CipherState))?;
         let nonce = noise_nonce(cipher.counter);
         let mut plaintext = Zeroizing::new(ciphertext.to_vec());
-        chachapoly_open(&cipher.key, &nonce, self.hash.as_ref(), &mut plaintext, tag)
-            .map_err(|_| HandshakeError)?;
+        chachapoly_open(
+            cipher.key.as_array(),
+            &nonce,
+            self.hash.as_ref(),
+            &mut plaintext,
+            tag,
+        )
+        .map_err(|_| HandshakeError(Reason::Authentication))?;
         cipher.counter += 1;
         self.mix_hash(sealed);
         Ok(plaintext)
     }
 
     fn split(self) -> Split {
-        let (initiator_to_responder, responder_to_initiator) = noise_hkdf(&self.chaining_key, &[]);
+        let (initiator_to_responder, responder_to_initiator) =
+            noise_hkdf(self.chaining_key.as_array(), &[]);
         Split {
             keys: SessionKeys {
                 initiator_to_responder,
@@ -499,7 +612,7 @@ impl SymmetricState {
             trace: HandshakeTrace {
                 chaining_keys: self.chaining_keys,
                 dh_outputs: self.dh_outputs,
-                handshake_hash: SecretBytes::new(*self.hash),
+                handshake_hash: SecretBytes::from_ref(self.hash.as_array()),
             },
         }
     }
@@ -519,7 +632,7 @@ fn check_message_length(message: &[u8], prefix_len: usize) -> Result<(), Handsha
     if (overhead + CERT_MIN..=overhead + CERT_MAX).contains(&message.len()) {
         Ok(())
     } else {
-        Err(HandshakeError)
+        Err(HandshakeError(Reason::Length))
     }
 }
 
@@ -527,19 +640,21 @@ fn read<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], Handshak
     bytes
         .get(offset..offset + N)
         .and_then(|field| field.try_into().ok())
-        .ok_or(HandshakeError)
+        .ok_or(HandshakeError(Reason::Length))
 }
 
 fn check_payload_fields(plaintext: &[u8], header_len: usize) -> Result<&[u8], HandshakeError> {
     if u16::from_le_bytes(read(plaintext, 0)?) != SUITE_ID
         || u16::from_le_bytes(read(plaintext, header_len - 4)?) != 0
     {
-        return Err(HandshakeError);
+        return Err(HandshakeError(Reason::Payload));
     }
     let length = usize::from(u16::from_le_bytes(read(plaintext, header_len - 2)?));
-    let certificate = plaintext.get(header_len..).ok_or(HandshakeError)?;
+    let certificate = plaintext
+        .get(header_len..)
+        .ok_or(HandshakeError(Reason::Length))?;
     if !(CERT_MIN..=CERT_MAX).contains(&length) || length != certificate.len() {
-        return Err(HandshakeError);
+        return Err(HandshakeError(Reason::Payload));
     }
     Ok(certificate)
 }
@@ -550,7 +665,7 @@ fn start_payload(
     header_len: usize,
 ) -> Result<Zeroizing<Vec<u8>>, HandshakeError> {
     if sender_index == 0 || !(CERT_MIN..=CERT_MAX).contains(&certificate.len()) {
-        return Err(HandshakeError);
+        return Err(HandshakeError(Reason::Payload));
     }
 
     let mut plaintext = Zeroizing::new(Vec::with_capacity(header_len + certificate.len()));
@@ -569,7 +684,7 @@ fn append_payload_tail(plaintext: &mut Vec<u8>, graph_version: u64, certificate:
 impl<'a> Initiation<'a> {
     fn encode(&self) -> Result<Zeroizing<Vec<u8>>, HandshakeError> {
         if self.timestamp.nanoseconds >= 1_000_000_000 {
-            return Err(HandshakeError);
+            return Err(HandshakeError(Reason::Payload));
         }
         let mut plaintext =
             start_payload(self.sender_index, self.certificate, INITIATION_HEADER_LEN)?;
@@ -584,7 +699,7 @@ impl<'a> Initiation<'a> {
         let sender_index = u32::from_le_bytes(read(plaintext, 2)?);
         let nanoseconds = u32::from_be_bytes(read(plaintext, 14)?);
         if sender_index == 0 || nanoseconds >= 1_000_000_000 {
-            return Err(HandshakeError);
+            return Err(HandshakeError(Reason::Payload));
         }
         Ok(Self {
             sender_index,
@@ -603,7 +718,7 @@ impl<'a> Response<'a> {
         let mut plaintext =
             start_payload(self.sender_index, self.certificate, RESPONSE_HEADER_LEN)?;
         if self.receiver_index == 0 {
-            return Err(HandshakeError);
+            return Err(HandshakeError(Reason::Payload));
         }
         plaintext.extend_from_slice(&self.receiver_index.to_le_bytes());
         append_payload_tail(&mut plaintext, self.graph_version, self.certificate);
@@ -615,7 +730,7 @@ impl<'a> Response<'a> {
         let sender_index = u32::from_le_bytes(read(plaintext, 2)?);
         let receiver_index = u32::from_le_bytes(read(plaintext, 6)?);
         if sender_index == 0 || receiver_index == 0 {
-            return Err(HandshakeError);
+            return Err(HandshakeError(Reason::Payload));
         }
         Ok(Self {
             sender_index,

@@ -1,11 +1,21 @@
+#[path = "../../mesh-native-core/tests/support/index_entropy.rs"]
+mod index_entropy;
+use index_entropy::fixed_index;
+
 use mesh_native_core::admission::limits::{ConnectedTransport, InboundConnections};
 use mesh_native_core::admission::replay::{ReplayPeer, ResponderReplay};
 use mesh_native_core::admission::{
     AdmissionConfig, AdmissionTime, ConnectionAction, ConnectionState, CookieSecrets, Disposition,
     HandshakeMac, Known, Source, StageState,
 };
-use mesh_native_core::fragment::{Fragment, Platform, ReassemblyPool, Receive};
-use mesh_native_core::SecretBytes;
+use mesh_native_core::asymmetric::X25519Secret;
+use mesh_native_core::data::{DataPayload, Padding};
+use mesh_native_core::fragment::{Fragment, ReassemblyPool, Receive};
+use mesh_native_core::handshake::{Initiation, Initiator, Response as NoiseResponse, Timestamp};
+use mesh_native_core::session::{
+    Carrier, IndexReservation, IndexTable, PeerSessions, ReceiveDrop, Session,
+};
+use mesh_native_core::{MonoMs, SecretBytes, WallTime};
 use mesh_native_driver::executor::{Dispatch, WorkerPool};
 use mesh_native_driver::{
     respond_with, Driver, ResponderHandshake, ResponderState, Response, Work,
@@ -14,17 +24,22 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-const WALL: Duration = Duration::from_secs(100);
+const WALL: WallTime = WallTime(Duration::from_secs(100));
+const NETWORK: [u8; 16] = [1; 16];
+
+fn static_key(byte: u8) -> X25519Secret {
+    X25519Secret::from_bytes(&SecretBytes::from_ref(&[byte; 32]))
+}
 
 fn key() -> HandshakeMac {
-    HandshakeMac::new(&[1; 16], &[2; 32])
+    HandshakeMac::new(&NETWORK, &static_key(2).public_key())
 }
 
 fn driver<M>() -> Driver<M> {
     Driver::new(
         AdmissionConfig::IOS,
         vec![key()],
-        CookieSecrets::new(0, SecretBytes::new([3; 32])),
+        CookieSecrets::new(MonoMs(0), &mut |out| out.fill(3)),
     )
 }
 
@@ -32,13 +47,15 @@ fn udp(host: u8) -> Source {
     Source::Udp(([192, 0, 2, host], 1234).into())
 }
 
-fn packet(index: u32, tail: bool) -> Vec<u8> {
+fn packet(index: u32, tail: bool, body: &[u8]) -> Vec<u8> {
     let (offset, size) = if tail { (960_u16, 570) } else { (0_u16, 960) };
     let mut wire = vec![0; size + 48];
     wire[..4].copy_from_slice(&[1, u8::from(tail), 2, 0]);
     wire[4..8].copy_from_slice(&index.to_le_bytes());
     wire[12..14].copy_from_slice(&1530_u16.to_le_bytes());
     wire[14..16].copy_from_slice(&offset.to_le_bytes());
+    let start = usize::from(offset);
+    wire[16..16 + size].copy_from_slice(&body[start..start + size]);
     let tag = key().mac1(&wire[..size + 16]);
     wire[size + 16..size + 32].copy_from_slice(&tag);
     wire
@@ -51,17 +68,23 @@ fn enqueue<M>(
     message: M,
     connection: Option<&mut ConnectionState>,
 ) {
-    let mut pool = ReassemblyPool::new(Platform::Ios);
-    let ingress = source.ingress_key(0, connection.as_deref()).unwrap();
-    let wire = packet(index, false);
+    enqueue_body(driver, source, index, &[0; 1530], connection, |_| message);
+}
+
+fn enqueue_body<M>(
+    driver: &mut Driver<M>,
+    source: Source,
+    index: u32,
+    body: &[u8],
+    connection: Option<&mut ConnectionState>,
+    build: impl FnOnce(&[u8]) -> M,
+) {
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
+    let ingress = source
+        .ingress_key(MonoMs(0), connection.as_deref())
+        .unwrap();
+    let wire = packet(index, false, body);
     let first = Fragment::parse(&wire, source.carrier(1200)).unwrap();
-    let Disposition::Proceed(context) =
-        driver
-            .admission_mut()
-            .inspect_first(0, &ingress, &|_| Known::Unknown, &first, || [7; 16])
-    else {
-        panic!("first fragment rejected");
-    };
     let first = first
         .authenticate(|f| key().verifies_mac1(f.mac1_input(), f.mac1()))
         .unwrap();
@@ -69,22 +92,34 @@ fn enqueue<M>(
         pool.receive(
             ingress.clone(),
             first,
-            0,
-            |_, _, _| Some(context),
+            MonoMs(0),
+            |_, source, first| match driver.admission_mut().inspect_first(
+                MonoMs(0),
+                source,
+                &|_| Known::Unknown,
+                first,
+                &mut |out| out.fill(7),
+            ) {
+                Disposition::Proceed(slot) => Some(slot),
+                _ => panic!("first fragment rejected"),
+            },
             |_, _| false
         ),
         Receive::Pending
     ));
-    let wire = packet(index, true);
+    let wire = packet(index, true, body);
     let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
-    let Receive::Complete(completed) = driver
-        .admission_mut()
-        .receive_tail(&mut pool, 0, &ingress, tail)
+    let Receive::Complete(completed) =
+        driver
+            .admission_mut()
+            .receive_tail(&mut pool, MonoMs(0), &ingress, tail)
     else {
         panic!("tail rejected");
     };
     assert_eq!(
-        driver.try_enqueue(0, completed.context, message, connection),
+        driver.try_enqueue_with(MonoMs(0), completed.context, connection, || build(
+            completed.data
+        )),
         ConnectionAction::Allow,
     );
 }
@@ -112,8 +147,11 @@ fn a_driver_has_one_pool_and_can_reopen_after_shutdown() {
     let duplicate = WorkerPool::new(&mut owner, NonZeroUsize::MIN, factory);
     assert!(matches!(duplicate, Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists));
     enqueue(&mut other, udp(1), 1, 1, None);
-    assert_eq!(pool.try_dispatch(&mut other, 0), Dispatch::WrongDriver);
-    assert_eq!(*other.dequeue(0).unwrap().message(), 1);
+    assert_eq!(
+        pool.try_dispatch(&mut other, MonoMs(0)),
+        Dispatch::WrongDriver
+    );
+    assert_eq!(*other.dequeue(MonoMs(0)).unwrap().message(), 1);
     drop(pool);
     assert!(WorkerPool::new(&mut owner, NonZeroUsize::MIN, factory).is_ok());
 }
@@ -138,29 +176,32 @@ fn busy_worker_leaves_the_full_fair_queue_and_its_cookie_policy_in_place() {
     .unwrap();
     let release = release_tx;
     enqueue(&mut driver, udp(1), 1, 0, None);
-    assert_eq!(pool.try_dispatch(&mut driver, 0), Dispatch::Started);
+    assert_eq!(pool.try_dispatch(&mut driver, MonoMs(0)), Dispatch::Started);
     started_rx.recv().unwrap();
     for (id, host) in [(1, 2), (2, 2), (3, 3), (4, 4)] {
         enqueue(&mut driver, udp(host), id + 1, id, None);
     }
-    assert_eq!(pool.try_dispatch(&mut driver, 0), Dispatch::Busy);
+    assert_eq!(pool.try_dispatch(&mut driver, MonoMs(0)), Dispatch::Busy);
     assert!(pool.try_next().is_none());
-    let wire = packet(8, false);
+    let wire = packet(8, false, &[0; 1530]);
     let source = udp(8);
-    let ingress = source.ingress_key(0, None).unwrap();
+    let ingress = source.ingress_key(MonoMs(0), None).unwrap();
     let first = Fragment::parse(&wire, source.carrier(1200)).unwrap();
-    let result =
-        driver
-            .admission_mut()
-            .inspect_first(0, &ingress, &|_| Known::Unknown, &first, || [7; 16]);
+    let result = driver.admission_mut().inspect_first(
+        MonoMs(0),
+        &ingress,
+        &|_| Known::Unknown,
+        &first,
+        &mut |out| out.fill(7),
+    );
     assert!(matches!(result, Disposition::Cookie(_)));
     release.send(()).unwrap();
     assert_eq!(pool.wait_next().unwrap().result, Ok(0));
     for expected in [1, 3, 4, 2] {
-        assert_eq!(pool.try_dispatch(&mut driver, 0), Dispatch::Started);
+        assert_eq!(pool.try_dispatch(&mut driver, MonoMs(0)), Dispatch::Started);
         assert_eq!(pool.wait_next().unwrap().result, Ok(expected));
     }
-    assert_eq!(pool.try_dispatch(&mut driver, 0), Dispatch::Empty);
+    assert_eq!(pool.try_dispatch(&mut driver, MonoMs(0)), Dispatch::Empty);
 }
 
 #[cfg(panic = "unwind")]
@@ -175,16 +216,16 @@ fn a_panicking_worker_retires_and_leaves_other_work_in_the_driver() {
         |_: Work<u32>| -> u32 { panic!("worker callback failed") }
     })
     .unwrap();
-    assert_eq!(pool.try_dispatch(&mut driver, 0), Dispatch::Started);
+    assert_eq!(pool.try_dispatch(&mut driver, MonoMs(0)), Dispatch::Started);
     let completion = pool.wait_next().unwrap();
     assert_eq!(completion.source, udp(1));
     assert_eq!(completion.result, Err(WorkerFailure::Panicked));
-    assert_eq!(pool.try_dispatch(&mut driver, 0), Dispatch::Stopped);
-    assert_eq!(*driver.dequeue(0).unwrap().message(), 2);
+    assert_eq!(pool.try_dispatch(&mut driver, MonoMs(0)), Dispatch::Stopped);
+    assert_eq!(*driver.dequeue(MonoMs(0)).unwrap().message(), 2);
 }
 
 struct Network {
-    driver: Driver<usize>,
+    driver: Driver<RoutedMessage>,
     replay: ResponderReplay,
     connections: [ConnectionState; 2],
 }
@@ -208,7 +249,7 @@ impl ResponderState for RoutedState<'_> {
         } = &mut *network;
         Some(decision(StageState {
             at: AdmissionTime {
-                monotonic_ms: 0,
+                monotonic_ms: MonoMs(0),
                 wall: WALL,
             },
             admission: driver.admission_mut(),
@@ -218,40 +259,70 @@ impl ResponderState for RoutedState<'_> {
     }
 }
 
-struct Handshake<'a>(&'a Mutex<Network>);
+struct RoutedMessage {
+    route: usize,
+    noise: Vec<u8>,
+}
 
-impl ResponderHandshake<usize> for Handshake<'_> {
-    type Partial = usize;
-    type Payload = usize;
-    type Authorized = usize;
-    type Reply = usize;
+struct Handshake {
+    network: Arc<Mutex<Network>>,
+    secret: X25519Secret,
+    local_indices: IndexTable,
+}
 
-    fn open_static(&mut self, _: usize, _: u32, route: usize) -> Option<([u8; 32], usize)> {
-        assert!(self.0.try_lock().is_ok());
-        Some(([(route + 1) as u8; 32], route))
+impl ResponderHandshake<RoutedMessage> for Handshake {
+    type Authorized = (IndexReservation, u32);
+
+    fn message<'a>(&self, message: &'a RoutedMessage) -> &'a [u8] {
+        &message.noise
     }
 
-    fn identify(&mut self, static_public: [u8; 32]) -> Option<ReplayPeer> {
-        assert!(self.0.try_lock().is_ok());
+    fn local_key(&self, index: usize) -> Option<(&[u8; 16], &X25519Secret)> {
+        assert!(self.network.try_lock().is_ok());
+        (index == 0).then_some((&NETWORK, &self.secret))
+    }
+
+    fn identify(&self, static_public: [u8; 32]) -> Option<ReplayPeer> {
+        assert!(self.network.try_lock().is_ok());
+        let member = (1..=2).find(|member| static_key(member + 2).public_key() == static_public)?;
         Some(ReplayPeer {
-            node_id: NonZeroU32::new(u32::from(static_public[0]))?,
+            node_id: NonZeroU32::new(u32::from(member))?,
             static_public,
         })
     }
 
-    fn open_payload(&mut self, route: usize) -> Option<(Duration, usize)> {
-        assert!(self.0.try_lock().is_ok());
-        Some((WALL, route))
+    fn authorize(&mut self, peer: ReplayPeer, payload: Initiation<'_>) -> Option<Self::Authorized> {
+        assert!(self.network.try_lock().is_ok());
+        let member = peer.node_id.get();
+        if payload.sender_index != member || payload.certificate != [member as u8; 204] {
+            return None;
+        }
+        Some((
+            self.local_indices
+                .reserve(member, &mut fixed_index(member + 10))?,
+            member,
+        ))
     }
 
-    fn authorize(&mut self, _: ReplayPeer, route: usize) -> Option<usize> {
-        assert!(self.0.try_lock().is_ok());
-        Some(route)
+    fn response<'a>(
+        &mut self,
+        authorized: &'a Self::Authorized,
+    ) -> Option<(&'a IndexReservation, NoiseResponse<'a>)> {
+        let (index, remote) = authorized;
+        Some((
+            index,
+            NoiseResponse {
+                sender_index: index.index().get(),
+                receiver_index: *remote,
+                graph_version: 1,
+                certificate: &[2; 204],
+            },
+        ))
     }
 
-    fn finish(&mut self, route: usize) -> Option<usize> {
-        assert!(self.0.try_lock().is_ok());
-        Some(route)
+    fn entropy(&mut self, output: &mut [u8]) {
+        assert!(self.network.try_lock().is_ok());
+        output.fill(9);
     }
 }
 
@@ -262,15 +333,42 @@ fn threaded_responder_keeps_same_source_connections_distinct_and_loans_state_bet
     let source = Source::Quic(address);
     let mut inbound =
         InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Quic).unwrap();
+    let mut indices = IndexTable::default();
+    let secrets = [static_key(3), static_key(4)];
+    let mut initiators = Vec::new();
     let connections = [0, 1].map(|route| {
+        let member = route as u32 + 1;
+        let reservation = indices.reserve(10, &mut fixed_index(member)).unwrap();
+        let (noise, pending) = Initiator::start(
+            &NETWORK,
+            &secrets[route],
+            &static_key(2).public_key(),
+            &reservation,
+            &mut |out| out.fill(member as u8),
+            Initiation {
+                sender_index: member,
+                timestamp: Timestamp {
+                    seconds: 100,
+                    nanoseconds: 0,
+                },
+                graph_version: 1,
+                certificate: &[member as u8; 204],
+            },
+        )
+        .unwrap();
+        initiators.push(pending);
         let permit = inbound.try_acquire(address, &|_| Known::Unknown).unwrap();
         let mut connection = ConnectionState::open(permit);
-        enqueue(
+        enqueue_body(
             &mut driver,
             source,
-            route as u32 + 1,
-            route,
+            member,
+            &noise,
             Some(&mut connection),
+            |body| RoutedMessage {
+                route,
+                noise: body.to_vec(),
+            },
         );
         connection
     });
@@ -283,13 +381,18 @@ fn threaded_responder_keeps_same_source_connections_distinct_and_loans_state_bet
         let mut shared = network.lock().unwrap();
         WorkerPool::new(&mut shared.driver, NonZeroUsize::MIN, || {
             let network = Arc::clone(&network);
-            move |work: Work<usize>| {
-                let route = *work.message();
+            let mut handshake = Handshake {
+                network: Arc::clone(&network),
+                secret: static_key(2),
+                local_indices: IndexTable::default(),
+            };
+            move |work: Work<RoutedMessage>| {
+                let route = work.message().route;
                 let mut state = RoutedState {
                     network: &network,
                     connection: route,
                 };
-                let response = respond_with(&mut state, work, &mut Handshake(&network));
+                let response = respond_with(&mut state, work, &mut handshake);
                 (route, response)
             }
         })
@@ -297,24 +400,45 @@ fn threaded_responder_keeps_same_source_connections_distinct_and_loans_state_bet
     };
     for expected in 0..2 {
         assert_eq!(
-            pool.try_dispatch(&mut network.lock().unwrap().driver, 0),
+            pool.try_dispatch(&mut network.lock().unwrap().driver, MonoMs(0)),
             Dispatch::Started
         );
         let completion = pool.wait_next().unwrap();
         assert_eq!(completion.source, source);
-        let (
-            route,
-            Response::ConnectedReply {
-                reply,
-                confirmation,
-            },
-        ) = completion.result.unwrap()
+        let (route, Response::ConnectedReply { reply, authorized }) = completion.result.unwrap()
         else {
             panic!("expected a worker reply for the originating connection");
         };
-        assert_eq!((route, reply), (expected, expected));
+        assert_eq!((route, authorized.1 as usize), (expected, expected + 1));
+        let (reservation, remote) = authorized;
+        let completed = initiators[route]
+            .finish(reservation.index().get(), remote, &reply.message)
+            .unwrap();
+        let confirmation = completed
+            .into_data_session()
+            .send(DataPayload::Keepalive, Padding::None, 1200)
+            .unwrap();
+        let mut sessions = PeerSessions::default();
+        let session = Session::new(reservation, Carrier::Quic, MonoMs(0), reply.session).unwrap();
+        assert!(sessions.install_responder(MonoMs(0), session));
         let mut network = network.lock().unwrap();
-        assert!(!network.connections[1 - route].confirm(&confirmation, 0));
-        assert!(network.connections[route].confirm(&confirmation, 0));
+        assert!(matches!(
+            sessions.receive(
+                MonoMs(0),
+                &confirmation,
+                1200,
+                Some(&mut network.connections[1 - route])
+            ),
+            Err(ReceiveDrop::ConfirmationRejected)
+        ));
+        assert!(sessions
+            .receive(
+                MonoMs(0),
+                &confirmation,
+                1200,
+                Some(&mut network.connections[route])
+            )
+            .is_ok());
+        assert!(network.connections[route].is_authenticated());
     }
 }

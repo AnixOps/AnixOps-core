@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
-use mesh_native_core::fragment::{
-    Carrier, Fragment, MessageKind, Platform, ReassemblyPool, Receive,
-};
+use mesh_native_core::admission::AdmissionConfig;
+use mesh_native_core::fragment::{Carrier, Fragment, MessageKind, ReassemblyPool, Receive};
+use mesh_native_core::MonoMs;
 
 type SlotKey = (u8, u32);
 
@@ -206,7 +206,7 @@ fn check_receive(
         let observed = match pool.receive(
             source,
             authenticated,
-            now,
+            MonoMs(now),
             |_, _, _| admit,
             |_, _| authorize,
         ) {
@@ -230,10 +230,10 @@ fn check_reassembly(input: &[u8]) {
     };
     let (carrier, max_data) = carrier(mode);
     let (platform, capacity) = match (mode / 4) % 4 {
-        0 => (Platform::Ios, 8),
-        1 => (Platform::Android, 16),
-        2 => (Platform::OpenWrt, 32),
-        _ => (Platform::Desktop, 64),
+        0 => (AdmissionConfig::IOS, 8),
+        1 => (AdmissionConfig::ANDROID, 16),
+        2 => (AdmissionConfig::OPENWRT, 32),
+        _ => (AdmissionConfig::DESKTOP, 64),
     };
     let total = 1530 + usize::from(mode);
     let mut pool = ReassemblyPool::new(platform);
@@ -242,7 +242,7 @@ fn check_reassembly(input: &[u8]) {
     for (context, command) in commands.chunks_exact(6).take(128).enumerate() {
         now += u64::from(command[5]) * 16;
         if command[0] & 0x80 != 0 {
-            assert_eq!(pool.expire(now), model.expire(now));
+            assert_eq!(pool.expire(MonoMs(now)), model.expire(now));
         } else {
             let wire = wire_fragment(command, max_data, total);
             let parsed = Fragment::parse(&wire, carrier);

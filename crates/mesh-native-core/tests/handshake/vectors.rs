@@ -1,4 +1,9 @@
+#[path = "../support/index_entropy.rs"]
+mod index_entropy;
+use index_entropy::fixed_index;
+
 use super::*;
+use crate::session::IndexTable;
 
 const V4: &str = include_str!("../vectors/v4_handshake.hex");
 
@@ -20,12 +25,8 @@ fn field(name: &str) -> Vec<u8> {
     hex(value)
 }
 
-fn secret(input: &str) -> SecretBytes {
-    SecretBytes::new(hex(input).try_into().unwrap())
-}
-
 fn private_key(name: &str) -> X25519Secret {
-    X25519Secret::from_bytes(&SecretBytes::new(field(name).try_into().unwrap()))
+    X25519Secret::from_bytes(&SecretBytes::from_ref(&field(name).try_into().unwrap()))
 }
 
 struct Vector {
@@ -34,16 +35,35 @@ struct Vector {
     responder_static: X25519Secret,
     payload1: Vec<u8>,
     payload2: Vec<u8>,
+    initiator_index: IndexReservation,
+    responder_index: IndexReservation,
 }
 
 impl Vector {
     fn new() -> Self {
+        let payload1 = field("payload1");
+        let payload2 = field("payload2");
+        let mut indices = IndexTable::default();
+        let initiator_index = indices
+            .reserve(
+                1,
+                &mut fixed_index(u32::from_le_bytes(payload1[2..6].try_into().unwrap())),
+            )
+            .unwrap();
+        let responder_index = indices
+            .reserve(
+                2,
+                &mut fixed_index(u32::from_le_bytes(payload2[2..6].try_into().unwrap())),
+            )
+            .unwrap();
         Self {
             network_id: field("network_id").try_into().unwrap(),
             initiator_static: private_key("si_private"),
             responder_static: private_key("sr_private"),
-            payload1: field("payload1"),
-            payload2: field("payload2"),
+            payload1,
+            payload2,
+            initiator_index,
+            responder_index,
         }
     }
 
@@ -69,13 +89,22 @@ impl Vector {
     }
 
     fn start(&self) -> (Vec<u8>, Initiator<'_>) {
+        self.start_with(&self.initiator_index)
+    }
+
+    fn start_with(&self, reservation: &IndexReservation) -> (Vec<u8>, Initiator<'_>) {
+        let mut inputs = [
+            field("ei_private"),
+            hex(include_str!("../vectors/ml_kem_keygen_d.hex")),
+            hex(include_str!("../vectors/ml_kem_keygen_z.hex")),
+        ]
+        .into_iter();
         Initiator::start(
             &self.network_id,
             &self.initiator_static,
             &self.responder_static.public_key(),
-            private_key("ei_private"),
-            secret(include_str!("../vectors/ml_kem_keygen_d.hex")),
-            secret(include_str!("../vectors/ml_kem_keygen_z.hex")),
+            reservation,
+            &mut |out| out.copy_from_slice(&inputs.next().unwrap()),
             self.initiation(),
         )
         .unwrap()
@@ -94,14 +123,19 @@ impl Vector {
     }
 
     fn receive(&self, message: &[u8]) -> Result<Responder, HandshakeError> {
-        self.pending(message)?.admit(|_| true)
+        self.pending(message)?.open_payload()
     }
 
     fn reply(&self, responder: Responder) -> (Vec<u8>, CompletedResponder) {
+        let mut inputs = [
+            field("er_private"),
+            hex(include_str!("../vectors/ml_kem_encap_m.hex")),
+        ]
+        .into_iter();
         responder
             .respond(
-                private_key("er_private"),
-                secret(include_str!("../vectors/ml_kem_encap_m.hex")),
+                &self.responder_index,
+                &mut |out| out.copy_from_slice(&inputs.next().unwrap()),
                 self.response(),
             )
             .unwrap()
@@ -109,7 +143,7 @@ impl Vector {
 
     fn finish(
         &self,
-        initiator: Initiator<'_>,
+        initiator: &mut Initiator<'_>,
         message: &[u8],
     ) -> Result<CompletedInitiator, HandshakeError> {
         let response = self.response();
@@ -123,36 +157,26 @@ fn check_trace(trace: &HandshakeTrace) {
     assert_eq!(trace.chaining_keys.len(), ck_names.len());
     assert_eq!(trace.dh_outputs.len(), dh_names.len());
     for (ck, name) in trace.chaining_keys.iter().zip(ck_names) {
-        assert_eq!(ck.as_slice(), field(name), "{name}");
+        assert_eq!(ck.as_ref(), field(name), "{name}");
     }
     for (dh, name) in trace.dh_outputs.iter().zip(dh_names) {
-        assert_eq!(dh.as_slice(), field(name), "{name}");
+        assert_eq!(dh.as_ref(), field(name), "{name}");
     }
-    assert_eq!(trace.handshake_hash.as_slice(), field("handshake_hash"));
+    assert_eq!(trace.handshake_hash.as_ref(), field("handshake_hash"));
 }
 
 fn check_keys(keys: &SessionKeys) {
-    assert_eq!(
-        keys.initiator_to_responder.as_slice(),
-        field("split_i_to_r")
-    );
-    assert_eq!(
-        keys.responder_to_initiator.as_slice(),
-        field("split_r_to_i")
-    );
+    assert_eq!(keys.initiator_to_responder.as_ref(), field("split_i_to_r"));
+    assert_eq!(keys.responder_to_initiator.as_ref(), field("split_r_to_i"));
 }
 
 #[test]
 fn v4_matches_full_handshake_in_both_roles() {
     let vector = Vector::new();
     assert_eq!(prologue(&vector.network_id).as_slice(), field("prologue"));
-    let (message1, initiator) = vector.start();
+    let (message1, mut initiator) = vector.start();
     assert_eq!(message1, field("message1"));
-    let responder = vector
-        .pending(&message1)
-        .unwrap()
-        .admit(|peer| peer == &vector.initiator_static.public_key())
-        .unwrap();
+    let responder = vector.receive(&message1).unwrap();
     assert_eq!(
         responder.peer_static(),
         &vector.initiator_static.public_key()
@@ -182,7 +206,7 @@ fn v4_matches_full_handshake_in_both_roles() {
 
     let (message2, responder) = vector.reply(responder);
     assert_eq!(message2, field("message2"));
-    let initiator = vector.finish(initiator, &message2).unwrap();
+    let initiator = vector.finish(&mut initiator, &message2).unwrap();
     assert_eq!(
         initiator.peer_static(),
         &vector.responder_static.public_key()
@@ -217,24 +241,30 @@ fn maximum_size_exchange_preserves_both_certificates() {
     vector.payload1.resize(30 + 746, 0xa5);
     vector.payload2.resize(22 + 746, 0x5a);
     vector.network_id.reverse();
-    let (request, initiator) = vector.start();
+    let (request, mut initiator) = vector.start();
     assert_eq!(request.len(), 2072);
     let responder = vector.receive(&request).unwrap();
     assert_eq!(responder.initiation().certificate, &vector.payload1[30..]);
     let (reply, responder) = vector.reply(responder);
     assert_eq!(reply.len(), 1920);
-    let initiator = vector.finish(initiator, &reply).unwrap();
+    let initiator = vector.finish(&mut initiator, &reply).unwrap();
     assert_eq!(initiator.response().certificate, &vector.payload2[22..]);
     let left = initiator.into_keys();
     let right = responder.into_keys();
-    assert_eq!(*left.initiator_to_responder, *right.initiator_to_responder);
-    assert_eq!(*left.responder_to_initiator, *right.responder_to_initiator);
+    assert_eq!(
+        left.initiator_to_responder.as_ref(),
+        right.initiator_to_responder.as_ref()
+    );
+    assert_eq!(
+        left.responder_to_initiator.as_ref(),
+        right.responder_to_initiator.as_ref()
+    );
 }
 
 #[test]
-fn v4_rejects_response_using_es_for_se() {
+fn v4_bad_response_does_not_consume_pending_attempt() {
     let vector = Vector::new();
-    let (_, initiator) = vector.start();
+    let (_, mut initiator) = vector.start();
     let wrong_se_message = field("message2_wrong_se");
     assert_eq!(wrong_se_message[..1136], field("message2")[..1136]);
     assert_eq!(
@@ -242,11 +272,45 @@ fn v4_rejects_response_using_es_for_se() {
             .responder_static
             .diffie_hellman(&private_key("ei_private").public_key())
             .unwrap()
-            .as_slice(),
+            .as_ref(),
         field("es")
     );
     assert_ne!(field("es"), field("se"));
-    assert!(vector.finish(initiator, &wrong_se_message).is_err());
+    let rejection = vector.finish(&mut initiator, &wrong_se_message);
+    let Err(rejection) = rejection else {
+        panic!("response using es for se should fail authentication");
+    };
+    assert_eq!(rejection, HandshakeError(Reason::Authentication));
+    assert_eq!(rejection.counter_label(), "authentication");
+    assert_eq!(rejection.to_string(), "invalid Noise IKhfs handshake");
+
+    let message2 = field("message2");
+    let completed = vector.finish(&mut initiator, &message2).unwrap();
+    check_keys(&completed.into_keys());
+    assert!(matches!(
+        vector.finish(&mut initiator, &message2),
+        Err(HandshakeError(Reason::AlreadyCompleted))
+    ));
+}
+
+#[test]
+fn pending_then_completed_handshake_keeps_index_reserved() {
+    let vector = Vector::new();
+    let local_index = vector.initiation().sender_index;
+    let mut indices = IndexTable::default();
+    let reservation = indices.reserve(1, &mut fixed_index(local_index)).unwrap();
+    let (_, mut initiator) = vector.start_with(&reservation);
+    drop(reservation);
+    assert!(indices.reserve(1, &mut fixed_index(local_index)).is_none());
+
+    let completed = vector.finish(&mut initiator, &field("message2")).unwrap();
+    drop(initiator);
+    assert!(indices.reserve(1, &mut fixed_index(local_index)).is_none());
+
+    let codec = completed.into_data_session();
+    assert!(indices.reserve(1, &mut fixed_index(local_index)).is_none());
+    drop(codec);
+    assert!(indices.reserve(1, &mut fixed_index(local_index)).is_some());
 }
 
 #[test]
@@ -265,7 +329,7 @@ fn rejects_tampering_in_every_wire_region() {
             assert!(pending.is_err(), "message 1 byte {offset}");
         } else {
             assert!(
-                pending.unwrap().admit(|_| true).is_err(),
+                pending.unwrap().open_payload().is_err(),
                 "message 1 byte {offset}"
             );
         }
@@ -277,11 +341,11 @@ fn rejects_tampering_in_every_wire_region() {
         .into_iter()
         .chain([0, 2, 6, 10, 18, 20, 22].map(|field| payload2 + field));
     for offset in offsets2 {
-        let (_, initiator) = vector.start();
+        let (_, mut initiator) = vector.start();
         let mut tampered = message2.clone();
         tampered[offset] ^= 1;
         assert!(
-            vector.finish(initiator, &tampered).is_err(),
+            vector.finish(&mut initiator, &tampered).is_err(),
             "message 2 byte {offset}"
         );
     }
@@ -321,11 +385,11 @@ fn rejects_mismatched_outer_indexes() {
         &message1,
     )
     .unwrap();
-    assert!(pending.admit(|_| true).is_err());
+    assert!(pending.open_payload().is_err());
 
     let message2 = field("message2");
     let response = vector.response();
-    let (_, initiator) = vector.start();
+    let (_, mut initiator) = vector.start();
     assert!(initiator
         .finish(
             response.sender_index ^ 1,
@@ -333,7 +397,7 @@ fn rejects_mismatched_outer_indexes() {
             &message2
         )
         .is_err());
-    let (_, initiator) = vector.start();
+    let (_, mut initiator) = vector.start();
     assert!(initiator
         .finish(
             response.sender_index,
@@ -351,18 +415,9 @@ fn rejected_admission_computes_es_only() {
     let expected_peer = vector.initiator_static.public_key();
     assert_eq!(pending.peer_static(), &expected_peer);
     assert_eq!(vector.responder_static.dh_calls(), 1);
-    assert_eq!(pending.noise.dh_outputs[0].as_slice(), field("es"));
+    assert_eq!(pending.noise.dh_outputs[0].as_ref(), field("es"));
 
-    let mut checked = false;
-    assert!(pending
-        .admit(|peer| {
-            checked = true;
-            assert_eq!(peer, &expected_peer);
-            assert_eq!(vector.responder_static.dh_calls(), 1);
-            false
-        })
-        .is_err());
-    assert!(checked);
+    drop(pending);
     assert_eq!(vector.responder_static.dh_calls(), 1);
 }
 
@@ -375,13 +430,13 @@ fn rejects_truncated_and_extended_wire_messages() {
     assert!(vector.receive(&message1).is_err());
 
     let mut message2 = field("message2");
-    let (_, initiator) = vector.start();
+    let (_, mut initiator) = vector.start();
     assert!(vector
-        .finish(initiator, &message2[..message2.len() - 1])
+        .finish(&mut initiator, &message2[..message2.len() - 1])
         .is_err());
     message2.push(0);
-    let (_, initiator) = vector.start();
-    assert!(vector.finish(initiator, &message2).is_err());
+    let (_, mut initiator) = vector.start();
+    assert!(vector.finish(&mut initiator, &message2).is_err());
 }
 
 fn reseal_payload(
@@ -393,10 +448,10 @@ fn reseal_payload(
 ) -> Vec<u8> {
     use crate::symmetric::{chachapoly_seal, noise_hkdf, noise_nonce};
 
-    let ck = SecretBytes::new(field(pre_payload_ck).try_into().unwrap());
-    let (_, key) = noise_hkdf(&ck, &field(final_dh));
+    let ck = SecretBytes::from_ref(&field(pre_payload_ck).try_into().unwrap());
+    let (_, key) = noise_hkdf(ck.as_array(), &field(final_dh));
     let mut ciphertext = payload.to_vec();
-    let tag = chachapoly_seal(&key, &noise_nonce(0), aad, &mut ciphertext).unwrap();
+    let tag = chachapoly_seal(key.as_array(), &noise_nonce(0), aad, &mut ciphertext).unwrap();
     [wire_prefix, &ciphertext, &tag].concat()
 }
 
@@ -407,7 +462,7 @@ fn rejects_authenticated_malformed_payloads() {
     let vector = Vector::new();
     let message1 = field("message1");
     let message2 = field("message2");
-    let mut hash = SecretBytes::new(field("ck_initial").try_into().unwrap());
+    let mut hash = SecretBytes::from_ref(&field("ck_initial").try_into().unwrap());
     for segment in [
         field("prologue").as_slice(),
         vector.responder_static.public_key().as_slice(),
@@ -415,12 +470,18 @@ fn rejects_authenticated_malformed_payloads() {
         &message1[32..1232],
         &message1[1232..1280],
     ] {
-        hash = blake2s_hash(&[hash.as_slice(), segment]);
+        hash = blake2s_hash(&[hash.as_ref(), segment]);
     }
 
     // Reproducing the unmodified message verifies the key and AAD.
     assert_eq!(
-        reseal_payload(&message1[..1280], &vector.payload1, &hash, "ck_es", "ss"),
+        reseal_payload(
+            &message1[..1280],
+            &vector.payload1,
+            hash.as_array(),
+            "ck_es",
+            "ss"
+        ),
         message1
     );
     for (offset, mask, field_name) in [
@@ -431,19 +492,25 @@ fn rejects_authenticated_malformed_payloads() {
     ] {
         let mut payload = vector.payload1.clone();
         payload[offset] ^= mask;
-        let message = reseal_payload(&message1[..1280], &payload, &hash, "ck_es", "ss");
+        let message = reseal_payload(&message1[..1280], &payload, hash.as_array(), "ck_es", "ss");
         let before = vector.responder_static.dh_calls();
         let pending = vector.pending(&message).unwrap();
         assert_eq!(vector.responder_static.dh_calls(), before + 1);
-        assert!(pending.admit(|_| true).is_err(), "message 1 {field_name}");
+        assert!(pending.open_payload().is_err(), "message 1 {field_name}");
         assert_eq!(vector.responder_static.dh_calls(), before + 2);
     }
 
     for segment in [&message1[1280..], &message2[..32], &message2[32..1136]] {
-        hash = blake2s_hash(&[hash.as_slice(), segment]);
+        hash = blake2s_hash(&[hash.as_ref(), segment]);
     }
     assert_eq!(
-        reseal_payload(&message2[..1136], &vector.payload2, &hash, "ck_ekem1", "se",),
+        reseal_payload(
+            &message2[..1136],
+            &vector.payload2,
+            hash.as_array(),
+            "ck_ekem1",
+            "se",
+        ),
         message2
     );
     for (offset, field_name) in [
@@ -455,10 +522,16 @@ fn rejects_authenticated_malformed_payloads() {
     ] {
         let mut payload = vector.payload2.clone();
         payload[offset] ^= 1;
-        let message = reseal_payload(&message2[..1136], &payload, &hash, "ck_ekem1", "se");
-        let (_, initiator) = vector.start();
+        let message = reseal_payload(
+            &message2[..1136],
+            &payload,
+            hash.as_array(),
+            "ck_ekem1",
+            "se",
+        );
+        let (_, mut initiator) = vector.start();
         assert!(
-            vector.finish(initiator, &message).is_err(),
+            vector.finish(&mut initiator, &message).is_err(),
             "message 2 {field_name}"
         );
     }

@@ -1,10 +1,22 @@
 #![no_main]
 
+#[path = "../../tests/support/index_entropy.rs"]
+mod index_entropy;
+use index_entropy::fixed_index;
+
 use libfuzzer_sys::fuzz_target;
+use mesh_native_core::admission::replay::{ReplayPeer, ResponderReplay};
+use mesh_native_core::admission::{
+    Action, Admission, AdmissionConfig, AdmissionTime, Authorize, CookieSecrets, Disposition,
+    HandshakeMac, Known, Source, StageState,
+};
 use mesh_native_core::asymmetric::X25519Secret;
-use mesh_native_core::fragment::MessageKind;
-use mesh_native_core::handshake::{Initiation, Initiator, Responder, Response, Timestamp};
-use mesh_native_core::SecretBytes;
+use mesh_native_core::data::{DataPayload, DataSession, Padding};
+use mesh_native_core::fragment::{Fragment, Fragments, MessageKind, ReassemblyPool, Receive};
+use mesh_native_core::handshake::{Initiation, Initiator, Response, Timestamp};
+use mesh_native_core::session::{IndexReservation, IndexTable};
+use mesh_native_core::{MonoMs, SecretBytes, WallTime};
+use std::{num::NonZeroU32, time::Duration};
 
 const NETWORK: [u8; 16] = [10; 16];
 const SENDER: u32 = 11;
@@ -12,7 +24,7 @@ const RECEIVER: u32 = 12;
 
 // Fixed synthetic keys keep the same input reproducible.
 fn private_key(value: u8) -> X25519Secret {
-    X25519Secret::from_bytes(&SecretBytes::new([value; 32]))
+    X25519Secret::from_bytes(&SecretBytes::from_ref(&[value; 32]))
 }
 
 fn certificate(selector: u16, input: &[u8]) -> Vec<u8> {
@@ -38,23 +50,122 @@ fn vector_bytes<const N: usize>(start: u8) -> [u8; N] {
     std::array::from_fn(|index| start + index as u8)
 }
 
-fn vector_secret(hex: &str) -> SecretBytes {
+fn vector_secret(hex: &str) -> [u8; 32] {
     let hex = hex.trim();
-    SecretBytes::new(std::array::from_fn(|i| {
-        u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()
-    }))
+    std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+}
+
+fn receive(
+    state: &mut StageState<'_>,
+    network: &[u8; 16],
+    local: &X25519Secret,
+    peer: Option<ReplayPeer>,
+    index: u32,
+    input: &[u8],
+) -> Option<Authorize> {
+    let source = Source::Udp("192.0.2.1:10000".parse().unwrap());
+    let carrier = source.carrier(1200);
+    let now = state.at.monotonic_ms;
+    let ingress = source.ingress_key(now, None)?;
+    let key = HandshakeMac::new(network, &local.public_key());
+    let mut pool = ReassemblyPool::new(AdmissionConfig::DESKTOP);
+    for part in Fragments::new(MessageKind::Init, index, 0, input, carrier)? {
+        let mut buffer = [0; 1200];
+        let wire = part.write(&mut buffer, |bytes| key.mac1(bytes), |_| [0; 16])?;
+        let fragment = Fragment::parse(wire, carrier)?;
+        let result = if fragment.frag_idx() == 0 {
+            let authenticated =
+                fragment.authenticate(|f| key.verifies_mac1(f.mac1_input(), f.mac1()))?;
+            pool.receive(
+                ingress.clone(),
+                authenticated,
+                now,
+                |_, source, first| match state.admission.inspect_first(
+                    now,
+                    source,
+                    &|_| Known::Unknown,
+                    first,
+                    &mut |out| out.fill(0),
+                ) {
+                    Disposition::Proceed(slot) => Some(slot),
+                    Disposition::Drop | Disposition::Cookie(_) => None,
+                },
+                |_, _| false,
+            )
+        } else {
+            state
+                .admission
+                .receive_tail(&mut pool, now, &ingress, fragment)
+        };
+        if let Receive::Complete(message) = result {
+            let Action::StageB(stage) = state.admission.stage_a(now, message.context, None) else {
+                return None;
+            };
+            return stage
+                .start(state)
+                .ok()?
+                .open(network, local, message.data)
+                .ok()?
+                .identify(state, peer)
+                .ok()?
+                .open()
+                .ok()?
+                .precheck(state);
+        }
+    }
+    None
+}
+
+fn gate(network: &[u8; 16], local: &X25519Secret) -> Admission {
+    Admission::new(
+        AdmissionConfig::DESKTOP,
+        vec![HandshakeMac::new(network, &local.public_key())],
+        CookieSecrets::new(MonoMs(0), &mut |out| out.fill(1)),
+    )
+}
+
+fn member(key: &X25519Secret) -> ReplayPeer {
+    ReplayPeer {
+        node_id: NonZeroU32::new(1).unwrap(),
+        static_public: key.public_key(),
+    }
+}
+
+fn reserve(index: u32) -> IndexReservation {
+    IndexTable::default()
+        .reserve(1, &mut fixed_index(index))
+        .unwrap()
 }
 
 fn receive_raw(input: &[u8]) {
     let network = vector_bytes(0);
-    let responder_static = X25519Secret::from_bytes(&SecretBytes::new(vector_bytes(96)));
-    let result = Responder::receive(&network, &responder_static, VECTOR_SENDER, input)
-        .and_then(|pending| pending.admit(|_| true));
+    let responder_static = X25519Secret::from_bytes(&SecretBytes::from_ref(&vector_bytes(96)));
+    let initiator_static = X25519Secret::from_bytes(&SecretBytes::from_ref(&vector_bytes(64)));
+    let wall = WallTime(Duration::from_secs(1_700_000_000));
+    let mut admission = gate(&network, &responder_static);
+    let mut replay = ResponderReplay::volatile(wall);
+    let mut state = StageState {
+        at: AdmissionTime {
+            monotonic_ms: MonoMs(0),
+            wall,
+        },
+        admission: &mut admission,
+        replay: &mut replay,
+        connection: None,
+    };
+    let result = receive(
+        &mut state,
+        &network,
+        &responder_static,
+        Some(member(&initiator_static)),
+        VECTOR_SENDER,
+        input,
+    );
     // The first four seed bytes select the fuzz behavior and are outside the transcript.
     if input == &V4_INITIATION_SEED[4..] {
-        assert!(result.is_ok(), "V4 initiation must authenticate");
+        assert!(result.is_some(), "V4 initiation must authenticate");
     }
-    if let Ok(responder) = result {
+    if let Some(responder) = result {
         let received = responder.initiation();
         assert_eq!(received.sender_index, VECTOR_SENDER);
         assert!(received.timestamp.nanoseconds < 1_000_000_000);
@@ -64,15 +175,21 @@ fn receive_raw(input: &[u8]) {
 
 fn finish_raw(input: &[u8]) {
     let network = vector_bytes(0);
-    let initiator_static = X25519Secret::from_bytes(&SecretBytes::new(vector_bytes(64)));
-    let responder_static = X25519Secret::from_bytes(&SecretBytes::new(vector_bytes(96)));
-    let (_, initiator) = Initiator::start(
+    let initiator_static = X25519Secret::from_bytes(&SecretBytes::from_ref(&vector_bytes(64)));
+    let responder_static = X25519Secret::from_bytes(&SecretBytes::from_ref(&vector_bytes(96)));
+    let reservation = reserve(VECTOR_SENDER);
+    let mut entropy = [
+        vector_bytes(0),
+        vector_secret(include_str!("../../tests/vectors/ml_kem_keygen_d.hex")),
+        vector_secret(include_str!("../../tests/vectors/ml_kem_keygen_z.hex")),
+    ]
+    .into_iter();
+    let (_, mut initiator) = Initiator::start(
         &network,
         &initiator_static,
         &responder_static.public_key(),
-        X25519Secret::from_bytes(&SecretBytes::new(vector_bytes(0))),
-        vector_secret(include_str!("../../tests/vectors/ml_kem_keygen_d.hex")),
-        vector_secret(include_str!("../../tests/vectors/ml_kem_keygen_z.hex")),
+        &reservation,
+        &mut |out| out.copy_from_slice(&entropy.next().unwrap()),
         Initiation {
             sender_index: VECTOR_SENDER,
             timestamp: Timestamp {
@@ -111,13 +228,14 @@ fn exercise(mode: u8, selector: u16, mask: u8, input: &[u8]) {
         nanoseconds: u32::from(mask),
     };
     let graph_version = u64::from(selector);
+    let reservation = reserve(SENDER);
+    let mut entropy = (3..=5).into_iter();
     let (mut initiation, initiator) = Initiator::start(
         &NETWORK,
         &initiator_static,
         &responder_static.public_key(),
-        private_key(3),
-        SecretBytes::new([4; 32]),
-        SecretBytes::new([5; 32]),
+        &reservation,
+        &mut |out| out.fill(entropy.next().unwrap()),
         Initiation {
             sender_index: SENDER,
             timestamp,
@@ -131,12 +249,29 @@ fn exercise(mode: u8, selector: u16, mask: u8, input: &[u8]) {
         flip(&mut initiation, selector, mask);
     }
     let expected_sender = if mode == 3 { SENDER + 1 } else { SENDER };
-    let responder = Responder::receive(&NETWORK, &responder_static, expected_sender, &initiation)
-        .and_then(|pending| {
-            pending.admit(|static_key| mode != 4 && static_key == &initiator_static.public_key())
-        });
+    let wall = WallTime(Duration::new(timestamp.seconds, timestamp.nanoseconds));
+    let mut admission = gate(&NETWORK, &responder_static);
+    let mut replay = ResponderReplay::volatile(wall);
+    let mut state = StageState {
+        at: AdmissionTime {
+            monotonic_ms: MonoMs(0),
+            wall,
+        },
+        admission: &mut admission,
+        replay: &mut replay,
+        connection: None,
+    };
+    let peer = (mode != 4).then(|| member(&initiator_static));
+    let responder = receive(
+        &mut state,
+        &NETWORK,
+        &responder_static,
+        peer,
+        expected_sender,
+        &initiation,
+    );
     if matches!(mode, 1 | 3 | 4) {
-        assert!(responder.is_err());
+        assert!(responder.is_none());
         return;
     }
     let responder = responder.unwrap();
@@ -145,10 +280,27 @@ fn exercise(mode: u8, selector: u16, mask: u8, input: &[u8]) {
     assert_eq!(received.timestamp, timestamp);
     assert_eq!(received.graph_version, graph_version);
     assert!(received.certificate == cert.as_slice());
+    let (finish, ()) = responder.admit(&mut state, Some(())).unwrap();
+    let reservation = reserve(RECEIVER);
+    let mut entropy = (6..=7).into_iter();
+    let reply = finish
+        .complete(
+            &reservation,
+            &mut |out| out.fill(entropy.next().unwrap()),
+            Response {
+                sender_index: RECEIVER,
+                receiver_index: SENDER,
+                graph_version,
+                certificate: &cert,
+            },
+        )
+        .unwrap();
+    let (response, responder) = reply.release(&mut state).unwrap();
     exchange_response(
         mode,
         selector,
         mask,
+        response,
         responder,
         initiator,
         &cert,
@@ -160,44 +312,40 @@ fn exchange_response(
     mode: u8,
     selector: u16,
     mask: u8,
-    responder: Responder,
-    initiator: Initiator<'_>,
+    response: Vec<u8>,
+    mut responder: DataSession,
+    mut initiator: Initiator<'_>,
     cert: &[u8],
     responder_static: &X25519Secret,
 ) {
-    let graph_version = u64::from(selector);
-    let (mut response, completed_responder) = responder
-        .respond(
-            private_key(6),
-            SecretBytes::new([7; 32]),
-            Response {
-                sender_index: RECEIVER,
-                receiver_index: SENDER,
-                graph_version,
-                certificate: cert,
-            },
-        )
-        .unwrap();
     if mode == 2 {
-        flip(&mut response, selector, mask);
+        let mut corrupted = response.clone();
+        flip(&mut corrupted, selector, mask);
+        assert!(initiator.finish(RECEIVER, SENDER, &corrupted).is_err());
     }
-    let expected_sender = if mode == 5 { RECEIVER + 1 } else { RECEIVER };
-    let completed = initiator.finish(expected_sender, SENDER, &response);
-    if matches!(mode, 2 | 5) {
-        assert!(completed.is_err());
-        return;
+    if mode == 5 {
+        assert!(initiator.finish(RECEIVER + 1, SENDER, &response).is_err());
     }
-    let completed = completed.unwrap();
+    let completed = initiator.finish(RECEIVER, SENDER, &response).unwrap();
     assert_eq!(completed.peer_static(), &responder_static.public_key());
     let received = completed.response();
     assert_eq!(received.sender_index, RECEIVER);
     assert_eq!(received.receiver_index, SENDER);
-    assert_eq!(received.graph_version, graph_version);
+    assert_eq!(received.graph_version, u64::from(selector));
     assert!(received.certificate == cert);
-    let left = completed.into_keys();
-    let right = completed_responder.into_keys();
-    assert!(left.initiator_to_responder.as_ref() == right.initiator_to_responder.as_ref());
-    assert!(left.responder_to_initiator.as_ref() == right.responder_to_initiator.as_ref());
+
+    let mut initiator = completed.into_data_session();
+    assert!(responder
+        .send(DataPayload::Keepalive, Padding::None, 1200)
+        .is_none());
+    let packet = initiator
+        .send(DataPayload::Keepalive, Padding::None, 1200)
+        .unwrap();
+    assert!(responder.receive(&packet, 1200).is_some());
+    let reply = responder
+        .send(DataPayload::Keepalive, Padding::None, 1200)
+        .unwrap();
+    assert!(initiator.receive(&reply, 1200).is_some());
 }
 
 fuzz_target!(|input: &[u8]| {

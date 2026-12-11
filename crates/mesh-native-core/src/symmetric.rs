@@ -60,8 +60,8 @@ pub fn noise_hkdf(
     input_key_material: &[u8],
 ) -> (SecretBytes, SecretBytes) {
     let temp_key = hmac_blake2s(chaining_key, &[input_key_material]);
-    let output1 = hmac_blake2s(&temp_key[..], &[&[0x01]]);
-    let output2 = hmac_blake2s(&temp_key[..], &[&output1[..], &[0x02]]);
+    let output1 = hmac_blake2s(temp_key.as_ref(), &[&[0x01]]);
+    let output2 = hmac_blake2s(temp_key.as_ref(), &[output1.as_ref(), &[0x02]]);
     (output1, output2)
 }
 

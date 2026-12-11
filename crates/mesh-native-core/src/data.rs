@@ -3,14 +3,16 @@
 mod endpoint;
 mod replay;
 
-use core::{num::NonZeroU32, time::Duration};
+use core::num::NonZeroU32;
+use std::sync::Arc;
 
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
+    admission::PendingConfirmation,
     handshake::SessionKeys,
     symmetric::{chachapoly_open, chachapoly_seal, noise_nonce},
-    SecretBytes,
+    MonoMs, SecretBytes,
 };
 
 pub use endpoint::{EndpointChallenge, EndpointTracker};
@@ -167,8 +169,11 @@ pub struct DataSession {
     local_index: NonZeroU32,
     remote_index: NonZeroU32,
     send_counter: u64,
+    role: DataRole,
     send_enabled: bool,
     replay: ReplayWindow,
+    owner: Option<Arc<u32>>,
+    confirmation: Option<PendingConfirmation>,
 }
 
 impl ZeroizeOnDrop for DataSession {}
@@ -194,9 +199,62 @@ impl DataSession {
             local_index,
             remote_index,
             send_counter: 0,
+            role,
             send_enabled: role == DataRole::Initiator,
             replay: ReplayWindow::default(),
+            owner: None,
+            confirmation: None,
         }
+    }
+
+    pub(crate) fn from_handshake(
+        local_index: u32,
+        remote_index: u32,
+        role: crate::session::Role,
+        keys: SessionKeys,
+        owner: Arc<u32>,
+    ) -> Self {
+        let role = match role {
+            crate::session::Role::Initiator => DataRole::Initiator,
+            crate::session::Role::Responder => DataRole::Responder,
+        };
+        let mut state = Self::new(
+            keys,
+            role,
+            NonZeroU32::new(local_index).expect("validated handshake index"),
+            NonZeroU32::new(remote_index).expect("validated handshake index"),
+        );
+        state.owner = Some(owner);
+        state
+    }
+
+    pub(crate) fn set_confirmation(&mut self, confirmation: Option<PendingConfirmation>) {
+        self.confirmation = confirmation;
+    }
+
+    pub(crate) fn take_confirmation(&mut self) -> Option<PendingConfirmation> {
+        self.confirmation.take()
+    }
+
+    pub(crate) fn owner(&self) -> Option<&Arc<u32>> {
+        self.owner.as_ref()
+    }
+
+    pub(crate) fn local_index(&self) -> NonZeroU32 {
+        self.local_index
+    }
+
+    pub(crate) fn role(&self) -> DataRole {
+        self.role
+    }
+
+    pub(crate) fn can_send(&self) -> bool {
+        self.send_enabled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_send_counter(&mut self, counter: u64) {
+        self.send_counter = counter;
     }
 
     /// Counter assigned to the next successfully sealed packet.
@@ -213,7 +271,10 @@ impl DataSession {
         padding: Padding,
         datagram_mtu: usize,
     ) -> Option<Vec<u8>> {
-        if !self.send_enabled || self.send_counter >= REJECT_AFTER_MESSAGES {
+        if !self.send_enabled
+            || self.confirmation.is_some()
+            || self.send_counter >= REJECT_AFTER_MESSAGES
+        {
             return None;
         }
         let mut plaintext = encode_payload(payload, padding, datagram_mtu)?;
@@ -223,7 +284,7 @@ impl DataSession {
         };
         let aad = header.encode();
         let tag = chachapoly_seal(
-            &self.send_key,
+            self.send_key.as_array(),
             &noise_nonce(header.counter),
             &aad,
             &mut plaintext,
@@ -259,7 +320,7 @@ impl DataSession {
     /// Open a packet after its cheap structural and replay checks.
     /// All receive-side drops return None.
     pub fn receive(&mut self, packet: &[u8], datagram_mtu: usize) -> Option<Received> {
-        if packet.len() > datagram_mtu {
+        if self.confirmation.is_some() || packet.len() > datagram_mtu {
             return None;
         }
         let header = DataHeader::parse(packet)?;
@@ -272,7 +333,7 @@ impl DataSession {
         let tag_offset = packet.len() - TAG_LEN;
         let mut plaintext = Zeroizing::new(packet[HEADER_LEN..tag_offset].to_vec());
         chachapoly_open(
-            &self.receive_key,
+            self.receive_key.as_array(),
             &noise_nonce(header.counter),
             &packet[..HEADER_LEN],
             &mut plaintext,
@@ -292,19 +353,18 @@ impl DataSession {
     }
 
     /// Open a packet from a direct carrier and process endpoint validation.
-    /// Supply monotonic elapsed time and a fresh random transaction ID from the
-    /// host. Send a returned challenge directly to the candidate endpoint.
+    /// Supply monotonic elapsed time and the host’s CSPRNG callback. Send a returned challenge directly to the candidate endpoint.
     pub fn receive_from<A: Copy + Eq>(
         &mut self,
         packet: &[u8],
         datagram_mtu: usize,
         endpoints: &mut EndpointTracker<A>,
         source: A,
-        now: Duration,
-        tx_id: u64,
+        now: MonoMs,
+        entropy: &mut dyn FnMut(&mut [u8]),
     ) -> Option<(Received, Option<EndpointChallenge<A>>)> {
         let received = self.receive(packet, datagram_mtu)?;
-        let challenge = endpoints.observe(&received, source, now, tx_id);
+        let challenge = endpoints.observe(&received, source, now, entropy);
         Some((received, challenge))
     }
 }
@@ -318,15 +378,6 @@ fn encode_payload(
     let Some((kind, body)) = payload.body() else {
         return Some(Zeroizing::new(Vec::new()));
     };
-    if kind == 0
-        && body.first().is_some_and(|byte| byte >> 4 == 6)
-        && inner_ip_mtu(datagram_mtu, DataPath::Direct, IpFamily::V6).is_none()
-    {
-        return None;
-    }
-    if kind == 2 && !known_control(*body.first()?) {
-        return None;
-    }
     let body_len = u16::try_from(body.len()).ok()?;
     let target = padding.target(BODY_HEADER_LEN + body.len())?;
     if target > limit {
@@ -348,29 +399,11 @@ fn decode_payload(plaintext: &[u8]) -> Option<(usize, usize)> {
         return None;
     };
     let len = usize::from(u16::from_le_bytes([*lo, *hi]));
-    let (body, padding) = rest.split_at_checked(len)?;
-    if *kind > 2
-        || (*kind == 2 && !known_control(*body.first()?))
-        || padding.iter().any(|b| *b != 0)
-    {
+    let (_, padding) = rest.split_at_checked(len)?;
+    if *kind > 2 || padding.iter().any(|b| *b != 0) {
         return None;
     }
     Some((BODY_HEADER_LEN, BODY_HEADER_LEN + len))
-}
-
-fn known_control(kind: u8) -> bool {
-    matches!(
-        kind,
-        0x01..=0x02
-            | 0x10..=0x12
-            | 0x21..=0x22
-            | 0x25..=0x28
-            | 0x30
-            | 0x40..=0x42
-            | 0x50..=0x51
-            | 0x60..=0x65
-            | 0x70
-    )
 }
 
 /// Datagram wrapping described by the path (§4.6).
@@ -440,8 +473,8 @@ mod tests {
     #[test]
     fn final_send_counter_is_used_once_and_never_wraps() {
         let keys = SessionKeys {
-            initiator_to_responder: SecretBytes::new([1; 32]),
-            responder_to_initiator: SecretBytes::new([2; 32]),
+            initiator_to_responder: SecretBytes::from_ref(&[1; 32]),
+            responder_to_initiator: SecretBytes::from_ref(&[2; 32]),
         };
         let mut session = DataSession::new(
             keys,
