@@ -66,11 +66,12 @@ use outbound_mesh::address_allocations::FEATURE as ADDRESS_ALLOCATIONS_FEATURE;
 use outbound_mesh::bridge::ExternalBridge;
 use outbound_mesh::config::{encode_key, CustomPath, HostGroupUpdate};
 use outbound_mesh::dns::DnsSettings;
-use outbound_mesh::driver::{Listeners, Snapshot};
+use outbound_mesh::driver::{Listeners, Snapshot, WaypointSender, WaypointUpdates};
 use outbound_mesh::secure::noise::KeyPair;
 use outbound_mesh::status::{
     Alert, AlertCode, ApplyError, BoxFuture, FailureCode, ManagedBackbone, ManagedNetwork,
-    ManagedStatus, MeshControl, NetworkStaticKey, OverrideError, SubnetRoute, MAX_ROUTE_OVERRIDES,
+    ManagedStatus, MeshControl, NetworkStaticKey, OverrideError, SubnetRoute, BIDIRECTIONAL_FEATURE,
+    BIDIRECTIONAL_UNSUPPORTED, MAX_ROUTE_OVERRIDES,
 };
 use outbound_mesh::{IpNet, MeshSettings};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -305,6 +306,7 @@ struct Running {
     native_keys: watch::Sender<Option<Vec<[u8; 32]>>>,
     dns: watch::Sender<DnsSettings>,
     paths: watch::Sender<Vec<CustomPath>>,
+    waypoint: WaypointSender,
     host_groups: watch::Sender<HostGroupUpdate>,
     /// The subnet route overrides, handed to the running driver.
     route_overrides: watch::Sender<Vec<IpNet>>,
@@ -406,11 +408,8 @@ impl ManagedMesh {
         self.inner.backbone_enabled.load(Ordering::SeqCst)
     }
 
-    /// Turns custom paths on or off (the operator's `mesh_paths`; off when
-    /// not called). Off, `mesh_paths` is not listed and an `apply` whose
-    /// networks carry `routing.paths` is refused as invalid
-    /// ([`PATHS_DISABLED`]); the running networks stay as they are. Set
-    /// before the first `apply`.
+    /// 在首次应用配置前设置路径运维开关，默认关闭。
+    /// 启用时声明自定义路径及双向路径能力。
     pub fn with_paths(self, enabled: bool) -> Self {
         self.inner.paths_enabled.store(enabled, Ordering::SeqCst);
         self
@@ -1033,16 +1032,16 @@ impl ManagedMesh {
                 return Box::pin(async move { Err(host_groups_disabled(index)) });
             }
         }
-        for network in &networks {
-            let settings = &network.settings;
-            if settings.bidirectional_waypoint != Default::default()
-                || settings.paths.iter().any(|path| path.bidirectional)
-            {
-                let error = outbound_mesh::status::BIDIRECTIONAL_UNSUPPORTED;
-                return Box::pin(async move { Err(ApplyError::Invalid(error.into())) });
-            }
-        }
         if !self.paths_enabled() {
+            if networks.iter().any(|network| {
+                let settings = &network.settings;
+                settings.bidirectional_waypoint != Default::default()
+                    || settings.paths.iter().any(|path| path.bidirectional)
+            }) {
+                return Box::pin(async {
+                    Err(ApplyError::Invalid(BIDIRECTIONAL_UNSUPPORTED.into()))
+                });
+            }
             if let Some(field) = networks
                 .iter()
                 .find_map(|network| waypoint_field(&network.settings))
@@ -1133,7 +1132,7 @@ impl MeshControl for ManagedMesh {
             features.push(REGION_REQUEST_FEATURE);
         }
         if self.paths_enabled() {
-            features.push(PATHS_FEATURE);
+            features.extend([PATHS_FEATURE, BIDIRECTIONAL_FEATURE]);
         }
         if self.legacy_forwarding_available() {
             features.push(outbound_mesh::legacy_forwarding::wire::FEATURE);
@@ -1229,12 +1228,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether `instance` can go on under `settings` without a restart: the
-/// same settings, or, while it runs, the same but for the native key
-/// list, the `dns` section, the custom paths and the host groups, which
-/// are handed to the running driver, and the display-only settings.
-/// A network that failed to start is tried again. `false` means the
-/// instance is to be stopped.
+/// 保留配置相同或可热更新的运行实例，启动失败的实例在替换时重试。
 fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
     let same = instance.settings == *settings;
     let mut next = settings.clone();
@@ -1258,6 +1252,11 @@ fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
                 }
                 if instance.settings.paths != settings.paths {
                     let _ = running.paths.send(settings.paths.clone());
+                }
+                if instance.settings.bidirectional_waypoint != settings.bidirectional_waypoint {
+                    running
+                        .waypoint
+                        .replace(settings.bidirectional_waypoint.clone());
                 }
                 if instance.settings.host_groups != settings.host_groups {
                     update_groups(running, settings, true);
@@ -1324,10 +1323,7 @@ fn running_ok(running: &Running) -> bool {
     !running.task.is_finished()
 }
 
-/// Whether `new` differs from `old` only in what a running network takes
-/// without a restart: the native key list, the `dns` section, the custom
-/// paths, the host groups (as long as the subnets this node carries, the
-/// ranges it is a gateway of among them, stay), and the display-only settings.
+/// 可热更新原生密钥、域名解析、路径、双向途经点、宿主组及显示设置。
 fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
     // The host changes (the router's table, forwarding) are made at start
     // for the subnets carried then (gateway groups among them), so a change
@@ -1340,6 +1336,8 @@ fn same_but_hot(old: &MeshSettings, new: &MeshSettings) -> bool {
     old.copy_display_settings_from(new);
     old.dns.clone_from(&new.dns);
     old.paths.clone_from(&new.paths);
+    old.bidirectional_waypoint
+        .clone_from(&new.bidirectional_waypoint);
     old.host_groups.clone_from(&new.host_groups);
     old == *new
 }
@@ -1501,6 +1499,8 @@ async fn launch(
     let (native_keys, keys) = watch::channel(settings.native_keys.clone());
     let (dns, dns_settings) = watch::channel(settings.dns.clone());
     let (paths, path_list) = watch::channel(settings.paths.clone());
+    let (waypoint, waypoint_updates) =
+        WaypointUpdates::channel(settings.bidirectional_waypoint.clone());
     // The policy never changes while the network runs (a new configuration
     // restarts it); the sender only keeps the receiver open.
     let (policy_keep, route_policy) = watch::channel(settings.route_policy);
@@ -1540,6 +1540,7 @@ async fn launch(
                 native_keys: keys,
                 dns: dns_settings,
                 paths: path_list,
+                waypoint_updates: Some(waypoint_updates),
                 route_policy,
                 host_groups: groups,
                 route_overrides: overrides,
@@ -1589,6 +1590,7 @@ async fn launch(
         native_keys,
         dns,
         paths,
+        waypoint,
         host_groups,
         route_overrides,
         snapshot,

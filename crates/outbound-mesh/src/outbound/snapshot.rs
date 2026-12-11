@@ -1,15 +1,6 @@
-//! The `mesh_status` snapshot (`docs/architecture/mesh-status.md`
-//! «快照»): one network's view for the clients of the embedded engine,
-//! built from the network's settings and its driver's [`Snapshot`].
-//!
-//! The kernel 0.3 fields are given, and of 0.4 `subnets[].kind` with
-//! `hostGroup`, `bridge` and `name`, `members[].bridgesExternal`, and from
-//! the configured `region_info` (spec §15.6 rule 8) `self.region`,
-//! `members[].role = border`, `subnets[].kind = summary` with
-//! `subnets[].region`, and the top-level `regions` (`links` is always
-//! empty: this engine is never a border node, and `self.backbone` is not
-//! given). A field this kernel cannot fill yet is left out rather than
-//! guessed, as the snapshot contract allows.
+//! 根据网络配置和驱动 [`Snapshot`] 生成嵌入式引擎的 `mesh_status`。
+//! 区域字段来自 `region_info`（规范 §15.6 规则 8），嵌入式引擎无骨干链路。
+//! 接口合同允许省略暂无数据的字段。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -465,6 +456,9 @@ fn member_value(
         "subnets": member.subnets.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridgesExternal": bridging.contains(&member.peer_id),
     });
+    if let Some(key) = member.authenticated_static_key {
+        value["authenticatedStaticKey"] = json!(encode_key(&key.0));
+    }
     // This node's own attempts to connect to the member directly
     // (spec §20.2); absent for a member it has no record of yet.
     if let Some(direct) = &member.direct {
@@ -756,6 +750,7 @@ mod tests {
     fn member(peer_id: u32, address: &str, subnets: &[&str], via: Vec<u32>) -> Member {
         Member {
             peer_id,
+            authenticated_static_key: None,
             instance: format!("00000000-0000-0000-0000-{peer_id:012}"),
             hostname: Some(format!("host-{peer_id}")),
             addresses: vec![address.parse().unwrap()],
@@ -1163,8 +1158,10 @@ mod tests {
     #[test]
     fn custom_paths_name_members_by_id() {
         let settings = settings("managed", true);
+        let key = [7; 32];
         let three = member(3, "10.144.0.3", &[], Vec::new());
         let nine = Member {
+            authenticated_static_key: Some(crate::driver::MemberStaticKey(key)),
             path_state: "fallback",
             unreachable: Some("10.144.0.3".parse().unwrap()),
             direct: Some(crate::driver::DirectInfo {
@@ -1230,8 +1227,11 @@ mod tests {
             ])
         );
         assert_eq!(value["members"][0]["pathState"], "auto");
+        assert!(value["members"][0].get("authenticatedStaticKey").is_none());
         assert_eq!(value["members"][0]["unreachable"], Value::Null);
         assert_eq!(value["members"][1]["pathState"], "fallback");
+        let encoded = json!(encode_key(&key));
+        assert_eq!(value["members"][1]["authenticatedStaticKey"], encoded);
         // The attempts to connect directly are shown when this node has a
         // record; a member without one has no `direct`.
         assert_eq!(

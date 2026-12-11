@@ -39,6 +39,8 @@ struct FakeMesh {
     /// Lists `mesh_host_groups`, as a node with host groups on.
     host_groups: bool,
     paths: bool,
+    bidirectional: bool,
+    applied_waypoints: Mutex<Vec<(bool, usize, bool)>>,
     /// Lists `mesh_address_allocations` when the controller takes evidence.
     address_allocations: bool,
     /// Accepts the legacy forwarding contract.
@@ -70,6 +72,9 @@ impl MeshControl for FakeMesh {
         }
         if self.paths {
             features.push("mesh_paths");
+        }
+        if self.bidirectional {
+            features.push("mesh_path_bidirectional");
         }
         if self.address_allocations {
             features.push("mesh_address_allocations");
@@ -118,6 +123,15 @@ impl MeshControl for FakeMesh {
                     .map(|n| (n.tag.clone(), (*n.settings.network_secret).clone()))
                     .collect(),
             );
+            for network in &networks {
+                let settings = &network.settings;
+                let waypoint = &settings.bidirectional_waypoint;
+                self.applied_waypoints.lock().unwrap().push((
+                    waypoint.enabled,
+                    waypoint.grants().len(),
+                    settings.paths.iter().any(|path| path.bidirectional),
+                ));
+            }
             let status = ManagedStatus {
                 instance_id: INSTANCE_ID.into(),
                 networks: networks.iter().map(network_status).collect(),
@@ -923,6 +937,73 @@ async fn a_node_with_custom_paths_off_refuses_them_and_keeps_its_networks() {
     let (status, _, after) = call(api, "GET", "/v1/mesh", None).await;
     assert_eq!(status, 200);
     assert_eq!(after, before);
+    check_bidirectional_replacement(routed).await;
+}
+
+async fn check_bidirectional_replacement(mut routed: Value) {
+    let mesh = Arc::new(FakeMesh {
+        paths: true,
+        bidirectional: true,
+        ..FakeMesh::default()
+    });
+    let api = start_api(Some(mesh.clone())).await;
+    let (_, _, status) = call(api, "GET", "/v1/status", None).await;
+    let listed = features(&status);
+    assert!(listed.iter().any(|name| name == "mesh_path_bidirectional"));
+
+    let key = outbound_mesh::config::encode_key(&[3; 32]);
+    let target = routed["routing"]["paths"][0]["to_peer"].clone();
+    routed["routing"]["paths"][0]["bidirectional"] = json!(true);
+    routed["node"]["relay"] = json!(true);
+    routed["node"]["waypoint_relay"] = json!(true);
+    routed["node"]["bidirectional_waypoint"] = json!({
+        "enabled": true, "grants": [{"member_key": key, "to_peer": target}]
+    });
+    let put = json!({"networks": [routed]});
+    let incomplete = Arc::new(FakeMesh {
+        bidirectional: true,
+        ..FakeMesh::default()
+    });
+    let off = start_api(Some(incomplete.clone())).await;
+    let (status, raw, error) = call(off, "PUT", "/v1/mesh", Some(put.clone())).await;
+    assert_eq!(status, 400);
+    assert_eq!(error["error"], "mesh_path_bidirectional_unsupported");
+    assert!(!raw.contains(&key));
+    assert!(incomplete.applied.lock().unwrap().is_empty());
+
+    let (status, raw, before) = call(api, "PUT", "/v1/mesh", Some(put)).await;
+    assert_eq!(status, 200);
+    assert!(!raw.contains(&key) && !raw.contains("grants"));
+    let mut invalid = routed.clone();
+    invalid["tag"] = json!("mesh-bb");
+    invalid["network"]["name"] = json!("birch");
+    routed["node"]
+        .as_object_mut()
+        .unwrap()
+        .remove("bidirectional_waypoint");
+    routed["routing"]["paths"] = json!([]);
+    for grant in [
+        json!({"member_key": "invalid", "to_peer": target}),
+        json!({"member_key": key, "to_peer": "192.0.2.22"}),
+        json!({"member_key": key, "to_peer": null}),
+        json!({"member_key": key, "unexpected": key}),
+    ] {
+        invalid["node"]["bidirectional_waypoint"]["grants"] = json!([grant]);
+        let body = json!({"networks": [routed, invalid]});
+        let (status, raw, _) = call(api, "PUT", "/v1/mesh", Some(body)).await;
+        assert_eq!(status, 400);
+        assert!(!raw.contains(&key) && !raw.contains(SECRET));
+    }
+    let (_, raw, after) = call(api, "GET", "/v1/mesh", None).await;
+    assert_eq!(before, after);
+    assert!(!raw.contains(&key) && !raw.contains("grants"));
+    let clear = json!({"networks": [routed]});
+    let (status, _, _) = call(api, "PUT", "/v1/mesh", Some(clear)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        *mesh.applied_waypoints.lock().unwrap(),
+        [(true, 1, true), (false, 0, false)]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

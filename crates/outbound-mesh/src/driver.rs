@@ -25,8 +25,7 @@ use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
 use crate::config::{
-    BidirectionalWaypoint, CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role, RoutePolicy,
-    SecurityMode, Transport,
+    CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role, RoutePolicy, SecurityMode, Transport,
 };
 use crate::direct;
 use crate::dns::{DnsSettings, Names};
@@ -244,10 +243,21 @@ pub struct Snapshot {
     pub route_policy: RoutePolicy,
 }
 
+/// 供本机快照展示的已验证成员静态公钥。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MemberStaticKey(pub [u8; 32]);
+
+impl std::fmt::Debug for MemberStaticKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemberStaticKey(..)")
+    }
+}
+
 /// One reachable member, as [`Snapshot::members`] lists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Member {
     pub peer_id: u32,
+    pub authenticated_static_key: Option<MemberStaticKey>,
     /// Its instance ID, as a UUID text; empty before its route information
     /// arrived.
     pub instance: String,
@@ -455,21 +465,8 @@ pub struct Channels {
     pub border: Option<Border>,
 }
 
-/// 本实例的双向途经点配置及起始开关版本。
-pub struct WaypointUpdates {
-    pub(crate) receiver: watch::Receiver<(u64, BidirectionalWaypoint)>,
-    pub(crate) generation: u64,
-}
-
-impl WaypointUpdates {
-    pub(crate) async fn changed(&mut self) -> Option<(BidirectionalWaypoint, bool)> {
-        self.receiver.changed().await.ok()?;
-        let (generation, value) = self.receiver.borrow_and_update().clone();
-        let changed = self.generation != generation;
-        self.generation = generation;
-        Some((value, changed))
-    }
-}
+mod waypoint;
+pub use waypoint::{WaypointSender, WaypointUpdates};
 
 /// What a border node exchanges with the backbone (spec §15.6, §17.3).
 pub struct Border {
@@ -1334,6 +1331,7 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
             let info = node.peer_info(peer);
             Member {
                 peer_id: peer,
+                authenticated_static_key: node.authenticated_static_key(peer).map(MemberStaticKey),
                 instance: info
                     .map(|info| info.inst_id.to_string())
                     .unwrap_or_default(),

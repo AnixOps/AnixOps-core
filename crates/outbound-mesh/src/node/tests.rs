@@ -1507,17 +1507,14 @@ fn a_taken_id_is_replaced_at_most_once_in_ten_minutes() {
     assert_eq!(net.nodes[0].counters().id_renewals, 2);
 }
 
-/// Nodes 0 and 2 already share a relay session once node 2 has
-/// reported to the latency centre, the smallest ID (node 0). Drops it
-/// on both ends so that a test sees a handshake from the start.
+/// 清除延迟上报时建立的两端中继会话。
 fn without_relay_session(net: &mut Net) {
     let ids = [net.nodes[0].id(), net.nodes[2].id()];
     for (i, peer) in [(0, ids[1]), (2, ids[0])] {
         let node = &mut net.nodes[i];
         let key = SessionKey {
             namespace: Namespace::Relay,
-            network: node.settings.network_name.clone(),
-            peer_id: peer,
+            ..node.direct_key(peer)
         };
         node.sessions.invalidate(&key);
     }
@@ -1683,8 +1680,7 @@ fn a_relay_answer_clears_a_refusal_only_once_its_session_takes_effect() {
     without_relay_session(&mut net);
     let refused = net.nodes[0].id();
     net.nodes[2].not_native = Some((refused, net.now));
-    // The relay loses everything towards node 0: node 2 answers msg1,
-    // but its session stays pending, so the refusal stays.
+    // 中继丢弃应答期间，应答端的会话仍在等待确认。
     let wires = net.wires.clone();
     net.wires
         .retain(|&(from, _), &mut (to, _)| !(from == 1 && to == 0));
@@ -1692,13 +1688,15 @@ fn a_relay_answer_clears_a_refusal_only_once_its_session_takes_effect() {
     send(&mut net, 0, &packet);
     assert!(net.delivered.is_empty());
     assert_eq!(net.nodes[2].last_not_native(), Some(refused));
-    // With the answer through, the first packet makes it current.
+    assert_eq!(net.nodes[2].authenticated_static_key(refused), None);
     net.wires = wires;
     let answering = net.nodes[2].id();
     net.nodes[0].relays.remove(&answering);
     send(&mut net, 0, &packet);
     assert_eq!(net.delivered, vec![(2, packet)]);
     assert_eq!(net.nodes[2].last_not_native(), None);
+    let key = net.nodes[0].static_public();
+    assert_eq!(net.nodes[2].authenticated_static_key(refused), Some(key));
 }
 
 #[test]
@@ -1943,15 +1941,13 @@ fn managed_subnet_observation_distinguishes_relay_session_from_remembered_key() 
     assert_eq!(session.namespace, Namespace::Relay);
     assert_eq!(session.peer_static, after[0].announced_admitted_key);
     without_relay_session(&mut net);
+    assert_eq!(net.nodes[0].authenticated_static_key(102), None);
     assert!(net.nodes[0].managed_subnet_paths(&[prefix]).unwrap()[0]
         .end_session
         .is_none());
 }
 
-/// A `to_subnet` path ends at a subnet proxy (spec §17.2.5, size, rule
-/// 2): the SYN to a host behind it and the SYN-ACK that host sends back
-/// through the proxy both have their MSS lowered, at the points where
-/// they enter and leave the network.
+/// 子网路径在组网出入口分别降低请求与应答的 MSS（§17.2.5）。
 fn subnet_path_lowers_the_mss_both_ways(secure: bool) {
     let addresses = [
         "10.144.0.1/24",
@@ -2244,6 +2240,8 @@ fn neighbours_in_the_secure_mode_exchange_data() {
     let mut net = Net::new(&["10.144.0.1/24", "10.144.0.2/24"], true);
     net.link(0, 1);
     net.settle();
+    let key = net.nodes[1].static_public();
+    assert_eq!(net.nodes[0].authenticated_static_key(101), Some(key));
     for _ in 0..4 {
         net.tick(Duration::from_secs(1));
     }
@@ -2251,6 +2249,8 @@ fn neighbours_in_the_secure_mode_exchange_data() {
     net.nodes[1].send_ip(&packet, net.now).unwrap();
     net.settle();
     assert_eq!(net.delivered, vec![(0, packet)]);
+    unlink(&mut net, 0, 1);
+    assert_eq!(net.nodes[0].authenticated_static_key(101), None);
 }
 
 #[test]
