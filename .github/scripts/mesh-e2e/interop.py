@@ -281,12 +281,13 @@ def stream(lab, client, server, address, port=STREAM_PORT):
 
 
 def ours(lab, machine, name, address, *, network=NETWORK, secure=False, cipher="aes-gcm",
-         peers=(), listen=True, relay=None, secret=None, advertise=(), debug=False):
+         peers=(), listen=True, relay=None, secret=None, advertise=(), debug=False,
+         role="full"):
     """An `anixops-mesh run` node in the original's mode: a legacy network,
     default handshake or secure mode."""
     config = mesh_config(lab, name, network, va(address), kind="legacy", secure=secure,
                          cipher=None if secure else cipher, peers=peers, listen=listen,
-                         relay=relay, secret=secret, advertise=advertise)
+                         relay=relay, secret=secret, advertise=advertise, role=role)
     return lab.node(machine, name, config, debug=debug).start()
 
 
@@ -445,6 +446,115 @@ def i12_automatic_direct(lab):
                   "Z gone from Y's neighbours")
     x_m.reach(V2, 20)
     y_m.reach(V1, 20)
+
+
+def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listeners=("tcp", "udp"),
+                  stun_server=False):
+    """Y (ours, role access, no listener, only peer Z) wants a direct link to
+    X, a listening full node on the same segment, while Z (original, the
+    bootstrap) is the only relay. Access nodes try on demand (spec §20.2): Y
+    pings X, which makes X a member with recent traffic. Y's status must show
+    X as connection `direct`, hops 0, `direct.state = connected`. On failure
+    the error carries Y's `members`/`direct` entry and the end of Y's stderr
+    (punch debug lines). With `stun_server` Y lists one public node of ours
+    (a separate network, not a member) in `node.stun`, and X uses it too: the
+    original Z does not answer STUN, so Y's only STUN source is that one
+    server, from which its mapped address is known but cone and symmetric
+    cannot be told apart."""
+    x_m, z_m = lab.machine("x"), lab.machine("z")
+    lab.segment("wan1", WAN1)
+    _, wx = lab.attach(x_m, "wan1", 1)
+    if nat:
+        # Y behind a cone NAT router on wan1; X and Z are public on wan1.
+        y_m = nat_router(lab, "y", 12, "192.168.22", "y")
+    else:
+        y_m = lab.machine("y")
+        lab.attach(y_m, "wan1", 2)
+    _, wz = lab.attach(z_m, "wan1", 3)
+    start_peer(lab, z_m, "Z", va(V3), listeners=z_listeners)
+    stun = []
+    if stun_server:
+        s_m = lab.machine("s")
+        _, ws = lab.attach(s_m, "wan1", 4)
+        ours(lab, s_m, "S", "10.126.127.4", network="lab-stun", listen=True)
+        stun = [f"{ws}:{LISTEN_PORT}"]
+    if x_ours:
+        ours(lab, x_m, "X", V1, peers=[(wz, "tcp")], listen=True)
+    else:
+        # With a STUN server X also has hole punching on, as in I13.
+        start_peer(lab, x_m, "X", va(V1), dial=[(wz, "tcp")], listeners=x_listeners, punch=stun)
+    if stun_server:
+        config = mesh_config(lab, "Y", NETWORK, va(V2), kind="legacy", secure=False,
+                             cipher="aes-gcm", peers=[(wz, "tcp")], listen=False,
+                             role="access", node_extra={"stun": stun})
+        y = lab.node(y_m, "Y", config, debug=True).start()
+    else:
+        y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=False, role="access", debug=True)
+    reach(lab, y_m, V1)
+
+    def x_member(status):
+        # Members carry no virtual address in the status line. Z is Y's
+        # configured peer (direct.method null); X is the member Y reached by
+        # its own attempt (direct.method listener or punch).
+        for member in (status or {}).get("members", []):
+            if (member.get("direct") or {}).get("method") in ("listener", "punch"):
+                return member
+        return None
+
+    def is_direct_x(status):
+        member = x_member(status)
+        return bool(member) and member.get("connection") == "direct" and member.get("hops") == 0 \
+            and (member.get("direct") or {}).get("state") == "connected"
+
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline:
+        y_m.ping(V1)  # traffic keeps X inside the on-demand window
+        if is_direct_x(y.last_status()):
+            return
+        if exited(y):
+            raise LabError(f"Y exited {y.process.returncode}")
+        time.sleep(1)
+    status = y.last_status() or {}
+    tail = "\n".join(y.stderr_lines_all()[-80:])
+    raise LabError(
+        f"Y never reached X directly within 75 s. X member entry: {json.dumps(x_member(status))}; "
+        f"nat: {json.dumps(status.get('nat'))}; direct: {json.dumps(status.get('direct'))}; "
+        f"neighbours: {status.get('neighbours')}; all members: {json.dumps(status.get('members'))}\n"
+        f"--- last 80 stderr lines of Y\n{tail}")
+
+
+def i14_access_direct_original(lab):
+    """Our access node, an original relay, an original listening full node."""
+    access_direct(lab, x_ours=False)
+
+
+def i15_access_direct_ours(lab):
+    """As I14 with X ours (full, legacy, listening): tells whether the
+    problem is specific to the original peer."""
+    access_direct(lab, x_ours=True)
+
+
+def i16_nat_access_both(lab):
+    """As I14 with Y behind a cone NAT router; X (original, tcp + udp
+    listeners) and Z (original) are public on wan1."""
+    access_direct(lab, x_ours=False, nat=True)
+
+
+def i17_nat_access_udp(lab):
+    """As I16 with X listening on UDP only."""
+    access_direct(lab, x_ours=False, nat=True, x_listeners=("udp",))
+
+
+def i18_nat_access_no_listener(lab):
+    """As I16 with X having no listener (it only dials Z): Y needs NAT
+    measurement and a punch."""
+    access_direct(lab, x_ours=False, nat=True, x_listeners=(), stun_server=True)
+
+
+def i19_nat_access_tcp_relay(lab):
+    """As I16 with Z listening on TCP only: NAT measurement when the only
+    peer link is TCP."""
+    access_direct(lab, x_ours=False, nat=True, z_listeners=("tcp",))
 
 
 def nat_router(lab, name, wan_host, lan_base, host_name):
@@ -660,6 +770,12 @@ ENABLED = {
     "I09": (i09_secret_mismatch, "网络密钥不一致：不通，且我方节点明确报告原因", ["R2"]),
     "I10": (i10_explicit_unencrypted, "显式不加密：两端都选择不加密时互通", ["R1", "R14"]),
     "I13": (i13_nat_punch, "原版节点与我方节点各在锥形 NAT 后，经打洞直连", ["R1", "R7"]),
+    "I14": (i14_access_direct_original, "我方 access 节点经原版中转，自动直连原版监听的完整节点", ["R1", "R7", "R10"]),
+    "I15": (i15_access_direct_ours, "我方 access 节点经原版中转，自动直连我方监听的完整节点", ["R1", "R7", "R10"]),
+    "I16": (i16_nat_access_both, "我方 access 节点在锥形 NAT 后，自动直连公网上原版监听（TCP+UDP）的完整节点", ["R1", "R7", "R10"]),
+    "I17": (i17_nat_access_udp, "同 I16，原版完整节点只监听 UDP", ["R1", "R7", "R10"]),
+    "I18": (i18_nat_access_no_listener, "同 I16，原版完整节点无监听（只拨 Z）：需要 NAT 测量与打洞", ["R1", "R7", "R10"]),
+    "I19": (i19_nat_access_tcp_relay, "同 I16，Z 只监听 TCP：唯一的对端链路为 TCP 时 NAT 测量是否可行", ["R1", "R7", "R10"]),
     "I12": (i12_automatic_direct, "原版节点与我方节点只配同一个引导对端，仍自动直连", ["R1", "R7"]),
 }
 

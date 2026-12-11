@@ -173,6 +173,11 @@ class Node:
             return [line.rstrip("\n") for line in handle
                     if line.strip() and not line.startswith("mesh: debug:")]
 
+    def stderr_lines_all(self):
+        """Every non-empty stderr line, diagnostic lines included."""
+        with open(self.stderr_path, encoding="utf-8", errors="replace") as handle:
+            return [line.rstrip("\n") for line in handle if line.strip()]
+
     def stderr_json(self):
         """The last stderr line as JSON (the exit contract), or None."""
         lines = [line.strip() for line in self.stderr_lines()]
