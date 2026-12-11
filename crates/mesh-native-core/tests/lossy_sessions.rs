@@ -539,17 +539,29 @@ fn establish(
 }
 
 fn exchange(sender: &mut Node, receiver: &mut Node, clock: Clock, id: u32, link: &mut Link) {
-    let frames: Vec<_> = (id..id + 8).map(|id| sender.send(clock, id).0).collect();
+    const BURST: usize = 8;
+    let mut ids = id..id + BURST as u32;
+    let frames: Vec<_> = ids.clone().map(|id| sender.send(clock, id).0).collect();
     let expected = receiver.delivered.len() + frames.len();
+    let mut seen = [false; BURST];
     for offset in link.flight(&frames, false) {
-        let _ = receiver.receive(clock, &frames[offset]);
+        assert_eq!(
+            receiver.receive(clock, &frames[offset]),
+            (!seen[offset]).then_some(PacketKind::Data),
+            "arrival of packet {offset} in lossy flight",
+        );
+        seen[offset] = true;
     }
     // Deliver each original once after recovery, including any already seen copies.
-    for frame in &frames {
-        let _ = receiver.receive(clock, frame);
+    for (offset, (frame, seen)) in frames.iter().zip(seen).enumerate() {
+        assert_eq!(
+            receiver.receive(clock, frame),
+            (!seen).then_some(PacketKind::Data),
+            "arrival of packet {offset} after recovery",
+        );
     }
     assert_eq!(receiver.delivered.len(), expected);
-    assert!((id..id + 8).all(|id| receiver.delivered.contains(&id)));
+    assert!(ids.all(|id| receiver.delivered.contains(&id)));
 }
 
 fn assert_current(nodes: (&mut Node, &mut Node), clock: Clock, ids: [u32; 2]) {

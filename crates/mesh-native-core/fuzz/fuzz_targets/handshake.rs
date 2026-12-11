@@ -30,6 +30,9 @@ fn flip(message: &mut [u8], selector: u16, mask: u8) {
 // Raw branches use the independent V4 vector's context so corpus entries can authenticate.
 const VECTOR_SENDER: u32 = 0x1122_3344;
 const VECTOR_RECEIVER: u32 = 0x5566_7788;
+const V4_INITIATION_SEED: &[u8] = include_bytes!("../corpus/handshake/v4-message1");
+const V4_RESPONSE_SEED: &[u8] = include_bytes!("../corpus/handshake/v4-message2");
+const V4_WRONG_SE_SEED: &[u8] = include_bytes!("../corpus/handshake/v4-message2-wrong-se");
 
 fn vector_bytes<const N: usize>(start: u8) -> [u8; N] {
     std::array::from_fn(|index| start + index as u8)
@@ -47,6 +50,10 @@ fn receive_raw(input: &[u8]) {
     let responder_static = X25519Secret::from_bytes(&SecretBytes::new(vector_bytes(96)));
     let result = Responder::receive(&network, &responder_static, VECTOR_SENDER, input)
         .and_then(|pending| pending.admit(|_| true));
+    // The first four seed bytes select the fuzz behavior and are outside the transcript.
+    if input == &V4_INITIATION_SEED[4..] {
+        assert!(result.is_ok(), "V4 initiation must authenticate");
+    }
     if let Ok(responder) = result {
         let received = responder.initiation();
         assert_eq!(received.sender_index, VECTOR_SENDER);
@@ -77,7 +84,14 @@ fn finish_raw(input: &[u8]) {
         },
     )
     .unwrap();
-    if let Ok(completed) = initiator.finish(VECTOR_RECEIVER, VECTOR_SENDER, input) {
+    let result = initiator.finish(VECTOR_RECEIVER, VECTOR_SENDER, input);
+    if input == &V4_RESPONSE_SEED[4..] {
+        assert!(result.is_ok(), "V4 response must authenticate");
+    }
+    if input == &V4_WRONG_SE_SEED[4..] {
+        assert!(result.is_err(), "V4 response with the wrong se must fail");
+    }
+    if let Ok(completed) = result {
         let received = completed.response();
         assert_eq!(received.sender_index, VECTOR_RECEIVER);
         assert_eq!(received.receiver_index, VECTOR_SENDER);

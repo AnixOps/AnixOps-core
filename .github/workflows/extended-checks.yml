@@ -136,7 +136,41 @@ jobs:
           path: ${{ matrix.crate }}/fuzz/artifacts
           if-no-files-found: ignore
 
+  pr-scope:
+    name: Identify mesh-only pull requests
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mesh_only: ${{ steps.paths.outputs.mesh_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: paths
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Include both paths of a rename, even when one crosses the crate boundary.
+          git diff --no-renames --name-only -z "${BASE_SHA}...${HEAD_SHA}" > "${RUNNER_TEMP}/pr-paths"
+          mesh_only=false
+          while IFS= read -r -d '' path; do
+            if [[ "${path}" != crates/mesh-native-core/* ]]; then
+              mesh_only=false
+              break
+            fi
+            mesh_only=true
+          done < "${RUNNER_TEMP}/pr-paths"
+          echo "mesh_only=${mesh_only}" >> "${GITHUB_OUTPUT}"
+
   client-interop:
+    needs: pr-scope
+    if: ${{ !cancelled() && needs.pr-scope.outputs.mesh_only != 'true' }}
     name: Client interop (third-party clients)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -228,6 +262,7 @@ jobs:
     timeout-minutes: 5
     if: ${{ always() }}
     needs:
+      - pr-scope
       - h2-mitm-fuzz
       - client-interop
       - capture-overhead
@@ -237,7 +272,10 @@ jobs:
         shell: bash
         env:
           INCLUDE_SHARED: ${{ !inputs.skip_openwrt_and_capture && github.event_name != 'pull_request' }}
+          RESULT_SCOPE: ${{ needs.pr-scope.result }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
           RESULT_FUZZ: ${{ needs.h2-mitm-fuzz.result }}
+          INTEROP_REQUIRED: ${{ needs.pr-scope.outputs.mesh_only != 'true' }}
           RESULT_INTEROP: ${{ needs.client-interop.result }}
           RESULT_CAPTURE: ${{ needs.capture-overhead.result }}
           RESULT_OPENWRT: ${{ needs.openwrt-full.result }}
@@ -264,8 +302,9 @@ jobs:
             echo "| Job | Required | Result |"
             echo "| --- | --- | --- |"
           } >> "${GITHUB_STEP_SUMMARY}"
+          check "Identify mesh-only pull requests" "${RESULT_SCOPE}" "${IS_PR}"
           check "HTTP/2 MITM fuzz" "${RESULT_FUZZ}" true
-          check "Client interop" "${RESULT_INTEROP}" true
+          check "Client interop" "${RESULT_INTEROP}" "${INTEROP_REQUIRED}"
           check "Capture gates (overhead)" "${RESULT_CAPTURE}" "${INCLUDE_SHARED}"
           check "OpenWrt installation tests (full)" "${RESULT_OPENWRT}" "${INCLUDE_SHARED}"
           if [[ "${#failures[@]}" -gt 0 ]]; then
