@@ -59,8 +59,7 @@ use crate::secure::messages::Action as SessionAction;
 use crate::secure::noise::{KeyPair, LEN};
 use crate::secure::session::{Namespace, SessionKey, Sessions};
 use crate::waypoint::{self, Capabilities};
-use crate::wire::header::relay_in_place;
-use crate::wire::{flags, packet_type, NodeHeader, HEADER_LEN};
+use crate::wire::{flags, header::relay_in_place, packet_type, NodeHeader, HEADER_LEN};
 
 /// The driver's name for one connection.
 pub type ConnId = u64;
@@ -618,13 +617,14 @@ impl Facts for NodeFacts<'_> {
         routes.get(&to).map(|route| route.hops)
     }
 
-    fn advertiser(&self, subnet: &IpNet) -> Option<u32> {
-        self.routes
-            .lookup_by(subnet.network(), |peer| {
-                self.own.get(&peer.0).map(|route| route.hops)
-            })
-            .ok()
-            .map(|peer| peer.0)
+    fn advertiser(&self, subnet: &IpNet, bidirectional: bool) -> Option<u32> {
+        let hops = |peer: PeerId| self.own.get(&peer.0).map(|route| route.hops);
+        let peer = if bidirectional {
+            self.routes.sole_advertiser(*subnet, hops)?
+        } else {
+            self.routes.lookup_by(subnet.network(), hops).ok()?
+        };
+        Some(peer.0)
     }
 
     fn unverified_direct(&self) -> bool {

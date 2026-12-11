@@ -566,8 +566,8 @@ pub trait Facts {
     fn relays(&self, id: u32) -> bool;
     /// Hops of the default route between two nodes, if any.
     fn hops(&self, from: u32, to: u32) -> Option<u32>;
-    /// The advertiser in use for `subnet` (spec §15.2).
-    fn advertiser(&self, subnet: &IpNet) -> Option<u32>;
+    /// 单向取网段起点的通告者，双向仅在各目的选中同一通告者时返回该节点。
+    fn advertiser(&self, subnet: &IpNet, bidirectional: bool) -> Option<u32>;
     /// Secure mode without `native_keys`: a direct destination falls back
     /// (spec §17.2.5, inner packet).
     fn unverified_direct(&self) -> bool;
@@ -1189,8 +1189,8 @@ impl PathRuntime {
     /// How to send an IP packet to `destination` (an address) that goes to
     /// node `b`, whose virtual addresses are `owner` (spec §17.2.2). `member`
     /// tells whether `destination` is a member's virtual address. `None`
-    /// when no path matches. A subnet path whose advertiser changed is
-    /// judged again first.
+    /// when no path matches.
+    /// 单向子网路径随当前报文的通告者重判，双向路径按整段选路汇总。
     pub fn outbound(
         &mut self,
         destination: IpAddr,
@@ -1201,8 +1201,11 @@ impl PathRuntime {
         now: Instant,
     ) -> Option<Outbound> {
         let index = self.find(destination, member, owner)?;
-        if self.entries[index].destination != Some(b) {
-            self.entries[index].destination = Some(b);
+        let entry = &mut self.entries[index];
+        let aggregate =
+            entry.path.bidirectional && matches!(entry.path.target, PathTarget::Subnet(_));
+        if !aggregate && entry.destination != Some(b) {
+            entry.destination = Some(b);
             self.evaluate(facts, now);
         }
         let entry = &mut self.entries[index];
@@ -1351,10 +1354,13 @@ fn judge(
 ) {
     let destination = match entry.path.target {
         PathTarget::Peer(address) => single(facts.owners(address)),
+        // TODO(kalijerry, replace with per-destination states in T17 part 5): 多通告者优先报告能力未确认。
+        PathTarget::Subnet(_) if entry.path.bidirectional && !facts.secure_mode() => None,
+        PathTarget::Subnet(subnet) if entry.path.bidirectional => facts.advertiser(&subnet, true),
         PathTarget::Subnet(subnet) => entry
             .destination
             .filter(|b| facts.reachable(*b))
-            .or_else(|| facts.advertiser(&subnet)),
+            .or_else(|| facts.advertiser(&subnet, false)),
     };
     entry.destination = destination;
     if entry.path.bidirectional {
@@ -1593,6 +1599,7 @@ mod tests {
         not_relaying: BTreeSet<u32>,
         unverified_direct: bool,
         secure_mode: bool,
+        advertisements: Vec<(IpNet, u32, u32)>,
     }
 
     fn address(id: u32) -> IpAddr {
@@ -1608,6 +1615,7 @@ mod tests {
                 not_relaying: BTreeSet::new(),
                 unverified_direct: false,
                 secure_mode: true,
+                advertisements: Vec::new(),
             }
         }
     }
@@ -1635,8 +1643,8 @@ mod tests {
         fn hops(&self, from: u32, to: u32) -> Option<u32> {
             Some(u32::from(from != to))
         }
-        fn advertiser(&self, _subnet: &IpNet) -> Option<u32> {
-            Some(B)
+        fn advertiser(&self, subnet: &IpNet, bidirectional: bool) -> Option<u32> {
+            self.test_advertiser(*subnet, bidirectional)
         }
         fn unverified_direct(&self) -> bool {
             self.unverified_direct

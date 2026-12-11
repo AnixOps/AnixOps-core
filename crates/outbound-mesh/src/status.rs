@@ -33,16 +33,26 @@ pub const MAX_MANAGED_NETWORKS: usize = 64;
 pub const BIDIRECTIONAL_FEATURE: &str = "mesh_path_bidirectional";
 pub const BIDIRECTIONAL_UNSUPPORTED: &str = "mesh_path_bidirectional_unsupported";
 
-/// 受管入口须在反序列化填入缺省值前区分字段省略与显式关闭。
+/// 受管入口在反序列化前检查显式双向字段，并拒绝可绕过字段检查的位置数组。
 pub fn has_bidirectional_config(network: &serde_json::Map<String, serde_json::Value>) -> bool {
-    network
+    if network
         .get("node")
         .is_some_and(|node| node.get("bidirectional_waypoint").is_some())
-        || network
-            .get("routing")
-            .and_then(|routing| routing.get("paths"))
+    {
+        return true;
+    }
+    let Some(routing) = network.get("routing") else {
+        return false;
+    };
+    routing.is_array()
+        || routing
+            .get("paths")
             .and_then(serde_json::Value::as_array)
-            .is_some_and(|paths| paths.iter().any(|path| path.get("bidirectional").is_some()))
+            .is_some_and(|paths| {
+                paths
+                    .iter()
+                    .any(|path| path.is_array() || path.get("bidirectional").is_some())
+            })
 }
 
 /// Prefix of a managed network's tag: `mesh-<region code>`.
