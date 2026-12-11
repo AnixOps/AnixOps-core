@@ -457,9 +457,10 @@ def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listener
     X as connection `direct`, hops 0, `direct.state = connected`. On failure
     the error carries Y's `members`/`direct` entry and the end of Y's stderr
     (punch debug lines). With `stun_server` Y lists one public node of ours
-    (a separate network, not a member) in `node.stun`: the original Z does
-    not answer STUN, so Y's only STUN source is that one server, from which
-    its mapped address is known but cone and symmetric cannot be told apart."""
+    (a separate network, not a member) in `node.stun`, and X uses it too: the
+    original Z does not answer STUN, so Y's only STUN source is that one
+    server, from which its mapped address is known but cone and symmetric
+    cannot be told apart."""
     x_m, z_m = lab.machine("x"), lab.machine("z")
     lab.segment("wan1", WAN1)
     _, wx = lab.attach(x_m, "wan1", 1)
@@ -471,17 +472,21 @@ def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listener
         lab.attach(y_m, "wan1", 2)
     _, wz = lab.attach(z_m, "wan1", 3)
     start_peer(lab, z_m, "Z", va(V3), listeners=z_listeners)
-    if x_ours:
-        ours(lab, x_m, "X", V1, peers=[(wz, "tcp")], listen=True)
-    else:
-        start_peer(lab, x_m, "X", va(V1), dial=[(wz, "tcp")], listeners=x_listeners)
+    stun = []
     if stun_server:
         s_m = lab.machine("s")
         _, ws = lab.attach(s_m, "wan1", 4)
         ours(lab, s_m, "S", "10.126.127.4", network="lab-stun", listen=True)
+        stun = [f"{ws}:{LISTEN_PORT}"]
+    if x_ours:
+        ours(lab, x_m, "X", V1, peers=[(wz, "tcp")], listen=True)
+    else:
+        # With a STUN server X also has hole punching on, as in I13.
+        start_peer(lab, x_m, "X", va(V1), dial=[(wz, "tcp")], listeners=x_listeners, punch=stun)
+    if stun_server:
         config = mesh_config(lab, "Y", NETWORK, va(V2), kind="legacy", secure=False,
                              cipher="aes-gcm", peers=[(wz, "tcp")], listen=False,
-                             role="access", node_extra={"stun": [f"{ws}:{LISTEN_PORT}"]})
+                             role="access", node_extra={"stun": stun})
         y = lab.node(y_m, "Y", config, debug=True).start()
     else:
         y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=False, role="access", debug=True)
