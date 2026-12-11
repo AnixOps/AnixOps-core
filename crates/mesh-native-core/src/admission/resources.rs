@@ -7,6 +7,8 @@ use std::net::IpAddr;
 
 pub use crate::fragment::Platform;
 
+pub(super) const COOKIE_RATE_WINDOW_MS: u64 = 1_000;
+
 /// Fixed responder, initiator and listener budgets from §§3.7, 7.2 and 7.3.
 #[derive(Clone, Copy)]
 pub struct AdmissionConfig {
@@ -16,7 +18,7 @@ pub struct AdmissionConfig {
     pub(super) pending_initiations: usize,
     pending_packets_per_peer: usize,
     pub(super) inbound_connection_slots: Option<usize>,
-    cookie_replies_per_class: usize,
+    pub(super) cookie_replies_per_class: usize,
     stage_a_direct_rate: u32,
     stage_a_subnet_rate: u32,
     stage_a_forwarded_rate: u32,
@@ -142,6 +144,12 @@ impl Meters {
             self.entries.insert(key, (next, rate));
         })
     }
+
+    fn take(&mut self, key: Origin, now: u64, rate: u32) -> bool {
+        self.prepare(key, now, rate)
+            .map(|commit| commit())
+            .is_some()
+    }
 }
 
 pub struct Resources {
@@ -228,7 +236,7 @@ impl Resources {
             _ => return false,
         };
         self.replies
-            .retain(|(at, _, _)| now.saturating_sub(*at) < 1000);
+            .retain(|(at, _, _)| now.saturating_sub(*at) < COOKIE_RATE_WINDOW_MS);
         let in_class = self
             .replies
             .iter()
@@ -244,22 +252,18 @@ impl Resources {
 
     pub fn stage_a(&mut self, now: u64, source: Source, known: Known) -> bool {
         let (origin, group) = source_groups(source, known != Known::Unknown);
-        let (key, rate, subnet) = if matches!(group, Origin::Link(_)) {
-            (group, self.config.stage_a_forwarded_rate, None)
-        } else {
-            (origin, self.config.stage_a_direct_rate, Some(group))
-        };
-        let Some(primary) = self.primary.prepare(key, now, rate) else {
+        let config = &self.config;
+        if matches!(group, Origin::Link(_)) {
+            return self.primary.take(group, now, config.stage_a_forwarded_rate);
+        }
+        let Some(primary) = self
+            .primary
+            .prepare(origin, now, config.stage_a_direct_rate)
+        else {
             return false;
         };
-        if let Some(subnet) = subnet {
-            let Some(aggregate) =
-                self.aggregate
-                    .prepare(subnet, now, self.config.stage_a_subnet_rate)
-            else {
-                return false;
-            };
-            aggregate();
+        if !self.aggregate.take(group, now, config.stage_a_subnet_rate) {
+            return false;
         }
         primary();
         true
@@ -284,9 +288,7 @@ impl Resources {
 
     pub fn stage_c(&mut self, now: u64, node: u32) -> bool {
         self.members
-            .prepare(Origin::Link(node), now, self.config.stage_c_per_member_rate)
-            .map(|commit| commit())
-            .is_some()
+            .take(Origin::Link(node), now, self.config.stage_c_per_member_rate)
     }
 
     pub fn stage_d(&mut self, now: u64, known: Known) -> bool {

@@ -59,8 +59,9 @@ fn inspect<Message>(
     wire: &[u8],
 ) -> Disposition {
     let parsed = Fragment::parse(wire, source.carrier(1200)).expect("valid test fragment");
+    let ingress = source.ingress_key(now_ms, None).expect("datagram source");
     gate.admission_mut()
-        .inspect_first(now_ms, source, &unknown, &parsed, salt)
+        .inspect_first(now_ms, &ingress, &unknown, &parsed, salt)
 }
 
 fn proceed(disposition: Disposition) -> AdmittedSlot {
@@ -200,13 +201,35 @@ fn tcp_connections() -> InboundConnections {
     InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap()
 }
 
-fn tcp_slot(gate: &mut Driver<u32>, now_ms: u64, address: SocketAddr, index: u32) -> AdmittedSlot {
-    proceed(inspect(
-        gate,
-        now_ms,
-        Source::Tcp(address),
-        &tcp_packet(index),
-    ))
+fn tcp_slot(
+    gate: &mut Driver<u32>,
+    now_ms: u64,
+    address: SocketAddr,
+    index: u32,
+    connection: &ConnectionState,
+) -> AdmittedSlot {
+    use mesh_native_core::fragment::{Platform, ReassemblyPool, Receive};
+
+    let source = Source::Tcp(address);
+    let wire = tcp_packet(index);
+    let parsed = Fragment::parse(&wire, source.carrier(1200)).expect("valid TCP fragment");
+    let ingress = source
+        .ingress_key(now_ms, Some(connection))
+        .expect("live connection");
+    let context = proceed(
+        gate.admission_mut()
+            .inspect_first(now_ms, &ingress, &unknown, &parsed, salt),
+    );
+    let fragment = parsed
+        .authenticate(|f| key().verifies_mac1(f.mac1_input(), f.mac1()))
+        .unwrap();
+    let mut pool = ReassemblyPool::new(Platform::Ios);
+    let Receive::Complete(message) =
+        pool.receive(ingress, fragment, now_ms, |_, _, _| Some(context), |_, _| false)
+    else {
+        panic!("expected complete TCP message 1");
+    };
+    message.context
 }
 
 #[test]
@@ -223,7 +246,7 @@ fn v25_bound_connection_requires_the_identified_static_key() {
         wall,
     };
     for index in 1..=4 {
-        let first = tcp_slot(&mut gate, 0, address, index);
+        let first = tcp_slot(&mut gate, 0, address, index, &connection);
         assert_eq!(
             gate.try_enqueue(0, first, 1, Some(&mut connection)),
             ConnectionAction::Allow
@@ -259,7 +282,7 @@ fn queued_message_cannot_bind_a_replacement_connection_at_the_same_address() {
     let addr = "192.0.2.15:5353".parse().unwrap();
     let mut original = ConnectionState::open(connections.try_acquire(addr, &unknown).unwrap());
     let mut gate = gate();
-    let first = tcp_slot(&mut gate, 0, addr, 1);
+    let first = tcp_slot(&mut gate, 0, addr, 1, &original);
     assert_eq!(
         gate.try_enqueue(0, first, 1, Some(&mut original)),
         ConnectionAction::Allow
@@ -287,6 +310,30 @@ fn unknown(_: Source) -> Known {
 }
 
 #[test]
+fn message_from_a_closed_connection_cannot_spend_the_replacement_connections_quota() {
+    let mut connections = tcp_connections();
+    let address = "192.0.2.15:5353".parse().unwrap();
+    let mut gate = gate();
+    let original = ConnectionState::open(connections.try_acquire(address, &unknown).unwrap());
+    let old = tcp_slot(&mut gate, 0, address, 1, &original);
+    drop(original);
+    let mut replacement =
+        ConnectionState::open(connections.try_acquire(address, &unknown).unwrap());
+    assert_eq!(
+        gate.try_enqueue(0, old, 1, Some(&mut replacement)),
+        ConnectionAction::Drop
+    );
+    assert!(gate.dequeue(0).is_none());
+    for index in 2..=4 {
+        let fresh = tcp_slot(&mut gate, 0, address, index, &replacement);
+        assert_eq!(
+            gate.try_enqueue(0, fresh, 1, Some(&mut replacement)),
+            ConnectionAction::Allow
+        );
+    }
+}
+
+#[test]
 fn full_queue_challenges_and_dequeue_starts_the_cookie_cooldown() {
     let mut gate = gate();
     let probe = Source::Udp("198.51.100.9:5353".parse().unwrap());
@@ -299,7 +346,7 @@ fn full_queue_challenges_and_dequeue_starts_the_cookie_cooldown() {
         if index == 3 {
             drop(proceed(inspect(&mut gate, 0, probe, &udp_first(90))));
         }
-        let slot = tcp_slot(&mut gate, 0, address, index as u32 + 1);
+        let slot = tcp_slot(&mut gate, 0, address, index as u32 + 1, connection);
         assert_eq!(
             gate.try_enqueue(0, slot, index as u32, Some(connection)),
             ConnectionAction::Allow
@@ -316,7 +363,7 @@ fn full_queue_challenges_and_dequeue_starts_the_cookie_cooldown() {
 
     let fifth = "203.0.113.5:5353".parse().unwrap();
     let mut connection = ConnectionState::open(connections.try_acquire(fifth, &unknown).unwrap());
-    let slot = tcp_slot(&mut gate, 100, fifth, 5);
+    let slot = tcp_slot(&mut gate, 100, fifth, 5, &connection);
     assert_eq!(
         gate.try_enqueue_with(100, slot, Some(&mut connection), || {
             panic!("full queue constructed worker payload")
@@ -340,7 +387,7 @@ fn full_queue_challenges_and_dequeue_starts_the_cookie_cooldown() {
         Disposition::Proceed(_)
     ));
 
-    let slot = tcp_slot(&mut gate, 10_200, fifth, 6);
+    let slot = tcp_slot(&mut gate, 10_200, fifth, 6, &connection);
     assert_eq!(
         gate.try_enqueue_with(10_200, slot, Some(&mut connection), || 6),
         ConnectionAction::Allow
@@ -359,6 +406,7 @@ fn reassembled_message_runs_through_the_driver_and_is_replay_protected() {
 
     for index in 1..=2 {
         let now = u64::from(index);
+        let ingress = source.ingress_key(now, None).unwrap();
         let wire = udp_first(index);
         let fragment = Fragment::parse(&wire, source.carrier(1200)).unwrap();
         let mut slot = None;
@@ -366,7 +414,7 @@ fn reassembled_message_runs_through_the_driver_and_is_replay_protected() {
             .authenticate(|f| {
                 slot = match driver
                     .admission_mut()
-                    .inspect_first(now, source, &unknown, f, salt)
+                    .inspect_first(now, &ingress, &unknown, f, salt)
                 {
                     Disposition::Proceed(context) => Some(context),
                     _ => None,
@@ -375,7 +423,7 @@ fn reassembled_message_runs_through_the_driver_and_is_replay_protected() {
             })
             .unwrap();
         assert!(matches!(
-            pool.receive(source, first, now, |_, _, _| slot, |_, _| false),
+            pool.receive(ingress.clone(), first, now, |_, _, _| slot, |_, _| false),
             Receive::Pending
         ));
 
@@ -387,7 +435,7 @@ fn reassembled_message_runs_through_the_driver_and_is_replay_protected() {
         let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
         let Receive::Complete(message) = driver
             .admission_mut()
-            .receive_tail(&mut pool, now, source, tail)
+            .receive_tail(&mut pool, now, &ingress, tail)
         else {
             panic!("both fragments cover the complete authenticated message");
         };

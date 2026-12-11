@@ -10,6 +10,8 @@ use std::net::{IpAddr, SocketAddr};
 #[derive(Default)]
 pub struct EndpointEvidence<'a> {
     pub sessions: &'a [(SocketAddr, u32)],
+    /// Endpoint IP, member ID, and independent AddrPing verification status.
+    /// An existing session at the same IP also verifies the member's ownership.
     pub registered: &'a [(IpAddr, u32, bool)],
     pub enabled_relay_peers: &'a [u32],
 }
@@ -36,11 +38,10 @@ impl SourceClassifier for EndpointEvidence<'_> {
                     (endpoint == ip && (!verified_only || verified)).then_some(peer)
                 })
         };
-        if let Some(owner @ Known::Member(_)) = owner(ip, sessions(true)) {
-            return owner;
+        if let Some(exact) = owner(ip, sessions(true)) {
+            return exact;
         }
-        owner(ip, registrations(true))
-            .or_else(|| owner(ip, sessions(false)))
+        owner(ip, registrations(true).chain(sessions(false)))
             .or_else(|| owner(ip, registrations(false)))
             .unwrap_or(Known::Unknown)
     }

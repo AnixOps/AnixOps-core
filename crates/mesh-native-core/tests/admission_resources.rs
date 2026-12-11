@@ -143,6 +143,24 @@ fn stage_a_limits_ipv6_prefixes_and_scales_with_relay_profile() {
 }
 
 #[test]
+fn subnet_rejections_leave_the_source_burst_available() {
+    let mut resources = Resources::new(AdmissionConfig::IOS);
+    for host in 1..=4 {
+        for _ in 0..4 {
+            assert!(resources.stage_a(0, udp(1, host), Known::Unknown));
+        }
+    }
+    let new_source = udp(1, 5);
+    for _ in 0..4 {
+        assert!(!resources.stage_a(1, new_source, Known::Unknown));
+    }
+    // At eight tokens per second, the subnet has recovered four tokens.
+    for _ in 0..4 {
+        assert!(resources.stage_a(500, new_source, Known::Unknown));
+    }
+}
+
+#[test]
 fn only_known_peers_borrow_and_stage_c_is_per_node() {
     let mut r = Resources::new(AdmissionConfig::IOS);
     for _ in 0..40 {

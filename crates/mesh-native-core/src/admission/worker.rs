@@ -142,6 +142,19 @@ impl ConnectionState {
         }
     }
 
+    pub(super) fn ingress_epoch(&self, now_ms: u64) -> Option<&Arc<()>> {
+        let allowed = match self.binding {
+            Some(binding) => now_ms.saturating_sub(binding.created_ms) < SESSION_LIFETIME_MS,
+            None => self.permit.is_some(),
+        };
+        allowed.then_some(&self.epoch)
+    }
+
+    pub(super) fn matches_epoch(&mut self, now_ms: u64, epoch: &Arc<()>) -> bool {
+        self.expire_if_due(now_ms);
+        Arc::ptr_eq(&self.epoch, epoch)
+    }
+
     pub(super) fn admit(&mut self, now_ms: u64) -> ConnectionAction {
         self.expire_if_due(now_ms);
         if self.binding.is_none() {
@@ -220,15 +233,15 @@ impl StageState<'_> {
         &mut self,
         stage: &StageB,
     ) -> Result<Option<&mut ConnectionState>, ConnectionAction> {
-        if !self.admission.owns(&stage.first) {
+        if !self.admission.owns(stage) {
             return Err(Drop);
         }
-        let Some(epoch) = &stage.connection_epoch else {
+        let Some(epoch) = &stage.key.epoch else {
             return Ok(None);
         };
         let state = self.connection.as_deref_mut().ok_or(Drop)?;
-        state.expire_if_due(self.at.monotonic_ms);
-        Arc::ptr_eq(&state.epoch, epoch)
+        state
+            .matches_epoch(self.at.monotonic_ms, epoch)
             .then_some(Some(state))
             .ok_or(Drop)
     }
@@ -250,7 +263,7 @@ impl StageB {
         let _ = state.connection_for(&self)?;
         let resources = &mut state.admission.resources;
         resources
-            .stage_b(state.at.monotonic_ms, self.first.known)
+            .stage_b(state.at.monotonic_ms, self.known)
             .then_some(OpenStatic(self))
             .ok_or(Drop)
     }
@@ -259,7 +272,7 @@ impl StageB {
 impl OpenStatic {
     /// Local key index and sender index authenticated by MAC1.
     pub fn indices(&self) -> (usize, u32) {
-        (self.0.first.local_key, self.0.first.sender_index)
+        (self.0.local_key, self.0.sender_index)
     }
 
     /// Bind the graph lookup to the decrypted Noise key and debit stage C.
@@ -288,7 +301,7 @@ impl OpenStatic {
 impl OpenPayload {
     /// Check the authenticated timestamp before checking the certificate.
     pub fn precheck(self, state: &StageState<'_>, timestamp: Duration) -> Option<Authorize> {
-        let valid = state.admission.owns(&self.stage.first)
+        let valid = state.admission.owns(&self.stage)
             && state.replay.precheck(&self.peer, timestamp, state.at.wall);
         valid.then_some(Authorize(self, timestamp))
     }
@@ -309,7 +322,7 @@ impl Authorize {
         let Self(open, timestamp) = self;
         let _ = state.bound_connection(&open)?;
         let resources = &mut state.admission.resources;
-        let admitted = resources.stage_d(state.at.monotonic_ms, open.stage.first.known);
+        let admitted = resources.stage_d(state.at.monotonic_ms, open.stage.known);
         if !state
             .replay
             .commit_after_admission(open.peer, timestamp, state.at.wall, admitted)
@@ -339,7 +352,7 @@ impl Finish {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{CookieSecrets, FirstFragment, Source};
+    use super::super::{CookieSecrets, IngressKey, Source};
     use super::*;
     use crate::admission::limits::{ConnectedTransport, InboundConnections};
     use crate::admission::{AdmissionConfig, Known};
@@ -362,15 +375,28 @@ mod tests {
 
     fn stage_b(admission: &Admission, connection: &ConnectionState) -> StageB {
         StageB {
-            connection_epoch: Some(Arc::clone(&connection.epoch)),
-            first: FirstFragment {
-                owner: Arc::clone(&admission.owner),
+            owner: Arc::clone(&admission.owner),
+            key: IngressKey {
                 source: Source::Tcp("192.0.2.9:443".parse().unwrap()),
-                known: Known::Unknown,
-                sender_index: 1,
-                local_key: 0,
+                epoch: Some(Arc::clone(&connection.epoch)),
             },
+            known: Known::Unknown,
+            sender_index: 1,
+            local_key: 0,
         }
+    }
+
+    #[test]
+    fn expired_binding_cannot_mint_ingress_without_resetting_the_connection() {
+        let connection = ConnectionState::authenticated(peer(1, 5), 0);
+        let source = Source::Quic("192.0.2.9:443".parse().unwrap());
+        assert!(source
+            .ingress_key(SESSION_LIFETIME_MS - 1, Some(&connection))
+            .is_some());
+        assert!(source
+            .ingress_key(SESSION_LIFETIME_MS, Some(&connection))
+            .is_none());
+        assert!(connection.is_authenticated());
     }
 
     fn state<'a>(

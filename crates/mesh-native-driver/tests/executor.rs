@@ -52,12 +52,13 @@ fn enqueue<M>(
     connection: Option<&mut ConnectionState>,
 ) {
     let mut pool = ReassemblyPool::new(Platform::Ios);
+    let ingress = source.ingress_key(0, connection.as_deref()).unwrap();
     let wire = packet(index, false);
     let first = Fragment::parse(&wire, source.carrier(1200)).unwrap();
     let Disposition::Proceed(context) =
         driver
             .admission_mut()
-            .inspect_first(0, source, &|_| Known::Unknown, &first, || [7; 16])
+            .inspect_first(0, &ingress, &|_| Known::Unknown, &first, || [7; 16])
     else {
         panic!("first fragment rejected");
     };
@@ -65,14 +66,20 @@ fn enqueue<M>(
         .authenticate(|f| key().verifies_mac1(f.mac1_input(), f.mac1()))
         .unwrap();
     assert!(matches!(
-        pool.receive(source, first, 0, |_, _, _| Some(context), |_, _| false),
+        pool.receive(
+            ingress.clone(),
+            first,
+            0,
+            |_, _, _| Some(context),
+            |_, _| false
+        ),
         Receive::Pending
     ));
     let wire = packet(index, true);
     let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
     let Receive::Complete(completed) = driver
         .admission_mut()
-        .receive_tail(&mut pool, 0, source, tail)
+        .receive_tail(&mut pool, 0, &ingress, tail)
     else {
         panic!("tail rejected");
     };
@@ -140,11 +147,12 @@ fn busy_worker_leaves_the_full_fair_queue_and_its_cookie_policy_in_place() {
     assert!(pool.try_next().is_none());
     let wire = packet(8, false);
     let source = udp(8);
+    let ingress = source.ingress_key(0, None).unwrap();
     let first = Fragment::parse(&wire, source.carrier(1200)).unwrap();
     let result =
         driver
             .admission_mut()
-            .inspect_first(0, source, &|_| Known::Unknown, &first, || [7; 16]);
+            .inspect_first(0, &ingress, &|_| Known::Unknown, &first, || [7; 16]);
     assert!(matches!(result, Disposition::Cookie(_)));
     release.send(()).unwrap();
     assert_eq!(pool.wait_next().unwrap().result, Ok(0));

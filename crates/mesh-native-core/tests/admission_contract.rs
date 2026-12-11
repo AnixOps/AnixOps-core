@@ -1,7 +1,8 @@
+use mesh_native_core::admission::limits::{ConnectedTransport, InboundConnections};
 use mesh_native_core::admission::Known;
 use mesh_native_core::admission::{
-    Action, Admission, AdmissionConfig, AdmittedSlot, CookieSecrets, Disposition, HandshakeMac,
-    InitiatorCookie, Source, SourceClassifier,
+    Action, Admission, AdmissionConfig, AdmittedSlot, ConnectionState, CookieSecrets, Disposition,
+    HandshakeMac, IngressKey, InitiatorCookie, Source, SourceClassifier,
 };
 use mesh_native_core::fragment::{Fragment, Platform as FragmentPlatform, ReassemblyPool, Receive};
 use mesh_native_core::SecretBytes;
@@ -26,12 +27,12 @@ fn salt() -> [u8; 16] {
 }
 
 fn gate() -> Admission {
+    gate_for(AdmissionConfig::IOS)
+}
+
+fn gate_for(config: AdmissionConfig) -> Admission {
     let secret = SecretBytes::new(std::array::from_fn(|i| 64 + i as u8));
-    Admission::new(
-        AdmissionConfig::IOS,
-        vec![key()],
-        CookieSecrets::new(0, secret),
-    )
+    Admission::new(config, vec![key()], CookieSecrets::new(0, secret))
 }
 
 fn vector<const N: usize>(name: &str) -> [u8; N] {
@@ -61,6 +62,16 @@ fn packet(index: u32, ordinal: u8) -> Vec<u8> {
     bytes
 }
 
+fn tcp_packet(index: u32) -> [u8; 2120] {
+    let mut bytes = [0; 2120];
+    bytes[..4].copy_from_slice(&[1, 0, 1, 0]);
+    bytes[4..8].copy_from_slice(&index.to_le_bytes());
+    bytes[12..14].copy_from_slice(&2072_u16.to_le_bytes());
+    let mac1 = key().mac1(&bytes[..2088]);
+    bytes[2088..2104].copy_from_slice(&mac1);
+    bytes
+}
+
 fn inspect(
     gate: &mut Admission,
     now_ms: u64,
@@ -68,8 +79,20 @@ fn inspect(
     evidence: &dyn SourceClassifier,
     wire: &[u8],
 ) -> Disposition {
+    let ingress = source.ingress_key(now_ms, None).expect("datagram ingress");
+    inspect_at(gate, now_ms, source, &ingress, evidence, wire)
+}
+
+fn inspect_at(
+    gate: &mut Admission,
+    now_ms: u64,
+    source: Source,
+    ingress: &IngressKey,
+    evidence: &dyn SourceClassifier,
+    wire: &[u8],
+) -> Disposition {
     let parsed = Fragment::parse(wire, source.carrier(1200)).expect("valid test fragment");
-    gate.inspect_first(now_ms, source, evidence, &parsed, salt)
+    gate.inspect_first(now_ms, ingress, evidence, &parsed, salt)
 }
 
 fn proceed(disposition: Disposition) -> AdmittedSlot {
@@ -152,19 +175,32 @@ fn v7_cookie_round_trip_vectors_and_first_fragment_dedup() {
         assert!(admitted.mac2_verified());
         let retransmit_tail = with_mac2(packet(INDEX + 1, 1), &cookie, 2);
         let tail = Fragment::parse(&retransmit_tail, source.carrier(1200)).unwrap();
-        assert!(gate.verifies_tail_mac2(2, &admitted, &tail));
+        let ingress = source.ingress_key(2, None).unwrap();
+        assert!(gate.verifies_tail_mac2(2, &ingress, &admitted, &tail));
         let unsigned_tail = packet(INDEX + 1, 1);
         let tail = Fragment::parse(&unsigned_tail, source.carrier(1200)).unwrap();
-        assert!(!gate.verifies_tail_mac2(2, &admitted, &tail));
+        assert!(!gate.verifies_tail_mac2(2, &ingress, &admitted, &tail));
     }
 }
 
 // The two callbacks share admission by routing first fragments and tails independently.
 fn receive<'a>(
     gate: &mut Admission,
-    pool: &'a mut ReassemblyPool<Source, AdmittedSlot>,
+    pool: &'a mut ReassemblyPool<IngressKey, AdmittedSlot>,
     now_ms: u64,
     source: Source,
+    wire: &[u8],
+) -> Receive<'a, AdmittedSlot> {
+    let ingress = source.ingress_key(now_ms, None).expect("datagram ingress");
+    receive_at(gate, pool, now_ms, source, &ingress, wire)
+}
+
+fn receive_at<'a>(
+    gate: &mut Admission,
+    pool: &'a mut ReassemblyPool<IngressKey, AdmittedSlot>,
+    now_ms: u64,
+    source: Source,
+    ingress: &IngressKey,
     wire: &[u8],
 ) -> Receive<'a, AdmittedSlot> {
     pool.expire(now_ms);
@@ -175,7 +211,7 @@ fn receive<'a>(
         let Some(authenticated) = fragment.authenticate(|fragment| {
             let evidence = EndpointEvidence::default();
             if let Disposition::Proceed(first) =
-                gate.inspect_first(now_ms, source, &evidence, fragment, || {
+                gate.inspect_first(now_ms, ingress, &evidence, fragment, || {
                     panic!("unexpected cookie")
                 })
             {
@@ -186,14 +222,14 @@ fn receive<'a>(
             return Receive::Dropped;
         };
         pool.receive(
-            source,
+            ingress.clone(),
             authenticated,
             now_ms,
             |_, _, _| admission,
             |_, _| panic!("first fragment checked as a tail"),
         )
     } else {
-        gate.receive_tail(pool, now_ms, source, fragment)
+        gate.receive_tail(pool, now_ms, ingress, fragment)
     }
 }
 
@@ -250,12 +286,13 @@ fn v25_invalid_or_unbound_fragments_cannot_trigger_a_cookie() {
     let mut gate = gate();
     let source = Source::Udp("192.0.2.15:5353".parse().unwrap());
     let carrier = source.carrier(1200);
+    let ingress = source.ingress_key(1, None).unwrap();
     let evidence = EndpointEvidence::default();
     let _busy = load(&mut gate);
     let tail_wire = packet(INDEX, 1);
     let tail = Fragment::parse(&tail_wire, carrier).unwrap();
     assert!(matches!(
-        gate.inspect_first(1, source, &evidence, &tail, || panic!("tail challenged")),
+        gate.inspect_first(1, &ingress, &evidence, &tail, || panic!("tail challenged")),
         Disposition::Drop
     ));
     let mut malformed = packet(INDEX + 2, 0);
@@ -265,7 +302,7 @@ fn v25_invalid_or_unbound_fragments_cannot_trigger_a_cookie() {
     bad_mac[16] ^= 1;
     let bad_mac = Fragment::parse(&bad_mac, carrier).unwrap();
     assert!(matches!(
-        gate.inspect_first(1, source, &evidence, &bad_mac, || panic!(
+        gate.inspect_first(1, &ingress, &evidence, &bad_mac, || panic!(
             "invalid MAC challenged"
         )),
         Disposition::Drop
@@ -310,34 +347,22 @@ fn v25_known_udp_gets_a_cookie_after_shared_budget_is_empty() {
 #[test]
 fn dedup_cache_pressure_preserves_the_oldest_live_key_for_ten_seconds() {
     let mut gate = gate();
-    let source = Source::Tcp("192.0.2.9:1234".parse().unwrap());
+    let (source, connection) = fill_shared_dedup(&mut gate, 348);
     let evidence = EndpointEvidence::default();
-    let frame = |sender: u32| {
-        let mut frame = vec![0; 1530 + 48];
-        frame[0] = 1;
-        frame[2] = 1;
-        frame[4..8].copy_from_slice(&sender.to_le_bytes());
-        frame[12..14].copy_from_slice(&1530_u16.to_le_bytes());
-        let tag = key().mac1(&frame[..1546]);
-        frame[1546..1562].copy_from_slice(&tag);
-        frame
-    };
-    for sender in 1..=384 {
-        assert!(matches!(
-            inspect(&mut gate, 0, source, &evidence, &frame(sender)),
-            Disposition::Proceed(_)
-        ));
-    }
+    let ingress = source.ingress_key(0, Some(&connection)).unwrap();
     assert!(matches!(
-        inspect(&mut gate, 1, source, &evidence, &frame(385)),
+        inspect_at(&mut gate, 9999, source, &ingress, &evidence, &tcp_packet(1)),
         Disposition::Drop
     ));
     assert!(matches!(
-        inspect(&mut gate, 9999, source, &evidence, &frame(1)),
-        Disposition::Drop
-    ));
-    assert!(matches!(
-        inspect(&mut gate, 10000, source, &evidence, &frame(1)),
+        inspect_at(
+            &mut gate,
+            10000,
+            source,
+            &ingress,
+            &evidence,
+            &tcp_packet(1)
+        ),
         Disposition::Proceed(_)
     ));
 }
@@ -425,31 +450,71 @@ fn releasing_unverified_slots_starts_the_ten_second_hold_down() {
     ));
 }
 
-fn tcp_packet(index: u32) -> [u8; 2120] {
-    let mut bytes = [0; 2120];
-    bytes[..4].copy_from_slice(&[1, 0, 1, 0]);
-    bytes[4..8].copy_from_slice(&index.to_le_bytes());
-    bytes[12..14].copy_from_slice(&2072_u16.to_le_bytes());
-    let mac1 = key().mac1(&bytes[..2088]);
-    bytes[2088..2104].copy_from_slice(&mac1);
-    bytes
-}
-
 #[test]
 fn known_cookie_and_verified_peer_have_separate_dedup_reservations() {
-    let mut gate = gate();
+    for (platform, shared, replies_per_second) in [
+        (FragmentPlatform::Desktop, 3072, 50),
+        (FragmentPlatform::OpenWrt, 646, 25),
+        (FragmentPlatform::Android, 768, 10),
+        (FragmentPlatform::Ios, 348, 10),
+    ] {
+        check_known_cookie_budget(platform, shared, replies_per_second);
+    }
+}
+
+fn fill_shared_dedup(gate: &mut Admission, shared: u32) -> (Source, ConnectionState) {
     let unknown = EndpointEvidence::default();
-    let tcp = Source::Tcp("192.0.2.9:1234".parse().unwrap());
-    for sender in 1..=384 {
+    let address = "192.0.2.9:1234".parse().unwrap();
+    let bulk = Source::Tcp(address);
+    let mut connections =
+        InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
+    let connection = ConnectionState::open(connections.try_acquire(address, &unknown).unwrap());
+    let ingress = bulk.ingress_key(0, Some(&connection)).unwrap();
+    for sender in 1..=shared {
         assert!(matches!(
-            inspect(&mut gate, 0, tcp, &unknown, &tcp_packet(sender)),
+            inspect_at(gate, 0, bulk, &ingress, &unknown, &tcp_packet(sender)),
             Disposition::Proceed(_)
         ));
     }
     assert!(matches!(
-        inspect(&mut gate, 0, tcp, &unknown, &tcp_packet(385)),
+        inspect_at(gate, 0, bulk, &ingress, &unknown, &tcp_packet(shared + 1)),
         Disposition::Drop
     ));
+    // This source has fresh reply budget. Only the shared cache should block it.
+    let other = Source::Udp("192.0.2.10:1234".parse().unwrap());
+    assert!(matches!(
+        inspect(gate, 0, other, &unknown, &packet(shared + 1, 0)),
+        Disposition::Drop
+    ));
+    (bulk, connection)
+}
+
+fn fill_known_cookie_window(gate: &mut Admission, replies_per_second: u8) {
+    for second in 0..10_u32 {
+        // The caller already used one of the first second's replies.
+        let first_host = if second == 0 { 2 } else { 1 };
+        for host in first_host..=replies_per_second {
+            let addr = SocketAddr::from((Ipv4Addr::new(198, 51, 100, host), 5000));
+            let evidence = EndpointEvidence {
+                sessions: &[(addr, 8)],
+                ..EndpointEvidence::default()
+            };
+            let id = INDEX + 10 + second * u32::from(replies_per_second) + u32::from(host);
+            let now_ms = u64::from(second) * 1000;
+            assert!(
+                matches!(
+                    inspect(gate, now_ms, Source::Udp(addr), &evidence, &packet(id, 0)),
+                    Disposition::Cookie(_)
+                ),
+                "reserved cookie missing in second {second} for host {host}"
+            );
+        }
+    }
+}
+
+fn check_known_cookie_budget(platform: FragmentPlatform, shared: u32, replies_per_second: u8) {
+    let mut gate = gate_for(AdmissionConfig::for_platform(platform));
+    let _bulk = fill_shared_dedup(&mut gate, shared);
 
     let addr = "192.0.2.15:5353".parse().unwrap();
     let source = Source::Udp(addr);
@@ -466,47 +531,32 @@ fn known_cookie_and_verified_peer_have_separate_dedup_reservations() {
         .open_reply(0, INDEX, first[976..992].try_into().unwrap(), &reply)
         .unwrap();
 
-    let mut replies = 1;
-    for second in 0..7_u8 {
-        for host in 1..=10_u8 {
-            let addr = SocketAddr::from((Ipv4Addr::new(198, 51, 100, host), 5000));
-            let claimed = Source::Udp(addr);
-            let claimed_known = EndpointEvidence {
-                sessions: &[(addr, 8)],
-                registered: &[],
-                ..EndpointEvidence::default()
-            };
-            let id = INDEX + 10 + u32::from(second) * 10 + u32::from(host);
-            let now_ms = u64::from(second) * 1000;
-            let result = inspect(&mut gate, now_ms, claimed, &claimed_known, &packet(id, 0));
-            replies += usize::from(matches!(result, Disposition::Cookie(_)));
-        }
-    }
-    assert_eq!(replies, 64);
+    fill_known_cookie_window(&mut gate, replies_per_second);
 
-    let retry = with_mac2(packet(INDEX + 1, 0), &cookie, 6000);
-    let mut pool = ReassemblyPool::new(FragmentPlatform::Ios);
+    let retry = with_mac2(packet(INDEX + 1, 0), &cookie, 9000);
+    let mut pool = ReassemblyPool::new(platform);
+    let ingress = source.ingress_key(9000, None).unwrap();
     let parsed = Fragment::parse(&retry, source.carrier(1200)).unwrap();
     let mut slot = None;
     let first = parsed
         .authenticate(|fragment| {
             slot = Some(proceed(
-                gate.inspect_first(6000, source, &evidence, fragment, salt),
+                gate.inspect_first(9000, &ingress, &evidence, fragment, salt),
             ));
             slot.as_ref().unwrap().mac2_verified()
         })
         .expect("known peer retry");
     assert!(matches!(
-        pool.receive(source, first, 6000, |_, _, _| slot, |_, _| false),
+        pool.receive(ingress.clone(), first, 9000, |_, _, _| slot, |_, _| false),
         Receive::Pending
     ));
-    let wire = with_mac2(packet(INDEX + 1, 1), &cookie, 6000);
+    let wire = with_mac2(packet(INDEX + 1, 1), &cookie, 9000);
     let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
-    let Receive::Complete(message) = gate.receive_tail(&mut pool, 6000, source, tail) else {
+    let Receive::Complete(message) = gate.receive_tail(&mut pool, 9000, &ingress, tail) else {
         panic!("known peer lost its reserved admission");
     };
     assert!(matches!(
-        gate.stage_a(6000, message.context, None),
+        gate.stage_a(9000, message.context, None),
         Action::StageB(_)
     ));
 }
@@ -576,6 +626,62 @@ fn slot_cannot_be_resumed_on_a_different_network() {
     ));
     let wire = packet(8, 1);
     let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
-    assert!(!other.verifies_tail_mac2(1, &slot, &tail));
+    let ingress = source.ingress_key(1, None).unwrap();
+    assert!(!other.verifies_tail_mac2(1, &ingress, &slot, &tail));
     assert!(matches!(other.stage_a(1, slot, None), Action::Drop));
+}
+
+#[test]
+fn quic_connections_with_the_same_address_and_sender_index_reassemble_separately() {
+    let mut gate = gate();
+    let address = "192.0.2.15:5353".parse().unwrap();
+    let source = Source::Quic(address);
+    let mut connections =
+        InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Quic).unwrap();
+    let [mut a, mut b] = [0, 1].map(|_| {
+        ConnectionState::open(
+            connections
+                .try_acquire(address, &|_| Known::Unknown)
+                .unwrap(),
+        )
+    });
+    let ingress_a = source.ingress_key(0, Some(&a)).unwrap();
+    let ingress_b = source.ingress_key(0, Some(&b)).unwrap();
+    assert!(source.ingress_key(0, None).is_none());
+    let mut pool = ReassemblyPool::new(FragmentPlatform::Ios);
+    let first_a = packet(INDEX, 0);
+    let tail = packet(INDEX, 1);
+    assert!(matches!(
+        receive_at(&mut gate, &mut pool, 0, source, &ingress_a, &first_a),
+        Receive::Pending
+    ));
+    assert!(matches!(
+        receive_at(&mut gate, &mut pool, 0, source, &ingress_b, &tail),
+        Receive::Dropped
+    ));
+    assert_eq!(pool.unbound_tail_drops(), 1);
+    assert_eq!(pool.active().count(), 1);
+
+    let mut first_b = packet(INDEX, 0);
+    first_b[16] ^= 1;
+    let mac1 = key().mac1(&first_b[..976]);
+    first_b[976..992].copy_from_slice(&mac1);
+    assert!(matches!(
+        receive_at(&mut gate, &mut pool, 1, source, &ingress_b, &first_b),
+        Receive::Pending
+    ));
+    assert_eq!(pool.active().count(), 2);
+    for (ingress, first, connection) in [(ingress_a, first_a, &mut a), (ingress_b, first_b, &mut b)]
+    {
+        let Receive::Complete(message) =
+            receive_at(&mut gate, &mut pool, 2, source, &ingress, &tail)
+        else {
+            panic!("connection lost its own reassembly slot");
+        };
+        assert_eq!(message.data[..960], first[16..976]);
+        assert!(matches!(
+            gate.stage_a(2, message.context, Some(connection)),
+            Action::StageB(_)
+        ));
+    }
 }

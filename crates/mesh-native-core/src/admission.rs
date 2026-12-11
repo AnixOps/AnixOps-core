@@ -10,7 +10,8 @@
 //! Pass the completed message's original [`AdmittedSlot`] to
 //! [`Admission::stage_a`]. Dropping the context on expiry or conflict releases
 //! its quota. Report occupancy changes with [`Admission::refresh_load`].
-//! The carrier keeps TCP and QUIC fragments and completed work on the originating connection.
+//! Use [`Source::ingress_key`] to bind each connected fragment to its originating
+//! connection before admitting or reassembling the fragment.
 //!
 //! A scheduler receives [`Action::StageB`] when stage A admits a complete message.
 //! The one-use stages describe which Noise or authorization operation to perform next.
@@ -25,6 +26,7 @@ pub mod resources;
 mod worker;
 
 pub use cookie::{CookieSecrets, HandshakeMac, InitiatorCookie, COOKIE_REPLY_LEN};
+use resources::COOKIE_RATE_WINDOW_MS;
 pub use resources::{AdmissionConfig, Platform, Resources, SlotPermit};
 pub use worker::{
     AdmissionTime, Authorize, ConnectionAction, ConnectionState, Finish, OpenPayload, OpenStatic,
@@ -64,6 +66,43 @@ impl Source {
     fn connected(self) -> bool {
         matches!(self, Self::Tcp(_) | Self::Quic(_))
     }
+
+    /// Build a reassembly key from the carrier's metadata and, for TCP or QUIC,
+    /// the connection that received this fragment. Refresh its permit first.
+    pub fn ingress_key(
+        self,
+        now_ms: u64,
+        connection: Option<&ConnectionState>,
+    ) -> Option<IngressKey> {
+        let epoch = if self.connected() {
+            Some(Arc::clone(connection?.ingress_epoch(now_ms)?))
+        } else {
+            None
+        };
+        Some(IngressKey {
+            source: self,
+            epoch,
+        })
+    }
+}
+
+/// The carrier address and, on a connected carrier, its current admission epoch.
+/// Separate connections can share an address without sharing reassembly slots.
+#[derive(Clone, Eq)]
+pub struct IngressKey {
+    source: Source,
+    epoch: Option<Arc<()>>,
+}
+
+impl PartialEq for IngressKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+            && match (&self.epoch, &other.epoch) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
 }
 
 /// Attribution for known-source (K-class) quotas.
@@ -78,7 +117,9 @@ pub enum Known {
 /// Consult locally loaded endpoints, AddrPing verification, session endpoints and
 /// relay membership. Return `Member(id)` for a unique owner, `Shared(ip)` for
 /// an ambiguous known IP, or `Unknown` when there is no usable evidence.
-/// For forwarded traffic, attribute the authenticated link peer.
+/// An exact session endpoint takes precedence. For a changed port, consider
+/// both AddrPing-verified registrations and sessions on that IP when deciding
+/// whether the verified owner is unique. For forwarded traffic, use the link peer.
 ///
 /// The core uses this answer to select a cookie-reply budget. For direct UDP it
 /// independently verifies MAC2 before spending reserved slots or work tokens.
@@ -100,9 +141,11 @@ pub enum Disposition {
     Proceed(AdmittedSlot),
 }
 
-struct FirstFragment {
+/// A one-use permit for the cryptographic worker to start stage B.
+#[must_use]
+pub struct StageB {
     owner: Arc<()>,
-    source: Source,
+    key: IngressKey,
     known: Known,
     sender_index: u32,
     local_key: usize,
@@ -112,7 +155,7 @@ struct FirstFragment {
 /// Transfer this value to the work queue only after exact reassembly succeeds.
 #[must_use]
 pub struct AdmittedSlot {
-    first: FirstFragment,
+    first: StageB,
     permit: SlotPermit,
     mac2_verified: bool,
 }
@@ -139,6 +182,8 @@ impl Hash for DedupKey {
     }
 }
 
+const FIRST_DEDUP_WINDOW_MS: u64 = 10_000;
+
 struct Recent {
     keys: HashSet<DedupKey, BuildHasherDefault<DefaultHasher>>,
     arrivals: VecDeque<(u64, DedupKey, usize)>,
@@ -152,18 +197,22 @@ enum DedupLane {
 }
 
 impl Recent {
-    fn new(limit: usize) -> Self {
+    fn new(config: AdmissionConfig) -> Self {
+        let limit = config.dedup_entries;
         let reserve = limit / 8;
+        let cookie_windows = FIRST_DEDUP_WINDOW_MS.div_ceil(COOKIE_RATE_WINDOW_MS) as usize;
+        // A cookie reply occupies a dedup entry for the full first-fragment window.
+        let challenge = reserve.max(config.cookie_replies_per_class * cookie_windows);
         Self {
             keys: HashSet::with_capacity_and_hasher(limit, Default::default()),
             arrivals: VecDeque::with_capacity(limit),
-            available: [limit - 2 * reserve, reserve, reserve],
+            available: [limit - challenge - reserve, challenge, reserve],
         }
     }
 
     fn fresh(&mut self, now_ms: u64, key: DedupKey) -> bool {
         while let Some(&(at, expired, charge)) = self.arrivals.front() {
-            if now_ms.saturating_sub(at) < 10_000 {
+            if now_ms.saturating_sub(at) < FIRST_DEDUP_WINDOW_MS {
                 break;
             }
             self.arrivals.pop_front();
@@ -234,7 +283,7 @@ impl Admission {
             keys,
             cookies,
             resources: Resources::new(config),
-            recent: Recent::new(config.dedup_entries),
+            recent: Recent::new(config),
             load: Load {
                 first: VecDeque::with_capacity(51),
                 ..Load::default()
@@ -243,7 +292,7 @@ impl Admission {
         }
     }
 
-    fn owns(&self, first: &FirstFragment) -> bool {
+    fn owns(&self, first: &StageB) -> bool {
         Arc::ptr_eq(&self.owner, &first.owner)
     }
 
@@ -281,9 +330,9 @@ impl Admission {
     /// first fragment established. A denied tail leaves the slot available for retry.
     pub fn receive_tail<'p>(
         &mut self,
-        pool: &'p mut ReassemblyPool<Source, AdmittedSlot>,
+        pool: &'p mut ReassemblyPool<IngressKey, AdmittedSlot>,
         now_ms: u64,
-        source: Source,
+        key: &IngressKey,
         fragment: Fragment<'_>,
     ) -> Receive<'p, AdmittedSlot> {
         if fragment.frag_idx() == 0 {
@@ -293,11 +342,11 @@ impl Admission {
             return Receive::Dropped;
         };
         pool.receive(
-            source,
+            key.clone(),
             fragment,
             now_ms,
             |_, _, _| None,
-            |tail, slot| self.verifies_tail_mac2(now_ms, slot, tail),
+            |tail, slot| self.verifies_tail_mac2(now_ms, key, slot, tail),
         )
     }
 
@@ -305,13 +354,14 @@ impl Admission {
     pub fn verifies_tail_mac2(
         &mut self,
         now_ms: u64,
+        key: &IngressKey,
         slot: &AdmittedSlot,
         fragment: &Fragment<'_>,
     ) -> bool {
-        if !self.owns(&slot.first) {
+        if !self.owns(&slot.first) || key != &slot.first.key {
             return false;
         }
-        let source = slot.first.source;
+        let source = key.source;
         source.connected()
             || (!slot.mac2_verified && !self.requires_cookie(now_ms, false))
             || self.cookies.verifies(now_ms, source, fragment)
@@ -321,7 +371,7 @@ impl Admission {
     pub fn inspect_first(
         &mut self,
         now_ms: u64,
-        source: Source,
+        ingress: &IngressKey,
         classifier: &dyn SourceClassifier,
         fragment: &Fragment<'_>,
         salt: impl FnOnce() -> [u8; 16],
@@ -339,6 +389,7 @@ impl Admission {
             return Disposition::Drop;
         }
 
+        let source = ingress.source;
         let known = classifier.classify(source);
         let known_udp = matches!(source, Source::Udp(_)) && known != Known::Unknown;
         let mac2_verified = !source.connected() && self.cookies.verifies(now_ms, source, fragment);
@@ -374,9 +425,9 @@ impl Admission {
 
         self.open_slot(
             now_ms,
-            FirstFragment {
+            StageB {
                 owner: Arc::clone(&self.owner),
-                source,
+                key: ingress.clone(),
                 known,
                 sender_index,
                 local_key,
@@ -385,8 +436,8 @@ impl Admission {
         )
     }
 
-    fn open_slot(&mut self, now_ms: u64, first: FirstFragment, mac2_verified: bool) -> Disposition {
-        let source = first.source;
+    fn open_slot(&mut self, now_ms: u64, first: StageB, mac2_verified: bool) -> Disposition {
+        let source = first.key.source;
         let verified_address = source.connected()
             || mac2_verified
             || matches!(source, Source::Forwarded { peer, .. } if first.known == Known::Member(peer));
@@ -405,6 +456,7 @@ impl Admission {
     }
 
     /// Release the reassembly quota and apply stage A to a completed message 1.
+    /// Connected work must still belong to the current connection epoch.
     pub fn stage_a(
         &mut self,
         now_ms: u64,
@@ -417,25 +469,26 @@ impl Admission {
         if !self.owns(&first) {
             return Action::Drop;
         }
-        let connection_epoch = if first.source.connected() {
+        if let Some(epoch) = &first.key.epoch {
             let Some(connection) = connection else {
                 return Action::Drop;
             };
+            if !connection.matches_epoch(now_ms, epoch) {
+                return Action::Drop;
+            }
             match connection.admit(now_ms) {
-                ConnectionAction::Allow => Some(Arc::clone(&connection.epoch)),
+                ConnectionAction::Allow => {}
                 ConnectionAction::Drop => return Action::Drop,
                 ConnectionAction::Close => return Action::Close,
             }
-        } else {
-            None
-        };
-        if !self.resources.stage_a(now_ms, first.source, first.known) {
+        }
+        if !self
+            .resources
+            .stage_a(now_ms, first.key.source, first.known)
+        {
             return Action::Drop;
         }
-        Action::StageB(StageB {
-            first,
-            connection_epoch,
-        })
+        Action::StageB(first)
     }
 }
 
@@ -447,15 +500,8 @@ pub enum Action {
     StageB(StageB),
 }
 
-/// A one-use permit for the cryptographic worker to start stage B.
-#[must_use]
-pub struct StageB {
-    connection_epoch: Option<Arc<()>>,
-    first: FirstFragment,
-}
-
 impl StageB {
     pub fn source(&self) -> Source {
-        self.first.source
+        self.key.source
     }
 }
