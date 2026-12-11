@@ -15,6 +15,7 @@
 
 | 路径 | 为什么存在 | 移除条件 | 状态 | 依据 |
 | --- | --- | --- | --- | --- |
+| `apps/mesh-node/openwrt/anixops-mesh/files/etc/init.d/anixops-mesh`、`apps/mesh-node/install/install-linux.sh` | 旧式活动标记尚在时阻止服务启动或安装，保留现场供运维恢复 | 发布的升级支持范围已排除所有仅写旧式标记的版本，且其余受支持的升级路径均要求先完成旧标记清理（含跨版本升级） | 迁移中 | [安装与升级](deploy/mesh-node.md)、[主机目录](deploy/openwrt.md#主机目录)、[清理步骤](manual-intervention.md#旧式主机锁与活动标记清理运维) |
 | `crates/outbound-mesh/src/legacy_forwarding.rs`；`crates/outbound-mesh/src/config.rs` 与 `docs/architecture/mesh-module.md` 中的 `network.kind = "legacy"` | 迁移期间加入旧网（通常是桥接节点上的旧网实例）：旧网可用默认握手或不加密，并由 Linux 迁移网桥在旧网与托管网络之间转发 | 待定（文档只说明用于迁移期间，没有写结束条件） | 待定 | `docs/architecture/mesh-module.md`；`legacy_forwarding.rs` 模块注释 |
 | `crates/script-runtime/src/store.rs`（`remove_stale_temporaries` 对旧版本固定临时文件 `<store>.tmp` 的清理） | 旧版本写存储时崩溃会留下固定名的临时文件，新版本启动时清掉 | 待定（代码和测试只说明是「旧版本」留下的，没有写版本） | 待定 | `store.rs` 注释；`crates/script-runtime/tests/conformance.rs` |
 | `crates/config-core/src/routing.rs`（逻辑规则接受 `no-resolve` 选项）；`crates/config-core/src/routing_import.rs`（Clash 等外部规则导入） | 导入外部规则文本时接受其常见写法，导入后按本项目语义处理 | 待定（外部格式兼容，没有写移除条件） | 长期，待定 | `routing.rs` 注释 |
