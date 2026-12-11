@@ -13,6 +13,8 @@ impl Node {
     /// 返回已建立的直连或中继安全会话所验证的对端静态公钥。
     #[cfg(any(test, feature = "runtime"))]
     pub(crate) fn authenticated_static_key(&self, peer: u32) -> Option<[u8; LEN]> {
+        // 握手校验准入，set_native_keys 同步撤销失去准入资格的会话。
+        // 即使名单含 4096 项，每名成员也最多查询两次会话表。
         [Namespace::Direct, Namespace::Relay]
             .into_iter()
             .find_map(|namespace| {
@@ -21,10 +23,8 @@ impl Node {
                     network: self.local.network_name.clone(),
                     peer_id: peer,
                 })?;
-                let key = session.peer_static();
-                (self.settings.admits(&key)
-                    && (namespace != Namespace::Direct || session.connections() > 0))
-                    .then_some(key)
+                (namespace != Namespace::Direct || session.connections() > 0)
+                    .then_some(session.peer_static())
             })
     }
 
