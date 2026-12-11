@@ -872,7 +872,10 @@ mod tests {
         use crate::direct::{punch_decision, PunchDecision, Reason};
         use NatClass::{Cone, Open, Symmetric, Unknown};
         for peer in [Open, Cone, Unknown] {
-            assert_eq!(punch_decision_mapped(Unknown, true, peer), PunchDecision::Go);
+            assert_eq!(
+                punch_decision_mapped(Unknown, true, peer),
+                PunchDecision::Go
+            );
         }
         assert_eq!(
             punch_decision_mapped(Unknown, true, Symmetric),
@@ -888,7 +891,10 @@ mod tests {
             PunchDecision::Skip(None)
         );
         // A classified node is judged as before.
-        assert_eq!(punch_decision_mapped(Open, true, Open), punch_decision(Open, Open));
+        assert_eq!(
+            punch_decision_mapped(Open, true, Open),
+            punch_decision(Open, Open)
+        );
         assert_eq!(
             punch_decision_mapped(Symmetric, true, Symmetric),
             punch_decision(Symmetric, Symmetric)
