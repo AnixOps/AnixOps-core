@@ -185,7 +185,7 @@ for RELEASE_VERSION in v0.4.0 v0.5.0; do
   fixture_rc_tag="${RELEASE_VERSION}-rc.2"
   fixture_rc_version="${fixture_rc_tag#v}"
   fixture_stable_version="${RELEASE_VERSION#v}"
-  mkdir -p "${fixture_repo}/kernel" "${fixture_repo}/vendor" "${fixture_repo}/.github/workflows"
+  mkdir -p "${fixture_repo}/kernel" "${fixture_repo}/vendor" "${fixture_repo}/.github/workflows" "${fixture_repo}/crates/x/fuzz"
   git -C "${fixture_repo}" init --quiet
   git -C "${fixture_repo}" config user.name release-order-fixture
   git -C "${fixture_repo}" config user.email release-order-fixture@example.invalid
@@ -229,6 +229,28 @@ dependencies = [
  "kernel 9.0.0",
 ]
 EOF
+  # A cargo-fuzz workspace lockfile: path packages inherit the workspace version too.
+  cat > "${fixture_repo}/crates/x/fuzz/Cargo.lock" <<EOF
+version = 4
+
+[[package]]
+name = "kernel"
+version = "${fixture_rc_version}"
+
+[[package]]
+name = "kernel"
+version = "9.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[package]]
+name = "x-fuzz"
+version = "0.0.0"
+dependencies = [
+ "kernel ${fixture_rc_version}",
+ "kernel 9.0.0",
+]
+EOF
   printf '# Changelog\n\n## %s - 2026-12-03\n' "${fixture_rc_tag}" > "${fixture_repo}/CHANGELOG.md"
   printf 'runtime code\n' > "${fixture_repo}/kernel/lib.rs"
   printf 'release workflow\n' > "${fixture_repo}/.github/workflows/release.yml"
@@ -238,6 +260,9 @@ EOF
   sed -i "s/^version = \"${fixture_rc_version}\"$/version = \"${fixture_stable_version}\"/" "${fixture_repo}/Cargo.toml"
   sed -i "0,/^version = \"${fixture_rc_version}\"$/s//version = \"${fixture_stable_version}\"/" "${fixture_repo}/Cargo.lock"
   sed -i "s/^ \"kernel ${fixture_rc_version}\",$/ \"kernel ${fixture_stable_version}\",/" "${fixture_repo}/Cargo.lock"
+  fuzz_lock="${fixture_repo}/crates/x/fuzz/Cargo.lock"
+  sed -i "0,/^version = \"${fixture_rc_version}\"$/s//version = \"${fixture_stable_version}\"/" "${fuzz_lock}"
+  sed -i "s/^ \"kernel ${fixture_rc_version}\",$/ \"kernel ${fixture_stable_version}\",/" "${fuzz_lock}"
   printf '# Changelog\n\n## %s - 2026-12-03\n' "${RELEASE_VERSION}" > "${fixture_repo}/CHANGELOG.md"
   fixture_commit "${RELEASE_VERSION}"
   fixture_stable_sha="${RELEASE_SHA}"
@@ -250,6 +275,16 @@ EOF
 
   chmod +x "${fixture_repo}/CHANGELOG.md"
   reject_stable_delta 'mode change to allowed file' "unexpected tree change at 'CHANGELOG.md'"
+
+  # The cargo-fuzz lockfile may only carry the matching version bump.
+  git -C "${fixture_repo}" show "${fixture_rc_sha}:crates/x/fuzz/Cargo.lock" > "${fuzz_lock}"
+  reject_stable_delta 'stale fuzz lockfile version' 'crates/x/fuzz/Cargo.lock must contain only the inherited workspace version updates'
+
+  sed -i 's/9\.0\.0/9.0.1/g' "${fuzz_lock}"
+  reject_stable_delta 'fuzz lockfile registry version change' 'crates/x/fuzz/Cargo.lock must contain only the inherited workspace version updates'
+
+  printf 'fuzz target\n' > "${fixture_repo}/crates/x/fuzz/target.rs"
+  reject_stable_delta 'new file next to the fuzz lockfile' "unexpected tree change at 'crates/x/fuzz/target.rs'"
 
   sed -i 's/9\.0\.0/9.0.1/' "${fixture_repo}/Cargo.toml"
   reject_stable_delta 'root Cargo dependency version change' 'Cargo.toml must contain only the workspace version bump'
