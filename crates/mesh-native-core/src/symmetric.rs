@@ -14,7 +14,7 @@ const BLOCK_LEN: usize = 64;
 pub fn blake2s_hash(parts: &[&[u8]]) -> SecretBytes {
     let mut output = Zeroizing::new([0; HASH_LEN]);
     finish_hash(Blake2s256::new(), parts, &mut output);
-    output
+    SecretBytes(output)
 }
 
 /// Compute HMAC-BLAKE2s-256 over the concatenation of the given parts.
@@ -44,7 +44,7 @@ pub fn hmac_blake2s(key: &[u8], parts: &[&[u8]]) -> SecretBytes {
         &[&pad[..], &intermediate[..]],
         &mut output,
     );
-    output
+    SecretBytes(output)
 }
 
 fn finish_hash(mut hash: Blake2s256, parts: &[&[u8]], output: &mut [u8; HASH_LEN]) {

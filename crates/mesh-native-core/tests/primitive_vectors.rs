@@ -4,7 +4,7 @@ use mesh_native_core::asymmetric::{
 use mesh_native_core::symmetric::{
     blake2s_hash, chachapoly_open, chachapoly_seal, hmac_blake2s, noise_hkdf, noise_nonce,
 };
-use zeroize::Zeroizing;
+use mesh_native_core::SecretBytes;
 
 const V4: &str = include_str!("vectors/v4.hex");
 const V9: &str = include_str!("vectors/v9.hex");
@@ -36,8 +36,19 @@ fn field<const N: usize>(input: &str, name: &str) -> [u8; N] {
 }
 
 fn x25519_secret(start: u8) -> X25519Secret {
-    let bytes = Zeroizing::new(std::array::from_fn(|i| start + i as u8));
+    let bytes = SecretBytes::new(std::array::from_fn(|i| start + i as u8));
     X25519Secret::from_bytes(&bytes)
+}
+
+#[test]
+fn public_secret_types_redact_debug_output() {
+    let d = SecretBytes::new([0xab; 32]);
+    let z = SecretBytes::new([0xcd; 32]);
+    let x25519 = X25519Secret::from_bytes(&d);
+    let (kem, _) = MlKemDecapsulationKey::generate(&d, &z);
+    assert_eq!(format!("{d:?}"), "SecretBytes(..)");
+    assert_eq!(format!("{x25519:?}"), "X25519Secret(..)");
+    assert_eq!(format!("{kem:?}"), "MlKemDecapsulationKey(..)");
 }
 
 #[test]
@@ -123,8 +134,8 @@ fn x25519_rejects_all_zero_shared_secret_and_truncated_key() {
 
 #[test]
 fn v5_ml_kem_nist_keygen_and_encapsulation() {
-    let d = Zeroizing::new(decode(KEM_D));
-    let z = Zeroizing::new(decode(KEM_Z));
+    let d = SecretBytes::new(decode(KEM_D));
+    let z = SecretBytes::new(decode(KEM_Z));
     let (_, public) = MlKemDecapsulationKey::generate(&d, &z);
     assert_eq!(
         public.to_bytes(),
@@ -134,7 +145,7 @@ fn v5_ml_kem_nist_keygen_and_encapsulation() {
     let public_bytes: [u8; 1184] = decode(include_str!("vectors/ml_kem_encap_ek.hex"));
     let public = MlKemEncapsulationKey::from_bytes(&public_bytes).unwrap();
     assert_eq!(public.to_bytes(), public_bytes);
-    let m = Zeroizing::new(decode(KEM_M));
+    let m = SecretBytes::new(decode(KEM_M));
     let (ciphertext, shared) = public.encapsulate(&m).unwrap();
     assert_eq!(
         ciphertext,
@@ -145,9 +156,9 @@ fn v5_ml_kem_nist_keygen_and_encapsulation() {
 
 #[test]
 fn v5_ml_kem_decapsulation_and_implicit_rejection() {
-    let d = Zeroizing::new(decode(KEM_D));
-    let z = Zeroizing::new(decode(KEM_Z));
-    let m = Zeroizing::new(decode(KEM_M));
+    let d = SecretBytes::new(decode(KEM_D));
+    let z = SecretBytes::new(decode(KEM_Z));
+    let m = SecretBytes::new(decode(KEM_M));
     let (private, public) = MlKemDecapsulationKey::generate(&d, &z);
     let (ciphertext, shared) = public.encapsulate(&m).unwrap();
     let mut expected_ciphertext = decode(include_str!("vectors/ml_kem_roundtrip_c.hex"));
@@ -193,14 +204,15 @@ fn v9_nonce_aad_and_aead() {
     let nonce = noise_nonce(0x0102_0304_0506_0708);
     let key = std::array::from_fn(|i| i as u8);
     let aad: [u8; 16] = field(V9, "aad");
-    let expected: [u8; 23] = field(V9, "ciphertext");
-    let plain = [0x02, 0x04, 0x00, 0xaa, 0xbb, 0xcc, 0xdd];
+    let expected: [u8; 21] = field(V9, "ciphertext");
+    // §5.4 SessionClose with reason 1 (normal closure).
+    let plain = [0x02, 0x02, 0x00, 0x70, 0x01];
     let mut payload = plain;
     assert_eq!(noise_nonce(0), [0; 12]);
     assert_eq!(nonce, field(V9, "nonce"));
     let tag = chachapoly_seal(&key, &nonce, &aad, &mut payload).unwrap();
-    assert_eq!(payload, expected[..7]);
-    assert_eq!(tag, expected[7..]);
+    assert_eq!(payload, expected[..5]);
+    assert_eq!(tag, expected[5..]);
     chachapoly_open(&key, &nonce, &aad, &mut payload, &tag).unwrap();
     assert_eq!(payload, plain);
 }
@@ -210,9 +222,9 @@ fn v9_aead_rejects_modified_inputs_without_decrypting() {
     let key = std::array::from_fn(|i| i as u8);
     let nonce = field(V9, "nonce");
     let aad: [u8; 16] = field(V9, "aad");
-    let expected: [u8; 23] = field(V9, "ciphertext");
-    let ciphertext: [u8; 7] = expected[..7].try_into().unwrap();
-    let tag = expected[7..].try_into().unwrap();
+    let expected: [u8; 21] = field(V9, "ciphertext");
+    let ciphertext: [u8; 5] = expected[..5].try_into().unwrap();
+    let tag = expected[5..].try_into().unwrap();
     let mut bad_nonce = nonce;
     let mut bad_aad = aad;
     let mut bad_ciphertext = ciphertext;

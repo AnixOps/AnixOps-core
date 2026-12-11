@@ -9,7 +9,7 @@ use ml_kem::{
 };
 use subtle::{Choice, ConstantTimeEq, ConstantTimeGreater};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// Length of the X25519 public key and shared secret.
 pub const X25519_LEN: usize = 32;
@@ -46,6 +46,12 @@ impl std::error::Error for AsymmetricError {}
 /// An X25519 private key for a static or ephemeral handshake role.
 pub struct X25519Secret(StaticSecret);
 
+impl fmt::Debug for X25519Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("X25519Secret(..)")
+    }
+}
+
 impl X25519Secret {
     /// Import a static private key or construct an ephemeral key from fresh CSPRNG bytes.
     pub fn from_bytes(bytes: &SecretBytes) -> Self {
@@ -66,12 +72,18 @@ impl X25519Secret {
         if bool::from(shared.as_bytes().ct_eq(&[0; X25519_LEN])) {
             return Err(AsymmetricError::AllZeroDh);
         }
-        Ok(Zeroizing::new(*shared.as_bytes()))
+        Ok(SecretBytes::new(*shared.as_bytes()))
     }
 }
 
 /// An in-memory ephemeral ML-KEM-768 decapsulation key.
 pub struct MlKemDecapsulationKey(KemPrivateKey);
+
+impl fmt::Debug for MlKemDecapsulationKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MlKemDecapsulationKey(..)")
+    }
+}
 
 impl MlKemDecapsulationKey {
     /// Generate the key pair from two independently sampled, fresh CSPRNG inputs.
@@ -91,7 +103,7 @@ impl MlKemDecapsulationKey {
             .0
             .decapsulate(&ciphertext)
             .map_err(|_| AsymmetricError::KemFailure)?;
-        let secret = Zeroizing::new(shared.0);
+        let secret = SecretBytes::new(shared.0);
         shared.as_mut_slice().zeroize();
         Ok(secret)
     }
@@ -136,7 +148,7 @@ impl MlKemEncapsulationKey {
         let (ciphertext, mut shared) = public
             .encapsulate_deterministic(randomness)
             .map_err(|_| AsymmetricError::KemFailure)?;
-        let secret = Zeroizing::new(shared.0);
+        let secret = SecretBytes::new(shared.0);
         shared.as_mut_slice().zeroize();
         Ok((ciphertext.0, secret))
     }
@@ -145,6 +157,7 @@ impl MlKemEncapsulationKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroize::Zeroizing;
 
     fn decode_hex<const N: usize>(input: &str) -> Zeroizing<[u8; N]> {
         let mut bytes = Zeroizing::new([0; N]);
@@ -168,7 +181,7 @@ mod tests {
         let d = decode_hex(include_str!("../tests/vectors/ml_kem_keygen_d.hex"));
         let z = decode_hex(include_str!("../tests/vectors/ml_kem_keygen_z.hex"));
         let expected = decode_hex::<2400>(include_str!("../tests/vectors/ml_kem_keygen_dk.hex"));
-        let (private, _) = MlKemDecapsulationKey::generate(&d, &z);
+        let (private, _) = MlKemDecapsulationKey::generate(&SecretBytes(d), &SecretBytes(z));
         let mut encoded = private.0.as_bytes();
         let matches = encoded.as_slice().ct_eq(expected.as_slice());
         encoded.as_mut_slice().zeroize();
