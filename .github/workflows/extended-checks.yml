@@ -104,6 +104,27 @@ jobs:
         with:
           tool: cargo-fuzz
 
+      - name: Require the committed lockfile for mesh fuzz builds
+        if: matrix.crate == 'crates/mesh-native-core'
+        shell: bash
+        working-directory: ${{ matrix.crate }}
+        run: |
+          set -euo pipefail
+          git ls-files --error-unmatch fuzz/Cargo.lock
+          echo "MESH_FUZZ_CARGO=$(command -v cargo)" >> "${GITHUB_ENV}"
+          mkdir -p "${RUNNER_TEMP}/mesh-fuzz-bin"
+          # cargo-fuzz launches Cargo itself. Apply --locked before its libFuzzer arguments.
+          cat > "${RUNNER_TEMP}/mesh-fuzz-bin/cargo" <<'SH'
+          #!/usr/bin/env bash
+          case "$1" in
+            fuzz) exec cargo-fuzz "$@" ;;
+            build|run|check|metadata) exec "${MESH_FUZZ_CARGO}" "$1" --locked "${@:2}" ;;
+            *) exec "${MESH_FUZZ_CARGO}" "$@" ;;
+          esac
+          SH
+          chmod +x "${RUNNER_TEMP}/mesh-fuzz-bin/cargo"
+          echo "${RUNNER_TEMP}/mesh-fuzz-bin" >> "${GITHUB_PATH}"
+
       # One fuzz target per machine (see the matrix); the time per target, input
       # sizes, dictionaries and limits are the same as when they ran one after another.
       - name: Run fuzz target
