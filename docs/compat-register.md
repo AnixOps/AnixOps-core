@@ -15,6 +15,7 @@
 
 | 路径 | 为什么存在 | 移除条件 | 状态 | 依据 |
 | --- | --- | --- | --- | --- |
+| `crates/outbound-mesh/src/driver.rs`、`outbound/stack.rs` | 双向途经点尚无登记和连接映射，驱动只接收最新完整配置及开关版本 | T17 第 5 部分接入登记撤销时，在更新成功前同步完成撤销，替换仅通知驱动的实现 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
 | `crates/outbound-mesh/src/paths.rs`、`routes.rs` | 双向子网路径暂按所有实际选中的通告者汇总回落原因，能力未确认优先于途经点列表截短为空，避免状态随报文顺序变化 | T17 第 5 部分接入按目的维护的 `destinationStates` 和 `scoped`、`mixed` 状态后移除临时汇总 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
 | `crates/outbound-mesh/src/paths.rs` | 现有能力应答无法确认双向转发，双向路径先按能力未确认处理 | 接通双向能力、登记和探测后，改为按实际结果判定，保留旧应答的回落行为 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
 | `apps/mesh-node/src/managed.rs`、`device_run.rs` | 受管入口尚未声明双向配置能力，拒绝双向设置 | 路径及途经点配置均支持整份热更新后，按各入口声明的能力校验 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |

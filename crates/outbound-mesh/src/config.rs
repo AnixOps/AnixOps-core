@@ -41,6 +41,9 @@ use crate::dns::{DnsConfig, DnsSettings};
 use crate::net::IpNet;
 use crate::scope::is_intranet_network;
 
+mod bidirectional;
+pub use bidirectional::{BidirectionalWaypoint, WaypointConfig, WaypointGrant};
+
 /// The only `config_version` this build reads.
 pub const CONFIG_VERSION: u32 = 1;
 /// Longest accepted network name, in bytes.
@@ -365,6 +368,8 @@ pub struct NodeConfig {
     /// on access nodes and with `relay: false`.
     #[serde(default)]
     pub waypoint_relay: Option<bool>,
+    #[serde(default)]
+    pub bidirectional_waypoint: WaypointConfig,
     /// This node's secure-mode static private key for the network, standard
     /// Base64 of 32 bytes, injected from the system key store like the
     /// secret and never written out. Absent: the caller keeps one.
@@ -639,9 +644,8 @@ pub struct MeshSettings {
     pub mtu: u16,
     /// Whether this node relays for others; always `false` on access nodes.
     pub relay: bool,
-    /// Whether this node serves as a waypoint of custom paths (spec
-    /// §17.2.4); never without `relay`.
     pub waypoint_relay: bool,
+    pub bidirectional_waypoint: BidirectionalWaypoint,
     pub listen: Vec<ListenConfig>,
     /// The `node.stun` servers, `host:port` each.
     pub stun: Vec<String>,
@@ -709,6 +713,7 @@ impl PartialEq for MeshSettings {
             mtu,
             relay,
             waypoint_relay,
+            bidirectional_waypoint,
             listen,
             stun,
             p2p,
@@ -742,6 +747,7 @@ impl PartialEq for MeshSettings {
             && *mtu == other.mtu
             && *relay == other.relay
             && *waypoint_relay == other.waypoint_relay
+            && *bidirectional_waypoint == other.bidirectional_waypoint
             && *listen == other.listen
             && *stun == other.stun
             && *p2p == other.p2p
@@ -1125,6 +1131,7 @@ impl MeshConfig {
             mtu,
             relay,
             waypoint_relay,
+            bidirectional_waypoint: BidirectionalWaypoint::default(),
             listen: node.listen,
             stun,
             p2p: node.p2p.unwrap_or(true),
@@ -1161,8 +1168,8 @@ impl MeshConfig {
             external_routes(&self.external_routes, &settings.virtual_subnets())?;
 
         settings.check_advertised_total()?;
-
         settings.paths = validate_paths(self.routing.paths, &settings)?;
+        settings.bidirectional_waypoint = node.bidirectional_waypoint.validate(&settings)?;
         Ok(settings)
     }
 }
@@ -1577,7 +1584,7 @@ mod tests {
 
     use super::*;
 
-    fn base() -> Value {
+    pub(super) fn base() -> Value {
         json!({
             "config_version": 1,
             "network": {"name": "office", "secret": "s3cret", "kind": "legacy"},

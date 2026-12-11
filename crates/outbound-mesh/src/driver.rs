@@ -25,8 +25,8 @@ use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
 use crate::config::{
-    CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role, RoutePolicy, SecurityMode,
-    Transport,
+    BidirectionalWaypoint, CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role, RoutePolicy,
+    SecurityMode, Transport,
 };
 use crate::direct;
 use crate::dns::{DnsSettings, Names};
@@ -429,39 +429,23 @@ pub struct Channels {
     pub to_interface: mpsc::Sender<Vec<u8>>,
     /// The state after every timer tick.
     pub snapshots: watch::Sender<Snapshot>,
-    /// The networks of this machine's other interfaces: advertised subnets
-    /// that overlap them are neither routed nor installed (spec §15.4).
-    /// `None` while they could not be read yet: then no subnet is installed
-    /// ([`Snapshot::system_routes`] stays empty).
+    /// 本机接口网段用于排除重叠路由。为 `None` 时，
+    /// [`Snapshot::system_routes`] 为空（§15.4）。
     pub local_networks: watch::Receiver<Option<Vec<IpNet>>>,
-    /// A new `network.native_keys` for a managed network, applied without
-    /// a restart (spec §8.3.1). The settings carry the value at start; a
-    /// value the receiver has not seen yet when the driver starts is
-    /// applied at once.
+    /// 热替换受管成员公钥（§8.3.1）。
     pub native_keys: watch::Receiver<Option<Vec<[u8; 32]>>>,
-    /// A new `dns` section, applied without a restart (R28). The settings
-    /// carry the value at start; a value the receiver has not seen yet when
-    /// the driver starts is applied at once.
+    /// 热替换本地 DNS 设置（R28）。
     pub dns: watch::Receiver<DnsSettings>,
-    /// A new list of custom paths, already validated, which replaces the
-    /// current one at once (spec §17.2.8). The settings carry the value at
-    /// start; a value not seen yet is applied at once.
+    /// 热替换已校验的完整自定义路径列表（§17.2.8）。
     pub paths: watch::Receiver<Vec<CustomPath>>,
-    /// A new route policy (`mesh_set_policy`), applied without a restart:
-    /// the routes are worked out again. The settings carry the value at
-    /// start; a value not seen yet is applied at once.
+    pub waypoint_updates: Option<WaypointUpdates>,
+    /// 路由策略变化时重新计算路由。
     pub route_policy: watch::Receiver<RoutePolicy>,
-    /// New `host_groups` and the ranges among them this machine cannot
-    /// carry, applied without a restart (spec §15.7). The settings carry
-    /// the value at start; a value not seen yet is applied at once.
+    /// 热替换主机组及其阻止范围（§15.7）。
     pub host_groups: watch::Receiver<HostGroupUpdate>,
-    /// Advertised subnets the user routes through the mesh although they
-    /// overlap a network of this machine (`mesh_set_subnet_route`,
-    /// spec §15.4); the value at start applies too.
+    /// 即使与本机网段重叠也显式纳入组网路由的通告子网（§15.4）。
     pub route_overrides: watch::Receiver<Vec<IpNet>>,
-    /// Routes other mesh programs' virtual interfaces carry on this
-    /// machine, as the system selects them: handled like `local_networks`
-    /// and reported apart (spec §15.4).
+    /// 其他组网接口的路由，按 `local_networks` 的规则处理（§15.4）。
     pub foreign_routes: watch::Receiver<Vec<IpNet>>,
     /// Stops the node when it turns true. A node that advertises subnets
     /// first withdraws them and keeps running for [`WITHDRAW_WAIT`] (spec
@@ -469,6 +453,22 @@ pub struct Channels {
     pub shutdown: watch::Receiver<bool>,
     /// A border node's side of the backbone; `None` on other nodes.
     pub border: Option<Border>,
+}
+
+/// 本实例的双向途经点配置及起始开关版本。
+pub struct WaypointUpdates {
+    pub(crate) receiver: watch::Receiver<(u64, BidirectionalWaypoint)>,
+    pub(crate) generation: u64,
+}
+
+impl WaypointUpdates {
+    pub(crate) async fn changed(&mut self) -> Option<(BidirectionalWaypoint, bool)> {
+        self.receiver.changed().await.ok()?;
+        let (generation, value) = self.receiver.borrow_and_update().clone();
+        let changed = self.generation != generation;
+        self.generation = generation;
+        Some((value, changed))
+    }
 }
 
 /// What a border node exchanges with the backbone (spec §15.6, §17.3).
@@ -658,6 +658,7 @@ pub async fn run_with_migration_and_witness(
         mut native_keys,
         mut dns,
         mut paths,
+        mut waypoint_updates,
         mut route_policy,
         mut host_groups,
         mut route_overrides,
@@ -665,8 +666,7 @@ pub async fn run_with_migration_and_witness(
         mut shutdown,
         border,
     } = channels;
-    // Without a border the branches below never fire; the senders are kept
-    // so that the receivers stay open.
+    // 没有边界节点时保留空通道，使对应分支保持等待。
     let (mut border_prefixes, to_backbone, from_backbone, _no_border) = match border {
         Some(border) => (
             border.prefixes,
@@ -682,11 +682,8 @@ pub async fn run_with_migration_and_witness(
         }
     };
     let mut from_backbone = from_backbone.lock_owned().await;
-    // No receiver is marked unchanged here: one starts with its value seen
-    // (made with the settings' value, or subscribed), so a value sent
-    // after that and before the loop runs is newer than the settings and
-    // is applied as soon as the loop runs. A `native_keys` list the panel
-    // narrowed while the node started thus never goes unapplied.
+    // 初始设置包含订阅时的值。启动期间的更新保留在通道中，
+    // 进入循环后应用。
     let rng = SystemRandom::new();
     let started = Instant::now();
     let peers = settings.peers.clone();
@@ -704,8 +701,7 @@ pub async fn run_with_migration_and_witness(
         node.set_border(&initial, started);
     }
     if node.waits_for_native_keys() {
-        // No listening, dialling or packets until the list holds this
-        // node; the caller should not have bound listeners either.
+        // 本节点不在准入名单时保持离线。
         drop(listeners);
         publish(&snapshots, snapshot(&node, local_read));
         while !*shutdown.borrow_and_update() {
@@ -722,17 +718,14 @@ pub async fn run_with_migration_and_witness(
         stun: StunWaiters::default(),
         p2p: node.settings().p2p,
     };
-    // The listeners as bound (the ports of a configured port 0), for the
-    // address list other members ask for, and the UDP sockets hole
-    // punching packets are sent from (spec §20.2).
+    // 成员发现和 UDP 打洞使用实际绑定的端口（§20.2）。
     node.set_listeners(&listeners.local_addrs().unwrap_or_default());
     let mut direct_driver = DirectDriver {
         shared: shared.clone(),
         endpoints: HashMap::new(),
         running: HashMap::new(),
     };
-    // Aborted however `run` ends, even when its own task is aborted, so
-    // that the listening sockets are freed.
+    // 驱动任务终止时释放监听套接字。
     let mut tasks = AbortAll(Vec::new());
     for listener in listeners.tcp {
         tasks
@@ -740,8 +733,7 @@ pub async fn run_with_migration_and_witness(
             .push(tokio::spawn(accept_tcp(listener, shared.clone())));
     }
     for socket in listeners.udp {
-        // The listener also dials and punches from itself (spec §20.2
-        // step 3, §20.3), so the direct connector keeps its commands.
+        // 直连拨号和打洞从 UDP 监听套接字发起（§20.2–3）。
         let (cmds, cmd_rx) = mpsc::channel(64);
         if let Ok(address) = socket.local_addr() {
             direct_driver
@@ -953,6 +945,14 @@ pub async fn run_with_migration_and_witness(
                 let list = paths.borrow_and_update().clone();
                 node.set_paths(list, &rng, Instant::now());
                 publish(&snapshots, snapshot(&node, local_read));
+            }
+            Some((value, changed)) = async {
+                match waypoint_updates.as_mut() {
+                    Some(updates) => updates.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                node.set_bidirectional_waypoint(value, changed, Instant::now());
             }
             Ok(()) = route_policy.changed() => {
                 let policy = *route_policy.borrow_and_update();

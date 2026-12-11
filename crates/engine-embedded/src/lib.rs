@@ -850,7 +850,12 @@ mod feature_control_tests {
         #[cfg(feature = "mesh")]
         {
             let commands = on["capabilities"]["mesh_commands"].as_array().unwrap();
-            for name in ["mesh_status", "mesh_set_paths", "mesh_set_policy"] {
+            for name in [
+                "mesh_status",
+                "mesh_set_paths",
+                "mesh_set_bidirectional_waypoint",
+                "mesh_set_policy",
+            ] {
                 assert!(commands.contains(&json!(name)), "{name}");
             }
             for name in ["mesh_set_relay", "mesh_advertise", "mesh_join_credential"] {

@@ -145,6 +145,7 @@ fn start_driver_with_witness(
             native_keys,
             dns,
             paths,
+            waypoint_updates: None,
             route_policy: watch::channel(RoutePolicy::default()).1,
             host_groups,
             route_overrides,
@@ -427,8 +428,7 @@ async fn a_closed_migration_channel_discards_buffered_grants_and_withdraws_route
     );
     assert!(running.snapshots.borrow().advertising.contains(&installed));
 
-    // On the current-thread runtime there is no yield between queuing
-    // the replacement and closing the channel.
+    // 提交替换与关闭通道之间不让出执行权。
     let buffered = queue_migration(&sender, 2, vec![replacement]);
     drop(sender);
     assert!(timeout(Duration::from_secs(5), buffered)
@@ -553,8 +553,7 @@ async fn no_subnet_is_installed_before_the_local_networks_are_read() {
     let b = start_with(client, client_listeners, None).await;
     let subnet = IpNet::parse("192.168.10.0/24").unwrap();
 
-    // The subnet is accepted, but the networks of this machine are not
-    // known yet: nothing is installed.
+    // 获取本机接口网段后才安装路由。
     wait_for(&b, |snapshot| !snapshot.members.is_empty()).await;
     sleep(Duration::from_secs(2)).await;
     assert!(b.snapshots.borrow().system_routes.is_empty());
@@ -607,6 +606,7 @@ async fn an_aborted_driver_frees_its_listening_port() {
             native_keys,
             dns,
             paths,
+            waypoint_updates: None,
             route_policy: watch::channel(RoutePolicy::default()).1,
             host_groups,
             route_overrides,
@@ -676,6 +676,7 @@ async fn a_dns_change_sent_before_the_driver_runs_is_applied() {
             native_keys,
             dns,
             paths,
+            waypoint_updates: None,
             route_policy: watch::channel(RoutePolicy::default()).1,
             host_groups,
             route_overrides,
@@ -748,6 +749,7 @@ async fn a_route_policy_sent_while_the_driver_runs_is_applied_and_published() {
             native_keys,
             dns,
             paths,
+            waypoint_updates: None,
             route_policy,
             host_groups,
             route_overrides,
@@ -826,6 +828,7 @@ async fn a_native_keys_change_sent_before_the_driver_runs_is_applied() {
             native_keys,
             dns,
             paths,
+            waypoint_updates: None,
             route_policy: watch::channel(RoutePolicy::default()).1,
             host_groups,
             route_overrides,
@@ -1080,6 +1083,7 @@ async fn stop_time(advertise: &[&str]) -> Duration {
             native_keys,
             dns,
             paths,
+            waypoint_updates: None,
             route_policy: watch::channel(RoutePolicy::default()).1,
             host_groups,
             route_overrides,
