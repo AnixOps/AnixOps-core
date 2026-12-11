@@ -19,3 +19,18 @@ using the FIPS 203 algorithm 18 formula `J(z ∥ c)`.
 
 The Linux Rust build job also runs `verify_symmetric_reference.py` to reproduce
 the hash and HKDF answers with OpenSSL and the DH and AEAD answers with libsodium.
+
+## T3 fragment vectors
+
+`v8-fragments.hex` and `v8-fragments-python.hex` record the case, fragment index,
+packet length and 16-byte header. ECMAScript `DataView` and Python `struct`
+generated the two fixtures independently. The Rust contract test cross-checks
+them in CI. For message lengths 1562, 2072, 2072, 1920 and 2072, use respective
+fragment payload capacities of 1152, 960, 691, 1152 and 2072. For each index `i`
+below `ceil(total / capacity)`, write the little-endian `BBBBIIHH` header
+using type (2 for the response and 1 otherwise),
+`i`, fragment count, zero, sender index `0x11223344`, receiver index (zero or
+`0x55667788` for the response), `total` and `i * capacity`. Record the packet
+length as `48 + min(capacity, total - i * capacity)`. The Rust tests use
+payload bytes 0 through 255 on repeat. The fixed tags exercise the envelope
+API. V7 covers the MAC algorithms.

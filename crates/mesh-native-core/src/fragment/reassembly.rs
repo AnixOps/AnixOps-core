@@ -1,0 +1,236 @@
+//! Bounded reassembly with first-fragment admission (§§3.2, 3.6 and 3.7).
+
+use super::{AuthenticatedFragment, Fragment, MessageHeader, MessageKind, MAX_FRAGMENTS};
+
+const BUFFER_LEN: usize = 2112;
+
+/// Fixed reassembly capacity from the specification's platform budgets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Platform {
+    Desktop,
+    OpenWrt,
+    Android,
+    Ios,
+}
+
+impl Platform {
+    pub fn reassembly_slots(self) -> usize {
+        match self {
+            Self::Desktop => 64,
+            Self::OpenWrt => 32,
+            Self::Android => 16,
+            Self::Ios => 8,
+        }
+    }
+}
+
+/// First-fragment admission provided by the caller.
+pub struct Admission<A> {
+    /// Held until the slot is freed, including on timeout or invalidation.
+    pub context: A,
+    /// Whether the admitted first fragment carried a verified MAC2.
+    pub mac2_verified: bool,
+}
+
+/// A complete Noise message. The data borrows the released slot until the next pool mutation.
+pub struct Complete<'a, A> {
+    pub kind: MessageKind,
+    pub sender_index: u32,
+    pub receiver_index: u32,
+    pub data: &'a [u8],
+    /// First-fragment context for the caller's next processing stage.
+    pub context: A,
+}
+
+#[must_use]
+pub enum Receive<'a, A> {
+    Dropped,
+    Pending,
+    Complete(Complete<'a, A>),
+}
+
+/// Bounded slots keyed by caller-provided source identity and sender index.
+/// Source equality must include the carrier's identity as appropriate.
+pub struct ReassemblyPool<S, A> {
+    slots: Vec<Slot<S, A>>,
+    unbound_tail_drops: u64,
+}
+
+struct Slot<S, A> {
+    active: Option<Active<S, A>>,
+    buffer: [u8; BUFFER_LEN],
+}
+
+struct Active<S, A> {
+    source: S,
+    header: MessageHeader,
+    admission: Admission<A>,
+    opened_ms: u64,
+    timeout_ms: u64,
+    ranges: [Option<(usize, usize)>; MAX_FRAGMENTS],
+}
+
+impl<S: Eq, A> ReassemblyPool<S, A> {
+    /// Allocate all slot buffers before receiving packets.
+    pub fn new(platform: Platform) -> Self {
+        let capacity = platform.reassembly_slots();
+        let mut slots = Vec::with_capacity(capacity);
+        slots.resize_with(capacity, || Slot {
+            active: None,
+            buffer: [0; BUFFER_LEN],
+        });
+        Self {
+            slots,
+            unbound_tail_drops: 0,
+        }
+    }
+
+    /// Count authenticated tail fragments dropped because their first fragment was absent.
+    pub fn unbound_tail_drops(&self) -> u64 {
+        self.unbound_tail_drops
+    }
+
+    pub fn active(&self) -> impl Iterator<Item = (&S, &A)> {
+        self.slots.iter().filter_map(|slot| {
+            let active = slot.active.as_ref()?;
+            Some((&active.source, &active.admission.context))
+        })
+    }
+
+    /// Release expired slots using a monotonic timestamp in milliseconds.
+    /// The original timeout is unaffected by later traffic and pool occupancy.
+    pub fn expire(&mut self, now_ms: u64) -> usize {
+        let mut expired = 0;
+        for slot in &mut self.slots {
+            if slot
+                .active
+                .as_ref()
+                .is_some_and(|active| now_ms.saturating_sub(active.opened_ms) >= active.timeout_ms)
+            {
+                slot.active = None;
+                expired += 1;
+            }
+        }
+        expired
+    }
+
+    /// Drop unbound tails and use the admission callback only for first fragments.
+    /// The caller deduplicates first fragments before calling this method and handles quotas and
+    /// cookie replies in admission.
+    /// Ordinarily, the only callback for a bound tail is its required MAC2 check.
+    pub fn receive(
+        &mut self,
+        source: S,
+        authenticated: AuthenticatedFragment<'_>,
+        now_ms: u64,
+        admit: impl FnOnce(&Self, &S, &Fragment<'_>) -> Option<Admission<A>>,
+        verify_mac2: impl FnOnce(&Fragment<'_>, &A) -> bool,
+    ) -> Receive<'_, A> {
+        self.expire(now_ms);
+        let fragment = authenticated.0;
+        let existing = self.slots.iter().position(|slot| {
+            slot.active.as_ref().is_some_and(|active| {
+                active.source == source && active.header.sender == fragment.header.sender
+            })
+        });
+        if let Some(index) = existing {
+            return self.slots[index].receive(&fragment, verify_mac2);
+        }
+        if fragment.index != 0 {
+            self.unbound_tail_drops = self.unbound_tail_drops.saturating_add(1);
+            return Receive::Dropped;
+        }
+        let Some(admission) = admit(self, &source, &fragment) else {
+            return Receive::Dropped;
+        };
+        let timeout_ms = slot_timeout(self.active().count() + 1, self.slots.len());
+        let Some(slot) = self.slots.iter_mut().find(|slot| slot.active.is_none()) else {
+            return Receive::Dropped;
+        };
+        slot.active = Some(Active {
+            source,
+            header: fragment.header,
+            admission,
+            opened_ms: now_ms,
+            timeout_ms,
+            ranges: [None; MAX_FRAGMENTS],
+        });
+        slot.place(&fragment)
+    }
+}
+
+impl<S, A> Slot<S, A> {
+    fn receive(
+        &mut self,
+        fragment: &Fragment<'_>,
+        verify_mac2: impl FnOnce(&Fragment<'_>, &A) -> bool,
+    ) -> Receive<'_, A> {
+        let Some(active) = self.active.as_ref() else {
+            return Receive::Dropped;
+        };
+        if active.admission.mac2_verified && !verify_mac2(fragment, &active.admission.context) {
+            return Receive::Dropped;
+        }
+        if active.header != fragment.header {
+            self.active = None;
+            return Receive::Dropped;
+        }
+        self.place(fragment)
+    }
+
+    fn place(&mut self, fragment: &Fragment<'_>) -> Receive<'_, A> {
+        let Some(active) = self.active.as_mut() else {
+            return Receive::Dropped;
+        };
+        let index = usize::from(fragment.index);
+        let start = fragment.frag_offset();
+        let end = start + fragment.data.len();
+        if active.ranges[index] == Some((start, end)) && self.buffer[start..end] == *fragment.data {
+            return Receive::Dropped;
+        }
+        if active.ranges[index].is_some()
+            || active
+                .ranges
+                .iter()
+                .flatten()
+                .any(|&(left, right)| start < right && left < end)
+        {
+            self.active = None;
+            return Receive::Dropped;
+        }
+        self.buffer[start..end].copy_from_slice(fragment.data);
+        active.ranges[index] = Some((start, end));
+        let present = active.ranges[..usize::from(active.header.count)].iter();
+        if present.clone().any(Option::is_none) {
+            return Receive::Pending;
+        }
+        let total_len = fragment.total_len();
+        let covered = present
+            .flatten()
+            .map(|&(start, end)| end - start)
+            .sum::<usize>();
+        let Some(active) = self.active.take() else {
+            return Receive::Dropped;
+        };
+        if covered != total_len {
+            return Receive::Dropped;
+        }
+        Receive::Complete(Complete {
+            kind: fragment.kind(),
+            sender_index: fragment.sender_index(),
+            receiver_index: fragment.receiver_index(),
+            data: &self.buffer[..total_len],
+            context: active.admission.context,
+        })
+    }
+}
+
+fn slot_timeout(occupied: usize, capacity: usize) -> u64 {
+    if occupied * 4 >= capacity * 3 {
+        1000
+    } else if occupied * 2 >= capacity {
+        1500
+    } else {
+        3000
+    }
+}
