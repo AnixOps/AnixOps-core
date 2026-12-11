@@ -282,6 +282,29 @@ sudo test ! -e "${state}/previous" || fail "the backup directory was left behind
 echo "::endgroup::"
 
 echo "::group::3. Installation over the running node (another build)"
+if [ "${os}" = linux ]; then
+  before="$(snapshot)"
+  for base in /run /var/run; do (
+    path="${base}/anixops-mesh-bridge-active"
+    if sudo test -e "${path}" || sudo test -L "${path}"; then fail "unexpected existing marker at ${path}"; fi
+    if [ "${base}" = /run ]; then
+      sudo sh -c 'set -C; printf "%s\n" legacy-test > "$1"' sh "${path}"
+    else
+      sudo ln -sT -- "${work}/missing-target" "${path}"
+    fi
+    trap 'sudo rm -f -- "${path}"' EXIT
+    install_run stub-2 "${v2_sha}" --config "${work}/config-2.json"
+    [ "${status}" -ne 0 ] || fail "the upgrade accepted a legacy marker at ${path}"
+    expect_output "docs/manual-intervention[.]md#旧式主机锁与活动标记清理运维"
+    [ "$(snapshot)" = "${before}" ] || fail "the refused upgrade changed the installation"
+    if [ "${base}" = /run ]; then
+      [ "$(sudo cat "${path}")" = legacy-test ] || fail "the legacy marker changed"
+    else
+      [ "$(sudo readlink "${path}")" = "${work}/missing-target" ] || fail "the legacy symlink changed"
+    fi
+  ); done
+fi
+
 install_run stub-2 "${v2_sha}" --config "${work}/config-2.json"
 [ "${status}" -eq 0 ] || fail "the upgrade failed (${status})"
 svc_active || fail "the service is not running after the upgrade"

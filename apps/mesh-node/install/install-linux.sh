@@ -136,6 +136,13 @@ case "$(uname -m)" in
   *) die "unsupported architecture $(uname -m)" ;;
 esac
 
+# A previous node may have recorded host state in either runtime root.
+for legacy_marker in /run/anixops-mesh-bridge-active /var/run/anixops-mesh-bridge-active; do
+  if [ -e "$legacy_marker" ] || [ -L "$legacy_marker" ]; then
+    die "legacy active marker $legacy_marker; stop the old node and follow docs/manual-intervention.md#旧式主机锁与活动标记清理运维 to recover with v0.5.2 before installing"
+  fi
+done
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
 

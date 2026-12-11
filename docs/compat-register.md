@@ -15,13 +15,13 @@
 
 | 路径 | 为什么存在 | 移除条件 | 状态 | 依据 |
 | --- | --- | --- | --- | --- |
-| `crates/mesh-bridge/src/hostdir.rs`、`lock.rs`、`mark.rs`（`legacy_lock_path`、`legacy_mark_path`、`Legacy`、`LEGACY_LOCK_NAME`、`LEGACY_MARK_NAME`） | 引入主机目录之前的版本使用裸锁文件 `/run/anixops-mesh-host.lock` 和旧活动标记；新进程先取新锁再取旧锁、读取并清理旧标记，使新旧版本同机运行时互相排斥 | 0.5.0 移除（0.4.x 内仍读取） | 已逾期：v0.5.0、v0.5.1 已发布，代码与测试仍在 | 三个文件的模块注释；`docs/protocols/intranet-mesh.md`「旧路径兼容」 |
-| `crates/outbound-mesh/src/legacy_forwarding.rs`；`crates/outbound-mesh/src/config.rs` 与 `docs/architecture/mesh-module.md` 中的 `network.kind = "legacy"` | 迁移期间加入旧网（通常是桥接节点上的旧网实例）：旧网可用默认握手或不加密，并由 Linux 迁移网桥在旧网与托管网络之间转发 | 待定（文档只说明用于迁移期间，没有写结束条件） | 待定 | `docs/architecture/mesh-module.md`；`legacy_forwarding.rs` 模块注释 |
-| `crates/script-runtime/src/store.rs`（`remove_stale_temporaries` 对旧版本固定临时文件 `<store>.tmp` 的清理） | 旧版本写存储时崩溃会留下固定名的临时文件，新版本启动时清掉 | 待定（代码和测试只说明是「旧版本」留下的，没有写版本） | 待定 | `store.rs` 注释；`crates/script-runtime/tests/conformance.rs` |
-| `crates/config-core/src/routing.rs`（逻辑规则接受 `no-resolve` 选项）；`crates/config-core/src/routing_import.rs`（Clash 等外部规则导入） | 导入外部规则文本时接受其常见写法，导入后按本项目语义处理 | 待定（外部格式兼容，没有写移除条件） | 长期，待定 | `routing.rs` 注释 |
-| 字段别名：`crates/outbound-vmess/src/factory.rs`、`crates/outbound-trojan/src/factory.rs`、`crates/inbound-transport/src/transport.rs`（`splithttp`、`http_upgrade`）；`crates/config-core/src/raw_documents.rs`（`alter-id`） | 接受外部配置和订阅里的常见别名，避免导入后改名 | 待定（外部格式兼容，没有写移除条件） | 长期，待定 | 各处 `#[serde(alias = ...)]` |
-| `crates/outbound-mesh/src/node.rs`（`VERSION_STRING = "2.6.4-compat"`） | 路由信息里通告的版本字符串，带 `-compat` 后缀以便与组网规格 §12.3 的对端互通 | 待定（没有写移除条件） | 待定 | `node.rs` 注释（规格 §12.3） |
-| `crates/mitm-anixops-sys/src/lib.rs`（`AnixOpsCompatProfile`：Portable、Loon、Surge、QuantumultX 严格档）；`crates/mitm-policy/src/loon_plugin.rs`（M3 P0 兼容档） | 按外部脚本和插件生态的行为差异提供兼容档位 | 待定（功能档位而非过渡代码，没有写移除条件） | 长期，待定 | 两处模块注释 |
+| `apps/mesh-node/openwrt/anixops-mesh/files/etc/init.d/anixops-mesh`、`apps/mesh-node/install/install-linux.sh` | 旧式活动标记尚在时阻止服务启动或安装，保留现场供运维恢复 | 发布的升级支持范围已排除所有仅写旧式标记的版本，且其余受支持的升级路径均要求先完成旧标记清理（含跨版本升级） | 迁移中 | [安装与升级](deploy/mesh-node.md)、[主机目录](deploy/openwrt.md#主机目录)、[清理步骤](manual-intervention.md#旧式主机锁与活动标记清理运维) |
+| `crates/outbound-mesh/src/legacy_forwarding.rs`；`crates/outbound-mesh/src/config.rs` 与 `docs/architecture/mesh-module.md` 中的 `network.kind = "legacy"` | 迁移期间加入旧网（通常是桥接节点上的旧网实例）：旧网可用默认握手或不加密，并由 Linux 迁移网桥在旧网与托管网络之间转发 | 面板确认没有 legacy 网络、迁移网桥全部退役（以面板迁移记录为准） | 迁移中 | `docs/architecture/mesh-module.md`；`legacy_forwarding.rs` 模块注释 |
+| `crates/script-runtime/src/store.rs`（`remove_stale_temporaries` 对旧版本固定临时文件 `<store>.tmp` 的清理） | 旧版本写存储时崩溃会留下固定名的临时文件，新版本启动时清掉 | 升级支持范围不再包含 v0.2.x（最迟内核 1.0.0） | 保留 | `store.rs` 注释；`crates/script-runtime/tests/conformance.rs` |
+| `crates/config-core/src/routing.rs`（逻辑规则接受 `no-resolve` 选项）；`crates/config-core/src/routing_import.rs`（Clash 等外部规则导入） | 导入外部规则文本时接受其常见写法，导入后按本项目语义处理 | 无移除计划 | 长期保留 | `routing.rs` 注释 |
+| 字段别名：`crates/outbound-vmess/src/factory.rs`、`crates/outbound-trojan/src/factory.rs`、`crates/inbound-transport/src/transport.rs`（`splithttp`、`http_upgrade`）；`crates/config-core/src/raw_documents.rs`（`alter-id`） | 接受外部配置和订阅里的常见别名，避免导入后改名 | 无移除计划 | 长期保留 | 各处 `#[serde(alias = ...)]` |
+| `crates/outbound-mesh/src/node.rs`（`VERSION_STRING = "2.6.4-compat"`） | 路由信息里通告的版本字符串，带 `-compat` 后缀以便与组网规格 §12.3 的对端互通 | 兼容平面退役：内核 1.0.0 之后，自研协议全面替代、不再支持与原版实现互通时 | 保留，退役前任何版本字符串变更须先通过 `mesh-interop` 验证 | `node.rs` 注释（规格 §12.3） |
+| `crates/mitm-anixops-sys/src/lib.rs`（`AnixOpsCompatProfile`：Portable、Loon、Surge、QuantumultX 严格档）；`crates/mitm-policy/src/loon_plugin.rs`（M3 P0 兼容档） | 按外部脚本和插件生态的行为差异提供兼容档位 | 无移除计划 | 长期保留 | 两处模块注释 |
 
 ## 版本承诺中的例外（不是代码，供移除时对照）
 

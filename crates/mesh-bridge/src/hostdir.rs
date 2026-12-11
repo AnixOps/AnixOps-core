@@ -26,12 +26,6 @@
 //!   root made. A file root left behind earlier is handed over the same way.
 //!   See [`judge_owner`].
 //!
-//! Compatibility with the versions before the host directory (legacy paths
-//! read through 0.4.x, removed in 0.5.0): the old bare files
-//! [`legacy_lock_path`] and [`legacy_mark_path`] are still honoured, see
-//! [`Legacy`]. Root does not create the old lock when the host directory
-//! belongs to someone else ([`legacy_create_allowed`]).
-//!
 //! The directory is opened on first use, not when a [`HostDir`] is made, so
 //! a node program that never needs the host (bridges off, no mark, no
 //! router) touches nothing.
@@ -49,14 +43,6 @@ pub const HOST_DIR_NAME: &str = "anixops-mesh-host";
 pub const LOCK_NAME: &str = "host.lock";
 /// The active mark inside the host directory.
 pub const MARK_NAME: &str = "bridge-active";
-/// The name of the lock of the versions before the host directory, under
-/// [`run_base`], still taken after the new one (legacy paths read through
-/// 0.4.x, removed in 0.5.0).
-pub const LEGACY_LOCK_NAME: &str = "anixops-mesh-host.lock";
-/// The name of the active mark of the versions before the host directory,
-/// under [`run_base`], still treated as a leftover (legacy paths read through
-/// 0.4.x, removed in 0.5.0).
-pub const LEGACY_MARK_NAME: &str = "anixops-mesh-bridge-active";
 
 /// The runtime base directory, as a pure rule: `/run` when it is a directory,
 /// otherwise `/var/run` (OpenWrt has no `/run`; `/var` is a link to `/tmp`
@@ -74,19 +60,11 @@ pub fn run_base() -> PathBuf {
 
 /// The host directory of this machine: [`HOST_DIR_NAME`] under [`run_base`].
 pub fn host_dir_path() -> PathBuf {
-    run_base().join(HOST_DIR_NAME)
+    host_dir_under(&run_base())
 }
 
-/// The old bare lock file of this machine: [`LEGACY_LOCK_NAME`] under
-/// [`run_base`].
-pub fn legacy_lock_path() -> PathBuf {
-    run_base().join(LEGACY_LOCK_NAME)
-}
-
-/// The old bare active mark of this machine: [`LEGACY_MARK_NAME`] under
-/// [`run_base`].
-pub fn legacy_mark_path() -> PathBuf {
-    run_base().join(LEGACY_MARK_NAME)
+fn host_dir_under(run_base: &Path) -> PathBuf {
+    run_base.join(HOST_DIR_NAME)
 }
 
 /// The reason this process cannot take the host lock; carried inside an
@@ -108,9 +86,8 @@ pub fn refused(reason: impl Into<String>) -> io::Error {
     io::Error::other(Unavailable(reason.into()))
 }
 
-/// Whether `error` means "cannot take the lock": another process holds it
-/// (`WouldBlock`), or the host directory or the old lock file is not fit
-/// ([`refused`]).
+/// 判断错误是否表示无法取得锁。锁已被占用时返回 `WouldBlock`，
+/// 主机目录或锁文件未通过检查时返回 [`refused`]。
 pub fn cannot_take(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
         || error
@@ -133,59 +110,33 @@ pub enum Access {
     Lock,
 }
 
-/// The files the versions before the host directory used, taken along until
-/// 0.5.0 removes them.
-#[derive(Clone, Debug)]
-pub struct Legacy {
-    /// The old lock: taken after the new one; holding needs both.
-    pub lock: PathBuf,
-    /// The old mark: a leftover to clean up, deleted after a successful
-    /// cleanup.
-    pub mark: PathBuf,
-}
-
-impl Legacy {
-    /// [`legacy_lock_path`] and [`legacy_mark_path`].
-    pub fn host() -> Self {
-        let base = run_base();
-        Self {
-            lock: base.join(LEGACY_LOCK_NAME),
-            mark: base.join(LEGACY_MARK_NAME),
-        }
-    }
-}
-
 /// The host directory, opened and checked on first use.
 #[derive(Debug)]
 pub struct HostDir {
     path: PathBuf,
-    legacy: Option<Legacy>,
     /// The checked descriptor, once opened; a failure is not remembered.
     #[cfg(target_os = "linux")]
     opened: Mutex<Option<Arc<std::os::fd::OwnedFd>>>,
 }
 
 impl HostDir {
-    /// The host's directory [`host_dir_path`], with the legacy files.
+    /// 使用本机的主机目录路径 [`host_dir_path`]，首次使用时才打开目录。
     pub fn host() -> Self {
-        Self::at(host_dir_path()).with_legacy(Legacy::host())
+        Self::for_run_base(&run_base())
     }
 
-    /// A directory at `path` without the legacy files; tests and tools.
+    /// 根据运行时根目录配置主机目录。
+    pub(crate) fn for_run_base(run_base: &Path) -> Self {
+        Self::at(host_dir_under(run_base))
+    }
+
+    /// 指定主机目录路径，供测试和工具使用。
     pub fn at(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            legacy: None,
             #[cfg(target_os = "linux")]
             opened: Mutex::new(None),
         }
-    }
-
-    /// Takes the legacy files along.
-    #[must_use]
-    pub fn with_legacy(mut self, legacy: Legacy) -> Self {
-        self.legacy = Some(legacy);
-        self
     }
 
     /// Where the directory is.
@@ -202,21 +153,6 @@ impl HostDir {
     pub fn mark_path(&self) -> PathBuf {
         self.path.join(MARK_NAME)
     }
-
-    /// The legacy files, if they are honoured.
-    pub fn legacy(&self) -> Option<&Legacy> {
-        self.legacy.as_ref()
-    }
-
-    /// Whether an active mark is there: the new one, or a legacy one. A
-    /// directory that cannot be opened has none; nothing is created.
-    pub fn has_mark(&self) -> bool {
-        self.new_mark_exists()
-            || self
-                .legacy
-                .as_ref()
-                .is_some_and(|legacy| std::fs::symlink_metadata(&legacy.mark).is_ok())
-    }
 }
 
 #[cfg(test)]
@@ -227,16 +163,8 @@ mod run_base_tests {
     fn run_is_used_when_it_is_a_directory() {
         assert_eq!(run_base_for(true), Path::new("/run"));
         assert_eq!(
-            run_base_for(true).join(HOST_DIR_NAME),
+            host_dir_under(run_base_for(true)),
             Path::new("/run/anixops-mesh-host")
-        );
-        assert_eq!(
-            run_base_for(true).join(LEGACY_LOCK_NAME),
-            Path::new("/run/anixops-mesh-host.lock")
-        );
-        assert_eq!(
-            run_base_for(true).join(LEGACY_MARK_NAME),
-            Path::new("/run/anixops-mesh-bridge-active")
         );
     }
 
@@ -244,16 +172,8 @@ mod run_base_tests {
     fn var_run_is_used_when_run_is_not_a_directory() {
         assert_eq!(run_base_for(false), Path::new("/var/run"));
         assert_eq!(
-            run_base_for(false).join(HOST_DIR_NAME),
+            host_dir_under(run_base_for(false)),
             Path::new("/var/run/anixops-mesh-host")
-        );
-        assert_eq!(
-            run_base_for(false).join(LEGACY_LOCK_NAME),
-            Path::new("/var/run/anixops-mesh-host.lock")
-        );
-        assert_eq!(
-            run_base_for(false).join(LEGACY_MARK_NAME),
-            Path::new("/var/run/anixops-mesh-bridge-active")
         );
     }
 }
@@ -286,18 +206,6 @@ pub fn judge_owner(euid: u32, dir_uid: u32, dir_gid: u32, file_uid: u32, claim: 
     }
 }
 
-/// Whether this process may create the old lock file when it is missing:
-/// not root in a host directory of a non-root owner. There the old lock
-/// would be root's 0600 file in `/run`, which the service user could never
-/// open (`EACCES`), and the service user cannot create one itself; a node
-/// that finds no old lock uses the new lock only. A missing old lock is
-/// therefore never created by root on such a host, and one that exists but
-/// cannot be opened (a non-root process meeting root's file) is "cannot take
-/// the lock", with the path in the alert detail.
-pub fn legacy_create_allowed(euid: u32, dir_uid: u32) -> bool {
-    !(euid == 0 && dir_uid != 0)
-}
-
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::CString;
@@ -309,7 +217,7 @@ mod linux {
     use std::path::Path;
     use std::sync::Arc;
 
-    use super::{judge_owner, legacy_create_allowed, refused, Access, HostDir, Owner};
+    use super::{judge_owner, refused, Access, HostDir, Owner};
 
     fn euid() -> u32 {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -458,38 +366,6 @@ mod linux {
         }
     }
 
-    /// Opens `path` (not relative to a directory) without following a link
-    /// and checks that it is a regular file.
-    fn open_path(path: &Path, flags: libc::c_int) -> io::Result<File> {
-        let c_path = c_string(path.as_os_str())?;
-        let mode: libc::c_uint = 0o600;
-        // SAFETY: `c_path` is NUL-terminated and outlives the call; the mode
-        // is the variadic argument `open` reads with O_CREAT.
-        let raw = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-                mode,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `open` returned a new descriptor that nothing else owns.
-        let file = unsafe { File::from_raw_fd(raw) };
-        // The old files sit in `/run`, owned by root or by this process.
-        let meta = file.metadata()?;
-        let name = path.display().to_string();
-        check_regular(&meta, &name)?;
-        if meta.uid() != euid() && meta.uid() != 0 {
-            return Err(invalid(format!(
-                "{name} belongs to uid {}, neither to this process nor to root",
-                meta.uid()
-            )));
-        }
-        Ok(file)
-    }
-
     impl HostDir {
         fn dir(&self, create: bool) -> io::Result<Arc<OwnedFd>> {
             let mut slot = self.opened.lock().unwrap_or_else(|e| e.into_inner());
@@ -620,7 +496,8 @@ mod linux {
             Ok(())
         }
 
-        pub(super) fn new_mark_exists(&self) -> bool {
+        /// 检查主机目录内是否存在活动标记。检查期间不会创建目录或跟随标记的符号链接。
+        pub fn has_mark(&self) -> bool {
             let Ok(dir) = self.dir(false) else {
                 return false;
             };
@@ -637,85 +514,6 @@ mod linux {
                     stat.as_mut_ptr(),
                     libc::AT_SYMLINK_NOFOLLOW,
                 ) == 0
-            }
-        }
-
-        /// The old lock file, opened for taking: `None` when legacy files
-        /// are not honoured, or the file does not exist and this process may
-        /// not or cannot create it ([`legacy_create_allowed`]; a process that
-        /// is not root gets `EACCES` in `/run`). A file that exists but
-        /// cannot be opened (a non-root process meeting root's file), or is
-        /// not fit, is [`refused`] with the path and the way out.
-        pub fn legacy_lock_file(&self) -> io::Result<Option<File>> {
-            let Some(legacy) = &self.legacy else {
-                return Ok(None);
-            };
-            let path = &legacy.lock;
-            let refuse = |error: io::Error| {
-                let hint = if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) {
-                    "; it belongs to another user (root, typically): delete it as root"
-                } else {
-                    ""
-                };
-                refused(format!("the old lock {}: {error}{hint}", path.display()))
-            };
-            match open_path(path, libc::O_RDWR) {
-                Ok(file) => return Ok(Some(file)),
-                Err(error) if error.raw_os_error() != Some(libc::ENOENT) => {
-                    return Err(refuse(error))
-                }
-                Err(_) => {}
-            }
-            let dir = self.dir(false)?;
-            if !legacy_create_allowed(euid(), dir_owner(&dir)?.0) {
-                return Ok(None);
-            }
-            match open_path(path, libc::O_RDWR | libc::O_CREAT) {
-                Ok(file) => Ok(Some(file)),
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::EACCES | libc::EPERM | libc::EROFS)
-                    ) =>
-                {
-                    Ok(None)
-                }
-                Err(error) => Err(refuse(error)),
-            }
-        }
-
-        /// The old mark, opened for reading: `None` when legacy files are
-        /// not honoured or there is none. One that exists but cannot be read
-        /// (a process that is not root meeting root's 0600 file) is an error
-        /// that says so and names the way out: root's `restore-host` reads,
-        /// cleans and deletes it.
-        pub fn legacy_mark_file(&self) -> io::Result<Option<File>> {
-            let Some(legacy) = &self.legacy else {
-                return Ok(None);
-            };
-            match open_path(&legacy.mark, libc::O_RDONLY) {
-                Ok(file) => Ok(Some(file)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(io::Error::new(
-                    error.kind(),
-                    format!(
-                        "the old active mark {} cannot be read: {error}; a process that is \
-                         not root cannot clean it up: run `anixops-mesh restore-host` as \
-                         root, or delete it",
-                        legacy.mark.display()
-                    ),
-                )),
-            }
-        }
-
-        /// Deletes the old mark; one that is not there counts as deleted.
-        pub fn remove_legacy_mark(&self) -> io::Result<()> {
-            let Some(legacy) = &self.legacy else {
-                return Ok(());
-            };
-            match std::fs::remove_file(&legacy.mark) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
             }
         }
     }
@@ -747,23 +545,9 @@ impl HostDir {
         Self::unsupported()
     }
 
-    fn new_mark_exists(&self) -> bool {
+    /// 此平台没有活动标记。
+    pub fn has_mark(&self) -> bool {
         false
-    }
-
-    /// See the Linux version.
-    pub fn legacy_lock_file(&self) -> io::Result<Option<std::fs::File>> {
-        Self::unsupported()
-    }
-
-    /// See the Linux version.
-    pub fn legacy_mark_file(&self) -> io::Result<Option<std::fs::File>> {
-        Ok(None)
-    }
-
-    /// See the Linux version.
-    pub fn remove_legacy_mark(&self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -933,14 +717,6 @@ pub(crate) mod tests {
         assert_eq!(judge_owner(100, 100, 7, 0, true), Owner::Refuse);
         assert_eq!(judge_owner(100, 100, 7, 200, false), Owner::Refuse);
         assert_eq!(judge_owner(0, 100, 7, 200, true), Owner::Refuse);
-    }
-
-    #[test]
-    fn root_never_creates_the_old_lock_in_a_directory_of_someone_else() {
-        assert!(!legacy_create_allowed(0, 100));
-        assert!(legacy_create_allowed(0, 0));
-        // A process that is not root may try (and gets EACCES in `/run`).
-        assert!(legacy_create_allowed(100, 100));
     }
 
     #[test]

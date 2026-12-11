@@ -17,13 +17,8 @@ STATE_DIR=/etc/anixops-mesh
 SERVICE=/usr/libexec/anixops-mesh/service
 FIREWALL=/usr/libexec/anixops-mesh/firewall
 PROGRAM=/usr/bin/anixops-mesh
-# The host directory of the program's host-wide lock and active mark (spec
-# section 15.12 item 9) and the files of the versions before it. The program
-# says where they are (/run, or /var/run on OpenWrt, which has no /run);
-# locate_host_dir sets these.
+# The host-dir command reports the directory containing the host lock and active mark.
 HOST_DIR=
-OLD_LOCK=
-OLD_MARK=
 # The user the program runs as (created by the package from Require-User).
 # It owns the state directory; the program becomes it by itself when root
 # starts it on a directory this user owns (docs/deploy/openwrt.md).
@@ -110,15 +105,6 @@ prepare_state_dir() {
 # adopt_unheld_host_lock); anything else (the active mark bridge-active,
 # other names, links, a held lock) is left unchanged and the service does
 # not start.
-# Removes the lock file $1 when no process holds it: the lock is taken
-# without waiting on a descriptor opened for reading, then the name removed.
-remove_unheld() {
-	(
-		exec 9< "$1" || exit 1
-		flock -n 9 || exit 1
-		rm -f "$1"
-	)
-}
 
 # Succeeds, after giving ${HOST_DIR}/host.lock to uid $1 and gid $2, only
 # when it is a plain file (not a link) of root with one link and no process
@@ -143,7 +129,7 @@ adopt_unheld_host_lock() {
 }
 
 locate_host_dir() {
-	local dir root
+	local dir
 
 	dir="$("${PROGRAM}" host-dir 2> /dev/null)" || dir=
 	case "${dir}" in
@@ -159,11 +145,7 @@ locate_host_dir() {
 		return 1
 		;;
 	esac
-	root="${dir%/anixops-mesh-host}"
-	[ -n "${root}" ] || root=/
 	HOST_DIR="${dir}"
-	OLD_LOCK="${root%/}/anixops-mesh-host.lock"
-	OLD_MARK="${root%/}/anixops-mesh-bridge-active"
 	return 0
 }
 
@@ -234,37 +216,8 @@ bridge-active
 	return 0
 }
 
-# The lock and the active mark of the versions before the host directory
-# (and a root restore-host's leftovers) are dealt with as root: restore-host
-# reads and cleans the old mark and takes the old lock, then the old lock,
-# when nobody holds it, is removed (a link is removed as a link). The
-# service user could neither read the mark nor delete the lock.
-settle_old_host_files() {
-	local old
-
-	for old in "${OLD_LOCK}" "${OLD_MARK}"; do
-		if [ -e "${old}" ] || [ -L "${old}" ]; then
-			if ! "${PROGRAM}" restore-host > /dev/null 2>&1; then
-				logger -t anixops-mesh -p daemon.err "not started: ${old} is left over and restore-host failed (a node program may hold the host lock; stop it, or run: ${PROGRAM} restore-host)"
-				return 1
-			fi
-			break
-		fi
-	done
-	if [ -L "${OLD_LOCK}" ]; then
-		rm -f "${OLD_LOCK}"
-	elif [ -e "${OLD_LOCK}" ]; then
-		if [ ! -f "${OLD_LOCK}" ] || ! command -v flock > /dev/null ||
-			! remove_unheld "${OLD_LOCK}"; then
-			logger -t anixops-mesh -p daemon.err "not started: ${OLD_LOCK} is held by a process, or is not a plain file; stop the old program and remove it"
-			return 1
-		fi
-	fi
-	return 0
-}
-
 start_service() {
-	local enabled
+	local enabled root path
 
 	config_load anixops-mesh
 	config_get_bool enabled main enabled 0
@@ -274,15 +227,25 @@ start_service() {
 		"${FIREWALL}" clear
 		return 0
 	fi
+	# A previous version may have used either runtime root. Leave its
+	# marker in place so an operator can recover the previous host state.
+	for root in /run /var/run; do
+		path="${root}/anixops-mesh-bridge-active"
+		if [ -e "${path}" ] || [ -L "${path}" ]; then
+			logger -t anixops-mesh -p daemon.err "not started: legacy active marker ${path}; follow the upgrade runbook in docs/deploy/openwrt.md#主机目录"
+			"${FIREWALL}" clear
+			return 1
+		fi
+	done
+
 	# The directory's owner decides who the program runs as: settle it
 	# before anything reads the directory.
 	if ! prepare_state_dir; then
 		"${FIREWALL}" clear
 		return 1
 	fi
-	# As root, in this order: the host directory is the service user's,
-	# what the earlier versions left next to it is cleaned, the old lock goes.
-	if ! locate_host_dir || ! prepare_host_dir || ! settle_old_host_files; then
+	# Prepare the service user's host directory while still root.
+	if ! locate_host_dir || ! prepare_host_dir; then
 		"${FIREWALL}" clear
 		return 1
 	fi
