@@ -43,9 +43,12 @@ case "${mode}" in
            base_rules="$(gh api --method GET "repos/${repository}/rules/branches/${base}" 2>/dev/null)" &&
            jq -e 'type == "array" and length == 0' <<< "${base_rules}" > /dev/null 2>&1 &&
            base_json="$(gh api --method GET "repos/${repository}/branches/${base}" 2>/dev/null)" &&
-           jq -e '.protected == false' <<< "${base_json}" > /dev/null 2>&1; then
-        # A stacked pull request: its base is another PR's unprotected working branch,
-        # which lands on main only through a pull request into main, so the queue runs macOS.
+           jq -e --arg base "${base}" '.name == $base and .protected == false' <<< "${base_json}" > /dev/null 2>&1; then
+        # A stacked pull request whose base is another PR's unprotected working branch.
+        # main's ruleset still lets its commits in only through the merge queue, which
+        # runs macOS; release/* and protected bases are excluded above. The name check
+        # makes sure the answer is about this branch (a '#' or a rename redirect could
+        # otherwise make the API answer for another one).
         echo "Base ${base} is an unprotected working branch: treated like a pull request into main."
         base_queued=true
       else
