@@ -3,7 +3,7 @@
 
 use core::{num::NonZeroU32, time::Duration};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Weak};
 use zeroize::ZeroizeOnDrop;
 
 pub use crate::session_retry::{
@@ -61,49 +61,47 @@ pub struct Timers {
 }
 
 /// A node-wide receiver-index table. Use the same instance for all peers.
-#[derive(Clone, Default)]
-pub struct IndexTable(Arc<Mutex<BTreeMap<NonZeroU32, u32>>>);
+#[derive(Default)]
+pub struct IndexTable {
+    entries: BTreeMap<NonZeroU32, Weak<u32>>,
+    sweep_at: usize,
+}
 
 impl IndexTable {
-    fn entries(&self) -> MutexGuard<'_, BTreeMap<NonZeroU32, u32>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Reserve a caller-generated random candidate. Retry zero or collisions.
-    pub fn reserve(&self, candidate: u32, peer: u32) -> Option<IndexReservation> {
+    pub fn reserve(&mut self, candidate: u32, peer: u32) -> Option<IndexReservation> {
         let index = NonZeroU32::new(candidate)?;
-        match self.entries().entry(index) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(peer);
-                Some(IndexReservation {
-                    index,
-                    table: self.clone(),
-                })
-            }
-            std::collections::btree_map::Entry::Occupied(_) => None,
+        if self.peer(index).is_some() {
+            return None;
         }
+        // Reclaim expired weak entries in batches as the table grows.
+        if self.entries.len() >= self.sweep_at {
+            self.entries.retain(|_, owner| owner.strong_count() != 0);
+            self.sweep_at = self.entries.len().saturating_mul(2).max(8);
+        }
+        let owner = Arc::new(peer);
+        self.entries.insert(index, Arc::downgrade(&owner));
+        Some(IndexReservation {
+            index,
+            _owner: owner,
+        })
     }
 
     pub fn peer(&self, index: NonZeroU32) -> Option<u32> {
-        self.entries().get(&index).copied()
+        self.entries.get(&index)?.upgrade().map(|peer| *peer)
     }
 }
 
-/// The unique claim moves from the handshake to its session and releases on drop.
+/// The handshake and then the session own the only strong reference.
+/// Dropping the reservation immediately permits the index to be reused.
 pub struct IndexReservation {
     index: NonZeroU32,
-    table: IndexTable,
+    _owner: Arc<u32>,
 }
 
 impl IndexReservation {
     pub fn index(&self) -> NonZeroU32 {
         self.index
-    }
-}
-
-impl Drop for IndexReservation {
-    fn drop(&mut self) {
-        let _ = self.table.entries().remove(&self.index);
     }
 }
 
@@ -117,7 +115,7 @@ pub struct Session<T: ZeroizeOnDrop> {
     send_counter: fn(&T) -> u64,
     last_sent: Duration,
     passive_since: Option<Duration>,
-    responder_round: u64,
+    graced: bool,
     state: T,
     reservation: IndexReservation,
 }
@@ -139,7 +137,7 @@ impl<T: ZeroizeOnDrop> Session<T> {
             send_counter,
             last_sent: now,
             passive_since: None,
-            responder_round: 0,
+            graced: false,
             state,
             reservation,
         }
@@ -171,7 +169,6 @@ pub struct PeerSessions<T: ZeroizeOnDrop> {
     next: [Option<Session<T>>; 2],
     standby: [Option<Session<T>>; 4],
     initiator_round: Option<u64>,
-    responder_winner: Option<(u64, Duration)>,
     persistent: Option<Duration>,
 }
 
@@ -193,7 +190,6 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
             next: [None, None],
             standby: [None, None, None, None],
             initiator_round: None,
-            responder_winner: None,
             persistent: (persistent_keepalive_secs != 0)
                 .then(|| Duration::from_secs(u64::from(persistent_keepalive_secs))),
         })
@@ -227,14 +223,8 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
         }
     }
 
-    /// Stage an authorized response under its caller-assigned local round.
-    /// Message 1 has no round field. Reuse the oldest entry if both are full.
-    pub fn install_responder(
-        &mut self,
-        now: Duration,
-        mut session: Session<T>,
-        round: u64,
-    ) -> bool {
+    /// Stage an unconfirmed responder session. Reuse the oldest entry if both are full.
+    pub fn install_responder(&mut self, now: Duration, session: Session<T>) -> bool {
         if session.role != Role::Responder
             || (session.send_counter)(&session.state) != 0
             || now >= session.expiry
@@ -242,20 +232,6 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
         {
             return false;
         }
-        if let Some((winner, confirmed)) = self.responder_winner {
-            if round < winner {
-                return false;
-            }
-            if round == winner {
-                session.expiry = session
-                    .expiry
-                    .min(confirmed.saturating_add(CONFIRMATION_GRACE));
-                if now >= session.expiry {
-                    return false;
-                }
-            }
-        }
-        session.responder_round = round;
         if self.next[1].is_some() {
             self.next.rotate_left(1);
         }
@@ -322,20 +298,12 @@ impl<T: ZeroizeOnDrop> PeerSessions<T> {
         let Some(session) = self.next[pending].take() else {
             return false;
         };
-        let round = session.responder_round;
-        if let Some((winner, _)) = self.responder_winner {
-            if round < winner {
-                return false;
-            }
-            if round == winner {
-                return self.store_standby(now, session);
-            }
+        if session.graced {
+            return self.store_standby(now, session);
         }
-        self.responder_winner = Some((round, now));
         for other in self.next.iter_mut().flatten() {
-            if other.responder_round <= round {
-                other.expiry = other.expiry.min(now.saturating_add(CONFIRMATION_GRACE));
-            }
+            other.graced = true;
+            other.expiry = other.expiry.min(now.saturating_add(CONFIRMATION_GRACE));
         }
         self.set_current(session);
         true
@@ -447,4 +415,23 @@ pub(crate) fn elapsed(now: Duration, since: Duration, interval: Duration) -> boo
 /// During glare, the smaller local node ID keeps its outstanding initiation.
 pub fn yield_initiation(local_node_id: u32, remote_node_id: u32) -> bool {
     local_node_id > remote_node_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_table_reclaims_dead_entries_during_churn() {
+        let mut table = IndexTable::default();
+        let live = table.reserve(1, 10).unwrap();
+        for candidate in 2..=1024 {
+            let transient = table.reserve(candidate, 11).unwrap();
+            let index = transient.index();
+            drop(transient);
+            assert_eq!(table.peer(index), None);
+        }
+        assert_eq!(table.peer(live.index()), Some(10));
+        assert!(table.entries.len() <= 8);
+    }
 }

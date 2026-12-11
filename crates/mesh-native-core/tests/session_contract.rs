@@ -98,7 +98,7 @@ fn keepalive_uses_real_send_and_ignores_empty_receives() {
 #[test]
 fn passive_and_persistent_coalesce_and_current_traffic_cancels_passive() {
     let mut peer = PeerSessions::new(10).unwrap();
-    assert!(peer.install_responder(seconds(0), responder(1, Carrier::Udp, 0), 1));
+    assert!(peer.install_responder(seconds(0), responder(1, Carrier::Udp, 0)));
     assert!(peer
         .send(seconds(0), PacketKind::Data, |_| panic!(
             "pending key used to send"
@@ -263,13 +263,13 @@ fn immediate_cookie_resend_preserves_retry_deadline_and_budget() {
 #[test]
 fn duplicate_index_does_not_replace_existing_pending_or_current_session() {
     let mut peer = PeerSessions::new(0).unwrap();
-    assert!(peer.install_responder(seconds(0), responder(1, Carrier::Udp, 0), 1));
-    assert!(!peer.install_responder(seconds(1), responder(1, Carrier::Quic, 1), 1));
+    assert!(peer.install_responder(seconds(0), responder(1, Carrier::Udp, 0)));
+    assert!(!peer.install_responder(seconds(1), responder(1, Carrier::Quic, 1)));
     assert_eq!(peer.slot(seconds(1), index(1)), Some(Slot::Next));
     assert!(peer
         .receive(seconds(1), index(1), 0, |_| Some(PacketKind::Keepalive))
         .is_some());
-    assert!(!peer.install_responder(seconds(2), responder(1, Carrier::Tcp, 2), 2));
+    assert!(!peer.install_responder(seconds(2), responder(1, Carrier::Tcp, 2)));
     assert_eq!(peer.slot(seconds(2), index(1)), Some(Slot::Current));
     assert!(peer
         .send(seconds(2), PacketKind::Data, Codec::seal)
@@ -278,7 +278,7 @@ fn duplicate_index_does_not_replace_existing_pending_or_current_session() {
 
 #[test]
 fn reservation_rejects_zero_and_collision_across_peers() {
-    let table = IndexTable::default();
+    let mut table = IndexTable::default();
     assert!(table.reserve(0, 3).is_none());
     let guard = table.reserve(11, 3).unwrap();
     assert!(table.reserve(11, 5).is_none());
@@ -293,8 +293,8 @@ fn responder_confirmation_requires_authentication_and_a_vacant_loser_slot() {
     let mut peer = PeerSessions::new(0).unwrap();
     for (winner, loser, time) in [(1, 2, 1), (3, 4, 2)] {
         let now = seconds(time);
-        assert!(peer.install_responder(now, responder(winner, Carrier::Quic, time), time));
-        assert!(peer.install_responder(now, responder(loser, Carrier::Udp, time), time));
+        assert!(peer.install_responder(now, responder(winner, Carrier::Quic, time)));
+        assert!(peer.install_responder(now, responder(loser, Carrier::Udp, time)));
         assert!(peer.receive(now, index(loser), 0, |_| None).is_none());
         assert_eq!(peer.slot(now, index(loser)), Some(Slot::Next));
         assert!(peer
@@ -313,40 +313,34 @@ fn responder_confirmation_requires_authentication_and_a_vacant_loser_slot() {
 fn pending_insert_preserves_the_live_entry_in_either_singleton_layout() {
     for remove in [1, 2] {
         let mut peer = PeerSessions::new(0).unwrap();
-        assert!(peer.install_responder(seconds(0), responder(1, Carrier::Udp, 0), 1));
-        assert!(peer.install_responder(seconds(0), responder(2, Carrier::Quic, 0), 1));
+        assert!(peer.install_responder(seconds(0), responder(1, Carrier::Udp, 0)));
+        assert!(peer.install_responder(seconds(0), responder(2, Carrier::Quic, 0)));
         assert!(peer.invalidate(index(remove)));
-        assert!(peer.install_responder(seconds(1), responder(3, Carrier::Tcp, 1), 1));
+        assert!(peer.install_responder(seconds(1), responder(3, Carrier::Tcp, 1)));
         assert_eq!(peer.slot(seconds(1), index(3 - remove)), Some(Slot::Next));
         assert_eq!(peer.slot(seconds(1), index(3)), Some(Slot::Next));
     }
 }
 
 #[test]
-fn late_pending_grace_belongs_to_the_winner_and_newer_rounds_can_replace_it() {
+fn later_promotion_does_not_extend_an_existing_grace_deadline() {
     let mut peer = PeerSessions::new(0).unwrap();
-    fn confirm(_: &mut Codec) -> Option<PacketKind> {
-        Some(PacketKind::Keepalive)
-    }
-    assert!(peer.install_responder(seconds(0), responder(1, Carrier::Udp, 0), 1));
+    let confirm = |_: &mut Codec| Some(PacketKind::Keepalive);
+    assert!(peer.install_responder(seconds(0), responder(1, Carrier::Udp, 0)));
+    assert!(peer.install_responder(seconds(0), responder(2, Carrier::Quic, 0)));
     assert!(peer.receive(seconds(1), index(1), 0, confirm).is_some());
-    assert!(peer.install_responder(seconds(9), responder(2, Carrier::Quic, 9), 1));
+    assert!(peer.install_responder(seconds(8), responder(3, Carrier::Tcp, 8)));
+    assert!(peer.receive(seconds(9), index(3), 0, confirm).is_some());
     assert_eq!(peer.slot(seconds(10), index(2)), Some(Slot::Next));
     assert!(peer.receive(seconds(11), index(2), 0, confirm).is_none());
-    assert!(!peer.install_responder(seconds(11), responder(3, Carrier::Tcp, 11), 1));
-    assert!(peer.install_responder(seconds(11), responder(4, Carrier::Tcp, 11), 2));
-    assert!(peer.install_responder(seconds(11), responder(5, Carrier::Relay, 11), 3));
-    assert!(peer.receive(seconds(12), index(5), 0, confirm).is_some());
-    assert!(peer.receive(seconds(13), index(4), 0, confirm).is_none());
-    assert!(!peer.install_responder(seconds(14), responder(6, Carrier::Relay, 14), 1));
-    assert_eq!(peer.slot(seconds(14), index(1)), Some(Slot::Previous));
-    assert_eq!(peer.slot(seconds(14), index(5)), Some(Slot::Current));
+    assert_eq!(peer.slot(seconds(11), index(3)), Some(Slot::Current));
+    assert_eq!(peer.slot(seconds(11), index(1)), Some(Slot::Previous));
 }
 
 #[test]
 fn reservations_follow_retirement_and_rejected_installations() {
-    let table = IndexTable::default();
-    let make = |id, role| {
+    let mut table = IndexTable::default();
+    let make = |table: &mut IndexTable, id, role| {
         Session::new(
             table.reserve(id, 7).unwrap(),
             role,
@@ -357,21 +351,21 @@ fn reservations_follow_retirement_and_rejected_installations() {
         )
     };
     let mut peer = PeerSessions::new(0).unwrap();
-    assert!(peer.install_responder(seconds(0), make(1, Role::Responder), 1));
+    assert!(peer.install_responder(seconds(0), make(&mut table, 1, Role::Responder)));
     assert!(table.reserve(1, 9).is_none());
-    assert!(peer.install_responder(seconds(0), make(2, Role::Responder), 1));
-    assert!(peer.install_responder(seconds(0), make(3, Role::Responder), 1));
+    assert!(peer.install_responder(seconds(0), make(&mut table, 2, Role::Responder)));
+    assert!(peer.install_responder(seconds(0), make(&mut table, 3, Role::Responder)));
     assert_eq!(table.peer(index(1)), None);
     assert_eq!(table.peer(index(2)), Some(7));
     assert!(peer.invalidate(index(2)));
     assert_eq!(table.peer(index(2)), None);
-    assert!(!peer.install_responder(seconds(0), make(2, Role::Initiator), 1));
+    assert!(!peer.install_responder(seconds(0), make(&mut table, 2, Role::Initiator)));
     assert_eq!(table.peer(index(2)), None);
 
     for id in 4..=6 {
         assert!(peer.install_initiator(
             seconds(0),
-            make(id, Role::Initiator),
+            make(&mut table, id, Role::Initiator),
             u64::from(id),
             Codec::seal
         ));

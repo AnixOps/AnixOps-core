@@ -108,7 +108,7 @@ fn check_slot(
 }
 
 fn session_at(
-    table: &IndexTable,
+    table: &mut IndexTable,
     id: &str,
     role: Role,
     bearer: Carrier,
@@ -131,7 +131,7 @@ fn session_at(
 #[test]
 fn two_sided_races_and_retries() {
     let mut peers = [PeerSessions::default(), PeerSessions::default()];
-    let tables = [IndexTable::default(), IndexTable::default()];
+    let mut tables = [IndexTable::default(), IndexTable::default()];
     let mut active = "";
     for [case, ms, side, group, op, id, bearer, slot, emission, others] in
         rows(include_str!("vectors/v15-sessions.txt"))
@@ -147,12 +147,12 @@ fn two_sided_races_and_retries() {
             _ => panic!("unknown side {side}"),
         };
         let peer = &mut peers[side_idx];
-        let table = &tables[side_idx];
+        let table = &mut tables[side_idx];
         let mut emitted = false;
         match op {
             "stage" => {
                 let s = session_at(table, Role::Responder, carrier(bearer), now);
-                assert!(peer.install_responder(now, s, round(group)));
+                assert!(peer.install_responder(now, s));
             }
             "response" => {
                 let s = session_at(table, Role::Initiator, carrier(bearer), now);
@@ -189,11 +189,11 @@ fn two_sided_races_and_retries() {
 fn active_peer(role: Role) -> PeerSessions<Codec> {
     let mut peer = PeerSessions::new(0).unwrap();
     let now = Duration::ZERO;
-    let s = session_at(&IndexTable::default(), "A", role, Carrier::Udp, now);
+    let s = session_at(&mut IndexTable::default(), "A", role, Carrier::Udp, now);
     match role {
         Role::Initiator => assert!(peer.install_initiator(now, s, 1, Codec::seal)),
         Role::Responder => {
-            assert!(peer.install_responder(now, s, 1));
+            assert!(peer.install_responder(now, s));
             assert!(peer
                 .receive(now, index("A"), 0, |_| Some(PacketKind::Keepalive))
                 .is_some());
@@ -228,7 +228,7 @@ fn threshold(name: &str, input: u64) -> &'static str {
         "previous-receive-age" => {
             let rekey = Duration::from_secs(120);
             let fresh = session_at(
-                &IndexTable::default(),
+                &mut IndexTable::default(),
                 "B",
                 Role::Initiator,
                 Carrier::Udp,
