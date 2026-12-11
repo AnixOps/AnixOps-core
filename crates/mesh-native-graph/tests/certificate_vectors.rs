@@ -139,11 +139,11 @@ fn hex_array<const N: usize>(encoded: &str) -> [u8; N] {
 }
 
 fn decode_hex(encoded: &str) -> Vec<u8> {
-    assert_eq!(encoded.len() % 2, 0, "hex field length");
-    encoded
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| (hex_digit(pair[0]) << 4) | hex_digit(pair[1]))
+    let (pairs, rest) = encoded.as_bytes().as_chunks::<2>();
+    assert!(rest.is_empty(), "hex field length");
+    pairs
+        .iter()
+        .map(|&[high, low]| (hex_digit(high) << 4) | hex_digit(low))
         .collect()
 }
 
