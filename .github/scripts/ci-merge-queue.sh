@@ -4,8 +4,11 @@
 # answer or missing evidence yields the behaviour that runs everything.
 #
 #   ci-merge-queue.sh defer
-#     macos_defer=true  only for a pull request into main while the main ruleset
-#                       has a merge_queue rule and the PR has no ci:apple label.
+#     macos_defer=true  only for a pull request while the main ruleset has a
+#                       merge_queue rule and the PR has no ci:apple label, and the PR
+#                       targets main or a stacked PR's working branch: a base that
+#                       is not release/*, has no ruleset rules and no branch
+#                       protection, so its commits reach main only through the queue.
 #   ci-merge-queue.sh verified
 #     verified_run_id=<id>  only for a push to main whose exact commit already has
 #                       a completed, successful merge_group CI run whose
@@ -30,8 +33,26 @@ emit() {
 case "${mode}" in
   defer)
     result=false
-    if [[ "${event_name}" == pull_request && "${BASE_REF:-}" == main && -n "${repository}" &&
+    base="${BASE_REF:-}"
+    base_queued=false
+    if [[ "${event_name}" == pull_request && -n "${repository}" && -n "${base}" &&
           "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+      if [[ "${base}" == main ]]; then
+        base_queued=true
+      elif [[ "${base}" != release/* ]] &&
+           base_rules="$(gh api --method GET "repos/${repository}/rules/branches/${base}" 2>/dev/null)" &&
+           jq -e 'type == "array" and length == 0' <<< "${base_rules}" > /dev/null 2>&1 &&
+           base_json="$(gh api --method GET "repos/${repository}/branches/${base}" 2>/dev/null)" &&
+           jq -e '.protected == false' <<< "${base_json}" > /dev/null 2>&1; then
+        # A stacked pull request: its base is another PR's unprotected working branch,
+        # which lands on main only through a pull request into main, so the queue runs macOS.
+        echo "Base ${base} is an unprotected working branch: treated like a pull request into main."
+        base_queued=true
+      else
+        echo "Base ${base} is protected, a release branch or could not be checked: macOS jobs run on this pull request."
+      fi
+    fi
+    if [[ "${base_queued}" == true ]]; then
       rules=""
       pr_json=""
       if rules="$(gh api --method GET "repos/${repository}/rules/branches/main" 2>/dev/null)" &&
