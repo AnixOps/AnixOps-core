@@ -8,7 +8,8 @@
 //! the slot and calls the T4 policy before checking coverage or copying bytes.
 //! Pass the completed message's original [`AdmittedSlot`] to
 //! [`Admission::stage_a`]. Dropping the context on expiry or conflict releases
-//! its quota. Report occupancy changes with [`Admission::refresh_load`].
+//! its quota. Report external quota releases and timer ticks with
+//! [`Admission::refresh_load`].
 //! Use [`Source::ingress_key`] to bind each connected fragment to its originating
 //! connection before admitting or reassembling the fragment.
 //!
@@ -176,6 +177,9 @@ impl AdmittedSlot {
 struct DedupKey(u32, [u8; 16]);
 
 const FIRST_DEDUP_WINDOW_MS: u64 = 10_000;
+const FIRST_RATE_WINDOW_MS: u64 = 1_000;
+const FIRST_RATE_THRESHOLD: usize = 51;
+const COOKIE_HOLD_DOWN_MS: u64 = 10_000;
 
 struct Recent {
     keys: BTreeSet<DedupKey>,
@@ -231,29 +235,32 @@ impl Recent {
 #[derive(Default)]
 struct Load {
     first: VecDeque<u64>,
-    hard: bool,
+    resource_limited: bool,
     until_ms: u64,
 }
 
 impl Load {
-    fn requires_cookie(&mut self, now_ms: MonoMs, first: bool, hard: bool) -> bool {
-        // Only an arrival can create a new 51-packet window. Keep its 51 most
-        // recent timestamps and carry the resulting deadline across timer ticks.
-        if first {
-            if self.first.len() == 51 {
-                self.first.pop_front();
-            }
-            self.first.push_back(now_ms.0);
-            let oldest = self.first[0];
-            if self.first.len() == 51 && now_ms.0.saturating_sub(oldest) < 1_000 {
-                self.until_ms = self.until_ms.max(oldest.saturating_add(11_000));
-            }
+    fn record_first(&mut self, now_ms: MonoMs) {
+        if self.first.len() == FIRST_RATE_THRESHOLD {
+            self.first.pop_front();
         }
-        if self.hard && !hard {
-            self.until_ms = self.until_ms.max(now_ms.0.saturating_add(10_000));
+        self.first.push_back(now_ms.0);
+        let ends_at = self.first[0].saturating_add(FIRST_RATE_WINDOW_MS);
+        if self.first.len() == FIRST_RATE_THRESHOLD && now_ms.0 < ends_at {
+            // The rate falls when the oldest of these arrivals leaves the window,
+            // even if there is no timer tick at that instant.
+            let deadline = ends_at.saturating_add(COOKIE_HOLD_DOWN_MS);
+            self.until_ms = self.until_ms.max(deadline);
         }
-        self.hard = hard;
-        hard || now_ms.0 < self.until_ms
+    }
+
+    fn requires_cookie(&mut self, now_ms: MonoMs, resource_limited: bool) -> bool {
+        if self.resource_limited && !resource_limited {
+            let deadline = now_ms.0.saturating_add(COOKIE_HOLD_DOWN_MS);
+            self.until_ms = self.until_ms.max(deadline);
+        }
+        self.resource_limited = resource_limited;
+        resource_limited || now_ms.0 < self.until_ms
     }
 }
 
@@ -278,7 +285,7 @@ impl Admission {
             resources: Resources::new(config),
             recent: Recent::new(config),
             load: Load {
-                first: VecDeque::with_capacity(51),
+                first: VecDeque::with_capacity(FIRST_RATE_THRESHOLD),
                 ..Load::default()
             },
             backpressured: false,
@@ -293,18 +300,18 @@ impl Admission {
         self.cookies.rotate(now_ms, entropy);
     }
 
-    fn requires_cookie(&mut self, now_ms: MonoMs, first: bool, pool_full: bool) -> bool {
+    fn requires_cookie(&mut self, now_ms: MonoMs) -> bool {
         let pool = self.resources.pool_limit();
-        let hard = self.resources.unverified() >= pool / 4
+        let resource_limited = self.resources.unverified() >= pool / 4
             || self.resources.occupied() >= pool / 2
-            || self.backpressured
-            || pool_full;
-        self.load.requires_cookie(now_ms, first, hard)
+            || self.backpressured;
+        self.load.requires_cookie(now_ms, resource_limited)
     }
 
-    /// Refresh load when transport state changes and at caller-driven timer ticks.
+    /// Refresh load when the caller releases slots or at caller-driven timer ticks.
+    /// Use the same monotonic clock as fragment receipt and call this after pool expiry.
     pub fn refresh_load(&mut self, now_ms: MonoMs) {
-        self.requires_cookie(now_ms, false, false);
+        self.requires_cookie(now_ms);
     }
 
     /// Report whether the worker queue can no longer accept a complete message.
@@ -320,6 +327,9 @@ impl Admission {
     }
 
     /// Authenticate and admit a first message 1 fragment, or issue a rate-limited cookie.
+    /// Check occupancy before allocating. A slot that reaches a threshold changes
+    /// the policy for subsequent first fragments. A cookie reply allocates no slot
+    /// and does not restart the ten-second hold-down.
     /// Supply a fragment parsed with the source's carrier and a CSPRNG callback.
     pub fn receive_first<'p>(
         &mut self,
@@ -336,6 +346,7 @@ impl Admission {
         let Some((fragment, local_key)) = fragment.authenticate_with(|f| self.mac1_key(f)) else {
             return FirstReceive::Reassembly(Receive::Dropped);
         };
+        self.load.record_first(now_ms);
         let mut cookie = None;
         let result = pool.receive_with_slot_availability(
             ingress.clone(),
@@ -358,14 +369,14 @@ impl Admission {
             },
             |_, _| false,
         );
+        self.refresh_load(now_ms);
         cookie.map_or(FirstReceive::Reassembly(result), FirstReceive::Cookie)
     }
 
     /// Authenticate a tail, then ask T3 to locate its first-fragment context.
-    /// T4 checks the current cookie requirement and any MAC2 requirement the
-    /// first fragment established. If load rises after a slot opens, tails also
-    /// need MAC2. This is stricter than §3.5.2. A denied tail leaves the slot
-    /// available for retry.
+    /// A first fragment admitted with valid MAC2 binds its slot to MAC2 for all
+    /// tails. An unsigned slot may finish despite later load changes. A denied
+    /// tail leaves the slot available for retry.
     pub fn receive_tail<'p>(
         &mut self,
         pool: &'p mut ReassemblyPool<IngressKey, AdmittedSlot>,
@@ -379,18 +390,20 @@ impl Admission {
         let Some(fragment) = fragment.authenticate(|f| self.mac1_key(f).is_some()) else {
             return Receive::Dropped;
         };
-        pool.receive(
+        let result = pool.receive(
             key.clone(),
             fragment,
             now_ms,
             |_, _, _| None,
             |tail, slot| self.verifies_tail_mac2(now_ms, key, slot, tail),
-        )
+        );
+        self.refresh_load(now_ms);
+        result
     }
 
     /// Check the bound tail before T3 validates consistency or writes fragment data.
     pub fn verifies_tail_mac2(
-        &mut self,
+        &self,
         now_ms: MonoMs,
         key: &IngressKey,
         slot: &AdmittedSlot,
@@ -399,10 +412,7 @@ impl Admission {
         if !self.owns(&slot.first) || key != &slot.first.key {
             return false;
         }
-        let source = key.source;
-        source.connected()
-            || (!slot.mac2_verified && !self.requires_cookie(now_ms, false, false))
-            || self.cookies.verifies(now_ms, source, fragment)
+        !slot.mac2_verified || self.cookies.verifies(now_ms, key.source, fragment)
     }
 
     /// Inspect a first fragment with a buffer already available.
@@ -421,6 +431,7 @@ impl Admission {
         let Some(local_key) = self.mac1_key(fragment) else {
             return Disposition::Drop;
         };
+        self.load.record_first(now_ms);
         self.inspect_verified_first(
             now_ms,
             ingress,
@@ -440,7 +451,7 @@ impl Admission {
         entropy: &mut dyn FnMut(&mut [u8]),
         slot_available: bool,
     ) -> Disposition {
-        let required = self.requires_cookie(now_ms, true, !slot_available);
+        let required = self.requires_cookie(now_ms) || !slot_available;
         let sender_index = fragment.sender_index();
         let key = DedupKey(sender_index, *fragment.mac1());
         if !self.recent.fresh(now_ms, key) {

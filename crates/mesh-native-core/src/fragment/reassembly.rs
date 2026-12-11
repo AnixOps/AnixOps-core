@@ -93,8 +93,8 @@ impl<S: Eq, A> ReassemblyPool<S, A> {
     /// expiry. Repeated first fragments and unbound tails are silently dropped.
     ///
     /// Every tail with a matching slot goes through `authorize_tail` with the retained context
-    /// before reassembly checks or writes. Responder admission owns the MAC2 decision and
-    /// evaluates its current cookie policy in this callback.
+    /// before reassembly checks or writes. Responder admission applies the slot's
+    /// first-fragment MAC2 decision in this callback.
     /// A denial returns [`Receive::Dropped`] and leaves the slot available for authorized retries.
     pub fn receive(
         &mut self,

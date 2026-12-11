@@ -145,11 +145,12 @@ fn receive_first<'p>(
     gate.receive_first(pool, now, &ingress, evidence, fragment, &mut salt)
 }
 
-#[test]
-fn full_reassembly_pool_still_challenges_eligible_first_fragments() {
-    let mut gate = gate();
-    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
-    for host in 1..=8 {
+fn fill_verified_slots(
+    gate: &mut Admission,
+    pool: &mut ReassemblyPool<IngressKey, AdmittedSlot>,
+    count: u8,
+) {
+    for host in 1..=count {
         let addr = (Ipv4Addr::new(203, 0, 113, host), 3000).into();
         let source = Source::Udp(addr);
         let evidence = EndpointEvidence {
@@ -158,7 +159,8 @@ fn full_reassembly_pool_still_challenges_eligible_first_fragments() {
         };
         let index = u32::from(host) * 2;
         let wire = packet(index, 0);
-        let Disposition::Cookie(reply) = inspect(&mut gate, 0, source, &evidence, &wire) else {
+        let FirstReceive::Cookie(reply) = receive_first(gate, pool, source, &evidence, &wire)
+        else {
             panic!("known UDP source needs a cookie");
         };
         let cookie = key()
@@ -166,10 +168,17 @@ fn full_reassembly_pool_still_challenges_eligible_first_fragments() {
             .unwrap();
         let verified = with_mac2(packet(index + 1, 0), &cookie, 0);
         assert!(matches!(
-            receive_first(&mut gate, &mut pool, source, &evidence, &verified),
+            receive_first(gate, pool, source, &evidence, &verified),
             FirstReceive::Reassembly(Receive::Pending)
         ));
     }
+}
+
+#[test]
+fn full_reassembly_pool_still_challenges_eligible_first_fragments() {
+    let mut gate = gate();
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
+    fill_verified_slots(&mut gate, &mut pool, 8);
     assert_eq!(pool.active().count(), 8);
 
     let source = Source::Udp("192.0.2.15:5353".parse().unwrap());
@@ -312,50 +321,155 @@ fn receive_at<'a>(
 }
 
 #[test]
-fn v7_v25_load_after_open_requires_mac2_on_the_existing_slots_tail() {
+fn v7_v25_two_unverified_slots_challenge_future_firsts_but_accept_bound_tails() {
     let mut gate = gate();
     let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
     let source = Source::Udp("192.0.2.15:5353".parse().unwrap());
     let other = Source::Udp("192.0.2.16:5353".parse().unwrap());
     let evidence = EndpointEvidence::default();
-    let first = packet(INDEX, 0);
-    let tail = packet(INDEX, 1);
+    let slots = [(source, INDEX), (other, 1)];
+    for (source, index) in slots {
+        assert!(matches!(
+            receive(&mut gate, &mut pool, 0, source, &packet(index, 0)),
+            Receive::Pending
+        ));
+    }
+    assert_eq!(pool.active().count(), 2);
+    assert!(pool.active().all(|(_, slot)| !slot.mac2_verified()));
+
+    let newcomer = Source::Udp("192.0.2.17:5353".parse().unwrap());
     assert!(matches!(
-        receive(&mut gate, &mut pool, 0, source, &first),
-        Receive::Pending
-    ));
-    assert!(matches!(
-        receive(&mut gate, &mut pool, 0, other, &packet(1, 0)),
-        Receive::Pending
-    ));
-    assert!(matches!(
-        receive(&mut gate, &mut pool, 1, source, &tail),
-        Receive::Dropped
+        receive_first(&mut gate, &mut pool, newcomer, &evidence, &packet(2, 0)),
+        FirstReceive::Cookie(_)
     ));
     assert_eq!(pool.active().count(), 2);
 
-    let fresh_first = packet(INDEX + 1, 0);
-    let Disposition::Cookie(reply) = inspect(&mut gate, 1, source, &evidence, &fresh_first) else {
-        panic!("expected a cookie after the pool reached the unverified limit");
+    for (source, index) in slots {
+        let first = packet(index, 0);
+        let tail = packet(index, 1);
+        let Receive::Complete(complete) = receive(&mut gate, &mut pool, 2, source, &tail) else {
+            panic!("the unsigned tail should finish the admitted reassembly");
+        };
+        assert_eq!(complete.data[..960], first[16..976]);
+        assert_eq!(complete.data[960..], tail[16..586]);
+        assert!(matches!(
+            gate.stage_a(MonoMs(2), complete.context, None),
+            Action::StageB(_)
+        ));
+    }
+    assert_eq!(pool.active().count(), 0);
+}
+
+#[test]
+fn v25_half_full_ios_pool_and_backpressure_hold_until_ten_seconds_after_both_clear() {
+    let mut gate = gate();
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
+    fill_verified_slots(&mut gate, &mut pool, 3);
+    assert_eq!(pool.active().count(), 3);
+    assert!(pool.active().all(|(_, slot)| slot.mac2_verified()));
+
+    let evidence = EndpointEvidence::default();
+    let source = Source::Udp("192.0.2.15:5353".parse().unwrap());
+    assert!(matches!(
+        receive(&mut gate, &mut pool, 0, source, &packet(INDEX, 0)),
+        Receive::Pending
+    ));
+    assert_eq!(pool.active().count(), 4);
+    assert!(matches!(
+        receive_first(
+            &mut gate,
+            &mut pool,
+            source,
+            &evidence,
+            &packet(INDEX + 1, 0)
+        ),
+        FirstReceive::Cookie(_)
+    ));
+    assert_eq!(pool.active().count(), 4);
+
+    gate.set_backpressure(MonoMs(10), true);
+    let Receive::Complete(complete) = receive(&mut gate, &mut pool, 20, source, &packet(INDEX, 1))
+    else {
+        panic!("an unsigned tail should finish even at half occupancy");
     };
+    assert!(matches!(
+        gate.stage_a(MonoMs(20), complete.context, None),
+        Action::StageB(_)
+    ));
+    assert_eq!(pool.active().count(), 3);
+    pool.expire(MonoMs(11_000));
+    let now = MonoMs(11_000);
+    let ingress = source.ingress_key(now, None).unwrap();
+    let fresh = packet(INDEX + 2, 0);
+    let first = Fragment::parse(&fresh, source.carrier(1200)).unwrap();
+    assert!(matches!(
+        gate.receive_first(&mut pool, now, &ingress, &evidence, first, &mut salt),
+        FirstReceive::Cookie(_)
+    ));
+    assert_eq!(pool.active().count(), 0);
+    gate.set_backpressure(MonoMs(11_020), false);
+    assert!(matches!(
+        inspect(&mut gate, 21_019, source, &evidence, &packet(INDEX + 3, 0)),
+        Disposition::Cookie(_)
+    ));
+    assert!(matches!(
+        inspect(&mut gate, 21_020, source, &evidence, &packet(INDEX + 4, 0)),
+        Disposition::Proceed(_)
+    ));
+}
+
+#[test]
+fn v7_v25_known_challenge_leaves_idle_admission_open_and_verified_tails_require_mac2() {
+    let mut gate = gate();
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
+    let addr = "192.0.2.15:5353".parse().unwrap();
+    let source = Source::Udp(addr);
+    let other = Source::Udp("192.0.2.16:5353".parse().unwrap());
+    let evidence = EndpointEvidence {
+        sessions: &[(addr, 7)],
+        ..EndpointEvidence::default()
+    };
+    let first = packet(INDEX, 0);
+    let FirstReceive::Cookie(reply) =
+        receive_first(&mut gate, &mut pool, source, &evidence, &first)
+    else {
+        panic!("known UDP source needs a cookie even when idle");
+    };
+    assert_eq!(pool.active().count(), 0);
+    assert!(matches!(
+        inspect(&mut gate, 0, other, &evidence, &packet(1, 0)),
+        Disposition::Proceed(_)
+    ));
     let cookie = key()
         .open_reply(
-            MonoMs(1),
-            INDEX + 1,
-            fresh_first[976..992].try_into().unwrap(),
+            MonoMs(0),
+            INDEX,
+            first[976..992].try_into().unwrap(),
             &reply,
         )
         .unwrap();
-    let authenticated_tail = with_mac2(tail.clone(), &cookie, 2);
-    let Receive::Complete(complete) = receive(&mut gate, &mut pool, 2, source, &authenticated_tail)
-    else {
-        panic!("valid MAC2 should finish the original reassembly");
-    };
-    assert_eq!(complete.data[..960], first[16..976]);
-    assert_eq!(complete.data[960..], tail[16..586]);
+    let retry = with_mac2(packet(INDEX + 1, 0), &cookie, 0);
     assert!(matches!(
-        gate.stage_a(MonoMs(2), complete.context, None),
-        Action::StageB(_)
+        receive_first(&mut gate, &mut pool, source, &evidence, &retry),
+        FirstReceive::Reassembly(Receive::Pending)
+    ));
+    assert_eq!(pool.active().count(), 1);
+    assert!(pool.active().all(|(_, slot)| slot.mac2_verified()));
+
+    let unsigned_tail = packet(INDEX + 1, 1);
+    let signed_tail = with_mac2(unsigned_tail.clone(), &cookie, 1);
+    let mut invalid_tail = signed_tail.clone();
+    *invalid_tail.last_mut().unwrap() ^= 1;
+    for tail in [&unsigned_tail, &invalid_tail] {
+        assert!(matches!(
+            receive(&mut gate, &mut pool, 1, source, tail),
+            Receive::Dropped
+        ));
+        assert_eq!(pool.active().count(), 1);
+    }
+    assert!(matches!(
+        receive(&mut gate, &mut pool, 1, source, &signed_tail),
+        Receive::Complete(_)
     ));
 }
 
@@ -531,6 +645,39 @@ fn releasing_unverified_slots_starts_the_ten_second_hold_down() {
     ));
     assert!(matches!(
         inspect(&mut gate, 10_020, source, &evidence, &packet(22, 0)),
+        Disposition::Proceed(_)
+    ));
+}
+
+#[test]
+fn expiry_during_tail_receipt_starts_the_ten_second_hold_down() {
+    let mut gate = gate();
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
+    let source = Source::Udp("192.0.2.15:5353".parse().unwrap());
+    let other = Source::Udp("192.0.2.16:5353".parse().unwrap());
+    let evidence = EndpointEvidence::default();
+    for (source, index) in [(source, 1), (other, 2)] {
+        assert!(matches!(
+            receive_first(&mut gate, &mut pool, source, &evidence, &packet(index, 0)),
+            FirstReceive::Reassembly(Receive::Pending)
+        ));
+    }
+
+    let now = MonoMs(3_000);
+    let ingress = source.ingress_key(now, None).unwrap();
+    let wire = packet(1, 1);
+    let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
+    assert!(matches!(
+        gate.receive_tail(&mut pool, now, &ingress, tail),
+        Receive::Dropped
+    ));
+    assert_eq!(pool.active().count(), 0);
+    assert!(matches!(
+        inspect(&mut gate, 12_999, source, &evidence, &packet(3, 0)),
+        Disposition::Cookie(_)
+    ));
+    assert!(matches!(
+        inspect(&mut gate, 13_000, source, &evidence, &packet(4, 0)),
         Disposition::Proceed(_)
     ));
 }

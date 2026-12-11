@@ -195,6 +195,10 @@ fuzz_target!(|input: &[u8]| {
     drop_tail(&mut gate, &mut pool, &ingress, &tail);
     assert_eq!(pool.active().count(), 0);
     receive_first(&mut gate, &mut pool, &ingress, &first, cookie.is_some());
+    if mode == 0 {
+        // Worker backpressure between fragments cannot change this slot's MAC2 requirement.
+        gate.set_backpressure(MonoMs(0), true);
+    }
     drop_first(
         &mut gate,
         &ingress,

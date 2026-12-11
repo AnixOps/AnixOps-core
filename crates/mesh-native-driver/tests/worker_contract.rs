@@ -512,6 +512,87 @@ fn full_queue_challenges_and_dequeue_starts_the_cookie_cooldown() {
 }
 
 #[test]
+fn ios_completes_two_concurrent_udp_handshakes_without_cookies() {
+    use mesh_native_core::fragment::{Fragments, MessageKind, ReassemblyPool, Receive};
+
+    const MTU: usize = 1200;
+    let at = AdmissionTime {
+        monotonic_ms: MonoMs(0),
+        wall: WALL,
+    };
+    let now = at.monotonic_ms;
+    let mut driver = gate();
+    let mut pool = ReassemblyPool::new(AdmissionConfig::IOS);
+    let mut replay = ResponderReplay::volatile(at.wall);
+    let mut handshake = HandshakeTrace::new();
+    let mut admitted = Vec::new();
+    let keys = [1, 2, 3].map(static_key);
+    let mac = key();
+
+    for (node, initiator_key) in (1..=3).zip(&keys) {
+        let index = u32::from(node);
+        let source = Source::Udp(SocketAddr::from((Ipv4Addr::new(192, 0, node, 15), 5353)));
+        let carrier = source.carrier(MTU);
+        let ingress = source.ingress_key(now, None).unwrap();
+        let (body, initiator) = initiation(initiator_key, node, index, &[node; 204]);
+        let mut fragments = Fragments::new(MessageKind::Init, index, 0, &body, carrier).unwrap();
+        let [first, tail] = std::array::from_fn(|_| {
+            fragments
+                .next()
+                .unwrap()
+                .write(&mut [0; MTU], |bytes| mac.mac1(bytes), |_| [0; 16])
+                .unwrap()
+                .to_vec()
+        });
+        assert!(fragments.next().is_none());
+        let fragment = Fragment::parse(&first, carrier).unwrap();
+        let mac1 = *fragment.mac1();
+        let outcome = driver
+            .admission_mut()
+            .receive_first(&mut pool, now, &ingress, &unknown, fragment, &mut salt);
+        if node <= 2 {
+            assert!(matches!(
+                outcome,
+                FirstReceive::Reassembly(Receive::Pending)
+            ));
+            assert_eq!(pool.active().count(), usize::from(node));
+            admitted.push((node, ingress, carrier, tail, initiator));
+        } else {
+            let FirstReceive::Cookie(reply) = outcome else {
+                panic!("new UDP initiations must be challenged with two unverified slots in use");
+            };
+            assert!(mac.open_reply(now, index, &mac1, &reply).is_some());
+            assert_eq!(pool.active().count(), 2);
+        }
+    }
+
+    for (node, ingress, carrier, tail, mut initiator) in admitted {
+        let tail = Fragment::parse(&tail, carrier).unwrap();
+        let Receive::Complete(message) = driver
+            .admission_mut()
+            .receive_tail(&mut pool, now, &ingress, tail)
+        else {
+            panic!("an admitted UDP handshake must accept its original tail");
+        };
+        assert_eq!(
+            driver.try_enqueue(now, message.context, message.data.to_vec(), None),
+            ConnectionAction::Allow
+        );
+        let work = driver.dequeue(now).unwrap();
+        handshake.node = node;
+        let Response::Reply { reply, .. } =
+            driver.respond(at, &mut replay, work, None, &mut handshake)
+        else {
+            panic!("a completed UDP initiation must produce a Noise response");
+        };
+        assert!(initiator
+            .finish(101, u32::from(node), &reply.message)
+            .is_ok());
+    }
+    assert_eq!(pool.active().count(), 0);
+}
+
+#[test]
 fn reassembled_message_runs_through_the_driver_and_is_replay_protected() {
     use mesh_native_core::fragment::{ReassemblyPool, Receive};
     let mut driver = gate();
