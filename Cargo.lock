@@ -2103,6 +2103,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-native-driver"
+version = "0.2.0"
+dependencies = [
+ "mesh-native-core",
+]
+
+[[package]]
 name = "mesh-node"
 version = "0.2.0"
 dependencies = [

@@ -3,7 +3,6 @@
 use super::resources::prefixes;
 use super::{AdmissionConfig, Known, Source, SourceClassifier};
 use core::num::NonZeroU32;
-use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -15,10 +14,7 @@ pub struct Permit<T>(Slot<T>);
 
 impl<T> Permit<T> {
     pub fn is_reserved(&self) -> bool {
-        self.0
-            .as_ref()
-            .as_ref()
-            .is_some_and(|(_, k)| *k != Known::Unknown)
+        matches!(self.0.as_ref(), Some((_, known)) if *known != Known::Unknown)
     }
 }
 
@@ -117,37 +113,6 @@ impl PendingInitiations {
 }
 
 pub type InitiationPermit = Permit<(NonZeroU32, InitiatorTransport)>;
-
-/// A preallocated FIFO for one destination's packets while a handshake is pending.
-pub struct PendingPackets<Packet> {
-    queue: VecDeque<Packet>,
-    limit: usize,
-}
-
-impl<Packet> PendingPackets<Packet> {
-    pub fn new(config: AdmissionConfig) -> Self {
-        let limit = config.pending_packets_per_peer;
-        Self {
-            queue: VecDeque::with_capacity(limit),
-            limit,
-        }
-    }
-
-    /// Append a packet, returning the oldest packet when the queue overflows.
-    pub fn push(&mut self, packet: Packet) -> Option<Packet> {
-        let discarded = if self.queue.len() == self.limit {
-            self.queue.pop_front()
-        } else {
-            None
-        };
-        self.queue.push_back(packet);
-        discarded
-    }
-
-    pub fn pop(&mut self) -> Option<Packet> {
-        self.queue.pop_front()
-    }
-}
 
 /// Inbound connection quota for one TCP or QUIC carrier instance.
 /// Share the pool across that carrier's listeners.

@@ -1,9 +1,12 @@
+//! Responder admission decisions and connection confirmation (§§3.6, 3.7, 7.2).
+
 use super::limits::ConnectionPermit;
 use super::replay::{ReplayPeer, ResponderReplay};
-use super::{Admission, Queued};
+use super::{Admission, StageB};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use ConnectionAction::Drop;
 
 const SESSION_LIFETIME_MS: u64 = 180_000;
 const REKEY_INTERVAL_MS: u128 = 10_000;
@@ -160,8 +163,7 @@ impl ConnectionState {
     }
 
     fn check_peer(&mut self, peer: Option<ReplayPeer>) -> Result<(), ConnectionAction> {
-        let node = peer.map(|peer| peer.node_id.get());
-        if self.binding.is_none_or(|bound| node == Some(bound.node)) {
+        if self.matches_peer(peer) {
             self.mismatches = 0;
             return Ok(());
         }
@@ -174,6 +176,11 @@ impl ConnectionState {
         }
     }
 
+    fn matches_peer(&self, peer: Option<ReplayPeer>) -> bool {
+        let node = peer.map(|peer| peer.node_id.get());
+        self.binding.is_none_or(|bound| node == Some(bound.node))
+    }
+
     fn wait_for_confirmation(&mut self, peer: ReplayPeer, now_ms: u64) -> PendingConfirmation {
         let ticket = PendingConfirmation(Arc::new(Binding {
             node: peer.node_id.get(),
@@ -184,124 +191,155 @@ impl ConnectionState {
     }
 }
 
-/// The Noise and authorization operations called by the admission worker in protocol order.
-pub trait ResponderHandshake<Message> {
-    type Partial;
-    type Payload;
-    type Authorized;
-    type Reply;
+/// Stage B passed. Perform `es`, check the KEM public-key encoding and decrypt `s`.
+pub struct OpenStatic(StageB);
 
-    /// Perform `es`, check the KEM public-key encoding, and decrypt the initiator's static key.
-    /// `local_key` indexes the still-accepted receiver keys supplied to `Admission::new`.
-    fn open_static(
-        &mut self,
-        local_key: usize,
-        sender_index: u32,
-        message: Message,
-    ) -> Option<([u8; 32], Self::Partial)>;
-
-    /// Lookup only loaded, enabled, non-revoked members and accepted rotation keys.
-    fn identify(&mut self, static_public: [u8; 32]) -> Option<ReplayPeer>;
-
-    /// Perform `ss`, open the payload, and verify suite, index, certificate length, and flags.
-    fn open_payload(&mut self, partial: Self::Partial) -> Option<(Duration, Self::Payload)>;
-
-    /// Verify the certificate and all authorization checks under §3.8.
-    fn authorize(&mut self, peer: ReplayPeer, payload: Self::Payload) -> Option<Self::Authorized>;
-
-    /// Encapsulate and perform `ee`/`se`, then produce message 2 and its pending session.
-    fn finish(&mut self, authorized: Self::Authorized) -> Option<Self::Reply>;
+/// Stage C passed. Perform `ss` and authenticate and validate the payload.
+pub struct OpenPayload {
+    stage: StageB,
+    peer: ReplayPeer,
 }
 
-/// Failure is silent. Closing an abusive connection is a local transport action.
-pub enum Response<Reply> {
-    Drop,
-    Close,
-    Reply(Reply),
-    /// Store the ticket with the corresponding pending session before sending
-    /// message 2. The permit and active binding stay in place until confirmation.
-    ConnectedReply {
-        reply: Reply,
-        confirmation: PendingConfirmation,
-    },
+/// Timestamp precheck passed. Verify the certificate and its authorization.
+pub struct Authorize(OpenPayload, Duration);
+
+/// Stage D passed and the timestamp was committed. Complete Noise message 2.
+pub struct Finish(OpenPayload);
+
+/// Lend one network's policy state for a single decision. Supply the same replay
+/// history throughout that network epoch and refresh the times at each worker handoff.
+pub struct StageState<'a> {
+    pub at: AdmissionTime,
+    pub admission: &'a mut Admission,
+    pub replay: &'a mut ResponderReplay,
+    pub connection: Option<&'a mut ConnectionState>,
 }
 
-impl<Message> Admission<Message> {
-    pub fn respond<Handshake: ResponderHandshake<Message>>(
+impl StageState<'_> {
+    fn connection_for(
         &mut self,
-        at: AdmissionTime,
-        replay: &mut ResponderReplay,
-        queued: Queued<Message>,
-        connection: Option<&mut ConnectionState>,
-        handshake: &mut Handshake,
-    ) -> Response<Handshake::Reply> {
-        let result = self.run_handshake(at, replay, queued, connection, handshake);
-        match result {
-            Ok(response) => response,
-            Err(ConnectionAction::Close) => Response::Close,
-            Err(_) => Response::Drop,
+        stage: &StageB,
+    ) -> Result<Option<&mut ConnectionState>, ConnectionAction> {
+        if !self.admission.owns(&stage.first) {
+            return Err(Drop);
         }
+        let Some(epoch) = &stage.connection_epoch else {
+            return Ok(None);
+        };
+        let state = self.connection.as_deref_mut().ok_or(Drop)?;
+        state.expire_if_due(self.at.monotonic_ms);
+        Arc::ptr_eq(&state.epoch, epoch)
+            .then_some(Some(state))
+            .ok_or(Drop)
     }
 
-    fn run_handshake<Handshake: ResponderHandshake<Message>>(
+    fn bound_connection(
         &mut self,
-        at: AdmissionTime,
-        replay: &mut ResponderReplay,
-        queued: Queued<Message>,
-        connection: Option<&mut ConnectionState>,
-        handshake: &mut Handshake,
-    ) -> Result<Response<Handshake::Reply>, ConnectionAction> {
-        let drop = ConnectionAction::Drop;
-        let now = at.monotonic_ms;
-        let first = queued.first;
-        let mut connection = if let Some(epoch) = queued.connection_epoch {
-            let state = connection.ok_or(drop)?;
-            state.expire_if_due(now);
-            if !Arc::ptr_eq(&state.epoch, &epoch) {
-                return Err(drop);
-            }
-            Some(state)
-        } else {
-            None
-        };
-        if !self.resources.stage_b(now, first.known) {
-            return Err(drop);
+        open: &OpenPayload,
+    ) -> Result<Option<&mut ConnectionState>, ConnectionAction> {
+        match self.connection_for(&open.stage)? {
+            Some(state) if !state.matches_peer(Some(open.peer)) => Err(Drop),
+            state => Ok(state),
         }
-        let (static_public, partial) = handshake
-            .open_static(first.local_key, first.sender_index, queued.message)
-            .ok_or(drop)?;
-        let peer = handshake
-            .identify(static_public)
-            .filter(|peer| bool::from(peer.static_public.ct_eq(&static_public)));
-        if let Some(state) = connection.as_deref_mut() {
+    }
+}
+
+impl StageB {
+    /// Check the queued connection and debit stage B before performing Noise work.
+    pub fn start(self, state: &mut StageState<'_>) -> Result<OpenStatic, ConnectionAction> {
+        let _ = state.connection_for(&self)?;
+        let resources = &mut state.admission.resources;
+        resources
+            .stage_b(state.at.monotonic_ms, self.first.known)
+            .then_some(OpenStatic(self))
+            .ok_or(Drop)
+    }
+}
+
+impl OpenStatic {
+    /// Local key index and sender index authenticated by MAC1.
+    pub fn indices(&self) -> (usize, u32) {
+        (self.0.first.local_key, self.0.first.sender_index)
+    }
+
+    /// Bind the graph lookup to the decrypted Noise key and debit stage C.
+    pub fn identify(
+        self,
+        state: &mut StageState<'_>,
+        static_public: [u8; 32],
+        peer: Option<ReplayPeer>,
+    ) -> Result<OpenPayload, ConnectionAction> {
+        let peer = peer.filter(|peer| bool::from(peer.static_public.ct_eq(&static_public)));
+        if let Some(state) = state.connection_for(&self.0)? {
             state.check_peer(peer)?;
         }
-        let peer = peer.ok_or(drop)?;
-        if !self.resources.stage_c(now, peer.node_id.get()) {
-            return Err(drop);
+        let peer = peer.ok_or(Drop)?;
+        let resources = &mut state.admission.resources;
+        resources
+            .stage_c(state.at.monotonic_ms, peer.node_id.get())
+            .then_some(OpenPayload {
+                stage: self.0,
+                peer,
+            })
+            .ok_or(Drop)
+    }
+}
+
+impl OpenPayload {
+    /// Check the authenticated timestamp before checking the certificate.
+    pub fn precheck(self, state: &StageState<'_>, timestamp: Duration) -> Option<Authorize> {
+        let valid = state.admission.owns(&self.stage.first)
+            && state.replay.precheck(&self.peer, timestamp, state.at.wall);
+        valid.then_some(Authorize(self, timestamp))
+    }
+}
+
+impl Authorize {
+    pub fn peer(&self) -> ReplayPeer {
+        self.0.peer
+    }
+
+    /// Accept a successful certificate verdict, debit D, and atomically recheck and commit replay.
+    pub fn admit<P>(
+        self,
+        state: &mut StageState<'_>,
+        authorized: Option<P>,
+    ) -> Result<(Finish, P), ConnectionAction> {
+        let authorized = authorized.ok_or(Drop)?;
+        let Self(open, timestamp) = self;
+        let _ = state.bound_connection(&open)?;
+        let resources = &mut state.admission.resources;
+        let admitted = resources.stage_d(state.at.monotonic_ms, open.stage.first.known);
+        if !state
+            .replay
+            .commit_after_admission(open.peer, timestamp, state.at.wall, admitted)
+        {
+            return Err(Drop);
         }
-        let (timestamp, payload) = handshake.open_payload(partial).ok_or(drop)?;
-        if !replay.precheck(&peer, timestamp, at.wall) {
-            return Err(drop);
-        }
-        let authorized = handshake.authorize(peer, payload).ok_or(drop)?;
-        let admitted = self.resources.stage_d(now, first.known);
-        if !replay.commit_after_admission(peer, timestamp, at.wall, admitted) {
-            return Err(drop);
-        }
-        let reply = handshake.finish(authorized).ok_or(drop)?;
-        Ok(match connection {
-            Some(state) => Response::ConnectedReply {
-                reply,
-                confirmation: state.wait_for_confirmation(peer, now),
-            },
-            None => Response::Reply(reply),
-        })
+        Ok((Finish(open), authorized))
+    }
+}
+
+impl Finish {
+    /// Return the reply and its pending confirmation after Noise succeeds.
+    pub fn complete<R>(
+        self,
+        state: &mut StageState<'_>,
+        reply: Option<R>,
+    ) -> Result<(R, Option<PendingConfirmation>), ConnectionAction> {
+        let reply = reply.ok_or(Drop)?;
+        let Self(open) = self;
+        let now_ms = state.at.monotonic_ms;
+        let ticket = state
+            .bound_connection(&open)?
+            .map(|state| state.wait_for_confirmation(open.peer, now_ms));
+        Ok((reply, ticket))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{CookieSecrets, FirstFragment, Source};
     use super::*;
     use crate::admission::limits::{ConnectedTransport, InboundConnections};
     use crate::admission::{AdmissionConfig, Known};
@@ -312,6 +350,115 @@ mod tests {
             node_id: NonZeroU32::new(id).unwrap(),
             static_public: [key; 32],
         }
+    }
+
+    fn admission() -> Admission {
+        Admission::new(
+            AdmissionConfig::DESKTOP,
+            Vec::new(),
+            CookieSecrets::new(0, crate::SecretBytes::new([1; 32])),
+        )
+    }
+
+    fn stage_b(admission: &Admission, connection: &ConnectionState) -> StageB {
+        StageB {
+            connection_epoch: Some(Arc::clone(&connection.epoch)),
+            first: FirstFragment {
+                owner: Arc::clone(&admission.owner),
+                source: Source::Tcp("192.0.2.9:443".parse().unwrap()),
+                known: Known::Unknown,
+                sender_index: 1,
+                local_key: 0,
+            },
+        }
+    }
+
+    fn state<'a>(
+        admission: &'a mut Admission,
+        replay: &'a mut ResponderReplay,
+        connection: &'a mut ConnectionState,
+    ) -> StageState<'a> {
+        StageState {
+            at: AdmissionTime {
+                monotonic_ms: 0,
+                wall: Duration::from_secs(100),
+            },
+            admission,
+            replay,
+            connection: Some(connection),
+        }
+    }
+
+    fn prechecked(stage: StageB, state: &mut StageState<'_>, peer: ReplayPeer) -> Authorize {
+        let open = stage
+            .start(state)
+            .unwrap()
+            .identify(state, peer.static_public, Some(peer))
+            .unwrap();
+        open.precheck(state, state.at.wall).unwrap()
+    }
+
+    #[test]
+    fn open_static_cannot_spend_stage_c_on_a_different_admission() {
+        let mut first = admission();
+        let mut unrelated = admission();
+        let peer = peer(1, 5);
+        let mut connection = ConnectionState::authenticated(peer, 0);
+        let mut replay = ResponderReplay::volatile(Duration::ZERO);
+        let stage = stage_b(&first, &connection)
+            .start(&mut state(&mut first, &mut replay, &mut connection))
+            .unwrap();
+        let mut wrong = state(&mut unrelated, &mut replay, &mut connection);
+        assert!(matches!(
+            stage.identify(&mut wrong, peer.static_public, Some(peer)),
+            Err(ConnectionAction::Drop)
+        ));
+    }
+
+    #[test]
+    fn stage_d_rechecks_connection_binding_before_commit() {
+        let mut admission = admission();
+        let mut pool =
+            InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
+        let permit = pool
+            .try_acquire("192.0.2.9:443".parse().unwrap(), &|_| Known::Unknown)
+            .unwrap();
+        let mut connection = ConnectionState::open(permit);
+        let original = peer(1, 5);
+        let mut replay = ResponderReplay::volatile(Duration::ZERO);
+        let stage = stage_b(&admission, &connection);
+        let mut state = state(&mut admission, &mut replay, &mut connection);
+        let authorize = prechecked(stage, &mut state, original);
+        let connection = state.connection.as_deref_mut().unwrap();
+        let ticket = connection.wait_for_confirmation(peer(2, 9), 0);
+        assert!(connection.confirm(&ticket, 0));
+        assert!(matches!(
+            authorize.admit(&mut state, Some(())),
+            Err(ConnectionAction::Drop)
+        ));
+        assert!(state
+            .replay
+            .precheck(&original, state.at.wall, state.at.wall));
+    }
+
+    #[test]
+    fn a_finished_noise_reply_cannot_attach_to_a_replacement_connection() {
+        let mut admission = admission();
+        let peer = peer(1, 5);
+        let mut connection = ConnectionState::authenticated(peer, 0);
+        let mut replacement = ConnectionState::authenticated(peer, 0);
+        let mut replay = ResponderReplay::volatile(Duration::ZERO);
+        let stage = stage_b(&admission, &connection);
+        let mut state = state(&mut admission, &mut replay, &mut connection);
+        let (finish, ()) = prechecked(stage, &mut state, peer)
+            .admit(&mut state, Some(()))
+            .unwrap();
+        state.connection = Some(&mut replacement);
+        assert!(matches!(
+            finish.complete(&mut state, Some(())),
+            Err(ConnectionAction::Drop)
+        ));
+        assert!(!state.replay.precheck(&peer, state.at.wall, state.at.wall));
     }
 
     #[test]

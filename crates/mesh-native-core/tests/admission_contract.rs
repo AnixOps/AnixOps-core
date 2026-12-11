@@ -1,15 +1,11 @@
-use mesh_native_core::admission::replay::{ReplayPeer, ResponderReplay};
 use mesh_native_core::admission::Known;
 use mesh_native_core::admission::{
-    Admission, AdmissionConfig, AdmissionTime, AdmittedSlot, ConnectionAction, ConnectionState,
-    CookieSecrets, Disposition, HandshakeMac, InitiatorCookie, ResponderHandshake, Response,
-    Source, SourceClassifier,
+    Action, Admission, AdmissionConfig, AdmittedSlot, CookieSecrets, Disposition, HandshakeMac,
+    InitiatorCookie, Source, SourceClassifier,
 };
 use mesh_native_core::fragment::{Fragment, Platform as FragmentPlatform, ReassemblyPool, Receive};
 use mesh_native_core::SecretBytes;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::num::NonZeroU32;
-use std::time::Duration;
 
 #[path = "support/source_classification.rs"]
 mod source_classification;
@@ -29,7 +25,7 @@ fn salt() -> [u8; 16] {
     std::array::from_fn(|i| 96 + i as u8)
 }
 
-fn gate<Message>() -> Admission<Message> {
+fn gate() -> Admission {
     let secret = SecretBytes::new(std::array::from_fn(|i| 64 + i as u8));
     Admission::new(
         AdmissionConfig::IOS,
@@ -65,8 +61,8 @@ fn packet(index: u32, ordinal: u8) -> Vec<u8> {
     bytes
 }
 
-fn inspect<Message>(
-    gate: &mut Admission<Message>,
+fn inspect(
+    gate: &mut Admission,
     now_ms: u64,
     source: Source,
     evidence: &dyn SourceClassifier,
@@ -83,7 +79,7 @@ fn proceed(disposition: Disposition) -> AdmittedSlot {
     first
 }
 
-fn load(gate: &mut Admission<()>) -> [AdmittedSlot; 2] {
+fn load(gate: &mut Admission) -> [AdmittedSlot; 2] {
     [1, 2].map(|n| {
         let source = Source::Udp(SocketAddr::from((Ipv4Addr::new(203, 0, 113, n), 3000)));
         proceed(inspect(
@@ -165,7 +161,7 @@ fn v7_cookie_round_trip_vectors_and_first_fragment_dedup() {
 
 // The two callbacks share admission by routing first fragments and tails independently.
 fn receive<'a>(
-    gate: &mut Admission<()>,
+    gate: &mut Admission,
     pool: &'a mut ReassemblyPool<Source, AdmittedSlot>,
     now_ms: u64,
     source: Source,
@@ -243,10 +239,10 @@ fn v25_reassembly_rechecks_mac2_when_load_changes() {
     };
     assert_eq!(complete.data[..960], first[16..976]);
     assert_eq!(complete.data[960..], tail[16..586]);
-    assert_eq!(
-        gate.try_enqueue(2, complete.context, (), None),
-        ConnectionAction::Allow
-    );
+    assert!(matches!(
+        gate.stage_a(2, complete.context, None),
+        Action::StageB(_)
+    ));
 }
 
 #[test]
@@ -311,142 +307,9 @@ fn v25_known_udp_gets_a_cookie_after_shared_budget_is_empty() {
     assert!(admitted.mac2_verified());
 }
 
-#[derive(Default)]
-struct HandshakeTrace(Vec<&'static str>, bool);
-
-impl ResponderHandshake<u32> for HandshakeTrace {
-    type Partial = u32;
-    type Payload = ();
-    type Authorized = ();
-    type Reply = ();
-
-    fn open_static(&mut self, local_key: usize, _: u32, node: u32) -> Option<([u8; 32], u32)> {
-        assert_eq!(local_key, 0);
-        self.0.push("open static");
-        let mut public = [0; 32];
-        public[..4].copy_from_slice(&node.to_le_bytes());
-        Some((public, node))
-    }
-
-    fn identify(&mut self, mut static_public: [u8; 32]) -> Option<ReplayPeer> {
-        self.0.push("find member");
-        let node_id = NonZeroU32::new(u32::from_le_bytes(static_public[..4].try_into().ok()?))?;
-        if self.1 {
-            static_public[31] ^= 1;
-        }
-        Some(ReplayPeer {
-            node_id,
-            static_public,
-        })
-    }
-
-    fn open_payload(&mut self, _: u32) -> Option<(Duration, ())> {
-        self.0.push("open payload");
-        Some((Duration::from_secs(100), ()))
-    }
-
-    fn authorize(&mut self, _: ReplayPeer, _: ()) -> Option<()> {
-        self.0.push("verify certificate");
-        Some(())
-    }
-
-    fn finish(&mut self, _: ()) -> Option<()> {
-        self.0.push("encapsulate");
-        Some(())
-    }
-}
-
-fn enqueue(gate: &mut Admission<u32>, now_ms: u64, node: u8, sender_index: u32) {
-    let source = Source::Udp(SocketAddr::from((Ipv4Addr::new(192, 0, node, 15), 5353)));
-    let evidence = EndpointEvidence::default();
-    let first = proceed(inspect(
-        gate,
-        now_ms,
-        source,
-        &evidence,
-        &packet(sender_index, 0),
-    ));
-    assert_eq!(
-        gate.try_enqueue(now_ms, first, u32::from(node), None),
-        ConnectionAction::Allow
-    );
-}
-
-#[test]
-fn v25_stage_d_denial_leaves_timestamp_available_after_refill() {
-    let wall = Duration::from_secs(100);
-    let mut gate = gate();
-    let mut replay = ResponderReplay::volatile(wall);
-    let mut trace = HandshakeTrace::default();
-
-    for node in 1..=16 {
-        enqueue(&mut gate, 0, node, u32::from(node));
-        let queued = gate.dequeue(0).expect("stage A");
-        let at = AdmissionTime {
-            monotonic_ms: 0,
-            wall,
-        };
-        assert!(matches!(
-            gate.respond(at, &mut replay, queued, None, &mut trace),
-            Response::Reply(())
-        ));
-    }
-
-    trace.0.clear();
-    enqueue(&mut gate, 0, 17, 17);
-    let queued = gate.dequeue(0).expect("stage A");
-    let at = AdmissionTime {
-        monotonic_ms: 0,
-        wall,
-    };
-    assert!(matches!(
-        gate.respond(at, &mut replay, queued, None, &mut trace),
-        Response::Drop
-    ));
-    assert_eq!(
-        trace.0,
-        [
-            "open static",
-            "find member",
-            "open payload",
-            "verify certificate"
-        ]
-    );
-
-    enqueue(&mut gate, 125, 17, 18);
-    let queued = gate.dequeue(125).expect("stage A");
-    let at = AdmissionTime {
-        monotonic_ms: 125,
-        wall,
-    };
-    assert!(matches!(
-        gate.respond(at, &mut replay, queued, None, &mut trace),
-        Response::Reply(())
-    ));
-}
-
-#[test]
-fn v25_node_bucket_runs_before_payload_and_certificate() {
-    let wall = Duration::from_secs(100);
-    let mut gate = gate();
-    let mut replay = ResponderReplay::volatile(wall);
-    let mut trace = HandshakeTrace::default();
-    let at = AdmissionTime {
-        monotonic_ms: 0,
-        wall,
-    };
-    for index in 1..=3 {
-        enqueue(&mut gate, 0, 1, index);
-        let queued = gate.dequeue(0).expect("stage A");
-        trace.0.clear();
-        let _ = gate.respond(at, &mut replay, queued, None, &mut trace);
-    }
-    assert_eq!(trace.0, ["open static", "find member"]);
-}
-
 #[test]
 fn dedup_cache_pressure_preserves_the_oldest_live_key_for_ten_seconds() {
-    let mut gate = gate::<()>();
+    let mut gate = gate();
     let source = Source::Tcp("192.0.2.9:1234".parse().unwrap());
     let evidence = EndpointEvidence::default();
     let frame = |sender: u32| {
@@ -481,7 +344,7 @@ fn dedup_cache_pressure_preserves_the_oldest_live_key_for_ten_seconds() {
 
 #[test]
 fn a_burst_of_51_valid_first_fragments_requires_cookies_through_the_hold_down() {
-    let mut gate = gate::<()>();
+    let mut gate = gate();
     let source = Source::Udp("192.0.2.9:1234".parse().unwrap());
     let evidence = EndpointEvidence::default();
     for id in 1..=50 {
@@ -506,7 +369,7 @@ fn a_burst_of_51_valid_first_fragments_requires_cookies_through_the_hold_down() 
 
 #[test]
 fn cookie_rotation_accepts_only_the_current_and_previous_epochs() {
-    let mut gate = gate::<()>();
+    let mut gate = gate();
     let addr = "192.0.2.15:5353".parse().unwrap();
     let source = Source::Udp(addr);
     let evidence = EndpointEvidence {
@@ -514,7 +377,7 @@ fn cookie_rotation_accepts_only_the_current_and_previous_epochs() {
         registered: &[],
         ..EndpointEvidence::default()
     };
-    let get_cookie = |gate: &mut Admission<()>, now, index| {
+    let get_cookie = |gate: &mut Admission, now, index| {
         let first = packet(index, 0);
         let Disposition::Cookie(reply) = inspect(gate, now, source, &evidence, &first) else {
             panic!("expected a cookie for the known address");
@@ -546,7 +409,7 @@ fn cookie_rotation_accepts_only_the_current_and_previous_epochs() {
 
 #[test]
 fn releasing_unverified_slots_starts_the_ten_second_hold_down() {
-    let mut gate = gate::<()>();
+    let mut gate = gate();
     let holding = load(&mut gate);
     let evidence = EndpointEvidence::default();
     let source = Source::Udp("192.0.2.10:12".parse().unwrap());
@@ -573,98 +436,8 @@ fn tcp_packet(index: u32) -> [u8; 2120] {
 }
 
 #[test]
-fn v25_bound_connection_requires_the_identified_static_key() {
-    let wall = Duration::from_secs(100);
-    let mut gate = gate();
-    let mut replay = ResponderReplay::volatile(wall);
-    let mut trace = HandshakeTrace::default();
-    use mesh_native_core::admission::limits::{ConnectedTransport, InboundConnections};
-    let mut connections =
-        InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
-    let address = "192.0.2.15:5353".parse().unwrap();
-    let mut connection = ConnectionState::open(
-        connections
-            .try_acquire(address, &EndpointEvidence::default())
-            .unwrap(),
-    );
-    let at = AdmissionTime {
-        monotonic_ms: 0,
-        wall,
-    };
-    let source = Source::Tcp(address);
-    let evidence = EndpointEvidence::default();
-    for index in 1..=4 {
-        let first = proceed(inspect(&mut gate, 0, source, &evidence, &tcp_packet(index)));
-        assert_eq!(
-            gate.try_enqueue(0, first, 1, Some(&mut connection)),
-            ConnectionAction::Allow
-        );
-        let queued = gate.dequeue(0).expect("stage A");
-        trace.1 = index > 1;
-        trace.0.clear();
-        let outcome = gate.respond(at, &mut replay, queued, Some(&mut connection), &mut trace);
-        match index {
-            1 => {
-                let Response::ConnectedReply {
-                    reply: (),
-                    confirmation,
-                } = outcome
-                else {
-                    panic!("expected message 2 with a pending connection binding");
-                };
-                assert!(!connection.is_authenticated());
-                assert!(connection.confirm(&confirmation, 0));
-            }
-            4 => assert!(matches!(outcome, Response::Close)),
-            _ => assert!(matches!(outcome, Response::Drop)),
-        }
-        if index > 1 {
-            assert_eq!(trace.0, ["open static", "find member"]);
-        }
-    }
-}
-
-#[test]
-fn queued_message_cannot_bind_a_replacement_connection_at_the_same_address() {
-    use mesh_native_core::admission::limits::{ConnectedTransport, InboundConnections};
-    let mut connections =
-        InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
-    let evidence = EndpointEvidence::default();
-    let addr = "192.0.2.15:5353".parse().unwrap();
-    let mut original = ConnectionState::open(connections.try_acquire(addr, &evidence).unwrap());
-    let mut gate = gate();
-    let first = proceed(inspect(
-        &mut gate,
-        0,
-        Source::Tcp(addr),
-        &evidence,
-        &tcp_packet(1),
-    ));
-    assert_eq!(
-        gate.try_enqueue(0, first, 1, Some(&mut original)),
-        ConnectionAction::Allow
-    );
-    drop(original);
-    let queued = gate.dequeue(1).unwrap();
-    let mut replacement = ConnectionState::open(connections.try_acquire(addr, &evidence).unwrap());
-    let wall = Duration::from_secs(100);
-    let mut replay = ResponderReplay::volatile(wall);
-    let mut trace = HandshakeTrace::default();
-    let at = AdmissionTime {
-        monotonic_ms: 1,
-        wall,
-    };
-    assert!(matches!(
-        gate.respond(at, &mut replay, queued, Some(&mut replacement), &mut trace),
-        Response::Drop
-    ));
-    assert!(trace.0.is_empty());
-    assert!(!replacement.is_authenticated());
-}
-
-#[test]
 fn known_cookie_and_verified_peer_have_separate_dedup_reservations() {
-    let mut gate = gate::<()>();
+    let mut gate = gate();
     let unknown = EndpointEvidence::default();
     let tcp = Source::Tcp("192.0.2.9:1234".parse().unwrap());
     for sender in 1..=384 {
@@ -732,16 +505,15 @@ fn known_cookie_and_verified_peer_have_separate_dedup_reservations() {
     let Receive::Complete(message) = gate.receive_tail(&mut pool, 6000, source, tail) else {
         panic!("known peer lost its reserved admission");
     };
-    assert_eq!(
-        gate.try_enqueue(6000, message.context, (), None),
-        ConnectionAction::Allow
-    );
-    assert!(gate.dequeue(6000).is_some());
+    assert!(matches!(
+        gate.stage_a(6000, message.context, None),
+        Action::StageB(_)
+    ));
 }
 
 #[test]
 fn a_rate_limited_cookie_request_is_still_deduplicated_in_shared_capacity() {
-    let mut gate = gate::<()>();
+    let mut gate = gate();
     let addr = "192.0.2.15:5353".parse().unwrap();
     let source = Source::Udp(addr);
     let evidence = EndpointEvidence {
@@ -770,7 +542,7 @@ fn a_rate_limited_cookie_request_is_still_deduplicated_in_shared_capacity() {
 
 #[test]
 fn invalid_and_recorded_first_fragments_skip_classification() {
-    let mut gate = gate::<()>();
+    let mut gate = gate();
     let source = Source::Udp("192.0.2.15:5353".parse().unwrap());
     let wire = packet(INDEX, 0);
     let forbidden = |_: Source| -> Known { panic!("unexpected classification") };
@@ -788,4 +560,22 @@ fn invalid_and_recorded_first_fragments_skip_classification() {
         inspect(&mut gate, 1, source, &forbidden, &wire),
         Disposition::Drop
     ));
+}
+
+#[test]
+fn slot_cannot_be_resumed_on_a_different_network() {
+    let mut issuer = gate();
+    let mut other = gate();
+    let source = Source::Udp("192.0.2.2:443".parse().unwrap());
+    let slot = proceed(inspect(
+        &mut issuer,
+        0,
+        source,
+        &|_| Known::Unknown,
+        &packet(8, 0),
+    ));
+    let wire = packet(8, 1);
+    let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
+    assert!(!other.verifies_tail_mac2(1, &slot, &tail));
+    assert!(matches!(other.stage_a(1, slot, None), Action::Drop));
 }

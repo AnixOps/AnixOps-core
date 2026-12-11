@@ -2,7 +2,7 @@ use core::num::NonZeroU32;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use mesh_native_core::admission::limits::{
-    ConnectedTransport, InboundConnections, InitiatorTransport, PendingInitiations, PendingPackets,
+    ConnectedTransport, InboundConnections, InitiatorTransport, PendingInitiations,
 };
 use mesh_native_core::admission::AdmissionConfig;
 
@@ -47,26 +47,6 @@ fn initiator_quotas_cover_carrier_peer_and_platform_with_raii_release() {
         assert!(pending.try_start(peer(capacity), udp).is_none());
         drop(permits.pop());
         assert!(pending.try_start(peer(capacity), udp).is_some());
-    }
-}
-
-#[test]
-fn per_peer_packet_queue_evicts_only_the_oldest_at_each_platform_limit() {
-    for (config, capacity) in [
-        (AdmissionConfig::DESKTOP, 16),
-        (AdmissionConfig::OPENWRT, 16),
-        (AdmissionConfig::ANDROID, 8),
-        (AdmissionConfig::IOS, 4),
-    ] {
-        let mut pending = PendingPackets::new(config);
-        for packet in 0..capacity {
-            assert_eq!(pending.push(packet), None);
-        }
-        assert_eq!(pending.push(capacity), Some(0));
-        for packet in 1..=capacity {
-            assert_eq!(pending.pop(), Some(packet));
-        }
-        assert_eq!(pending.pop(), None);
     }
 }
 

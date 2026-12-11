@@ -7,10 +7,16 @@
 //! reassembler the [`AdmittedSlot`] from [`Disposition::Proceed`] as its slot context.
 //! Route later fragments through [`Admission::receive_tail`]. The T3 pool locates
 //! the slot and calls the T4 policy before checking coverage or copying bytes.
-//! Transfer the completed message and its original [`AdmittedSlot`] to
-//! [`Admission::try_enqueue`]. Dropping the context on expiry or conflict
-//! releases its quota. Report occupancy changes with [`Admission::refresh_load`].
+//! Pass the completed message's original [`AdmittedSlot`] to
+//! [`Admission::stage_a`]. Dropping the context on expiry or conflict releases
+//! its quota. Report occupancy changes with [`Admission::refresh_load`].
 //! The carrier keeps TCP and QUIC fragments and completed work on the originating connection.
+//!
+//! A scheduler receives [`Action::StageB`] when stage A admits a complete message.
+//! The one-use stages describe which Noise or authorization operation to perform next.
+//! Supply current times when resuming deferred work. Stage D rechecks the connection and
+//! commits the timestamp before encapsulation. A connected reply carries a
+//! [`PendingConfirmation`] for [`ConnectionState::confirm`] after transport authentication.
 
 mod cookie;
 pub mod limits;
@@ -21,8 +27,8 @@ mod worker;
 pub use cookie::{CookieSecrets, HandshakeMac, InitiatorCookie, COOKIE_REPLY_LEN};
 pub use resources::{AdmissionConfig, Platform, Resources, SlotPermit};
 pub use worker::{
-    AdmissionTime, ConnectionAction, ConnectionState, PendingConfirmation, ResponderHandshake,
-    Response,
+    AdmissionTime, Authorize, ConnectionAction, ConnectionState, Finish, OpenPayload, OpenStatic,
+    PendingConfirmation, StageState,
 };
 
 use crate::fragment::{Carrier, Fragment, MessageKind, ReassemblyPool, Receive};
@@ -95,6 +101,7 @@ pub enum Disposition {
 }
 
 struct FirstFragment {
+    owner: Arc<()>,
     source: Source,
     known: Known,
     sender_index: u32,
@@ -208,32 +215,36 @@ impl Load {
     }
 }
 
-/// The bounded handshake ingress and worker queues for one network instance.
-pub struct Admission<Message> {
+/// The bounded handshake ingress and rate limits for one network instance.
+pub struct Admission {
+    owner: Arc<()>,
     keys: Vec<HandshakeMac>,
     cookies: CookieSecrets,
     resources: Resources,
     recent: Recent,
     load: Load,
-    ready: VecDeque<Queued<Message>>,
+    backpressured: bool,
 }
 
-impl<Message> Admission<Message> {
+impl Admission {
     /// The caller supplies all still-accepted local keys, including any rotation predecessor.
     pub fn new(config: AdmissionConfig, keys: Vec<HandshakeMac>, cookies: CookieSecrets) -> Self {
-        let resources = Resources::new(config);
-        let ready = VecDeque::with_capacity(resources.queue_limit());
         Self {
+            owner: Arc::new(()),
             keys,
             cookies,
-            resources,
+            resources: Resources::new(config),
             recent: Recent::new(config.dedup_entries),
             load: Load {
                 first: VecDeque::with_capacity(51),
                 ..Load::default()
             },
-            ready,
+            backpressured: false,
         }
+    }
+
+    fn owns(&self, first: &FirstFragment) -> bool {
+        Arc::ptr_eq(&self.owner, &first.owner)
     }
 
     pub fn rotate_cookie_secret(&mut self, now_ms: u64, fresh: crate::SecretBytes) {
@@ -244,13 +255,19 @@ impl<Message> Admission<Message> {
         let pool = self.resources.pool_limit();
         let hard = self.resources.unverified() >= pool / 4
             || self.resources.occupied() >= pool / 2
-            || self.ready.len() == self.resources.queue_limit();
+            || self.backpressured;
         self.load.requires_cookie(now_ms, first, hard)
     }
 
     /// Refresh load when transport state changes and at caller-driven timer ticks.
     pub fn refresh_load(&mut self, now_ms: u64) {
         self.requires_cookie(now_ms, false);
+    }
+
+    /// Report whether the worker queue can no longer accept a complete message.
+    pub fn set_backpressure(&mut self, now_ms: u64, backpressured: bool) {
+        self.backpressured = backpressured;
+        self.refresh_load(now_ms);
     }
 
     fn mac1_key(&self, fragment: &Fragment<'_>) -> Option<usize> {
@@ -291,6 +308,9 @@ impl<Message> Admission<Message> {
         slot: &AdmittedSlot,
         fragment: &Fragment<'_>,
     ) -> bool {
+        if !self.owns(&slot.first) {
+            return false;
+        }
         let source = slot.first.source;
         source.connected()
             || (!slot.mac2_verified && !self.requires_cookie(now_ms, false))
@@ -355,6 +375,7 @@ impl<Message> Admission<Message> {
         self.open_slot(
             now_ms,
             FirstFragment {
+                owner: Arc::clone(&self.owner),
                 source,
                 known,
                 sender_index,
@@ -383,57 +404,57 @@ impl<Message> Admission<Message> {
         })
     }
 
-    pub fn try_enqueue(
+    /// Release the reassembly quota and apply stage A to a completed message 1.
+    pub fn stage_a(
         &mut self,
         now_ms: u64,
         slot: AdmittedSlot,
-        message: Message,
         connection: Option<&mut ConnectionState>,
-    ) -> ConnectionAction {
+    ) -> Action {
         let AdmittedSlot { first, permit, .. } = slot;
         drop(permit);
         self.refresh_load(now_ms);
+        if !self.owns(&first) {
+            return Action::Drop;
+        }
         let connection_epoch = if first.source.connected() {
             let Some(connection) = connection else {
-                return ConnectionAction::Drop;
+                return Action::Drop;
             };
-            let action = connection.admit(now_ms);
-            if action != ConnectionAction::Allow {
-                return action;
+            match connection.admit(now_ms) {
+                ConnectionAction::Allow => Some(Arc::clone(&connection.epoch)),
+                ConnectionAction::Drop => return Action::Drop,
+                ConnectionAction::Close => return Action::Close,
             }
-            Some(Arc::clone(&connection.epoch))
         } else {
             None
         };
-        if !self.resources.stage_a(now_ms, first.source, first.known)
-            || self.ready.len() == self.resources.queue_limit()
-        {
-            return ConnectionAction::Drop;
+        if !self.resources.stage_a(now_ms, first.source, first.known) {
+            return Action::Drop;
         }
-        self.ready.push_back(Queued {
+        Action::StageB(StageB {
             first,
-            message,
             connection_epoch,
-        });
-        self.refresh_load(now_ms);
-        ConnectionAction::Allow
-    }
-
-    pub fn dequeue(&mut self, now_ms: u64) -> Option<Queued<Message>> {
-        let message = self.ready.pop_front();
-        self.refresh_load(now_ms);
-        message
+        })
     }
 }
 
-/// A complete message 1 admitted through stage A and the bounded queue.
-pub struct Queued<Message> {
+/// Stage A decides whether to continue the handshake or close the transport.
+#[must_use]
+pub enum Action {
+    Drop,
+    Close,
+    StageB(StageB),
+}
+
+/// A one-use permit for the cryptographic worker to start stage B.
+#[must_use]
+pub struct StageB {
     connection_epoch: Option<Arc<()>>,
     first: FirstFragment,
-    message: Message,
 }
 
-impl<Message> Queued<Message> {
+impl StageB {
     pub fn source(&self) -> Source {
         self.first.source
     }

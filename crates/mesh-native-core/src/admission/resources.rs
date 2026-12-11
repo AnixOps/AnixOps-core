@@ -14,7 +14,7 @@ pub struct AdmissionConfig {
     work_queue: usize,
     pub(super) dedup_entries: usize,
     pub(super) pending_initiations: usize,
-    pub(super) pending_packets_per_peer: usize,
+    pending_packets_per_peer: usize,
     pub(super) inbound_connection_slots: Option<usize>,
     cookie_replies_per_class: usize,
     stage_a_direct_rate: u32,
@@ -22,8 +22,8 @@ pub struct AdmissionConfig {
     stage_a_forwarded_rate: u32,
     stage_b_per_class_rate: u32,
     stage_c_per_member_rate: u32,
-    stage_d_reserved_rate: u32,
-    stage_d_shared_rate: u32,
+    // Reserved K-class and shared tokens per second, respectively.
+    stage_d_rates: [u32; 2],
     pub(super) replay_save_interval: Duration,
 }
 
@@ -53,14 +53,21 @@ impl AdmissionConfig {
             stage_a_forwarded_rate: [40, 8, 8, 4][i],
             stage_b_per_class_rate: [200, 100, 40, 20][i],
             stage_c_per_member_rate: [2, 2, 1, 1][i],
-            stage_d_reserved_rate: [60, 24, 12, 12][i],
-            stage_d_shared_rate: [40, 16, 8, 8][i],
+            stage_d_rates: [[60, 40], [24, 16], [12, 8], [12, 8]][i],
             replay_save_interval: Duration::from_secs([60, 300, 60, 60][i]),
         }
     }
 
     pub fn reassembly_slots(self) -> usize {
         self.platform.reassembly_slots()
+    }
+
+    pub const fn pending_packets_per_peer(self) -> usize {
+        self.pending_packets_per_peer
+    }
+
+    pub const fn work_queue_capacity(self) -> usize {
+        self.work_queue
     }
 }
 
@@ -165,10 +172,6 @@ impl Resources {
         self.slots.capacity()
     }
 
-    pub fn queue_limit(&self) -> usize {
-        self.config.work_queue
-    }
-
     pub fn occupied(&self) -> usize {
         self.slots.active().count()
     }
@@ -226,13 +229,12 @@ impl Resources {
         };
         self.replies
             .retain(|(at, _, _)| now.saturating_sub(*at) < 1000);
-        if self.replies.iter().any(|(_, k, _)| *k == key)
-            || self
-                .replies
-                .iter()
-                .filter(|(_, _, k)| *k == candidate_known)
-                .count()
-                >= self.config.cookie_replies_per_class
+        let in_class = self
+            .replies
+            .iter()
+            .filter(|(_, _, k)| *k == candidate_known);
+        if in_class.count() >= self.config.cookie_replies_per_class
+            || self.replies.iter().any(|(_, k, _)| *k == key)
         {
             return false;
         }
@@ -288,14 +290,6 @@ impl Resources {
     }
 
     pub fn stage_d(&mut self, now: u64, known: Known) -> bool {
-        self.global(
-            now,
-            known,
-            1,
-            [
-                self.config.stage_d_reserved_rate,
-                self.config.stage_d_shared_rate,
-            ],
-        )
+        self.global(now, known, 1, self.config.stage_d_rates)
     }
 }
