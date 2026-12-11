@@ -159,13 +159,15 @@ impl Received {
 }
 
 /// Owns the directional keys and monotonically advances the send counter.
-/// Create this exactly once per fresh Split result.
+/// Create this exactly once per fresh Split result. A responder may send only
+/// after receiving its first authenticated and well-formed data packet.
 pub struct DataSession {
     send_key: SecretBytes,
     receive_key: SecretBytes,
     local_index: NonZeroU32,
     remote_index: NonZeroU32,
     send_counter: u64,
+    send_enabled: bool,
     replay: ReplayWindow,
 }
 
@@ -192,6 +194,7 @@ impl DataSession {
             local_index,
             remote_index,
             send_counter: 0,
+            send_enabled: role == DataRole::Initiator,
             replay: ReplayWindow::default(),
         }
     }
@@ -210,7 +213,7 @@ impl DataSession {
         padding: Padding,
         datagram_mtu: usize,
     ) -> Option<Vec<u8>> {
-        if self.send_counter >= REJECT_AFTER_MESSAGES {
+        if !self.send_enabled || self.send_counter >= REJECT_AFTER_MESSAGES {
             return None;
         }
         let mut plaintext = encode_payload(payload, padding, datagram_mtu)?;
@@ -278,6 +281,7 @@ impl DataSession {
         .ok()?;
         let newest = self.replay.accept(header.counter);
         let (body_start, body_end) = decode_payload(&plaintext)?;
+        self.send_enabled = true;
         Some(Received {
             counter: header.counter,
             newest,

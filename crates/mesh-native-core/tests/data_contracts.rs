@@ -220,6 +220,46 @@ fn endpoint_changes_only_on_a_matching_authenticated_pong_from_candidate() {
 }
 
 #[test]
+fn reordered_pong_cannot_restore_a_stale_endpoint() {
+    let mut tx = session(DataRole::Initiator, [5; 32]);
+    let mut rx = session(DataRole::Responder, [5; 32]);
+    let mut endpoints = EndpointTracker::new(1);
+    let now = Duration::ZERO;
+    for (address, tx_id) in [(2, 11), (3, 12)] {
+        let (_, challenge) = rx
+            .receive_from(
+                &keepalive(&mut tx),
+                MTU,
+                &mut endpoints,
+                address,
+                now,
+                tx_id,
+            )
+            .unwrap();
+        assert_eq!(challenge.unwrap().destination, address);
+    }
+    let older = pong(&mut tx, 11);
+    let newer = pong(&mut tx, 12);
+
+    let (packet, challenge) = rx
+        .receive_from(&newer, MTU, &mut endpoints, 3, now, 13)
+        .unwrap();
+    assert!(packet.newest);
+    assert!(challenge.is_none());
+    assert_eq!(endpoints.current(), 3);
+
+    let (packet, challenge) = rx
+        .receive_from(&older, MTU, &mut endpoints, 2, now, 14)
+        .unwrap();
+    assert!(!packet.newest);
+    assert!(challenge.is_none());
+    assert_eq!(endpoints.current(), 3);
+    assert!(rx
+        .receive_from(&older, MTU, &mut endpoints, 2, now, 15)
+        .is_none());
+}
+
+#[test]
 fn endpoint_validation_enforces_pending_expiry_and_sliding_rate_limit() {
     let mut tx = session(DataRole::Initiator, [4; 32]);
     let mut rx = session(DataRole::Responder, [4; 32]);
@@ -282,10 +322,20 @@ fn endpoint_validation_enforces_pending_expiry_and_sliding_rate_limit() {
 }
 
 #[test]
-fn malformed_authenticated_plaintexts_are_dropped() {
+fn responder_waits_until_the_first_well_formed_authenticated_packet() {
     use mesh_native_core::symmetric::{chachapoly_seal, noise_nonce};
     let key = [0x1b; 32];
     let mut rx = session(DataRole::Responder, key);
+    let ip = [0u8; 20];
+    assert!(rx
+        .send(DataPayload::Keepalive, Padding::None, MTU)
+        .is_none());
+    assert_eq!(
+        rx.send_ip(&ip, IpFamily::V4, DataPath::Direct, MTU),
+        Err(IpSendError::DatagramRejected)
+    );
+    assert_eq!(rx.send_counter(), 0);
+
     let bad: &[&[u8]] = &[
         &[0],                // truncated length
         &[0, 5, 0, 1],       // body extends past the tag boundary
@@ -303,7 +353,35 @@ fn malformed_authenticated_plaintexts_are_dropped() {
         wire.extend_from_slice(&cipher);
         wire.extend_from_slice(&tag);
         assert!(rx.receive(&wire, MTU).is_none());
+        assert!(rx
+            .send(DataPayload::Keepalive, Padding::None, MTU)
+            .is_none());
     }
+
+    // Use the next unused nonce for a valid confirming keepalive.
+    let mut wire = vec![4, 0, 0, 0, 0x44, 0x33, 0x22, 0x11];
+    let counter = bad.len() as u64;
+    wire.extend_from_slice(&counter.to_le_bytes());
+    let tag = chachapoly_seal(&key, &noise_nonce(counter), &wire, &mut []).unwrap();
+    wire.extend_from_slice(&tag);
+    let mut forged = wire.clone();
+    forged[31] ^= 1;
+    assert!(rx.receive(&forged, MTU).is_none());
+    assert_eq!(
+        rx.send_ip(&ip, IpFamily::V4, DataPath::Direct, MTU),
+        Err(IpSendError::DatagramRejected)
+    );
+    assert_eq!(rx.send_counter(), 0);
+
+    assert!(matches!(
+        rx.receive(&wire, MTU).unwrap().payload(),
+        DataPayload::Keepalive
+    ));
+    let reply = rx
+        .send_ip(&ip, IpFamily::V4, DataPath::Direct, MTU)
+        .unwrap();
+    assert_eq!(DataHeader::parse(&reply).unwrap().counter, 0);
+    assert_eq!(rx.send_counter(), 1);
 }
 
 #[test]
@@ -311,12 +389,12 @@ fn directions_have_independent_keys_counters_and_replay_windows() {
     let mut alice = session(DataRole::Initiator, [0x27; 32]);
     let mut bob = session(DataRole::Responder, [0x27; 32]);
     let outbound = keepalive(&mut alice);
+    assert_eq!(bob.receive(&outbound, MTU).unwrap().counter, 0);
     let inbound = keepalive(&mut bob);
     assert_ne!(&outbound[16..], &inbound[16..]);
     assert!(alice.receive(&outbound, MTU).is_none());
     assert!(bob.receive(&inbound, MTU).is_none());
     assert_eq!(alice.receive(&inbound, MTU).unwrap().counter, 0);
-    assert_eq!(bob.receive(&outbound, MTU).unwrap().counter, 0);
     assert!(alice.receive(&inbound, MTU).is_none());
     assert!(bob.receive(&outbound, MTU).is_none());
 }

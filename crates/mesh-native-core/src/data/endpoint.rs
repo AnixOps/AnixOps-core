@@ -63,6 +63,9 @@ impl<A: Copy + Eq> EndpointTracker<A> {
                 *slot = None;
             }
         }
+        if !received.newest {
+            return None;
+        }
         let response = pong_id(received.payload());
         let confirmed = self.pending.iter_mut().find(|slot| {
             slot.is_some_and(|pending| {
@@ -74,7 +77,7 @@ impl<A: Copy + Eq> EndpointTracker<A> {
             *slot = None;
             return None;
         }
-        if !received.newest || source == self.current {
+        if source == self.current {
             return None;
         }
         self.issue(source, now, tx_id)
