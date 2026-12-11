@@ -1,4 +1,6 @@
-use super::dialing::{endpoint_dial, redial_wait, serve_udp, stun_probe, Cancel, DialDelay, UdpCmd};
+use super::dialing::{
+    endpoint_dial, redial_wait, serve_udp, stun_probe, Cancel, DialDelay, UdpCmd,
+};
 use super::*;
 use crate::config::PeerEndpoint;
 use crate::config::{HostGroup, ListenConfig, MeshConfig};

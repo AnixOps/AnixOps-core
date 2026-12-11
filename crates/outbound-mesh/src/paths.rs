@@ -1365,9 +1365,8 @@ fn judge(
     entry.destination = destination;
     if entry.path.bidirectional {
         // 仅在安全模式下判定途经点截短后是否为空（§17.2.9）。
-        let empty_after_cut = facts.secure_mode()
-            && destination.is_some()
-            && entry.ids.first() == Some(&destination);
+        let empty_after_cut =
+            facts.secure_mode() && destination.is_some() && entry.ids.first() == Some(&destination);
         let (reason, culprit) = if empty_after_cut {
             (Reason::BidirectionalUnavailable, Culprit::Destination)
         } else {
