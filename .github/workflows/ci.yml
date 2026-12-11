@@ -921,6 +921,16 @@ jobs:
         shell: bash
         run: cargo test --locked --workspace --all-targets
 
+      - name: Cross-check native mesh primitive and handshake vectors
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/crates/mesh-native-core/tests:/vectors:ro" \
+            debian:trixie-slim sh -ec '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends openssl python3 python3-cryptography libsodium23
+              python3 /vectors/verify_reference.py
+              python3 /vectors/verify_symmetric_reference.py'
+
   protocol-features:
     name: Protocol feature matrix (${{ matrix.shard }})
     runs-on: ubuntu-latest

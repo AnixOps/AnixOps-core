@@ -169,10 +169,10 @@ CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 ru
    `OpenWrt packages` 的软件包构建、测试软件源与 `Install on OpenWrt 25.12 (x86_64, apk)`、以及不含 client_interop 的
    `REALITY interop (Linux)`。`CI summary` 只要求这一层。
 2. **合并后层（main 每次 push + 每日 03:30 UTC + 手动）**：不阻塞 PR，但每个进入 `main` 的提交都会运行，并按“失败即开 issue”处理。
-   - `extended-checks.yml`（`Extended checks`）：`HTTP/2 MITM fuzz`（9 个 cargo-fuzz target，原 `ci.yml` 作业）、
+   - `extended-checks.yml`（`Extended checks`）：`HTTP/2 MITM fuzz`（13 个 cargo-fuzz target，其中 4 个覆盖原生组网协议核心）、
      `Client interop`（`node-runtime` 的 `client_interop`，原 `REALITY interop (Linux)` 中的步骤）、`Capture gates (overhead)`
      （`capture-gates.yml` 的 `only: overhead`：抓包吞吐与内存）、`OpenWrt installation tests (full)`（`openwrt.yml` 的 `scope: full`：
-     23.05、24.10、25.12 全部发行版与 aarch64、armv7 架构）。作业体与脚本原样搬移。
+     23.05、24.10、25.12 全部发行版与 aarch64、armv7 架构）。修改 `crates/mesh-native-core/**` 的 PR 也触发 Extended checks；每个 fuzz 目标在 PR 上运行 30 秒，每晚运行 60 秒。
    - `mesh-e2e.yml`（`Mesh end-to-end`）：不再在 PR 上运行；每次 push 到 `main`、`release/*`（不再按路径过滤，保证每个提交都有 run）、
      每个 `v*` tag、每日与手动运行。
    - `extended-checks-report.yml`（`Post-merge report`）：`main` 上的 push 或 schedule run 失败时，找出引入该提交的 PR（`commits/{sha}/pulls`，

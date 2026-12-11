@@ -28,6 +28,7 @@ members = [
     "crates/inbound-vmess",
     "crates/mesh-bridge",
     "crates/mesh-native-core",
+    "crates/mesh-native-driver",
     "crates/mitm-anixops-sys",
     "crates/mitm-policy",
     "crates/netstack-smoltcp",
