@@ -2093,6 +2093,14 @@ dependencies = [
 [[package]]
 name = "mesh-native-core"
 version = "0.2.0"
+dependencies = [
+ "blake2",
+ "chacha20poly1305 0.10.1",
+ "ml-kem",
+ "subtle",
+ "x25519-dalek 3.0.0",
+ "zeroize",
+]
 
 [[package]]
 name = "mesh-node"
@@ -2176,6 +2184,7 @@ dependencies = [
  "kem",
  "rand_core 0.6.4",
  "sha3",
+ "zeroize",
 ]
 
 [[package]]

@@ -15,13 +15,13 @@
 | cargo | arbitrary | `crates/*/fuzz` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | argon2 | `outbound-snell` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | base64 | `config-core`、`engine-embedded`、`inbound-naive`、`inbound-shadowsocks`、`outbound-http`、`outbound-mesh`、`outbound-shadowsocks`、`outbound-snell`、`outbound-wireguard`、`transport-ws` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | blake2 | `outbound-snell`、`transport-quic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
+| cargo | blake2 | `mesh-native-core`、`outbound-snell`、`transport-quic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入）；原生握手的 BLAKE2s-256 与 HMAC/HKDF |
 | cargo | blake3 | `inbound-shadowsocks`、`outbound-shadowsocks` | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | 既有依赖（2026-12-09 前引入） |
 | cargo | boringtun | `engine-embedded`、`outbound-wireguard` | BSD-3-Clause | 既有依赖（2026-12-09 前引入） |
 | cargo | brotli-decompressor | `engine-embedded` | BSD-3-Clause OR MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | bytes | `engine-embedded`、`engine-inbound`、`engine-native`、`crates/*/fuzz`、`inbound-naive`、`outbound-hysteria2`、`outbound-tuic`、`transport-grpc`、`transport-xhttp` | MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | cc | `mitm-anixops-sys` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | chacha20poly1305 | `inbound-shadowsocks`、`outbound-mieru`、`outbound-shadowsocks` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
+| cargo | chacha20poly1305 | `inbound-shadowsocks`、`mesh-native-core`、`outbound-mieru`、`outbound-shadowsocks` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入）；原生握手与传输的 AEAD |
 | cargo | crc32fast | `inbound-vmess`、`outbound-vmess` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | etherparse | `engine-embedded`、`netstack-smoltcp` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | flate2 | `engine-embedded` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
@@ -39,7 +39,7 @@
 | cargo | libc | `engine-embedded`、`mesh-bridge`、`mesh-node`、`outbound-mesh` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | libfuzzer-sys | `crates/*/fuzz` | (MIT OR Apache-2.0) AND NCSA | 既有依赖（2026-12-09 前引入） |
 | cargo | md-5 | `inbound-anytls`、`outbound-iwan`、`outbound-shadowsocks`、`outbound-vmess` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | ml-kem | `tls-mimic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
+| cargo | ml-kem | `mesh-native-core`、`tls-mimic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入）；原生握手的 ML-KEM-768 |
 | cargo | pcre2-sys | `mitm-anixops-sys` | Unlicense OR MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | quinn | `outbound-hysteria2`、`outbound-tuic`、`transport-quic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | rand | `netstack-smoltcp` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
@@ -61,6 +61,7 @@
 | cargo | smoltcp | `netstack-smoltcp`、`outbound-iwan`、`outbound-mesh`、`outbound-wireguard` | 0BSD | 既有依赖（2026-12-09 前引入） |
 | cargo | socket2 | `node-runtime` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | spin | `netstack-smoltcp` | MIT | 既有依赖（2026-12-09 前引入） |
+| cargo | subtle | `mesh-native-core` | BSD-3-Clause | 常量时间检查 X25519 共享密钥是否全零 |
 | cargo | time | `config-core`、`control-domain`、`engine-embedded`、`mitm-policy`、`platform-windows` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | tokio | `anixcore`、`engine-embedded`、`engine-inbound`、`engine-native`、`engine-outbound`、`crates/*/fuzz`、`inbound-anytls`、`inbound-forward`、`inbound-hysteria2`、`inbound-iwan`、`inbound-mixed`、`inbound-naive`、`inbound-reverse-proxy`、`inbound-shadowsocks`、`inbound-snell`、`inbound-socks`、`inbound-transport`、`inbound-trojan`、`inbound-tuic`、`inbound-vless`、`inbound-vmess`、`mesh-node`、`netstack-smoltcp`、`node-runtime`、`outbound-http`、`outbound-hysteria2`、`outbound-iwan`、`outbound-mesh`、`outbound-mieru`、`outbound-shadowsocks`、`outbound-snell`、`outbound-socks`、`outbound-trojan`、`outbound-tuic`、`outbound-vless`、`outbound-vmess`、`outbound-wireguard`、`tls-mimic`、`transport-grpc`、`transport-quic`、`transport-tls`、`transport-ws`、`transport-xhttp` | MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | tokio-rustls | `engine-embedded`、`engine-native`、`inbound-transport`、`mesh-node`、`outbound-trojan`、`outbound-vless`、`transport-tls` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
@@ -70,5 +71,5 @@
 | cargo | tracing | `netstack-smoltcp`、`transport-tls` | MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | webpki-roots | `engine-native`、`mesh-node`、`transport-tls` | CDLA-Permissive-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | windows-sys | `engine-embedded`、`mesh-node`、`outbound-mesh`、`platform-windows` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | x25519-dalek | `inbound-vless`、`outbound-mesh`、`outbound-vless`、`tls-mimic` | BSD-3-Clause | 既有依赖（2026-12-09 前引入） |
-| cargo | zeroize | `mesh-node`、`outbound-mesh`、`tls-mimic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
+| cargo | x25519-dalek | `inbound-vless`、`mesh-native-core`、`outbound-mesh`、`outbound-vless`、`tls-mimic` | BSD-3-Clause | 既有依赖（2026-12-09 前引入）；原生握手的 X25519 |
+| cargo | zeroize | `mesh-native-core`、`mesh-node`、`outbound-mesh`、`tls-mimic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入）；清除原生握手的密钥材料 |
