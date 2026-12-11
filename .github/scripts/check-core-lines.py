@@ -2,9 +2,13 @@
 """Enforce the mesh-native Rust source budget from mesh-native.md §0.7."""
 
 import argparse
+import json
 import re
+import runpy
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 LIMIT = 6000
 CORE_SRC = Path(__file__).resolve().parents[2] / "crates/mesh-native-core/src"
@@ -16,15 +20,30 @@ RUST_TOKEN = re.compile(
 )
 BLOCK_DELIMITER = re.compile(r"/\*|\*/")
 STRING_CHUNK = re.compile(r'[^"\\]+|\\[\s\S]')
-MODULE_OR_ATTRIBUTE = re.compile(
+IDENTIFIER = r"(?:r#)?[^\W\d]\w*"
+SOURCE_ITEM = re.compile(
     r"(?P<attribute>#\s*(?P<inner>!)?\s*\[)|\b(?:pub\s*(?:\([^)]*\)\s*)?)?mod\s+"
-    r"(?P<name>(?:r#)?[^\W\d]\w*)\s*(?P<end>[{;])"
+    rf"(?P<name>{IDENTIFIER})\s*(?P<end>[{{;])"
+    rf"|\b(?:macro_rules\s*!\s*{IDENTIFIER}|(?P<macro>{IDENTIFIER})\s*!)\s*"
+    r"(?P<macro_body>[(\[{])"
 )
 TEST_ATTRIBUTE = re.compile(r"#\s*!?\s*\[\s*cfg\s*\(\s*test\s*,?\s*\)\s*\]")
-PATH_ATTRIBUTE = re.compile(r"#\s*\[\s*path\s*=\s*\]")
-RAW_PATH = re.compile(r'r(?P<hashes>\#*)"(?P<path>.*)"(?P=hashes)', re.DOTALL)
+INNER_ATTRIBUTE = re.compile(r"\s*#\s*!\s*\[")
+PATH_ATTRIBUTE = re.compile(r"#\s*!?\s*\[\s*path\s*=")
+CONDITIONAL_ATTRIBUTE = re.compile(r"#\s*!?\s*\[\s*cfg_attr\s*\(")
+PATH_ASSIGNMENT = re.compile(r"\bpath\s*=")
+PATH_LITERAL = re.compile(r'\s*(?:r(?P<hashes>#*)"(?P<raw>.*?)"(?P=hashes)|"(?P<cooked>(?:[^"\\]|\\.)*)")', re.DOTALL)
 PATH_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]+)\}|([\\\"nt0r])|\n\s*)")
 PATH_ESCAPES = dict(zip('\\"nt0r', '\\"\n\t\0\r'))
+
+
+class Reference(NamedTuple):
+    candidates: tuple[Path, ...]
+    uses_stem: bool = False
+    default_lookup: bool = False
+    test: bool = False
+    uncertain: bool = False
+    macro: bool = False
 
 
 def blank(text):
@@ -54,7 +73,7 @@ def token_end(source, token):
 
 
 def rust_views(source):
-    """Get a view for module discovery and a view for counting code lines."""
+    """Mask Rust tokens for discovery while retaining literals for path attributes."""
     syntax = list(source)
     code = list(source)
     offset = 0
@@ -65,28 +84,23 @@ def rust_views(source):
         syntax[start:offset] = hidden
         if token.lastgroup in ("line", "block"):
             code[start:offset] = hidden
-    return "".join(syntax), code
+    return "".join(syntax), "".join(code)
 
 
 def closing_delimiters(syntax):
     ends = {}
     stack = []
-    for match in re.finditer(r"[{}\[\]]", syntax):
-        if match[0] in "{[":
+    for match in re.finditer(r"[(){}\[\]]", syntax):
+        if match[0] in "{[(":
             stack.append(match)
-        elif stack and (stack[-1][0], match[0]) in (("{", "}"), ("[", "]")):
+        elif stack and (stack[-1][0], match[0]) in (("{", "}"), ("[", "]"), ("(", ")")):
             ends[stack.pop().start()] = match.end()
     return ends
 
 
-def path_value(syntax, source, start, end):
-    if not PATH_ATTRIBUTE.fullmatch(syntax[start:end]):
-        return None
-    value = source[syntax.index("=", start, end) + 1:end - 1].strip()
-    if raw := RAW_PATH.fullmatch(value):
-        return raw["path"]
-    if value.startswith('"') and value.endswith('"'):
-        return PATH_ESCAPE.sub(decode_path_escape, value[1:-1])
+def path_value(source, start, end):
+    if literal := PATH_LITERAL.match(source, start, end):
+        return literal["raw"] if literal["raw"] is not None else PATH_ESCAPE.sub(decode_path_escape, literal["cooked"])
     return None
 
 
@@ -96,158 +110,181 @@ def decode_path_escape(match):
     return PATH_ESCAPES.get(match[3], "")
 
 
-def scan_source(file):
-    """Count a file's code and identify modules that live in other files."""
-    source = file.read_text(encoding="utf-8-sig")
-    syntax, code = rust_views(source)
-    ends = closing_delimiters(syntax)
-    directory = file.parent if file.name in ("lib.rs", "main.rs", "mod.rs") else file.with_suffix("")
-    # Each inline module contributes a scope even when only its descendants are out of line.
-    inline_modules = []
-    normal = set()
-    tests = set()
+def module_paths(attributes, syntax, uncommented):
+    custom, alternatives = None, []
+    for start, end in attributes:
+        if attribute := PATH_ATTRIBUTE.match(syntax, start, end):
+            custom = path_value(uncommented, attribute.end(), end) or ""
+        elif CONDITIONAL_ATTRIBUTE.match(syntax, start, end):
+            alternatives.extend(path_value(uncommented, match.end(), end)
+                                for match in PATH_ASSIGNMENT.finditer(syntax, start, end))
+    return custom, alternatives
+
+
+def inner_attributes(syntax, ends, offset):
+    while attribute := INNER_ATTRIBUTE.match(syntax, offset):
+        end = ends.get(attribute.end() - 1)
+        if end is None:
+            break
+        yield syntax.index("#", offset, end), end
+        offset = end
+
+
+def test_only(attributes, syntax):
+    return any(TEST_ATTRIBUTE.fullmatch(syntax[a:b]) for a, b in attributes)
+
+
+def source_items(syntax, ends, offset):
+    """Yield module and macro headers with the attributes that apply to the item."""
     attributes = []
-    file_prefix = True
-    test_file = False
-    offset = 0
-    while item := MODULE_OR_ATTRIBUTE.search(syntax, offset):
+    while item := SOURCE_ITEM.search(syntax, offset):
         start = item.start()
-        while inline_modules and start >= inline_modules[-1][0]:
-            inline_modules.pop()
         if syntax[offset:start].strip():
             attributes.clear()
-            file_prefix = False
         offset = item.end()
         if item["attribute"]:
             offset = ends.get(offset - 1, offset)
             if item["inner"]:
-                if file_prefix and TEST_ATTRIBUTE.fullmatch(syntax[start:offset]):
-                    test_file = True
                 attributes.clear()
-                continue
-            file_prefix = False
-            attributes.append((start, offset))
+            else:
+                attributes.append((start, offset))
+            continue
+        if item["macro_body"]:
+            offset = ends.get(offset - 1, len(syntax))
+        elif item["end"] == "{":
+            attributes.extend(inner_attributes(syntax, ends, offset))
+        yield item, attributes, offset
+        attributes = []
+
+
+def external_references(directory, name, uses_stem, path_stem, custom, alternatives, test):
+    if custom is None:
+        candidates = (directory / f"{name}.rs", directory / name / "mod.rs")
+        yield Reference(candidates, uses_stem, default_lookup=True, test=test, uncertain=bool(alternatives))
+    else:
+        candidates = (directory / custom,) if custom else ()
+        yield Reference(candidates, path_stem, test=test, uncertain=not custom)
+    for alternative in alternatives:
+        candidates = (directory / alternative,) if alternative else ()
+        yield Reference(candidates, path_stem, test=test, uncertain=True)
+
+
+def macro_references(item, end, syntax, uncommented):
+    if item["macro"] == "include":
+        path = path_value(uncommented, item.end(), end - 1)
+        yield Reference((Path(path),) if path else (), uncertain=True, macro=True)
+    elif re.search(r"\b(?:mod\b|include\s*!)", syntax[item.end():end - 1]):
+        # A macro can emit a production reference. Its expansion has no fixed file context here.
+        yield Reference((), uncertain=True, macro=True)
+
+
+def scan_source(source):
+    """Strip exact test-only module items and collect references to external Rust files."""
+    syntax, uncommented = rust_views(source)
+    ends = closing_delimiters(syntax)
+    prefix = 0
+    if syntax.startswith("#!") and not INNER_ATTRIBUTE.match(syntax):
+        prefix = syntax.find("\n") + 1
+    stripped, scopes, references = list(source), [], []
+    for item, attributes, offset in source_items(syntax, ends, prefix):
+        while scopes and item.start() >= scopes[-1][0]:
+            scopes.pop()
+        uses_stem, directory, enclosing_test = scopes[-1][1:] if scopes else (True, Path(), False)
+        gated = test_only(attributes, syntax)
+        test = enclosing_test or gated
+        if item["macro_body"]:
+            if not test:
+                references.extend(macro_references(item, offset, syntax, uncommented))
             continue
 
-        file_prefix = False
         name = item["name"].removeprefix("r#")
-        test_attribute = any(TEST_ATTRIBUTE.fullmatch(syntax[a:b]) for a, b in attributes)
-        test_module = test_attribute or bool(inline_modules and inline_modules[-1][2])
-        base = inline_modules[-1][1] if inline_modules else directory
-        path_base = base if inline_modules else file.parent
-        path = next((path for a, b in attributes if (path := path_value(syntax, source, a, b)) is not None), None)
-
+        custom, alternatives = module_paths(attributes, syntax, uncommented)
+        path_stem = uses_stem and bool(scopes)
         if item["end"] == "{":
             end = ends.get(offset - 1)
-            if end is not None:
-                inline_modules.append((end, path_base / path if path is not None else base / name, test_module))
-                if test_attribute:
-                    code[attributes[0][0]:end] = blank(source[attributes[0][0]:end])
+            if end is None:
+                continue
+            scope_stem = uses_stem if custom is None else path_stem
+            scopes.append((end, scope_stem, directory / (custom or name), test))
+            if alternatives or custom == "":
+                references.append(Reference((), test=test, uncertain=True))
         else:
-            targets = tests if test_module else normal
-            if path is None:
-                targets.update((base / f"{name}.rs", base / name / "mod.rs"))
-            else:
-                targets.add((path_base / path).resolve())
-            if test_attribute:
-                code[attributes[0][0]:offset] = blank(source[attributes[0][0]:offset])
-        attributes.clear()
-
-    lines = sum(bool(line.strip()) for line in "".join(code).split("\n"))
-    return lines, normal, tests, test_file
+            end = offset
+            references.extend(external_references(directory, name, uses_stem, path_stem, custom, alternatives, test))
+        if gated:
+            first = min(attributes[0][0], item.start())
+            stripped[first:end] = blank(source[first:end])
+    return "".join(stripped), references, test_only(inner_attributes(syntax, ends, prefix), syntax)
 
 
-def reachable_modules(roots, references, blocked=frozenset()):
-    visited = set()
-    pending = set(roots)
+def walk_modules(seeds, files):
+    production, tests, keep, visited = set(), set(), set(), set()
+    pending = list(seeds)
     while pending:
-        path = pending.pop()
-        if path in references and path not in visited and path not in blocked:
-            visited.add(path)
-            pending.update(references[path] - visited)
-    return visited
+        file, default_context, inherited_test = state = pending.pop()
+        if state in visited:
+            continue
+        visited.add(state)
+        _, references, test_file = files[file]
+        test = inherited_test or test_file
+        (tests if test else production).add(file)
+        for reference in references:
+            if reference.macro and test:
+                continue
+            base = file.with_suffix("") if reference.uses_stem and default_context else file.parent
+            targets = [path for candidate in reference.candidates if (path := (base / candidate).resolve()) in files]
+            target_test = test or reference.test
+            if len(targets) > 1 or reference.uncertain:
+                keep.update(targets if reference.candidates else files)
+                target_test = False
+            # A file loaded via #[path] resolves children beside the selected file.
+            pending.extend((target, reference.default_lookup and target.name != "mod.rs", target_test)
+                           for target in targets)
+    return production, tests, keep
 
 
-def count_core_lines(src):
-    counts = {}
-    references = {}
-    test_roots = set()
-    test_files = set()
-    # Cargo's build-script output directory and the crate-level tests, benches and examples
-    # are outside src. Count every .rs file here, without relying on ignore or naming rules.
-    for file in sorted(src.rglob("*.rs")):
-        if file.is_file():
-            counts[file], references[file], tests, test_file = scan_source(file)
-            test_roots.update(tests)
-            if test_file:
-                test_files.add(file)
-
-    tests = reachable_modules(test_roots | test_files, references)
-    # Keep files also reached by an ordinary declaration, even if tests reuse them.
-    roots = (counts.keys() - tests) | {src / "lib.rs", src / "main.rs"}
-    production = reachable_modules(roots, references, blocked=test_files)
-    return sum(counts[file] for file in production)
+def production_sources(src):
+    """Return stripped Rust sources, keeping files shared with production or unresolved."""
+    src = src.resolve()
+    files = {file: scan_source(file.read_text(encoding="utf-8-sig"))
+             for file in sorted(src.rglob("*.rs")) if file.is_file()}
+    roots = {src / "lib.rs", src / "main.rs", *src.glob("bin/*.rs"), *src.glob("bin/*/main.rs")}
+    seeds = [(file, False, False) for file in roots & files.keys()]
+    production, tests, keep = walk_modules(seeds, files)
+    # Files outside the known crate module tree still count, unless they explicitly gate themselves on tests.
+    other = files.keys() - production - tests
+    extra = [(file, file.name != "mod.rs", False) for file in other]
+    other_production, _, other_keep = walk_modules(extra, files)
+    included = production | other_production | keep | other_keep
+    return {file: files[file][0] for file in sorted(included)}
 
 
-def check(src, report=print):
-    lines = count_core_lines(src)
-    result = f"Mesh native core: {lines} Rust code lines (limit: {LIMIT})."
-    if lines > LIMIT:
-        report(f"::error::{result}")
-        return 1
-    report(result)
-    return 0
+def tokei_count(directory):
+    output = subprocess.check_output(
+        ["tokei", "--output", "json", "--hidden", "--no-ignore", "."], cwd=directory, text=True
+    )
+    files = set(directory.rglob("*.rs"))
+    data = json.loads(output)
+    if not files and "Rust" not in data:
+        return 0
+    rust = data["Rust"]
+    reported = {directory / item["name"] for item in rust["reports"]}
+    if rust["inaccurate"] or reported != files:
+        raise ValueError("tokei did not account for every Rust source file")
+    return rust["code"]
 
 
-def self_test():
+def check(src, counter=tokei_count, report=print):
     with TemporaryDirectory() as work:
-        crate = Path(work)
-        src = crate / "src"
-        src.mkdir()
-        root = src / "lib.rs"
-        root.write_text(
-            '#![forbid(unsafe_code)]\n// Comment\n\n/* Outer\n /* Nested */\n*/\n'
-            'fn stable() {} // Inline comment\n'
-            'const TEXT: &str = r#"/*\n#[cfg(test)] mod fake {}\n*/"#;\n'
-            "const QUOTE: char = '\\'';\n"
-            '#[cfg(test)] mod inline { fn helper() {} mod child; } fn shared_line() {}\n'
-            '#[allow(dead_code)]\n#[cfg( /* comment */ test, )]\nmod external;\n'
-            '#[cfg(test)] #[path = r#"helpers/alternate.rs"#] mod alternate;\n'
-            '#[path = "helpers/shared.rs"] mod shared;\n'
-            '#[cfg(test)] #[path = "helpers/shared.rs"] mod shared_in_test;\n'
-            'mod gated;\n',
-            encoding="utf-8",
-        )
-        paths = {
-            src / "external.rs": "mod child;\nfn helper() {}\n",
-            src / "external/child.rs": "fn helper() {}\n",
-            src / "inline/child.rs": "fn helper() {}\n",
-            src / "gated.rs": "//! Test helpers.\n#![allow(dead_code)]\n#![cfg(test)]\nmod child;\n",
-            src / "gated/child.rs": "fn helper() {}\n",
-            src / "helpers/alternate.rs": "fn helper() {}\n",
-            src / "helpers/shared.rs": "fn shared() {}\n",
-            src / "note.txt": "fn ignored() {}\n",
-            crate / "tests/integration.rs": "fn ignored() {}\n",
-            crate / "benches/bench.rs": "fn ignored() {}\n",
-            crate / "examples/example.rs": "fn ignored() {}\n",
-            crate / "target/out/generated.rs": "fn ignored() {}\n",
-        }
-        for file, content in paths.items():
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text(content, encoding="utf-8")
-        fixture_lines = 10
-        assert count_core_lines(src) == fixture_lines
-
-        extra = src / "extra.rs"
-        at_limit = "fn line() {}\n" * (LIMIT - fixture_lines)
-        messages = []
-        extra.write_text(at_limit, encoding="utf-8")
-        assert check(src, messages.append) == 0
-        assert f"{LIMIT} Rust code lines" in messages[-1]
-        extra.write_text(at_limit + "fn over() {}\n", encoding="utf-8")
-        assert check(src, messages.append) == 1
-        assert f"{LIMIT + 1} Rust code lines" in messages[-1]
-    print("Mesh native core line budget self-test passed.")
+        directory = Path(work)
+        for file, source in production_sources(src).items():
+            copy = directory / file.relative_to(src)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_text(source, encoding="utf-8")
+        lines = counter(directory)
+    result = f"Mesh native core: {lines} Rust code lines (limit: {LIMIT})."
+    report(f"::error::{result}" if lines > LIMIT else result)
+    return int(lines > LIMIT)
 
 
 def main():
@@ -255,7 +292,8 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
-        self_test()
+        fixture = Path(__file__).with_name("test_core_lines.py")
+        runpy.run_path(str(fixture))["self_test"](production_sources, check, LIMIT)
         return 0
     if not CORE_SRC.is_dir():
         parser.error("missing crates/mesh-native-core/src")
