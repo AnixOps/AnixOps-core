@@ -1,14 +1,66 @@
 //! Bounded responder slot and work budgets (§3.7). Times are monotonic milliseconds.
 use super::limits::{Permit, Slots};
 use super::{Known, Source};
+use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 
 pub use crate::fragment::Platform;
 
-impl Platform {
-    pub(super) fn value(self, values: [u32; 4]) -> u32 {
-        values[self as usize]
+/// Fixed responder, initiator and listener budgets from §§3.7, 7.2 and 7.3.
+#[derive(Clone, Copy)]
+pub struct AdmissionConfig {
+    pub(super) platform: Platform,
+    work_queue: usize,
+    pub(super) dedup_entries: usize,
+    pub(super) pending_initiations: usize,
+    pub(super) pending_packets_per_peer: usize,
+    pub(super) inbound_connection_slots: Option<usize>,
+    cookie_replies_per_class: usize,
+    stage_a_direct_rate: u32,
+    stage_a_subnet_rate: u32,
+    stage_a_forwarded_rate: u32,
+    stage_b_per_class_rate: u32,
+    stage_c_per_member_rate: u32,
+    stage_d_reserved_rate: u32,
+    stage_d_shared_rate: u32,
+    pub(super) replay_save_interval: Duration,
+}
+
+impl AdmissionConfig {
+    pub const DESKTOP: Self = Self::for_platform(Platform::Desktop);
+    pub const OPENWRT: Self = Self::for_platform(Platform::OpenWrt);
+    pub const ANDROID: Self = Self::for_platform(Platform::Android);
+    pub const IOS: Self = Self::for_platform(Platform::Ios);
+
+    pub const fn for_platform(platform: Platform) -> Self {
+        let i = match platform {
+            Platform::Desktop => 0,
+            Platform::OpenWrt => 1,
+            Platform::Android => 2,
+            Platform::Ios => 3,
+        };
+        Self {
+            platform,
+            work_queue: [16, 8, 8, 4][i],
+            dedup_entries: [4096, 1024, 1024, 512][i],
+            pending_initiations: [8, 8, 4, 4][i],
+            pending_packets_per_peer: [16, 16, 8, 4][i],
+            inbound_connection_slots: [Some(256), Some(64), None, None][i],
+            cookie_replies_per_class: [50, 25, 10, 10][i],
+            stage_a_direct_rate: [4, 4, 2, 2][i],
+            stage_a_subnet_rate: [16, 16, 8, 8][i],
+            stage_a_forwarded_rate: [40, 8, 8, 4][i],
+            stage_b_per_class_rate: [200, 100, 40, 20][i],
+            stage_c_per_member_rate: [2, 2, 1, 1][i],
+            stage_d_reserved_rate: [60, 24, 12, 12][i],
+            stage_d_shared_rate: [40, 16, 8, 8][i],
+            replay_save_interval: Duration::from_secs([60, 300, 60, 60][i]),
+        }
+    }
+
+    pub fn reassembly_slots(self) -> usize {
+        self.platform.reassembly_slots()
     }
 }
 
@@ -34,11 +86,13 @@ pub(super) fn prefixes(ip: IpAddr) -> (IpAddr, IpAddr) {
 }
 
 /// A direct prefix has a subnet cap. A forwarded node shares its link peer's cap.
-fn source_groups(source: Source) -> (Origin, Origin) {
+fn source_groups(source: Source, exact_ip: bool) -> (Origin, Origin) {
     match source {
         Source::Udp(addr) | Source::Tcp(addr) | Source::Quic(addr) => {
-            let (prefix, subnet) = prefixes(addr.ip());
-            (Origin::Address(prefix), Origin::Address(subnet))
+            let ip = addr.ip();
+            let (prefix, subnet) = prefixes(ip);
+            let origin = if exact_ip { ip } else { prefix };
+            (Origin::Address(origin), Origin::Address(subnet))
         }
         Source::Forwarded { peer, src_node, .. } => {
             (Origin::ForwardedNode(peer, src_node), Origin::Link(peer))
@@ -64,7 +118,8 @@ struct Meters {
 }
 
 impl Meters {
-    fn debit(&mut self, key: Origin, now: u64, rate: u32) -> Option<u128> {
+    /// Prepare a charge without consuming capacity until the caller commits it.
+    fn prepare(&mut self, key: Origin, now: u64, rate: u32) -> Option<impl FnOnce() + '_> {
         if now.saturating_sub(self.last_sweep) >= 1000 {
             self.entries
                 .retain(|_, (full, r)| *full > u128::from(now) * u128::from(*r));
@@ -75,12 +130,15 @@ impl Meters {
             None if self.entries.len() < 4096 => 0,
             None => return None,
         };
-        spend(full, now, rate)
+        let next = spend(full, now, rate)?;
+        Some(move || {
+            self.entries.insert(key, (next, rate));
+        })
     }
 }
 
 pub struct Resources {
-    platform: Platform,
+    config: AdmissionConfig,
     slots: Slots<(Source, bool)>,
     // Per-node stage C accounting is independent of unauthenticated source cardinality.
     primary: Meters,
@@ -91,15 +149,15 @@ pub struct Resources {
 }
 
 impl Resources {
-    pub fn new(platform: Platform) -> Self {
+    pub fn new(config: AdmissionConfig) -> Self {
         Self {
-            platform,
-            slots: Slots::new(platform.reassembly_slots()),
+            config,
+            slots: Slots::new(config.reassembly_slots()),
             primary: Meters::default(),
             aggregate: Meters::default(),
             members: Meters::default(),
             stages: [[0; 2]; 2],
-            replies: VecDeque::new(),
+            replies: VecDeque::with_capacity(config.cookie_replies_per_class * 2),
         }
     }
 
@@ -108,7 +166,7 @@ impl Resources {
     }
 
     pub fn queue_limit(&self) -> usize {
-        self.platform.value([16, 8, 8, 4]) as usize
+        self.config.work_queue
     }
 
     pub fn occupied(&self) -> usize {
@@ -123,13 +181,17 @@ impl Resources {
     }
 
     fn source_available(&self, source: Source) -> bool {
-        let (primary, aggregate) = source_groups(source);
+        let (primary, aggregate) = source_groups(source, false);
         let cap = if matches!(aggregate, Origin::Link(_)) {
             self.pool_limit() / 8
         } else {
             8
         };
-        let groups = || self.slots.active().map(|((s, _), _)| source_groups(*s));
+        let groups = || {
+            self.slots
+                .active()
+                .map(|((s, _), _)| source_groups(*s, false))
+        };
         groups().filter(|(p, _)| *p == primary).count() < 2
             && groups().filter(|(_, a)| *a == aggregate).count() < cap
     }
@@ -164,14 +226,13 @@ impl Resources {
         };
         self.replies
             .retain(|(at, _, _)| now.saturating_sub(*at) < 1000);
-        let half = self.platform.value([50, 25, 10, 10]) as usize;
         if self.replies.iter().any(|(_, k, _)| *k == key)
             || self
                 .replies
                 .iter()
                 .filter(|(_, _, k)| *k == candidate_known)
                 .count()
-                >= half
+                >= self.config.cookie_replies_per_class
         {
             return false;
         }
@@ -180,33 +241,25 @@ impl Resources {
     }
 
     pub fn stage_a(&mut self, now: u64, source: Source, known: Known) -> bool {
-        let is_known = known != Known::Unknown;
-        let (key, rate, aggregate) = match source {
-            Source::Forwarded { peer, .. } => {
-                (Origin::Link(peer), self.platform.value([40, 8, 8, 4]), None)
-            }
-            Source::Udp(addr) | Source::Tcp(addr) | Source::Quic(addr) => {
-                let (prefix, aggregate) = prefixes(addr.ip());
-                let key = if is_known { addr.ip() } else { prefix };
-                (
-                    Origin::Address(key),
-                    self.platform.value([4, 4, 2, 2]),
-                    Some(Origin::Address(aggregate)),
-                )
-            }
+        let (origin, group) = source_groups(source, known != Known::Unknown);
+        let (key, rate, subnet) = if matches!(group, Origin::Link(_)) {
+            (group, self.config.stage_a_forwarded_rate, None)
+        } else {
+            (origin, self.config.stage_a_direct_rate, Some(group))
         };
-        let meters = &mut self.primary;
-        let Some(next) = meters.debit(key, now, rate) else {
+        let Some(primary) = self.primary.prepare(key, now, rate) else {
             return false;
         };
-        if let Some(prefix) = aggregate {
-            let rate = self.platform.value([16, 16, 8, 8]);
-            let Some(total) = self.aggregate.debit(prefix, now, rate) else {
+        if let Some(subnet) = subnet {
+            let Some(aggregate) =
+                self.aggregate
+                    .prepare(subnet, now, self.config.stage_a_subnet_rate)
+            else {
                 return false;
             };
-            self.aggregate.entries.insert(prefix, (total, rate));
+            aggregate();
         }
-        meters.entries.insert(key, (next, rate));
+        primary();
         true
     }
 
@@ -224,22 +277,25 @@ impl Resources {
     }
 
     pub fn stage_b(&mut self, now: u64, known: Known) -> bool {
-        self.global(now, known, 0, [self.platform.value([200, 100, 40, 20]); 2])
+        self.global(now, known, 0, [self.config.stage_b_per_class_rate; 2])
     }
 
     pub fn stage_c(&mut self, now: u64, node: u32) -> bool {
-        let rate = self.platform.value([2, 2, 1, 1]);
-        let key = Origin::Link(node);
-        let Some(next) = self.members.debit(key, now, rate) else {
-            return false;
-        };
-        self.members.entries.insert(key, (next, rate));
-        true
+        self.members
+            .prepare(Origin::Link(node), now, self.config.stage_c_per_member_rate)
+            .map(|commit| commit())
+            .is_some()
     }
 
     pub fn stage_d(&mut self, now: u64, known: Known) -> bool {
-        let reserved = self.platform.value([60, 24, 12, 12]);
-        let shared = self.platform.value([40, 16, 8, 8]);
-        self.global(now, known, 1, [reserved, shared])
+        self.global(
+            now,
+            known,
+            1,
+            [
+                self.config.stage_d_reserved_rate,
+                self.config.stage_d_shared_rate,
+            ],
+        )
     }
 }

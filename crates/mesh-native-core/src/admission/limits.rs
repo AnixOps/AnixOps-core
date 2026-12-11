@@ -1,7 +1,7 @@
 //! Pending handshake and connection limits (§§3.7, 7.2, 7.3).
 
 use super::resources::prefixes;
-use super::{EndpointEvidence, Known, Platform, Source};
+use super::{AdmissionConfig, Known, Source, SourceClassifier};
 use core::num::NonZeroU32;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -96,8 +96,8 @@ pub enum InitiatorTransport {
 pub struct PendingInitiations(Slots<(NonZeroU32, InitiatorTransport)>);
 
 impl PendingInitiations {
-    pub fn new(platform: Platform) -> Self {
-        Self(Slots::new(platform.value([8, 8, 4, 4]) as usize))
+    pub fn new(config: AdmissionConfig) -> Self {
+        Self(Slots::new(config.pending_initiations))
     }
 
     /// Acquire before starting Noise and keep the permit until completion or cancellation.
@@ -125,8 +125,8 @@ pub struct PendingPackets<Packet> {
 }
 
 impl<Packet> PendingPackets<Packet> {
-    pub fn new(platform: Platform) -> Self {
-        let limit = platform.value([16, 16, 8, 4]) as usize;
+    pub fn new(config: AdmissionConfig) -> Self {
+        let limit = config.pending_packets_per_peer;
         Self {
             queue: VecDeque::with_capacity(limit),
             limit,
@@ -158,12 +158,8 @@ pub struct InboundConnections {
 
 impl InboundConnections {
     /// §7.2 defines inbound listener limits for full nodes and OpenWrt.
-    pub fn new(platform: Platform, transport: ConnectedTransport) -> Option<Self> {
-        let capacity = match platform {
-            Platform::Desktop => 256,
-            Platform::OpenWrt => 64,
-            Platform::Android | Platform::Ios => return None,
-        };
+    pub fn new(config: AdmissionConfig, transport: ConnectedTransport) -> Option<Self> {
+        let capacity = config.inbound_connection_slots?;
         Some(Self {
             slots: Slots::new(capacity),
             transport,
@@ -177,7 +173,7 @@ impl InboundConnections {
     pub fn try_acquire(
         &mut self,
         address: SocketAddr,
-        evidence: &EndpointEvidence<'_>,
+        classifier: &dyn SourceClassifier,
     ) -> Option<ConnectionPermit> {
         let origin = prefixes(address.ip()).0;
         let from_origin = self.slots.active().filter(|(ip, _)| *ip == origin);
@@ -188,7 +184,7 @@ impl InboundConnections {
             ConnectedTransport::Tcp => Source::Tcp(address),
             ConnectedTransport::Quic => Source::Quic(address),
         };
-        self.slots.reserve(origin, evidence.classify(source), 2)
+        self.slots.reserve(origin, classifier.classify(source), 2)
     }
 }
 

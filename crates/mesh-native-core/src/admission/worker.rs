@@ -1,11 +1,12 @@
 use super::limits::ConnectionPermit;
 use super::replay::{ReplayPeer, ResponderReplay};
-use super::{Admission, Known, Queued};
+use super::{Admission, Queued};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 const SESSION_LIFETIME_MS: u64 = 180_000;
+const REKEY_INTERVAL_MS: u128 = 10_000;
 
 /// Caller-supplied monotonic rate-limit time and effective §2.5 wall time.
 #[derive(Clone, Copy)]
@@ -50,8 +51,7 @@ pub struct ConnectionState {
     pending: [Option<PendingConfirmation>; 2],
     attempts: u8,
     mismatches: u8,
-    credit_ms: u64,
-    refill_ms: u64,
+    rekey_full_at: u128,
 }
 
 impl ConnectionState {
@@ -65,15 +65,13 @@ impl ConnectionState {
 
     /// Record a session established by an outbound handshake on this same connection.
     pub fn authenticated(peer: ReplayPeer, now_ms: u64) -> Self {
-        let mut state = Self::default();
-        state.bind(
-            Binding {
+        Self {
+            binding: Some(Binding {
                 node: peer.node_id.get(),
                 created_ms: now_ms,
-            },
-            now_ms,
-        );
-        state
+            }),
+            ..Self::default()
+        }
     }
 
     /// Reset on close or explicit teardown, invalidating all pending confirmations.
@@ -106,7 +104,8 @@ impl ConnectionState {
             return false;
         }
         self.pending = Default::default();
-        self.bind(*ticket.0, now_ms);
+        self.permit = None;
+        self.binding = Some(*ticket.0);
         true
     }
 
@@ -150,30 +149,28 @@ impl ConnectionState {
             self.attempts += 1;
             return ConnectionAction::Allow;
         }
-        let elapsed = now_ms.saturating_sub(self.refill_ms);
-        self.refill_ms = now_ms;
-        self.credit_ms = self.credit_ms.saturating_add(elapsed).min(30_000);
-        if self.credit_ms < 10_000 {
+        let now = u128::from(now_ms);
+        // Each accepted initiation advances the time when the bucket is full again.
+        let full_at = self.rekey_full_at.max(now) + REKEY_INTERVAL_MS;
+        if full_at > now + 3 * REKEY_INTERVAL_MS {
             return ConnectionAction::Drop;
         }
-        self.credit_ms -= 10_000;
+        self.rekey_full_at = full_at;
         ConnectionAction::Allow
     }
 
-    fn check_peer(&mut self, peer: Option<ReplayPeer>) -> ConnectionAction {
-        if self
-            .binding
-            .is_none_or(|bound| peer.is_some_and(|peer| peer.node_id.get() == bound.node))
-        {
+    fn check_peer(&mut self, peer: Option<ReplayPeer>) -> Result<(), ConnectionAction> {
+        let node = peer.map(|peer| peer.node_id.get());
+        if self.binding.is_none_or(|bound| node == Some(bound.node)) {
             self.mismatches = 0;
-            return ConnectionAction::Allow;
+            return Ok(());
         }
         self.mismatches = self.mismatches.saturating_add(1);
         if self.mismatches >= 3 {
             self.expire();
-            ConnectionAction::Close
+            Err(ConnectionAction::Close)
         } else {
-            ConnectionAction::Drop
+            Err(ConnectionAction::Drop)
         }
     }
 
@@ -184,15 +181,6 @@ impl ConnectionState {
         }));
         self.pending = [self.pending[1].take(), Some(ticket.clone())];
         ticket
-    }
-
-    fn bind(&mut self, binding: Binding, now_ms: u64) {
-        if self.binding.is_none() {
-            self.credit_ms = 30_000;
-            self.refill_ms = now_ms;
-        }
-        self.permit = None;
-        self.binding = Some(binding);
     }
 }
 
@@ -247,78 +235,68 @@ impl<Message> Admission<Message> {
         connection: Option<&mut ConnectionState>,
         handshake: &mut Handshake,
     ) -> Response<Handshake::Reply> {
+        let result = self.run_handshake(at, replay, queued, connection, handshake);
+        match result {
+            Ok(response) => response,
+            Err(ConnectionAction::Close) => Response::Close,
+            Err(_) => Response::Drop,
+        }
+    }
+
+    fn run_handshake<Handshake: ResponderHandshake<Message>>(
+        &mut self,
+        at: AdmissionTime,
+        replay: &mut ResponderReplay,
+        queued: Queued<Message>,
+        connection: Option<&mut ConnectionState>,
+        handshake: &mut Handshake,
+    ) -> Result<Response<Handshake::Reply>, ConnectionAction> {
+        let drop = ConnectionAction::Drop;
         let now = at.monotonic_ms;
         let first = queued.first;
         let mut connection = if let Some(epoch) = queued.connection_epoch {
-            let Some(state) = connection else {
-                return Response::Drop;
-            };
+            let state = connection.ok_or(drop)?;
             state.expire_if_due(now);
             if !Arc::ptr_eq(&state.epoch, &epoch) {
-                return Response::Drop;
+                return Err(drop);
             }
             Some(state)
         } else {
             None
         };
         if !self.resources.stage_b(now, first.known) {
-            return Response::Drop;
+            return Err(drop);
         }
-        let Some((static_public, partial)) =
-            handshake.open_static(first.local_key, first.sender_index, queued.message)
-        else {
-            return Response::Drop;
-        };
+        let (static_public, partial) = handshake
+            .open_static(first.local_key, first.sender_index, queued.message)
+            .ok_or(drop)?;
         let peer = handshake
             .identify(static_public)
             .filter(|peer| bool::from(peer.static_public.ct_eq(&static_public)));
         if let Some(state) = connection.as_deref_mut() {
-            match state.check_peer(peer) {
-                ConnectionAction::Allow => {}
-                ConnectionAction::Drop => return Response::Drop,
-                ConnectionAction::Close => return Response::Close,
-            }
+            state.check_peer(peer)?;
         }
-        let Some(peer) = peer else {
-            return Response::Drop;
-        };
-        let Some(reply) =
-            self.authorize_and_finish(at, replay, first.known, peer, partial, handshake)
-        else {
-            return Response::Drop;
-        };
-        match connection {
+        let peer = peer.ok_or(drop)?;
+        if !self.resources.stage_c(now, peer.node_id.get()) {
+            return Err(drop);
+        }
+        let (timestamp, payload) = handshake.open_payload(partial).ok_or(drop)?;
+        if !replay.precheck(&peer, timestamp, at.wall) {
+            return Err(drop);
+        }
+        let authorized = handshake.authorize(peer, payload).ok_or(drop)?;
+        let admitted = self.resources.stage_d(now, first.known);
+        if !replay.commit_after_admission(peer, timestamp, at.wall, admitted) {
+            return Err(drop);
+        }
+        let reply = handshake.finish(authorized).ok_or(drop)?;
+        Ok(match connection {
             Some(state) => Response::ConnectedReply {
                 reply,
                 confirmation: state.wait_for_confirmation(peer, now),
             },
             None => Response::Reply(reply),
-        }
-    }
-
-    fn authorize_and_finish<Handshake: ResponderHandshake<Message>>(
-        &mut self,
-        at: AdmissionTime,
-        replay: &mut ResponderReplay,
-        known: Known,
-        peer: ReplayPeer,
-        partial: Handshake::Partial,
-        handshake: &mut Handshake,
-    ) -> Option<Handshake::Reply> {
-        let now = at.monotonic_ms;
-        if !self.resources.stage_c(now, peer.node_id.get()) {
-            return None;
-        }
-        let (timestamp, payload) = handshake.open_payload(partial)?;
-        if !replay.precheck(&peer, timestamp, at.wall) {
-            return None;
-        }
-        let authorized = handshake.authorize(peer, payload)?;
-        let admitted = self.resources.stage_d(now, known);
-        if !replay.commit_after_admission(peer, timestamp, at.wall, admitted) {
-            return None;
-        }
-        handshake.finish(authorized)
+        })
     }
 }
 
@@ -326,7 +304,7 @@ impl<Message> Admission<Message> {
 mod tests {
     use super::*;
     use crate::admission::limits::{ConnectedTransport, InboundConnections};
-    use crate::admission::{EndpointEvidence, Platform};
+    use crate::admission::{AdmissionConfig, Known};
     use std::num::NonZeroU32;
 
     fn peer(id: u32, key: u8) -> ReplayPeer {
@@ -338,9 +316,10 @@ mod tests {
 
     #[test]
     fn unauthenticated_quota_is_restored_after_session_expiry() {
-        let mut pool = InboundConnections::new(Platform::Desktop, ConnectedTransport::Tcp).unwrap();
+        let mut pool =
+            InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
         let address = "192.0.2.9:443".parse().unwrap();
-        let mut acquire = || pool.try_acquire(address, &EndpointEvidence::default());
+        let mut acquire = || pool.try_acquire(address, &|_| Known::Unknown);
         let mut connection = ConnectionState::open(acquire().unwrap());
         for _ in 0..3 {
             assert_eq!(connection.admit(0), ConnectionAction::Allow);
@@ -381,10 +360,7 @@ mod tests {
         assert!(connection.is_authenticated());
         for now in [10_000, 20_000, 30_000, 40_000] {
             assert_eq!(connection.admit(now), ConnectionAction::Allow);
-            assert_eq!(
-                connection.check_peer(Some(previous)),
-                ConnectionAction::Allow
-            );
+            assert_eq!(connection.check_peer(Some(previous)), Ok(()));
             let ticket = connection.wait_for_confirmation(previous, now);
             assert!(connection.confirm(&ticket, now));
         }
@@ -398,26 +374,27 @@ mod tests {
         let mut connection = ConnectionState::authenticated(bound, 0);
         assert_eq!(
             connection.check_peer(Some(unrelated)),
-            ConnectionAction::Drop
+            Err(ConnectionAction::Drop)
         );
-        assert_eq!(connection.check_peer(None), ConnectionAction::Drop);
-        assert_eq!(connection.check_peer(Some(bound)), ConnectionAction::Allow);
-        assert_eq!(connection.check_peer(None), ConnectionAction::Drop);
+        assert_eq!(connection.check_peer(None), Err(ConnectionAction::Drop));
+        assert_eq!(connection.check_peer(Some(bound)), Ok(()));
+        assert_eq!(connection.check_peer(None), Err(ConnectionAction::Drop));
         assert_eq!(
             connection.check_peer(Some(unrelated)),
-            ConnectionAction::Drop
+            Err(ConnectionAction::Drop)
         );
         assert_eq!(
             connection.check_peer(Some(unrelated)),
-            ConnectionAction::Close
+            Err(ConnectionAction::Close)
         );
     }
 
     #[test]
     fn pending_replies_hold_the_permit_and_only_matching_live_sessions_can_release_it() {
-        let mut pool = InboundConnections::new(Platform::Desktop, ConnectedTransport::Tcp).unwrap();
+        let mut pool =
+            InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
         let address = "192.0.2.9:443".parse().unwrap();
-        let mut acquire = || pool.try_acquire(address, &EndpointEvidence::default());
+        let mut acquire = || pool.try_acquire(address, &|_| Known::Unknown);
         let mut connection = ConnectionState::open(acquire().unwrap());
         let _other_permits = [acquire().unwrap(), acquire().unwrap(), acquire().unwrap()];
         let expired = connection.wait_for_confirmation(peer(1, 5), 0);
@@ -469,12 +446,13 @@ mod tests {
 
     #[test]
     fn active_expiry_preserves_a_live_rekey_only_through_quota_reacquisition() {
-        let mut pool = InboundConnections::new(Platform::Desktop, ConnectedTransport::Tcp).unwrap();
+        let mut pool =
+            InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
         let address = "192.0.2.9:443".parse().unwrap();
-        let mut acquire = || pool.try_acquire(address, &EndpointEvidence::default());
+        let mut acquire = || pool.try_acquire(address, &|_| Known::Unknown);
         let current = peer(1, 5);
         let mut connection = ConnectionState::authenticated(current, 0);
-        let old_epoch = Arc::clone(&connection.epoch);
+        let old_epoch = connection.epoch.clone();
         let expired = connection.wait_for_confirmation(current, 0);
         let live = connection.wait_for_confirmation(current, 170_000);
 
@@ -500,9 +478,10 @@ mod tests {
 
     #[test]
     fn close_and_explicit_reset_invalidate_pending_tickets_even_after_a_new_permit() {
-        let mut pool = InboundConnections::new(Platform::Desktop, ConnectedTransport::Tcp).unwrap();
+        let mut pool =
+            InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
         let address = "192.0.2.9:443".parse().unwrap();
-        let mut acquire = || pool.try_acquire(address, &EndpointEvidence::default());
+        let mut acquire = || pool.try_acquire(address, &|_| Known::Unknown);
         let current = peer(1, 5);
         let mut connection = ConnectionState::authenticated(current, 0);
         let denied = connection.wait_for_confirmation(current, 170_000);

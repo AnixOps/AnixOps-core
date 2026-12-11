@@ -1,6 +1,7 @@
 //! Handshake MACs, cookies, and responder admission (§§3.5–3.7).
 //!
-//! Expire reassembly slots before inspecting an incoming packet. For a first
+//! Pair each admission instance with one reassembly pool using the same platform.
+//! Expire that pool before inspecting an incoming packet. For a first
 //! fragment, call [`Admission::inspect_first`]. Only [`Disposition::Cookie`]
 //! produces a reply, sent on the triggering path. On admission, give the
 //! reassembler the [`AdmittedSlot`] from [`Disposition::Proceed`] as its slot context.
@@ -9,6 +10,7 @@
 //! Transfer the completed message and its original [`AdmittedSlot`] to
 //! [`Admission::try_enqueue`]. Dropping the context on expiry or conflict
 //! releases its quota. Report occupancy changes with [`Admission::refresh_load`].
+//! The carrier keeps TCP and QUIC fragments and completed work on the originating connection.
 
 mod cookie;
 pub mod limits;
@@ -17,7 +19,7 @@ pub mod resources;
 mod worker;
 
 pub use cookie::{CookieSecrets, HandshakeMac, InitiatorCookie, COOKIE_REPLY_LEN};
-pub use resources::{Platform, Resources, SlotPermit};
+pub use resources::{AdmissionConfig, Platform, Resources, SlotPermit};
 pub use worker::{
     AdmissionTime, ConnectionAction, ConnectionState, PendingConfirmation, ResponderHandshake,
     Response,
@@ -40,7 +42,6 @@ pub enum Source {
         peer: u32,
         session: u32,
         src_node: u32,
-        enabled: bool,
     },
 }
 
@@ -67,56 +68,23 @@ pub enum Known {
     Shared(IpAddr),
 }
 
-/// Endpoint-index results for this source IP and enabled members only. Supply all
-/// matching sessions and registrations, including ties, from locally loaded data.
-#[derive(Default)]
-pub struct EndpointEvidence<'a> {
-    pub sessions: &'a [(SocketAddr, u32)],
-    pub registered: &'a [(IpAddr, u32, bool)],
+/// Phase 2 networking supplies address-based attribution for §§3.5.2 and 3.7.
+/// Consult locally loaded endpoints, AddrPing verification, session endpoints and
+/// relay membership. Return `Member(id)` for a unique owner, `Shared(ip)` for
+/// an ambiguous known IP, or `Unknown` when there is no usable evidence.
+/// For forwarded traffic, attribute the authenticated link peer.
+///
+/// The core uses this answer to select a cookie-reply budget. For direct UDP it
+/// independently verifies MAC2 before spending reserved slots or work tokens.
+/// Peer authorization later verifies the identity presented by the handshake.
+pub trait SourceClassifier {
+    fn classify(&self, source: Source) -> Known;
 }
 
-impl EndpointEvidence<'_> {
+impl<F: Fn(Source) -> Known> SourceClassifier for F {
     fn classify(&self, source: Source) -> Known {
-        let address = match source {
-            Source::Forwarded {
-                peer,
-                enabled: true,
-                ..
-            } => return Known::Member(peer),
-            Source::Forwarded { .. } => return Known::Unknown,
-            Source::Udp(address) | Source::Tcp(address) | Source::Quic(address) => address,
-        };
-        let ip = address.ip();
-        let sessions = |exact: bool| {
-            self.sessions.iter().filter_map(move |&(endpoint, peer)| {
-                (endpoint.ip() == ip && (!exact || endpoint == address)).then_some(peer)
-            })
-        };
-        let registrations = |verified_only: bool| {
-            self.registered
-                .iter()
-                .filter_map(move |&(endpoint, peer, verified)| {
-                    (endpoint == ip && (!verified_only || verified)).then_some(peer)
-                })
-        };
-        if let Some(owner @ Known::Member(_)) = owner(ip, sessions(true)) {
-            return owner;
-        }
-        owner(ip, registrations(true))
-            .or_else(|| owner(ip, sessions(false)))
-            .or_else(|| owner(ip, registrations(false)))
-            .unwrap_or(Known::Unknown)
+        self(source)
     }
-}
-
-/// Empty evidence falls through. Conflicting owners at a given precedence share the address.
-fn owner(ip: IpAddr, mut peers: impl Iterator<Item = u32>) -> Option<Known> {
-    let first = peers.next()?;
-    Some(if peers.all(|peer| peer == first) {
-        Known::Member(first)
-    } else {
-        Known::Shared(ip)
-    })
 }
 
 /// The only packet emitted by front-door admission is a rate-limited cookie reply on `Source`.
@@ -166,8 +134,8 @@ impl Hash for DedupKey {
 
 struct Recent {
     keys: HashSet<DedupKey, BuildHasherDefault<DefaultHasher>>,
-    entries: [VecDeque<(u64, DedupKey)>; 3],
-    limits: [usize; 3],
+    arrivals: VecDeque<(u64, DedupKey, usize)>,
+    available: [usize; 3],
 }
 
 enum DedupLane {
@@ -179,40 +147,35 @@ enum DedupLane {
 impl Recent {
     fn new(limit: usize) -> Self {
         let reserve = limit / 8;
-        let limits = [limit - 2 * reserve, reserve, reserve];
         Self {
-            keys: HashSet::default(),
-            entries: limits.map(VecDeque::with_capacity),
-            limits,
+            keys: HashSet::with_capacity_and_hasher(limit, Default::default()),
+            arrivals: VecDeque::with_capacity(limit),
+            available: [limit - 2 * reserve, reserve, reserve],
         }
     }
 
     fn fresh(&mut self, now_ms: u64, key: DedupKey) -> bool {
-        for bucket in &mut self.entries {
-            while bucket
-                .front()
-                .is_some_and(|(time, _)| now_ms.saturating_sub(*time) >= 10_000)
-            {
-                if let Some((_, expired)) = bucket.pop_front() {
-                    self.keys.remove(&expired);
-                }
+        while let Some(&(at, expired, charge)) = self.arrivals.front() {
+            if now_ms.saturating_sub(at) < 10_000 {
+                break;
             }
+            self.arrivals.pop_front();
+            self.keys.remove(&expired);
+            self.available[charge] += 1;
         }
         !self.keys.contains(&key)
     }
 
     fn available(&self, lane: DedupLane) -> Option<usize> {
-        let lane = lane as usize;
-        if self.entries[0].len() < self.limits[0] {
-            Some(0)
-        } else {
-            (lane != 0 && self.entries[lane].len() < self.limits[lane]).then_some(lane)
-        }
+        [DedupLane::Shared as usize, lane as usize]
+            .into_iter()
+            .find(|&i| self.available[i] > 0)
     }
 
     fn record(&mut self, now_ms: u64, key: DedupKey, charge: usize) {
         self.keys.insert(key);
-        self.entries[charge].push_back((now_ms, key));
+        self.available[charge] -= 1;
+        self.arrivals.push_back((now_ms, key, charge));
     }
 }
 
@@ -225,21 +188,17 @@ struct Load {
 
 impl Load {
     fn requires_cookie(&mut self, now_ms: u64, first: bool, hard: bool) -> bool {
+        // Only an arrival can create a new 51-packet window. Keep its 51 most
+        // recent timestamps and carry the resulting deadline across timer ticks.
         if first {
             if self.first.len() == 51 {
                 self.first.pop_front();
             }
             self.first.push_back(now_ms);
-        }
-        while self
-            .first
-            .front()
-            .is_some_and(|time| now_ms.saturating_sub(*time) >= 1_000)
-        {
-            self.first.pop_front();
-        }
-        if self.first.len() == 51 {
-            self.until_ms = self.until_ms.max(self.first[0].saturating_add(11_000));
+            let oldest = self.first[0];
+            if self.first.len() == 51 && now_ms.saturating_sub(oldest) < 1_000 {
+                self.until_ms = self.until_ms.max(oldest.saturating_add(11_000));
+            }
         }
         if self.hard && !hard {
             self.until_ms = self.until_ms.max(now_ms.saturating_add(10_000));
@@ -261,16 +220,18 @@ pub struct Admission<Message> {
 
 impl<Message> Admission<Message> {
     /// The caller supplies all still-accepted local keys, including any rotation predecessor.
-    pub fn new(platform: Platform, keys: Vec<HandshakeMac>, cookies: CookieSecrets) -> Self {
-        let resources = Resources::new(platform);
+    pub fn new(config: AdmissionConfig, keys: Vec<HandshakeMac>, cookies: CookieSecrets) -> Self {
+        let resources = Resources::new(config);
         let ready = VecDeque::with_capacity(resources.queue_limit());
-        let dedup_limit = platform.value([4096, 1024, 1024, 512]) as usize;
         Self {
             keys,
             cookies,
             resources,
-            recent: Recent::new(dedup_limit),
-            load: Load::default(),
+            recent: Recent::new(config.dedup_entries),
+            load: Load {
+                first: VecDeque::with_capacity(51),
+                ..Load::default()
+            },
             ready,
         }
     }
@@ -333,9 +294,7 @@ impl<Message> Admission<Message> {
         let source = slot.first.source;
         source.connected()
             || (!slot.mac2_verified && !self.requires_cookie(now_ms, false))
-            || self
-                .cookies
-                .verifies(now_ms, source, fragment.mac2_input(), fragment.mac2())
+            || self.cookies.verifies(now_ms, source, fragment)
     }
 
     /// Supply a T3 fragment parsed with the source's carrier and fresh random reply salt.
@@ -343,7 +302,7 @@ impl<Message> Admission<Message> {
         &mut self,
         now_ms: u64,
         source: Source,
-        evidence: &EndpointEvidence<'_>,
+        classifier: &dyn SourceClassifier,
         fragment: &Fragment<'_>,
         salt: impl FnOnce() -> [u8; 16],
     ) -> Disposition {
@@ -360,12 +319,9 @@ impl<Message> Admission<Message> {
             return Disposition::Drop;
         }
 
-        let known = evidence.classify(source);
+        let known = classifier.classify(source);
         let known_udp = matches!(source, Source::Udp(_)) && known != Known::Unknown;
-        let mac2_verified = !source.connected()
-            && self
-                .cookies
-                .verifies(now_ms, source, fragment.mac2_input(), fragment.mac2());
+        let mac2_verified = !source.connected() && self.cookies.verifies(now_ms, source, fragment);
         let challenge = !source.connected() && !mac2_verified && (required || known_udp);
         let lane = match (known, challenge) {
             (Known::Unknown, _) => DedupLane::Shared,
@@ -392,7 +348,7 @@ impl<Message> Admission<Message> {
                 self.recent.record(now_ms, key, charge);
             }
             return self.keys[local_key]
-                .reply(sender_index, fragment.mac1(), salt(), cookie)
+                .reply(fragment, salt(), cookie)
                 .map_or(Disposition::Drop, Disposition::Cookie);
         }
 
@@ -412,7 +368,7 @@ impl<Message> Admission<Message> {
         let source = first.source;
         let verified_address = source.connected()
             || mac2_verified
-            || matches!(source, Source::Forwarded { enabled: true, .. });
+            || matches!(source, Source::Forwarded { peer, .. } if first.known == Known::Member(peer));
         let Some(permit) = self
             .resources
             .admit_slot(now_ms, source, first.known, verified_address)
@@ -480,70 +436,5 @@ pub struct Queued<Message> {
 impl<Message> Queued<Message> {
     pub fn source(&self) -> Source {
         self.first.source
-    }
-}
-
-#[cfg(test)]
-mod endpoint_tests {
-    use super::*;
-
-    #[test]
-    fn rebinding_prefers_existing_session_then_unique_verified_registration() {
-        let prior: SocketAddr = "192.0.2.15:5353".parse().unwrap();
-        let other: SocketAddr = "192.0.2.15:5354".parse().unwrap();
-        let rebound: SocketAddr = "192.0.2.15:5355".parse().unwrap();
-        let ip = prior.ip();
-        let udp = Source::Udp(rebound);
-        let mut evidence = EndpointEvidence {
-            sessions: &[(prior, 7), (other, 7)],
-            registered: &[(ip, 9, false)],
-        };
-        assert_eq!(evidence.classify(udp), Known::Member(7));
-
-        let verified = [(ip, 8, true)];
-        evidence.registered = &verified;
-        assert_eq!(evidence.classify(udp), Known::Member(8));
-        assert_eq!(evidence.classify(Source::Udp(prior)), Known::Member(7));
-
-        let both_verified = [(ip, 7, true), (ip, 8, true)];
-        evidence.registered = &both_verified;
-        assert_eq!(evidence.classify(udp), Known::Shared(ip));
-        assert_eq!(evidence.classify(Source::Udp(prior)), Known::Member(7));
-
-        let sessions = [(prior, 7), (other, 8)];
-        let registrations = [(ip, 7, false), (ip, 8, true)];
-        evidence.sessions = &sessions;
-        evidence.registered = &registrations;
-        assert_eq!(evidence.classify(udp), Known::Member(8));
-        assert_eq!(evidence.classify(Source::Udp(prior)), Known::Member(7));
-        assert_eq!(evidence.classify(Source::Tcp(rebound)), Known::Member(8));
-        assert_eq!(evidence.classify(Source::Quic(rebound)), Known::Member(8));
-
-        let unverified = [(ip, 7, false), (ip, 8, false)];
-        evidence.registered = &unverified;
-        assert_eq!(evidence.classify(udp), Known::Shared(ip));
-        evidence.registered = &both_verified;
-        assert_eq!(evidence.classify(udp), Known::Shared(ip));
-    }
-
-    #[test]
-    fn forwarded_classification_uses_authenticated_link_peer() {
-        let evidence = EndpointEvidence::default();
-        for claimed in [4, 9, 12] {
-            let enabled = Source::Forwarded {
-                peer: 7,
-                session: 3,
-                src_node: claimed,
-                enabled: true,
-            };
-            let disabled = Source::Forwarded {
-                peer: 7,
-                session: 3,
-                src_node: claimed,
-                enabled: false,
-            };
-            assert_eq!(evidence.classify(enabled), Known::Member(7));
-            assert_eq!(evidence.classify(disabled), Known::Unknown);
-        }
     }
 }

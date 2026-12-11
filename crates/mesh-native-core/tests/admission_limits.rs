@@ -4,7 +4,12 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use mesh_native_core::admission::limits::{
     ConnectedTransport, InboundConnections, InitiatorTransport, PendingInitiations, PendingPackets,
 };
-use mesh_native_core::admission::{EndpointEvidence, Platform};
+use mesh_native_core::admission::AdmissionConfig;
+
+#[path = "support/source_classification.rs"]
+mod source_classification;
+
+use source_classification::EndpointEvidence;
 
 fn peer(value: u32) -> NonZeroU32 {
     NonZeroU32::new(value).unwrap()
@@ -21,13 +26,13 @@ fn initiator_quotas_cover_carrier_peer_and_platform_with_raii_release() {
     let quic = InitiatorTransport::Connected(ConnectedTransport::Quic);
     let tcp = InitiatorTransport::Connected(ConnectedTransport::Tcp);
     let relay = InitiatorTransport::Relay;
-    for (platform, capacity) in [
-        (Platform::Desktop, 8),
-        (Platform::OpenWrt, 8),
-        (Platform::Android, 4),
-        (Platform::Ios, 4),
+    for (config, capacity) in [
+        (AdmissionConfig::DESKTOP, 8),
+        (AdmissionConfig::OPENWRT, 8),
+        (AdmissionConfig::ANDROID, 4),
+        (AdmissionConfig::IOS, 4),
     ] {
-        let mut pending = PendingInitiations::new(platform);
+        let mut pending = PendingInitiations::new(config);
         let mut permits = vec![pending.try_start(peer(1), udp).unwrap()];
         assert!(pending.try_start(peer(1), udp).is_none());
         permits.push(pending.try_start(peer(1), quic).unwrap());
@@ -47,13 +52,13 @@ fn initiator_quotas_cover_carrier_peer_and_platform_with_raii_release() {
 
 #[test]
 fn per_peer_packet_queue_evicts_only_the_oldest_at_each_platform_limit() {
-    for (platform, capacity) in [
-        (Platform::Desktop, 16),
-        (Platform::OpenWrt, 16),
-        (Platform::Android, 8),
-        (Platform::Ios, 4),
+    for (config, capacity) in [
+        (AdmissionConfig::DESKTOP, 16),
+        (AdmissionConfig::OPENWRT, 16),
+        (AdmissionConfig::ANDROID, 8),
+        (AdmissionConfig::IOS, 4),
     ] {
-        let mut pending = PendingPackets::new(platform);
+        let mut pending = PendingPackets::new(config);
         for packet in 0..capacity {
             assert_eq!(pending.push(packet), None);
         }
@@ -67,9 +72,12 @@ fn per_peer_packet_queue_evicts_only_the_oldest_at_each_platform_limit() {
 
 #[test]
 fn tcp_and_quic_reserve_a_quarter_of_the_openwrt_and_desktop_connection_pools() {
-    for (platform, capacity) in [(Platform::Desktop, 256), (Platform::OpenWrt, 64)] {
+    for (config, capacity) in [
+        (AdmissionConfig::DESKTOP, 256),
+        (AdmissionConfig::OPENWRT, 64),
+    ] {
         for transport in [ConnectedTransport::Tcp, ConnectedTransport::Quic] {
-            let mut pool = InboundConnections::new(platform, transport).unwrap();
+            let mut pool = InboundConnections::new(config, transport).unwrap();
             let reserve = capacity / 4;
             let registrations: Vec<_> = (1..=reserve + 1)
                 .map(|n| (address(300 + n).ip(), u32::from(n), true))
@@ -99,13 +107,14 @@ fn tcp_and_quic_reserve_a_quarter_of_the_openwrt_and_desktop_connection_pools() 
                 .is_reserved());
         }
     }
-    assert!(InboundConnections::new(Platform::Android, ConnectedTransport::Tcp).is_none());
-    assert!(InboundConnections::new(Platform::Ios, ConnectedTransport::Quic).is_none());
+    assert!(InboundConnections::new(AdmissionConfig::ANDROID, ConnectedTransport::Tcp).is_none());
+    assert!(InboundConnections::new(AdmissionConfig::IOS, ConnectedTransport::Quic).is_none());
 }
 
 #[test]
 fn connection_quota_groups_ipv4_ports_and_ipv6_prefixes() {
-    let mut pool = InboundConnections::new(Platform::OpenWrt, ConnectedTransport::Tcp).unwrap();
+    let mut pool =
+        InboundConnections::new(AdmissionConfig::OPENWRT, ConnectedTransport::Tcp).unwrap();
     let evidence = EndpointEvidence::default();
     let v4 = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let v6 = |host| SocketAddr::from((Ipv6Addr::new(0xfd00, 0, 0, 1, 0, 0, 0, host), 44));
@@ -124,7 +133,8 @@ fn connection_quota_groups_ipv4_ports_and_ipv6_prefixes() {
 
 #[test]
 fn known_members_and_shared_origins_use_only_their_reserved_shares() {
-    let mut pool = InboundConnections::new(Platform::OpenWrt, ConnectedTransport::Quic).unwrap();
+    let mut pool =
+        InboundConnections::new(AdmissionConfig::OPENWRT, ConnectedTransport::Quic).unwrap();
     let mut registrations: Vec<_> = (1..=3).map(|n| (address(n).ip(), 5, true)).collect();
     for number in 10..=14 {
         registrations.push((address(number).ip(), 10, false));

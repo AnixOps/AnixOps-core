@@ -1,5 +1,5 @@
 //! §17 V25 platform limits, quota attribution and token borrowing.
-use mesh_native_core::admission::resources::{Platform, Resources};
+use mesh_native_core::admission::resources::{AdmissionConfig, Resources};
 use mesh_native_core::admission::{Known, Source};
 use std::net::{Ipv4Addr, SocketAddr};
 
@@ -16,17 +16,16 @@ fn relay(peer: u32, session: u32, src_node: u32) -> Source {
         peer,
         session,
         src_node,
-        enabled: true,
     }
 }
 
 #[test]
 fn reservations_follow_member_across_addresses_and_transports() {
     for (platform, pool, per_peer) in [
-        (Platform::Desktop, 64, 2),
-        (Platform::OpenWrt, 32, 2),
-        (Platform::Android, 16, 1),
-        (Platform::Ios, 8, 1),
+        (AdmissionConfig::DESKTOP, 64, 2),
+        (AdmissionConfig::OPENWRT, 32, 2),
+        (AdmissionConfig::ANDROID, 16, 1),
+        (AdmissionConfig::IOS, 8, 1),
     ] {
         let mut r = Resources::new(platform);
         assert_eq!(r.pool_limit(), pool);
@@ -58,7 +57,7 @@ fn reservations_follow_member_across_addresses_and_transports() {
 
 #[test]
 fn unverified_sources_and_ambiguous_nat_have_separate_caps() {
-    let mut r = Resources::new(Platform::Ios);
+    let mut r = Resources::new(AdmissionConfig::IOS);
     let mut slots = Vec::new();
     for i in 0..2 {
         let slot = r
@@ -85,7 +84,7 @@ fn unverified_sources_and_ambiguous_nat_have_separate_caps() {
 
 #[test]
 fn source_and_secondary_limits_aggregate_across_ports_and_link_sessions() {
-    let mut r = Resources::new(Platform::Desktop);
+    let mut r = Resources::new(AdmissionConfig::DESKTOP);
     let mut slots = Vec::new();
     for host in 1..=4 {
         for _ in 0..2 {
@@ -117,7 +116,7 @@ fn source_and_secondary_limits_aggregate_across_ports_and_link_sessions() {
 
 #[test]
 fn stage_a_limits_ipv6_prefixes_and_scales_with_relay_profile() {
-    let mut r = Resources::new(Platform::Ios);
+    let mut r = Resources::new(AdmissionConfig::IOS);
     for subnet in 0..4 {
         for host in 0..4 {
             let addr = format!("[2001:db8:1:{subnet}::{host}]:9").parse().unwrap();
@@ -130,10 +129,10 @@ fn stage_a_limits_ipv6_prefixes_and_scales_with_relay_profile() {
     assert!(!r.stage_a(0, Source::Udp(addr), Known::Unknown));
     assert!(r.stage_a(125, Source::Udp(addr), Known::Unknown));
     for (platform, burst) in [
-        (Platform::Desktop, 80),
-        (Platform::OpenWrt, 16),
-        (Platform::Android, 16),
-        (Platform::Ios, 8),
+        (AdmissionConfig::DESKTOP, 80),
+        (AdmissionConfig::OPENWRT, 16),
+        (AdmissionConfig::ANDROID, 16),
+        (AdmissionConfig::IOS, 8),
     ] {
         let mut r = Resources::new(platform);
         for i in 0..burst {
@@ -145,7 +144,7 @@ fn stage_a_limits_ipv6_prefixes_and_scales_with_relay_profile() {
 
 #[test]
 fn only_known_peers_borrow_and_stage_c_is_per_node() {
-    let mut r = Resources::new(Platform::Ios);
+    let mut r = Resources::new(AdmissionConfig::IOS);
     for _ in 0..40 {
         assert!(r.stage_b(0, Known::Unknown));
     }
@@ -169,7 +168,7 @@ fn only_known_peers_borrow_and_stage_c_is_per_node() {
 
 #[test]
 fn cookie_uses_independent_halves_and_one_reply_per_prefix_or_link_session() {
-    let mut r = Resources::new(Platform::Ios);
+    let mut r = Resources::new(AdmissionConfig::IOS);
     for i in 0..10 {
         assert!(r.cookie(0, udp(i, 1), false));
     }

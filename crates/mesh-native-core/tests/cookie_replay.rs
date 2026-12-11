@@ -1,9 +1,11 @@
 use core::{num::NonZeroU32, time::Duration};
 
 use mesh_native_core::admission::replay::{
-    decode_timestamp, timestamp_from_parts, InitiatorTimestamps, ReplayPeer, ResponderPersistence,
-    ResponderReplay, ResponderSnapshot,
+    decode_timestamp, timestamp_from_parts, InitiatorTimestamps, ReplayPeer, ResponderReplay,
+    ResponderSnapshot,
 };
+
+use mesh_native_core::admission::AdmissionConfig;
 
 const NANOSECOND: Duration = Duration::from_nanos(1);
 
@@ -81,7 +83,7 @@ fn the_five_second_boundary_is_exclusive_and_can_precede_the_epoch() {
 #[test]
 fn stage_d_rejection_does_not_commit_and_competing_prechecks_recheck() {
     let now = seconds(100);
-    let mut replay = ResponderReplay::persistent(now, ResponderPersistence::Standard, None);
+    let mut replay = ResponderReplay::persistent(now, AdmissionConfig::DESKTOP, None);
     let peer = peer(1, 11);
     assert!(replay.precheck(&peer, now, now));
     assert!(!replay.commit_after_admission(peer, now, now, false));
@@ -125,8 +127,8 @@ fn persisted_reboot_floor_is_inclusive_and_snapshots_keep_the_global_high_water(
     };
     let boot = seconds(10_001);
     for (persistence, interval) in [
-        (ResponderPersistence::Standard, seconds(60)),
-        (ResponderPersistence::OpenWrt, seconds(300)),
+        (AdmissionConfig::DESKTOP, seconds(60)),
+        (AdmissionConfig::OPENWRT, seconds(300)),
     ] {
         let mut replay = ResponderReplay::persistent(boot, persistence, Some(persisted));
         let peer = peer(1, 11);
@@ -198,8 +200,8 @@ fn v22_fast_initiator_at_the_reboot_cutoff_can_be_accepted_once_in_each_epoch() 
     let saved_at = seconds(10_000);
     let member = peer(1, 11);
     for (mode, interval) in [
-        (ResponderPersistence::Standard, seconds(60)),
-        (ResponderPersistence::OpenWrt, seconds(300)),
+        (AdmissionConfig::DESKTOP, seconds(60)),
+        (AdmissionConfig::OPENWRT, seconds(300)),
     ] {
         let timestamp = saved_at - interval;
         let received_at = timestamp - seconds(3600);

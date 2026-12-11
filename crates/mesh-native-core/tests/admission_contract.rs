@@ -1,14 +1,19 @@
 use mesh_native_core::admission::replay::{ReplayPeer, ResponderReplay};
+use mesh_native_core::admission::Known;
 use mesh_native_core::admission::{
-    Admission, AdmissionTime, AdmittedSlot, ConnectionAction, ConnectionState, CookieSecrets,
-    Disposition, EndpointEvidence, HandshakeMac, InitiatorCookie, Platform, ResponderHandshake,
-    Response, Source,
+    Admission, AdmissionConfig, AdmissionTime, AdmittedSlot, ConnectionAction, ConnectionState,
+    CookieSecrets, Disposition, HandshakeMac, InitiatorCookie, ResponderHandshake, Response,
+    Source, SourceClassifier,
 };
 use mesh_native_core::fragment::{Fragment, Platform as FragmentPlatform, ReassemblyPool, Receive};
 use mesh_native_core::SecretBytes;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::time::Duration;
+
+#[path = "support/source_classification.rs"]
+mod source_classification;
+use source_classification::EndpointEvidence;
 
 const INDEX: u32 = 0x1234_5678;
 const V7: &str = include_str!("vectors/v7_admission.hex");
@@ -26,7 +31,11 @@ fn salt() -> [u8; 16] {
 
 fn gate<Message>() -> Admission<Message> {
     let secret = SecretBytes::new(std::array::from_fn(|i| 64 + i as u8));
-    Admission::new(Platform::Ios, vec![key()], CookieSecrets::new(0, secret))
+    Admission::new(
+        AdmissionConfig::IOS,
+        vec![key()],
+        CookieSecrets::new(0, secret),
+    )
 }
 
 fn vector<const N: usize>(name: &str) -> [u8; N] {
@@ -60,7 +69,7 @@ fn inspect<Message>(
     gate: &mut Admission<Message>,
     now_ms: u64,
     source: Source,
-    evidence: &EndpointEvidence<'_>,
+    evidence: &dyn SourceClassifier,
     wire: &[u8],
 ) -> Disposition {
     let parsed = Fragment::parse(wire, source.carrier(1200)).expect("valid test fragment");
@@ -107,13 +116,15 @@ fn v7_cookie_round_trip_vectors_and_first_fragment_dedup() {
                 peer: 7,
                 session: 0x1122_3344,
                 src_node: 0x5566_7788,
-                enabled: true,
             },
         ),
     ] {
         let mut gate = gate();
         let _busy = load(&mut gate);
-        let evidence = EndpointEvidence::default();
+        let evidence = EndpointEvidence {
+            enabled_relay_peers: &[7],
+            ..EndpointEvidence::default()
+        };
         let first_wire = packet(INDEX, 0);
         let tail_wire = packet(INDEX, 1);
         let mac1 = vector::<16>("first_mac1");
@@ -285,6 +296,7 @@ fn v25_known_udp_gets_a_cookie_after_shared_budget_is_empty() {
     let evidence = EndpointEvidence {
         sessions: &[(known, 7)],
         registered: &[],
+        ..EndpointEvidence::default()
     };
     let wire = packet(INDEX, 0);
     let Disposition::Cookie(reply) = inspect(&mut gate, 0, Source::Udp(known), &evidence, &wire)
@@ -500,6 +512,7 @@ fn cookie_rotation_accepts_only_the_current_and_previous_epochs() {
     let evidence = EndpointEvidence {
         sessions: &[(addr, 7)],
         registered: &[],
+        ..EndpointEvidence::default()
     };
     let get_cookie = |gate: &mut Admission<()>, now, index| {
         let first = packet(index, 0);
@@ -567,7 +580,7 @@ fn v25_bound_connection_requires_the_identified_static_key() {
     let mut trace = HandshakeTrace::default();
     use mesh_native_core::admission::limits::{ConnectedTransport, InboundConnections};
     let mut connections =
-        InboundConnections::new(Platform::Desktop, ConnectedTransport::Tcp).unwrap();
+        InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
     let address = "192.0.2.15:5353".parse().unwrap();
     let mut connection = ConnectionState::open(
         connections
@@ -615,7 +628,7 @@ fn v25_bound_connection_requires_the_identified_static_key() {
 fn queued_message_cannot_bind_a_replacement_connection_at_the_same_address() {
     use mesh_native_core::admission::limits::{ConnectedTransport, InboundConnections};
     let mut connections =
-        InboundConnections::new(Platform::Desktop, ConnectedTransport::Tcp).unwrap();
+        InboundConnections::new(AdmissionConfig::DESKTOP, ConnectedTransport::Tcp).unwrap();
     let evidence = EndpointEvidence::default();
     let addr = "192.0.2.15:5353".parse().unwrap();
     let mut original = ConnectionState::open(connections.try_acquire(addr, &evidence).unwrap());
@@ -670,6 +683,7 @@ fn known_cookie_and_verified_peer_have_separate_dedup_reservations() {
     let evidence = EndpointEvidence {
         sessions: &[(addr, 7)],
         registered: &[],
+        ..EndpointEvidence::default()
     };
     let first = packet(INDEX, 0);
     let Disposition::Cookie(reply) = inspect(&mut gate, 0, source, &evidence, &first) else {
@@ -687,6 +701,7 @@ fn known_cookie_and_verified_peer_have_separate_dedup_reservations() {
             let claimed_known = EndpointEvidence {
                 sessions: &[(addr, 8)],
                 registered: &[],
+                ..EndpointEvidence::default()
             };
             let id = INDEX + 10 + u32::from(second) * 10 + u32::from(host);
             let now_ms = u64::from(second) * 1000;
@@ -697,8 +712,31 @@ fn known_cookie_and_verified_peer_have_separate_dedup_reservations() {
     assert_eq!(replies, 64);
 
     let retry = with_mac2(packet(INDEX + 1, 0), &cookie, 6000);
-    let slot = proceed(inspect(&mut gate, 6000, source, &evidence, &retry));
-    assert!(slot.mac2_verified());
+    let mut pool = ReassemblyPool::new(FragmentPlatform::Ios);
+    let parsed = Fragment::parse(&retry, source.carrier(1200)).unwrap();
+    let mut slot = None;
+    let first = parsed
+        .authenticate(|fragment| {
+            slot = Some(proceed(
+                gate.inspect_first(6000, source, &evidence, fragment, salt),
+            ));
+            slot.as_ref().unwrap().mac2_verified()
+        })
+        .expect("known peer retry");
+    assert!(matches!(
+        pool.receive(source, first, 6000, |_, _, _| slot, |_, _| false),
+        Receive::Pending
+    ));
+    let wire = with_mac2(packet(INDEX + 1, 1), &cookie, 6000);
+    let tail = Fragment::parse(&wire, source.carrier(1200)).unwrap();
+    let Receive::Complete(message) = gate.receive_tail(&mut pool, 6000, source, tail) else {
+        panic!("known peer lost its reserved admission");
+    };
+    assert_eq!(
+        gate.try_enqueue(6000, message.context, (), None),
+        ConnectionAction::Allow
+    );
+    assert!(gate.dequeue(6000).is_some());
 }
 
 #[test]
@@ -709,6 +747,7 @@ fn a_rate_limited_cookie_request_is_still_deduplicated_in_shared_capacity() {
     let evidence = EndpointEvidence {
         sessions: &[(addr, 7)],
         registered: &[],
+        ..EndpointEvidence::default()
     };
     assert!(matches!(
         inspect(&mut gate, 0, source, &evidence, &packet(1, 0)),
@@ -726,5 +765,27 @@ fn a_rate_limited_cookie_request_is_still_deduplicated_in_shared_capacity() {
     assert!(matches!(
         inspect(&mut gate, 10_000, source, &evidence, &suppressed),
         Disposition::Cookie(_)
+    ));
+}
+
+#[test]
+fn invalid_and_recorded_first_fragments_skip_classification() {
+    let mut gate = gate::<()>();
+    let source = Source::Udp("192.0.2.15:5353".parse().unwrap());
+    let wire = packet(INDEX, 0);
+    let forbidden = |_: Source| -> Known { panic!("unexpected classification") };
+    let mut corrupt = wire.clone();
+    corrupt[16] ^= 1;
+    assert!(matches!(
+        inspect(&mut gate, 0, source, &forbidden, &corrupt),
+        Disposition::Drop
+    ));
+    assert!(matches!(
+        inspect(&mut gate, 0, source, &|_| Known::Unknown, &wire),
+        Disposition::Proceed(_)
+    ));
+    assert!(matches!(
+        inspect(&mut gate, 1, source, &forbidden, &wire),
+        Disposition::Drop
     ));
 }
