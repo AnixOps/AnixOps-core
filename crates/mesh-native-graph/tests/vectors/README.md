@@ -1,0 +1,16 @@
+# Mesh Native V1 and V2 vectors
+
+These fixtures follow [Mesh Native §§2.2–2.4 and §17](../../../../docs/protocols/mesh-native.md#22-证书格式确定性编码). The Python reference uses the standard library and derives every test key from public fictional labels.
+
+- `v1.tsv` contains the case name, `accept` or `reject`, certificate bytes, and the `cert_hash`, `core_hash`, and `auth_hash` values. A dash marks each digest field of a rejected certificate.
+- `v2.tsv` contains the case name, `accept` or `reject`, CA public keys as comma-separated `id=hex` entries, and certificate bytes. Every certificate in this file passes structural decoding. The first row supplies both CA public keys used by accepted V1 fixtures.
+
+Byte fields use lowercase hexadecimal. Lines starting with `#` record the column names. The V1 fixtures include the 204-byte structural minimum, which is rejected because its empty source list cannot cover a virtual address. The shortest accepted fixture is 222 bytes. The typical and maximum fixtures are 236 and 746 bytes.
+
+The `typical`, `typical_renewed`, `typical_rotated`, `signing_key_rotated`, and `typical_authorization_changed` cases encode the same node. At Unix time `1700001800`, all five are inside their certificate validity intervals. The renewal changes the CA key ID, generation, and validity. `typical_rotated` changes both public keys, while `signing_key_rotated` keeps the static key. Both rotations update the generation and validity. The authorization change replaces one group and increases the generation.
+
+For §2.7, the first 16 bytes of BLAKE2s-256 over the `typical` static public key are `2589dc40aa1e63d993806c7dccf5d533`.
+
+The V1 member-key cases include an order-eight point, a canonical `y` with no curve point, and a sign bit of one for `x = 0`. The V2 rows `cofactor_only_equation` and `mixed_order_commitment` use commitments with torsion components of order four and two respectively. Both satisfy the cofactored equation and fail the strict equation. The small-order CA, mixed-order CA, small-order commitment, and `S > L` cases satisfy the strict equation and isolate the relevant point or scalar admission check. A separate row covers `S = L`.
+
+GitHub Actions runs `python3 -B crates/mesh-native-graph/tests/vectors/reference.py --check` to compare the fixture bytes to the Python reference and check the rejection and equation outcomes. To author updated fixtures, use the reference script with `--write`.
