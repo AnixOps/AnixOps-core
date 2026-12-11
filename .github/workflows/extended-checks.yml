@@ -38,8 +38,8 @@ on:
         default: false
   pull_request:
     paths:
-      # The checked-in fuzz lockfiles: a dependency change re-runs the fuzz targets.
-      - crates/*/fuzz/Cargo.lock
+      # Fuzz targets, dictionaries, manifests and lockfiles re-run the fuzz job.
+      - crates/*/fuzz/**
       - .github/workflows/extended-checks.yml
       - .github/workflows/extended-checks-report.yml
       - .github/scripts/reality-interop.sh
