@@ -1,6 +1,7 @@
 use std::io;
 use std::time::Duration;
 
+use engine_outbound::PingHopReply;
 use tokio::sync::mpsc;
 
 use super::{tests::settings, Instance, IpNet, ProbePath};
@@ -121,6 +122,105 @@ async fn a_hop_probe_waits_for_startup_and_discards_a_changed_path() {
                 }
             });
             assert_eq!(result.unwrap(), relay);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn waypoint_hops_use_a_fresh_sample_of_the_original_route() {
+    let mut fixture = settings();
+    fixture.address = IpNet::parse("192.0.2.10/24").unwrap();
+    fixture.peers.clear();
+    let source = fixture.address.address();
+    let instance = Instance::new(fixture).unwrap();
+    let (to_driver, mut packets) = mpsc::channel(1);
+    let (path_queries, mut queries) = mpsc::channel(1);
+    {
+        let mut core = instance.lock();
+        core.running = true;
+        core.to_driver = Some(to_driver);
+        core.path_queries = Some(path_queries);
+    }
+    let dst = "192.0.2.7".parse().unwrap();
+    let waypoint = "192.0.2.3".parse().unwrap();
+    let hop = |address, kind| ProbeHop {
+        address: Some(address),
+        kind,
+        measured_rtt: None,
+    };
+    let route = ProbePath {
+        hops: vec![
+            hop(waypoint, ProbeHopKind::Waypoint),
+            hop(dst, ProbeHopKind::Destination),
+        ],
+        destination_hop: 2,
+        destination_kind: ProbeDestination::Member,
+    };
+    let timeout = Duration::from_secs(3);
+    tokio::time::timeout(timeout, async {
+        for (icmp, changed, retired) in [
+            (true, false, false),
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let len = if icmp { 34 } else { 60 };
+            let measure = async {
+                if icmp {
+                    let probe = (1, len, true);
+                    let reply = ping_hop(&instance, dst, 1, 2, b"sample", timeout, probe).await?;
+                    let PingHopReply::Error {
+                        source,
+                        kind: 11,
+                        code: 0,
+                        mtu: 0,
+                    } = reply
+                    else {
+                        panic!("expected Time Exceeded from the sampled waypoint");
+                    };
+                    return Ok(source);
+                }
+                transport_hop(&instance, dst, 1, len, source, |_| true)
+                    .await?
+                    .unwrap()
+                    .await
+            };
+            let (result, ()) = tokio::join!(measure, async {
+                let query = queries.recv().await.unwrap();
+                assert_eq!((query.destination, query.packet_len), (dst, len));
+                assert!(query.sample.is_none());
+                query.reply.send(Some(route.clone())).unwrap();
+
+                let mut query = queries.recv().await.unwrap();
+                assert_eq!((query.destination, query.packet_len), (dst, len));
+                let (expected, hop, _) = query.sample.unwrap();
+                assert_eq!((expected, hop), (route.clone(), 1));
+                if retired {
+                    instance.retire();
+                    query.reply.closed().await;
+                    return;
+                }
+                query.reply.send(Some(route.clone())).unwrap();
+
+                let query = queries.recv().await.unwrap();
+                assert_eq!((query.destination, query.packet_len), (dst, len));
+                assert!(query.sample.is_none());
+                let mut current = route.clone();
+                if changed {
+                    current.hops[0].kind = ProbeHopKind::Relay {
+                        prefix_matches: true,
+                    };
+                }
+                query.reply.send(Some(current)).unwrap();
+            });
+            assert!(packets.try_recv().is_err());
+            if changed || retired {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            } else {
+                assert_eq!(result.unwrap(), waypoint);
+            }
         }
     })
     .await

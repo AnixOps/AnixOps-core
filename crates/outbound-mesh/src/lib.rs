@@ -143,5 +143,19 @@ pub struct ProbePath {
     pub destination_kind: ProbeDestination,
 }
 
+#[cfg(feature = "runtime")]
+impl ProbePath {
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        self.destination_hop == other.destination_hop
+            && self.destination_kind == other.destination_kind
+            && self.hops.len() == other.hops.len()
+            && self
+                .hops
+                .iter()
+                .zip(&other.hops)
+                .all(|(a, b)| a.address == b.address && a.kind == b.kind)
+    }
+}
+
 /// Config `type` name of a mesh outbound.
 pub const TYPE_NAME: &str = "mesh";

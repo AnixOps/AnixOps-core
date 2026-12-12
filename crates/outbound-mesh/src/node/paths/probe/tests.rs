@@ -14,6 +14,15 @@ use crate::route::messages::{ConnGraph, RoutePeerInfo, SyncRouteRequest};
 use crate::routes::{Denied, PeerId};
 use crate::secure::noise::KeyPair;
 
+#[cfg(feature = "runtime")]
+use {
+    crate::driver::PathQuery,
+    crate::node::Action,
+    crate::waypoint::{self, Body, Capabilities, Echo, EchoStatus, Payload},
+    crate::wire::{flags, packet_type, NodeHeader, HEADER_LEN},
+    tokio::sync::oneshot,
+};
+
 fn fixture() -> (Node, Instant) {
     // Member 3 can be reached through 2 or 4. The path to 6 continues
     // beyond 5, the final visible hop for the cross-region fixture.
@@ -165,9 +174,7 @@ fn visible_path_uses_selected_member_and_advertiser_in_each_family() {
         assert_eq!(node.paths()[&6].path, [2, 5, 6]);
         for (peer, destination, route, terminal, expected) in &cases {
             let path = node
-                .probe_route(*peer, *destination, route.clone(), |id| {
-                    Some(address(id, ipv6))
-                })
+                .probe_route(*peer, *destination, route, |id| Some(address(id, ipv6)))
                 .unwrap();
             let hops: Vec<_> = path
                 .hops
@@ -193,7 +200,7 @@ fn advertised_target_preserves_its_waypoint_and_missing_address_slot() {
         .probe_route(
             3,
             ProbeDestination::Advertised,
-            PathRoute::Encapsulate(vec![4]),
+            &PathRoute::Encapsulate(vec![4]),
             |id| (id == 3).then(|| address(id, true)),
         )
         .unwrap();
@@ -211,7 +218,7 @@ fn oversized_packet_uses_the_default_route_for_this_query() {
     let (node, now) = fixture();
     let measure = |len| {
         let route = node.probe_outbound_route(3, PathRoute::Encapsulate(vec![4]), len, now);
-        node.probe_route(3, ProbeDestination::Member, route, |id| {
+        node.probe_route(3, ProbeDestination::Member, &route, |id| {
             Some(address(id, false))
         })
         .unwrap()
@@ -226,7 +233,7 @@ fn oversized_packet_uses_the_default_route_for_this_query() {
 fn relay_measurement_requires_the_same_forwarding_prefix() {
     let (node, _) = fixture();
     let path = node
-        .probe_route(6, ProbeDestination::Member, PathRoute::FirstHop(4), |id| {
+        .probe_route(6, ProbeDestination::Member, &PathRoute::FirstHop(4), |id| {
             Some(address(id, false))
         })
         .unwrap();
@@ -330,4 +337,112 @@ fn out_of_scope_destinations_have_no_probe_path() {
         assert_eq!(node.routes.lookup(destination), Err(Denied::NotIntranet));
         assert!(node.probe_path(destination, 60, now).is_none());
     }
+}
+
+#[cfg(feature = "runtime")]
+fn outgoing_probe(node: &mut Node) -> u64 {
+    while let Some(Action::Send { conn, packet }) = node.poll_action() {
+        let header = NodeHeader::decode(&packet).unwrap();
+        if header.packet_type != packet_type::WAYPOINT {
+            continue;
+        }
+        assert_eq!(conn, 4);
+        assert_eq!(header.to, 4);
+        assert!(header.has(flags::ENCRYPTED));
+        let mut payload = packet[HEADER_LEN..].to_vec();
+        node.legacy.as_ref().unwrap().open(&mut payload).unwrap();
+        let Some(Payload::Transit(transit)) = waypoint::decode(&payload) else {
+            continue;
+        };
+        assert_eq!(transit.origin, 1);
+        assert_eq!(transit.destination, 6);
+        assert_eq!(transit.remaining, [5]);
+        let Body::Probe(token) = transit.body else {
+            panic!("expected a type-40 Probe body");
+        };
+        return token;
+    }
+    panic!("expected a type-40 Probe");
+}
+
+#[cfg(feature = "runtime")]
+fn inject_echo(node: &mut Node, echo: &Echo, bidirectional: bool, now: Instant) {
+    let mut payload = waypoint::encode_echo(echo);
+    if bidirectional {
+        payload[3] |= super::super::BIDIRECTIONAL_ECHO;
+    }
+    let mut header = NodeHeader::new(echo.waypoint, 1, packet_type::WAYPOINT, payload.len() as u32);
+    header.flags |= flags::ENCRYPTED;
+    let mut packet = header.encode().to_vec();
+    node.legacy.as_ref().unwrap().seal(&mut payload).unwrap();
+    packet.extend_from_slice(&payload);
+    node.receive_up(4, 4, &packet, &SystemRandom::new(), now);
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn dedicated_sample_uses_the_effective_sequence_and_matching_one_way_echo() {
+    let (mut node, now) = fixture();
+    let rng = SystemRandom::new();
+    let destination = address(6, false);
+    admit_probe_routes(&mut node, &[(4, &[]), (5, &[]), (6, &[])]);
+    node.set_paths(
+        vec![CustomPath {
+            target: PathTarget::Peer(destination),
+            via: vec![address(4, false), address(5, false)],
+        }],
+        &rng,
+        now,
+    );
+    for id in [4, 5] {
+        node.paths
+            .answered(id, Answer::Capabilities(Capabilities::local(true)), now);
+    }
+    node.path_round(&rng, now);
+    let mut echo = Echo {
+        origin: 1,
+        destination: 6,
+        waypoint: 4,
+        token: outgoing_probe(&mut node),
+        status: EchoStatus::Forwarded,
+    };
+    inject_echo(&mut node, &echo, false, now);
+    echo.waypoint = 5;
+    inject_echo(&mut node, &echo, false, now);
+
+    let packet_len = 1320; // Complete encapsulation is 1424 bytes for two waypoints.
+    let expected = node.probe_path(destination, packet_len, now).unwrap();
+    assert_eq!(expected.hops[2].address, Some(address(5, false)));
+    assert_eq!(expected.hops[2].kind, ProbeHopKind::Waypoint);
+    let sample = |node: &mut Node, len| {
+        let (reply, result) = oneshot::channel();
+        node.sample_waypoint(
+            PathQuery {
+                destination,
+                packet_len: len,
+                reply,
+                sample: Some((expected.clone(), 3, now + Duration::from_secs(3))),
+            },
+            now,
+        );
+        result
+    };
+    assert_eq!(
+        sample(&mut node, packet_len + 1).try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    );
+    assert!(node.poll_action().is_none());
+    let mut result = sample(&mut node, packet_len);
+    let sample_token = outgoing_probe(&mut node);
+    assert_ne!(sample_token, echo.token);
+    inject_echo(&mut node, &echo, false, now);
+    echo.token = sample_token;
+    inject_echo(&mut node, &echo, true, now);
+    echo.waypoint = 4;
+    inject_echo(&mut node, &echo, false, now);
+    assert_eq!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    echo.waypoint = 5;
+    echo.status = EchoStatus::Unreachable;
+    inject_echo(&mut node, &echo, false, now);
+    assert_eq!(result.try_recv(), Ok(Some(expected)));
 }

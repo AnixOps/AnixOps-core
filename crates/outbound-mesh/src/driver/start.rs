@@ -2,17 +2,32 @@
 
 use std::io;
 use std::net::IpAddr;
+use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 
 use super::{run_inner, Channels, LegacyWitnessServer, Listeners, MigrationRoutes};
+use crate::node::Node;
 use crate::secure::noise::KeyPair;
 use crate::{MeshSettings, ProbePath};
 
 pub(crate) struct PathQuery {
     pub destination: IpAddr,
     pub packet_len: usize,
+    /// For an active sample, the expected path, one-based hop and deadline.
+    pub sample: Option<(ProbePath, usize, Instant)>,
     pub reply: oneshot::Sender<Option<ProbePath>>,
+}
+
+impl PathQuery {
+    pub(super) fn handle(self, node: &mut Node, now: Instant) {
+        if self.sample.is_some() {
+            node.sample_waypoint(self, now);
+        } else {
+            let path = node.probe_path(self.destination, self.packet_len, now);
+            let _ = self.reply.send(path);
+        }
+    }
 }
 
 pub(super) async fn next_path_query(

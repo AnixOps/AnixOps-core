@@ -115,13 +115,6 @@ fn same_hop(a: &ProbeHop, b: &ProbeHop) -> bool {
     a.address == b.address && a.kind == b.kind
 }
 
-fn same_path(a: &ProbePath, b: &ProbePath) -> bool {
-    a.destination_hop == b.destination_hop
-        && a.destination_kind == b.destination_kind
-        && a.hops.len() == b.hops.len()
-        && a.hops.iter().zip(&b.hops).all(|(a, b)| same_hop(a, b))
-}
-
 /// At the selected gateway (hop H-1), host forwarding consumes one hop.
 /// Its ingress needs one more than the remaining limit on its LAN egress.
 fn gateway_ingress_limit(hop_limit: u8, destination_hop: usize) -> Option<u8> {
@@ -278,7 +271,7 @@ pub(super) async fn ping_hop(
             };
             let current = path(instance, dst, packet_len).await?;
             if route.changes.has_changed().unwrap_or(true)
-                || !same_path(&route.original, &current)
+                || !route.original.same_route(&current)
                 || remaining(deadline).is_zero()
             {
                 return Err(unavailable());
@@ -310,7 +303,7 @@ async fn measure(
         dst,
         packet_len,
         original,
-        changes,
+        mut changes,
     } = route;
     let remaining = || remaining(deadline);
     tokio::time::timeout(remaining(), async {
@@ -318,11 +311,37 @@ async fn measure(
             return Err(unavailable());
         }
         let prefix = original.hops.get(..hop).ok_or_else(unavailable)?;
-        let target = prefix
-            .last()
-            .and_then(|entry| entry.address)
-            .filter(|address| address.is_ipv4() == dst.is_ipv4() && instance.reaches(*address))
+        let entry = prefix.last().ok_or_else(unavailable)?;
+        let target = entry
+            .address
+            .filter(|address| address.is_ipv4() == dst.is_ipv4())
             .ok_or_else(unavailable)?;
+        if entry.kind == ProbeHopKind::Waypoint {
+            let sample = async {
+                let reply = instance
+                    .query_probe_path(dst, packet_len, Some((original.clone(), hop, deadline)))
+                    .await
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(unavailable)?;
+                let current = path(instance, dst, packet_len).await?;
+                if !original.same_route(&reply) || !original.same_route(&current) {
+                    return Err(unavailable());
+                }
+                Ok(target)
+            };
+            let result = tokio::select! {
+                biased;
+                _ = changes.changed() => return Err(unavailable()),
+                result = sample => result,
+            };
+            if changes.has_changed().unwrap_or(true) || remaining().is_zero() {
+                return Err(unavailable());
+            }
+            return result;
+        }
+        if !instance.reaches(target) {
+            return Err(unavailable());
+        }
         // A fresh, small challenge is matched by the private stack.
         let mut challenge = [0; 20];
         SystemRandom::new()
@@ -348,8 +367,8 @@ async fn measure(
             path(instance, target, echo_len),
         )?;
         if changes.has_changed().unwrap_or(true)
-            || !same_path(&original, &current)
-            || !same_path(&echo, &current_echo)
+            || !original.same_route(&current)
+            || !echo.same_route(&current_echo)
             || remaining().is_zero()
         {
             return Err(unavailable());
@@ -401,12 +420,12 @@ mod tests {
         assert!(compatible(&prefix, &echo));
         let mut later = echo.clone();
         later.hops[0].measured_rtt = Some(Duration::from_millis(5));
-        assert!(same_path(&echo, &later));
+        assert!(echo.same_route(&later));
         later.destination_hop += 1;
-        assert!(!same_path(&echo, &later));
+        assert!(!echo.same_route(&later));
         later.destination_hop = echo.destination_hop;
         later.hops[0].address = None;
-        assert!(!same_path(&echo, &later));
+        assert!(!echo.same_route(&later));
         assert!(!compatible(&prefix, &later));
         prefix[0].kind = ProbeHopKind::Waypoint;
         assert!(!compatible(&prefix, &echo));

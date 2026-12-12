@@ -456,6 +456,15 @@ impl Instance {
         destination: IpAddr,
         packet_len: usize,
     ) -> io::Result<Option<ProbePath>> {
+        self.query_probe_path(destination, packet_len, None).await
+    }
+
+    pub(super) async fn query_probe_path(
+        &self,
+        destination: IpAddr,
+        packet_len: usize,
+        sample: Option<(ProbePath, usize, Instant)>,
+    ) -> io::Result<Option<ProbePath>> {
         let (reply, result) = oneshot::channel();
         let run = {
             let core = self.lock();
@@ -467,6 +476,7 @@ impl Instance {
                 .try_send(PathQuery {
                     destination,
                     packet_len,
+                    sample,
                     reply,
                 })
                 .map_err(|err| match err {
