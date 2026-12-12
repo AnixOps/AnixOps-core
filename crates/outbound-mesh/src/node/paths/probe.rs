@@ -27,7 +27,21 @@ impl Node {
                     .map(|route| route.hops)
             })
             .ok()?;
-        let owner = self.routes.peer(peer)?;
+        self.probe_path_to(destination, peer, packet_len, now, |id| {
+            self.routes.peer(id).map(|view| view.addresses)
+        })
+    }
+
+    fn probe_path_to<'a>(
+        &self,
+        destination: IpAddr,
+        peer: PeerId,
+        packet_len: usize,
+        now: Instant,
+        addresses: impl Fn(PeerId) -> Option<&'a [IpAddr]>,
+    ) -> Option<ProbePath> {
+        let destination = destination.to_canonical();
+        let owner_addresses = addresses(peer)?;
         let member = self.is_member_address(destination);
         let kind = if member {
             ProbeDestination::Member
@@ -41,7 +55,7 @@ impl Node {
                 destination,
                 member,
                 peer.0,
-                owner.addresses,
+                owner_addresses,
                 &facts!(self),
                 now,
             )
@@ -51,9 +65,7 @@ impl Node {
             if member && hop == peer.0 {
                 return Some(destination);
             }
-            self.routes
-                .peer(PeerId(hop))?
-                .addresses
+            addresses(PeerId(hop))?
                 .iter()
                 .copied()
                 .find(|address| address.is_ipv6() == destination.is_ipv6())

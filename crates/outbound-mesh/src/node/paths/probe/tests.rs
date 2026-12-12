@@ -9,6 +9,7 @@ use crate::net::IpNet;
 use crate::node::{Identity, Node};
 use crate::paths::Route as PathRoute;
 use crate::route::messages::{ConnGraph, RoutePeerInfo, SyncRouteRequest};
+use crate::routes::PeerId;
 use crate::secure::noise::KeyPair;
 
 fn fixture() -> (Node, Instant) {
@@ -209,6 +210,43 @@ fn relay_measurement_requires_the_same_forwarding_prefix() {
             prefix_matches: false
         }
     );
+}
+
+#[test]
+fn mapped_ipv4_targets_use_ipv4_member_and_gateway_hops() {
+    let (node, now) = fixture();
+    let peer = PeerId(2);
+    let addresses = [address(2, true), address(2, false)];
+    let cases = [
+        (
+            Ipv4Addr::new(192, 0, 2, 2),
+            ProbeDestination::Member,
+            1,
+            ProbeHopKind::Destination,
+        ),
+        (
+            Ipv4Addr::new(198, 51, 100, 2),
+            ProbeDestination::Advertised,
+            2,
+            ProbeHopKind::Gateway,
+        ),
+    ];
+    // Supply the resolved peer directly because documentation addresses
+    // are outside the live route table's scope.
+    for (destination, kind, terminal, hop_kind) in cases {
+        for query in [destination.into(), destination.to_ipv6_mapped().into()] {
+            let path = node
+                .probe_path_to(query, peer, 60, now, |id| {
+                    (id == peer).then_some(addresses.as_slice())
+                })
+                .unwrap();
+            assert_eq!(path.destination_kind, kind, "{query}");
+            assert_eq!(path.destination_hop, terminal, "{query}");
+            assert_eq!(path.hops.len(), 1, "{query}");
+            assert_eq!(path.hops[0].kind, hop_kind, "{query}");
+            assert_eq!(path.hops[0].address, Some(addresses[1]), "{query}");
+        }
+    }
 }
 
 #[test]
