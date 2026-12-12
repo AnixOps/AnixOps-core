@@ -23,12 +23,12 @@
 
 ## 合并队列
 
-- `main` 使用 GitHub 合并队列。pull request 只跑快速检查，不占用 macOS runner（macOS 任务：workspace-smoke / go-build-test / rust-build-test 的 macOS 项、mesh-node-desktop 的 macOS 项、script-runtime-jsc、ios-runtime-static-libs）；这些任务在合并队列（`merge_group` 事件）里和其余任务一起完整运行，通过后提交才会进入 `main`。
+- `main` 使用 GitHub 合并队列。pull request 只跑快速检查，不占用 macOS runner（macOS 任务：go-build-test / rust-build-test（含工作区检查）/ rust-lint 的 macOS 项、mesh-node-desktop 的 macOS 项、script-runtime-jsc、ios-runtime-static-libs）；这些任务在合并队列（`merge_group` 事件）里和其余任务一起完整运行，通过后提交才会进入 `main`。
 - 线程在 PR 其余检查全绿后用自动合并（auto-merge）把 PR 放入队列，不再直接合并。
 - 需要提前看 macOS 结果时，给 PR 加 `ci:apple` 标签并重新运行 CI，macOS 任务就在 PR 上运行。
 - 叠放 PR（base 是另一个 PR 的工作分支：不是 `release/*`、没有规则集规则也没有分支保护）同样推迟 macOS，因为它的提交只能经指向 `main` 的 PR 和合并队列进入 `main`；base 为 `release/*` 或受保护分支、或查询失败时照常在 PR 上运行。
 - 队列里的 PR 失败会被移出队列；修好后重新入队。
-- 队列已验证的提交推送到 `main` 后，push 触发的 CI 照常运行 Linux 和 Windows 任务（它们写 `main` 的构建缓存，供所有 PR 恢复），只跳过 macOS 任务（`CI summary` 里记为“verified in merge queue run N”）；tag、`release/*` 分支和手动触发仍运行完整验证。
+- 队列已验证的同一提交推送到 `main` 后，CI 在 `CI summary` 标出队列运行编号并跳过 macOS。Linux 和 Windows 照常构建、写入缓存。仅当同一次队列运行有逐项成功记录时，才复用三个不写缓存的协议分片、nftables、Linux 和 Windows 设备与安装测试。证据缺失时重跑。tag、`release/*` 分支和手动触发不复用队列结果。
 - 因此 macOS 缓存不再由 push 刷新：CI 每天 02:47 UTC 在 `main` 上以 `schedule` 运行一次完整矩阵（含 macOS，不推迟、不引用队列）刷新所有缓存；发布门禁不接受 `schedule` 的 run。
 - 加 `ci:apple` 标签后需再推送或重新运行 CI 才会生效（标签是运行时实时读取的）。
 - 合并队列未启用（`main` 规则集没有 `merge_queue` 规则）或查询失败时，CI 与以前完全一致，macOS 任务照常在 PR 上运行。
