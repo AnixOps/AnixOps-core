@@ -30,6 +30,10 @@
 
 驱动就绪等待和回显后复核路径属于实时查询的常规生命周期，无临时兼容分支。
 
+通告子网的 Echo 跳数与下游错误匹配遵循同一协议章节，见 `outbound-mesh/src/outbound/stack/echo.rs` 和 `outbound-mesh/src/outbound/ping/error.rs`。普通 Echo 接口继续按现有回执合同处理。两者均无迁移期。
+
+`outbound-mesh/src/node/data.rs` 按 §14.1 关联通告子网的下游 ICMP 错误。关联只使用现有 Data 报文，无迁移期或移除条件。
+
 ## 版本承诺中的例外（不是代码，供移除时对照）
 
 - `anixcore` 配置文件的 `mesh_regions`、`mesh_host_groups`、`mesh_backbone`、`mesh_external_bridge`、`mesh_paths` 在 0.4.0 把省略时的默认值从 `false` 改为 `true`，登记于 [compatibility-surface.md](compatibility-surface.md)；回退到 0.3.x 的处理见 0.4.0 发布说明。

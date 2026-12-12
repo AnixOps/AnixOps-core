@@ -19,7 +19,6 @@ pub mod control;
 pub mod engine;
 pub mod host;
 pub mod name_book;
-mod ping;
 mod probe;
 pub mod registry;
 pub mod snapshot;
@@ -34,13 +33,14 @@ use std::time::Duration;
 
 use engine_outbound::registry::{parse_settings, BuildError, OutboundFactory, Settings};
 use engine_outbound::{
-    BoxFuture, BoxStream, DatagramRecv, DatagramSend, Dialer, TargetAddr, TcpOutbound, UdpFlow,
+    BoxFuture, BoxStream, DatagramRecv, DatagramSend, Dialer, PingHopReply, TargetAddr,
+    TcpOutbound, UdpFlow,
 };
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::{MeshConfig, MeshSettings, TYPE_NAME};
+use crate::{ping, MeshConfig, MeshSettings, TYPE_NAME};
 
 use engine::EngineSlot;
 use stack::{closed, unreachable_address, UdpHandle};
@@ -227,7 +227,7 @@ impl TcpOutbound for RegistryOutbound {
         payload: &'a [u8],
         timeout: Duration,
         probe: (u8, usize, bool),
-    ) -> BoxFuture<'a, io::Result<IpAddr>> {
+    ) -> BoxFuture<'a, io::Result<PingHopReply>> {
         Box::pin(async move {
             self.resolve()?
                 .ping_hop(dst, ident, seq, payload, timeout, probe)
@@ -435,7 +435,7 @@ impl TcpOutbound for MeshOutbound {
         payload: &'a [u8],
         timeout: Duration,
         probe: (u8, usize, bool),
-    ) -> BoxFuture<'a, io::Result<IpAddr>> {
+    ) -> BoxFuture<'a, io::Result<PingHopReply>> {
         Box::pin(probe::ping_hop(
             &self.instance,
             dst,

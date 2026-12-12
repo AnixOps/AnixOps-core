@@ -6,19 +6,18 @@
 //! Echo requests whose destination a mesh network routes are taken out of
 //! the packet stream instead: the mesh stack sends its own echo request
 //! (`TcpOutbound::ping_hop`) and the tunnel translates a verified reply
-//! into an echo reply from the destination or Time Exceeded from the
-//! measured hop. Other ICMP packets go to the stack.
+//! into an Echo Reply or an ICMP error. Other ICMP packets go to the stack.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use engine_outbound::TargetAddr;
+use engine_outbound::{PingHopReply, TargetAddr};
 use tokio::sync::Semaphore;
 
 use crate::connections::{Dispatcher, ManagedMeshFlow};
-use crate::icmp::{checksum, ipv4_header, ipv6_header, time_exceeded, time_exceeded_quote_len};
+use crate::icmp::{checksum, echo_error, error_quote_len, ipv4_header, ipv6_header};
 use crate::tunnel::{PacketWriter, TunnelStats};
 
 /// Echo requests waiting for a mesh reply at once, over all networks.
@@ -230,7 +229,7 @@ impl EchoProxy {
             request.src.is_ipv6() || checksum(&[&packet[..usize::from(packet[0] & 15) * 4]]) == 0;
         let verified = valid_header && is_unicast(request.src) && is_own_address(request.src);
         let quote = verified.then(|| {
-            let length = request.packet_len.min(time_exceeded_quote_len(request.src));
+            let length = request.packet_len.min(error_quote_len(request.src));
             packet[..length].to_vec()
         });
         let sink = sink.clone();
@@ -245,16 +244,22 @@ impl EchoProxy {
                 ECHO_TIMEOUT,
                 (hop_limit, request.packet_len, verified),
             );
-            let Ok(Ok(source)) = tokio::time::timeout(ECHO_TIMEOUT, waiting).await else {
+            let Ok(Ok(reply)) = tokio::time::timeout(ECHO_TIMEOUT, waiting).await else {
                 return;
             };
-            let reply = if source == request.dst {
-                build_reply(&request)
-            } else {
-                quote
+            let reply = match reply {
+                PingHopReply::Echo => build_reply(&request),
+                PingHopReply::Error {
+                    source,
+                    kind,
+                    code,
+                    mtu,
+                } => quote
                     .as_deref()
                     .filter(|_| is_unicast(source) && is_own_address(request.src))
-                    .and_then(|original| time_exceeded(request.src, source, original))
+                    .and_then(|original| {
+                        echo_error(request.src, source, kind, code, mtu, original)
+                    }),
             };
             if let Some(reply) = reply {
                 stats.packets_out.fetch_add(1, Ordering::Relaxed);
@@ -399,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn time_exceeded_preserves_original_headers_and_available_payload() {
+    fn icmp_errors_preserve_original_headers_and_available_payload() {
         for (src, dst, hop, limit, outer, options) in [
             ("192.0.2.2", "192.0.2.9", "192.0.2.7", 576, 20, 4),
             ("2001:db8::2", "2001:db8::9", "2001:db8::7", 1280, 40, 8),
@@ -427,19 +432,26 @@ mod tests {
                     assert!(parse_request(&fragment).is_none());
                 }
                 assert_eq!(parse_request(&packet).unwrap().packet_len, length);
-                let reply = time_exceeded(src, hop, &packet).unwrap();
-                let icmp = &reply[outer..];
-                assert_eq!(&icmp[ECHO_HEADER..], &packet[..length.min(max_quote)]);
-                if outer == 20 {
-                    assert_eq!(&reply[12..16], &[192, 0, 2, 7]);
-                    assert_eq!(checksum(&[&reply[..20]]), 0);
-                    assert_eq!(&icmp[..2], &[11, 0]);
-                    assert_eq!(checksum(&[icmp]), 0);
+                let variants = if outer == 20 {
+                    [(11, 0, 0), (3, 1, 0), (3, 4, 1280)]
                 } else {
-                    assert_eq!(&icmp[..2], &[3, 0]);
-                    let length = (icmp.len() as u32).to_be_bytes();
-                    let sum = checksum(&[&reply[8..40], &length, &[0, 0, 0, 58], icmp]);
-                    assert_eq!(sum, 0);
+                    [(3, 0, 0), (1, 3, 0), (2, 0, 70_000)]
+                };
+                for (kind, code, mtu) in variants {
+                    let reply = echo_error(src, hop, kind, code, mtu, &packet).unwrap();
+                    let icmp = &reply[outer..];
+                    assert_eq!(&icmp[..2], &[kind, code]);
+                    assert_eq!(&icmp[4..8], &mtu.to_be_bytes());
+                    assert_eq!(&icmp[ECHO_HEADER..], &packet[..length.min(max_quote)]);
+                    if outer == 20 {
+                        assert_eq!(&reply[12..16], &[192, 0, 2, 7]);
+                        assert_eq!(checksum(&[&reply[..20]]), 0);
+                        assert_eq!(checksum(&[icmp]), 0);
+                    } else {
+                        let length = (icmp.len() as u32).to_be_bytes();
+                        let sum = checksum(&[&reply[8..40], &length, &[0, 0, 0, 58], icmp]);
+                        assert_eq!(sum, 0);
+                    }
                 }
             }
         }

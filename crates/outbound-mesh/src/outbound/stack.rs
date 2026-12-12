@@ -31,12 +31,15 @@ use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
-use super::ping::{self, ReplyKey};
+use self::echo::PingWaiter;
+use super::ping::ReplyKey;
 
 use crate::dns::DnsSettings;
 use crate::driver::{self, Channels, Listeners, PathQuery, Snapshot};
 use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, ProbePath, RoutePolicy};
+
+mod echo;
 
 /// The longest the pump sleeps without a packet or a socket change.
 const MAX_SLEEP: Duration = Duration::from_millis(250);
@@ -72,9 +75,6 @@ pub(crate) const MAX_SOCKETS: usize = 128;
 #[cfg(not(target_os = "ios"))]
 pub(crate) const MAX_SOCKETS: usize = 1024;
 const FIRST_LOCAL_PORT: u16 = 49152;
-
-/// Echo requests of one network waiting for their reply at once.
-const MAX_PINGS: usize = 64;
 
 /// Packet queues between the stack and the driver.
 struct QueueDevice {
@@ -305,29 +305,6 @@ struct Core {
     pings: std::collections::HashMap<ReplyKey, PingWaiter>,
     /// Stopped for good: newer settings replaced the network.
     retired: bool,
-}
-
-struct PingWaiter {
-    payload: Box<[u8]>,
-    deadline: Instant,
-    reply: Option<oneshot::Sender<()>>,
-}
-
-struct PendingPing<'a> {
-    instance: &'a Instance,
-    key: ReplyKey,
-    run: u64,
-}
-
-impl Drop for PendingPing<'_> {
-    fn drop(&mut self) {
-        let mut core = self.instance.lock();
-        // Stopping a driver clears its reservations. A later driver can
-        // reuse the same key before this future wakes.
-        if core.run == self.run {
-            core.pings.remove(&self.key);
-        }
-    }
 }
 
 /// One network: its settings, static key, stack and driver.
@@ -697,105 +674,6 @@ impl Instance {
                 .any(|subnet| subnet.contains(address))
     }
 
-    /// Sends one ICMP echo request to `dst` from this node's virtual
-    /// address of the same family and waits up to `timeout` for the reply,
-    /// returning the round trip. `dst` being this node's own address
-    /// answers at once. Requests outside the network's routes are refused;
-    /// `payload` must fit the MTU. At most [`MAX_PINGS`] wait at a time,
-    /// and a request already waiting under the same `(dst, ident, seq)`
-    /// is refused. Replies must match the local address and exact payload.
-    pub async fn ping(
-        self: &Arc<Self>,
-        dst: IpAddr,
-        ident: u16,
-        seq: u16,
-        payload: &[u8],
-        timeout: Duration,
-    ) -> io::Result<Duration> {
-        if self.settings.local_addresses().contains(&dst) {
-            return Ok(Duration::ZERO);
-        }
-        if !self.reaches(dst) {
-            return Err(unreachable_address());
-        }
-        let room = usize::from(self.settings.mtu)
-            .saturating_sub(ping::header_len(dst) + ping::ECHO_HEADER);
-        if payload.len() > room {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "echo payload does not fit the mesh MTU",
-            ));
-        }
-        let src = self
-            .settings
-            .local_addresses()
-            .into_iter()
-            .find(|address| address.is_ipv4() == dst.is_ipv4())
-            .ok_or_else(unreachable_address)?;
-        let packet =
-            ping::echo_request(src, dst, ident, seq, payload).ok_or_else(unreachable_address)?;
-        self.ensure_running()?;
-        let key = ReplyKey {
-            from: dst,
-            to: src,
-            ident,
-            seq,
-        };
-        // The whole request, including the wait for a driver that is
-        // still starting (binding its listeners), shares one deadline: a
-        // request sent before the link is up times out like on a real
-        // network instead of failing as if the network had stopped.
-        let began = Instant::now();
-        let deadline = began + timeout;
-        let (run, reply_rx) = loop {
-            {
-                let mut core = self.lock();
-                if !core.running {
-                    let failure = core.failure.unwrap_or(Failure::Stopped);
-                    return Err(failure.error());
-                }
-                if core.pings.len() >= MAX_PINGS || core.pings.contains_key(&key) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "mesh has too many echo requests waiting",
-                    ));
-                }
-                if let Some(to_driver) = &core.to_driver {
-                    to_driver.try_send(packet.clone()).map_err(|_| {
-                        io::Error::new(io::ErrorKind::WouldBlock, "mesh link is congested")
-                    })?;
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    core.pings.insert(
-                        key,
-                        PingWaiter {
-                            payload: payload.into(),
-                            deadline,
-                            reply: Some(reply_tx),
-                        },
-                    );
-                    break (core.run, reply_rx);
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(echo_timed_out());
-            }
-            tokio::time::sleep(
-                DRIVER_START_POLL.min(deadline.saturating_duration_since(Instant::now())),
-            )
-            .await;
-        };
-        let _pending = PendingPing {
-            instance: self,
-            key,
-            run,
-        };
-        match tokio::time::timeout_at(deadline.into(), reply_rx).await {
-            Ok(Ok(())) => Ok(began.elapsed()),
-            Ok(Err(_)) => Err(closed()),
-            Err(_) => Err(echo_timed_out()),
-        }
-    }
-
     /// Runs `f` on a socket of the stack.
     pub(crate) fn with_socket<T, R>(&self, handle: SocketHandle, f: impl FnOnce(&mut T) -> R) -> R
     where
@@ -932,18 +810,8 @@ impl Instance {
             return;
         }
         for packet in packets {
-            // Echo replies belong to a waiting `ping`, not to the stack.
-            if !core.pings.is_empty() {
-                if let Some((key, payload)) = ping::parse_reply(&packet) {
-                    if let Some(waiter) = core.pings.get_mut(&key) {
-                        if waiter.payload.as_ref() == payload && Instant::now() < waiter.deadline {
-                            if let Some(reply) = waiter.reply.take() {
-                                let _ = reply.send(());
-                            }
-                        }
-                        continue;
-                    }
-                }
+            if !core.pings.is_empty() && core.finish_echo(&packet) {
+                continue;
             }
             if core.stack.device.rx.len() < STACK_QUEUE {
                 core.stack.device.rx.push_back(packet);
@@ -1193,10 +1061,6 @@ fn allocate_port(next: &mut u16, sockets: &SocketSet<'static>) -> io::Result<u16
 /// How often a ping checks whether a starting driver is ready.
 const DRIVER_START_POLL: Duration = Duration::from_millis(10);
 
-fn echo_timed_out() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "mesh echo request timed out")
-}
-
 pub(crate) fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionReset, "mesh connection was closed")
 }
@@ -1323,44 +1187,6 @@ mod tests {
         }))
         .unwrap();
         config.validate().unwrap()
-    }
-
-    #[tokio::test]
-    async fn mismatched_echoes_leave_the_waiter_pending_until_cancellation() {
-        use ping::tests::reply_to;
-
-        let mut fixture = settings();
-        fixture.address = IpNet::parse("192.0.2.2/24").unwrap();
-        fixture.address_v6 = IpNet::parse("2001:db8::2/64");
-        fixture.peers.clear();
-        let instance = Instance::new(fixture).unwrap();
-        let (tx, mut packets) = mpsc::channel(1);
-        {
-            let mut core = instance.lock();
-            core.to_driver = Some(tx);
-            core.running = true;
-        }
-        for (dst, other) in [("192.0.2.7", "192.0.2.3"), ("2001:db8::7", "2001:db8::3")] {
-            let dst = dst.parse().unwrap();
-            let timeout = Duration::from_secs(3);
-            let mut waiting = Box::pin(instance.ping(dst, 1, 2, b"sample", timeout));
-            let request = tokio::select! {
-                _ = &mut waiting => panic!("echo finished before receiving a reply"),
-                packet = packets.recv() => packet.unwrap(),
-            };
-            let reply = reply_to(&request);
-            let (key, _) = ping::parse_reply(&reply).unwrap();
-            let wrong_to =
-                ping::echo_request(other.parse().unwrap(), dst, 1, 2, b"sample").unwrap();
-            let wrong_payload = ping::echo_request(key.to, dst, 1, 2, b"butter").unwrap();
-            instance.deliver(0, [reply_to(&wrong_to), reply_to(&wrong_payload)]);
-            assert!(instance.lock().pings[&key].reply.is_some());
-            instance.lock().pings.get_mut(&key).unwrap().deadline = Instant::now();
-            instance.deliver(0, [reply]);
-            assert!(instance.lock().pings[&key].reply.is_some());
-            drop(waiting);
-            assert!(instance.lock().pings.is_empty());
-        }
     }
 
     #[tokio::test]
