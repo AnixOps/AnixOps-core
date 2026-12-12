@@ -14,6 +14,7 @@ impl Node {
         packet_len: usize,
         now: Instant,
     ) -> Option<ProbePath> {
+        let destination = destination.to_canonical();
         if self.routes.is_flood(destination) {
             return None;
         }
@@ -22,26 +23,12 @@ impl Node {
             .routes
             .lookup_by(destination, |peer| {
                 distances
-                    .get_or_init(|| self.compute_routes(Metric::Hops))
+                    .get_or_init(|| self.sync.topology().hop_counts(self.local.id))
                     .get(&peer.0)
-                    .map(|route| route.hops)
+                    .copied()
             })
             .ok()?;
-        self.probe_path_to(destination, peer, packet_len, now, |id| {
-            self.routes.peer(id).map(|view| view.addresses)
-        })
-    }
-
-    fn probe_path_to<'a>(
-        &self,
-        destination: IpAddr,
-        peer: PeerId,
-        packet_len: usize,
-        now: Instant,
-        addresses: impl Fn(PeerId) -> Option<&'a [IpAddr]>,
-    ) -> Option<ProbePath> {
-        let destination = destination.to_canonical();
-        let owner_addresses = addresses(peer)?;
+        let owner = self.routes.peer(peer)?;
         let member = self.is_member_address(destination);
         let kind = if member {
             ProbeDestination::Member
@@ -55,20 +42,27 @@ impl Node {
                 destination,
                 member,
                 peer.0,
-                owner_addresses,
+                owner.addresses,
                 &facts!(self),
                 now,
             )
         };
         let outbound = self.probe_outbound_route(peer.0, outbound, packet_len, now);
+        let same_family = |address: &IpAddr| address.is_ipv6() == destination.is_ipv6();
         self.probe_route(peer.0, kind, outbound, |hop| {
             if member && hop == peer.0 {
                 return Some(destination);
             }
-            addresses(PeerId(hop))?
+            if hop == self.local.id {
+                let local = self.settings.local_addresses();
+                return local.into_iter().find(same_family);
+            }
+            self.routes
+                .peer(PeerId(hop))?
+                .addresses
                 .iter()
                 .copied()
-                .find(|address| address.is_ipv6() == destination.is_ipv6())
+                .find(same_family)
         })
     }
 
@@ -215,7 +209,7 @@ impl Node {
 
 struct ProbeGraph<'a> {
     node: &'a Node,
-    next_hops: BTreeMap<(u32, bool), BTreeMap<u32, u32>>,
+    next_hops: BTreeMap<(u32, u32, bool), Option<u32>>,
 }
 
 impl ProbeGraph<'_> {
@@ -241,7 +235,8 @@ impl ProbeGraph<'_> {
             let conn = self.node.next_hop_conn(to, latency)?;
             return self.node.conns.get(&conn)?.peer;
         }
-        if self.node.sync.topology().linked(from, to) {
+        let topology = self.node.sync.topology();
+        if topology.linked(from, to) {
             return Some(to);
         }
         let metric = if latency {
@@ -249,16 +244,14 @@ impl ProbeGraph<'_> {
         } else {
             Metric::Hops
         };
-        let next_hops = self
-            .next_hops
-            .entry((from, latency))
-            .or_insert_with(|| {
-                routes_from(&self.node.sync, &self.node.peer_map, from, metric)
-                    .into_iter()
-                    .map(|(destination, route)| (destination, route.next_hop))
-                    .collect()
-            });
-        next_hops.get(&to).copied()
+        let map = &self.node.peer_map.map;
+        let key = (from, to, latency);
+        *self.next_hops.entry(key).or_insert_with(|| {
+            topology.next_hop(from, to, metric, |a, b| {
+                let ms = *map.get(&a)?.get(&b)?;
+                u64::try_from(ms).ok()
+            })
+        })
     }
 }
 

@@ -51,6 +51,9 @@ pub enum Metric {
     Latency,
 }
 
+// Ordered by primary metric, secondary metric, then first-hop ID.
+type RouteKey = (u64, u64, u32);
+
 #[derive(Default)]
 pub struct Topology {
     nodes: BTreeMap<u32, NodeEntry>,
@@ -91,18 +94,14 @@ impl Topology {
             .filter(move |&other| self.linked(node, other))
     }
 
-    /// Routes from `source` to every reachable node. `latency(a, b)` gives
-    /// the measured latency of an edge in milliseconds, used with
-    /// [`Metric::Latency`].
-    pub fn routes(
+    fn search(
         &self,
         source: u32,
+        target: Option<u32>,
         metric: Metric,
         latency: impl Fn(u32, u32) -> Option<u64>,
-    ) -> BTreeMap<u32, Route> {
-        // Key: (primary, secondary, first hop); smaller is better.
-        type Key = (u64, u64, u32);
-        let mut best: BTreeMap<u32, (Key, u32)> = BTreeMap::new(); // node -> (key, predecessor)
+    ) -> BTreeMap<u32, (RouteKey, u32)> {
+        let mut best = BTreeMap::new(); // node -> (key, predecessor)
         let mut heap = BinaryHeap::new();
         best.insert(source, ((0, 0, 0), source));
         heap.push(Reverse(((0u64, 0u64, 0u32), source)));
@@ -110,6 +109,9 @@ impl Topology {
         while let Some(Reverse((key, node))) = heap.pop() {
             if best.get(&node).is_some_and(|(known, _)| *known < key) {
                 continue;
+            }
+            if target == Some(node) {
+                break;
             }
             let through = if node == source {
                 0
@@ -139,7 +141,19 @@ impl Topology {
                 }
             }
         }
+        best
+    }
 
+    /// Routes from `source` to every reachable node. `latency(a, b)` gives
+    /// the measured latency of an edge in milliseconds, used with
+    /// [`Metric::Latency`].
+    pub fn routes(
+        &self,
+        source: u32,
+        metric: Metric,
+        latency: impl Fn(u32, u32) -> Option<u64>,
+    ) -> BTreeMap<u32, Route> {
+        let best = self.search(source, None, metric, latency);
         let mut routes = BTreeMap::new();
         for (&node, &(key, _)) in &best {
             if node == source {
@@ -170,6 +184,31 @@ impl Topology {
             );
         }
         routes
+    }
+
+    /// Finds the next hop using the same metric as [`Self::routes`].
+    pub(crate) fn next_hop(
+        &self,
+        source: u32,
+        target: u32,
+        metric: Metric,
+        latency: impl Fn(u32, u32) -> Option<u64>,
+    ) -> Option<u32> {
+        if source == target {
+            return None;
+        }
+        self.search(source, Some(target), metric, latency)
+            .get(&target)
+            .map(|(key, _)| key.2)
+    }
+
+    /// Hop counts from `source` for selecting among subnet advertisers.
+    pub(crate) fn hop_counts(&self, source: u32) -> BTreeMap<u32, u32> {
+        self.search(source, None, Metric::Hops, |_, _| None)
+            .into_iter()
+            .filter(|(node, _)| *node != source)
+            .map(|(node, (key, _))| (node, key.0 as u32))
+            .collect()
     }
 }
 
@@ -268,5 +307,43 @@ mod tests {
         let routes = topology.routes(1, Metric::Latency, |_, _| None);
         assert_eq!(routes[&4].next_hop, 4);
         assert_eq!(routes[&4].metric, 500);
+    }
+
+    #[test]
+    fn next_hops_and_hop_counts_match_full_routes() {
+        let topology = topology(&[(1, 2), (1, 3), (2, 4), (3, 4), (4, 5), (1, 5), (6, 7)]);
+        let latency = |a, b| match (a, b) {
+            (1, 5) => Some(1_000),
+            (5, 1) => Some(0),
+            (2, 4) | (3, 4) => None,
+            _ => Some(1),
+        };
+        for source in 1..=7 {
+            let hop_counts = topology.hop_counts(source);
+            for metric in [Metric::Hops, Metric::Latency] {
+                let routes = topology.routes(source, metric, latency);
+                for target in 1..=7 {
+                    let route = routes.get(&target);
+                    assert_eq!(
+                        topology.next_hop(source, target, metric, latency),
+                        route.map(|route| route.next_hop)
+                    );
+                    if metric == Metric::Hops {
+                        let expected = route.map(|route| route.hops);
+                        assert_eq!(hop_counts.get(&target).copied(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn next_hop_stops_when_the_target_is_settled() {
+        let topology = topology(&[(1, 2), (2, 3)]);
+        let latency = |a, b| {
+            assert_eq!((a, b), (1, 2));
+            Some(1)
+        };
+        assert_eq!(topology.next_hop(1, 2, Metric::Latency, latency), Some(2));
     }
 }
