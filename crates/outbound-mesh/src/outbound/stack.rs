@@ -440,6 +440,35 @@ impl Instance {
         self.snapshot.subscribe()
     }
 
+    /// Waits for the current driver to install its query channel. Callers
+    /// can bound this and the first lookup with a shared deadline.
+    pub(super) async fn wait_for_path_driver(&self) -> io::Result<()> {
+        let run = self.lock().run;
+        tokio::time::timeout(PATH_QUERY_TIMEOUT, async {
+            loop {
+                {
+                    let core = self.lock();
+                    if core.run != run {
+                        return Err(Failure::Replaced.error());
+                    }
+                    if !core.running || core.retired {
+                        return Err(core.failure.unwrap_or(Failure::Stopped).error());
+                    }
+                    if let Some(queries) = &core.path_queries {
+                        return if queries.is_closed() {
+                            Err(Failure::Stopped.error())
+                        } else {
+                            Ok(())
+                        };
+                    }
+                }
+                tokio::time::sleep(DRIVER_START_POLL).await;
+            }
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mesh path driver did not start"))?
+    }
+
     /// Reads the current path for an IP packet, whose length includes its IP
     /// header. This neither starts a driver nor sends any probe traffic.
     /// A running driver returns `None` when it cannot resolve a path.
@@ -1272,6 +1301,9 @@ impl Drop for UdpHandle {
 }
 
 #[cfg(test)]
+mod probe_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1282,7 +1314,7 @@ mod tests {
         socket
     }
 
-    fn settings() -> MeshSettings {
+    pub(super) fn settings() -> MeshSettings {
         let config: crate::MeshConfig = serde_json::from_value(serde_json::json!({
             "config_version": 1,
             "network": {"name": "office", "secret": "s3cr3t", "kind": "legacy"},
@@ -1339,14 +1371,20 @@ mod tests {
         let destination = "192.0.2.7".parse().unwrap();
         let stopped = instance.probe_path(destination, 84).await.unwrap_err();
         assert_eq!(stopped.kind(), io::ErrorKind::NotConnected);
+        let stopped = instance.wait_for_path_driver().await.unwrap_err();
+        assert_eq!(stopped.kind(), io::ErrorKind::NotConnected);
 
         let (sender, mut queries) = mpsc::channel(1);
         let permit = sender.try_reserve().unwrap();
-        {
-            let mut core = instance.lock();
-            core.running = true;
-            core.path_queries = Some(sender.clone());
+        instance.lock().running = true;
+        let mut ready = Box::pin(instance.wait_for_path_driver());
+        tokio::select! {
+            biased;
+            _ = &mut ready => panic!("driver became ready before installing the channel"),
+            () = std::future::ready(()) => {}
         }
+        instance.lock().path_queries = Some(sender.clone());
+        ready.await.unwrap();
         let busy = instance.probe_path(destination, 84).await.unwrap_err();
         assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
         drop(permit);
@@ -1365,6 +1403,33 @@ mod tests {
             query.reply.send(None).unwrap();
         });
         assert_eq!(path.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        let retired = instance.wait_for_path_driver().await.unwrap_err();
+        assert_eq!(retired.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn path_driver_wait_does_not_follow_a_new_generation() {
+        let mut fixture = settings();
+        fixture.address = IpNet::parse("192.0.2.2/24").unwrap();
+        fixture.peers.clear();
+        let instance = Instance::new(fixture).unwrap();
+        instance.lock().running = true;
+        let mut ready = Box::pin(instance.wait_for_path_driver());
+        tokio::select! {
+            biased;
+            _ = &mut ready => panic!("driver became ready before installing the channel"),
+            () = std::future::ready(()) => {}
+        }
+        let (sender, _queries) = mpsc::channel(1);
+        {
+            let mut core = instance.lock();
+            core.run += 1;
+            core.path_queries = Some(sender);
+        }
+        assert_eq!(
+            ready.await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
     }
 
     /// The values in force start as the settings' and change while the

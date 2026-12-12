@@ -166,19 +166,33 @@ pub(super) async fn ping_hop(
     instance.ensure_running()?;
     let changes = instance.changes();
     let began = Instant::now();
-    let original = tokio::time::timeout(timeout, path(instance, dst, packet_len))
-        .await
-        .map_err(|_| unavailable())??;
-    let time_left = timeout.saturating_sub(began.elapsed());
+    let original = tokio::time::timeout(timeout, async {
+        instance.wait_for_path_driver().await?;
+        path(instance, dst, packet_len).await
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    let remaining = || timeout.saturating_sub(began.elapsed());
+    let time_left = remaining();
     if changes.has_changed().unwrap_or(true) || time_left.is_zero() {
         return Err(unavailable());
     }
     let hop = usize::from(hop_limit);
     if hop >= original.destination_hop {
-        return instance
-            .ping(dst, ident, seq, payload, time_left)
-            .await
-            .map(|_| dst);
+        return tokio::time::timeout(time_left, async {
+            let time_left = remaining();
+            if time_left.is_zero() {
+                return Err(unavailable());
+            }
+            instance.ping(dst, ident, seq, payload, time_left).await?;
+            let current = path(instance, dst, packet_len).await?;
+            if changes.has_changed().unwrap_or(true) || !same_path(&original, &current) {
+                return Err(unavailable());
+            }
+            Ok(dst)
+        })
+        .await
+        .map_err(|_| unavailable())?;
     }
     if !local_source || !allow(instance) {
         return Err(unavailable());
@@ -257,6 +271,9 @@ mod tests {
         let mut later = echo.clone();
         later.hops[0].measured_rtt = Some(Duration::from_millis(5));
         assert!(same_path(&echo, &later));
+        later.destination_hop += 1;
+        assert!(!same_path(&echo, &later));
+        later.destination_hop = echo.destination_hop;
         later.hops[0].address = None;
         assert!(!same_path(&echo, &later));
         assert!(!compatible(&prefix, &later));

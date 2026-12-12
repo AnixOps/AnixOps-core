@@ -28,6 +28,8 @@
 
 实时路径查询遵循当前路由与路径状态。按报文长度采用默认路径属于[组网协议 §14.1](protocols/intranet-mesh.md#141-路径探测) 的常规选路行为，无迁移期或移除条件。
 
+驱动就绪等待和回显后复核路径属于实时查询的常规生命周期，无临时兼容分支。
+
 ## 版本承诺中的例外（不是代码，供移除时对照）
 
 - `anixcore` 配置文件的 `mesh_regions`、`mesh_host_groups`、`mesh_backbone`、`mesh_external_bridge`、`mesh_paths` 在 0.4.0 把省略时的默认值从 `false` 改为 `true`，登记于 [compatibility-surface.md](compatibility-surface.md)；回退到 0.3.x 的处理见 0.4.0 发布说明。
