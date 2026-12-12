@@ -17,7 +17,16 @@ use crate::secure::noise::KeyPair;
 fn fixture() -> (Node, Instant) {
     // Member 3 can be reached through 2 or 4. The path to 6 continues
     // beyond 5, the final visible hop for the cross-region fixture.
-    let edges = [(1, 2), (1, 4), (2, 3), (3, 4), (2, 5), (5, 6), (4, 7), (5, 7)];
+    let edges = [
+        (1, 2),
+        (1, 4),
+        (2, 3),
+        (3, 4),
+        (2, 5),
+        (5, 6),
+        (4, 7),
+        (5, 7),
+    ];
     fixture_with_edges(&edges)
 }
 

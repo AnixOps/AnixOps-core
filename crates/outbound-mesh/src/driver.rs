@@ -24,10 +24,10 @@ use tokio::time::{interval, sleep, MissedTickBehavior};
 use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
-pub use self::start::{run, run_with_migration, run_with_migration_and_witness};
 #[cfg(feature = "outbound")]
 pub(crate) use self::start::run_with_path_queries;
 pub(crate) use self::start::PathQuery;
+pub use self::start::{run, run_with_migration, run_with_migration_and_witness};
 use crate::config::{
     CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role, RoutePolicy, SecurityMode,
     Transport,

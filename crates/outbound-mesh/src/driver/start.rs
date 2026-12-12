@@ -55,13 +55,7 @@ pub async fn run_with_migration_and_witness(
     witness: Option<LegacyWitnessServer>,
 ) -> io::Result<()> {
     run_inner(
-        settings,
-        static_key,
-        listeners,
-        channels,
-        migration,
-        witness,
-        None,
+        settings, static_key, listeners, channels, migration, witness, None,
     )
     .await
 }
