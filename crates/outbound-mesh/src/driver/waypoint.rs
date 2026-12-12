@@ -109,6 +109,7 @@ pub(super) fn attach(node: &mut Node, updates: Option<&mut WaypointUpdates>, now
 #[cfg(test)]
 pub(crate) mod tests {
     use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
 
     use ring::rand::SystemRandom;
     use serde_json::json;
@@ -116,6 +117,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::{encode_key, MeshConfig, MeshSettings, Role, SecurityMode, WaypointConfig};
     use crate::secure::noise::KeyPair;
+    use crate::waypoint::leases::Leases;
     use crate::waypoint::registration::{Registration, Reply, Target};
     use crate::IpNet;
 
@@ -158,6 +160,11 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    pub(crate) fn with_isolated_leases(updates: WaypointUpdates) -> WaypointUpdates {
+        updates.authority.lock().unwrap().leases = Leases::isolated();
+        updates
+    }
+
     pub(crate) fn seed(
         updates: &WaypointUpdates,
         peer: u32,
@@ -180,13 +187,35 @@ pub(crate) mod tests {
         request
     }
 
-    pub(crate) fn has(updates: &WaypointUpdates, request: Registration) -> bool {
+    pub(crate) fn has(updates: &WaypointUpdates, request: Registration, now: Instant) -> bool {
         updates
             .authority
             .lock()
             .unwrap()
             .leases
-            .has_registration(MEMBER, request, Instant::now())
+            .has_registration(MEMBER, request, now)
+    }
+
+    #[test]
+    fn simulated_expiry_stays_within_its_test_subscription() {
+        let enabled = enabled(&settings(), &[FIRST]);
+        let (sender, first) = WaypointUpdates::channel(enabled);
+        let first = with_isolated_leases(first);
+        let second = with_isolated_leases(sender.subscribe());
+        let now = Instant::now();
+        let first_lease = seed(&first, 11, FIRST, now);
+        let second_lease = seed(&second, 11, FIRST, now);
+        assert!(has(&first, first_lease, now));
+        assert!(has(&second, second_lease, now));
+
+        second
+            .authority
+            .lock()
+            .unwrap()
+            .leases
+            .expire(now + Duration::from_secs(90));
+        assert!(!has(&second, second_lease, now));
+        assert!(has(&first, first_lease, now));
     }
 
     #[test]
@@ -194,33 +223,35 @@ pub(crate) mod tests {
         let settings = settings();
         let both = enabled(&settings, &[FIRST, SECOND]);
         let (sender, updates) = WaypointUpdates::channel(both.clone());
+        let updates = with_isolated_leases(updates);
         let now = Instant::now();
         let first = seed(&updates, 11, FIRST, now);
         let second = seed(&updates, 12, SECOND, now);
 
         sender.replace(enabled(&settings, &[SECOND]));
-        assert!(!has(&updates, first));
-        assert!(has(&updates, second));
+        assert!(!has(&updates, first, now));
+        assert!(has(&updates, second, now));
 
         sender.replace(both);
         assert!(updates.receiver.has_changed().unwrap());
-        assert!(!has(&updates, first));
-        assert!(has(&updates, second));
+        assert!(!has(&updates, first, now));
+        assert!(has(&updates, second, now));
     }
 
     #[tokio::test]
     async fn disabling_revokes_every_subscriber_before_the_drivers_consume_updates() {
         let enabled = enabled(&settings(), &[FIRST]);
-        let (sender, mut first) = WaypointUpdates::channel(enabled.clone());
-        let second = sender.subscribe();
+        let (sender, first) = WaypointUpdates::channel(enabled.clone());
+        let mut first = with_isolated_leases(first);
+        let second = with_isolated_leases(sender.subscribe());
         let now = Instant::now();
         let first_lease = seed(&first, 11, FIRST, now);
         let second_lease = seed(&second, 11, FIRST, now);
 
         sender.replace(BidirectionalWaypoint::default());
         sender.replace(enabled.clone());
-        assert!(!has(&first, first_lease));
-        assert!(!has(&second, second_lease));
+        assert!(!has(&first, first_lease, now));
+        assert!(!has(&second, second_lease, now));
         assert!(first.receiver.has_changed().unwrap());
         let (value, changed) = first.changed().await.unwrap();
         assert!(changed);

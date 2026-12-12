@@ -24,6 +24,7 @@ type LeaseKey = (u64, u64);
 
 struct Lease {
     owner: [u8; 32],
+    destination: Option<[u8; 32]>,
     request: Registration,
     expires_at: Instant,
 }
@@ -60,6 +61,31 @@ impl LeasePool {
         for key in keys {
             self.remove(key);
         }
+    }
+
+    fn renew(
+        &mut self,
+        key: LeaseKey,
+        owner: [u8; 32],
+        destination: Option<[u8; 32]>,
+        request: Registration,
+        now: Instant,
+    ) -> Reply {
+        let Some(lease) = self.entries.get_mut(&key) else {
+            return Reply::Denied;
+        };
+        if lease.owner != owner || lease.request != request {
+            return Reply::Denied;
+        }
+        if lease.destination != destination {
+            self.remove(key);
+            return Reply::Denied;
+        }
+        let expires_at = now + LIFETIME;
+        let previous = std::mem::replace(&mut lease.expires_at, expires_at);
+        self.deadlines.remove(&(previous, key));
+        self.deadlines.insert((expires_at, key));
+        Reply::Granted(key.1)
     }
 }
 
@@ -117,6 +143,29 @@ impl Leases {
     pub fn register(
         &mut self,
         owner: [u8; 32],
+        request: Registration,
+        now: Instant,
+        rng: &dyn SecureRandom,
+    ) -> Option<Reply> {
+        self.register_with_destination(owner, None, request, now, rng)
+    }
+
+    /// 将登记绑定到路由校验得到的目的静态身份。
+    pub(crate) fn register_bound(
+        &mut self,
+        owner: [u8; 32],
+        destination: [u8; 32],
+        request: Registration,
+        now: Instant,
+        rng: &dyn SecureRandom,
+    ) -> Option<Reply> {
+        self.register_with_destination(owner, Some(destination), request, now, rng)
+    }
+
+    fn register_with_destination(
+        &mut self,
+        owner: [u8; 32],
+        destination: Option<[u8; 32]>,
         mut request: Registration,
         now: Instant,
         rng: &dyn SecureRandom,
@@ -125,32 +174,32 @@ impl Leases {
         pool.expire(now);
         let id = std::mem::take(&mut request.registration_id);
         if id != 0 {
-            let key = (self.network, id);
-            let Some(lease) = pool.entries.get_mut(&key) else {
-                return Some(Reply::Denied);
-            };
-            if lease.owner != owner || lease.request != request {
-                return Some(Reply::Denied);
-            }
-            let expires_at = now + LIFETIME;
-            let previous = std::mem::replace(&mut lease.expires_at, expires_at);
-            pool.deadlines.remove(&(previous, key));
-            pool.deadlines.insert((expires_at, key));
-            return Some(Reply::Granted(id));
+            return Some(pool.renew((self.network, id), owner, destination, request, now));
         }
         let mut member_count = 0;
-        for (&(_, id), lease) in pool.network(self.network) {
+        let mut stale = None;
+        for (&key, lease) in pool.network(self.network) {
             if lease.owner != owner {
                 continue;
             }
             if lease.request == request {
+                if lease.destination != destination {
+                    stale = Some(key);
+                    continue;
+                }
                 let remaining_ms = (lease.expires_at - now)
                     .as_nanos()
                     .div_ceil(1_000_000)
                     .min(u128::from(MAX_REMAINING_MS)) as u32;
-                return Some(Reply::Duplicate { id, remaining_ms });
+                return Some(Reply::Duplicate {
+                    id: key.1,
+                    remaining_ms,
+                });
             }
             member_count += 1;
+        }
+        if let Some(key) = stale {
+            pool.remove(key);
         }
         if member_count >= MAX_PER_MEMBER || pool.entries.len() >= MAX_PER_PROCESS {
             return Some(Reply::Capacity);
@@ -161,7 +210,7 @@ impl Leases {
             let mut random = [0; 8];
             rng.fill(&mut random).ok()?;
             let id = u64::from_le_bytes(random);
-            if id == 0 {
+            if id == 0 || stale == Some((self.network, id)) {
                 continue;
             }
             let mut pool = lock_pool(&self.pool);
@@ -174,6 +223,7 @@ impl Leases {
             if let Entry::Vacant(entry) = pool.entries.entry(key) {
                 entry.insert(Lease {
                     owner,
+                    destination,
                     request,
                     expires_at,
                 });
@@ -206,24 +256,26 @@ impl Leases {
         now: Instant,
         allows: impl Fn([u8; 32], Target) -> bool,
     ) {
-        self.retain_registrations(now, |owner, request| allows(owner, request.target));
+        self.retain_registrations(now, |owner, request, _| allows(owner, request.target));
     }
 
     pub(crate) fn retain_registrations(
         &mut self,
         now: Instant,
-        allows: impl Fn([u8; 32], Registration) -> bool,
+        allows: impl Fn([u8; 32], Registration, Option<[u8; 32]>) -> bool,
     ) {
         let registrations: Vec<_> = {
             let mut pool = lock_pool(&self.pool);
             pool.expire(now);
             pool.network(self.network)
-                .map(|(&key, lease)| (key, lease.owner, lease.request))
+                .map(|(&key, lease)| (key, lease.owner, lease.request, lease.destination))
                 .collect()
         };
         let removed: Vec<_> = registrations
             .into_iter()
-            .filter_map(|(key, owner, request)| (!allows(owner, request)).then_some(key))
+            .filter_map(|(key, owner, request, destination)| {
+                (!allows(owner, request, destination)).then_some(key)
+            })
             .collect();
         if removed.is_empty() {
             return;
@@ -426,6 +478,76 @@ mod tests {
         let pool = Arc::clone(&leases.pool);
         leases.retain_authorized(now, |_, _| lock_pool(&pool).entries.is_empty());
         assert!(lock_pool(&pool).entries.is_empty());
+    }
+
+    #[test]
+    fn renewal_requires_the_original_destination_identity() {
+        let now = Instant::now();
+        let rng = SystemRandom::new();
+        let mut leases = Leases::isolated();
+        let owner = [1; 32];
+        let destination = [2; 32];
+        let replacement = [3; 32];
+        let mut request = subnet_request(1);
+        let id = granted(leases.register_bound(owner, destination, request, now, &rng));
+        request.registration_id = id;
+        assert_eq!(
+            leases.register_bound(owner, destination, request, now, &rng),
+            Some(Reply::Granted(id))
+        );
+        assert_eq!(
+            leases.register_bound(replacement, replacement, request, now, &rng),
+            Some(Reply::Denied)
+        );
+        assert!(leases.has_registration(owner, request, now));
+        assert_eq!(
+            leases.register_bound(owner, replacement, request, now, &rng),
+            Some(Reply::Denied)
+        );
+        assert!(!leases.has_registration(owner, request, now));
+        assert_eq!(
+            leases.register_bound(owner, destination, request, now, &rng),
+            Some(Reply::Denied)
+        );
+    }
+
+    #[test]
+    fn replacing_the_destination_identity_reuses_the_slot_but_allocates_a_new_id() {
+        let now = Instant::now();
+        let rng = SystemRandom::new();
+        let mut leases = Leases::isolated();
+        let owner = [1; 32];
+        let destination = [2; 32];
+        let replacement = [3; 32];
+        let request = subnet_request(1);
+        let old_id = granted(leases.register_bound(owner, destination, request, now, &rng));
+        for host in 2..=MAX_PER_MEMBER as u8 {
+            granted(leases.register_bound(owner, destination, subnet_request(host), now, &rng));
+        }
+
+        let id = granted(leases.register_bound(owner, replacement, request, now, &rng));
+        let old_request = Registration {
+            registration_id: old_id,
+            ..request
+        };
+        assert_ne!(id, old_id);
+        assert!(!leases.has_registration(owner, old_request, now));
+        assert_eq!(
+            leases.register_bound(owner, replacement, request, now, &rng),
+            Some(Reply::Duplicate {
+                id,
+                remaining_ms: MAX_REMAINING_MS,
+            })
+        );
+        assert_eq!(
+            leases.register_bound(owner, replacement, old_request, now, &rng),
+            Some(Reply::Denied)
+        );
+        let extra = subnet_request(MAX_PER_MEMBER as u8 + 1);
+        assert_eq!(
+            leases.register_bound(owner, replacement, extra, now, &rng),
+            Some(Reply::Capacity)
+        );
     }
 
     #[test]

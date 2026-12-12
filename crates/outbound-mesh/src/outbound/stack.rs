@@ -1325,25 +1325,25 @@ mod tests {
 
     #[test]
     fn waypoint_grant_removal_and_retirement_revoke_without_polling_the_driver() {
-        use driver::waypoint::tests::{enabled, has, seed, settings, FIRST};
+        use driver::waypoint::tests::{enabled, has, seed, settings, with_isolated_leases, FIRST};
 
         let mut settings = settings();
         let allowed = enabled(&settings, &[FIRST]);
         let denied = enabled(&settings, &[]);
         settings.bidirectional_waypoint = allowed.clone();
         let instance = Instance::new(settings).unwrap();
-        let updates = instance.lock().bidirectional_waypoint.subscribe();
+        let updates = with_isolated_leases(instance.lock().bidirectional_waypoint.subscribe());
         let now = Instant::now();
 
         let first = seed(&updates, 11, FIRST, now);
-        assert!(has(&updates, first));
+        assert!(has(&updates, first, now));
         instance.set_bidirectional_waypoint(denied);
-        assert!(!has(&updates, first));
+        assert!(!has(&updates, first, now));
         instance.set_bidirectional_waypoint(allowed.clone());
         let current = seed(&updates, 11, FIRST, now);
-        assert!(has(&updates, current));
+        assert!(has(&updates, current, now));
         instance.retire();
-        assert!(!has(&updates, current));
+        assert!(!has(&updates, current, now));
         instance.set_bidirectional_waypoint(allowed);
         assert!(!instance.bidirectional_waypoint().enabled);
     }

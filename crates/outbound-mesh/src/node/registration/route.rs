@@ -11,7 +11,7 @@ impl Node {
         &self,
         source: u32,
         request: Registration,
-    ) -> Result<(), RegistrationRouteError> {
+    ) -> Result<[u8; LEN], RegistrationRouteError> {
         use RegistrationRouteError::{Denied as Refused, Unavailable};
 
         if self.routes.is_flood(target_address(request.target)) {
@@ -28,7 +28,10 @@ impl Node {
         self.next_hop_conn(peer, latency).is_some()
     }
 
-    fn registration_target(&self, request: Registration) -> Result<(), RegistrationRouteError> {
+    fn registration_target(
+        &self,
+        request: Registration,
+    ) -> Result<[u8; LEN], RegistrationRouteError> {
         use RegistrationRouteError::{Denied as Refused, Unavailable};
 
         let final_peer = PeerId(request.final_peer_id);
@@ -78,15 +81,28 @@ impl Node {
                 RouteTable::check_advertised_subnet(&prefix, address).map_err(|_| Refused)
             }
             _ => Err(Refused),
+        }?;
+        // 地址和节点编号可被另一身份接用，登记只对当前目的公钥有效。
+        let key = self.peer_static(final_peer.0).ok_or(Refused)?;
+        let bound = self.bound_key(final_peer.0);
+        if self.settings.admits(&key) && bound.is_none_or(|bound| bound == key) {
+            Ok(key)
+        } else {
+            Err(Refused)
         }
     }
 
     pub(in crate::node) fn revalidate_registrations(&self, now: Instant) {
         let serving = !self.withdrawn && !self.waits_for_native_keys();
         let mut authority = self.waypoint_authority();
-        authority.leases.retain_registrations(now, |owner, request| {
-            serving && self.settings.admits(&owner) && self.registration_target(request).is_ok()
-        });
+        authority
+            .leases
+            .retain_registrations(now, |owner, request, destination| {
+                serving
+                    && self.settings.admits(&owner)
+                    && destination.is_some()
+                    && self.registration_target(request).ok() == destination
+            });
     }
 
     pub(in crate::node) fn check_mesh_delivery(

@@ -106,16 +106,16 @@ impl Node {
                     // 登记不存在。其他身份或目标的登记也只返回此结果。
                     return Ok(Reply::Denied.encode());
                 }
-                match self.registration_route(session.peer, request) {
-                    Ok(()) => {}
+                let destination = match self.registration_route(session.peer, request) {
+                    Ok(key) => key,
                     Err(RegistrationRouteError::Denied) => return Ok(Reply::Denied.encode()),
                     Err(RegistrationRouteError::Unavailable) => {
                         return Err(RpcError::Other("登记路由不可用".into()));
                     }
-                }
+                };
                 let reply = authority
                     .leases
-                    .register(session.identity, request, now, rng)
+                    .register_bound(session.identity, destination, request, now, rng)
                     .ok_or_else(|| RpcError::Other("登记失败".into()))?;
                 Ok(reply.encode())
             }
