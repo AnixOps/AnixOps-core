@@ -61,8 +61,7 @@ pub const USED_WINDOW: Duration = Duration::from_secs(60);
 pub const ECHO_PAIR_RATE: u32 = 32;
 /// Echoes per second for the whole process.
 pub const ECHO_RATE: u32 = 1024;
-/// Echoes per outer sender per second once the global bucket is below
-/// half.
+/// 全局令牌桶低于半满时，每个外层发送方的每秒回显上限。
 pub const ECHO_SOURCE_RATE: u32 = 64;
 /// Path errors per second for the whole process (spec §17.2.5 rule 6).
 pub const ERROR_RATE: u32 = 64;
@@ -131,8 +130,8 @@ pub enum Answer {
 #[derive(Clone, Debug)]
 struct CapEntry {
     capability: Capability,
-    /// The route information version (spec §12.3 field 9) when the last
-    /// query went out.
+    bidirectional: bool,
+    /// 上一次发起查询时的路由信息版本（§12.3 字段 9）。
     version: Option<u32>,
     /// When to query next; `None` while a query is out.
     due: Option<Instant>,
@@ -211,10 +210,7 @@ impl CapCache {
             .is_some_and(|at| now.saturating_duration_since(*at) < FORWARDING_PROTECTION)
     }
 
-    /// Adds an entry for `id`, due at once, making room by dropping the
-    /// least recently used entry that is neither on a path of this node
-    /// (`kept`), nor protected, nor being asked. `false` when the cache is
-    /// full of such entries.
+    /// 添加可立即查询的缓存项。满时淘汰最近最少使用且无路径占用、无保护、无查询的项。
     fn insert(&mut self, id: u32, kept: &BTreeSet<u32>, now: Instant) -> bool {
         if self.entries.contains_key(&id) {
             return true;
@@ -239,6 +235,7 @@ impl CapCache {
             id,
             CapEntry {
                 capability: Capability::Pending,
+                bidirectional: false,
                 version: None,
                 due: Some(now),
                 asking: false,
@@ -291,8 +288,7 @@ impl CapCache {
         }
     }
 
-    /// Asks `id` again as soon as a slot is free (error code 3, a changed
-    /// route information version).
+    /// 请求在查询槽可用时重新查询（错误码 3 或路由信息版本变化）。
     pub fn requery(&mut self, id: u32, now: Instant) {
         if let Some(entry) = self.entries.get_mut(&id) {
             if !entry.asking {
@@ -301,8 +297,7 @@ impl CapCache {
         }
     }
 
-    /// Drops what no longer is in the topology (spec §17.2.4), and stale
-    /// protection marks.
+    /// 清除已离开拓扑的节点记录和过期保护标记（§17.2.4）。
     pub fn retain(&mut self, in_topology: impl Fn(u32) -> bool, now: Instant) {
         self.entries.retain(|id, _| in_topology(*id));
         self.queue.retain(|(_, id)| in_topology(*id));
@@ -408,8 +403,7 @@ impl CapCache {
         self.queue.iter().position(|(from, _)| *from == source)
     }
 
-    /// Records how the query for `id` ended and when to ask again (spec
-    /// §17.2.4). Returns whether the capability changed.
+    /// 记录查询结果并安排刷新，返回任一能力是否变化（§17.2.4）。
     pub fn answered(&mut self, id: u32, answer: Answer, now: Instant) -> bool {
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
@@ -423,6 +417,8 @@ impl CapCache {
             Answer::InvalidService => Capability::Unsupported,
             Answer::Failed => Capability::Unknown,
         };
+        let bidirectional = capability == Capability::Supported
+            && matches!(answer, Answer::Capabilities(caps) if caps.bidirectional);
         let wait = match capability {
             Capability::Supported | Capability::NotRelay => {
                 entry.failures = 0;
@@ -445,8 +441,9 @@ impl CapCache {
             }
         };
         entry.due = Some(now + wait);
-        let changed = entry.capability != capability;
+        let changed = (entry.capability, entry.bidirectional) != (capability, bidirectional);
         entry.capability = capability;
+        entry.bidirectional = bidirectional;
         changed
     }
 }
@@ -823,6 +820,10 @@ impl PathRuntime {
 
     pub fn capability(&self, id: u32) -> Capability {
         self.caps.capability(id)
+    }
+
+    pub fn supports_bidirectional(&self, id: u32) -> bool {
+        matches!(self.caps.entries.get(&id), Some(entry) if entry.bidirectional)
     }
 
     /// Node IDs on this node's paths: their cache entries are kept.
@@ -1895,6 +1896,7 @@ mod tests {
             version: 0,
             max_waypoints: 0,
             relay: true,
+            bidirectional: false,
         });
         answer_all(&mut plain, &world, |_| plain_answer, t0);
         let status = plain.status(&world, t0);

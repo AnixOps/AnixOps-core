@@ -483,6 +483,7 @@ pub struct Node {
     withdrawn: bool,
     /// Custom paths and the capability cache (spec §17.2).
     paths: PathRuntime,
+    leases: waypoint::leases::Leases,
     /// Which members are connected to on this node's own initiative, and
     /// the state of each (spec §20.2).
     direct: Connector,
@@ -854,6 +855,7 @@ impl Node {
             neighbours_since: None,
             withdrawn: false,
             paths,
+            leases: waypoint::leases::Leases::default(),
             direct: Connector::new(direct::always_attempts(settings.kind, settings.role))
                 .with_p2p(settings.p2p),
             listeners: Vec::new(),
@@ -1195,6 +1197,7 @@ impl Node {
         self.sync.set_admitted(admitted_keys(&self.settings));
         self.announce_nat(now);
         self.sessions = Sessions::new();
+        self.leases = waypoint::leases::Leases::default();
         self.reassembler = Reassembler::new();
         self.calls.clear();
         self.punches.clear();
@@ -1577,13 +1580,9 @@ impl Node {
             self.forward(packet);
             return;
         }
-        // The session follows the arrival path (spec §8.7): the relay
-        // session for a packet relayed to us, the direct one for a packet
-        // from the neighbour itself. A direct neighbour's packet may still
-        // arrive relayed under the direct session, as the inner packet of a
-        // custom path does (spec §17.2.5), or while the direct connection
-        // comes up or goes: then the other session is tried too, without
-        // counting a failure unless both fail (review of #376, M2).
+        // Prefer the session for the arrival path (spec §8.7). Try both
+        // sessions for a direct neighbour's relayed packet and count a
+        // failure only if both fail (review of #376, M2).
         let direct =
             (header.from != neighbour && self.is_neighbour(header.from)).then_some(header.from);
         let mut crypto = self.crypto();
@@ -1631,7 +1630,7 @@ impl Node {
                 self.waypoint_packet(conn, neighbour, &inbound.header, &inbound.payload, rng, now)
             }
             packet_type::RPC_REQ | packet_type::RPC_RESP => {
-                self.rpc_piece(from, neighbour, &inbound.payload, rng, now)
+                self.rpc_piece(&inbound, neighbour, rng, now)
             }
             packet_type::RELAY_HANDSHAKE => self.relay_msg1(from, &inbound.payload, rng, now),
             packet_type::RELAY_HANDSHAKE_ACK => self.relay_msg2(from, &inbound.payload, now),
@@ -2419,6 +2418,7 @@ fn fair_share(lists: &[Vec<IpNet>], limit: usize) -> (Vec<IpNet>, usize) {
 mod advertise;
 mod paths;
 mod punch;
+mod registration;
 mod rpc;
 
 #[cfg(test)]
