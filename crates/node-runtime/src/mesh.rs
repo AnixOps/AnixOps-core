@@ -371,6 +371,14 @@ fn parse_with_bidirectional(body: &[u8], bidirectional: bool) -> Result<MeshRequ
             "at most {MAX_MANAGED_NETWORKS} mesh networks are allowed"
         ));
     }
+    // 同名父字段可能覆盖整段授权，不能根据转换后的字段决定是否检查。
+    forwarding::require_unique_keys(raw).map_err(|_| {
+        if body.legacy_forwarding.is_some() {
+            "legacy_forwarding: network settings must have unique keys"
+        } else {
+            "组网请求中的字段名不得重复"
+        }
+    })?;
     if !bidirectional && body.networks.iter().any(has_bidirectional_config) {
         return Err(BIDIRECTIONAL_UNSUPPORTED.into());
     }
@@ -444,9 +452,6 @@ fn parse_with_bidirectional(body: &[u8], bidirectional: bool) -> Result<MeshRequ
         Some(section) => forwarding_wire::decode(section.get(), &networks, &declared)
             .map_err(|reason| format!("legacy_forwarding: {reason}"))?,
     };
-    if !legacy_forwarding.is_empty() {
-        forwarding::require_unique_network_keys(raw)?;
-    }
     Ok(MeshRequest {
         networks,
         backbone,
@@ -537,6 +542,19 @@ mod tests {
             "node": {"address": "10.150.0.5/16", "role": "full", "listen": [{"transport": "tcp", "port": 11010}]},
             "peers": [{"server": "203.0.113.10", "port": 11010, "transport": "tcp"}]
         })
+    }
+
+    #[test]
+    fn duplicate_waypoint_fields_are_rejected_before_applying_a_replacement() {
+        let mut item = network("mesh-aa", "willow");
+        item["node"]["bidirectional_waypoint"] = json!({"enabled": false, "grants": []});
+        let body = json!({"networks": [item]}).to_string();
+        assert!(parse_with_bidirectional(body.as_bytes(), true).is_ok());
+        let duplicate = body.replace(r#""grants":[]"#, r#""grants":[{}],"grants":[]"#);
+        let error = parse_with_bidirectional(duplicate.as_bytes(), true)
+            .err()
+            .unwrap();
+        assert_eq!(error, "组网请求中的字段名不得重复");
     }
 
     fn put_region(networks: Vec<Value>, region: Value) -> Result<MeshRequest, String> {

@@ -10,6 +10,24 @@ use crate::waypoint::Payload;
 use crate::wire::header::LATENCY_FIRST_MAX_COUNTER;
 
 impl Node {
+    /// 返回已建立的直连或中继安全会话所验证的对端静态公钥。
+    #[cfg(any(test, feature = "runtime"))]
+    pub(crate) fn authenticated_static_key(&self, peer: u32) -> Option<[u8; LEN]> {
+        // 握手校验准入，set_native_keys 同步撤销失去准入资格的会话。
+        // 即使名单含 4096 项，每名成员也最多查询两次会话表。
+        [Namespace::Direct, Namespace::Relay]
+            .into_iter()
+            .find_map(|namespace| {
+                let session = self.sessions.get(&SessionKey {
+                    namespace,
+                    network: self.local.network_name.clone(),
+                    peer_id: peer,
+                })?;
+                (namespace != Namespace::Direct || session.connections() > 0)
+                    .then_some(session.peer_static())
+            })
+    }
+
     /// An IP packet for node `to`, on the custom path it matches if any
     /// (spec §17.2.2, §17.2.5).
     pub(super) fn send_data(&mut self, to: u32, packet: &[u8], now: Instant) -> bool {

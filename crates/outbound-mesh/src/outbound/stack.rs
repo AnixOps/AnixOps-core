@@ -35,7 +35,7 @@ use super::ping::{self, ReplyKey};
 
 use crate::config::BidirectionalWaypoint;
 use crate::dns::DnsSettings;
-use crate::driver::{self, Channels, Listeners, Snapshot, WaypointUpdates};
+use crate::driver::{self, Channels, Listeners, Snapshot, WaypointSender};
 use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
 
@@ -293,7 +293,7 @@ struct Core {
     /// The custom paths in force: the settings' list or the local override
     /// (`mesh_set_paths`), changed without a restart.
     paths: watch::Sender<Vec<CustomPath>>,
-    bidirectional_waypoint: watch::Sender<(u64, BidirectionalWaypoint)>,
+    bidirectional_waypoint: WaypointSender,
     /// The route policy in force: the settings' or the local override
     /// (`mesh_set_policy`), changed without a restart.
     route_policy: watch::Sender<RoutePolicy>,
@@ -349,7 +349,7 @@ impl Instance {
         let (dns, _) = watch::channel(settings.dns.clone());
         let (paths, _) = watch::channel(settings.paths.clone());
         let initial = settings.bidirectional_waypoint.clone();
-        let (bidirectional_waypoint, _) = watch::channel((0, initial));
+        let bidirectional_waypoint = WaypointSender::new(initial);
         let (route_policy, _) = watch::channel(settings.route_policy);
         let (snapshot, _) = watch::channel(Snapshot::default());
         Arc::new(Self {
@@ -516,23 +516,12 @@ impl Instance {
 
     /// 热替换已校验的双向途经点配置。
     pub(super) fn set_bidirectional_waypoint(&self, value: BidirectionalWaypoint) {
-        self.lock()
-            .bidirectional_waypoint
-            .send_if_modified(|(generation, current)| {
-                if *current == value {
-                    return false;
-                }
-                if current.enabled != value.enabled {
-                    *generation = generation.wrapping_add(1);
-                }
-                *current = value;
-                true
-            });
+        self.lock().bidirectional_waypoint.replace(value);
     }
 
     /// 返回本实例的双向途经点配置。
     pub fn bidirectional_waypoint(&self) -> BidirectionalWaypoint {
-        self.lock().bidirectional_waypoint.borrow().1.clone()
+        self.lock().bidirectional_waypoint.current()
     }
 
     /// The route policy in force, `mesh_set_policy` applied: a running
@@ -870,6 +859,14 @@ impl Instance {
         }
         core.running = false;
         core.failure = Some(failure);
+        // 保留诊断信息，在下一次启动前清除本次会话认证的成员公钥。
+        self.snapshot.send_if_modified(|snapshot| {
+            let mut changed = false;
+            for member in &mut snapshot.members {
+                changed |= member.authenticated_static_key.take().is_some();
+            }
+            changed
+        });
         core.shutdown = None;
         core.to_driver = None;
         core.stack.abort_all();
@@ -920,9 +917,8 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
         // (`mesh_set_paths`, `mesh_set_policy`).
         let paths = core.paths.subscribe();
         settings.paths = paths.borrow().clone();
-        let receiver = core.bidirectional_waypoint.subscribe();
-        let (generation, value) = receiver.borrow().clone();
-        settings.bidirectional_waypoint = value;
+        let waypoint_updates = core.bidirectional_waypoint.subscribe();
+        settings.bidirectional_waypoint = core.bidirectional_waypoint.current();
         let route_policy = core.route_policy.subscribe();
         settings.route_policy = *route_policy.borrow();
         Channels {
@@ -933,10 +929,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
             native_keys: core.native_keys.subscribe(),
             dns,
             paths,
-            waypoint_updates: Some(WaypointUpdates {
-                receiver,
-                generation,
-            }),
+            waypoint_updates: Some(waypoint_updates),
             route_policy,
             host_groups,
             route_overrides: core.route_overrides.subscribe(),
@@ -1235,6 +1228,30 @@ mod tests {
         config.validate().unwrap()
     }
 
+    #[tokio::test]
+    async fn stopped_driver_does_not_carry_member_keys_into_the_next_run() {
+        let instance = Instance::new(settings()).unwrap();
+        let member = driver::Member {
+            authenticated_static_key: Some(driver::MemberStaticKey([7; 32])),
+            ..Default::default()
+        };
+        instance.pretend(Snapshot {
+            members: vec![member.clone(), member],
+            ..Default::default()
+        });
+        let snapshots = instance.snapshot();
+        let run = instance.lock().run;
+        instance.stopped(run, Failure::Stopped);
+        assert!(snapshots.has_changed().unwrap());
+        instance.ensure_running().unwrap();
+        let current = snapshots.borrow();
+        assert_eq!(current.members.len(), 2);
+        assert!(current
+            .members
+            .iter()
+            .all(|member| member.authenticated_static_key.is_none()));
+    }
+
     /// The values in force start as the settings' and change while the
     /// instance exists, as `mesh_set_paths` and `mesh_set_policy` need; a
     /// driver subscribes to them under the lock and so starts with the
@@ -1282,13 +1299,8 @@ mod tests {
         let mut on = off.clone();
         on.enabled = true;
         instance.set_bidirectional_waypoint(on.clone());
-        let receiver = instance.lock().bidirectional_waypoint.subscribe();
-        let (generation, value) = receiver.borrow().clone();
-        let mut updates = WaypointUpdates {
-            receiver,
-            generation,
-        };
-        settings.bidirectional_waypoint = value;
+        let mut updates = instance.lock().bidirectional_waypoint.subscribe();
+        settings.bidirectional_waypoint = instance.bidirectional_waypoint();
         let now = Instant::now();
         let rng = SystemRandom::new();
         let key = KeyPair::generate(&rng).unwrap();
