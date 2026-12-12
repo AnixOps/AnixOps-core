@@ -17,6 +17,8 @@ const RENEWAL_PERIOD: Duration = Duration::from_secs(20);
 const MAX_PER_MEMBER: usize = 64;
 const MAX_PER_PROCESS: usize = 4096;
 
+pub mod initiator;
+
 // 网络实例编号、线上登记编号。
 type LeaseKey = (u64, u64);
 
