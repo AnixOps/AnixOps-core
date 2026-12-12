@@ -122,7 +122,10 @@ async fn disabled_paths_refuse_grants_and_enabled_paths_do_not_persist_them() {
     drop(mesh);
 
     let mesh = open(&dir).unwrap().with_paths(true);
-    let pending = mesh.apply(vec![waypoint_network(None)], None).await.unwrap();
+    let pending = mesh
+        .apply(vec![waypoint_network(None)], None)
+        .await
+        .unwrap();
     assert!(matches!(
         lock(&mesh.inner.networks)[0].state,
         State::Waiting(_)
