@@ -457,6 +457,7 @@ pub(crate) fn bump(counter: &AtomicU64) {
 
 pub struct Tunnel {
     packet_tx: mpsc::Sender<Vec<u8>>,
+    candidates: Option<(mpsc::Sender<Vec<u8>>, Arc<Dispatcher>)>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
     stats: Arc<TunnelStats>,
@@ -505,13 +506,24 @@ impl Tunnel {
         let interceptor_background = interceptor
             .clone()
             .and_then(|interceptor| interceptor.background());
-        Self::launch(workers, move |packet_rx, stats| {
-            spawn_tasks(settings, dispatcher, interceptor, sink, packet_rx, stats)?;
+        let (candidates_tx, candidates_rx) = mpsc::channel(INPUT_QUEUE_PACKETS);
+        let candidate_dispatcher = dispatcher.clone();
+        let mut tunnel = Self::launch(workers, move |packet_rx, stats| {
+            spawn_tasks(
+                settings,
+                dispatcher,
+                interceptor,
+                sink,
+                (packet_rx, candidates_rx),
+                stats,
+            )?;
             for background in [background, interceptor_background].into_iter().flatten() {
                 tokio::spawn(background);
             }
             Ok(())
-        })
+        })?;
+        tunnel.candidates = Some((candidates_tx, candidate_dispatcher));
+        Ok(tunnel)
     }
 
     /// Starts a WireGuard tunnel to one peer. Resolving the endpoint and
@@ -565,6 +577,7 @@ impl Tunnel {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 packet_tx,
+                candidates: None,
                 shutdown_tx: Some(shutdown_tx),
                 thread: Some(thread),
                 stats,
@@ -583,16 +596,12 @@ impl Tunnel {
     /// Queues one IP packet from the TUN side. Returns `false` when the packet
     /// was dropped because the queue is full or the tunnel stopped.
     pub fn input_packet(&self, packet: &[u8]) -> bool {
-        if packet.is_empty() {
-            return false;
-        }
-        bump(&self.stats.packets_in);
-        if self.packet_tx.try_send(packet.to_vec()).is_ok() {
-            true
-        } else {
-            bump(&self.stats.packets_in_dropped);
-            false
-        }
+        crate::echo::enqueue_input_packet(
+            &self.packet_tx,
+            self.candidates.as_ref(),
+            packet,
+            &self.stats,
+        )
     }
 
     pub fn stats(&self) -> TunnelStatsSnapshot {
@@ -626,7 +635,7 @@ fn spawn_tasks(
     dispatcher: Arc<Dispatcher>,
     interceptor: Option<Arc<dyn FlowInterceptor>>,
     sink: Arc<dyn PacketWriter>,
-    packet_rx: mpsc::Receiver<Vec<u8>>,
+    input: (mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
     stats: Arc<TunnelStats>,
 ) -> io::Result<()> {
     let (stack, runner, udp_socket, tcp_listener) = StackBuilder::default()
@@ -676,9 +685,10 @@ fn spawn_tasks(
         }
     });
 
+    let (packet_rx, candidates_rx) = input;
     tokio::spawn(
         crate::echo::Ingress::new(dispatcher.clone(), raw_sink.clone(), stats.clone())
-            .run(packet_rx, stack_sink),
+            .run(packet_rx, candidates_rx, stack_sink),
     );
 
     // UDP flows to QUIC's port ask the interceptor first.

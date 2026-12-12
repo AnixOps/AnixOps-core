@@ -633,13 +633,10 @@ impl RouteTable {
             IpAddr::V4(v4) => {
                 v4.is_multicast()
                     || v4.is_broadcast()
-                    || self.virtual_subnets.iter().any(|subnet| {
-                        subnet.is_ipv4()
-                            && subnet.prefix() <= 30
-                            && subnet.contains(IpAddr::V4(v4))
-                            && !subnet.is_host(IpAddr::V4(v4))
-                            && IpAddr::V4(v4) != subnet.network()
-                    })
+                    || self
+                        .virtual_subnets
+                        .iter()
+                        .any(|subnet| subnet.is_directed_broadcast(IpAddr::V4(v4)))
             }
             IpAddr::V6(v6) => v6.is_multicast(),
         }

@@ -320,6 +320,12 @@ pub trait TcpOutbound: Send + Sync {
         })
     }
 
+    /// Whether `dst` is a directed broadcast of this mesh's virtual subnet.
+    /// This check uses the outbound's settings without starting a driver.
+    fn is_mesh_broadcast(&self, _dst: IpAddr) -> bool {
+        false
+    }
+
     /// Classifies an original UDP datagram or TCP SYN on this mesh outbound.
     /// `Ok(None)` lets a terminal packet enter the regular transport stack.
     /// A measurement consumes the packet and returns the verified hop address

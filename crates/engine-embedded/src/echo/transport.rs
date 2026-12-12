@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use engine_outbound::TargetAddr;
-use futures::stream::FuturesOrdered;
+use futures::stream::FuturesUnordered;
 use futures::{Sink, SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -15,12 +15,77 @@ use super::{is_unicast, EchoProxy};
 use crate::connections::{Dispatcher, ManagedMeshFlow};
 use crate::icmp::{echo_error, error_quote_len};
 use crate::routing::RouteInfo;
-use crate::tunnel::{PacketWriter, TunnelStats};
+use crate::tunnel::{bump, PacketWriter, TunnelStats};
 
 mod packet;
+#[cfg(all(test, feature = "mesh"))]
+mod saturation;
 
 const MAX_CLASSIFY: usize = 128;
 const HOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+// The originating counter starts at one. Each permitted relay adds one
+// hop, followed by the destination node and possibly the first subnet hop.
+#[cfg(feature = "mesh")]
+const MAX_MESH_DESTINATION_HOP: Option<u8> =
+    Some(outbound_mesh::wire::header::MAX_FORWARD_COUNTER + 2);
+#[cfg(not(feature = "mesh"))]
+const MAX_MESH_DESTINATION_HOP: Option<u8> = None;
+
+fn probe_request(packet: &[u8]) -> Option<packet::Request> {
+    let max_hop = MAX_MESH_DESTINATION_HOP?;
+    let hop_offset = match packet.first()? >> 4 {
+        4 => 8,
+        6 => 7,
+        _ => return None,
+    };
+    if *packet.get(hop_offset)? >= max_hop {
+        return None;
+    }
+    packet::parse(packet)
+}
+
+fn mesh_flow(dispatcher: &Dispatcher, target: &TargetAddr) -> Option<ManagedMeshFlow> {
+    dispatcher
+        .routed_outbound()
+        .and_then(|routed| routed.mesh_flow(target))
+        .or_else(|| dispatcher.managed_mesh_flow(target))
+}
+
+fn candidate(
+    dispatcher: &Dispatcher,
+    packet: &[u8],
+) -> Option<(packet::Request, TargetAddr, ManagedMeshFlow)> {
+    let request = probe_request(packet)?;
+    let target = TargetAddr::Ip(SocketAddr::new(request.dst, 0));
+    let flow = mesh_flow(dispatcher, &target)?;
+    if flow.1.is_mesh_broadcast(request.dst) {
+        return None;
+    }
+    Some((request, target, flow))
+}
+
+pub(crate) fn enqueue_input_packet(
+    input: &mpsc::Sender<Vec<u8>>,
+    candidates: Option<&(mpsc::Sender<Vec<u8>>, Arc<Dispatcher>)>,
+    packet: &[u8],
+    stats: &TunnelStats,
+) -> bool {
+    if packet.is_empty() {
+        return false;
+    }
+    bump(&stats.packets_in);
+    let sender = match candidates {
+        Some((sender, dispatcher)) if candidate(dispatcher, packet).is_some() => sender,
+        _ => input,
+    };
+    if sender.try_send(packet.to_vec()).is_ok() {
+        true
+    } else {
+        bump(&stats.packets_in_dropped);
+        false
+    }
+}
 
 pub(crate) struct Ingress {
     dispatcher: Arc<Dispatcher>,
@@ -46,58 +111,56 @@ impl Ingress {
     pub(crate) async fn run(
         self,
         mut input: mpsc::Receiver<Vec<u8>>,
+        mut candidates: mpsc::Receiver<Vec<u8>>,
         mut stack: impl Sink<Vec<u8>> + Unpin,
     ) {
         let ingress = Arc::new(self);
-        let mut pending = FuturesOrdered::new();
+        let mut pending = FuturesUnordered::new();
+        let mut input_open = true;
+        let mut candidates_open = true;
         loop {
-            let packet = tokio::select! {
-                biased;
-                ready = pending.next(), if !pending.is_empty() => {
-                    let Some(Some((packet, target, route))) = ready else {
+            let ready = tokio::select! {
+                ready = pending.next(), if !pending.is_empty() => ready,
+                packet = input.recv(), if input_open => {
+                    let Some(packet) = packet else {
+                        input_open = false;
                         continue;
                     };
-                    if !ingress.is_current(&target, &route) {
-                        continue;
-                    }
-                    packet
-                }
-                packet = input.recv() => {
-                    let Some(packet) = packet else { break };
-                    if ingress.echo.intercept(
+                    if !ingress.echo.intercept(
                         &packet, &ingress.dispatcher, &ingress.sink, &ingress.stats,
                     ) {
-                        continue;
+                        let _ = stack.send(packet).await;
                     }
-                    if let Some(request) = packet::parse(&packet) {
-                        let target = TargetAddr::Ip(SocketAddr::new(request.dst, 0));
-                        if let Some(flow) = ingress.mesh_flow(&target) {
-                            // Classify in parallel and release terminal mesh packets in order.
-                            if pending.len() < MAX_CLASSIFY {
-                                let deadline = Instant::now() + HOP_TIMEOUT;
-                                pending.push_back(ingress.classify(
-                                    packet, request, target, flow, deadline,
-                                ));
-                            }
-                            continue;
-                        }
-                    }
-                    packet
+                    continue;
                 }
+                // A full classifier set applies backpressure to candidates only.
+                packet = candidates.recv(), if candidates_open && pending.len() < MAX_CLASSIFY => {
+                    let Some(packet) = packet else {
+                        candidates_open = false;
+                        continue;
+                    };
+                    let selected = candidate(&ingress.dispatcher, &packet);
+                    let Some((request, target, flow)) = selected else {
+                        let _ = stack.send(packet).await;
+                        continue;
+                    };
+                    let deadline = Instant::now() + HOP_TIMEOUT;
+                    pending.push(ingress.classify(packet, request, target, flow, deadline));
+                    continue;
+                }
+                else => break,
             };
-            let _ = stack.send(packet).await;
+            let Some(Some((packet, target, route))) = ready else {
+                continue;
+            };
+            if ingress.is_current(&target, &route) {
+                let _ = stack.send(packet).await;
+            }
         }
     }
 
-    fn mesh_flow(&self, target: &TargetAddr) -> Option<ManagedMeshFlow> {
-        self.dispatcher
-            .routed_outbound()
-            .and_then(|routed| routed.mesh_flow(target))
-            .or_else(|| self.dispatcher.managed_mesh_flow(target))
-    }
-
     fn is_current(&self, target: &TargetAddr, route: &RouteInfo) -> bool {
-        self.mesh_flow(target)
+        mesh_flow(&self.dispatcher, target)
             .is_some_and(|(current, _)| current == *route)
     }
 
@@ -130,16 +193,13 @@ impl Ingress {
         .await
         .ok()?
         .ok()?;
-        if Instant::now() >= deadline {
-            return None;
-        }
         let Some(measurement) = measurement else {
             return Some((original, target, route));
         };
-        let permit = self.echo.permits.clone().try_acquire_owned().ok()?;
-        if !self.is_current(&target, &route) {
+        if Instant::now() >= deadline || !self.is_current(&target, &route) {
             return None;
         }
+        let permit = self.echo.permits.clone().try_acquire_owned().ok()?;
         let quote_len = request.packet_len.min(error_quote_len(request.src));
         let quote = original[..quote_len].to_vec();
         let ingress = self.clone();
@@ -219,7 +279,7 @@ mod tests {
         }
     }
 
-    fn frame(src: IpAddr, dst: IpAddr, hop_limit: u8) -> Vec<u8> {
+    pub(super) fn frame(src: IpAddr, dst: IpAddr, hop_limit: u8) -> Vec<u8> {
         let mut packet = Vec::new();
         match (src, dst) {
             (IpAddr::V4(src), IpAddr::V4(dst)) => {
@@ -278,16 +338,17 @@ mod tests {
         ingress.echo.is_own_address =
             |src| matches!(src.to_string().as_str(), "192.0.2.10" | "2001:db8::10");
         let (input, receiver) = mpsc::channel(8);
+        let (candidates, candidate_receiver) = mpsc::channel(8);
         let (stack, mut forwarded) = futures::channel::mpsc::channel(8);
-        let task = tokio::spawn(ingress.run(receiver, stack));
+        let task = tokio::spawn(ingress.run(receiver, candidate_receiver, stack));
         let probe = frame(src, dst, 1);
         let terminal = frame(src, dst, 2);
         let ordinary = frame(src, foreign, 1);
-        input.send(probe.clone()).await.unwrap();
-        input.send(frame(foreign, dst, 1)).await.unwrap();
-        input.send(ordinary.clone()).await.unwrap();
+        candidates.send(probe.clone()).await.unwrap();
+        candidates.send(frame(foreign, dst, 1)).await.unwrap();
+        candidates.send(ordinary.clone()).await.unwrap();
         assert_eq!(forwarded.next().await, Some(ordinary));
-        input.send(terminal.clone()).await.unwrap();
+        candidates.send(terminal.clone()).await.unwrap();
         assert_eq!(forwarded.next().await, Some(terminal));
         assert!(replies.try_recv().is_err());
         answer.notify_one();
@@ -303,6 +364,7 @@ mod tests {
             &probe[..probe.len().min(error_quote_len(src))]
         );
         drop(input);
+        drop(candidates);
         task.await.unwrap();
         assert!(forwarded.next().await.is_none());
         assert!(replies.try_recv().is_err());

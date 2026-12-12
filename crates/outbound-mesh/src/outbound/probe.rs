@@ -209,7 +209,8 @@ pub(super) async fn transport_hop(
     if hop_limit == 0 || instance.is_retired() {
         return Err(unavailable());
     }
-    if instance.settings().local_addresses().contains(&dst) {
+    let settings = instance.settings();
+    if settings.address.is_directed_broadcast(dst) || settings.local_addresses().contains(&dst) {
         return Ok(None);
     }
     let route = ProbeRoute::read(instance, dst, packet_len, deadline).await?;

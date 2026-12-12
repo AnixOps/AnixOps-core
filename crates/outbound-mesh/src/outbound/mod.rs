@@ -235,6 +235,10 @@ impl TcpOutbound for RegistryOutbound {
         })
     }
 
+    fn is_mesh_broadcast(&self, dst: IpAddr) -> bool {
+        self.settings.address.is_directed_broadcast(dst)
+    }
+
     fn transport_hop(
         &self,
         dst: IpAddr,
@@ -460,6 +464,10 @@ impl TcpOutbound for MeshOutbound {
             timeout,
             probe,
         ))
+    }
+
+    fn is_mesh_broadcast(&self, dst: IpAddr) -> bool {
+        self.instance.settings().address.is_directed_broadcast(dst)
     }
 
     fn transport_hop(

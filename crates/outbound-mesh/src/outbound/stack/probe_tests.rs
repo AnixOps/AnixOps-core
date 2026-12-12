@@ -126,3 +126,53 @@ async fn a_hop_probe_waits_for_startup_and_discards_a_changed_path() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn transport_leaves_virtual_directed_broadcasts_to_the_stack() {
+    let mut fixture = settings();
+    fixture.address = IpNet::parse("192.0.2.10/24").unwrap();
+    fixture.peers.clear();
+    let source = fixture.address.address();
+    let instance = Instance::new(fixture).unwrap();
+    let changes = instance.changes();
+    let broadcasts = ["192.0.2.255", "::ffff:192.0.2.255"];
+    let is_local: fn(std::net::IpAddr) -> bool = |_| panic!("unexpected source verification");
+
+    for text in broadcasts {
+        let dst = text.parse().unwrap();
+        let result = transport_hop(&instance, dst, 1, 60, source, is_local).await;
+        assert!(result.unwrap().is_none(), "{text}");
+    }
+    assert!(!changes.has_changed().unwrap());
+    assert!(!instance.state().0);
+
+    let (path_queries, mut queries) = mpsc::channel(1);
+    {
+        let mut core = instance.lock();
+        core.running = true;
+        core.path_queries = Some(path_queries);
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for text in broadcasts {
+            let dst = text.parse().unwrap();
+            let result = transport_hop(&instance, dst, 1, 60, source, is_local).await;
+            assert!(result.unwrap().is_none(), "{text}");
+            assert!(queries.try_recv().is_err());
+        }
+
+        for text in ["192.0.2.7", "192.0.2.0", "198.51.100.255"] {
+            let dst = text.parse().unwrap();
+            let (result, ()) = tokio::join!(
+                transport_hop(&instance, dst, 1, 60, source, is_local),
+                async {
+                    let query = queries.recv().await.unwrap();
+                    assert_eq!((query.destination, query.packet_len), (dst, 60));
+                    query.reply.send(None).unwrap();
+                }
+            );
+            assert!(result.is_err(), "{text}");
+        }
+    })
+    .await
+    .unwrap();
+}

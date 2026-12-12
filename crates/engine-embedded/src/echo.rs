@@ -21,7 +21,7 @@ use crate::icmp::{checksum, echo_error, error_quote_len, ipv4_header, ipv6_heade
 use crate::tunnel::{PacketWriter, TunnelStats};
 
 mod transport;
-pub(crate) use transport::Ingress;
+pub(crate) use transport::{enqueue_input_packet, Ingress};
 
 /// Echo requests waiting for a mesh reply at once, over all networks.
 const MAX_OUTSTANDING: usize = 64;

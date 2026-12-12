@@ -23,6 +23,7 @@
 | `crates/outbound-mesh/src/node.rs`（`VERSION_STRING = "2.6.4-compat"`） | 路由信息里通告的版本字符串，带 `-compat` 后缀以便与组网规格 §12.3 的对端互通 | 兼容平面退役：内核 1.0.0 之后，自研协议全面替代、不再支持与原版实现互通时 | 保留，退役前任何版本字符串变更须先通过 `mesh-interop` 验证 | `node.rs` 注释（规格 §12.3） |
 | `crates/engine-outbound/src/lib.rs`（`TcpOutbound::ping_hop`） | 默认实现调用已有的终点 Echo 接口，使仅实现终点回显的出站继续可用 | 无移除计划 | 长期保留 | 接口注释 |
 | `crates/engine-outbound/src/lib.rs`（`TcpOutbound::transport_hop`） | 默认实现交还原包给常规入口，供未实现中间跳取样的出站沿用正常处理 | 无移除计划 | 长期保留 | 接口注释 |
+| `crates/engine-outbound/src/lib.rs`（`TcpOutbound::is_mesh_broadcast`） | 默认返回 `false`，只有能核实定向广播的组网出站报告匹配 | 无移除计划 | 长期保留 | 接口注释 |
 | `crates/mitm-anixops-sys/src/lib.rs`（`AnixOpsCompatProfile`：Portable、Loon、Surge、QuantumultX 严格档）；`crates/mitm-policy/src/loon_plugin.rs`（M3 P0 兼容档） | 按外部脚本和插件生态的行为差异提供兼容档位 | 无移除计划 | 长期保留 | 两处模块注释 |
 
 原生证书续签与密钥轮换的过渡项是 v1 协议的常规授权规则，生命周期与 §2.6、§3.8 相同，实现在 `crates/mesh-native-graph`。
@@ -35,7 +36,7 @@
 
 `outbound-mesh/src/node/data.rs` 按 §14.1 关联通告子网的下游 ICMP 错误。关联只使用现有 Data 报文，无迁移期或移除条件。
 
-`engine-embedded/src/echo/transport/` 的 UDP 与 TCP 探测分类遵循 §14.1，无迁移期或移除条件。
+`engine-embedded/src/echo/transport/` 的 UDP 与 TCP 探测分类遵循 §14.1。跳数预算足以覆盖协议终点跳数上界的报文直接交给本地栈，组网子网定向广播沿用普通转发。两种绕行均为常规行为，无迁移期或移除条件。
 
 ## 版本承诺中的例外（不是代码，供移除时对照）
 
