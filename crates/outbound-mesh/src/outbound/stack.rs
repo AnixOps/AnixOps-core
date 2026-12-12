@@ -1350,7 +1350,8 @@ mod tests {
             };
             let reply = reply_to(&request);
             let (key, _) = ping::parse_reply(&reply).unwrap();
-            let wrong_to = ping::echo_request(other.parse().unwrap(), dst, 1, 2, b"sample").unwrap();
+            let wrong_to =
+                ping::echo_request(other.parse().unwrap(), dst, 1, 2, b"sample").unwrap();
             let wrong_payload = ping::echo_request(key.to, dst, 1, 2, b"butter").unwrap();
             instance.deliver(0, [reply_to(&wrong_to), reply_to(&wrong_payload)]);
             assert!(instance.lock().pings[&key].reply.is_some());

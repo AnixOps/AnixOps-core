@@ -226,8 +226,8 @@ impl EchoProxy {
             return true;
         };
         let is_own_address = self.is_own_address;
-        let valid_header = request.src.is_ipv6()
-            || checksum(&[&packet[..usize::from(packet[0] & 15) * 4]]) == 0;
+        let valid_header =
+            request.src.is_ipv6() || checksum(&[&packet[..usize::from(packet[0] & 15) * 4]]) == 0;
         let verified = valid_header && is_unicast(request.src) && is_own_address(request.src);
         let quote = verified.then(|| {
             let length = request.packet_len.min(time_exceeded_quote_len(request.src));

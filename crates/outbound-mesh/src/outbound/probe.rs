@@ -222,7 +222,9 @@ pub(super) async fn ping_hop(
         if time_left.is_zero() {
             return Err(unavailable());
         }
-        instance.ping(target, ident, seq, payload, time_left).await?;
+        instance
+            .ping(target, ident, seq, payload, time_left)
+            .await?;
         let (current, current_echo) = tokio::try_join!(
             path(instance, dst, packet_len),
             path(instance, target, echo_len),
