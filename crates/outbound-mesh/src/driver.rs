@@ -786,8 +786,7 @@ async fn run_inner(
             query = start::next_path_query(&mut path_queries) => {
                 if let Some(query) = query {
                     if !query.reply.is_closed() && !*shutdown.borrow() {
-                        let path = node.probe_path(query.destination, query.packet_len, Instant::now());
-                        let _ = query.reply.send(path);
+                        query.handle(&mut node, Instant::now());
                     }
                 } else {
                     path_queries = None;

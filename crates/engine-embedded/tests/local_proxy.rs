@@ -184,11 +184,13 @@ fn delay_test_reports_non_http_unreachable_and_bad_input() {
         Err(DelayError::NotHttp)
     );
 
-    let closed = TcpListener::bind(loopback()).unwrap().local_addr().unwrap();
-    assert!(matches!(
-        measure_delay(DIRECT, &format!("http://{closed}/generate_204"), WAIT),
-        Err(DelayError::Failed(_))
-    ));
+    // Reserve the port without listening so parallel tests cannot claim it.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind(loopback()).unwrap();
+    let closed = reserved.local_addr().unwrap();
+    let result = measure_delay(DIRECT, &format!("http://{closed}/generate_204"), WAIT);
+    assert!(matches!(result, Err(DelayError::Failed(_))), "{result:?}");
+    drop(reserved);
 
     // Accepts but never answers.
     let silent = TcpListener::bind(loopback()).unwrap();

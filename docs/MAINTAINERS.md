@@ -109,6 +109,8 @@
 
 首次路径查询与驱动就绪等待共用请求期限。完成回显后重新核对有效路径。`outbound-mesh/src/outbound/stack/probe_tests.rs` 覆盖驱动启动和在途路径变更。
 
+`outbound-mesh/src/node/paths/probe.rs` 在驱动发包前按原目的及原包长度重新核对单向封装路径。`outbound-mesh/src/paths/diagnostic.rs` 管理途经点 Probe 的关联和每途经点发送预算。评审核对回显身份、期限、重复回执和为预热及周期探测保留的额度。
+
 `outbound-mesh/src/outbound/stack/echo.rs` 管理 Echo 等待状态及通告子网的剩余跳数，`outbound-mesh/src/outbound/ping/error.rs` 核验下游错误及引用。只有与当次请求匹配的下游错误才交还入口。
 
 `outbound-mesh/src/node/data.rs` 在网关和起点分别关联近期子网 Echo 请求，核对请求方向和对端后才允许通告范围之外的下游 ICMP 错误通过。常规数据包及跨区转发沿用已有来源校验。

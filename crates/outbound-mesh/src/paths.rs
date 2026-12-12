@@ -17,7 +17,7 @@ use crate::net::IpNet;
 use crate::waypoint::{
     self, judge_error, Capabilities, Capability, Culprit, DestinationView, Echo, ErrorAction, Held,
     LivePath, Next, PathError, Plan, ProbeState, Reason, Transit, Verdict, WaypointContext,
-    WaypointView, ECHO_BUDGET,
+    WaypointView,
 };
 
 /// A capability query unanswered this long failed (spec §17.2.4).
@@ -748,8 +748,9 @@ pub struct PathRuntime {
     limits: Limits,
     /// Sequences in the current probe layout.
     layout: Vec<Vec<u32>>,
-    /// Probes sent through each waypoint in the current second.
-    budget: BTreeMap<u32, (Instant, u32)>,
+    budget: diagnostic::SendBudget,
+    #[cfg(feature = "runtime")]
+    samples: diagnostic::Samples,
     counters: PathCounters,
     /// Whether this network can carry type 40 at all: an inner packet must
     /// be encrypted (spec §17.2.5 rule 3), so a network without encryption
@@ -771,7 +772,9 @@ impl PathRuntime {
             sequences: BTreeMap::new(),
             limits: Limits::new(now),
             layout: Vec::new(),
-            budget: BTreeMap::new(),
+            budget: diagnostic::SendBudget::default(),
+            #[cfg(feature = "runtime")]
+            samples: diagnostic::Samples::default(),
             counters: PathCounters::default(),
             encrypted,
         }
@@ -784,6 +787,8 @@ impl PathRuntime {
     /// Replaces the path list (spec §17.2.8). A path whose target and
     /// waypoints did not change keeps its state; new ones start `pending`.
     pub fn set_paths(&mut self, paths: Vec<CustomPath>, now: Instant) {
+        #[cfg(feature = "runtime")]
+        self.samples.cancel_all();
         let mut old: Vec<Entry> = std::mem::take(&mut self.entries);
         self.entries = paths
             .iter()
@@ -896,19 +901,6 @@ impl PathRuntime {
         }
     }
 
-    /// Closes the probe rounds whose 3 s are up.
-    pub fn close_rounds(&mut self, now: Instant) {
-        for sequence in self.sequences.values_mut() {
-            while let Some(&(token, deadline)) = sequence.open.first() {
-                if deadline > now {
-                    break;
-                }
-                sequence.open.remove(0);
-                sequence.probe.finish(token);
-            }
-        }
-    }
-
     /// The probes to send now (spec §17.2.6 rules 1 and 7). Warm-up sends
     /// one a second; periodic probes go every T seconds, spread over T in
     /// the order of the sequences with a small jitter. No waypoint gets
@@ -952,8 +944,7 @@ impl PathRuntime {
             self.layout = periodic;
         }
         let second = Duration::from_secs(1);
-        self.budget
-            .retain(|_, (start, _)| now.saturating_duration_since(*start) < second);
+        self.budget.reap(now);
         let mut out = Vec::new();
         for (key, sequence) in &mut self.sequences {
             let warming = sequence.probe.warming();
@@ -964,20 +955,15 @@ impl PathRuntime {
             if !due {
                 continue;
             }
-            let full = key.iter().any(|id| {
-                self.budget
-                    .get(id)
-                    .is_some_and(|(_, sent)| *sent >= ECHO_BUDGET)
-            });
-            if full {
+            let token = random();
+            #[cfg(feature = "runtime")]
+            if self.samples.contains(token) {
+                continue;
+            }
+            if !self.budget.take(key, now) {
                 sequence.next_at = Some(now + second);
                 continue;
             }
-            for id in key {
-                let slot = self.budget.entry(*id).or_insert((now, 0));
-                slot.1 += 1;
-            }
-            let token = random();
             // When the oldest round is closed to make room, its verdict
             // shows in the next `verdict()`; `open` keeps only the rounds
             // the probe state still has open.
@@ -1480,6 +1466,7 @@ fn commit(entry: &mut Entry, candidate: Plan, by_error: bool, now: Instant) {
     }
 }
 
+mod diagnostic;
 mod selection;
 
 #[cfg(test)]

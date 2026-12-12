@@ -32,6 +32,8 @@
 
 驱动就绪等待和回显后复核路径属于实时查询的常规生命周期，无临时兼容分支。
 
+`outbound-mesh/src/paths/diagnostic.rs` 按 §14.1 和 §17.2.6 将单向途经点取样与预热及周期探测分别关联。取样沿用类型 40 Probe/Echo 线格式，无迁移期或移除条件。
+
 通告子网的 Echo 跳数与下游错误匹配遵循同一协议章节，见 `outbound-mesh/src/outbound/stack/echo.rs` 和 `outbound-mesh/src/outbound/ping/error.rs`。普通 Echo 接口继续按现有回执合同处理。两者均无迁移期。
 
 `outbound-mesh/src/node/data.rs` 按 §14.1 关联通告子网的下游 ICMP 错误。关联只使用现有 Data 报文，无迁移期或移除条件。

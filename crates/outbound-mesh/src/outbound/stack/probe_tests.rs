@@ -1,6 +1,7 @@
 use std::io;
 use std::time::Duration;
 
+use engine_outbound::PingHopReply;
 use tokio::sync::mpsc;
 
 use super::{tests::settings, Instance, IpNet, ProbePath};
@@ -8,7 +9,7 @@ use crate::outbound::{
     ping::tests::reply_to,
     probe::{ping_hop, transport_hop},
 };
-use crate::{ProbeDestination, ProbeHop, ProbeHopKind};
+use crate::{ProbeDestination, ProbeHop, ProbeHopKind, ResolvedProbe};
 
 #[tokio::test]
 async fn a_hop_probe_waits_for_startup_and_discards_a_changed_path() {
@@ -43,19 +44,24 @@ async fn a_hop_probe_waits_for_startup_and_discards_a_changed_path() {
 
     let (path_queries, mut queries) = mpsc::channel(2);
     instance.lock().path_queries = Some(path_queries);
-    let direct = ProbePath {
-        hops: vec![ProbeHop {
-            address: Some(dst),
-            kind: ProbeHopKind::Destination,
-            measured_rtt: None,
-        }],
-        destination_hop: 1,
-        destination_kind: ProbeDestination::Member,
+    let direct = ResolvedProbe {
+        path: ProbePath {
+            hops: vec![ProbeHop {
+                address: Some(dst),
+                kind: ProbeHopKind::Destination,
+                measured_rtt: None,
+            }],
+            destination_hop: 1,
+            destination_kind: ProbeDestination::Member,
+        },
+        peer: 7,
+        forwarding: vec![7],
     };
     let relay = "192.0.2.3".parse().unwrap();
     let mut relayed = direct.clone();
-    relayed.destination_hop = 2;
-    relayed.hops.insert(
+    relayed.path.destination_hop = 2;
+    relayed.forwarding.insert(0, 3);
+    relayed.path.hops.insert(
         0,
         ProbeHop {
             address: Some(relay),
@@ -84,7 +90,9 @@ async fn a_hop_probe_waits_for_startup_and_discards_a_changed_path() {
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
 
     let mut echo = direct;
-    echo.hops[0].address = Some(relay);
+    echo.path.hops[0].address = Some(relay);
+    echo.peer = 3;
+    echo.forwarding[0] = 3;
     tokio::time::timeout(timeout, async {
         for limit in [2, 1] {
             let is_local: fn(std::net::IpAddr) -> bool = if limit == 2 {
@@ -121,6 +129,136 @@ async fn a_hop_probe_waits_for_startup_and_discards_a_changed_path() {
                 }
             });
             assert_eq!(result.unwrap(), relay);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteChange {
+    Rtt,
+    None,
+    HopKind,
+    DestinationPeer,
+    AnonymousRelay,
+    Retired,
+}
+
+#[tokio::test]
+async fn waypoint_hops_use_a_fresh_sample_of_the_original_route() {
+    let mut fixture = settings();
+    fixture.address = IpNet::parse("192.0.2.10/24").unwrap();
+    fixture.peers.clear();
+    let source = fixture.address.address();
+    let instance = Instance::new(fixture).unwrap();
+    let (to_driver, mut packets) = mpsc::channel(1);
+    let (path_queries, mut queries) = mpsc::channel(1);
+    {
+        let mut core = instance.lock();
+        core.running = true;
+        core.to_driver = Some(to_driver);
+        core.path_queries = Some(path_queries);
+    }
+    let dst = "192.0.2.7".parse().unwrap();
+    let waypoint = "192.0.2.3".parse().unwrap();
+    let hop = |address, kind| ProbeHop {
+        address,
+        kind,
+        measured_rtt: None,
+    };
+    let relay = ProbeHopKind::Relay {
+        prefix_matches: true,
+    };
+    let route = ResolvedProbe {
+        path: ProbePath {
+            hops: vec![
+                hop(None, relay),
+                hop(Some(waypoint), ProbeHopKind::Waypoint),
+                hop(Some(dst), ProbeHopKind::Destination),
+            ],
+            destination_hop: 3,
+            destination_kind: ProbeDestination::Member,
+        },
+        peer: 7,
+        forwarding: vec![2, 3, 7],
+    };
+    let waypoint_hop = 2;
+    let timeout = Duration::from_secs(3);
+    tokio::time::timeout(timeout, async {
+        for (icmp, change) in [
+            (true, RouteChange::Rtt),
+            (false, RouteChange::None),
+            (false, RouteChange::HopKind),
+            (false, RouteChange::DestinationPeer),
+            (false, RouteChange::AnonymousRelay),
+            (false, RouteChange::Retired),
+        ] {
+            let len = if icmp { 34 } else { 60 };
+            let measure = async {
+                if icmp {
+                    let probe = (waypoint_hop, len, true);
+                    let reply = ping_hop(&instance, dst, 1, 2, b"sample", timeout, probe).await?;
+                    let PingHopReply::Error {
+                        source,
+                        kind: 11,
+                        code: 0,
+                        mtu: 0,
+                    } = reply
+                    else {
+                        panic!("expected Time Exceeded from the sampled waypoint");
+                    };
+                    return Ok(source);
+                }
+                transport_hop(&instance, dst, waypoint_hop, len, source, |_| true)
+                    .await?
+                    .unwrap()
+                    .await
+            };
+            let (result, ()) = tokio::join!(measure, async {
+                let query = queries.recv().await.unwrap();
+                assert_eq!((query.destination, query.packet_len), (dst, len));
+                assert!(query.sample.is_none());
+                query.reply.send(Some(route.clone())).unwrap();
+
+                let mut query = queries.recv().await.unwrap();
+                assert_eq!((query.destination, query.packet_len), (dst, len));
+                let (expected, hop, _) = query.sample.unwrap();
+                assert_eq!(expected, route);
+                assert_eq!(hop, usize::from(waypoint_hop));
+                if change == RouteChange::Retired {
+                    instance.retire();
+                    query.reply.closed().await;
+                    return;
+                }
+                query.reply.send(Some(route.clone())).unwrap();
+
+                let query = queries.recv().await.unwrap();
+                assert_eq!((query.destination, query.packet_len), (dst, len));
+                assert!(query.sample.is_none());
+                let mut current = route.clone();
+                match change {
+                    RouteChange::Rtt => {
+                        current.path.hops[1].measured_rtt = Some(Duration::from_millis(5));
+                    }
+                    RouteChange::HopKind => current.path.hops[1].kind = relay,
+                    RouteChange::DestinationPeer => {
+                        current.peer = 8;
+                        current.forwarding[2] = 8;
+                    }
+                    RouteChange::AnonymousRelay => current.forwarding[0] = 5,
+                    RouteChange::None | RouteChange::Retired => {}
+                }
+                query.reply.send(Some(current)).unwrap();
+            });
+            assert!(packets.try_recv().is_err());
+            match change {
+                RouteChange::Rtt | RouteChange::None => assert_eq!(result.unwrap(), waypoint),
+                _ => {
+                    let kind = result.unwrap_err().kind();
+                    assert_eq!(kind, io::ErrorKind::TimedOut, "{change:?}");
+                }
+            }
         }
     })
     .await
