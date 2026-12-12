@@ -91,7 +91,10 @@ impl Registration {
 pub enum Reply {
     Granted(u64),
     /// 原登记仍有效，发起端须续期成功后才可使用。
-    Duplicate { id: u64, remaining_ms: u32 },
+    Duplicate {
+        id: u64,
+        remaining_ms: u32,
+    },
     Denied,
     Unavailable,
     Capacity,
@@ -173,7 +176,10 @@ mod tests {
     fn registration_contract() {
         let peer = Registration::decode(&PEER).unwrap().unwrap();
         assert_eq!(peer.final_peer_id, 0);
-        assert_eq!(peer.target, Target::Peer(Ipv4Addr::new(192, 0, 2, 30).into()));
+        assert_eq!(
+            peer.target,
+            Target::Peer(Ipv4Addr::new(192, 0, 2, 30).into())
+        );
         assert_eq!(peer.registration_id, 0);
         assert_eq!(peer.encode(), PEER);
         let bytes = [
@@ -183,7 +189,10 @@ mod tests {
         ];
         let subnet = Registration::decode(&bytes).unwrap().unwrap();
         assert_eq!(subnet.final_peer_id, 7);
-        assert_eq!(subnet.target, Target::Subnet("2001:db8:2::8".parse().unwrap()));
+        assert_eq!(
+            subnet.target,
+            Target::Subnet("2001:db8:2::8".parse().unwrap())
+        );
         assert_eq!(subnet.registration_id, 150);
         assert_eq!(subnet.encode(), bytes);
         for (kind, prefix) in [(0, 32), (3, 32), (1, 0), (1, 24), (1, 33), (2, 24)] {
@@ -202,7 +211,10 @@ mod tests {
         assert_eq!(Registration::decode(&PEER[..11]), Err(PbError::Truncated));
         let mut wrong_type = PEER;
         wrong_type[0] = 0x0a;
-        assert_eq!(Registration::decode(&wrong_type), Err(PbError::WrongType(1)));
+        assert_eq!(
+            Registration::decode(&wrong_type),
+            Err(PbError::WrongType(1))
+        );
     }
 
     #[test]

@@ -1588,7 +1588,10 @@ pub(crate) async fn serve_with(
                     }
                 } => {}
             }
-            store(&networks, with_others(interfaces.as_deref(), others.as_ref()));
+            store(
+                &networks,
+                with_others(interfaces.as_deref(), others.as_ref()),
+            );
         }
     }));
     let mut installed: Vec<IpNet> = Vec::new();

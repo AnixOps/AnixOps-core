@@ -433,7 +433,7 @@ pub struct Node {
     system_routes_truncated: usize,
     local_networks: Vec<IpNet>,
     local_networks_read: bool, // 空列表也可能来自成功读取。
-    other_claims: Vec<IpNet>, // 同进程其他组网实例的路由声明。
+    other_claims: Vec<IpNet>,  // 同进程其他组网实例的路由声明。
     foreign_routes: Vec<IpNet>,
     route_overrides: Vec<IpNet>,
     conns: BTreeMap<ConnId, Conn>,

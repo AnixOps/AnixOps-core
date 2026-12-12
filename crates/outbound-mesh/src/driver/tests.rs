@@ -559,7 +559,9 @@ async fn no_subnet_is_installed_before_the_local_networks_are_read() {
     assert!(b.snapshots.borrow().system_routes.is_empty());
     assert!(!b.snapshots.borrow().local_networks_read);
 
-    b.local_networks.send(Some(LocalNetworks::default())).unwrap();
+    b.local_networks
+        .send(Some(LocalNetworks::default()))
+        .unwrap();
     wait_for(&b, |snapshot| snapshot.system_routes == [subnet]).await;
     assert!(b.snapshots.borrow().local_networks_read);
 

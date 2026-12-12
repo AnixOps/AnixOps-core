@@ -206,7 +206,10 @@ impl Node {
         let secure = self.settings.security == SecurityMode::ForwardSecrecy;
         let registration = (self.paths_on() || secure)
             && matches!(
-                (call.descriptor.service.as_str(), call.descriptor.method_index),
+                (
+                    call.descriptor.service.as_str(),
+                    call.descriptor.method_index
+                ),
                 (waypoint::RPC_SERVICE, RPC_REGISTER | RPC_REVOKE)
             );
         if registration && (!call.is_request || session.is_none()) {
@@ -289,8 +292,12 @@ impl Node {
             &body,
         ) {
             let mut payload = piece.encode();
-            let mut header =
-                NodeHeader::new(from, session.peer, packet_type::RPC_RESP, payload.len() as u32);
+            let mut header = NodeHeader::new(
+                from,
+                session.peer,
+                packet_type::RPC_RESP,
+                payload.len() as u32,
+            );
             if self.sessions.seal(&key, &mut payload, now).is_err() {
                 self.counters.unroutable += 1;
                 return;

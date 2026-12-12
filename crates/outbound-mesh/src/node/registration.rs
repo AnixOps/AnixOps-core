@@ -4,7 +4,9 @@ use super::*;
 use crate::config::{PathTarget, WaypointGrant};
 use crate::rpc::packet::RpcError;
 use crate::waypoint::leases::RequestSession;
-use crate::waypoint::registration::{Registration, Reply, Revoke, Target, RPC_REGISTER, RPC_REVOKE};
+use crate::waypoint::registration::{
+    Registration, Reply, Revoke, Target, RPC_REGISTER, RPC_REVOKE,
+};
 
 mod route;
 
@@ -78,7 +80,8 @@ impl Node {
                 Ok(Vec::new())
             }
             RPC_REGISTER => {
-                let Some(request) = Registration::decode(body).map_err(|_| RpcError::Decode)? else {
+                let Some(request) = Registration::decode(body).map_err(|_| RpcError::Decode)?
+                else {
                     return Ok(Reply::Denied.encode());
                 };
                 let config = &self.settings.bidirectional_waypoint;
@@ -131,7 +134,10 @@ mod tests {
         assert!(allows(1, Target::Subnet(host)));
         assert!(!allows(2, Target::Subnet(host)));
         assert!(!allows(1, Target::Peer(host)));
-        assert!(!allows(1, Target::Subnet("198.51.100.130".parse().unwrap())));
+        assert!(!allows(
+            1,
+            Target::Subnet("198.51.100.130".parse().unwrap())
+        ));
     }
 
     #[test]

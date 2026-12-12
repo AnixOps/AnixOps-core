@@ -31,13 +31,13 @@ impl Node {
         }
         // 同一最长前缀有多个可用通告者时，接受发起端选择的通告者。
         let distance = |peer: PeerId| reachable(peer.0).then_some(u32::from(peer.0 != final_peer));
-        let (advertiser, prefix) = self
-            .routes
-            .lookup_route_by(address, distance)
-            .map_err(|reason| match reason {
-                Denied::NoRoute => Unavailable,
-                _ => Refused,
-            })?;
+        let (advertiser, prefix) =
+            self.routes
+                .lookup_route_by(address, distance)
+                .map_err(|reason| match reason {
+                    Denied::NoRoute => Unavailable,
+                    _ => Refused,
+                })?;
         if advertiser != PeerId(final_peer) {
             return Err(Refused);
         }

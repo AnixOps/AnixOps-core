@@ -2,7 +2,9 @@ use super::*;
 use crate::rpc::packet::{split, RpcPacket};
 use crate::rpc::reassembly::Call;
 use crate::waypoint::leases::RequestSession;
-use crate::waypoint::registration::{Registration, Reply, Revoke, Target, RPC_REGISTER, RPC_REVOKE};
+use crate::waypoint::registration::{
+    Registration, Reply, Revoke, Target, RPC_REGISTER, RPC_REVOKE,
+};
 
 fn with_direct_and_relay_sessions() -> Net {
     let mut net = three_in_a_row(true);
@@ -126,9 +128,9 @@ fn registration_budget_is_shared_across_methods_and_sessions_per_network_member(
         target: Target::Subnet("198.51.100.8".parse().unwrap()),
         registration_id: 0,
     };
-    let Some(Reply::Granted(id)) = node
-        .leases
-        .register(session.identity, request, registered_at, &rng)
+    let Some(Reply::Granted(id)) =
+        node.leases
+            .register(session.identity, request, registered_at, &rng)
     else {
         panic!("测试登记未成功");
     };
@@ -168,7 +170,9 @@ fn registration_budget_is_shared_across_methods_and_sessions_per_network_member(
     );
     assert!(node.leases.has_registration(session.identity, request, now));
     let expires = registered_at + Duration::from_secs(60);
-    assert!(!node.leases.has_registration(session.identity, request, expires));
+    assert!(!node
+        .leases
+        .has_registration(session.identity, request, expires));
 
     let other_identity = RequestSession {
         identity: [2; LEN],

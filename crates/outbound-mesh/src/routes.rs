@@ -514,7 +514,8 @@ impl RouteTable {
         destination: IpAddr,
         hops: impl Fn(PeerId) -> Option<u32>,
     ) -> Result<PeerId, Denied> {
-        self.lookup_route_by(destination, hops).map(|(peer, _)| peer)
+        self.lookup_route_by(destination, hops)
+            .map(|(peer, _)| peer)
     }
 
     pub(crate) fn lookup_route_by(
