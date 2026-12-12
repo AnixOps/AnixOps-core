@@ -9,6 +9,9 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+mod error;
+pub(crate) use error::parse_error;
+
 pub(crate) const IPV4_HEADER: usize = 20;
 pub(crate) const IPV6_HEADER: usize = 40;
 pub(crate) const ECHO_HEADER: usize = 8;
@@ -56,6 +59,22 @@ pub(crate) fn echo_request(
     seq: u16,
     payload: &[u8],
 ) -> Option<Vec<u8>> {
+    echo_request_with_hop_limit(src, dst, ident, seq, payload, TTL)
+}
+
+/// Builds an Echo request carrying the specified TTL or Hop Limit. Only
+/// routed probes supply their own budget. Ordinary Echo uses `TTL`.
+pub(crate) fn echo_request_with_hop_limit(
+    src: IpAddr,
+    dst: IpAddr,
+    ident: u16,
+    seq: u16,
+    payload: &[u8],
+    hop_limit: u8,
+) -> Option<Vec<u8>> {
+    if hop_limit == 0 {
+        return None;
+    }
     let icmp_len = ECHO_HEADER + payload.len();
     match (src, dst) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
@@ -68,7 +87,7 @@ pub(crate) fn echo_request(
             icmp[2..4].copy_from_slice(&sum.to_be_bytes());
             let mut packet = vec![0x45, 0];
             packet.extend_from_slice(&total.to_be_bytes());
-            packet.extend_from_slice(&[0, 0, 0x40, 0, TTL, PROTO_ICMP, 0, 0]);
+            packet.extend_from_slice(&[0, 0, 0x40, 0, hop_limit, PROTO_ICMP, 0, 0]);
             packet.extend_from_slice(&src.octets());
             packet.extend_from_slice(&dst.octets());
             let sum = checksum(&[&packet]);
@@ -86,7 +105,7 @@ pub(crate) fn echo_request(
             icmp[2..4].copy_from_slice(&sum.to_be_bytes());
             let mut packet = vec![0x60, 0, 0, 0];
             packet.extend_from_slice(&length.to_be_bytes());
-            packet.extend_from_slice(&[PROTO_ICMPV6, TTL]);
+            packet.extend_from_slice(&[PROTO_ICMPV6, hop_limit]);
             packet.extend_from_slice(&src.octets());
             packet.extend_from_slice(&dst.octets());
             packet.extend_from_slice(&icmp);
@@ -182,6 +201,43 @@ pub(crate) fn parse_reply(packet: &[u8]) -> Option<(ReplyKey, &[u8])> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    pub(in crate::outbound) fn error_for(
+        request: &[u8],
+        responder: IpAddr,
+        kind: u8,
+        code: u8,
+        quote_len: usize,
+    ) -> Vec<u8> {
+        error_for_with_mtu(request, responder, kind, code, 0, quote_len)
+    }
+
+    pub(in crate::outbound) fn error_for_with_mtu(
+        request: &[u8],
+        responder: IpAddr,
+        kind: u8,
+        code: u8,
+        mtu: u32,
+        quote_len: usize,
+    ) -> Vec<u8> {
+        let app = if responder.is_ipv4() {
+            IpAddr::from(<[u8; 4]>::try_from(&request[12..16]).unwrap())
+        } else {
+            IpAddr::from(<[u8; 16]>::try_from(&request[8..24]).unwrap())
+        };
+        let mut error = echo_request(responder, app, 0, 0, &request[..quote_len]).unwrap();
+        let header = header_len(responder);
+        error[header] = kind;
+        error[header + 1] = code;
+        error[header + 2..header + 4].fill(0);
+        error[header + 4..header + 8].copy_from_slice(&mtu.to_be_bytes());
+        let sum = match (responder, app) {
+            (IpAddr::V6(src), IpAddr::V6(dst)) => v6_checksum(&src, &dst, &error[header..]),
+            _ => checksum(&[&error[header..]]),
+        };
+        error[header + 2..header + 4].copy_from_slice(&sum.to_be_bytes());
+        error
+    }
 
     /// Turns a request into the reply a peer would send.
     pub(in crate::outbound) fn reply_to(request: &[u8]) -> Vec<u8> {

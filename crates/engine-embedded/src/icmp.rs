@@ -15,29 +15,41 @@ const ERROR_HEADER: usize = 8;
 const UDP_HEADER: usize = 8;
 const TTL: u8 = 64;
 
-pub(crate) fn time_exceeded_quote_len(address: IpAddr) -> usize {
+pub(crate) fn error_quote_len(address: IpAddr) -> usize {
     match address {
         IpAddr::V4(_) => 576 - IPV4_HEADER - ERROR_HEADER,
         IpAddr::V6(_) => 1280 - IPV6_HEADER - ERROR_HEADER,
     }
 }
 
-/// Reports hop exhaustion to `app`, using the original IP packet for the quote.
-pub(crate) fn time_exceeded(app: IpAddr, hop: IpAddr, original: &[u8]) -> Option<Vec<u8>> {
-    let quote = &original[..original.len().min(time_exceeded_quote_len(app))];
+/// Reports unreachability or hop exhaustion to `app`, quoting its original IP packet.
+pub(crate) fn echo_error(
+    app: IpAddr,
+    source: IpAddr,
+    kind: u8,
+    code: u8,
+    mtu: u32,
+    original: &[u8],
+) -> Option<Vec<u8>> {
+    let quote = &original[..original.len().min(error_quote_len(app))];
     let length = (ERROR_HEADER + quote.len()) as u16;
-    let (mut packet, kind) = match (app, hop) {
-        (IpAddr::V4(dst), IpAddr::V4(src)) => (
-            ipv4_header(src.octets(), dst.octets(), 1, IPV4_HEADER as u16 + length),
-            11,
-        ),
-        (IpAddr::V6(dst), IpAddr::V6(src)) => {
-            (ipv6_header(src.octets(), dst.octets(), 58, length), 3)
+    let mut packet = match (app, source) {
+        (IpAddr::V4(dst), IpAddr::V4(src)) if matches!(kind, 3 | 11) => {
+            ipv4_header(src.octets(), dst.octets(), 1, IPV4_HEADER as u16 + length)
+        }
+        (IpAddr::V6(dst), IpAddr::V6(src)) if matches!(kind, 1 | 3) || (kind, code) == (2, 0) => {
+            ipv6_header(src.octets(), dst.octets(), 58, length)
         }
         _ => return None,
     };
     let start = packet.len();
-    packet.extend_from_slice(&[kind, 0, 0, 0, 0, 0, 0, 0]);
+    let mtu = match (app, kind, code) {
+        (IpAddr::V4(_), 3, 4) => u32::from(u16::try_from(mtu).ok()?),
+        (IpAddr::V6(_), 2, 0) => mtu,
+        _ => 0,
+    };
+    packet.extend_from_slice(&[kind, code, 0, 0]);
+    packet.extend_from_slice(&mtu.to_be_bytes());
     packet.extend_from_slice(quote);
     let sum = if app.is_ipv6() {
         let length = u32::from(length).to_be_bytes();

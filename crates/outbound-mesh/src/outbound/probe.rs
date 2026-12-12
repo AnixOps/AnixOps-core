@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use engine_outbound::PingHopReply;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use super::{ping, Instance};
@@ -120,6 +121,16 @@ fn same_path(a: &ProbePath, b: &ProbePath) -> bool {
         && a.hops.iter().zip(&b.hops).all(|(a, b)| same_hop(a, b))
 }
 
+/// At the selected gateway (hop H-1), host forwarding consumes one hop.
+/// Its ingress needs one more than the remaining limit on its LAN egress.
+fn gateway_ingress_limit(hop_limit: u8, destination_hop: usize) -> Option<u8> {
+    if destination_hop < 2 {
+        return None;
+    }
+    let extra_hops = usize::from(hop_limit).checked_sub(destination_hop)?;
+    u8::try_from(extra_hops + 2).ok()
+}
+
 /// A relay requires its ordinary prefix. A gateway Echo may keep waypoints
 /// when it follows the same sequence of visible hops.
 fn compatible(prefix: &[ProbeHop], echo: &ProbePath) -> bool {
@@ -155,13 +166,13 @@ pub(super) async fn ping_hop(
     payload: &[u8],
     timeout: Duration,
     probe: (u8, usize, bool),
-) -> io::Result<IpAddr> {
+) -> io::Result<PingHopReply> {
     let (hop_limit, packet_len, local_source) = probe;
     if hop_limit == 0 || timeout.is_zero() || instance.is_retired() {
         return Err(unavailable());
     }
     if instance.settings().local_addresses().contains(&dst) {
-        return Ok(dst);
+        return Ok(PingHopReply::Echo);
     }
     instance.ensure_running()?;
     let changes = instance.changes();
@@ -184,12 +195,37 @@ pub(super) async fn ping_hop(
             if time_left.is_zero() {
                 return Err(unavailable());
             }
-            instance.ping(dst, ident, seq, payload, time_left).await?;
+            let reply = match original.destination_kind {
+                ProbeDestination::Member => {
+                    instance.ping(dst, ident, seq, payload, time_left).await?;
+                    PingHopReply::Echo
+                }
+                ProbeDestination::Advertised => {
+                    let limit = gateway_ingress_limit(hop_limit, original.destination_hop)
+                        .ok_or_else(unavailable)?;
+                    match instance
+                        .ping_advertised(dst, payload, time_left, limit)
+                        .await?
+                    {
+                        Some((source, kind, code, mtu)) if local_source => PingHopReply::Error {
+                            source,
+                            kind,
+                            code,
+                            mtu,
+                        },
+                        Some(_) => return Err(unavailable()),
+                        None => PingHopReply::Echo,
+                    }
+                }
+            };
             let current = path(instance, dst, packet_len).await?;
-            if changes.has_changed().unwrap_or(true) || !same_path(&original, &current) {
+            if changes.has_changed().unwrap_or(true)
+                || !same_path(&original, &current)
+                || remaining().is_zero()
+            {
                 return Err(unavailable());
             }
-            Ok(dst)
+            Ok(reply)
         })
         .await
         .map_err(|_| unavailable())?;
@@ -233,7 +269,12 @@ pub(super) async fn ping_hop(
         {
             return Err(unavailable());
         }
-        Ok(target)
+        Ok(PingHopReply::Error {
+            source: target,
+            kind: if target.is_ipv6() { 3 } else { 11 },
+            code: 0,
+            mtu: 0,
+        })
     })
     .await
     .map_err(|_| unavailable())?
@@ -245,6 +286,16 @@ mod tests {
 
     fn device(index: usize) -> Source {
         Source::Device(format!("sample-{index}"))
+    }
+
+    #[test]
+    fn gateway_ingress_leaves_the_expected_budget_after_forwarding() {
+        // N = H leaves one hop on the LAN, after the gateway decrements.
+        assert_eq!(gateway_ingress_limit(2, 2), Some(2));
+        assert_eq!(gateway_ingress_limit(3, 3), Some(2));
+        assert_eq!(gateway_ingress_limit(4, 3), Some(3));
+        assert_eq!(gateway_ingress_limit(2, 3), None);
+        assert_eq!(gateway_ingress_limit(u8::MAX, 2), Some(u8::MAX));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use config_core::routing::RoutingSpec;
-use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpDialer, TcpOutbound};
+use engine_outbound::{BoxFuture, BoxStream, PingHopReply, TargetAddr, TcpDialer, TcpOutbound};
 use etherparse::PacketBuilder;
 
 use super::{tests::request_packet, EchoProxy, MAX_OUTSTANDING};
@@ -148,15 +148,31 @@ impl TcpOutbound for HopPeer {
 
     fn ping_hop<'a>(
         &'a self,
-        _dst: IpAddr,
+        dst: IpAddr,
         _ident: u16,
         seq: u16,
         _payload: &'a [u8],
         _timeout: Duration,
         probe: (u8, usize, bool),
-    ) -> BoxFuture<'a, io::Result<IpAddr>> {
-        assert_eq!(probe, (1, 32, seq == 1));
-        Box::pin(async { Ok(IpAddr::from([192, 0, 2, 7])) })
+    ) -> BoxFuture<'a, io::Result<PingHopReply>> {
+        assert_eq!(probe, (if seq == 3 { 3 } else { 1 }, 32, seq != 2));
+        Box::pin(async move {
+            Ok(if seq == 3 {
+                PingHopReply::Error {
+                    source: dst,
+                    kind: 3,
+                    code: 1,
+                    mtu: 0,
+                }
+            } else {
+                PingHopReply::Error {
+                    source: IpAddr::from([192, 0, 2, 7]),
+                    kind: 11,
+                    code: 0,
+                    mtu: 0,
+                }
+            })
+        })
     }
 }
 
@@ -187,7 +203,7 @@ async fn both_mesh_routes_only_report_hops_for_verified_local_sources() {
         });
         let packet = |source, target, seq| {
             let mut packet = request_packet(source, target, 2, seq, b"echo");
-            packet[8] = 1;
+            packet[8] = if seq == 3 { 3 } else { 1 };
             packet[10..12].fill(0);
             let sum = checksum(&[&packet[..20]]);
             packet[10..12].copy_from_slice(&sum.to_be_bytes());
@@ -202,6 +218,17 @@ async fn both_mesh_routes_only_report_hops_for_verified_local_sources() {
         assert_eq!(&reply[12..16], &[192, 0, 2, 7]);
         assert_eq!(&reply[20..22], &[11, 0]);
         assert_eq!(&reply[28..], request.as_slice());
+        let downstream = packet(src, dst, 3);
+        assert!(proxy.intercept(&downstream, &dispatcher, &sink, &stats));
+        let reply = tokio::time::timeout(Duration::from_secs(1), receive.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[12..16], &[192, 0, 2, 9]);
+        assert_eq!(&reply[20..22], &[3, 1]);
+        assert_eq!(checksum(&[&reply[..20]]), 0);
+        assert_eq!(checksum(&[&reply[20..]]), 0);
+        assert_eq!(&reply[28..], downstream.as_slice());
         let foreign = packet(IpAddr::from([192, 0, 2, 3]), dst, 2);
         assert!(proxy.intercept(&foreign, &dispatcher, &sink, &stats));
         let _finished = proxy
@@ -211,7 +238,7 @@ async fn both_mesh_routes_only_report_hops_for_verified_local_sources() {
             .unwrap();
         assert!(receive.try_recv().is_err());
 
-        let non_mesh = packet(src, IpAddr::from([198, 51, 100, 9]), 3);
+        let non_mesh = packet(src, IpAddr::from([198, 51, 100, 9]), 4);
         assert!(!proxy.intercept(&non_mesh, &dispatcher, &sink, &stats));
     }
 }

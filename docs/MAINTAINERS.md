@@ -106,3 +106,5 @@
 组网 ICMP 探测由 `engine-embedded` 核验本机来源并生成同族错误引用，`outbound-mesh` 负责选路、限额及匹配当次回执。合同以[组网协议 §14.1](protocols/intranet-mesh.md#141-路径探测)为准。
 
 首次路径查询与驱动就绪等待共用请求期限。完成回显后重新核对有效路径。`outbound-mesh/src/outbound/stack/probe_tests.rs` 覆盖驱动启动和在途路径变更。
+
+`outbound-mesh/src/outbound/stack/echo.rs` 管理 Echo 等待状态及通告子网的剩余跳数，`outbound-mesh/src/outbound/ping/error.rs` 核验下游错误及引用。只有与当次请求匹配的下游错误才交还入口。

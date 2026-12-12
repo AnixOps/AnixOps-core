@@ -243,6 +243,21 @@ fn read_with_scratch(read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::R
     })
 }
 
+/// A reply to a tunneled Echo request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PingHopReply {
+    /// The requested destination returned an Echo Reply.
+    Echo,
+    /// The ICMP error for a measured hop or received from a downstream router.
+    Error {
+        source: IpAddr,
+        kind: u8,
+        code: u8,
+        /// The next-hop MTU for an MTU error, zero for other errors.
+        mtu: u32,
+    },
+}
+
 /// A TCP-capable outbound protocol.
 ///
 /// Implementations receive their [`Dialer`] at construction time; `connect`
@@ -284,8 +299,8 @@ pub trait TcpOutbound: Send + Sync {
 
     /// Measures an IP hop for a tunneled Echo. `probe` contains the original
     /// hop limit, packet length and whether the ingress verified the source
-    /// as local. A reply from a different address represents a measured
-    /// intermediate hop. By default only the destination can answer.
+    /// as local. Only verified requests can return an ICMP error. By
+    /// default only the destination can answer.
     fn ping_hop<'a>(
         &'a self,
         dst: IpAddr,
@@ -294,11 +309,11 @@ pub trait TcpOutbound: Send + Sync {
         payload: &'a [u8],
         timeout: Duration,
         _probe: (u8, usize, bool),
-    ) -> BoxFuture<'a, io::Result<IpAddr>> {
+    ) -> BoxFuture<'a, io::Result<PingHopReply>> {
         Box::pin(async move {
             self.ping(dst, ident, seq, payload, timeout)
                 .await
-                .map(|_| dst)
+                .map(|_| PingHopReply::Echo)
         })
     }
 
