@@ -950,7 +950,9 @@ async fn bidirectional_fields_require_separate_managed_support() {
         routing_array["routing"] = json!(["latency", null, routed["routing"]["paths"]]);
         let mut waypoint = base.clone();
         waypoint["node"]["bidirectional_waypoint"] = json!({"enabled": flag, "grants": []});
-        for item in [routed, path_array, routing_array, waypoint] {
+        let mut node_array = base.clone();
+        node_array["node"] = json!([]);
+        for item in [routed, path_array, routing_array, waypoint, node_array] {
             let body = json!({"networks": [network("mesh-bb", "birch", "198.51.100.1/24"), item]});
             let (status, raw, answer) = call(api, "PUT", "/v1/mesh", Some(body)).await;
             assert_eq!(status, 400);

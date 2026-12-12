@@ -1604,7 +1604,6 @@ pub(crate) async fn serve_with(
     let mut stopping = false;
     let mut wanted: Vec<IpNet> = Vec::new();
     tokio::pin!(until);
-
     let node = tokio::spawn(driver::run_with_migration_and_witness(
         settings,
         static_key,
@@ -1617,6 +1616,7 @@ pub(crate) async fn serve_with(
             native_keys,
             dns,
             paths,
+            waypoint_updates: None,
             route_policy,
             host_groups,
             route_overrides,

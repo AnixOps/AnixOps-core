@@ -37,7 +37,7 @@ pub const BIDIRECTIONAL_UNSUPPORTED: &str = "mesh_path_bidirectional_unsupported
 pub fn has_bidirectional_config(network: &serde_json::Map<String, serde_json::Value>) -> bool {
     if network
         .get("node")
-        .is_some_and(|node| node.get("bidirectional_waypoint").is_some())
+        .is_some_and(|node| node.is_array() || node.get("bidirectional_waypoint").is_some())
     {
         return true;
     }

@@ -44,13 +44,11 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 pub const RETRY_MIN: Duration = Duration::from_millis(50);
 /// Longest retry delay (spec §12.2).
 pub const RETRY_MAX: Duration = Duration::from_secs(5);
-/// This node's information gets a new version at least this often
-/// (spec §12.3).
+/// 本节点路由信息版本更新的最大间隔（§12.3）。
 pub const OWN_REFRESH: Duration = Duration::from_secs(3600);
 /// Information not updated for this long expires (spec §12.3).
 pub const INFO_TTL: Duration = Duration::from_secs(3660);
-/// A node unreachable in the topology for this long is removed
-/// (spec §12.3).
+/// 拓扑中不可达节点的淘汰时间（§12.3）。
 pub const UNREACHABLE_TTL: Duration = Duration::from_secs(90);
 /// Most other nodes kept: with this node, one connection graph's bound.
 pub const MAX_NODES: usize = MAX_GRAPH_NODES - 1;
@@ -61,8 +59,7 @@ pub const PUSH_EXPIRY: Duration = Duration::from_secs(30);
 /// A full table makes room only from nodes unreachable at least this long,
 /// so that a new node is not pushed out before its connection row arrives.
 pub const EVICTION_GRACE: Duration = Duration::from_secs(5);
-/// One request encoded is at most this long: the RPC send limit
-/// (spec §11.2, §12.2).
+/// RPC 请求的最大编码大小（§11.2、§12.2）。
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// A connection graph sent is at most this long, about 2.1 MiB: the
 /// bitmap of the largest graph and its node list (spec §12.4). Past it the
@@ -457,8 +454,12 @@ impl RouteSync {
         self.rebuild();
     }
 
-    /// The next own version: it never wraps; reaching the top counts as a
-    /// restart, which needs new node and route IDs (spec §12.3).
+    pub(crate) fn refresh_own_version(&mut self, now: Instant) {
+        self.own.version = self.next_own_version();
+        self.own_updated = now;
+    }
+
+    /// 版本达到上限时需要更新节点与路由 ID（§12.3）。
     fn next_own_version(&mut self) -> u32 {
         let next = self.own.version.saturating_add(1);
         if next == u32::MAX {
@@ -564,8 +565,7 @@ impl RouteSync {
     /// this node's information (spec §12.3).
     pub fn poll(&mut self, now: Instant, unix_now: (i64, i32)) -> Vec<SyncBatch> {
         if now.saturating_duration_since(self.own_updated) >= OWN_REFRESH {
-            self.own.version = self.next_own_version();
-            self.own_updated = now;
+            self.refresh_own_version(now);
         }
         let peers: Vec<u32> = self.sessions.keys().copied().collect();
         let mut out = Vec::new();
