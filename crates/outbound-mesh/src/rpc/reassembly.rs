@@ -64,6 +64,7 @@ struct Pending {
     pieces: BTreeMap<u32, Vec<u8>>,
     bytes: usize,
     deadline: Instant,
+    direct: Option<u64>,
 }
 
 #[derive(Default)]
@@ -87,6 +88,19 @@ impl Reassembler {
         timeout: Duration,
         now: Instant,
     ) -> Result<Option<Call>, Dropped> {
+        self.push_on(source, piece, timeout, now, None)
+            .map(|assembled| assembled.map(|(call, _)| call))
+    }
+
+    /// Returns the authenticated direct connection only if every piece arrived on it.
+    pub(crate) fn push_on(
+        &mut self,
+        source: u32,
+        piece: RpcPacket,
+        timeout: Duration,
+        now: Instant,
+        direct: Option<u64>,
+    ) -> Result<Option<(Call, Option<u64>)>, Dropped> {
         if piece.from_peer != source {
             return Err(Dropped::WrongSource);
         }
@@ -140,7 +154,11 @@ impl Reassembler {
             pieces: BTreeMap::new(),
             bytes: 0,
             deadline: now + timeout,
+            direct,
         });
+        if pending.direct != direct {
+            pending.direct = None;
+        }
         if pending.descriptor.is_none() {
             pending.descriptor = piece.descriptor;
         }
@@ -154,13 +172,16 @@ impl Reassembler {
         }
         let pending = self.remove(&key).expect("present");
         let descriptor = pending.descriptor.ok_or(Dropped::NoDescriptor)?;
-        Ok(Some(Call {
-            from_peer: key.0,
-            transaction_id: key.1,
-            is_request: pending.is_request,
-            descriptor,
-            body: pending.pieces.into_values().flatten().collect(),
-        }))
+        Ok(Some((
+            Call {
+                from_peer: key.0,
+                transaction_id: key.1,
+                is_request: pending.is_request,
+                descriptor,
+                body: pending.pieces.into_values().flatten().collect(),
+            },
+            pending.direct,
+        )))
     }
 
     /// Frees room for `len` more bytes from `source`, which holds
@@ -199,6 +220,17 @@ impl Reassembler {
         let pending = self.pending.remove(key)?;
         self.bytes -= pending.bytes;
         Some(pending)
+    }
+
+    /// Drops partial calls whose direct proof belongs to the closed connection.
+    pub(crate) fn forget_connection(&mut self, connection: u64) {
+        self.pending.retain(|_, pending| {
+            let keep = pending.direct != Some(connection);
+            if !keep {
+                self.bytes -= pending.bytes;
+            }
+            keep
+        });
     }
 
     /// Drops calls past their deadline; returns how many.
@@ -263,6 +295,56 @@ mod tests {
         assert!(call.is_request);
         assert_eq!(call.descriptor, descriptor());
         assert_eq!(reassembler.in_progress(), 0);
+    }
+
+    #[test]
+    fn direct_proof_requires_every_piece_on_the_same_connection() {
+        let now = Instant::now();
+        for (second, expected) in [(None, None), (Some(9), None), (Some(8), Some(8))] {
+            let mut reassembler = Reassembler::new();
+            let body = [0; 2500];
+            let mut pieces = split(4, 1, 77, &descriptor(), true, &body);
+            for (piece, direct) in pieces.drain(1..).rev().zip([Some(8), second]) {
+                let result = reassembler.push_on(4, piece, TIMEOUT, now, direct);
+                assert_eq!(result, Ok(None));
+            }
+            let (call, direct) = reassembler
+                .push_on(4, pieces.remove(0), TIMEOUT, now, Some(8))
+                .unwrap()
+                .unwrap();
+            assert_eq!(call.body, body);
+            assert_eq!(direct, expected);
+        }
+    }
+
+    #[test]
+    fn closing_a_connection_discards_only_its_direct_calls() {
+        let now = Instant::now();
+        let mut reassembler = Reassembler::new();
+        let mut pieces = split(4, 1, 77, &descriptor(), true, &[0; 1500]);
+        let first = pieces.remove(0);
+        let held = first.body.len();
+        let other = split(4, 1, 78, &descriptor(), true, &[0; 1500]).remove(0);
+        let other_held = other.body.len();
+        assert_eq!(
+            reassembler.push_on(4, first, TIMEOUT, now, Some(8)),
+            Ok(None)
+        );
+        assert_eq!(
+            reassembler.push_on(4, other, TIMEOUT, now, Some(9)),
+            Ok(None)
+        );
+        assert_eq!(reassembler.bytes(), held + other_held);
+        reassembler.forget_connection(8);
+        assert_eq!(reassembler.in_progress(), 1);
+        assert_eq!(reassembler.bytes(), other_held);
+
+        // A new connection cannot finish the old connection's partial call.
+        let last = pieces.remove(0);
+        assert_eq!(
+            reassembler.push_on(4, last, TIMEOUT, now, Some(10)),
+            Ok(None)
+        );
     }
 
     #[test]
