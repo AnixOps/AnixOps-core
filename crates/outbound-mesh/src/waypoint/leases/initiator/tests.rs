@@ -82,7 +82,10 @@ fn subnet_first_traffic_registers_exact_host_and_denial_stays_local() {
     ));
     assert!(denied.request.is_none());
     let registered = finish(&mut table, &request, selected, Reply::Granted(150), now);
-    assert!(matches!(registered.state, State::Registered { id: 150, .. }));
+    assert!(matches!(
+        registered.state,
+        State::Registered { id: 150, .. }
+    ));
 
     let next = table.observe(second, route(31, 20), now).request.unwrap();
     assert_eq!(next.registration.target, second);
@@ -336,7 +339,9 @@ fn idle_subnet_state_is_pruned_at_sixty_seconds_unless_flows_remain() {
         assert!(matches!(state, State::Registered { id: actual, .. } if actual == id));
     }
     let expires = now + Duration::from_secs(60);
-    assert!(table.prune_idle(expires - Duration::from_nanos(1)).is_empty());
+    assert!(table
+        .prune_idle(expires - Duration::from_nanos(1))
+        .is_empty());
     let retired = table.prune_idle(expires);
     let [retired] = retired.as_slice() else {
         panic!("仅无流的空闲目的应被清理");

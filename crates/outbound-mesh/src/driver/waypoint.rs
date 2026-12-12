@@ -177,9 +177,10 @@ pub(crate) mod tests {
             registration_id: 0,
         };
         let mut authority = updates.authority.lock().unwrap();
-        let Some(Reply::Granted(id)) = authority
-            .leases
-            .register(MEMBER, request, now, &SystemRandom::new())
+        let Some(Reply::Granted(id)) =
+            authority
+                .leases
+                .register(MEMBER, request, now, &SystemRandom::new())
         else {
             panic!("测试登记未成功");
         };

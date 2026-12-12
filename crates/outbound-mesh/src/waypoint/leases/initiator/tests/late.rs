@@ -152,7 +152,13 @@ fn returning_to_the_original_gateway_preserves_a_potentially_reused_registration
             let state = finish(&mut table, &renewal, reselected, Reply::Granted(150), now).state;
             assert!(matches!(state, State::Registered { id: 150, .. }));
         }
-        assert_ignored(finish(&mut table, &old, reselected, Reply::Granted(150), now));
+        assert_ignored(finish(
+            &mut table,
+            &old,
+            reselected,
+            Reply::Granted(150),
+            now,
+        ));
         let state = table.refresh(target, reselected, now).state;
         if registered {
             assert!(matches!(state, State::Registered { id: 150, .. }));

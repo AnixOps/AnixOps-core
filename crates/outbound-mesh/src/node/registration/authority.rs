@@ -40,6 +40,8 @@ impl WaypointAuthority {
 
 impl Node {
     pub(in crate::node) fn waypoint_authority(&self) -> MutexGuard<'_, WaypointAuthority> {
-        self.authority.lock().unwrap_or_else(PoisonError::into_inner)
+        self.authority
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }

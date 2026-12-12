@@ -149,7 +149,10 @@ impl Destination {
     }
 
     fn expire(&mut self, target: Target, now: Instant, sequence: &mut u64) -> Option<Retired> {
-        let grant = self.grant.as_ref().filter(|grant| grant.needs_retirement(now))?;
+        let grant = self
+            .grant
+            .as_ref()
+            .filter(|grant| grant.needs_retirement(now))?;
         self.grant = Some(Grant::Expired(grant.id()));
         self.has_flows = false;
         if self.pending.as_ref().is_some_and(|exchange| {
@@ -277,7 +280,7 @@ impl Destinations {
                     self.release_waypoint(previous);
                 } else {
                     self.pool
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                             (used < super::MAX_PER_PROCESS).then_some(used + 1)
                         })
                         .map_err(|_| ())?;
