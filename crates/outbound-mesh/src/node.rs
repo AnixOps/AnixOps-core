@@ -31,8 +31,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ring::error::Unspecified;
-use ring::rand::SecureRandom;
+use ring::{error::Unspecified, rand::SecureRandom};
 
 use crate::config::{
     GatewayRole, MeshSettings, NetworkKind, Role, RoutePolicy, SecurityMode,
@@ -41,8 +40,7 @@ use crate::config::{
 use crate::direct::{self, Connector};
 use crate::dns::intercept::Interceptor;
 use crate::dns::{Names, NetworkView};
-use crate::legacy::keys::digest;
-use crate::legacy::LegacyCipher;
+use crate::legacy::{keys::digest, LegacyCipher};
 use crate::link::{self, CloseReason, Crypto, Dropped, Handshaking, Link, Refusal, Step, Up};
 use crate::nat::{self, Endpoint, Nat};
 use crate::net::IpNet;
@@ -62,6 +60,8 @@ use crate::secure::session::{Namespace, SessionKey, Sessions};
 use crate::waypoint::{self, Capabilities};
 use crate::wire::header::relay_in_place;
 use crate::wire::{flags, packet_type, NodeHeader, HEADER_LEN};
+
+use self::rpc::{CallKind, Outgoing, ProfileSync};
 
 /// The driver's name for one connection.
 pub type ConnId = u64;
@@ -366,35 +366,6 @@ struct RefusalRecord {
     at: Instant,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CallKind {
-    SyncRoute,
-    ReportPeers,
-    GetPeerMap,
-    /// `MeshPathRpc.Capabilities` (spec §17.2.4).
-    PathCaps,
-    /// `DirectConnectorRpc.GetIpList` (spec §20.2 step 1). The attempt
-    /// number in `batch` is 0 for the question to a neighbour about its UDP
-    /// listening ports, which serve as STUN servers (spec §20.1).
-    GetIpList,
-    /// `UdpHolePunchRpc.SelectPunchListener` (spec §20.3 step 1).
-    SelectPunch,
-    /// `UdpHolePunchRpc.SendPunchPacketCone` (spec §20.3 step 2).
-    PunchCone,
-    /// `DirectConnectorRpc.SendUdpHolePunchPacket` (spec §20.2 step 3);
-    /// the answer is of no use.
-    PunchAssist,
-}
-
-struct Outgoing {
-    peer: u32,
-    kind: CallKind,
-    deadline: Instant,
-    /// The route sync batch the call carries, or the direct connection
-    /// attempt it belongs to (0 for other calls).
-    batch: u64,
-}
-
 /// The node's identity in its network: node ID, instance ID and route ID,
 /// generated anew by [`Node::new`] at every start (spec §12.3). The static
 /// key is kept per network by the caller and passed in.
@@ -441,6 +412,7 @@ pub struct Node {
     /// Overlapping subnets the user routes through the mesh anyway.
     route_overrides: Vec<IpNet>,
     conns: BTreeMap<ConnId, Conn>,
+    profile_sync: ProfileSync,
     reassembler: Reassembler,
     calls: BTreeMap<i64, Outgoing>,
     next_transaction: i64,
@@ -830,6 +802,7 @@ impl Node {
             foreign_routes: Vec::new(),
             route_overrides: Vec::new(),
             conns: BTreeMap::new(),
+            profile_sync: ProfileSync::default(),
             reassembler: Reassembler::new(),
             calls: BTreeMap::new(),
             next_transaction: random_i64(rng)?,
@@ -1175,6 +1148,7 @@ impl Node {
     fn renew_identity(&mut self, rng: &dyn SecureRandom, now: Instant) -> Result<(), Unspecified> {
         let identity = Identity::generate(rng)?;
         let next_transaction = random_i64(rng)?;
+        let had_neighbours = self.conns.values().any(|conn| conn.peer.is_some());
         let conns: Vec<ConnId> = self.conns.keys().copied().collect();
         for conn in conns {
             self.close(conn, CloseReason::IdConflict, now);
@@ -1183,16 +1157,7 @@ impl Node {
         if self.settings.hostname.is_none() {
             self.local.node_name = format!("node-{}", identity.peer_id);
         }
-        self.sync = RouteSync::new(
-            own_info(
-                &self.settings,
-                &identity,
-                &self.local.static_key,
-                &self.announced(),
-            ),
-            now,
-        );
-        self.sync.set_admitted(admitted_keys(&self.settings));
+        self.renew_route_sync(&identity, had_neighbours, now);
         self.announce_nat(now);
         self.sessions = Sessions::new();
         self.reassembler = Reassembler::new();
@@ -1423,14 +1388,7 @@ impl Node {
             if self.settings.security == SecurityMode::ForwardSecrecy {
                 self.sessions.release(&self.direct_key(peer), now);
             }
-            if !self.conns.values().any(|other| other.peer == Some(peer)) {
-                // A late answer or timeout must not land on the next
-                // connection's synchronisation.
-                self.calls
-                    .retain(|_, call| !(call.peer == peer && call.kind == CallKind::SyncRoute));
-                self.sync.neighbour_down(peer);
-                self.refresh_routes();
-            }
+            self.sync_link_closed(peer, conn);
         }
     }
 
@@ -1500,6 +1458,7 @@ impl Node {
     }
 
     fn connection_up(&mut self, conn: ConnId, up: Up, rng: &dyn SecureRandom, now: Instant) {
+        let parallel = self.is_neighbour(up.peer_id);
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
@@ -1519,6 +1478,9 @@ impl Node {
             self.refusal = None;
         }
         self.admitted_peer(up.peer_id);
+        if parallel && self.sync.profile_sync_enabled() {
+            self.profile_link_changed(up.peer_id);
+        }
         if self.sync.neighbour_up(up.peer_id, rng, now).is_err() {
             self.close(conn, CloseReason::Unexpected, now);
             return;
@@ -1631,7 +1593,8 @@ impl Node {
                 self.waypoint_packet(conn, neighbour, &inbound.header, &inbound.payload, rng, now)
             }
             packet_type::RPC_REQ | packet_type::RPC_RESP => {
-                self.rpc_piece(from, neighbour, &inbound.payload, rng, now)
+                let direct = (from == neighbour).then_some(conn);
+                self.rpc_piece(from, direct, &inbound.payload, rng, now);
             }
             packet_type::RELAY_HANDSHAKE => self.relay_msg1(from, &inbound.payload, rng, now),
             packet_type::RELAY_HANDSHAKE_ACK => self.relay_msg2(from, &inbound.payload, now),
@@ -1718,18 +1681,23 @@ impl Node {
             self.counters.unroutable += 1;
             return false;
         };
+        self.originate_on(conn, to, kind, payload, now)
+    }
+
+    fn originate_on(&mut self, conn: ConnId, to: u32, kind: u8, body: &[u8], now: Instant) -> bool {
+        let latency_first = self.settings.route_policy == RoutePolicy::Latency;
         let Some(next_hop) = self.conns.get(&conn).and_then(|c| c.peer) else {
             return false;
         };
         let from = self.local.id;
         let secure = self.settings.security == SecurityMode::ForwardSecrecy;
         let mut crypto = self.crypto();
-        let mut packet = match link::seal(&mut crypto, from, to, next_hop, kind, payload, now) {
+        let mut packet = match link::seal(&mut crypto, from, to, next_hop, kind, body, now) {
             Ok(packet) => packet,
             // No end-to-end session with a node behind a relay yet: keep the
             // packet and set one up (spec §9).
             Err(Dropped::NoSession | Dropped::SessionEnded) if secure && next_hop != to => {
-                return self.queue_for_relay(to, kind, payload, now);
+                return self.queue_for_relay(to, kind, body, now);
             }
             Err(_) => {
                 self.counters.unroutable += 1;
@@ -1918,6 +1886,7 @@ impl Node {
         self.standby_round(now);
         self.update_advertising(now);
         self.push_sync(now, unix_now);
+        self.poll_snapshots(now);
         let closed = self.sync.take_graph_timeouts();
         if !closed.is_empty() {
             self.sync_oversize.undelivered = closed;
@@ -2285,7 +2254,10 @@ impl Node {
                         rng,
                         now,
                     ),
-                    CallKind::PunchAssist | CallKind::ReportPeers | CallKind::GetPeerMap => {}
+                    CallKind::PunchAssist
+                    | CallKind::ReportPeers
+                    | CallKind::GetPeerMap
+                    | CallKind::InitialSnapshot(_) => {}
                 }
             }
         }

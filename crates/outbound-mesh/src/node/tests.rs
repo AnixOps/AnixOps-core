@@ -1,13 +1,11 @@
 use super::*;
-use crate::config::CustomPath;
-use crate::config::MeshConfig;
+use crate::config::{CustomPath, MeshConfig};
 use crate::direct::IpList;
-use crate::route::messages::SyncRouteRequest;
-use crate::route::messages::SyncRouteResponse;
-use crate::rpc::packet::RpcError;
-use crate::rpc::packet::RpcRequest;
-use crate::rpc::packet::RpcResponse;
+use crate::route::messages::{SyncRouteRequest, SyncRouteResponse};
+use crate::rpc::packet::{RpcError, RpcRequest, RpcResponse};
 use ring::rand::SystemRandom;
+
+mod profile_sync;
 
 /// `secure`: a managed network (secure mode); otherwise a legacy
 /// network in the default mode.
@@ -1462,7 +1460,8 @@ fn an_rpc_body_over_four_mebibytes_is_not_sent() {
     let node = &mut net.nodes[0];
     while node.poll_action().is_some() {}
     let descriptor = node.descriptor(ROUTE_SERVICE, METHOD_SYNC_ROUTE_INFO);
-    node.send_rpc(101, 1, &descriptor, true, &vec![0; MAX_RPC_BODY + 1], now);
+    let body = vec![0; MAX_RPC_BODY + 1];
+    node.send_rpc(101, 1, &descriptor, (true, None), &body, now);
     assert_eq!(node.counters().oversize_rpc, 1);
     assert!(node.poll_action().is_none());
 }
@@ -2141,7 +2140,7 @@ fn route_sync_answers_count_only_from_the_connection_neighbour() {
     .encode();
     let dropped = net.nodes[0].counters().dropped;
     let now = net.now;
-    net.nodes[2].send_rpc(100, transaction, &descriptor, false, &body, now);
+    net.nodes[2].send_rpc(100, transaction, &descriptor, (false, None), &body, now);
     net.settle();
     assert_eq!(net.nodes[0].counters().dropped, dropped + 1);
     assert!(net.nodes[0].calls.contains_key(&transaction));
