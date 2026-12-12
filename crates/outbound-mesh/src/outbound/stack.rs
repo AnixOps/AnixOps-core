@@ -514,7 +514,10 @@ impl Instance {
 
     /// 热替换已校验的双向途经点配置。
     pub(super) fn set_bidirectional_waypoint(&self, value: BidirectionalWaypoint) {
-        self.lock().bidirectional_waypoint.replace(value);
+        let core = self.lock();
+        if !core.retired {
+            core.bidirectional_waypoint.replace(value);
+        }
     }
 
     /// 返回本实例的双向途经点配置。
@@ -722,6 +725,8 @@ impl Instance {
         // A new run number ends the pump and makes the old driver's report
         // a no-op.
         core.run += 1;
+        core.bidirectional_waypoint
+            .replace(BidirectionalWaypoint::default());
         core.shutdown = None;
         core.to_driver = None;
         core.stack.abort_all();
@@ -1316,6 +1321,31 @@ mod tests {
 
         instance.set_bidirectional_waypoint(on);
         assert!(!updates.receiver.has_changed().unwrap());
+    }
+
+    #[test]
+    fn waypoint_grant_removal_and_retirement_revoke_without_polling_the_driver() {
+        use driver::waypoint::tests::{enabled, has, seed, settings, FIRST};
+
+        let mut settings = settings();
+        let allowed = enabled(&settings, &[FIRST]);
+        let denied = enabled(&settings, &[]);
+        settings.bidirectional_waypoint = allowed.clone();
+        let instance = Instance::new(settings).unwrap();
+        let updates = instance.lock().bidirectional_waypoint.subscribe();
+        let now = Instant::now();
+
+        let first = seed(&updates, 11, FIRST, now);
+        assert!(has(&updates, first));
+        instance.set_bidirectional_waypoint(denied);
+        assert!(!has(&updates, first));
+        instance.set_bidirectional_waypoint(allowed.clone());
+        let current = seed(&updates, 11, FIRST, now);
+        assert!(has(&updates, current));
+        instance.retire();
+        assert!(!has(&updates, current));
+        instance.set_bidirectional_waypoint(allowed);
+        assert!(!instance.bidirectional_waypoint().enabled);
     }
 
     #[test]

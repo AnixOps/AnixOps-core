@@ -204,17 +204,28 @@ impl Leases {
         now: Instant,
         allows: impl Fn([u8; 32], Target) -> bool,
     ) {
-        let targets: Vec<_> = {
+        self.retain_registrations(now, |owner, request| allows(owner, request.target));
+    }
+
+    pub(crate) fn retain_registrations(
+        &mut self,
+        now: Instant,
+        allows: impl Fn([u8; 32], Registration) -> bool,
+    ) {
+        let registrations: Vec<_> = {
             let mut pool = lock_pool(&self.pool);
             pool.expire(now);
             pool.network(self.network)
-                .map(|(&key, lease)| (key, lease.owner, lease.request.target))
+                .map(|(&key, lease)| (key, lease.owner, lease.request))
                 .collect()
         };
-        let removed: Vec<_> = targets
+        let removed: Vec<_> = registrations
             .into_iter()
-            .filter_map(|(key, owner, target)| (!allows(owner, target)).then_some(key))
+            .filter_map(|(key, owner, request)| (!allows(owner, request)).then_some(key))
             .collect();
+        if removed.is_empty() {
+            return;
+        }
         let mut pool = lock_pool(&self.pool);
         for key in removed {
             pool.remove(key);

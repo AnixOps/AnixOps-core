@@ -6,6 +6,9 @@ use crate::waypoint::registration::{
     Registration, Reply, Revoke, Target, RPC_REGISTER, RPC_REVOKE,
 };
 
+#[path = "registration_routes.rs"]
+mod registration_routes;
+
 fn with_direct_and_relay_sessions() -> Net {
     let mut net = three_in_a_row(true);
     net.nodes[0].call(102, CallKind::PathCaps, Vec::new(), net.now);
@@ -122,16 +125,17 @@ fn registration_budget_is_shared_across_methods_and_sessions_per_network_member(
         node.serve_registration(session, method, body, &rng, now)
     };
     let node = &mut net.nodes[2];
-    node.leases = waypoint::leases::Leases::isolated();
+    node.waypoint_authority().leases = waypoint::leases::Leases::isolated();
     let mut request = Registration {
         final_peer_id: 101,
         target: Target::Subnet("198.51.100.8".parse().unwrap()),
         registration_id: 0,
     };
-    let Some(Reply::Granted(id)) =
-        node.leases
-            .register(session.identity, request, registered_at, &rng)
-    else {
+    let reply = node
+        .waypoint_authority()
+        .leases
+        .register(session.identity, request, registered_at, &rng);
+    let Some(Reply::Granted(id)) = reply else {
         panic!("测试登记未成功");
     };
     let fresh = Registration {
@@ -168,9 +172,13 @@ fn registration_budget_is_shared_across_methods_and_sessions_per_network_member(
         call(node, relayed, RPC_REVOKE, &Revoke(id).encode()),
         limited
     );
-    assert!(node.leases.has_registration(session.identity, request, now));
+    assert!(node
+        .waypoint_authority()
+        .leases
+        .has_registration(session.identity, request, now));
     let expires = registered_at + Duration::from_secs(60);
     assert!(!node
+        .waypoint_authority()
         .leases
         .has_registration(session.identity, request, expires));
 
@@ -186,6 +194,77 @@ fn registration_budget_is_shared_across_methods_and_sessions_per_network_member(
         call(&mut other.nodes[0], session, RPC_REVOKE, &unrelated_revoke),
         Ok(Vec::new())
     );
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn narrowed_grants_apply_before_driver_projection_and_restore_without_revived_leases() {
+    use crate::config::{encode_key, WaypointConfig};
+    use serde_json::json;
+
+    let mut net = square(true);
+    let targets = [1usize, 2].map(|index| {
+        let node = &net.nodes[index];
+        (node.local.id, node.settings.address.address())
+    });
+    let owner = net.nodes[0].static_public();
+    let peer = net.nodes[0].local.id;
+    let node = &mut net.nodes[3];
+    let now = net.now;
+    let rng = SystemRandom::new();
+    let grants = |targets: &[(u32, IpAddr)]| {
+        let grants: Vec<_> = targets
+            .iter()
+            .map(|(_, target)| json!({"member_key": encode_key(&owner), "to_peer": target}))
+            .collect();
+        serde_json::from_value::<WaypointConfig>(json!({"enabled": true, "grants": grants}))
+            .unwrap()
+            .validate(&node.settings)
+            .unwrap()
+    };
+    let full = grants(&targets);
+    let narrowed = grants(&targets[1..]);
+    let [removed, kept] = {
+        let mut authority = node.waypoint_authority();
+        authority.leases = waypoint::leases::Leases::isolated();
+        authority.replace(full.clone(), now);
+        targets.map(|(final_peer_id, address)| {
+            let mut request = Registration {
+                final_peer_id,
+                target: Target::Peer(address),
+                registration_id: 0,
+            };
+            let reply = authority.leases.register(owner, request, now, &rng);
+            let Some(Reply::Granted(id)) = reply else {
+                panic!("测试登记未成功");
+            };
+            request.registration_id = id;
+            request
+        })
+    };
+    node.set_bidirectional_waypoint(full.clone(), true, now);
+    node.waypoint_authority().replace(narrowed, now);
+    assert_eq!(node.settings.bidirectional_waypoint.grants().len(), 2);
+    let session = RequestSession {
+        peer,
+        namespace: Namespace::Direct,
+        generation: 1,
+        identity: owner,
+    };
+    for (request, reply) in [(removed, Reply::Denied), (kept, Reply::Unavailable)] {
+        assert_eq!(
+            node.serve_registration(session, RPC_REGISTER, &request.encode(), &rng, now),
+            Ok(reply.encode()),
+        );
+    }
+    node.set_bidirectional_waypoint(full.clone(), false, now);
+    let mut authority = node.waypoint_authority();
+    assert_eq!(authority.config.grants().len(), 1);
+    authority.replace(full, now);
+    assert!(!authority.leases.has_registration(owner, removed, now));
+    assert!(authority.leases.has_registration(owner, kept, now));
+    authority.replace(Default::default(), now);
+    assert!(!authority.leases.has_registration(owner, kept, now));
 }
 
 #[test]

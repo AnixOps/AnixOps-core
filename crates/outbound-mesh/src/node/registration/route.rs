@@ -14,23 +14,36 @@ impl Node {
     ) -> Result<(), RegistrationRouteError> {
         use RegistrationRouteError::{Denied as Refused, Unavailable};
 
-        let final_peer = request.final_peer_id;
-        let address = match request.target {
-            Target::Peer(address) | Target::Subnet(address) => address,
-        };
-        if self.routes.is_flood(address) {
+        if self.routes.is_flood(target_address(request.target)) {
             return Err(Refused);
         }
-        if self.withdrawn || (!address.is_ipv4() && self.settings.address_v6.is_none()) {
+        if self.waits_for_native_keys() || !self.registration_reachable(source) {
             return Err(Unavailable);
         }
+        self.registration_target(request)
+    }
+
+    fn registration_reachable(&self, peer: u32) -> bool {
         let latency = self.settings.route_policy == RoutePolicy::Latency;
-        let reachable = |peer| self.next_hop_conn(peer, latency).is_some();
-        if !reachable(source) || !reachable(final_peer) {
+        self.next_hop_conn(peer, latency).is_some()
+    }
+
+    fn registration_target(&self, request: Registration) -> Result<(), RegistrationRouteError> {
+        use RegistrationRouteError::{Denied as Refused, Unavailable};
+
+        let final_peer = PeerId(request.final_peer_id);
+        let address = target_address(request.target);
+        if self.withdrawn
+            || (!address.is_ipv4() && self.settings.address_v6.is_none())
+            || !self.registration_reachable(final_peer.0)
+        {
             return Err(Unavailable);
         }
         // 同一最长前缀有多个可用通告者时，接受发起端选择的通告者。
-        let distance = |peer: PeerId| reachable(peer.0).then_some(u32::from(peer.0 != final_peer));
+        let distance = |peer: PeerId| {
+            self.registration_reachable(peer.0)
+                .then_some(u32::from(peer != final_peer))
+        };
         let (advertiser, prefix) =
             self.routes
                 .lookup_route_by(address, distance)
@@ -38,16 +51,42 @@ impl Node {
                     Denied::NoRoute => Unavailable,
                     _ => Refused,
                 })?;
-        if advertiser != PeerId(final_peer) {
+        if advertiser != final_peer {
             return Err(Refused);
         }
         match (request.target, prefix) {
-            (Target::Peer(_), None) if facts!(self).owners(address) == [final_peer] => Ok(()),
+            (Target::Peer(_), None) => {
+                // 路由表可能只保留一个地址拥有者，原通告仍须核对有无冲突。
+                let metric = self.policy_metric();
+                let mut owners = self
+                    .sync
+                    .infos()
+                    .filter(|info| info.peer_id != self.local.id)
+                    .filter(|info| info_addresses(info).any(|own| own == address))
+                    .map(|info| PeerId(info.peer_id))
+                    .filter(|peer| {
+                        self.conns.values().any(|conn| conn.peer == Some(peer.0))
+                            || self.cached_next_hop(metric, peer.0).is_some()
+                    });
+                if owners.next() == Some(final_peer) && owners.next().is_none() {
+                    Ok(())
+                } else {
+                    Err(Refused)
+                }
+            }
             (Target::Subnet(_), Some(prefix)) => {
                 RouteTable::check_advertised_subnet(&prefix, address).map_err(|_| Refused)
             }
             _ => Err(Refused),
         }
+    }
+
+    pub(in crate::node) fn revalidate_registrations(&self, now: Instant) {
+        let serving = !self.withdrawn && !self.waits_for_native_keys();
+        let mut authority = self.waypoint_authority();
+        authority.leases.retain_registrations(now, |owner, request| {
+            serving && self.settings.admits(&owner) && self.registration_target(request).is_ok()
+        });
     }
 
     pub(in crate::node) fn check_mesh_delivery(
@@ -67,5 +106,11 @@ impl Node {
             self.local_networks_read
                 .then_some(self.local_networks.as_slice()),
         )
+    }
+}
+
+fn target_address(target: Target) -> IpAddr {
+    match target {
+        Target::Peer(address) | Target::Subnet(address) => address,
     }
 }

@@ -313,14 +313,7 @@ impl Node {
         enabled_changed: bool,
         now: Instant,
     ) {
-        self.leases.retain_authorized(now, |identity, target| {
-            value.enabled
-                && !enabled_changed
-                && value
-                    .grants()
-                    .iter()
-                    .any(|grant| super::registration::grant_allows(grant, identity, target))
-        });
+        // 这里只更新节点投影。控制入口已同步应用授权并撤销相应登记。
         self.settings.bidirectional_waypoint = value;
         if enabled_changed {
             self.sync.refresh_own_version(now);

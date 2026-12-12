@@ -28,7 +28,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ring::error::Unspecified;
@@ -481,7 +481,7 @@ pub struct Node {
     withdrawn: bool,
     /// Custom paths and the capability cache (spec §17.2).
     paths: PathRuntime,
-    leases: waypoint::leases::Leases,
+    pub(crate) authority: Arc<Mutex<registration::WaypointAuthority>>,
     registration_limit: registration::RegistrationLimiter,
     /// 本节点主动连接的成员及其连接状态（§20.2）。
     direct: Connector,
@@ -854,7 +854,7 @@ impl Node {
             neighbours_since: None,
             withdrawn: false,
             paths,
-            leases: waypoint::leases::Leases::default(),
+            authority: registration::WaypointAuthority::shared(&settings.bidirectional_waypoint),
             registration_limit: registration::RegistrationLimiter::default(),
             direct: Connector::new(direct::always_attempts(settings.kind, settings.role))
                 .with_p2p(settings.p2p),
@@ -1197,7 +1197,7 @@ impl Node {
         self.sync.set_admitted(admitted_keys(&self.settings));
         self.announce_nat(now);
         self.sessions = Sessions::new();
-        self.leases = waypoint::leases::Leases::default();
+        self.waypoint_authority().leases = waypoint::leases::Leases::default();
         self.reassembler = Reassembler::new();
         self.calls.clear();
         self.punches.clear();
@@ -1211,7 +1211,7 @@ impl Node {
         self.duplicate_id = false;
         self.renewed_at = Some(now);
         self.counters.id_renewals += 1;
-        self.refresh_routes();
+        self.refresh_routes(now);
         Ok(())
     }
 
@@ -1432,7 +1432,7 @@ impl Node {
                 self.calls
                     .retain(|_, call| !(call.peer == peer && call.kind == CallKind::SyncRoute));
                 self.sync.neighbour_down(peer);
-                self.refresh_routes();
+                self.refresh_routes(now);
             }
         }
     }
@@ -1527,7 +1527,7 @@ impl Node {
             return;
         }
         self.invalidate_routes();
-        self.refresh_routes();
+        self.refresh_routes(now);
     }
 
     fn crypto(&mut self) -> Crypto<'_> {
@@ -1866,14 +1866,13 @@ impl Node {
     }
 
     /// Feeds route information into the route table (spec §15.1, §15.4).
-    fn refresh_routes(&mut self) {
-        if !self.sync.take_changed() {
-            return;
+    fn refresh_routes(&mut self, now: Instant) {
+        if self.sync.take_changed() {
+            self.refresh_routes_now(now);
         }
-        self.refresh_routes_now();
     }
 
-    fn refresh_routes_now(&mut self) {
+    fn refresh_routes_now(&mut self, now: Instant) {
         self.invalidate_routes();
         let reachable = self.compute_routes(Metric::Hops);
         let mut known = Vec::new();
@@ -1904,6 +1903,7 @@ impl Node {
             self.routes.remove_peer(peer);
         }
         self.choose_system_routes();
+        self.revalidate_registrations(now);
     }
 
     /// Timers: keep-alive, handshake timeouts, route synchronisation, the
@@ -1926,7 +1926,7 @@ impl Node {
             self.id_conflict(rng, now);
         }
         self.sync.expire(now);
-        self.refresh_routes();
+        self.refresh_routes(now);
         self.refresh_names();
         self.path_round(rng, now);
         self.centre_round(now);
@@ -2418,7 +2418,7 @@ fn fair_share(lists: &[Vec<IpNet>], limit: usize) -> (Vec<IpNet>, usize) {
 mod advertise;
 mod paths;
 mod punch;
-mod registration;
+pub(crate) mod registration;
 mod rpc;
 
 #[cfg(test)]

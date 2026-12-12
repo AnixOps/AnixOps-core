@@ -8,8 +8,10 @@ use crate::waypoint::registration::{
     Registration, Reply, Revoke, Target, RPC_REGISTER, RPC_REVOKE,
 };
 
+mod authority;
 mod route;
 
+pub(crate) use authority::WaypointAuthority;
 use route::RegistrationRouteError;
 
 const MEMBER_BUCKETS: usize = crate::secure::session::MAX_SESSIONS;
@@ -52,7 +54,7 @@ impl RegistrationLimiter {
     }
 }
 
-pub(super) fn grant_allows(grant: &WaypointGrant, identity: [u8; 32], target: Target) -> bool {
+fn grant_allows(grant: &WaypointGrant, identity: [u8; 32], target: Target) -> bool {
     grant.member_key == identity
         && match (grant.target, target) {
             (PathTarget::Peer(peer), Target::Peer(address)) => peer == address,
@@ -76,7 +78,7 @@ impl Node {
         match method {
             RPC_REVOKE => {
                 let Revoke(id) = Revoke::decode(body).ok_or(RpcError::Decode)?;
-                self.leases.revoke(session.identity, id);
+                self.waypoint_authority().leases.revoke(session.identity, id);
                 Ok(Vec::new())
             }
             RPC_REGISTER => {
@@ -84,7 +86,8 @@ impl Node {
                 else {
                     return Ok(Reply::Denied.encode());
                 };
-                let config = &self.settings.bidirectional_waypoint;
+                let mut authority = self.waypoint_authority();
+                let config = &authority.config;
                 if !config.enabled {
                     return Ok(Reply::Unavailable.encode());
                 }
@@ -96,7 +99,9 @@ impl Node {
                     return Ok(Reply::Unavailable.encode());
                 }
                 if request.registration_id != 0
-                    && !self.leases.has_registration(session.identity, request, now)
+                    && !authority
+                        .leases
+                        .has_registration(session.identity, request, now)
                 {
                     // 登记不存在。其他身份或目标的登记也只返回此结果。
                     return Ok(Reply::Denied.encode());
@@ -108,7 +113,7 @@ impl Node {
                         return Err(RpcError::Other("登记路由不可用".into()));
                     }
                 }
-                let reply = self
+                let reply = authority
                     .leases
                     .register(session.identity, request, now, rng)
                     .ok_or_else(|| RpcError::Other("登记失败".into()))?;
