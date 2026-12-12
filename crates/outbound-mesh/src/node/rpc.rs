@@ -18,6 +18,12 @@ use crate::waypoint::leases::RequestSession;
 use crate::waypoint::registration::{RPC_REGISTER, RPC_REVOKE};
 
 impl Node {
+    pub(super) fn expire_rpc_state(&mut self, now: Instant) {
+        self.reassembler.expire(now);
+        self.leases.expire(now);
+        self.registration_limit.expire(now);
+    }
+
     pub(super) fn next_transaction(&mut self) -> i64 {
         self.next_transaction = self.next_transaction.wrapping_add(1).max(1);
         self.next_transaction

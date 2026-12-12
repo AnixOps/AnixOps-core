@@ -10,6 +10,46 @@ mod route;
 
 use route::RegistrationRouteError;
 
+const MEMBER_BUCKETS: usize = crate::secure::session::MAX_SESSIONS;
+const TOKEN_INTERVAL: Duration = Duration::from_millis(250);
+const BURST: u32 = 8;
+
+/// 每个网络实例独立保存已认证成员的登记操作额度。
+#[derive(Default)]
+pub(super) struct RegistrationLimiter {
+    members: BTreeMap<[u8; LEN], Instant>,
+    full_at: BTreeSet<(Instant, [u8; LEN])>,
+}
+
+impl RegistrationLimiter {
+    pub(super) fn expire(&mut self, now: Instant) {
+        while let Some((at, member)) = self.full_at.first().copied().filter(|(at, _)| *at <= now) {
+            self.full_at.remove(&(at, member));
+            self.members.remove(&member);
+        }
+    }
+
+    fn take(&mut self, member: [u8; LEN], now: Instant) -> bool {
+        let previous = self.members.get(&member).copied();
+        if previous.is_none() && self.members.len() >= MEMBER_BUCKETS {
+            self.expire(now);
+            if self.members.len() >= MEMBER_BUCKETS {
+                return false;
+            }
+        }
+        // 每次受理把回满时刻推迟一个令牌间隔，保留不足一个令牌的时间。
+        let full_at = previous.unwrap_or(now).max(now) + TOKEN_INTERVAL;
+        if full_at.saturating_duration_since(now) > TOKEN_INTERVAL * BURST {
+            return false;
+        }
+        if let Some(previous) = self.members.insert(member, full_at) {
+            self.full_at.remove(&(previous, member));
+        }
+        self.full_at.insert((full_at, member));
+        true
+    }
+}
+
 pub(super) fn grant_allows(grant: &WaypointGrant, identity: [u8; 32], target: Target) -> bool {
     grant.member_key == identity
         && match (grant.target, target) {
@@ -28,6 +68,9 @@ impl Node {
         rng: &dyn SecureRandom,
         now: Instant,
     ) -> Result<Vec<u8>, RpcError> {
+        if !self.registration_limit.take(session.identity, now) {
+            return Err(RpcError::Other("登记请求过于频繁".into()));
+        }
         match method {
             RPC_REVOKE => {
                 let Revoke(id) = Revoke::decode(body).ok_or(RpcError::Decode)?;
@@ -89,5 +132,41 @@ mod tests {
         assert!(!allows(2, Target::Subnet(host)));
         assert!(!allows(1, Target::Peer(host)));
         assert!(!allows(1, Target::Subnet("198.51.100.130".parse().unwrap())));
+    }
+
+    #[test]
+    fn rejected_requests_preserve_fractional_refill_credit() {
+        let now = Instant::now();
+        let mut limiter = RegistrationLimiter::default();
+        let member = [1; LEN];
+        for _ in 0..8 {
+            assert!(limiter.take(member, now));
+        }
+        for millis in [250, 500, 750, 1000] {
+            let ready = now + Duration::from_millis(millis);
+            assert!(!limiter.take(member, ready - Duration::from_nanos(1)));
+            assert!(limiter.take(member, ready));
+            assert!(!limiter.take(member, ready));
+        }
+    }
+
+    #[test]
+    fn a_full_limiter_reclaims_only_buckets_that_have_refilled() {
+        let now = Instant::now();
+        let mut limiter = RegistrationLimiter::default();
+        for index in 1..=MEMBER_BUCKETS {
+            let mut member = [0; LEN];
+            member[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            assert!(limiter.take(member, now));
+        }
+        let new_member = [0; LEN];
+        let ready = now + TOKEN_INTERVAL;
+        assert!(!limiter.take(new_member, ready - Duration::from_nanos(1)));
+        assert_eq!(limiter.members.len(), MEMBER_BUCKETS);
+        assert_eq!(limiter.full_at.len(), MEMBER_BUCKETS);
+        assert!(limiter.take(new_member, ready));
+        assert_eq!(limiter.members.len(), 1);
+        limiter.expire(ready + TOKEN_INTERVAL);
+        assert!(limiter.members.is_empty() && limiter.full_at.is_empty());
     }
 }

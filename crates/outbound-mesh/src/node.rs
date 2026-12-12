@@ -484,8 +484,8 @@ pub struct Node {
     /// Custom paths and the capability cache (spec §17.2).
     paths: PathRuntime,
     leases: waypoint::leases::Leases,
-    /// Which members are connected to on this node's own initiative, and
-    /// the state of each (spec §20.2).
+    registration_limit: registration::RegistrationLimiter,
+    /// 本节点主动连接的成员及其连接状态（§20.2）。
     direct: Connector,
     /// The listeners the driver bound, with their actual ports.
     listeners: Vec<(ListenTransport, SocketAddr)>,
@@ -499,8 +499,7 @@ pub struct Node {
     punches: BTreeMap<u32, direct::PunchSession>,
     /// Limits the callers of `UdpHolePunchRpc` (spec §20.3).
     cone_limit: direct::PunchLimiter,
-    /// Members that asked this node to punch towards them lately: a direct
-    /// connection that comes up with one of them is a punched one.
+    /// 最近请求本节点打洞的成员，用于识别随后建立的打洞连接。
     punched: BTreeMap<u32, Instant>,
     /// Wall-clock time of the last tick.
     clock: (i64, i32),
@@ -856,6 +855,7 @@ impl Node {
             withdrawn: false,
             paths,
             leases: waypoint::leases::Leases::default(),
+            registration_limit: registration::RegistrationLimiter::default(),
             direct: Connector::new(direct::always_attempts(settings.kind, settings.role))
                 .with_p2p(settings.p2p),
             listeners: Vec::new(),
@@ -1932,7 +1932,7 @@ impl Node {
         self.centre_round(now);
         self.direct_round(now);
         self.nat_round(rng, now);
-        self.reassembler.expire(now);
+        self.expire_rpc_state(now);
         self.sessions.reclaim(now);
         if self
             .not_native

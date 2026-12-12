@@ -73,6 +73,16 @@ fn registration_and_revoke_reply_follow_the_authenticated_relay() {
         relayed_request(&mut net, RPC_REVOKE, Revoke(1).encode()),
         Ok(Vec::new())
     );
+    for _ in 0..4 {
+        assert_eq!(
+            relayed_request(&mut net, RPC_REGISTER, vec![0x08]),
+            Err(RpcError::Decode)
+        );
+    }
+    assert_eq!(
+        relayed_request(&mut net, RPC_REVOKE, Revoke(1).encode()),
+        Err(RpcError::Other("登记请求过于频繁".into()))
+    );
     net.nodes[2].settings.waypoint_relay = false;
     for method in [RPC_REGISTER, RPC_REVOKE] {
         assert_eq!(
@@ -80,6 +90,98 @@ fn registration_and_revoke_reply_follow_the_authenticated_relay() {
             Err(RpcError::InvalidService)
         );
     }
+}
+
+#[test]
+fn registration_budget_is_shared_across_methods_and_sessions_per_network_member() {
+    let mut net = three_in_a_row(true);
+    let mut other_settings = net.nodes[2].settings.clone();
+    other_settings.network_name = "other".into();
+    let mut other = Net::with(vec![other_settings]);
+    let rng = SystemRandom::new();
+    let registered_at = net.now;
+    let now = registered_at + Duration::from_secs(1);
+    let session = RequestSession {
+        peer: 101,
+        namespace: Namespace::Direct,
+        generation: 1,
+        identity: [1; LEN],
+    };
+    let relayed = RequestSession {
+        peer: 100,
+        namespace: Namespace::Relay,
+        ..session
+    };
+    let rekeyed = RequestSession {
+        generation: 2,
+        ..relayed
+    };
+    let call = |node: &mut Node, session, method, body: &[u8]| {
+        node.serve_registration(session, method, body, &rng, now)
+    };
+    let node = &mut net.nodes[2];
+    node.leases = waypoint::leases::Leases::isolated();
+    let mut request = Registration {
+        final_peer_id: 101,
+        target: Target::Subnet("198.51.100.8".parse().unwrap()),
+        registration_id: 0,
+    };
+    let Some(Reply::Granted(id)) = node
+        .leases
+        .register(session.identity, request, registered_at, &rng)
+    else {
+        panic!("测试登记未成功");
+    };
+    let fresh = Registration {
+        target: Target::Subnet("198.51.100.9".parse().unwrap()),
+        ..request
+    };
+    let duplicate = request.encode();
+    request.registration_id = id;
+    let renew = request.encode();
+    for (incoming, body) in [
+        (session, fresh.encode()),
+        (relayed, duplicate),
+        (rekeyed, renew.clone()),
+    ] {
+        assert_eq!(
+            call(node, incoming, RPC_REGISTER, &body),
+            Ok(Reply::Unavailable.encode())
+        );
+    }
+    assert_eq!(
+        call(node, session, RPC_REGISTER, &[0x08]),
+        Err(RpcError::Decode)
+    );
+    let unrelated_revoke = Revoke(if id == 1 { 2 } else { 1 }).encode();
+    for _ in 0..4 {
+        assert_eq!(
+            call(node, session, RPC_REVOKE, &unrelated_revoke),
+            Ok(Vec::new())
+        );
+    }
+    let limited = Err(RpcError::Other("登记请求过于频繁".into()));
+    assert_eq!(call(node, rekeyed, RPC_REGISTER, &renew), limited);
+    assert_eq!(
+        call(node, relayed, RPC_REVOKE, &Revoke(id).encode()),
+        limited
+    );
+    assert!(node.leases.has_registration(session.identity, request, now));
+    let expires = registered_at + Duration::from_secs(60);
+    assert!(!node.leases.has_registration(session.identity, request, expires));
+
+    let other_identity = RequestSession {
+        identity: [2; LEN],
+        ..session
+    };
+    assert_eq!(
+        call(node, other_identity, RPC_REVOKE, &unrelated_revoke),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        call(&mut other.nodes[0], session, RPC_REVOKE, &unrelated_revoke),
+        Ok(Vec::new())
+    );
 }
 
 #[test]
