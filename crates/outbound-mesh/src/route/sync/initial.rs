@@ -122,6 +122,14 @@ impl RouteSync {
         }
     }
 
+    /// Check the remote session before binding a Profile round to a link.
+    /// Replacing a binding requires a fresh remote session.
+    pub(crate) fn can_bind_profile_link(&self, peer: u32, remote: u64, replace: bool) -> bool {
+        self.sessions.get(&peer).is_some_and(|session| {
+            !session.stale_initial(remote) && (!replace || session.theirs != Some(remote))
+        })
+    }
+
     pub fn snapshot_request(&self, peer: u32) -> Option<Sessions> {
         let session = self.sessions.get(&peer)?;
         let proof = session.initial.as_ref()?;

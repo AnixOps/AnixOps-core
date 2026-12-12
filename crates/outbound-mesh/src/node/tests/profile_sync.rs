@@ -3,6 +3,8 @@ use crate::route::profile::AddressUpdate;
 use crate::rpc::packet::split;
 use crate::rpc::snapshot::{self, Snapshot};
 
+mod identity;
+
 fn profile_settings(address: &str) -> MeshSettings {
     MeshSettings {
         network_name: "sample".into(),
@@ -76,6 +78,35 @@ fn exchange(net: &mut Net) {
     }
 }
 
+fn parallel_profiles() -> (Net, [(ConnId, ConnId); 2]) {
+    let mut net = connected_profiles();
+    net.link(0, 1);
+    net.settle();
+    let mut wires = net
+        .wires
+        .iter()
+        .filter_map(|(&(from, local), &(_, remote))| (from == 0).then_some((local, remote)));
+    let links = [wires.next().unwrap(), wires.next().unwrap()];
+    (net, links)
+}
+
+fn prefer_connection(node: &mut Node, preferred: ConnId) {
+    for (&conn, state) in &mut node.conns {
+        let millis = if conn == preferred { 1 } else { 2 };
+        state.rtt = Some(Duration::from_millis(millis));
+    }
+}
+
+fn take_rpc_request(node: &mut Node) -> (ConnId, Vec<u8>) {
+    let Some(Action::Send { conn, packet }) = node.poll_action() else {
+        panic!("expected an outbound RPC request");
+    };
+    let header = NodeHeader::decode(&packet).unwrap();
+    assert_eq!(header.packet_type, packet_type::RPC_REQ);
+    assert!(node.poll_action().is_none());
+    (conn, packet)
+}
+
 fn receive_snapshot(
     local: &mut Node,
     transaction: i64,
@@ -131,6 +162,78 @@ fn profiles_exchange_snapshots_on_the_requesting_connection_and_session() {
         net.nodes[0].sync.own().profile_auto_addrs.ipv4,
     );
     assert!(advertised.ipv4.is_none());
+}
+
+#[test]
+fn a_parallel_link_cannot_supply_a_missing_route_batch() {
+    let (mut net, [(left, right), (other_left, other_right)]) = parallel_profiles();
+    let now = net.now;
+    let rng = SystemRandom::new();
+    prefer_connection(&mut net.nodes[0], left);
+
+    // Deliver the candidate acknowledgment and snapshot before the other peer's route batch.
+    net.nodes[0].push_sync(now, (0, 0));
+    net.settle();
+    assert!(net.nodes[0].sync.snapshot_request(101).is_some());
+    net.nodes[0].poll_snapshots(now);
+    net.settle();
+    assert!(net.nodes[0].sync.snapshot_request(101).is_none());
+    assert!(!net.nodes[0].profile_initial_sync_ready());
+
+    prefer_connection(&mut net.nodes[1], other_right);
+    assert_eq!(net.nodes[1].next_hop_conn(100, false), Some(other_right));
+    net.nodes[1].push_sync(now, (0, 0));
+    let (conn, packet) = take_rpc_request(&mut net.nodes[1]);
+    net.nodes[0].receive(other_left, &packet, &rng, now);
+    assert!(!net.nodes[0].profile_initial_sync_ready());
+    assert_eq!(conn, right);
+
+    net.nodes[0].receive(left, &packet, &rng, now);
+    net.settle();
+    assert!(net.nodes[0].profile_initial_sync_ready());
+    exchange(&mut net);
+    assert!(net.nodes[1].profile_initial_sync_ready());
+}
+
+#[test]
+fn opposite_rtt_preferences_converge_without_moving_a_live_round() {
+    let (mut net, [(left, right), (other_left, other_right)]) = parallel_profiles();
+    let now = net.now;
+    let rng = SystemRandom::new();
+    prefer_connection(&mut net.nodes[0], left);
+    prefer_connection(&mut net.nodes[1], other_right);
+    for node in &mut net.nodes {
+        node.push_sync(now, (0, 0));
+    }
+    let (first_left, packet_left) = take_rpc_request(&mut net.nodes[0]);
+    let (first_right, packet_right) = take_rpc_request(&mut net.nodes[1]);
+    assert_eq!((first_left, first_right), (left, other_right));
+    net.nodes[0].receive(other_left, &packet_right, &rng, now);
+    net.nodes[1].receive(right, &packet_left, &rng, now);
+    net.settle();
+    exchange(&mut net);
+    assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_ready));
+
+    // A lower RTT on the alternate wire does not change the route sync
+    // path. The higher peer also rejects a batch from the same round there.
+    prefer_connection(&mut net.nodes[0], other_left);
+    assert_eq!(net.nodes[0].next_hop_conn(101, false), Some(other_left));
+    let now = net.now;
+    let mut updated = net.nodes[0].sync.own().clone();
+    let old_version = updated.version;
+    updated.hostname = Some("renamed".into());
+    net.nodes[0].sync.set_own(updated, now);
+    net.nodes[0].push_sync(now, (0, 0));
+    let (conn, packet) = take_rpc_request(&mut net.nodes[0]);
+    net.nodes[1].receive(other_right, &packet, &rng, now);
+    assert_eq!(net.nodes[1].sync.info(100).unwrap().version, old_version);
+    assert_eq!(conn, left);
+
+    net.nodes[1].receive(right, &packet, &rng, now);
+    net.settle();
+    let info = net.nodes[1].sync.info(100).unwrap();
+    assert_eq!(info.hostname.as_deref(), Some("renamed"));
+    assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_ready));
 }
 
 #[test]

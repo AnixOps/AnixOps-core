@@ -47,6 +47,14 @@ pub(super) struct Outgoing {
     direct: Option<ConnId>,
 }
 
+#[derive(Default)]
+pub(super) struct ProfileSync {
+    /// Each neighbour's route and snapshot calls share one direct link.
+    links: BTreeMap<u32, ConnId>,
+    /// Identity renewal closes all links before the new round can begin.
+    awaiting_reconnect: bool,
+}
+
 impl Node {
     /// Enables snapshot exchange for a Profile before opening any connections.
     pub fn enable_profile_sync(&mut self) -> bool {
@@ -61,8 +69,9 @@ impl Node {
     }
 
     /// Updates automatic address announcements after Profile sync is enabled.
-    /// Returns false when Profile sync is disabled. Address installation and
-    /// Data enablement must finish before the caller publishes an active claim.
+    /// Returns false when Profile sync is disabled or identity renewal still
+    /// requires revalidation before an active claim can be published. Address
+    /// installation and Data enablement must finish before publishing it.
     pub fn update_profile_addresses(
         &mut self,
         updates: [profile::AddressUpdate; 2],
@@ -71,17 +80,70 @@ impl Node {
         if !self.sync.profile_sync_enabled() {
             return Ok(false);
         }
+        if self.profile_sync.awaiting_reconnect
+            && updates
+                .iter()
+                .any(|update| matches!(update, profile::AddressUpdate::Active(_)))
+            && !self.profile_initial_sync_ready()
+        {
+            return Ok(false);
+        }
         profile::update_own(&mut self.sync, updates, now).map(|()| true)
     }
 
     /// Whether all current neighbours have completed the initial sync barrier.
     pub fn profile_initial_sync_ready(&mut self) -> bool {
-        !self.duplicate_id && self.sync.initial_sync_ready()
+        if self.duplicate_id
+            || (self.profile_sync.awaiting_reconnect && self.profile_sync.links.is_empty())
+            || !self.sync.initial_sync_ready()
+        {
+            return false;
+        }
+        self.profile_sync.awaiting_reconnect = false;
+        true
     }
 
-    pub(super) fn clear_sync_calls(&mut self, peer: u32) {
+    pub(super) fn renew_route_sync(
+        &mut self,
+        identity: &Identity,
+        had_neighbours: bool,
+        now: Instant,
+    ) {
+        let profile = self.sync.profile_sync_enabled();
+        let own = self.renewed_info(identity);
+        let auto = own.profile_auto_addrs;
+        let had_neighbours = had_neighbours || self.profile_sync.awaiting_reconnect;
+        self.profile_sync.awaiting_reconnect =
+            had_neighbours && (auto.ipv4.is_some() || auto.ipv6.is_some());
+        self.profile_sync.links.clear();
+        self.sync = RouteSync::new(own, now);
+        self.sync.set_admitted(admitted_keys(&self.settings));
+        if profile {
+            self.sync.enable_profile_sync();
+        }
+    }
+
+    fn clear_sync_calls(&mut self, peer: u32) {
         self.calls
             .retain(|_, call| call.peer != peer || !call.kind.route_sync());
+    }
+
+    pub(super) fn sync_link_closed(&mut self, peer: u32, conn: ConnId) {
+        let last = !self.is_neighbour(peer);
+        if self.sync.profile_sync_enabled() {
+            self.reassembler.forget_connection(conn);
+            if self.profile_sync.links.get(&peer) == Some(&conn) {
+                self.profile_sync.links.remove(&peer);
+            }
+            if !last {
+                self.profile_link_changed(peer);
+            }
+        }
+        if last {
+            self.clear_sync_calls(peer);
+            self.sync.neighbour_down(peer);
+            self.refresh_routes();
+        }
     }
 
     pub(super) fn profile_link_changed(&mut self, peer: u32) {
@@ -92,6 +154,46 @@ impl Node {
             }
         }
         self.sync.invalidate_profile_peer(peer);
+    }
+
+    fn pin_profile_link(&mut self, peer: u32) -> Option<ConnId> {
+        if let Some(&conn) = self.profile_sync.links.get(&peer) {
+            return Some(conn);
+        }
+        let conn = self
+            .next_hop_conn(peer, false)
+            .filter(|conn| self.conns.get(conn).and_then(|state| state.peer) == Some(peer))?;
+        self.profile_sync.links.insert(peer, conn);
+        Some(conn)
+    }
+
+    fn profile_route_request(
+        &mut self,
+        peer: u32,
+        conn: ConnId,
+        request: &SyncRouteRequest,
+    ) -> bool {
+        let pinned = self.profile_sync.links.get(&peer).copied();
+        if pinned == Some(conn) {
+            return true;
+        }
+        if request.my_peer_id != peer
+            || !self
+                .sync
+                .can_bind_profile_link(peer, request.my_session_id, pinned.is_some())
+        {
+            return false;
+        }
+        // The smaller peer chooses the link. Its fresh session can move the
+        // larger peer off a different link selected while starting up.
+        if self.local.id < peer {
+            return self.pin_profile_link(peer) == Some(conn);
+        }
+        if pinned.is_some() {
+            self.profile_link_changed(peer);
+        }
+        self.profile_sync.links.insert(peer, conn);
+        true
     }
 
     /// Retry from the node's periodic tick, with at most one call per peer.
@@ -110,7 +212,7 @@ impl Node {
             .map(|call| call.peer)
             .collect();
         for peer in self.neighbours() {
-            if pending.contains(&peer) {
+            if pending.contains(&peer) || !self.profile_sync.links.contains_key(&peer) {
                 continue;
             }
             if let Some(sessions) = self.sync.snapshot_request(peer) {
@@ -224,11 +326,10 @@ impl Node {
         .encode();
         let descriptor = self.descriptor(service, method);
         let bound = kind.route_sync() && self.sync.profile_sync_enabled();
-        let direct = if bound {
-            self.next_hop_conn(to, false)
-                .filter(|conn| self.conns.get(conn).and_then(|state| state.peer) == Some(to))
-        } else {
-            None
+        let direct = match kind {
+            CallKind::SyncRoute if bound => self.pin_profile_link(to),
+            CallKind::InitialSnapshot(_) if bound => self.profile_sync.links.get(&to).copied(),
+            _ => None,
         };
         self.calls.insert(
             transaction,
@@ -303,7 +404,7 @@ impl Node {
                 self.counters.dropped += 1;
                 return;
             }
-            let result = self.serve(from, &call.descriptor, &call.body, now);
+            let result = self.serve_on(from, &call.descriptor, &call.body, proof, now);
             let body = RpcResponse {
                 result,
                 runtime_us: 0,
@@ -322,11 +423,23 @@ impl Node {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn serve(
         &mut self,
         from: u32,
         descriptor: &Descriptor,
         body: &[u8],
+        now: Instant,
+    ) -> Result<Vec<u8>, RpcError> {
+        self.serve_on(from, descriptor, body, None, now)
+    }
+
+    fn serve_on(
+        &mut self,
+        from: u32,
+        descriptor: &Descriptor,
+        body: &[u8],
+        proof: Option<ConnId>,
         now: Instant,
     ) -> Result<Vec<u8>, RpcError> {
         let request = RpcRequest::decode(body).map_err(|_| RpcError::Decode)?;
@@ -343,14 +456,17 @@ impl Node {
         }
         match (descriptor.service.as_str(), descriptor.method_index) {
             (ROUTE_SERVICE, METHOD_SYNC_ROUTE_INFO) => {
-                if self.sync.profile_sync_enabled()
-                    && descriptor.domain != self.settings.network_name
-                {
-                    return Err(RpcError::Decode);
-                }
                 // Only a direct neighbour synchronises with this node.
                 let request =
                     SyncRouteRequest::decode(&request.request).map_err(|_| RpcError::Decode)?;
+                if self.sync.profile_sync_enabled() {
+                    let conn = proof.ok_or(RpcError::Decode)?;
+                    if descriptor.domain != self.settings.network_name
+                        || !self.profile_route_request(from, conn, &request)
+                    {
+                        return Err(RpcError::Decode);
+                    }
+                }
                 let response = self.sync.on_request(from, request, now);
                 self.refresh_routes();
                 Ok(response.encode())
@@ -360,7 +476,10 @@ impl Node {
                 Err(RpcError::InvalidService)
             }
             (snapshot::SERVICE, snapshot::METHOD) => {
-                if descriptor.domain != self.settings.network_name {
+                if descriptor.domain != self.settings.network_name
+                    || proof.is_none()
+                    || self.profile_sync.links.get(&from).copied() != proof
+                {
                     return Err(RpcError::Decode);
                 }
                 let request =
@@ -432,6 +551,7 @@ impl Node {
                 || (bound
                     && (proof.is_none()
                         || outgoing.direct != proof
+                        || self.profile_sync.links.get(&from).copied() != proof
                         || now >= outgoing.deadline
                         || call.descriptor.domain != self.settings.network_name
                         || call.descriptor.service != service

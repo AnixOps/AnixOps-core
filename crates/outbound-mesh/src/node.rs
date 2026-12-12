@@ -61,7 +61,7 @@ use crate::waypoint::{self, Capabilities};
 use crate::wire::header::relay_in_place;
 use crate::wire::{flags, packet_type, NodeHeader, HEADER_LEN};
 
-use self::rpc::{CallKind, Outgoing};
+use self::rpc::{CallKind, Outgoing, ProfileSync};
 
 /// The driver's name for one connection.
 pub type ConnId = u64;
@@ -412,6 +412,7 @@ pub struct Node {
     /// Overlapping subnets the user routes through the mesh anyway.
     route_overrides: Vec<IpNet>,
     conns: BTreeMap<ConnId, Conn>,
+    profile_sync: ProfileSync,
     reassembler: Reassembler,
     calls: BTreeMap<i64, Outgoing>,
     next_transaction: i64,
@@ -801,6 +802,7 @@ impl Node {
             foreign_routes: Vec::new(),
             route_overrides: Vec::new(),
             conns: BTreeMap::new(),
+            profile_sync: ProfileSync::default(),
             reassembler: Reassembler::new(),
             calls: BTreeMap::new(),
             next_transaction: random_i64(rng)?,
@@ -1146,6 +1148,7 @@ impl Node {
     fn renew_identity(&mut self, rng: &dyn SecureRandom, now: Instant) -> Result<(), Unspecified> {
         let identity = Identity::generate(rng)?;
         let next_transaction = random_i64(rng)?;
+        let had_neighbours = self.conns.values().any(|conn| conn.peer.is_some());
         let conns: Vec<ConnId> = self.conns.keys().copied().collect();
         for conn in conns {
             self.close(conn, CloseReason::IdConflict, now);
@@ -1154,20 +1157,7 @@ impl Node {
         if self.settings.hostname.is_none() {
             self.local.node_name = format!("node-{}", identity.peer_id);
         }
-        let profile = self.sync.profile_sync_enabled();
-        self.sync = RouteSync::new(
-            own_info(
-                &self.settings,
-                &identity,
-                &self.local.static_key,
-                &self.announced(),
-            ),
-            now,
-        );
-        self.sync.set_admitted(admitted_keys(&self.settings));
-        if profile {
-            self.sync.enable_profile_sync();
-        }
+        self.renew_route_sync(&identity, had_neighbours, now);
         self.announce_nat(now);
         self.sessions = Sessions::new();
         self.reassembler = Reassembler::new();
@@ -1398,20 +1388,7 @@ impl Node {
             if self.settings.security == SecurityMode::ForwardSecrecy {
                 self.sessions.release(&self.direct_key(peer), now);
             }
-            let last = !self.is_neighbour(peer);
-            if self.sync.profile_sync_enabled() {
-                self.reassembler.forget_connection(conn);
-                if !last {
-                    self.profile_link_changed(peer);
-                }
-            }
-            if last {
-                // A late answer or timeout must not land on the next
-                // connection's synchronisation.
-                self.clear_sync_calls(peer);
-                self.sync.neighbour_down(peer);
-                self.refresh_routes();
-            }
+            self.sync_link_closed(peer, conn);
         }
     }
 
