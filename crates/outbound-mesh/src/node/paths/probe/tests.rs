@@ -285,6 +285,7 @@ fn probe_reports_the_local_address_when_a_forced_first_hop_returns_to_it() {
         vec![CustomPath {
             target: PathTarget::Peer(destination.into()),
             via: vec![address(4, false)],
+            bidirectional: false,
         }],
         &rng,
         now,

@@ -546,6 +546,9 @@ pub struct PathConfig {
     #[serde(default)]
     pub to_subnet: Option<String>,
     pub via: Vec<IpAddr>,
+    /// 请求双向转发，缺省为 false。
+    #[serde(default)]
+    pub bidirectional: bool,
 }
 
 /// Where a path leads.
@@ -560,6 +563,8 @@ pub struct CustomPath {
     pub target: PathTarget,
     /// Virtual addresses of the waypoints, first hop first.
     pub via: Vec<IpAddr>,
+    /// 是否请求双向转发。
+    pub bidirectional: bool,
 }
 
 /// Where a bootstrap peer listens.
@@ -1244,32 +1249,15 @@ pub fn validate_paths(
         custom.push(CustomPath {
             target,
             via: path.via,
+            bidirectional: path.bidirectional,
         });
     }
     check_paths_against_host_groups(&custom, &settings.host_groups)?;
     Ok(custom)
 }
 
-/// Whether `paths`, a list in force, would still pass [`validate_paths`]
-/// against `settings`, such as new settings of the same network.
-pub fn paths_fit(paths: &[CustomPath], settings: &MeshSettings) -> bool {
-    let list = paths
-        .iter()
-        .map(|path| match path.target {
-            PathTarget::Peer(peer) => PathConfig {
-                to_peer: Some(peer),
-                to_subnet: None,
-                via: path.via.clone(),
-            },
-            PathTarget::Subnet(subnet) => PathConfig {
-                to_peer: None,
-                to_subnet: Some(subnet.to_string()),
-                via: path.via.clone(),
-            },
-        })
-        .collect();
-    validate_paths(list, settings).is_ok_and(|checked| checked == paths)
-}
+mod path;
+pub use path::paths_fit;
 
 /// Validates `host_groups` (spec §15.7 rule 1): at most
 /// [`MAX_HOST_GROUPS`]; each range an intranet network with its host bits
@@ -2080,7 +2068,7 @@ mod tests {
 
     #[test]
     fn custom_paths_by_peer_and_by_subnet() {
-        let config = with(
+        let mut config = with(
             "routing",
             json!({
                 "policy": "latency",
@@ -2090,14 +2078,17 @@ mod tests {
                 ]
             }),
         );
+        config["routing"]["paths"][1]["bidirectional"] = json!(true);
         let settings = validate(config).unwrap();
         assert_eq!(settings.route_policy, RoutePolicy::Latency);
+        assert!(paths_fit(&settings.paths, &settings));
         assert_eq!(
             settings.paths,
             vec![
                 CustomPath {
                     target: PathTarget::Peer("10.144.144.7".parse().unwrap()),
                     via: vec!["10.144.144.3".parse().unwrap()],
+                    bidirectional: false,
                 },
                 CustomPath {
                     target: PathTarget::Subnet(IpNet::parse("192.168.10.0/24").unwrap()),
@@ -2105,6 +2096,7 @@ mod tests {
                         "10.144.144.3".parse().unwrap(),
                         "10.144.144.4".parse().unwrap()
                     ],
+                    bidirectional: true,
                 },
             ]
         );
@@ -2794,6 +2786,7 @@ mod tests {
         let to = |text: &str| CustomPath {
             target: PathTarget::Subnet(IpNet::parse(text).unwrap()),
             via: vec!["10.144.144.9".parse().unwrap()],
+            bidirectional: false,
         };
         assert!(check_paths_against_host_groups(&[to("10.127.1.7/32")], &groups).is_err());
         assert!(check_paths_against_host_groups(&[to("10.127.1.0/24")], &groups).is_ok());

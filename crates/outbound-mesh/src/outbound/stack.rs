@@ -1301,6 +1301,7 @@ mod tests {
         assert!(instance.paths().is_empty());
         assert_eq!(instance.route_policy(), RoutePolicy::Hops);
         let path = CustomPath {
+            bidirectional: false,
             target: crate::PathTarget::Peer("10.144.0.7".parse().unwrap()),
             via: vec!["10.144.0.3".parse().unwrap()],
         };

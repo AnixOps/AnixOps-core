@@ -6,8 +6,8 @@ impl PathRuntime {
     /// How to send an IP packet to `destination` (an address) that goes to
     /// node `b`, whose virtual addresses are `owner` (spec §17.2.2). `member`
     /// tells whether `destination` is a member's virtual address. `None`
-    /// when no path matches. A subnet path whose advertiser changed is
-    /// judged again first.
+    /// when no path matches. One-way subnet paths are judged again when
+    /// their advertiser changes. Bidirectional paths use the whole subnet's plan.
     pub fn outbound(
         &mut self,
         destination: IpAddr,
@@ -18,8 +18,9 @@ impl PathRuntime {
         now: Instant,
     ) -> Option<Outbound> {
         let index = self.find(destination, member, owner)?;
-        if self.entries[index].destination != Some(b) {
-            self.entries[index].destination = Some(b);
+        let entry = &mut self.entries[index];
+        if needs_destination_update(entry, b) {
+            entry.destination = Some(b);
             self.evaluate(facts, now);
         }
         let entry = &mut self.entries[index];
@@ -27,10 +28,9 @@ impl PathRuntime {
         Some(outbound_for(entry, destination))
     }
 
-    /// Reads the effective route without marking the path used. If this
-    /// destination selects a different advertiser, assess the same candidate
-    /// that data forwarding would, without changing the live path or health
-    /// probes.
+    /// Reads the effective route without marking the path used. When forwarding
+    /// would update the destination, assess the same candidate without changing
+    /// the live path or health probes.
     pub(crate) fn probe_route(
         &self,
         destination: IpAddr,
@@ -44,7 +44,7 @@ impl PathRuntime {
             return Route::Default;
         };
         let entry = &self.entries[index];
-        if entry.destination == Some(advertiser) {
+        if !needs_destination_update(entry, advertiser) {
             return outbound_for(entry, destination).route;
         }
 
@@ -104,6 +104,11 @@ impl PathRuntime {
             .iter()
             .find_map(|owner| waypoint::match_path(&self.paths, address, member, Some(*owner)))
     }
+}
+
+fn needs_destination_update(entry: &Entry, advertiser: u32) -> bool {
+    let aggregate = entry.path.bidirectional && matches!(entry.path.target, PathTarget::Subnet(_));
+    !aggregate && entry.destination != Some(advertiser)
 }
 
 fn outbound_for(entry: &Entry, destination: IpAddr) -> Outbound {

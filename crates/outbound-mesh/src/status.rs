@@ -30,6 +30,31 @@ use crate::node::RefusalInfo;
 /// network per enabled region (requirements R18, R19).
 pub const MAX_MANAGED_NETWORKS: usize = 64;
 
+pub const BIDIRECTIONAL_FEATURE: &str = "mesh_path_bidirectional";
+pub const BIDIRECTIONAL_UNSUPPORTED: &str = "mesh_path_bidirectional_unsupported";
+
+/// 受管入口在反序列化前检查显式双向字段，并拒绝可绕过字段检查的位置数组。
+pub fn has_bidirectional_config(network: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if network
+        .get("node")
+        .is_some_and(|node| node.get("bidirectional_waypoint").is_some())
+    {
+        return true;
+    }
+    let Some(routing) = network.get("routing") else {
+        return false;
+    };
+    routing.is_array()
+        || routing
+            .get("paths")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|paths| {
+                paths
+                    .iter()
+                    .any(|path| path.is_array() || path.get("bidirectional").is_some())
+            })
+}
+
 /// Prefix of a managed network's tag: `mesh-<region code>`.
 pub const TAG_PREFIX: &str = "mesh-";
 
@@ -392,6 +417,7 @@ pub struct ManagedPeer {
 /// One custom path of a managed network (`mesh-status.md`, `paths[]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ManagedPath {
+    pub bidirectional: bool,
     /// `peer:<address>` or `subnet:<network>`; stays when the list changes.
     pub id: String,
     pub target: ManagedPathTarget,
@@ -753,6 +779,7 @@ mod tests {
                 refused_names: Vec::new(),
                 paths: vec![
                     ManagedPath {
+                        bidirectional: false,
                         id: "peer:10.150.0.1".into(),
                         target: ManagedPathTarget::Peer("10.150.0.1".parse().unwrap()),
                         via: vec!["10.150.0.2".parse().unwrap()],
@@ -761,6 +788,7 @@ mod tests {
                         reason: None,
                     },
                     ManagedPath {
+                        bidirectional: false,
                         id: "subnet:192.168.10.0/24".into(),
                         target: ManagedPathTarget::Subnet("192.168.10.0/24".into()),
                         via: vec!["10.150.0.2".parse().unwrap()],
@@ -809,10 +837,10 @@ mod tests {
                     ],
                     "paths": [
                         {"id": "peer:10.150.0.1", "target": {"peer": "10.150.0.1"},
-                         "via": ["10.150.0.2"], "state": "active",
+                         "bidirectional": false, "via": ["10.150.0.2"], "state": "active",
                          "unreachable": null, "reason": null},
                         {"id": "subnet:192.168.10.0/24", "target": {"subnet": "192.168.10.0/24"},
-                         "via": ["10.150.0.2"], "state": "fallback",
+                         "bidirectional": false, "via": ["10.150.0.2"], "state": "fallback",
                          "unreachable": "10.150.0.2", "reason": "no_echo"}
                     ]
                 }],

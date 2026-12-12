@@ -422,11 +422,8 @@ fn paths(current: &Snapshot) -> Vec<Value> {
             json!({
                 "id": path.id,
                 "target": target,
-                "via": path
-                    .via
-                    .iter()
-                    .map(|address| address_id(current, *address))
-                    .collect::<Vec<_>>(),
+                "bidirectional": path.bidirectional,
+                "via": path.via.iter().map(|&ip| address_id(current, ip)).collect::<Vec<_>>(),
                 "state": path.state,
                 "unreachable": path.unreachable.map(|address| address_id(current, address)),
                 "reason": path.reason.map(crate::waypoint::Reason::as_str),
@@ -1182,6 +1179,7 @@ mod tests {
             members: vec![three, nine],
             paths: vec![
                 PathStatus {
+                    bidirectional: false,
                     id: "peer:10.144.0.9".into(),
                     target: crate::config::PathTarget::Peer("10.144.0.9".parse().unwrap()),
                     via: vec!["10.144.0.3".parse().unwrap()],
@@ -1190,6 +1188,7 @@ mod tests {
                     unreachable: Some("10.144.0.3".parse().unwrap()),
                 },
                 PathStatus {
+                    bidirectional: false,
                     id: "subnet:192.168.5.0/24".into(),
                     target: crate::config::PathTarget::Subnet(net("192.168.5.0/24")),
                     // No member has this address now: shown as it is.
@@ -1223,10 +1222,10 @@ mod tests {
             value["paths"],
             json!([
                 {"id": "peer:10.144.0.9", "target": {"peer": id(9)}, "via": [id(3)],
-                 "state": "fallback", "unreachable": id(3), "reason": "no_echo"},
+                 "bidirectional": false, "state": "fallback", "unreachable": id(3), "reason": "no_echo"},
                 {"id": "subnet:192.168.5.0/24", "target": {"subnet": "192.168.5.0/24"},
                  "via": ["10.144.0.77"], "state": "pending", "unreachable": null,
-                 "reason": null},
+                 "bidirectional": false, "reason": null},
             ])
         );
         assert_eq!(value["members"][0]["pathState"], "auto");
