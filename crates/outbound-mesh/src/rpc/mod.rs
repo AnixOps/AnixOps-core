@@ -4,5 +4,6 @@
 
 pub mod packet;
 pub mod reassembly;
+pub mod snapshot;
 
 pub use packet::{Descriptor, RpcError, RpcPacket, RpcRequest, RpcResponse};

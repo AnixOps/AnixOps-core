@@ -35,6 +35,14 @@ use super::messages::{
 };
 use super::topology::{Metric, NodeEntry, Topology};
 
+mod initial;
+#[cfg(test)]
+mod profile_round_tests;
+
+#[cfg(test)]
+use initial::graph_bound;
+use initial::{graph_rows_within, Evidence};
+
 /// How often the driver calls [`RouteSync::poll`] (spec §12.2).
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 /// A session with nothing new still sends after this long (spec §12.2).
@@ -234,6 +242,7 @@ struct Session {
     successes: u32,
     /// When this neighbour last sent a connection graph.
     graph_received: Option<Instant>,
+    initial: Option<Evidence>,
 }
 
 impl Session {
@@ -261,6 +270,7 @@ impl Session {
             target: BATCH_START,
             successes: 0,
             graph_received: None,
+            initial: None,
         }
     }
 
@@ -374,6 +384,7 @@ pub struct RouteSync {
     graph_timeouts: Vec<u32>,
     /// The next batch ID.
     next_batch: u64,
+    profile_sync: bool,
 }
 
 impl RouteSync {
@@ -402,6 +413,7 @@ impl RouteSync {
             admitted: None,
             graph_timeouts: Vec::new(),
             next_batch: 0,
+            profile_sync: false,
         };
         sync.rebuild();
         sync
@@ -542,8 +554,9 @@ impl RouteSync {
         if peer == self.id() || self.sessions.contains_key(&peer) {
             return Ok(());
         }
-        self.sessions
-            .insert(peer, Session::new(session_id(rng)?, now));
+        let mut session = Session::new(session_id(rng)?, now);
+        session.initial = self.profile_sync.then(Evidence::default);
+        self.sessions.insert(peer, session);
         if self.own_row.neighbours.insert(peer) {
             self.next_row_version();
         }
@@ -803,12 +816,7 @@ impl RouteSync {
         }
         // A new session number: the neighbour sees a new session and the
         // next request is full.
-        session.mine = session.mine.wrapping_add(1);
-        session.theirs = None;
-        session.forget_sent();
-        session.graph_since = None;
-        session.graph_cut = None;
-        session.graph_timeouts = 0;
+        session.restart_local(session.mine.wrapping_add(1));
         session.retry = Duration::ZERO;
         session.rebuild_wait = if session.rebuild_wait.is_zero() {
             REBUILD_FIRST
@@ -846,22 +854,21 @@ impl RouteSync {
                 return Ok(None);
             }
         };
+        let unexpected = response.error.is_some() || session.stale_initial(response.session_id);
         match response.error {
             Some(sync_error::STOPPED) => {
                 self.refused.error_answers += 1;
-                session.mine = session_id(rng)?;
-                session.theirs = None;
-                session.forget_sent();
-                // A new session starts its deadline anew.
-                session.graph_since = None;
-                session.graph_cut = None;
-                session.graph_timeouts = 0;
+                session.restart_local(session_id(rng)?);
                 session.failed(Failure::Error, &batch, now);
                 Ok(None)
             }
             Some(sync_error::DUPLICATE_PEER_ID) => {
                 session.failed(Failure::Error, &batch, now);
                 Ok(Some(Notice::DuplicatePeerId))
+            }
+            _ if session.initial.is_some() && unexpected => {
+                session.failed(Failure::Error, &batch, now);
+                Ok(None)
             }
             _ => {
                 session.retry = Duration::ZERO;
@@ -875,6 +882,7 @@ impl RouteSync {
                     .theirs
                     .is_some_and(|theirs| theirs != response.session_id)
                 {
+                    session.retire_initial();
                     session.forget_sent();
                 } else if batch.graph {
                     if session.graph_batch == Some(id) {
@@ -919,7 +927,12 @@ impl RouteSync {
             session_id: 0,
             error: Some(sync_error::STOPPED),
         };
-        if request.my_peer_id != peer || !self.sessions.contains_key(&peer) {
+        if request.my_peer_id != peer
+            || self
+                .sessions
+                .get(&peer)
+                .is_none_or(|session| session.stale_initial(request.my_session_id))
+        {
             return stopped;
         }
         // Rule 2 of spec §12.3: the neighbour's own information with
@@ -945,6 +958,7 @@ impl RouteSync {
             .theirs
             .is_some_and(|theirs| theirs != request.my_session_id)
         {
+            session.retire_initial();
             session.forget_sent();
         }
         session.theirs = Some(request.my_session_id);
@@ -955,6 +969,8 @@ impl RouteSync {
             session.graph_received = Some(now);
         }
         let mine = session.mine;
+        let capture = session.initial.as_ref().map(|proof| !proof.saw_request);
+        let captured = capture.map(|first| self.capture_initial(peer, &request, first));
 
         self.refused.infos += u64::from(request.skipped_infos);
         if request.graph_dropped {
@@ -969,6 +985,9 @@ impl RouteSync {
         }
         if changed {
             self.rebuild();
+        }
+        if let Some(captured) = captured {
+            self.record_initial(peer, captured);
         }
         SyncRouteResponse {
             is_initiator: self.initiates(peer, now),
@@ -1221,38 +1240,6 @@ impl RouteSync {
         self.topology = topology;
         self.changed = true;
     }
-}
-
-/// The longest encoded connection graph of `n` nodes, by the bitmap form:
-/// each node item at most 14 bytes, the bitmap `n²` bits, and the field
-/// headers.
-fn graph_bound(n: usize) -> usize {
-    n * 14 + (n * n).div_ceil(8) + 16
-}
-
-/// How many of the `ordered` rows a connection graph of at most `budget`
-/// bytes, [`MAX_GRAPH_NODES`] nodes and [`MAX_GRAPH_EDGES`] edges holds,
-/// counting the placeholder nodes their neighbours add.
-fn graph_rows_within(ordered: &[(u32, &Row)], budget: usize) -> usize {
-    let mut nodes: BTreeSet<u32> = BTreeSet::new();
-    let mut edges = 0usize;
-    for (kept, (id, row)) in ordered.iter().enumerate() {
-        let added = std::iter::once(id)
-            .chain(&row.neighbours)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter(|node| !nodes.contains(node))
-            .count();
-        let total = nodes.len() + added;
-        let edges_after = edges + row.neighbours.len();
-        if total > MAX_GRAPH_NODES || edges_after > MAX_GRAPH_EDGES || graph_bound(total) > budget {
-            return kept;
-        }
-        nodes.insert(*id);
-        nodes.extend(row.neighbours.iter().copied());
-        edges = edges_after;
-    }
-    ordered.len()
 }
 
 /// The connection graph of `rows`: one row each, then a version-0
