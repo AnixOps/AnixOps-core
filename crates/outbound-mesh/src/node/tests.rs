@@ -4,6 +4,7 @@ use crate::direct::IpList;
 use crate::route::messages::{SyncRouteRequest, SyncRouteResponse};
 use crate::rpc::packet::{RpcError, RpcRequest, RpcResponse};
 use ring::rand::SystemRandom;
+mod lan_delivery;
 mod registration_reply;
 
 /// `secure`: a managed network (secure mode); otherwise a legacy
@@ -1807,14 +1808,15 @@ fn a_subnet_packet_goes_to_the_nearest_advertiser() {
             .validate()
             .unwrap()
     };
-    // 0–1–2 and 0–3: nodes 2 and 3 both advertise 192.168.40.0/24.
-    // Node 3 is the nearer one but has the larger ID.
+    // 节点 2 和 3 通告同一网段。节点 3 跳数更少，但编号更大。
     let mut net = Net::with(vec![
         member("10.144.0.1/24", &[]),
         member("10.144.0.2/24", &[]),
         member("10.144.0.3/24", &["192.168.40.0/24"]),
         member("10.144.0.4/24", &["192.168.40.0/24"]),
     ]);
+    net.nodes[2].set_local_networks(&[]);
+    net.nodes[3].set_local_networks(&[]);
     net.link(0, 1);
     net.link(1, 2);
     net.link(0, 3);
@@ -1838,11 +1840,10 @@ fn a_subnet_packet_goes_to_the_nearest_advertiser() {
         .legacy_subnet_paths(&vec![prefix; routes::MAX_SUBNETS_PER_PEER + 1])
         .is_none());
     let packet = ipv4_packet([10, 144, 0, 1], [192, 168, 40, 9]);
-    let now = net.now;
-    net.nodes[0].send_ip(&packet, now).unwrap();
+    net.nodes[0].send_ip(&packet, net.now).unwrap();
     net.settle();
     assert_eq!(net.delivered, [(3, packet.clone())]);
-    // With node 3 gone, node 2 takes over.
+    // 节点 3 断开后，节点 2 接手。
     unlink(&mut net, 0, 3);
     for _ in 0..6 {
         net.tick(Duration::from_secs(1));
@@ -1868,8 +1869,7 @@ fn a_subnet_packet_goes_to_the_nearest_advertiser() {
     assert!(net.nodes[0].legacy_subnet_paths(&[prefix]).is_none());
     net.nodes[0].set_paths(Vec::new(), &rng, net.now);
     net.delivered.clear();
-    let now = net.now;
-    net.nodes[0].send_ip(&packet, now).unwrap();
+    net.nodes[0].send_ip(&packet, net.now).unwrap();
     net.settle();
     assert_eq!(net.delivered, [(2, packet)]);
 }
@@ -1961,6 +1961,7 @@ fn subnet_path_lowers_the_mss_both_ways(secure: bool) {
         .collect();
     all[2].advertise_subnets = vec![IpNet::parse("192.168.40.0/24").unwrap()];
     let mut net = Net::with(all);
+    net.nodes[2].set_local_networks(&[]);
     net.link(0, 1);
     net.link(1, 2);
     net.link(0, 3);
@@ -1999,7 +2000,6 @@ fn subnet_path_lowers_the_mss_both_ways(secure: bool) {
     assert_eq!(net.delivered.len(), 1);
     assert_eq!(net.delivered[0].0, 0);
     assert_eq!(mss_of(&net.delivered[0].1), waypoint::max_mss(0, false));
-    // A smaller MSS is left alone.
     net.delivered.clear();
     let small = tcp_syn([192, 168, 40, 9], [10, 144, 0, 1], 1200, 0x12);
     send(&mut net, 2, &small);

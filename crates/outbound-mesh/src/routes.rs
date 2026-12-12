@@ -148,7 +148,7 @@ pub struct RouteTable {
     allowed: Vec<IpNet>,
     /// Subnets this node advertises; never accepted from a peer.
     advertised: Vec<IpNet>,
-    /// Networks of this node's interfaces, as the driver reports them.
+    /// 本机接口网段与其他组网实例和程序的冲突检查前缀。
     interfaces: Vec<IpNet>,
     /// Advertised subnets the user chose to reach through the mesh even
     /// though they overlap an interface network.

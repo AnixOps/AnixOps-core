@@ -40,18 +40,31 @@ impl RouteTable {
         !self.advertised.is_empty()
     }
 
-    pub(crate) fn lan_directed_broadcast(&self, destination: IpAddr, interfaces: &[IpNet]) -> bool {
+    pub(crate) fn check_lan_delivery(
+        &self,
+        destination: IpAddr,
+        interfaces: Option<&[IpNet]>,
+    ) -> Result<(), Denied> {
         let destination = unmap(destination);
-        destination.is_ipv4()
-            && !self.local.contains(&destination)
-            && !self.is_flood(destination)
-            && self
+        if self.local.contains(&destination)
+            || self.is_flood(destination)
+            || !self
                 .advertised
                 .iter()
                 .any(|subnet| subnet.contains(destination))
-            && interfaces
-                .iter()
-                .any(|subnet| is_directed_broadcast(subnet, destination))
+        {
+            return Ok(());
+        }
+        let interfaces = interfaces.ok_or(Denied::NotForUs)?;
+        // 以包含目的地址的最具体接口前缀判定局域网广播。
+        let lan = interfaces
+            .iter()
+            .filter(|subnet| subnet.contains(destination))
+            .max_by_key(|subnet| subnet.prefix());
+        if lan.is_some_and(|subnet| is_directed_broadcast(subnet, destination)) {
+            return Err(Denied::NotForUs);
+        }
+        Ok(())
     }
 }
 
@@ -101,18 +114,28 @@ mod tests {
         let interface = IpNet::parse("198.51.100.1/25").unwrap();
         let target = "198.51.100.127".parse().unwrap();
         let host = IpNet::host(target);
-        assert!(!table.lan_directed_broadcast(target, &[interface]));
+        assert_eq!(table.check_lan_delivery(target, Some(&[interface])), Ok(()));
         for advertised in [broad, host] {
             table.advertised = vec![advertised];
-            assert!(table.lan_directed_broadcast(target, &[interface]));
+            assert_eq!(
+                table.check_lan_delivery(target, Some(&[interface])),
+                Err(Denied::NotForUs)
+            );
         }
         for prefix in [31, 32] {
             let lan = IpNet::new(target, prefix).unwrap();
-            assert!(!table.lan_directed_broadcast(target, &[lan]));
+            assert_eq!(table.check_lan_delivery(target, Some(&[lan])), Ok(()));
+            assert_eq!(
+                table.check_lan_delivery(target, Some(&[interface, lan])),
+                Ok(())
+            );
         }
         let virtual_broadcast = "192.0.2.255".parse().unwrap();
         let virtual_subnet = table.virtual_subnets[0];
         table.advertised = vec![virtual_subnet];
-        assert!(!table.lan_directed_broadcast(virtual_broadcast, &[virtual_subnet]));
+        assert_eq!(
+            table.check_lan_delivery(virtual_broadcast, Some(&[virtual_subnet])),
+            Ok(())
+        );
     }
 }

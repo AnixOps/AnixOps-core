@@ -65,19 +65,19 @@ struct Running {
     to_mesh: mpsc::Sender<Vec<u8>>,
     from_mesh: mpsc::Receiver<Vec<u8>>,
     snapshots: watch::Receiver<Snapshot>,
-    local_networks: watch::Sender<Option<Vec<IpNet>>>,
+    local_networks: watch::Sender<Option<LocalNetworks>>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<io::Result<()>>,
 }
 
 async fn start(settings: MeshSettings, listeners: Listeners) -> Running {
-    start_with(settings, listeners, Some(Vec::new())).await
+    start_with(settings, listeners, Some(LocalNetworks::default())).await
 }
 
 async fn start_with(
     settings: MeshSettings,
     listeners: Listeners,
-    local: Option<Vec<IpNet>>,
+    local: Option<LocalNetworks>,
 ) -> Running {
     let (_, paths) = watch::channel(Vec::new());
     let (_, host_groups) = watch::channel(HostGroupUpdate::default());
@@ -87,7 +87,7 @@ async fn start_with(
 async fn start_with_routing(
     settings: MeshSettings,
     listeners: Listeners,
-    local: Option<Vec<IpNet>>,
+    local: Option<LocalNetworks>,
     paths: watch::Receiver<Vec<CustomPath>>,
     host_groups: watch::Receiver<HostGroupUpdate>,
 ) -> Running {
@@ -97,7 +97,7 @@ async fn start_with_routing(
 fn start_driver(
     settings: MeshSettings,
     listeners: Listeners,
-    local: Option<Vec<IpNet>>,
+    local: Option<LocalNetworks>,
     paths: watch::Receiver<Vec<CustomPath>>,
     host_groups: watch::Receiver<HostGroupUpdate>,
     migration: Option<mpsc::Receiver<MigrationRoutes>>,
@@ -116,7 +116,7 @@ fn start_driver(
 fn start_driver_with_witness(
     settings: MeshSettings,
     listeners: Listeners,
-    local: Option<Vec<IpNet>>,
+    local: Option<LocalNetworks>,
     paths: watch::Receiver<Vec<CustomPath>>,
     host_groups: watch::Receiver<HostGroupUpdate>,
     migration: Option<mpsc::Receiver<MigrationRoutes>>,
@@ -334,7 +334,7 @@ async fn witness_reobservation_tracks_writer_without_timer_churn() {
     let client = start_driver_with_witness(
         client,
         client_listeners,
-        Some(Vec::new()),
+        Some(LocalNetworks::default()),
         paths,
         groups,
         None,
@@ -383,7 +383,7 @@ async fn start_migration_driver(migration: mpsc::Receiver<MigrationRoutes>, lan:
     start_driver(
         node,
         listeners,
-        Some(Vec::new()),
+        Some(LocalNetworks::default()),
         paths,
         host_groups,
         Some(migration),
@@ -549,18 +549,17 @@ async fn no_subnet_is_installed_before_the_local_networks_are_read() {
     }];
     client.listen.clear();
     let client_listeners = Listeners::bind(&client).await.unwrap();
-    let _a = start(server, listeners).await;
+    let a = start(server, listeners).await;
     let b = start_with(client, client_listeners, None).await;
     let subnet = IpNet::parse("192.168.10.0/24").unwrap();
 
-    // 获取本机接口网段后才安装路由。
+    wait_for(&a, |snapshot| snapshot.local_networks_read).await;
     wait_for(&b, |snapshot| !snapshot.members.is_empty()).await;
     sleep(Duration::from_secs(2)).await;
     assert!(b.snapshots.borrow().system_routes.is_empty());
     assert!(!b.snapshots.borrow().local_networks_read);
 
-    // Read: the subnet is not one of them, so it is installed.
-    b.local_networks.send(Some(Vec::new())).unwrap();
+    b.local_networks.send(Some(LocalNetworks::default())).unwrap();
     wait_for(&b, |snapshot| snapshot.system_routes == [subnet]).await;
     assert!(b.snapshots.borrow().local_networks_read);
 
@@ -587,7 +586,7 @@ async fn an_aborted_driver_frees_its_listening_port() {
     let (to_interface, _from_mesh) = mpsc::channel(16);
     let (snapshot_tx, mut snapshots) = watch::channel(Snapshot::default());
     let (_shutdown_tx, shutdown) = watch::channel(false);
-    let (_local, local_networks) = watch::channel(Some(Vec::new()));
+    let (_local, local_networks) = watch::channel(Some(LocalNetworks::default()));
     let (_keys, native_keys) = watch::channel(None);
     let (_dns, dns) = watch::channel(DnsSettings::default());
     let (_groups, host_groups) = watch::channel(HostGroupUpdate::default());
@@ -650,7 +649,7 @@ async fn a_dns_change_sent_before_the_driver_runs_is_applied() {
     let (to_interface, _from_mesh) = mpsc::channel(16);
     let (snapshot_tx, mut snapshots) = watch::channel(Snapshot::default());
     let (_shutdown_tx, shutdown) = watch::channel(false);
-    let (_local, local_networks) = watch::channel(Some(Vec::new()));
+    let (_local, local_networks) = watch::channel(Some(LocalNetworks::default()));
     let (_keys, native_keys) = watch::channel(None);
     let (dns_tx, dns) = watch::channel(node.dns.clone());
     let (_groups, host_groups) = watch::channel(HostGroupUpdate::default());
@@ -729,7 +728,7 @@ async fn a_route_policy_sent_while_the_driver_runs_is_applied_and_published() {
     let (to_interface, _from_mesh) = mpsc::channel(16);
     let (snapshot_tx, mut snapshots) = watch::channel(Snapshot::default());
     let (_shutdown_tx, shutdown) = watch::channel(false);
-    let (_local, local_networks) = watch::channel(Some(Vec::new()));
+    let (_local, local_networks) = watch::channel(Some(LocalNetworks::default()));
     let (_keys, native_keys) = watch::channel(None);
     let (_dns, dns) = watch::channel(node.dns.clone());
     let (_groups, host_groups) = watch::channel(HostGroupUpdate::default());
@@ -806,7 +805,7 @@ async fn a_native_keys_change_sent_before_the_driver_runs_is_applied() {
     let (to_interface, _from_mesh) = mpsc::channel(16);
     let (snapshot_tx, mut snapshots) = watch::channel(Snapshot::default());
     let (_shutdown_tx, shutdown) = watch::channel(false);
-    let (_local, local_networks) = watch::channel(Some(Vec::new()));
+    let (_local, local_networks) = watch::channel(Some(LocalNetworks::default()));
     let (keys_tx, native_keys) = watch::channel(node.native_keys.clone());
     let (_dns, dns) = watch::channel(node.dns.clone());
     let (_groups, host_groups) = watch::channel(HostGroupUpdate::default());
@@ -882,7 +881,8 @@ async fn routing_changes_sent_before_the_driver_runs_are_applied() {
         })
         .unwrap();
 
-    let running = start_with_routing(node, listeners, Some(Vec::new()), paths, host_groups).await;
+    let local = Some(LocalNetworks::default());
+    let running = start_with_routing(node, listeners, local, paths, host_groups).await;
     wait_for(&running, |snapshot| {
         snapshot
             .paths
@@ -1064,7 +1064,7 @@ async fn stop_time(advertise: &[&str]) -> Duration {
     let (to_interface, _from_mesh) = mpsc::channel(16);
     let (snapshot_tx, mut snapshots) = watch::channel(Snapshot::default());
     let (shutdown_tx, shutdown) = watch::channel(false);
-    let (_keep_networks, local_networks) = watch::channel(Some(Vec::new()));
+    let (_keep_networks, local_networks) = watch::channel(Some(LocalNetworks::default()));
     let (_keep_keys, native_keys) = watch::channel(None);
     let (_keep_dns, dns) = watch::channel(DnsSettings::default());
     let (_keep_groups, host_groups) = watch::channel(HostGroupUpdate::default());

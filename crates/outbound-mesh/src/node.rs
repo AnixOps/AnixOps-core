@@ -428,15 +428,13 @@ pub struct Node {
     sessions: Sessions,
     sync: RouteSync,
     routes: RouteTable,
-    /// The system routes chosen from `routes`, and how many routable
-    /// subnets did not fit; chosen again whenever `routes` changes.
+    /// 选定的系统路由和超出限额的条数。
     system_routes: Vec<IpNet>,
     system_routes_truncated: usize,
-    /// Networks of this machine's other interfaces, as last reported.
     local_networks: Vec<IpNet>,
-    /// Routes other mesh programs carry on this machine (spec §15.4).
+    local_networks_read: bool, // 空列表也可能来自成功读取。
+    other_claims: Vec<IpNet>, // 同进程其他组网实例的路由声明。
     foreign_routes: Vec<IpNet>,
-    /// Overlapping subnets the user routes through the mesh anyway.
     route_overrides: Vec<IpNet>,
     conns: BTreeMap<ConnId, Conn>,
     reassembler: Reassembler,
@@ -827,6 +825,8 @@ impl Node {
             system_routes: Vec::new(),
             system_routes_truncated: 0,
             local_networks: Vec::new(),
+            local_networks_read: false,
+            other_claims: Vec::new(),
             foreign_routes: Vec::new(),
             route_overrides: Vec::new(),
             conns: BTreeMap::new(),

@@ -56,18 +56,16 @@ impl Node {
         payload: &[u8],
     ) -> Result<(), Denied> {
         self.routes.check_incoming(peer, payload)?;
-        if self.local_networks.is_empty() || !self.routes.carries_subnets() {
+        if !self.routes.carries_subnets() {
             return Ok(());
         }
         let destination = packet::addresses(payload)
             .map_err(Denied::Malformed)?
             .destination;
-        if self
-            .routes
-            .lan_directed_broadcast(destination, &self.local_networks)
-        {
-            return Err(Denied::NotForUs);
-        }
-        Ok(())
+        self.routes.check_lan_delivery(
+            destination,
+            self.local_networks_read
+                .then_some(self.local_networks.as_slice()),
+        )
     }
 }

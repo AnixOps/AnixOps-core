@@ -27,6 +27,7 @@ use crate::claims::HostRoutes;
 use crate::config::{valid_instance_id, NetworkKind, PathConfig, Role};
 use crate::dns::message::Transport;
 use crate::dns::DnsSettings;
+use crate::driver::LocalNetworks;
 use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
 
@@ -1294,13 +1295,8 @@ struct Published {
     instance: u64,
 }
 
-/// Keeps one instance's part of the shared claims current until it
-/// retires: it claims the advertised subnets its driver routes while it
-/// runs, and it sees as this machine's networks the interfaces' networks
-/// and whatever the other networks hold, so that its driver refuses those
-/// as local (spec §15.4). Runs again whenever its driver's snapshot, its
-/// state, the others' claims or the interfaces' networks change; a change
-/// it caused itself settles at once.
+/// 同步运行实例占用的通告子网，分别向驱动传递本机接口网段和其他实例的前缀声明。
+/// 快照、运行状态、其他实例的声明或接口网段变化时更新（§15.4）。
 async fn follow_claims(
     instance: Weak<Instance>,
     owner: String,
@@ -1361,9 +1357,10 @@ async fn follow_claims(
                 last_wanted = Some(wanted);
             }
             if look {
-                let local = machine.borrow_and_update().clone().map(|mut networks| {
-                    networks.extend(claims.others(&owner));
-                    networks
+                let interfaces = machine.borrow_and_update().clone();
+                let local = interfaces.map(|interfaces| LocalNetworks {
+                    interfaces,
+                    claims: claims.others(&owner),
                 });
                 instance.set_local_networks(local);
                 instance.set_foreign_routes(host::routes(&foreign.borrow_and_update()));
@@ -1940,7 +1937,6 @@ mod tests {
     #[test]
     fn networks_split_advertised_subnets_and_see_the_others_as_local() {
         use crate::driver::Snapshot;
-        use crate::secure::noise::KeyPair;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1991,23 +1987,25 @@ mod tests {
         let office = make("office", "10.157.0.2/24", "legacy");
         let lab = make("lab", "10.160.0.2/24", "legacy");
         settle();
-        // Not running: nothing is claimed; this machine's networks are
-        // not read yet.
+        // 本机接口尚未读取，停止的实例只保留其虚拟网段声明。
         assert_eq!(office.local_networks(), None);
         assert_eq!(
             claims.lookup(address("10.157.0.9")).as_deref(),
             Some("office")
         );
-        machine.send_replace(Some(vec![net("192.168.1.0/24")]));
+        let lan = net("203.0.113.3/24");
+        claims.join("visitor", false, &[net("203.0.113.0/25")]);
+        machine.send_replace(Some(vec![lan]));
         office.pretend(routes(&["192.168.10.0/24"]));
         settle();
         assert_eq!(claims.held("office"), [net("192.168.10.0/24")]);
-        // The first to claim keeps it; the other sees it as local.
         lab.pretend(routes(&["192.168.10.0/24", "172.16.8.0/24"]));
         settle();
         assert_eq!(claims.held("lab"), [net("172.16.8.0/24")]);
         let local = lab.local_networks().unwrap();
-        assert!(local.contains(&net("192.168.1.0/24")));
+        assert_eq!(local.interfaces, [lan]);
+        let local = local.claims;
+        assert!(local.contains(&net("203.0.113.0/25")));
         assert!(local.contains(&net("192.168.10.0/24")));
         assert!(local.contains(&net("10.157.0.0/24")));
         assert_eq!(
@@ -2015,8 +2013,7 @@ mod tests {
             Some("office")
         );
         assert_eq!(claims.lookup(address("172.16.8.5")).as_deref(), Some("lab"));
-        // A network that is dropped frees its range; a managed one takes a
-        // subnet from a legacy one.
+        // 实例退出时释放前缀，受管实例优先占用通告子网。
         let gone = make("gone", "10.170.0.2/24", "legacy");
         settle();
         assert_eq!(
@@ -2055,6 +2052,7 @@ mod tests {
         assert!(office
             .local_networks()
             .unwrap()
+            .claims
             .contains(&net("192.168.10.0/24")));
         assert_eq!(
             claims.lookup(address("192.168.10.5")).as_deref(),
@@ -2076,6 +2074,7 @@ mod tests {
         assert!(branch
             .local_networks()
             .unwrap()
+            .claims
             .contains(&net("192.168.10.0/24")));
         branch.pretend(routes(&["172.16.9.0/24"]));
         // Released at once, as `Network::stop` does, before branch's task
@@ -2087,6 +2086,7 @@ mod tests {
         assert!(!branch
             .local_networks()
             .unwrap()
+            .claims
             .contains(&net("192.168.10.0/24")));
     }
 
