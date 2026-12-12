@@ -33,8 +33,8 @@ use std::time::Duration;
 
 use engine_outbound::registry::{parse_settings, BuildError, OutboundFactory, Settings};
 use engine_outbound::{
-    BoxFuture, BoxStream, DatagramRecv, DatagramSend, Dialer, PingHopReply, TargetAddr, TcpOutbound,
-    UdpFlow,
+    BoxFuture, BoxStream, DatagramRecv, DatagramSend, Dialer, PingHopReply, TargetAddr,
+    TcpOutbound, UdpFlow,
 };
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;

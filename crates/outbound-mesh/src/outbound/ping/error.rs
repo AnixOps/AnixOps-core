@@ -449,7 +449,8 @@ mod tests {
                 // Distinguish the IPv6 32-bit field from the IPv4 MTU.
                 (2, 0, 0x0101_1170)
             };
-            let packet = error_for_with_mtu(&request, router, kind, code, mtu, header + ECHO_HEADER);
+            let packet =
+                error_for_with_mtu(&request, router, kind, code, mtu, header + ECHO_HEADER);
             let error = parse_error(&packet).unwrap();
             assert_eq!(
                 (error.source, error.kind, error.code, error.mtu),
