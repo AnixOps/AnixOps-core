@@ -6,7 +6,11 @@ use crate::rpc::packet::RpcError;
 use crate::waypoint::leases::RequestSession;
 use crate::waypoint::registration::{Registration, Reply, Revoke, Target, RPC_REGISTER, RPC_REVOKE};
 
-fn grant_allows(grant: &WaypointGrant, identity: [u8; 32], target: Target) -> bool {
+mod route;
+
+use route::RegistrationRouteError;
+
+pub(super) fn grant_allows(grant: &WaypointGrant, identity: [u8; 32], target: Target) -> bool {
     grant.member_key == identity
         && match (grant.target, target) {
             (PathTarget::Peer(peer), Target::Peer(address)) => peer == address,
@@ -31,51 +35,41 @@ impl Node {
                 Ok(Vec::new())
             }
             RPC_REGISTER => {
-                let Some(request) = Registration::decode(body) else {
+                let Some(request) = Registration::decode(body).map_err(|_| RpcError::Decode)? else {
                     return Ok(Reply::Denied.encode());
                 };
                 let config = &self.settings.bidirectional_waypoint;
+                if !config.enabled {
+                    return Ok(Reply::Unavailable.encode());
+                }
                 let grants_target = |grant| grant_allows(grant, session.identity, request.target);
-                if !config.enabled || !config.grants().iter().any(grants_target) {
+                if !config.grants().iter().any(grants_target) {
                     return Ok(Reply::Denied.encode());
                 }
-                if !self.capabilities().bidirectional
-                    || !self.registration_route(session.peer, request)
-                {
+                if !self.capabilities().bidirectional {
                     return Ok(Reply::Unavailable.encode());
+                }
+                if request.registration_id != 0
+                    && !self.leases.has_registration(session.identity, request, now)
+                {
+                    // 登记不存在。其他身份或目标的登记也只返回此结果。
+                    return Ok(Reply::Denied.encode());
+                }
+                match self.registration_route(session.peer, request) {
+                    Ok(()) => {}
+                    Err(RegistrationRouteError::Denied) => return Ok(Reply::Denied.encode()),
+                    Err(RegistrationRouteError::Unavailable) => {
+                        return Err(RpcError::Other("登记路由不可用".into()));
+                    }
                 }
                 let reply = self
                     .leases
                     .register(session.identity, request, now, rng)
-                    .ok_or_else(|| RpcError::Other("登记不可用".into()))?;
+                    .ok_or_else(|| RpcError::Other("登记失败".into()))?;
                 Ok(reply.encode())
             }
             _ => Err(RpcError::InvalidMethod),
         }
-    }
-
-    fn registration_route(&self, source: u32, request: Registration) -> bool {
-        let final_peer = request.final_peer_id;
-        let address = match request.target {
-            Target::Peer(address) | Target::Subnet(address) => address,
-        };
-        let latency = self.settings.route_policy == RoutePolicy::Latency;
-        let reachable = |peer| self.next_hop_conn(peer, latency).is_some();
-        let same_family = address.is_ipv4() || self.settings.address_v6.is_some();
-        if self.withdrawn || !same_family || self.routes.is_flood(address) {
-            return false;
-        }
-        if !reachable(source) || !reachable(final_peer) {
-            return false;
-        }
-        if matches!(request.target, Target::Peer(_))
-            && facts!(self).owners(address) != [final_peer]
-        {
-            return false;
-        }
-        // 同一最长前缀有多个可用通告者时，接受发起端选择的通告者。
-        let distance = |peer: PeerId| reachable(peer.0).then_some(u32::from(peer.0 != final_peer));
-        self.routes.lookup_by(address, distance) == Ok(PeerId(final_peer))
     }
 }
 

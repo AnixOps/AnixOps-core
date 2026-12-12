@@ -13,7 +13,7 @@ use crate::rpc::packet::RpcPacket;
 use crate::rpc::packet::RpcRequest;
 use crate::rpc::packet::RpcResponse;
 use crate::rpc::packet::DEFAULT_TIMEOUT_MS;
-use crate::rpc::reassembly::Dropped as RpcDropped;
+use crate::rpc::reassembly::{Call, Dropped as RpcDropped};
 use crate::waypoint::leases::RequestSession;
 use crate::waypoint::registration::{RPC_REGISTER, RPC_REVOKE};
 
@@ -150,6 +150,7 @@ impl Node {
     pub(super) fn rpc_piece(
         &mut self,
         inbound: &link::Inbound,
+        conn: ConnId,
         neighbour: u32,
         rng: &dyn SecureRandom,
         now: Instant,
@@ -196,7 +197,8 @@ impl Node {
                 return;
             }
         };
-        let registration = self.paths_on()
+        let secure = self.settings.security == SecurityMode::ForwardSecrecy;
+        let registration = (self.paths_on() || secure)
             && matches!(
                 (call.descriptor.service.as_str(), call.descriptor.method_index),
                 (waypoint::RPC_SERVICE, RPC_REGISTER | RPC_REVOKE)
@@ -214,21 +216,20 @@ impl Node {
                 self.counters.dropped += 1;
                 return;
             }
-            let result = if let Some(session) = session.filter(|_| registration) {
+            if let Some(session) = session.filter(|_| registration) {
                 let method = call.descriptor.method_index;
                 let result = RpcRequest::decode(&call.body)
                     .map_err(|_| RpcError::Decode)
                     .and_then(|request| {
+                        if !self.paths_on() {
+                            return Err(RpcError::InvalidService);
+                        }
                         self.serve_registration(session, method, &request.request, rng, now)
                     });
-                if (session.namespace == Namespace::Direct) != self.is_neighbour(from) {
-                    self.counters.unroutable += 1;
-                    return;
-                }
-                result
-            } else {
-                self.serve(from, &call.descriptor, &call.body, now)
-            };
+                self.send_registration_reply(&call, conn, session, result, now);
+                return;
+            }
+            let result = self.serve(from, &call.descriptor, &call.body, now);
             let body = RpcResponse {
                 result,
                 runtime_us: 0,
@@ -244,6 +245,58 @@ impl Node {
             );
         } else {
             self.answered(from, neighbour, call.transaction_id, &call.body, rng, now);
+        }
+    }
+
+    /// 沿完成重组的分片来路发送，使用全部分片共有的会话。
+    pub(super) fn send_registration_reply(
+        &mut self,
+        call: &Call,
+        conn: ConnId,
+        session: RequestSession,
+        result: Result<Vec<u8>, RpcError>,
+        now: Instant,
+    ) {
+        let key = SessionKey {
+            namespace: session.namespace,
+            ..self.direct_key(session.peer)
+        };
+        let session_live = self.sessions.get(&key).is_some_and(|current| {
+            current.generation() == session.generation && current.peer_static() == session.identity
+        });
+        if !session_live || self.conns.get(&conn).and_then(|state| state.peer).is_none() {
+            self.counters.unroutable += 1;
+            return;
+        }
+        let body = RpcResponse {
+            result,
+            runtime_us: 0,
+        }
+        .encode();
+        let from = self.local.id;
+        for piece in split(
+            from,
+            session.peer,
+            call.transaction_id,
+            &call.descriptor,
+            false,
+            &body,
+        ) {
+            let mut payload = piece.encode();
+            let mut header =
+                NodeHeader::new(from, session.peer, packet_type::RPC_RESP, payload.len() as u32);
+            if self.sessions.seal(&key, &mut payload, now).is_err() {
+                self.counters.unroutable += 1;
+                return;
+            }
+            header.flags = flags::ENCRYPTED;
+            if self.settings.route_policy == RoutePolicy::Latency {
+                header.flags |= flags::LATENCY_FIRST;
+            }
+            let mut packet = Vec::with_capacity(HEADER_LEN + payload.len());
+            packet.extend_from_slice(&header.encode());
+            packet.extend_from_slice(&payload);
+            self.actions.push_back(Action::Send { conn, packet });
         }
     }
 

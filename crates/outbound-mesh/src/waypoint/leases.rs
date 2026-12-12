@@ -5,11 +5,13 @@ use std::time::{Duration, Instant};
 
 use ring::rand::SecureRandom;
 
-use super::registration::{Registration, Reply};
+#[cfg(any(feature = "runtime", test))]
+use super::registration::Target;
+use super::registration::{Registration, Reply, MAX_REMAINING_MS};
 use super::Reason;
 use crate::secure::session::Namespace;
 
-const LIFETIME: Duration = Duration::from_secs(60);
+const LIFETIME: Duration = Duration::from_millis(MAX_REMAINING_MS as u64);
 const RENEWAL_PERIOD: Duration = Duration::from_secs(20);
 
 struct Lease {
@@ -25,8 +27,20 @@ pub struct Leases {
 }
 
 impl Leases {
+    pub(crate) fn has_registration(
+        &self,
+        owner: [u8; 32],
+        mut request: Registration,
+        now: Instant,
+    ) -> bool {
+        let id = std::mem::take(&mut request.registration_id);
+        self.entries.get(&id).is_some_and(|lease| {
+            lease.owner == owner && lease.request == request && now < lease.expires_at
+        })
+    }
+
     /// 调用方须先校验会话身份、授权、目的归属和路由。
-    /// 续期找不到有效登记时返回 `None`。
+    /// 续期找不到有效登记时返回拒绝，随机源异常时返回 `None`。
     pub fn register(
         &mut self,
         owner: [u8; 32],
@@ -35,10 +49,11 @@ impl Leases {
         rng: &dyn SecureRandom,
     ) -> Option<Reply> {
         self.expire(now);
-        let id = request.registration_id;
-        request.registration_id = 0;
+        let id = std::mem::take(&mut request.registration_id);
         if id != 0 {
-            let lease = self.entries.get_mut(&id)?;
+            let Some(lease) = self.entries.get_mut(&id) else {
+                return Some(Reply::Denied);
+            };
             if lease.owner != owner || lease.request != request {
                 return Some(Reply::Denied);
             }
@@ -47,14 +62,16 @@ impl Leases {
         }
         for (&id, lease) in &self.entries {
             if lease.owner == owner && lease.request == request {
-                return Some(Reply::Granted(id));
+                let remaining_ms = (lease.expires_at - now)
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(u128::from(MAX_REMAINING_MS)) as u32;
+                return Some(Reply::Duplicate { id, remaining_ms });
             }
         }
         loop {
             let mut random = [0; 8];
-            if rng.fill(&mut random).is_err() {
-                return Some(Reply::Unavailable);
-            }
+            rng.fill(&mut random).ok()?;
             let id = u64::from_le_bytes(random);
             if id == 0 {
                 continue;
@@ -80,6 +97,17 @@ impl Leases {
     pub fn expire(&mut self, now: Instant) {
         self.entries.retain(|_, lease| now < lease.expires_at);
     }
+
+    #[cfg(any(feature = "runtime", test))]
+    pub(crate) fn retain_authorized(
+        &mut self,
+        now: Instant,
+        allows: impl Fn([u8; 32], Target) -> bool,
+    ) {
+        self.entries.retain(|_, lease| {
+            now < lease.expires_at && allows(lease.owner, lease.request.target)
+        });
+    }
 }
 
 /// 发出请求时同一网络实例内的已认证会话。
@@ -98,6 +126,13 @@ pub struct Pending {
     pub sent_at: Instant,
 }
 
+/// 发起端处理登记响应后的状态。
+pub enum PendingOutcome {
+    Active(ClientLease),
+    /// 先用原登记编号发起续期，续期成功后才可使用登记。
+    Renew(u64),
+}
+
 impl Pending {
     /// 处理已匹配 RPC 事务的响应。计时从发出请求时开始。
     pub fn finish(
@@ -105,7 +140,7 @@ impl Pending {
         session: Option<RequestSession>,
         reply: Option<Reply>,
         now: Instant,
-    ) -> Result<ClientLease, Reason> {
+    ) -> Result<PendingOutcome, Reason> {
         if session != Some(self.session) || now >= self.sent_at + LIFETIME {
             return Err(Reason::BidirectionalUnavailable);
         }
@@ -113,11 +148,15 @@ impl Pending {
             Some(Reply::Granted(id))
                 if id != 0 && (self.registration_id == 0 || self.registration_id == id) =>
             {
-                Ok(ClientLease {
+                Ok(PendingOutcome::Active(ClientLease {
                     id,
                     sent_at: self.sent_at,
-                })
+                }))
             }
+            Some(Reply::Duplicate {
+                id,
+                remaining_ms: 1..=MAX_REMAINING_MS,
+            }) if self.registration_id == 0 && id != 0 => Ok(PendingOutcome::Renew(id)),
             Some(Reply::Denied) => Err(Reason::BidirectionalDenied),
             Some(Reply::Capacity) => Err(Reason::BidirectionalCapacity),
             _ => Err(Reason::BidirectionalUnavailable),
@@ -146,7 +185,6 @@ mod tests {
     use ring::rand::SystemRandom;
 
     use super::*;
-    use crate::waypoint::registration::Target;
 
     #[test]
     fn only_the_owner_can_renew_or_revoke_an_unexpired_lease() {
@@ -157,8 +195,13 @@ mod tests {
         let mut request = Registration {
             final_peer_id: 3,
             target: Target::Subnet("198.51.100.8".parse().unwrap()),
-            registration_id: 0,
+            registration_id: 1,
         };
+        assert_eq!(
+            leases.register(owner, request, now, &rng),
+            Some(Reply::Denied)
+        );
+        request.registration_id = 0;
         let Some(Reply::Granted(id)) = leases.register(owner, request, now, &rng) else {
             panic!("登记未成功");
         };
@@ -169,19 +212,52 @@ mod tests {
         leases.revoke([2; 32], other);
         leases.revoke([2; 32], other);
         request.registration_id = other;
-        assert_eq!(leases.register([2; 32], request, now, &rng), None);
+        assert_eq!(
+            leases.register([2; 32], request, now, &rng),
+            Some(Reply::Denied)
+        );
         let renew_at = now + RENEWAL_PERIOD;
         let granted = Some(Reply::Granted(id));
-        request.registration_id = 0;
-        assert_eq!(leases.register(owner, request, renew_at, &rng), granted);
         request.registration_id = id;
         leases.revoke([2; 32], id);
         assert_eq!(leases.register(owner, request, renew_at, &rng), granted);
-        let at = renew_at + LIFETIME - Duration::from_millis(1);
+        let at = renew_at + LIFETIME - Duration::from_nanos(1);
+        request.registration_id = 0;
+        for (at, remaining_ms) in [(renew_at, 60_000), (at, 1)] {
+            assert_eq!(
+                leases.register(owner, request, at, &rng),
+                Some(Reply::Duplicate { id, remaining_ms })
+            );
+        }
+        request.registration_id = id;
         let unauthorized = leases.register([2; 32], request, at, &rng);
         assert_eq!(unauthorized, Some(Reply::Denied));
         let expired = leases.register(owner, request, renew_at + LIFETIME, &rng);
-        assert_eq!(expired, None);
+        assert_eq!(expired, Some(Reply::Denied));
+    }
+
+    #[test]
+    fn authorization_updates_retain_only_covered_leases() {
+        let now = Instant::now();
+        let rng = SystemRandom::new();
+        let mut leases = Leases::default();
+        let request = Registration {
+            final_peer_id: 3,
+            target: Target::Subnet("198.51.100.8".parse().unwrap()),
+            registration_id: 0,
+        };
+        for owner in [[1; 32], [2; 32]] {
+            assert!(matches!(
+                leases.register(owner, request, now, &rng),
+                Some(Reply::Granted(_))
+            ));
+        }
+        let narrower = Target::Subnet("198.51.100.9".parse().unwrap());
+        leases.retain_authorized(now, |owner, target| owner == [2; 32] || target == narrower);
+        assert_eq!(leases.entries.len(), 1);
+        assert!(leases.entries.values().all(|lease| lease.owner == [2; 32]));
+        leases.retain_authorized(now, |_, _| false);
+        assert!(leases.entries.is_empty());
     }
 
     #[test]
@@ -193,10 +269,10 @@ mod tests {
             generation: 2,
             identity: [3; 32],
         };
-        let finish = |received, reply| {
+        let finish = |registration_id, received, reply| {
             Pending {
                 session,
-                registration_id: 150,
+                registration_id,
                 sent_at: now,
             }
             .finish(Some(received), Some(reply), now)
@@ -206,17 +282,29 @@ mod tests {
             ..session
         };
         let unavailable = Some(Reason::BidirectionalUnavailable);
-        assert_eq!(finish(rekeyed, Reply::Granted(150)).err(), unavailable);
-        assert_eq!(finish(session, Reply::Granted(151)).err(), unavailable);
+        assert_eq!(finish(150, rekeyed, Reply::Granted(150)).err(), unavailable);
+        assert_eq!(finish(150, session, Reply::Granted(151)).err(), unavailable);
         assert_eq!(
-            finish(session, Reply::Denied).err(),
+            finish(150, session, Reply::Denied).err(),
             Some(Reason::BidirectionalDenied)
         );
         assert_eq!(
-            finish(session, Reply::Capacity).err(),
+            finish(150, session, Reply::Capacity).err(),
             Some(Reason::BidirectionalCapacity)
         );
-        let lease = finish(session, Reply::Granted(150)).unwrap();
+        let duplicate = Reply::Duplicate {
+            id: 150,
+            remaining_ms: 1,
+        };
+        assert_eq!(finish(0, rekeyed, duplicate).err(), unavailable);
+        assert_eq!(finish(150, session, duplicate).err(), unavailable);
+        let Ok(PendingOutcome::Renew(id)) = finish(0, session, duplicate) else {
+            panic!("重复登记须先续期");
+        };
+        assert_eq!(id, 150);
+        let Ok(PendingOutcome::Active(lease)) = finish(id, session, Reply::Granted(id)) else {
+            panic!("续期成功后须建立可用登记");
+        };
         assert_eq!(lease.registration_id(now), Some(150));
         assert!(!lease.renewal_due(now + Duration::from_secs(19)));
         assert!(lease.renewal_due(now + RENEWAL_PERIOD));

@@ -313,6 +313,14 @@ impl Node {
         enabled_changed: bool,
         now: Instant,
     ) {
+        self.leases.retain_authorized(now, |identity, target| {
+            value.enabled
+                && !enabled_changed
+                && value
+                    .grants()
+                    .iter()
+                    .any(|grant| super::registration::grant_allows(grant, identity, target))
+        });
         self.settings.bidirectional_waypoint = value;
         if enabled_changed {
             self.sync.refresh_own_version(now);

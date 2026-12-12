@@ -1614,7 +1614,7 @@ impl Node {
                 self.actions.push_back(Action::Send { conn, packet: pong });
             }
             packet_type::PONG => self.pong(conn, &inbound.payload, now),
-            packet_type::DATA => match self.routes.check_incoming(PeerId(from), &inbound.payload) {
+            packet_type::DATA => match self.check_mesh_delivery(PeerId(from), &inbound.payload) {
                 Ok(()) => {
                     self.direct.note_traffic(from, now);
                     let delivered = self.clamp_inbound(from, inbound.payload);
@@ -1630,7 +1630,7 @@ impl Node {
                 self.waypoint_packet(conn, neighbour, &inbound.header, &inbound.payload, rng, now)
             }
             packet_type::RPC_REQ | packet_type::RPC_RESP => {
-                self.rpc_piece(&inbound, neighbour, rng, now)
+                self.rpc_piece(&inbound, conn, neighbour, rng, now)
             }
             packet_type::RELAY_HANDSHAKE => self.relay_msg1(from, &inbound.payload, rng, now),
             packet_type::RELAY_HANDSHAKE_ACK => self.relay_msg2(from, &inbound.payload, now),
