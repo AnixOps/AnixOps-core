@@ -30,6 +30,8 @@ use crate::dns::DnsSettings;
 use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
 
+mod routes;
+
 /// One network the engine knows.
 struct Network {
     /// The settings adopted last, from a profile or `mesh_save_network`,
@@ -890,42 +892,6 @@ impl Registry {
         }
         network.policy_override = Some(policy);
         Ok(())
-    }
-
-    /// The joined network that routes `address`: the most specific of
-    /// every joined network's virtual subnets, running or not, and the
-    /// advertised subnets each running network holds (spec §15.4: a
-    /// subnet goes to one network only). An address of a network whose
-    /// driver does not run thus still goes to that network, and fails
-    /// there, rather than on to the rules. The embedded engine sends such
-    /// flows to that network ahead of the profile's rules
-    /// (`mesh-status.md`).
-    pub fn network_for(&self, address: IpAddr) -> Option<String> {
-        let _read = self.publication.read();
-        self.network_for_locked(address)
-    }
-
-    fn network_for_locked(&self, address: IpAddr) -> Option<String> {
-        let owner = self.claims.lookup(address)?;
-        Some(network_of(&owner).to_owned())
-    }
-
-    /// Resolves a route and captures its managed outbound in one publication.
-    /// Profile routes have a name and use the profile's outbound table.
-    pub fn route_for(&self, address: IpAddr) -> Option<(String, Option<super::MeshOutbound>)> {
-        let _read = self.publication.read();
-        let name = self.network_for_locked(address)?;
-        let inner = self.lock();
-        let row = inner.networks.get(&name)?;
-        let outbound = row.managed_id.as_ref().map(|_| super::MeshOutbound {
-            instance: row
-                .instance
-                .as_ref()
-                .expect("managed route has an instance")
-                .clone(),
-            names: Some(self.names.clone()),
-        });
-        Some((name, outbound))
     }
 
     pub(super) fn published(&self) -> RwLockReadGuard<'_, ()> {
