@@ -70,8 +70,8 @@ use outbound_mesh::driver::{Listeners, Snapshot, WaypointSender, WaypointUpdates
 use outbound_mesh::secure::noise::KeyPair;
 use outbound_mesh::status::{
     Alert, AlertCode, ApplyError, BoxFuture, FailureCode, ManagedBackbone, ManagedNetwork,
-    ManagedStatus, MeshControl, NetworkStaticKey, OverrideError, SubnetRoute, BIDIRECTIONAL_FEATURE,
-    BIDIRECTIONAL_UNSUPPORTED, MAX_ROUTE_OVERRIDES,
+    ManagedStatus, MeshControl, NetworkStaticKey, OverrideError, SubnetRoute,
+    BIDIRECTIONAL_FEATURE, BIDIRECTIONAL_UNSUPPORTED, MAX_ROUTE_OVERRIDES,
 };
 use outbound_mesh::{IpNet, MeshSettings};
 use ring::rand::{SecureRandom, SystemRandom};
