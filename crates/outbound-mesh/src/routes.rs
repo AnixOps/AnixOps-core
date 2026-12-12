@@ -29,6 +29,8 @@ use crate::net::IpNet;
 use crate::packet::{self, Malformed};
 use crate::scope::{is_intranet_address, is_intranet_network};
 
+mod bidirectional;
+
 /// Most subnets one peer may advertise; the rest are refused.
 pub const MAX_SUBNETS_PER_PEER: usize = 256;
 /// Most virtual addresses one peer may claim.
@@ -146,7 +148,7 @@ pub struct RouteTable {
     allowed: Vec<IpNet>,
     /// Subnets this node advertises; never accepted from a peer.
     advertised: Vec<IpNet>,
-    /// Networks of this node's interfaces, as the driver reports them.
+    /// 本机接口网段与其他组网实例和程序的冲突检查前缀。
     interfaces: Vec<IpNet>,
     /// Advertised subnets the user chose to reach through the mesh even
     /// though they overlap an interface network.
@@ -512,6 +514,15 @@ impl RouteTable {
         destination: IpAddr,
         hops: impl Fn(PeerId) -> Option<u32>,
     ) -> Result<PeerId, Denied> {
+        self.lookup_route_by(destination, hops)
+            .map(|(peer, _)| peer)
+    }
+
+    pub(crate) fn lookup_route_by(
+        &self,
+        destination: IpAddr,
+        hops: impl Fn(PeerId) -> Option<u32>,
+    ) -> Result<(PeerId, Option<IpNet>), Denied> {
         let destination = unmap(destination);
         if !is_intranet_address(destination) {
             return Err(Denied::NotIntranet);
@@ -528,21 +539,14 @@ impl RouteTable {
                 .peers
                 .iter()
                 .find(|(_, routes)| routes.addresses.contains(&destination))
-                .map(|(peer, _)| *peer)
+                .map(|(peer, _)| (*peer, None))
                 .ok_or(Denied::NoRoute);
         }
         if !self.allowed.is_empty() && !self.allowed.iter().any(|net| net.contains(destination)) {
             return Err(Denied::NotAllowed);
         }
-        self.peers
-            .iter()
-            .flat_map(|(peer, routes)| routes.subnets.iter().map(move |subnet| (*peer, subnet)))
-            .filter(|(_, subnet)| subnet.contains(destination) && self.routable(subnet))
-            .filter_map(|(peer, subnet)| Some((peer, subnet.prefix(), hops(peer)?)))
-            // Longest prefix, then fewest hops, then smallest ID.
-            .min_by_key(|(peer, prefix, hops)| (std::cmp::Reverse(*prefix), *hops, *peer))
-            .map(|(peer, _, _)| peer)
-            .ok_or(Denied::NoRoute)
+        self.lookup_subnet_by(destination, hops)
+            .map(|(peer, subnet)| (peer, Some(subnet)))
     }
 
     pub(crate) fn sole_advertiser(
@@ -615,13 +619,10 @@ impl RouteTable {
             IpAddr::V4(v4) => {
                 v4.is_multicast()
                     || v4.is_broadcast()
-                    || self.virtual_subnets.iter().any(|subnet| {
-                        subnet.is_ipv4()
-                            && subnet.prefix() <= 30
-                            && subnet.contains(IpAddr::V4(v4))
-                            && !subnet.is_host(IpAddr::V4(v4))
-                            && IpAddr::V4(v4) != subnet.network()
-                    })
+                    || self
+                        .virtual_subnets
+                        .iter()
+                        .any(|subnet| bidirectional::is_directed_broadcast(subnet, v4.into()))
             }
             IpAddr::V6(v6) => v6.is_multicast(),
         }
@@ -811,7 +812,7 @@ mod tests {
     use crate::config::{HostGroup, MeshConfig};
     use crate::packet::tests::{ipv4, ipv6};
 
-    fn settings(extra: serde_json::Value) -> MeshSettings {
+    pub(super) fn settings(extra: serde_json::Value) -> MeshSettings {
         let mut config = json!({
             "config_version": 1,
             "network": {"name": "office", "secret": "s3cret"},

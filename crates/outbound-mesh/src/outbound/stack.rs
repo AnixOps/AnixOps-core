@@ -35,7 +35,7 @@ use super::ping::{self, ReplyKey};
 
 use crate::config::BidirectionalWaypoint;
 use crate::dns::DnsSettings;
-use crate::driver::{self, Channels, Listeners, Snapshot, WaypointSender};
+use crate::driver::{self, Channels, Listeners, LocalNetworks, Snapshot, WaypointSender};
 use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
 
@@ -279,9 +279,8 @@ struct Core {
     shutdown: Option<watch::Sender<bool>>,
     /// The packets out of the stack go here, to the driver.
     to_driver: Option<mpsc::Sender<Vec<u8>>>,
-    /// Networks of this machine; `None` until the engine reads them, and
-    /// then no advertised subnet is routed (spec §15.4).
-    local_networks: watch::Sender<Option<Vec<IpNet>>>,
+    /// 本机接口网段和其他实例的声明。首次成功读取接口前为 `None`。
+    local_networks: watch::Sender<Option<LocalNetworks>>,
     /// Routes other mesh programs' interfaces carry here (spec §15.4, 与其他
     /// 组网软件共存): treated like this machine's networks.
     foreign_routes: watch::Sender<Vec<IpNet>>,
@@ -433,7 +432,7 @@ impl Instance {
 
     /// Test hook: the networks this machine's driver would see as local.
     #[cfg(test)]
-    pub(crate) fn local_networks(&self) -> Option<Vec<IpNet>> {
+    pub(crate) fn local_networks(&self) -> Option<LocalNetworks> {
         self.lock().local_networks.borrow().clone()
     }
 
@@ -448,9 +447,8 @@ impl Instance {
         (core.running, core.failure)
     }
 
-    /// The networks of this machine's interfaces, read by the engine.
-    /// The driver is told only when they changed.
-    pub fn set_local_networks(&self, networks: Option<Vec<IpNet>>) {
+    /// 将本机接口网段和其他实例的声明作为一个更新通知驱动。
+    pub fn set_local_networks(&self, networks: Option<LocalNetworks>) {
         self.lock().local_networks.send_if_modified(|current| {
             let changed = *current != networks;
             if changed {
