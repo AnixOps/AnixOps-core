@@ -258,6 +258,9 @@ pub enum PingHopReply {
     },
 }
 
+/// An in-flight mesh hop measurement that returns a verified reply address.
+pub type HopMeasurement = BoxFuture<'static, io::Result<IpAddr>>;
+
 /// A TCP-capable outbound protocol.
 ///
 /// Implementations receive their [`Dialer`] at construction time; `connect`
@@ -315,6 +318,22 @@ pub trait TcpOutbound: Send + Sync {
                 .await
                 .map(|_| PingHopReply::Echo)
         })
+    }
+
+    /// Classifies an original UDP datagram or TCP SYN on this mesh outbound.
+    /// `Ok(None)` lets a terminal packet enter the regular transport stack.
+    /// A measurement consumes the packet and returns the verified hop address
+    /// when it answers. An error consumes the packet without a reply. An
+    /// intermediate measurement requires `is_local` to verify the source.
+    fn transport_hop(
+        &self,
+        _dst: IpAddr,
+        _hop_limit: u8,
+        _packet_len: usize,
+        _source: IpAddr,
+        _is_local: fn(IpAddr) -> bool,
+    ) -> BoxFuture<'_, io::Result<Option<HopMeasurement>>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Checks that `target` answers through this outbound within `timeout`

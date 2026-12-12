@@ -626,7 +626,7 @@ fn spawn_tasks(
     dispatcher: Arc<Dispatcher>,
     interceptor: Option<Arc<dyn FlowInterceptor>>,
     sink: Arc<dyn PacketWriter>,
-    mut packet_rx: mpsc::Receiver<Vec<u8>>,
+    packet_rx: mpsc::Receiver<Vec<u8>>,
     stats: Arc<TunnelStats>,
 ) -> io::Result<()> {
     let (stack, runner, udp_socket, tcp_listener) = StackBuilder::default()
@@ -646,7 +646,7 @@ fn spawn_tasks(
 
     tokio::spawn(runner);
 
-    let (mut stack_sink, mut stack_stream) = stack.split();
+    let (stack_sink, mut stack_stream) = stack.split();
 
     // Stack -> TUN. The UDP path also writes ICMP errors straight to the
     // sink (see [`crate::icmp`]); on a multi-thread tunnel the sink is
@@ -676,22 +676,10 @@ fn spawn_tasks(
         }
     });
 
-    // TUN -> stack. Invalid packets are rejected by the stack and skipped;
-    // the IP fragments of a UDP datagram are held there until it is whole.
-    // Echo requests to mesh addresses are answered from the mesh stack
-    // (see [`crate::echo`]); the stack itself drops ICMP.
-    let echo = crate::echo::EchoProxy::new();
-    let echo_dispatcher = dispatcher.clone();
-    let echo_sink = raw_sink.clone();
-    let echo_stats = stats.clone();
-    tokio::spawn(async move {
-        while let Some(packet) = packet_rx.recv().await {
-            if echo.intercept(&packet, &echo_dispatcher, &echo_sink, &echo_stats) {
-                continue;
-            }
-            let _ = stack_sink.send(packet).await;
-        }
-    });
+    tokio::spawn(
+        crate::echo::Ingress::new(dispatcher.clone(), raw_sink.clone(), stats.clone())
+            .run(packet_rx, stack_sink),
+    );
 
     // UDP flows to QUIC's port ask the interceptor first.
     let udp_interceptor = interceptor.clone();
