@@ -5,10 +5,9 @@
 //! to the node's own virtual address) would therefore always time out.
 //! Echo requests whose destination a mesh network routes are taken out of
 //! the packet stream instead: the mesh stack sends its own echo request
-//! (`TcpOutbound::ping`) and, on a reply, the tunnel writes the matching
-//! echo reply to the TUN as if the destination had sent it. A request that
-//! gets no reply is dropped like on a real network. Every other ICMP
-//! packet is left to the stack, which still drops it.
+//! (`TcpOutbound::ping_hop`) and the tunnel translates a verified reply
+//! into an echo reply from the destination or Time Exceeded from the
+//! measured hop. Other ICMP packets go to the stack.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
@@ -19,7 +18,7 @@ use engine_outbound::TargetAddr;
 use tokio::sync::Semaphore;
 
 use crate::connections::{Dispatcher, ManagedMeshFlow};
-use crate::icmp::{checksum, ipv4_header, ipv6_header};
+use crate::icmp::{checksum, ipv4_header, ipv6_header, time_exceeded, time_exceeded_quote_len};
 use crate::tunnel::{PacketWriter, TunnelStats};
 
 /// Echo requests waiting for a mesh reply at once, over all networks.
@@ -40,6 +39,24 @@ pub(crate) struct EchoRequest {
     pub(crate) ident: u16,
     pub(crate) seq: u16,
     pub(crate) payload: Vec<u8>,
+    packet_len: usize,
+}
+
+/// Finds ICMPv6 after options or an exhausted Routing header. A Fragment
+/// header, even an atomic one, and unsupported headers leave the packet alone.
+fn icmpv6_offset(packet: &[u8]) -> Option<usize> {
+    let mut next = packet[6];
+    let mut offset = IPV6_HEADER;
+    loop {
+        match next {
+            58 => return Some(offset),
+            0 | 60 => {}
+            43 if packet.get(offset + 3) == Some(&0) => {}
+            _ => return None,
+        }
+        next = *packet.get(offset)?;
+        offset += (usize::from(*packet.get(offset + 1)?) + 1) * 8;
+    }
 }
 
 /// Reads `packet` as an intact, unfragmented ICMPv4 (type 8) or ICMPv6
@@ -75,17 +92,17 @@ pub(crate) fn parse_request(packet: &[u8]) -> Option<EchoRequest> {
                 ident: u16::from_be_bytes([icmp[4], icmp[5]]),
                 seq: u16::from_be_bytes([icmp[6], icmp[7]]),
                 payload: icmp[ECHO_HEADER..].to_vec(),
+                packet_len: total,
             })
         }
         6 => {
-            if packet.len() < IPV6_HEADER + ECHO_HEADER || packet[6] != 58 {
+            let length = usize::from(u16::from_be_bytes(packet.get(4..6)?.try_into().ok()?));
+            let total = IPV6_HEADER + length;
+            let packet = packet.get(..total)?;
+            let icmp = packet.get(icmpv6_offset(packet)?..)?;
+            if icmp.len() < ECHO_HEADER {
                 return None;
             }
-            let length = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
-            if length < ECHO_HEADER || IPV6_HEADER + length > packet.len() {
-                return None;
-            }
-            let icmp = &packet[IPV6_HEADER..IPV6_HEADER + length];
             let src = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?);
             let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?);
             if dst.is_multicast() || dst.is_unspecified() {
@@ -102,6 +119,7 @@ pub(crate) fn parse_request(packet: &[u8]) -> Option<EchoRequest> {
                 ident: u16::from_be_bytes([icmp[4], icmp[5]]),
                 seq: u16::from_be_bytes([icmp[6], icmp[7]]),
                 payload: icmp[ECHO_HEADER..].to_vec(),
+                packet_len: total,
             })
         }
         _ => None,
@@ -147,6 +165,14 @@ pub(crate) fn build_reply(request: &EchoRequest) -> Option<Vec<u8>> {
 /// Answers the echo requests of the TUN that a mesh network can carry.
 pub(crate) struct EchoProxy {
     permits: Arc<Semaphore>,
+    is_own_address: fn(IpAddr) -> bool,
+}
+
+fn is_unicast(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(addr) => !addr.is_multicast() && !addr.is_broadcast() && !addr.is_unspecified(),
+        IpAddr::V6(addr) => !addr.is_multicast() && !addr.is_unspecified(),
+    }
 }
 
 /// The mesh outbound that answers an ICMP echo to `target`: a managed
@@ -165,6 +191,7 @@ impl EchoProxy {
     pub(crate) fn new() -> Self {
         Self {
             permits: Arc::new(Semaphore::new(MAX_OUTSTANDING)),
+            is_own_address: crate::lan_guard::is_own_address,
         }
     }
 
@@ -186,28 +213,50 @@ impl EchoProxy {
         let Some((_, outbound)) = echo_flow(dispatcher, &target) else {
             return false;
         };
+        let hop_limit = if request.src.is_ipv6() {
+            packet[7]
+        } else {
+            packet[8]
+        };
         // Taken, but dropped: too large, or too many already waiting.
-        if request.payload.len() > MAX_PAYLOAD {
+        if hop_limit == 0 || request.payload.len() > MAX_PAYLOAD {
             return true;
         }
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
             return true;
         };
-        let Some(reply) = build_reply(&request) else {
-            return true;
-        };
+        let is_own_address = self.is_own_address;
+        let valid_header =
+            request.src.is_ipv6() || checksum(&[&packet[..usize::from(packet[0] & 15) * 4]]) == 0;
+        let verified = valid_header && is_unicast(request.src) && is_own_address(request.src);
+        let quote = verified.then(|| {
+            let length = request.packet_len.min(time_exceeded_quote_len(request.src));
+            packet[..length].to_vec()
+        });
         let sink = sink.clone();
         let stats = stats.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let waiting = outbound.ping(
+            let waiting = outbound.ping_hop(
                 request.dst,
                 request.ident,
                 request.seq,
                 &request.payload,
                 ECHO_TIMEOUT,
+                (hop_limit, request.packet_len, verified),
             );
-            if let Ok(Ok(_round_trip)) = tokio::time::timeout(ECHO_TIMEOUT, waiting).await {
+            let Ok(Ok(source)) = tokio::time::timeout(ECHO_TIMEOUT, waiting).await else {
+                return;
+            };
+            let reply = if source == request.dst {
+                build_reply(&request)
+            } else {
+                quote
+                    .as_deref()
+                    .filter(|_| is_unicast(source) && is_own_address(request.src))
+                    .and_then(|original| time_exceeded(request.src, source, original))
+            };
+            if let Some(reply) = reply {
                 stats.packets_out.fetch_add(1, Ordering::Relaxed);
                 sink.write(&reply);
             }
@@ -221,7 +270,13 @@ mod tests {
     use super::*;
 
     /// A request as an app would send it.
-    fn request_packet(src: IpAddr, dst: IpAddr, ident: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn request_packet(
+        src: IpAddr,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let mut icmp = vec![0, 0, 0, 0];
         icmp.extend_from_slice(&ident.to_be_bytes());
         icmp.extend_from_slice(&seq.to_be_bytes());
@@ -262,6 +317,7 @@ mod tests {
                 dst,
                 ident: 0xBEEF,
                 seq: 3,
+                packet_len: packet.len(),
                 payload: b"windows ping data".to_vec()
             }
         );
@@ -340,6 +396,53 @@ mod tests {
         let mut udp = good;
         udp[9] = 17;
         assert!(parse_request(&udp).is_none());
+    }
+
+    #[test]
+    fn time_exceeded_preserves_original_headers_and_available_payload() {
+        for (src, dst, hop, limit, outer, options) in [
+            ("192.0.2.2", "192.0.2.9", "192.0.2.7", 576, 20, 4),
+            ("2001:db8::2", "2001:db8::9", "2001:db8::7", 1280, 40, 8),
+        ] {
+            let src = src.parse().unwrap();
+            let dst = dst.parse().unwrap();
+            let hop = hop.parse().unwrap();
+            let max_quote = limit - outer - ECHO_HEADER;
+            for length in [max_quote - 1, max_quote, max_quote + 1] {
+                let payload = vec![0x5a; length - outer - ECHO_HEADER - options];
+                let mut packet = request_packet(src, dst, 3, 4, &payload);
+                if outer == 20 {
+                    drop(packet.splice(20..20, [1, 1, 0, 0]));
+                    packet[0] = 0x46;
+                    packet[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+                    packet[10..12].fill(0);
+                    let sum = checksum(&[&packet[..24]]);
+                    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+                } else {
+                    drop(packet.splice(40..40, [58, 0, 0, 0, 0, 0, 0, 0]));
+                    packet[6] = 60;
+                    packet[4..6].copy_from_slice(&((length - 40) as u16).to_be_bytes());
+                    let mut fragment = packet.clone();
+                    fragment[6] = 44;
+                    assert!(parse_request(&fragment).is_none());
+                }
+                assert_eq!(parse_request(&packet).unwrap().packet_len, length);
+                let reply = time_exceeded(src, hop, &packet).unwrap();
+                let icmp = &reply[outer..];
+                assert_eq!(&icmp[ECHO_HEADER..], &packet[..length.min(max_quote)]);
+                if outer == 20 {
+                    assert_eq!(&reply[12..16], &[192, 0, 2, 7]);
+                    assert_eq!(checksum(&[&reply[..20]]), 0);
+                    assert_eq!(&icmp[..2], &[11, 0]);
+                    assert_eq!(checksum(&[icmp]), 0);
+                } else {
+                    assert_eq!(&icmp[..2], &[3, 0]);
+                    let length = (icmp.len() as u32).to_be_bytes();
+                    let sum = checksum(&[&reply[8..40], &length, &[0, 0, 0, 58], icmp]);
+                    assert_eq!(sum, 0);
+                }
+            }
+        }
     }
 }
 

@@ -1,0 +1,312 @@
+//! Echo measurements for private mesh paths (spec §14.1).
+
+use std::collections::HashMap;
+use std::io;
+use std::net::IpAddr;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use ring::rand::{SecureRandom, SystemRandom};
+
+use super::{ping, Instance};
+use crate::{ProbeDestination, ProbeHop, ProbeHopKind, ProbePath};
+
+const HOP_TIMEOUT: Duration = Duration::from_secs(3);
+const SOURCE_RATE: u64 = 96;
+const PROCESS_RATE: u64 = 768;
+const MAX_SOURCES: usize = 2 * PROCESS_RATE as usize;
+const ONE_TOKEN: u64 = 1_000_000_000;
+
+#[derive(PartialEq, Eq, Hash)]
+enum Source {
+    Device(String),
+    Key([u8; 32]),
+}
+
+struct Bucket {
+    updated: Instant,
+    credit: u64,
+}
+
+impl Bucket {
+    fn available(&self, now: Instant, rate: u64) -> u64 {
+        let elapsed = now.saturating_duration_since(self.updated).as_nanos();
+        let nanos = elapsed.min(u128::from(ONE_TOKEN)) as u64;
+        (self.credit + nanos * rate).min(rate * ONE_TOKEN)
+    }
+}
+
+struct Limits {
+    process: Bucket,
+    sources: HashMap<Source, Bucket>,
+}
+
+impl Limits {
+    fn new(now: Instant) -> Self {
+        Self {
+            process: Bucket {
+                updated: now,
+                credit: PROCESS_RATE * ONE_TOKEN,
+            },
+            sources: HashMap::new(),
+        }
+    }
+
+    fn take(&mut self, source: Source, now: Instant) -> bool {
+        let process = self.process.available(now, PROCESS_RATE);
+        let local = self
+            .sources
+            .get(&source)
+            .map_or(SOURCE_RATE * ONE_TOKEN, |bucket| {
+                bucket.available(now, SOURCE_RATE)
+            });
+        if process < ONE_TOKEN || local < ONE_TOKEN {
+            return false;
+        }
+        if self.sources.len() >= MAX_SOURCES && !self.sources.contains_key(&source) {
+            self.sources
+                .retain(|_, bucket| now.duration_since(bucket.updated) < Duration::from_secs(1));
+            if self.sources.len() >= MAX_SOURCES {
+                return false;
+            }
+        }
+        // Both buckets are charged only after both grant the request.
+        self.process = Bucket {
+            updated: now,
+            credit: process - ONE_TOKEN,
+        };
+        self.sources.insert(
+            source,
+            Bucket {
+                updated: now,
+                credit: local - ONE_TOKEN,
+            },
+        );
+        true
+    }
+}
+
+static LIMITS: LazyLock<Mutex<Limits>> = LazyLock::new(|| Mutex::new(Limits::new(Instant::now())));
+
+fn allow(instance: &Instance) -> bool {
+    let source = instance
+        .settings()
+        .instance_id
+        .clone()
+        .map(Source::Device)
+        .unwrap_or_else(|| Source::Key(instance.static_public_key()));
+    LIMITS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take(source, Instant::now())
+}
+
+fn unavailable() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "mesh echo did not answer")
+}
+
+async fn path(instance: &Instance, dst: IpAddr, len: usize) -> io::Result<ProbePath> {
+    instance.probe_path(dst, len).await?.ok_or_else(unavailable)
+}
+
+fn same_hop(a: &ProbeHop, b: &ProbeHop) -> bool {
+    a.address == b.address && a.kind == b.kind
+}
+
+fn same_path(a: &ProbePath, b: &ProbePath) -> bool {
+    a.destination_hop == b.destination_hop
+        && a.destination_kind == b.destination_kind
+        && a.hops.len() == b.hops.len()
+        && a.hops.iter().zip(&b.hops).all(|(a, b)| same_hop(a, b))
+}
+
+/// A relay requires its ordinary prefix. A gateway Echo may keep waypoints
+/// when it follows the same sequence of visible hops.
+fn compatible(prefix: &[ProbeHop], echo: &ProbePath) -> bool {
+    let Some((target, earlier)) = prefix.split_last() else {
+        return false;
+    };
+    target.address.is_some()
+        && echo.destination_kind == ProbeDestination::Member
+        && echo.hops.len() == prefix.len()
+        && echo.hops.last().is_some_and(|end| {
+            end.address == target.address && end.kind == ProbeHopKind::Destination
+        })
+        && match target.kind {
+            ProbeHopKind::Relay {
+                prefix_matches: true,
+            } => earlier
+                .iter()
+                .all(|hop| matches!(hop.kind, ProbeHopKind::Relay { .. })),
+            ProbeHopKind::Gateway => true,
+            _ => false,
+        }
+        && earlier
+            .iter()
+            .zip(&echo.hops)
+            .all(|(expected, actual)| expected.address.is_some() && same_hop(expected, actual))
+}
+
+pub(super) async fn ping_hop(
+    instance: &Arc<Instance>,
+    dst: IpAddr,
+    ident: u16,
+    seq: u16,
+    payload: &[u8],
+    timeout: Duration,
+    probe: (u8, usize, bool),
+) -> io::Result<IpAddr> {
+    let (hop_limit, packet_len, local_source) = probe;
+    if hop_limit == 0 || timeout.is_zero() || instance.is_retired() {
+        return Err(unavailable());
+    }
+    if instance.settings().local_addresses().contains(&dst) {
+        return Ok(dst);
+    }
+    instance.ensure_running()?;
+    let changes = instance.changes();
+    let began = Instant::now();
+    let original = tokio::time::timeout(timeout, async {
+        instance.wait_for_path_driver().await?;
+        path(instance, dst, packet_len).await
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    let remaining = || timeout.saturating_sub(began.elapsed());
+    let time_left = remaining();
+    if changes.has_changed().unwrap_or(true) || time_left.is_zero() {
+        return Err(unavailable());
+    }
+    let hop = usize::from(hop_limit);
+    if hop >= original.destination_hop {
+        return tokio::time::timeout(time_left, async {
+            let time_left = remaining();
+            if time_left.is_zero() {
+                return Err(unavailable());
+            }
+            instance.ping(dst, ident, seq, payload, time_left).await?;
+            let current = path(instance, dst, packet_len).await?;
+            if changes.has_changed().unwrap_or(true) || !same_path(&original, &current) {
+                return Err(unavailable());
+            }
+            Ok(dst)
+        })
+        .await
+        .map_err(|_| unavailable())?;
+    }
+    if !local_source || !allow(instance) {
+        return Err(unavailable());
+    }
+    let remaining = || timeout.min(HOP_TIMEOUT).saturating_sub(began.elapsed());
+    tokio::time::timeout(remaining(), async {
+        let prefix = original.hops.get(..hop).ok_or_else(unavailable)?;
+        let target = prefix
+            .last()
+            .and_then(|entry| entry.address)
+            .filter(|address| address.is_ipv4() == dst.is_ipv4() && instance.reaches(*address))
+            .ok_or_else(unavailable)?;
+        // A fresh, small challenge is matched by the private stack.
+        let mut challenge = [0; 20];
+        SystemRandom::new()
+            .fill(&mut challenge)
+            .map_err(|_| unavailable())?;
+        let payload = &challenge[4..];
+        let echo_len = ping::header_len(target) + ping::ECHO_HEADER + payload.len();
+        let echo = path(instance, target, echo_len).await?;
+        if changes.has_changed().unwrap_or(true) || !compatible(prefix, &echo) {
+            return Err(unavailable());
+        }
+        let ident = u16::from_be_bytes([challenge[0], challenge[1]]);
+        let seq = u16::from_be_bytes([challenge[2], challenge[3]]);
+        let time_left = remaining();
+        if time_left.is_zero() {
+            return Err(unavailable());
+        }
+        instance
+            .ping(target, ident, seq, payload, time_left)
+            .await?;
+        let (current, current_echo) = tokio::try_join!(
+            path(instance, dst, packet_len),
+            path(instance, target, echo_len),
+        )?;
+        if changes.has_changed().unwrap_or(true)
+            || !same_path(&original, &current)
+            || !same_path(&echo, &current_echo)
+        {
+            return Err(unavailable());
+        }
+        Ok(target)
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(index: usize) -> Source {
+        Source::Device(format!("sample-{index}"))
+    }
+
+    #[test]
+    fn echo_requires_the_visible_prefix_and_path_checks_ignore_rtt() {
+        let relay = ProbeHopKind::Relay {
+            prefix_matches: true,
+        };
+        let hop = |address: &str, kind| ProbeHop {
+            address: Some(address.parse().unwrap()),
+            measured_rtt: None,
+            kind,
+        };
+        let echo = ProbePath {
+            hops: vec![
+                hop("192.0.2.2", relay),
+                hop("192.0.2.3", ProbeHopKind::Destination),
+            ],
+            destination_hop: 2,
+            destination_kind: ProbeDestination::Member,
+        };
+        let mut prefix = echo.hops.clone();
+        prefix[1].kind = relay;
+        assert!(compatible(&prefix, &echo));
+        let mut later = echo.clone();
+        later.hops[0].measured_rtt = Some(Duration::from_millis(5));
+        assert!(same_path(&echo, &later));
+        later.destination_hop += 1;
+        assert!(!same_path(&echo, &later));
+        later.destination_hop = echo.destination_hop;
+        later.hops[0].address = None;
+        assert!(!same_path(&echo, &later));
+        assert!(!compatible(&prefix, &later));
+        prefix[0].kind = ProbeHopKind::Waypoint;
+        assert!(!compatible(&prefix, &echo));
+    }
+
+    #[test]
+    fn quotas_charge_atomically_refill_and_reclaim_inactive_sources() {
+        let now = Instant::now();
+        let mut limits = Limits::new(now);
+        for node in 0..8 {
+            for _ in 0..SOURCE_RATE {
+                assert!(limits.take(device(node), now));
+            }
+            assert!(!limits.take(device(node), now));
+        }
+        assert!(!limits.take(device(8), now));
+        assert!(!limits.sources.contains_key(&device(8)));
+        let partial = now + Duration::from_millis(11);
+        assert!(limits.take(device(0), partial));
+        assert!(!limits.take(device(0), partial));
+        let later = now + Duration::from_secs(1);
+        for _ in 0..SOURCE_RATE {
+            assert!(limits.take(device(8), later));
+        }
+        for index in 9..=MAX_SOURCES {
+            let at = later + Duration::from_millis(2 * index as u64);
+            assert!(limits.take(device(index), at));
+        }
+        assert!(limits.sources.len() < MAX_SOURCES);
+        assert!(!limits.sources.contains_key(&device(0)));
+    }
+}
