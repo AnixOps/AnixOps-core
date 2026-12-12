@@ -198,7 +198,10 @@ impl Node {
         };
         let registration = self.paths_on()
             && matches!(
-                (call.descriptor.service.as_str(), call.descriptor.method_index),
+                (
+                    call.descriptor.service.as_str(),
+                    call.descriptor.method_index
+                ),
                 (waypoint::RPC_SERVICE, RPC_REGISTER | RPC_REVOKE)
             );
         if registration && (!call.is_request || session.is_none()) {

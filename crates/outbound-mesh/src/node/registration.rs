@@ -4,7 +4,9 @@ use super::*;
 use crate::config::{PathTarget, WaypointGrant};
 use crate::rpc::packet::RpcError;
 use crate::waypoint::leases::RequestSession;
-use crate::waypoint::registration::{Registration, Reply, Revoke, Target, RPC_REGISTER, RPC_REVOKE};
+use crate::waypoint::registration::{
+    Registration, Reply, Revoke, Target, RPC_REGISTER, RPC_REVOKE,
+};
 
 fn grant_allows(grant: &WaypointGrant, identity: [u8; 32], target: Target) -> bool {
     grant.member_key == identity
@@ -68,8 +70,7 @@ impl Node {
         if !reachable(source) || !reachable(final_peer) {
             return false;
         }
-        if matches!(request.target, Target::Peer(_))
-            && facts!(self).owners(address) != [final_peer]
+        if matches!(request.target, Target::Peer(_)) && facts!(self).owners(address) != [final_peer]
         {
             return false;
         }
@@ -94,6 +95,9 @@ mod tests {
         assert!(allows(1, Target::Subnet(host)));
         assert!(!allows(2, Target::Subnet(host)));
         assert!(!allows(1, Target::Peer(host)));
-        assert!(!allows(1, Target::Subnet("198.51.100.130".parse().unwrap())));
+        assert!(!allows(
+            1,
+            Target::Subnet("198.51.100.130".parse().unwrap())
+        ));
     }
 }

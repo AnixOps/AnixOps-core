@@ -153,7 +153,10 @@ mod tests {
     fn registration_contract() {
         let peer = Registration::decode(&PEER).unwrap();
         assert_eq!(peer.final_peer_id, 0);
-        assert_eq!(peer.target, Target::Peer(Ipv4Addr::new(192, 0, 2, 30).into()));
+        assert_eq!(
+            peer.target,
+            Target::Peer(Ipv4Addr::new(192, 0, 2, 30).into())
+        );
         assert_eq!(peer.registration_id, 0);
         assert_eq!(peer.encode(), PEER);
         let bytes = [
@@ -163,7 +166,10 @@ mod tests {
         ];
         let subnet = Registration::decode(&bytes).unwrap();
         assert_eq!(subnet.final_peer_id, 7);
-        assert_eq!(subnet.target, Target::Subnet("2001:db8:2::8".parse().unwrap()));
+        assert_eq!(
+            subnet.target,
+            Target::Subnet("2001:db8:2::8".parse().unwrap())
+        );
         assert_eq!(subnet.registration_id, 150);
         assert_eq!(subnet.encode(), bytes);
         for (kind, prefix) in [(0, 32), (3, 32), (1, 0), (1, 24), (1, 33), (2, 24)] {
@@ -195,7 +201,12 @@ mod tests {
             assert_eq!(Reply::decode(bytes), Some(reply));
         }
         assert_eq!(Reply::decode(&[0x08, 1, 0x10, 0]), Some(Reply::Denied));
-        let invalid: &[&[u8]] = &[&[0x10, 0x96, 1], &[0x08, 0], &[0x08, 4], &[0x08, 1, 0x10, 1]];
+        let invalid: &[&[u8]] = &[
+            &[0x10, 0x96, 1],
+            &[0x08, 0],
+            &[0x08, 4],
+            &[0x08, 1, 0x10, 1],
+        ];
         for bytes in invalid {
             assert_eq!(Reply::decode(bytes), None);
         }
