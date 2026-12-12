@@ -43,7 +43,10 @@ pub enum State {
     #[default]
     Untracked,
     Pending,
-    Registered { id: u64, scope: u64 },
+    Registered {
+        id: u64,
+        scope: u64,
+    },
     Fallback(Reason),
 }
 
@@ -333,9 +336,7 @@ impl Destinations {
                 Some(now)
             }
             Some(slot) if slot.route != route => {
-                if !used
-                    && matches!(target, Target::Subnet(_))
-                    && now >= slot.last_used + LIFETIME
+                if !used && matches!(target, Target::Subnet(_)) && now >= slot.last_used + LIFETIME
                 {
                     return self.clear(target, State::Untracked);
                 }
