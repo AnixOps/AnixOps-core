@@ -777,9 +777,14 @@ struct LocalProxyMeshCapabilities<'a> {
     authorized: bool,
     stageable_sections: &'a [&'a str],
     state: &'a str,
-    error_code: Option<&'a str>,
+    failure: Option<MeshFailure<'a>>,
     mesh_features: &'a [&'a str],
     mesh_commands: &'a [&'a str],
+}
+
+struct MeshFailure<'a> {
+    code: &'a str,
+    adapter_wide: bool,
 }
 
 #[derive(Serialize)]
@@ -804,12 +809,13 @@ impl LocalProxyMeshCapabilities<'_> {
         if !cfg!(all(feature = "local-proxy", feature = "mesh")) || !self.authorized {
             return None;
         }
-        match (self.state, self.error_code) {
+        let has_management_commands = self.mesh_commands.contains(&"mesh_status")
+            && self.mesh_commands.contains(&"mesh_leave");
+        let adapter_error = self.failure.as_ref().filter(|failure| failure.adapter_wide);
+        match (self.state, adapter_error.map(|failure| failure.code)) {
             ("idle", None) => Some(MeshAdapterStatus::Idle),
             ("starting", None) => Some(MeshAdapterStatus::Starting),
-            ("ready", None) if self.mesh_commands.contains(&"mesh_status") => {
-                Some(MeshAdapterStatus::Ready)
-            }
+            ("ready", None) if has_management_commands => Some(MeshAdapterStatus::Ready),
             ("failed", Some(reported)) => ERROR_CODES
                 .iter()
                 .copied()
@@ -850,7 +856,7 @@ fn feature_control_with_mesh_adapter(
         .as_ref()
         .filter(|(_, status)| matches!(status, MeshAdapterStatus::Ready));
     let mesh = host.map_or(mesh, |_| active_host.is_some());
-    if active_host.is_none()
+    if host.is_none()
         && !control::names(request, b"capabilities")
         && (mesh || !control::names(request, b"mesh_"))
     {
@@ -912,6 +918,8 @@ mod feature_control_tests {
     use serde_json::{json, Value};
 
     const EXTENDED: &str = r#"{"cmd":"capabilities","include_mesh_adapter":true}"#;
+    #[cfg(all(feature = "local-proxy", feature = "mesh"))]
+    const MANAGEMENT: [&str; 2] = [r#"{"cmd":"mesh_status"}"#, r#"{"cmd":"mesh_leave"}"#];
 
     fn ask(request: &str, mesh: bool) -> Option<Value> {
         feature_control(request.as_bytes(), mesh)
@@ -923,9 +931,9 @@ mod feature_control_tests {
             authorized: true,
             stageable_sections: &["region_info", "native_keys"],
             state: "idle",
-            error_code: None,
+            failure: None,
             mesh_features: &["mesh_region_info"],
-            mesh_commands: &["mesh_status", "mesh_join"],
+            mesh_commands: &["mesh_status", "mesh_join", "mesh_leave"],
         }
     }
 
@@ -999,12 +1007,18 @@ mod feature_control_tests {
         }
         host.state = "ready";
         host.stageable_sections = &[];
+        let ready = ask_host(EXTENDED, &host).unwrap();
+        host.failure = Some(super::MeshFailure {
+            code: "route_failed",
+            adapter_wide: false,
+        });
+        assert_eq!(ask_host(EXTENDED, &host).as_ref(), Some(&ready));
         assert_eq!(
-            ask_host(EXTENDED, &host).unwrap()["capabilities"],
+            ready["capabilities"],
             json!({
                 "mesh": true,
                 "mesh_features": ["mesh_region_info"],
-                "mesh_commands": ["mesh_status", "mesh_join"],
+                "mesh_commands": ["mesh_status", "mesh_join", "mesh_leave"],
                 "mesh_local_proxy": true,
                 "mesh_local_proxy_features": [],
                 "mesh_adapter": {"state": "ready"},
@@ -1013,14 +1027,22 @@ mod feature_control_tests {
         let ordinary = ask_host(r#"{"cmd":"capabilities"}"#, &host).unwrap();
         assert_eq!(ordinary["capabilities"].as_object().unwrap().len(), 3);
         assert_eq!(ordinary["capabilities"]["mesh"], true);
-        assert_eq!(ask_host(r#"{"cmd":"mesh_status"}"#, &host), None);
+        for cmd in MANAGEMENT {
+            assert_eq!(ask_host(cmd, &host), None);
+        }
         let plain = r#"{"cmd":"mesh_set_paths"}"#;
         let escaped = r#"{"cmd":"mesh\u005fset_paths"}"#;
         for cmd in [plain, escaped] {
             assert_eq!(ask_host(cmd, &host).unwrap()["error"]["code"], "unsupported");
         }
-        host.mesh_commands = &["mesh_join"];
-        assert_eq!(ask_host(EXTENDED, &host), ask(EXTENDED, false));
+        host.failure = None;
+        for commands in [&["mesh_status", "mesh_join"][..], &["mesh_leave"][..]] {
+            host.mesh_commands = commands;
+            assert_eq!(ask_host(EXTENDED, &host), ask(EXTENDED, false));
+            for cmd in MANAGEMENT {
+                assert_eq!(ask_host(cmd, &host).unwrap()["error"]["code"], "unsupported");
+            }
+        }
     }
 
     #[cfg(all(feature = "local-proxy", feature = "mesh"))]
@@ -1036,7 +1058,10 @@ mod feature_control_tests {
             "dns_failed",
             "policy_override",
         ] {
-            host.error_code = Some(error_code);
+            host.failure = Some(super::MeshFailure {
+                code: error_code,
+                adapter_wide: true,
+            });
             assert_eq!(
                 ask_host(EXTENDED, &host).unwrap()["capabilities"],
                 json!({
@@ -1048,12 +1073,17 @@ mod feature_control_tests {
                     "mesh_adapter": {"state": "failed", "error_code": error_code},
                 })
             );
+            for cmd in MANAGEMENT {
+                assert_eq!(ask_host(cmd, &host).unwrap()["error"]["code"], "unsupported");
+            }
         }
-        host.error_code = Some("unrecognized error from peer.example");
+        host.failure.as_mut().unwrap().code = "unrecognized error from peer.example";
         assert_eq!(ask_host(EXTENDED, &host), ask(EXTENDED, false));
-        host.state = "starting";
-        host.error_code = Some("permission_denied");
-        assert_eq!(ask_host(EXTENDED, &host), ask(EXTENDED, false));
+        host.failure.as_mut().unwrap().code = "permission_denied";
+        for invalid_state in ["starting", "ready"] {
+            host.state = invalid_state;
+            assert_eq!(ask_host(EXTENDED, &host), ask(EXTENDED, false));
+        }
     }
 
     #[test]

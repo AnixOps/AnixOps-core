@@ -312,3 +312,75 @@ fn local_proxy_preflight_checks_stageable_sections_and_redacts_parse_errors() {
         );
     }
 }
+
+#[cfg(feature = "mesh")]
+fn mesh_with_virtual_address(name: &str, subnet: u8, instance_id: Option<&str>) -> Value {
+    use outbound_mesh::{net::IpNet, scope::INTRANET_RANGES};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    // Derive a virtual interface address solely for the validator.
+    let range = IpNet::parse(INTRANET_RANGES[0]).unwrap();
+    let IpAddr::V4(base) = range.network() else {
+        panic!("the fixture requires an IPv4 intranet range");
+    };
+    let address = Ipv4Addr::from(u32::from(base) + (u32::from(subnet) << 8) + 2);
+    let mut outbound = mesh();
+    outbound["network"]["name"] = json!(name);
+    outbound["node"]["address"] = json!(format!("{address}/24"));
+    outbound["node"]["hostname"] = json!(name);
+    if let Some(id) = instance_id {
+        outbound["node"]["instance_id"] = json!(id);
+    }
+    outbound
+}
+
+#[cfg(feature = "mesh")]
+#[test]
+fn authorized_local_proxy_candidates_pass_real_mesh_validation() {
+    let mut outbound = mesh_with_virtual_address("orchard", 1, None);
+    let bytes = routing(json!({"a": outbound}), Some(true));
+    RuntimeConfig::validate_local_proxy_mesh_candidate(&bytes, "orchard", &[]).unwrap();
+
+    outbound["network"]["kind"] = json!("managed");
+    outbound["region_info"] = json!({"code": "eu", "directory": [], "border_addresses": []});
+    let bytes = routing(json!({"a": outbound}), Some(true));
+    RuntimeConfig::validate_local_proxy_mesh_candidate(&bytes, "orchard", &["mesh_region_info"])
+        .unwrap();
+    assert_eq!(
+        candidate_refusal(&bytes, "orchard", &[]).message,
+        "mesh candidate includes an unavailable config section"
+    );
+}
+
+#[cfg(feature = "mesh")]
+#[test]
+fn local_proxy_preflight_requires_consistent_instance_ids() {
+    let first = Some("fixture-device-a");
+    let second = Some("fixture-device-b");
+    let conflict = "mesh node instance_id differs from that of another mesh network";
+    for (target_id, other_id, matches) in [
+        (first, first, true),
+        (None, None, true),
+        (first, second, false),
+        (first, None, false),
+        (None, first, false),
+    ] {
+        let target = mesh_with_virtual_address("orchard", 1, target_id);
+        let other = mesh_with_virtual_address("garden", 2, other_id);
+        let bytes = routing(json!({"a": target, "b": other}), Some(true));
+        if matches {
+            RuntimeConfig::validate_local_proxy_mesh_candidate(&bytes, "orchard", &[]).unwrap();
+        } else {
+            assert_eq!(candidate_refusal(&bytes, "orchard", &[]).message, conflict);
+            assert_eq!(candidate_refusal(&bytes, "garden", &[]).message, conflict);
+        }
+    }
+
+    let target = mesh_with_virtual_address("orchard", 1, first);
+    let other = mesh_with_virtual_address("garden", 2, second);
+    let bytes = routing(
+        json!({"a": target, "b": {"type": "direct", "via": other}}),
+        Some(true),
+    );
+    assert_eq!(candidate_refusal(&bytes, "orchard", &[]).message, conflict);
+}

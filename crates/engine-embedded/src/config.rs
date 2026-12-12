@@ -799,12 +799,10 @@ impl RuntimeConfig {
         Ok(config)
     }
 
-    /// Preflight a candidate network from a host's authorized proxy envelope.
-    ///
-    /// `stageable_features` is the supported section list for the current
-    /// host. Success checks only the supplied configuration. The host still
-    /// checks the live instance, user intent and adapter before staging.
-    /// This function creates no outbounds or runtime resources.
+    /// Preflight an authorized local proxy candidate and its instance ID
+    /// agreement with the other mesh networks in the envelope.
+    /// The host supplies its stageable features and checks live intent and
+    /// adapter readiness separately. Preflight starts no resources.
     pub fn validate_local_proxy_mesh_candidate(
         bytes: &[u8],
         network: &str,
@@ -823,6 +821,16 @@ impl RuntimeConfig {
                 "mesh settings are missing or invalid",
             )
             .map_err(rejected)?;
+            let instance_id = mesh_instance_id(outbound);
+            if config
+                .routed_outbounds()
+                .flat_map(outbound_and_inline_vias)
+                .any(|other| other.kind == MESH_TYPE && mesh_instance_id(other) != instance_id)
+            {
+                return Err(rejected(
+                    "mesh node instance_id differs from that of another mesh network",
+                ));
+            }
             mesh.validate().map(|_| ()).map_err(rejected)
         }
         #[cfg(not(feature = "mesh"))]
@@ -835,28 +843,25 @@ impl RuntimeConfig {
     #[cfg(feature = "mesh")]
     fn local_proxy_mesh_outbound(&self, network: &str) -> Result<&OutboundConfig, RuntimeError> {
         let mut candidate = None;
-        for outbound in self
-            .routing
-            .iter()
-            .flat_map(|routing| routing.outbounds.values())
+        for (depth, outbound) in self
+            .routed_outbounds()
+            .flat_map(|outbound| outbound_and_inline_vias(outbound).enumerate())
         {
-            for (depth, outbound) in outbound_and_inline_vias(outbound).enumerate() {
-                if outbound.kind != MESH_TYPE
-                    || outbound
-                        .settings
-                        .get("network")
-                        .and_then(|network| network.get("name"))
-                        .and_then(serde_json::Value::as_str)
-                        != Some(network)
-                {
-                    continue;
-                }
-                if depth != 0 || outbound.via.is_some() {
-                    return Err(rejected("mesh candidate cannot use a via chain"));
-                }
-                if candidate.replace(outbound).is_some() {
-                    return Err(rejected("mesh candidate matches multiple outbounds"));
-                }
+            if outbound.kind != MESH_TYPE
+                || outbound
+                    .settings
+                    .get("network")
+                    .and_then(|network| network.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    != Some(network)
+            {
+                continue;
+            }
+            if depth != 0 || outbound.via.is_some() {
+                return Err(rejected("mesh candidate cannot use a via chain"));
+            }
+            if candidate.replace(outbound).is_some() {
+                return Err(rejected("mesh candidate matches multiple outbounds"));
             }
         }
         let outbound = candidate.ok_or_else(|| rejected("mesh candidate outbound is missing"))?;
@@ -867,6 +872,12 @@ impl RuntimeConfig {
             return Err(rejected("mesh candidate cannot use multiplex"));
         }
         Ok(outbound)
+    }
+
+    fn routed_outbounds(&self) -> impl Iterator<Item = &OutboundConfig> {
+        self.routing
+            .iter()
+            .flat_map(|routing| routing.outbounds.values())
     }
 
     /// Applies `tls_fingerprints` to the process; see the field.
@@ -943,11 +954,7 @@ impl RuntimeConfig {
 
     fn validate(&self) -> Result<(), RuntimeError> {
         if !self.allow_mesh {
-            let mut outbounds = self.outbound.iter().chain(
-                self.routing
-                    .iter()
-                    .flat_map(|routing| routing.outbounds.values()),
-            );
+            let mut outbounds = self.outbound.iter().chain(self.routed_outbounds());
             if outbounds.any(builds_mesh) {
                 return Err(rejected(MESH_NOT_ALLOWED));
             }
@@ -1416,6 +1423,14 @@ fn rejected(message: &'static str) -> RuntimeError {
 }
 
 #[cfg(feature = "mesh")]
+fn mesh_instance_id(outbound: &OutboundConfig) -> Option<&serde_json::Value> {
+    // MeshConfig admits only strings for the candidate ID. Keep other
+    // values type-sensitive and normalize null to the absent ID.
+    let id = outbound.settings.get("node")?.get("instance_id")?;
+    (!id.is_null()).then_some(id)
+}
+
+#[cfg(feature = "mesh")]
 fn validate_local_proxy_mesh_sections(
     settings: &Settings,
     stageable_features: &[&str],
@@ -1423,12 +1438,9 @@ fn validate_local_proxy_mesh_sections(
     fn present(section: Option<&serde_json::Value>) -> bool {
         section.is_some_and(|value| !value.is_null())
     }
+    let network = settings.get("network");
     let unsupported = present(settings.get("address_allocations"))
-        || present(
-            settings
-                .get("network")
-                .and_then(|network| network.get("native_keys")),
-        )
+        || present(network.and_then(|network| network.get("native_keys")))
         || crate::LOCAL_PROXY_MESH_SECTIONS
             .iter()
             .any(|&(section, feature)| {
