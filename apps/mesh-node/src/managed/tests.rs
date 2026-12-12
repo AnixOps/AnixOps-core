@@ -1982,14 +1982,12 @@ async fn custom_paths_are_off_unless_the_operator_turns_them_on() {
         }
     };
     let before = mesh.apply(vec![plain()], None).await.unwrap();
-    // 整份拒绝，原网络保持不变。
     let error = mesh.apply(vec![routed()], None).await.unwrap_err();
     assert!(matches!(error, ApplyError::Invalid(code) if code.starts_with(PATHS_DISABLED)));
     assert_eq!(mesh.status(), before);
     assert!(lock(&mesh.inner.networks)
         .iter()
         .all(|instance| instance.settings.paths.is_empty()));
-    // Relaying as a waypoint opens the same code: refused too.
     let mut relaying = plain();
     relaying.settings.waypoint_relay = true;
     match mesh.apply(vec![relaying], None).await.unwrap_err() {
@@ -2008,7 +2006,6 @@ async fn custom_paths_are_off_unless_the_operator_turns_them_on() {
     let _ = mesh.apply(Vec::new(), None).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
-    // Turned on, it is listed and the paths are taken.
     let dir = temp_dir("paths-on");
     let mesh = open(&dir).expect("open").with_paths(true);
     assert_eq!(mesh.features().last(), Some(&PATHS_FEATURE));
@@ -2016,9 +2013,13 @@ async fn custom_paths_are_off_unless_the_operator_turns_them_on() {
     assert_eq!(status.networks.len(), 1);
     let mut changed = routed();
     changed.settings.paths[0].bidirectional = true;
-    let error = mesh.apply(vec![changed], None).await.unwrap_err();
-    let expected = "mesh_path_bidirectional_unsupported";
-    assert!(matches!(error, ApplyError::Invalid(code) if code == expected));
+    let mut waypoint = routed();
+    waypoint.settings.bidirectional_waypoint.enabled = true;
+    for network in [changed, waypoint] {
+        let error = mesh.apply(vec![network], None).await.unwrap_err();
+        let expected = "mesh_path_bidirectional_unsupported";
+        assert!(matches!(error, ApplyError::Invalid(code) if code == expected));
+    }
     let original = routed().settings.paths;
     assert_eq!(lock(&mesh.inner.networks)[0].settings.paths, original);
     let _ = mesh.apply(Vec::new(), None).await.unwrap();

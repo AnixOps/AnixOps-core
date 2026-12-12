@@ -724,6 +724,7 @@ pub const MESH_CONFIG_FEATURES: &[&str] = &[
     "mesh_region_info",
     "mesh_native_keys",
     "mesh_address_allocations",
+    "mesh_path_bidirectional",
 ];
 
 /// Config sections a local proxy host may accept while staging a network.
@@ -1105,6 +1106,7 @@ mod feature_control_tests {
                     "mesh_region_info",
                     "mesh_native_keys",
                     "mesh_address_allocations",
+                    "mesh_path_bidirectional",
                 ]
             } else {
                 vec![]
@@ -1131,7 +1133,8 @@ mod feature_control_tests {
             json!([
                 "mesh_region_info",
                 "mesh_native_keys",
-                "mesh_address_allocations"
+                "mesh_address_allocations",
+                "mesh_path_bidirectional"
             ])
         );
         assert_eq!(
@@ -1145,7 +1148,12 @@ mod feature_control_tests {
         #[cfg(feature = "mesh")]
         {
             let commands = on["capabilities"]["mesh_commands"].as_array().unwrap();
-            for name in ["mesh_status", "mesh_set_paths", "mesh_set_policy"] {
+            for name in [
+                "mesh_status",
+                "mesh_set_paths",
+                "mesh_set_bidirectional_waypoint",
+                "mesh_set_policy",
+            ] {
                 assert!(commands.contains(&json!(name)), "{name}");
             }
             for name in ["mesh_set_relay", "mesh_advertise", "mesh_join_credential"] {

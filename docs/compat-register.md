@@ -15,9 +15,10 @@
 
 | 路径 | 为什么存在 | 移除条件 | 状态 | 依据 |
 | --- | --- | --- | --- | --- |
+| `crates/outbound-mesh/src/driver.rs`、`outbound/stack.rs` | 双向途经点尚无登记和连接映射，驱动只接收最新完整配置及开关版本 | T17 第 5 部分接入登记撤销时，在更新成功前同步完成撤销，替换仅通知驱动的实现 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
 | `crates/outbound-mesh/src/paths.rs`、`routes.rs` | 双向子网路径暂按所有实际选中的通告者汇总回落原因，能力未确认优先于途经点列表截短为空，避免状态随报文顺序变化 | T17 第 5 部分接入按目的维护的 `destinationStates` 和 `scoped`、`mixed` 状态后移除临时汇总 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
 | `crates/outbound-mesh/src/paths.rs` | 现有能力应答无法确认双向转发，双向路径先按能力未确认处理 | 接通双向能力、登记和探测后，改为按实际结果判定，保留旧应答的回落行为 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
-| `apps/mesh-node/src/managed.rs`、`device_run.rs` | 受管入口尚未声明双向配置能力，拒绝双向设置 | 路径及途经点配置均支持整份热更新后，按各入口声明的能力校验 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
+| `apps/mesh-node/src/managed.rs`、`device_run.rs` | 嵌入式引擎已同时声明 `mesh_path_bidirectional` 和 `mesh_set_bidirectional_waypoint`，仅表示支持本地配置。受管入口尚未声明该能力，仍拒绝双向设置 | 路径及途经点配置均支持整份热更新后，按各入口声明的能力校验 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
 | `apps/mesh-node/openwrt/anixops-mesh/files/etc/init.d/anixops-mesh`、`apps/mesh-node/install/install-linux.sh` | 旧式活动标记尚在时阻止服务启动或安装，保留现场供运维恢复 | 发布的升级支持范围已排除所有仅写旧式标记的版本，且其余受支持的升级路径均要求先完成旧标记清理（含跨版本升级） | 迁移中 | [安装与升级](deploy/mesh-node.md)、[主机目录](deploy/openwrt.md#主机目录)、[清理步骤](manual-intervention.md#旧式主机锁与活动标记清理运维) |
 | `crates/engine-embedded/src/lib.rs`（能力应答）、`crates/engine-embedded/src/local_proxy.rs`（本地代理控制入口） | 普通 `capabilities` 查询保留三字段应答。没有暂存入口的宿主及临时代理收到扩展查询时也沿用该形状，使客户端继续按旧模式处理 | 支持范围内依赖旧应答的调用方全部退役，且已发布的接口版本承诺允许移除 | 保留 | [T23 配置与能力上报](architecture/mesh-module.md#配置与能力上报)、[对外承诺](compatibility-surface.md) |
 | `crates/outbound-mesh/src/legacy_forwarding.rs`；`crates/outbound-mesh/src/config.rs` 与 `docs/architecture/mesh-module.md` 中的 `network.kind = "legacy"` | 迁移期间加入旧网（通常是桥接节点上的旧网实例）：旧网可用默认握手或不加密，并由 Linux 迁移网桥在旧网与托管网络之间转发 | 面板确认没有 legacy 网络、迁移网桥全部退役（以面板迁移记录为准） | 迁移中 | `docs/architecture/mesh-module.md`；`legacy_forwarding.rs` 模块注释 |

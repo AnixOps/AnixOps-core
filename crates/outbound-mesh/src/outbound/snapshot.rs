@@ -233,6 +233,7 @@ fn network(view: &NetworkView<'_>) -> Value {
         // Read-only: `true` for a network of the device-managed generation,
         // which `mesh_set_paths` and `mesh_set_policy` refuse.
         "deviceManaged": view.device_managed,
+        "bidirectionalWaypointEnabled": settings.bidirectional_waypoint.enabled,
         "routingPolicy": match settings.route_policy {
             crate::config::RoutePolicy::Hops => "hops",
             crate::config::RoutePolicy::Latency => "latency",

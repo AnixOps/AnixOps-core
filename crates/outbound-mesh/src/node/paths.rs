@@ -288,6 +288,19 @@ impl Node {
         self.path_round(rng, now);
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn set_bidirectional_waypoint(
+        &mut self,
+        value: crate::config::BidirectionalWaypoint,
+        enabled_changed: bool,
+        now: Instant,
+    ) {
+        self.settings.bidirectional_waypoint = value;
+        if enabled_changed {
+            self.sync.refresh_own_version(now);
+        }
+    }
+
     /// Replaces the route policy (`mesh_set_policy`) without a restart:
     /// the cached routes of both metrics are dropped, so that the next
     /// lookup works them out again, and the custom paths are evaluated
