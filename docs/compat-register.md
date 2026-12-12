@@ -15,7 +15,7 @@
 
 | 路径 | 为什么存在 | 移除条件 | 状态 | 依据 |
 | --- | --- | --- | --- | --- |
-| `crates/outbound-mesh/src/driver/waypoint.rs`、`outbound/stack.rs`、`apps/mesh-node/src/managed.rs` | 节点应用双向途经点更新时清除失去授权的登记。驱动仅接收最新完整配置及开关版本，业务映射尚未接入 | T17 第 5b 部分以逐次应用和同步确认代替仅通知驱动的实现，每次更新成功前完成登记撤销。接入连接表时同步清除相应映射 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
+| `crates/outbound-mesh/src/node/registration/authority.rs`、`driver/waypoint.rs` | 每次授权替换返回前同步撤销失效登记。驱动收到的配置通知用于更新本机状态和路由信息版本。业务映射尚未接入 | 接入连接表后在同一生效点同步清除并退役相应映射 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
 | `crates/outbound-mesh/src/paths.rs`、`routes.rs` | 双向子网路径暂按所有实际选中的通告者汇总回落原因，能力未确认优先于途经点列表截短为空，避免状态随报文顺序变化 | T17 第 5d 部分接入按目的维护的 `destinationStates` 和 `scoped`、`mixed` 状态后移除临时汇总 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
 | `crates/outbound-mesh/src/routes/bidirectional.rs`、`node/registration/route.rs` | 普通子网与外部桥接共用路由通告字段，无法核实访问权限的远端子网登记一律拒绝 | 有可信的逐目的依据可区分普通子网与外部桥接，且能核实原成员对外部桥接目的的当前授权后，允许通过核实的目的登记 | 过渡中 | [组网协议 §17.2.9、§19.5](protocols/intranet-mesh.md) |
 | `crates/outbound-mesh/src/paths.rs`、`waypoint.rs`、`waypoint/leases.rs` | 解析并缓存中转对端的字段 4，缺少字段按关闭处理。末端已限制登记容量和速率，发起端租约状态可识别须立即续期的重复登记。按目的发起登记尚未接入，本机应答保持字段 4 为假，业务路径按能力未确认回落 | 登记、双向转发和探测齐备后，按实际结果判定路径并按配置通告能力，保留对旧应答的回落行为 | 过渡中 | [组网协议 §17.2.4、§17.2.9](protocols/intranet-mesh.md) |

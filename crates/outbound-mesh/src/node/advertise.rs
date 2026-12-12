@@ -104,7 +104,9 @@ impl Node {
         }
         // A new list is a new start for refusals (spec §8.3.1 rule 5).
         self.not_native = None;
-        self.refresh_routes();
+        self.refresh_routes(now);
+        // 即使该身份没有路由通告，更新准入名单也会使其登记失效。
+        self.revalidate_registrations(now);
     }
 
     /// Replaces the host groups while the node runs (spec §15.7): the
@@ -129,7 +131,7 @@ impl Node {
         let backups: Vec<IpNet> = self.backup_ranges();
         self.standing_in.retain(|cidr| backups.contains(cidr));
         self.update_advertising(now);
-        self.refresh_routes_now();
+        self.refresh_routes_now(now);
         self.refresh_names();
     }
 
@@ -156,7 +158,7 @@ impl Node {
             self.migration_subnets = prefixes;
             self.set_carried_routes(carried);
             self.update_advertising(now);
-            self.refresh_routes_now();
+            self.refresh_routes_now(now);
         }
         Ok(())
     }
@@ -223,6 +225,7 @@ impl Node {
     pub fn withdraw(&mut self, now: Instant, unix_now: (i64, i32)) -> bool {
         let had = !self.announced().is_empty();
         self.withdrawn = true;
+        self.revalidate_registrations(now);
         self.standing_in.clear();
         self.update_advertising(now);
         if had {
@@ -367,7 +370,7 @@ impl Node {
             self.refit_migration_subnets(self.settings.carried_subnets());
             if self.migration_subnets.is_empty() {
                 self.update_advertising(now);
-                self.refresh_routes_now();
+                self.refresh_routes_now(now);
             }
         }
         self.announce(now);

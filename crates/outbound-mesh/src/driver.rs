@@ -5,8 +5,8 @@
 //! standalone node can attach a virtual interface and the client its own
 //! TCP/IP stack.
 //!
-//! Every connection has a reader and a writer task; the node itself lives
-//! in one task, so it needs no locks.
+//! Every connection has a reader and a writer task. The node keeps its
+//! routing and session state in one task.
 
 use std::collections::HashMap;
 use std::io;
@@ -468,7 +468,7 @@ pub struct Channels {
     pub border: Option<Border>,
 }
 
-mod waypoint;
+pub(crate) mod waypoint;
 pub use waypoint::{WaypointSender, WaypointUpdates};
 
 /// What a border node exchanges with the backbone (spec §15.6, §17.3).
@@ -682,12 +682,12 @@ pub async fn run_with_migration_and_witness(
         }
     };
     let mut from_backbone = from_backbone.lock_owned().await;
-    // 先应用订阅中的初始值，再在事件循环中处理启动期间的更新。
     let rng = SystemRandom::new();
     let started = Instant::now();
     let peers = settings.peers.clone();
     let mut node = Node::new(settings, static_key, &rng, started)
         .map_err(|_| io::Error::other("mesh node keys could not be set up"))?;
+    waypoint::attach(&mut node, waypoint_updates.as_mut(), started);
     node.set_route_overrides(&route_overrides.borrow_and_update());
     node.set_foreign_routes(&foreign_routes.borrow_and_update());
     let mut local_read = false;

@@ -20,7 +20,7 @@ use crate::waypoint::registration::{RPC_REGISTER, RPC_REVOKE};
 impl Node {
     pub(super) fn expire_rpc_state(&mut self, now: Instant) {
         self.reassembler.expire(now);
-        self.leases.expire(now);
+        self.waypoint_authority().leases.expire(now);
         self.registration_limit.expire(now);
     }
 
@@ -338,7 +338,7 @@ impl Node {
                 let request =
                     SyncRouteRequest::decode(&request.request).map_err(|_| RpcError::Decode)?;
                 let response = self.sync.on_request(from, request, now);
-                self.refresh_routes();
+                self.refresh_routes(now);
                 Ok(response.encode())
             }
             (ROUTE_SERVICE, _) => Err(RpcError::InvalidMethod),

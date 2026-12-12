@@ -229,7 +229,8 @@ control="https://localhost:${relay_port}"
 printf 'mse_ci-smoke\n' >"${work}/credential"
 chmod 0600 "${work}/credential"
 # One network that waits for the device's own key to be listed.
-python3 - "${mock}/networks.json" "" <<'PY'
+interface_cidr="$(
+  python3 - "${mock}/networks.json" "" <<'PY'
 import json, sys
 
 path, key = sys.argv[1], sys.argv[2]
@@ -251,7 +252,9 @@ network = {
 if key:
     network["native_keys"] = [key]
 json.dump([network], open(path, "w", encoding="utf-8"))
+print(network["address"])
 PY
+)"
 
 # The backend still answers a verified TLS handshake directly, but never
 # lets that connection reach the HTTP handlers.
@@ -493,16 +496,24 @@ networks = json.load(open(path, encoding="utf-8"))
 networks[0]["native_keys"] = [key]
 json.dump(networks, open(path, "w", encoding="utf-8"))
 PY
-# The device reads its configuration once a minute.
+interface_has_address() {
+  ip -o -4 addr show dev anixmesh-0 2>/dev/null \
+    | awk -v expected="${interface_cidr}" '$3 == "inet" && $4 == expected { found = 1 } END { exit !found }'
+}
+
+interface_is_up() {
+  ip -o link show dev anixmesh-0 2>/dev/null | grep -Eq '<([^,>]+,)*UP[,>]'
+}
+
+# The device reads its configuration once a minute. It creates the link before
+# assigning its address and bringing it up.
 # shellcheck disable=SC2317,SC2329 # called through wait_for
 have_interface() {
   kill -0 "${device}" 2>/dev/null || fail "the device ended before it made the interface"
   "${binary}" device-status --state-dir "${state}" >"${work}/status.json" 2>&1 || true
-  ip -o link show dev anixmesh-0 >/dev/null 2>&1
+  interface_has_address && interface_is_up
 }
-wait_for "the virtual interface (created with CAP_NET_ADMIN only)" 180 have_interface
-ip -o addr show dev anixmesh-0 | grep -q '10.150.128.9/16' || fail "the interface has no address"
-ip -o link show dev anixmesh-0 | grep -q '<[^>]*UP' || fail "the interface is not up"
+wait_for "the virtual interface with address ${interface_cidr} and flag UP (CAP_NET_ADMIN only)" 180 have_interface
 text="$(switched "${device}")" || fail "device lost its state"
 expect_process "device with interface" "${uid}" "${gid}" "${net_admin}" "${text}"
 owned_by_user "${state}"
@@ -544,8 +555,8 @@ wait_for "the running device to observe the relay outage" 75 have_relay_outage
 kill -0 "${mock_pid}" || fail "the mock Control stopped during the relay outage"
 [ "$(sha256sum "${state}/config.json")" = "${config_digest}" ] || fail "relay outage changed the saved configuration"
 [ "$(ip -o link show dev anixmesh-0 | cut -d: -f1)" = "${link_index}" ] || fail "relay outage replaced the interface"
-ip -o addr show dev anixmesh-0 | grep -q '10.150.128.9/16' || fail "relay outage removed the interface address"
-ip -o link show dev anixmesh-0 | grep -q '<[^>]*UP' || fail "relay outage brought the interface down"
+interface_has_address || fail "relay outage removed the interface address"
+interface_is_up || fail "relay outage brought the interface down"
 rm -f "${relay_outage}"
 
 kill -TERM "${device}"
