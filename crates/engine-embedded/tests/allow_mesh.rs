@@ -386,7 +386,20 @@ fn local_proxy_preflight_requires_consistent_instance_ids() {
     for tag in ["a", "b"] {
         let node = &mut outbounds[tag]["node"];
         let (addr, host, id) = (&node["address"], &node["hostname"], &node["instance_id"]);
-        let array = json!([addr, null, "access", [], [], null, host, null, null, null, null, id]);
+        let array = json!([
+            addr,
+            null,
+            "access",
+            [],
+            [],
+            null,
+            host,
+            null,
+            null,
+            null,
+            null,
+            id
+        ]);
         let parsed: outbound_mesh::config::NodeConfig =
             serde_json::from_value(array.clone()).unwrap();
         assert_eq!(parsed.instance_id.as_deref(), id.as_str());

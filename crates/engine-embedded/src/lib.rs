@@ -829,7 +829,9 @@ impl LocalProxyMeshCapabilities<'_> {
         LOCAL_PROXY_MESH_SECTIONS
             .iter()
             .filter_map(|&(section, feature)| {
-                self.stageable_sections.contains(&section).then_some(feature)
+                self.stageable_sections
+                    .contains(&section)
+                    .then_some(feature)
             })
             .collect()
     }
@@ -1033,14 +1035,20 @@ mod feature_control_tests {
         let plain = r#"{"cmd":"mesh_set_paths"}"#;
         let escaped = r#"{"cmd":"mesh\u005fset_paths"}"#;
         for cmd in [plain, escaped] {
-            assert_eq!(ask_host(cmd, &host).unwrap()["error"]["code"], "unsupported");
+            assert_eq!(
+                ask_host(cmd, &host).unwrap()["error"]["code"],
+                "unsupported"
+            );
         }
         host.failure = None;
         for commands in [&["mesh_status", "mesh_join"][..], &["mesh_leave"][..]] {
             host.mesh_commands = commands;
             assert_eq!(ask_host(EXTENDED, &host), ask(EXTENDED, false));
             for cmd in MANAGEMENT {
-                assert_eq!(ask_host(cmd, &host).unwrap()["error"]["code"], "unsupported");
+                assert_eq!(
+                    ask_host(cmd, &host).unwrap()["error"]["code"],
+                    "unsupported"
+                );
             }
         }
     }
@@ -1074,7 +1082,10 @@ mod feature_control_tests {
                 })
             );
             for cmd in MANAGEMENT {
-                assert_eq!(ask_host(cmd, &host).unwrap()["error"]["code"], "unsupported");
+                assert_eq!(
+                    ask_host(cmd, &host).unwrap()["error"]["code"],
+                    "unsupported"
+                );
             }
         }
         host.failure.as_mut().unwrap().code = "unrecognized error from peer.example";
