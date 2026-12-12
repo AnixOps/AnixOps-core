@@ -49,7 +49,7 @@ impl TcpOutbound for EchoPeer {
 
 /// A routed outbound that rejects everything but whatever the mesh takes;
 /// `profile_nodes` are the nodes of the profile, by name.
-fn routed(profile_nodes: BTreeMap<String, Arc<dyn TcpOutbound>>) -> Arc<RoutedOutbound> {
+pub(super) fn routed(profile_nodes: BTreeMap<String, Arc<dyn TcpOutbound>>) -> Arc<RoutedOutbound> {
     let direct = Arc::new(crate::direct::DirectOutbound::new(Arc::new(TcpDialer)));
     Arc::new(
         RoutedOutbound::new(

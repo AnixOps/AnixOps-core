@@ -1,4 +1,4 @@
-//! Echo measurements for private mesh paths (spec §14.1).
+//! Hop measurements for private mesh paths (spec §14.1).
 
 use std::collections::HashMap;
 use std::io;
@@ -6,8 +6,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use engine_outbound::PingHopReply;
+use engine_outbound::{HopMeasurement, PingHopReply};
 use ring::rand::{SecureRandom, SystemRandom};
+use tokio::sync::watch;
 
 use super::{ping, Instance};
 use crate::{ProbeDestination, ProbeHop, ProbeHopKind, ProbePath};
@@ -158,6 +159,74 @@ fn compatible(prefix: &[ProbeHop], echo: &ProbePath) -> bool {
             .all(|(expected, actual)| expected.address.is_some() && same_hop(expected, actual))
 }
 
+struct ProbeRoute {
+    dst: IpAddr,
+    packet_len: usize,
+    original: ProbePath,
+    changes: watch::Receiver<()>,
+}
+
+impl ProbeRoute {
+    async fn read(
+        instance: &Arc<Instance>,
+        dst: IpAddr,
+        packet_len: usize,
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        instance.ensure_running()?;
+        let changes = instance.changes();
+        let original = tokio::time::timeout(remaining(deadline), async {
+            instance.wait_for_path_driver().await?;
+            path(instance, dst, packet_len).await
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        if changes.has_changed().unwrap_or(true) || remaining(deadline).is_zero() {
+            return Err(unavailable());
+        }
+        Ok(Self {
+            dst,
+            packet_len,
+            original,
+            changes,
+        })
+    }
+}
+
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+pub(super) async fn transport_hop(
+    instance: &Arc<Instance>,
+    dst: IpAddr,
+    hop_limit: u8,
+    packet_len: usize,
+    source: IpAddr,
+    is_local: fn(IpAddr) -> bool,
+) -> io::Result<Option<HopMeasurement>> {
+    let deadline = Instant::now() + HOP_TIMEOUT;
+    if hop_limit == 0 || instance.is_retired() {
+        return Err(unavailable());
+    }
+    let settings = instance.settings();
+    if settings.address.is_directed_broadcast(dst) || settings.local_addresses().contains(&dst) {
+        return Ok(None);
+    }
+    let route = ProbeRoute::read(instance, dst, packet_len, deadline).await?;
+    let hop = usize::from(hop_limit);
+    if hop >= route.original.destination_hop {
+        return Ok(None);
+    }
+    if !is_local(source) || !allow(instance) {
+        return Err(unavailable());
+    }
+    let instance = instance.clone();
+    Ok(Some(Box::pin(async move {
+        measure(&instance, route, hop, deadline).await
+    })))
+}
+
 pub(super) async fn ping_hop(
     instance: &Arc<Instance>,
     dst: IpAddr,
@@ -174,34 +243,23 @@ pub(super) async fn ping_hop(
     if instance.settings().local_addresses().contains(&dst) {
         return Ok(PingHopReply::Echo);
     }
-    instance.ensure_running()?;
-    let changes = instance.changes();
     let began = Instant::now();
-    let original = tokio::time::timeout(timeout, async {
-        instance.wait_for_path_driver().await?;
-        path(instance, dst, packet_len).await
-    })
-    .await
-    .map_err(|_| unavailable())??;
-    let remaining = || timeout.saturating_sub(began.elapsed());
-    let time_left = remaining();
-    if changes.has_changed().unwrap_or(true) || time_left.is_zero() {
-        return Err(unavailable());
-    }
+    let deadline = began.checked_add(timeout).ok_or_else(unavailable)?;
+    let route = ProbeRoute::read(instance, dst, packet_len, deadline).await?;
     let hop = usize::from(hop_limit);
-    if hop >= original.destination_hop {
-        return tokio::time::timeout(time_left, async {
-            let time_left = remaining();
+    if hop >= route.original.destination_hop {
+        return tokio::time::timeout(remaining(deadline), async {
+            let time_left = remaining(deadline);
             if time_left.is_zero() {
                 return Err(unavailable());
             }
-            let reply = match original.destination_kind {
+            let reply = match route.original.destination_kind {
                 ProbeDestination::Member => {
                     instance.ping(dst, ident, seq, payload, time_left).await?;
                     PingHopReply::Echo
                 }
                 ProbeDestination::Advertised => {
-                    let limit = gateway_ingress_limit(hop_limit, original.destination_hop)
+                    let limit = gateway_ingress_limit(hop_limit, route.original.destination_hop)
                         .ok_or_else(unavailable)?;
                     match instance
                         .ping_advertised(dst, payload, time_left, limit, packet_len)
@@ -219,9 +277,9 @@ pub(super) async fn ping_hop(
                 }
             };
             let current = path(instance, dst, packet_len).await?;
-            if changes.has_changed().unwrap_or(true)
-                || !same_path(&original, &current)
-                || remaining().is_zero()
+            if route.changes.has_changed().unwrap_or(true)
+                || !same_path(&route.original, &current)
+                || remaining(deadline).is_zero()
             {
                 return Err(unavailable());
             }
@@ -233,8 +291,32 @@ pub(super) async fn ping_hop(
     if !local_source || !allow(instance) {
         return Err(unavailable());
     }
-    let remaining = || timeout.min(HOP_TIMEOUT).saturating_sub(began.elapsed());
+    let source = measure(instance, route, hop, began + timeout.min(HOP_TIMEOUT)).await?;
+    Ok(PingHopReply::Error {
+        source,
+        kind: if source.is_ipv6() { 3 } else { 11 },
+        code: 0,
+        mtu: 0,
+    })
+}
+
+async fn measure(
+    instance: &Arc<Instance>,
+    route: ProbeRoute,
+    hop: usize,
+    deadline: Instant,
+) -> io::Result<IpAddr> {
+    let ProbeRoute {
+        dst,
+        packet_len,
+        original,
+        changes,
+    } = route;
+    let remaining = || remaining(deadline);
     tokio::time::timeout(remaining(), async {
+        if remaining().is_zero() || changes.has_changed().unwrap_or(true) {
+            return Err(unavailable());
+        }
         let prefix = original.hops.get(..hop).ok_or_else(unavailable)?;
         let target = prefix
             .last()
@@ -268,15 +350,11 @@ pub(super) async fn ping_hop(
         if changes.has_changed().unwrap_or(true)
             || !same_path(&original, &current)
             || !same_path(&echo, &current_echo)
+            || remaining().is_zero()
         {
             return Err(unavailable());
         }
-        Ok(PingHopReply::Error {
-            source: target,
-            kind: if target.is_ipv6() { 3 } else { 11 },
-            code: 0,
-            mtu: 0,
-        })
+        Ok(target)
     })
     .await
     .map_err(|_| unavailable())?

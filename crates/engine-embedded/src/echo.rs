@@ -20,6 +20,9 @@ use crate::connections::{Dispatcher, ManagedMeshFlow};
 use crate::icmp::{checksum, echo_error, error_quote_len, ipv4_header, ipv6_header};
 use crate::tunnel::{PacketWriter, TunnelStats};
 
+mod transport;
+pub(crate) use transport::{enqueue_input_packet, Ingress};
+
 /// Echo requests waiting for a mesh reply at once, over all networks.
 const MAX_OUTSTANDING: usize = 64;
 /// The longest a request waits (the default of `ping` on Windows is 4 s).

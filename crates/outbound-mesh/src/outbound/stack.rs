@@ -43,8 +43,9 @@ mod echo;
 
 /// The longest the pump sleeps without a packet or a socket change.
 const MAX_SLEEP: Duration = Duration::from_millis(250);
-/// Maximum number of path queries queued per driver.
-const PATH_QUERY_QUEUE: usize = 16;
+/// Maximum number of path queries queued per driver. This allows 128 ingress
+/// classifications and two rechecks each for 64 in-flight hop measurements.
+const PATH_QUERY_QUEUE: usize = 256;
 /// Longest a path query waits for the driver's answer.
 const PATH_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// A closed TCP socket is removed after this long even without a final ACK.

@@ -103,7 +103,9 @@
 | `changelog.d/**`、`.github/scripts/changelog_fragments.py`、`.github/scripts/test_changelog_fragments.py` | 更新日志片段与其检查 | 片段文件格式（`changelog.d/README.md`） | 无 | `policy-fast` 的片段自测与 PR 检查 | kalijerry | 片段命名与分类；不得直接编辑 `CHANGELOG.md` 的 Unreleased |
 | `Cargo.toml`、`Cargo.lock`、`deny.toml`、`.cargo/**`、`.github/scripts/fuzz_lockfiles.py`、`.github/scripts/test_fuzz_lockfiles.py` | workspace 成员、版本、依赖锁定与许可证、安全策略；cargo-fuzz 工作区 `crates/*/fuzz/Cargo.lock` 与根锁的一致性检查和同步 | workspace 成员清单；`[workspace.package]` 版本 | 无 | 按完整矩阵并带发布敏感标记；`rust-security-audit`（含 fuzz 锁一致性与审计）、`policy-fast`（`test_fuzz_lockfiles.py`） | kalijerry | 新增依赖的许可证与来源；许可证策略见 `deny.toml`（GPL、AGPL、仅 LGPL、SSPL 等不得引入）；成员变更须同步本表 |
 
-组网 ICMP 探测由 `engine-embedded` 核验本机来源并生成同族错误引用，`outbound-mesh` 负责选路、限额及匹配当次回执。合同以[组网协议 §14.1](protocols/intranet-mesh.md#141-路径探测)为准。
+组网路径探测由 `engine-embedded` 核验本机来源并生成同族错误引用，`outbound-mesh` 负责选路、限额及匹配当次回执。合同以[组网协议 §14.1](protocols/intranet-mesh.md#141-路径探测)为准。
+
+`engine-embedded/src/echo/transport/` 与 `echo/transport.rs` 在原始 IP 入口识别 UDP 高位目的端口和初始 TCP SYN，通过 `engine-outbound` 的 `TcpOutbound::transport_hop` 查验中间跳。分片、组网子网定向广播和跳数预算足以覆盖协议终点跳数上界的原包沿用常规本地栈。`echo/transport/saturation.rs` 覆盖分类饱和、并发查路和网关跳数边界。评审核对两条组网路由入口、限额共用、探测静默和 ICMP 原包引用。
 
 首次路径查询与驱动就绪等待共用请求期限。完成回显后重新核对有效路径。`outbound-mesh/src/outbound/stack/probe_tests.rs` 覆盖驱动启动和在途路径变更。
 

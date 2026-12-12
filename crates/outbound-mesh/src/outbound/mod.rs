@@ -33,8 +33,8 @@ use std::time::Duration;
 
 use engine_outbound::registry::{parse_settings, BuildError, OutboundFactory, Settings};
 use engine_outbound::{
-    BoxFuture, BoxStream, DatagramRecv, DatagramSend, Dialer, PingHopReply, TargetAddr,
-    TcpOutbound, UdpFlow,
+    BoxFuture, BoxStream, DatagramRecv, DatagramSend, Dialer, HopMeasurement, PingHopReply,
+    TargetAddr, TcpOutbound, UdpFlow,
 };
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
@@ -231,6 +231,25 @@ impl TcpOutbound for RegistryOutbound {
         Box::pin(async move {
             self.resolve()?
                 .ping_hop(dst, ident, seq, payload, timeout, probe)
+                .await
+        })
+    }
+
+    fn is_mesh_broadcast(&self, dst: IpAddr) -> bool {
+        self.settings.address.is_directed_broadcast(dst)
+    }
+
+    fn transport_hop(
+        &self,
+        dst: IpAddr,
+        hop_limit: u8,
+        packet_len: usize,
+        source: IpAddr,
+        is_local: fn(IpAddr) -> bool,
+    ) -> BoxFuture<'_, io::Result<Option<HopMeasurement>>> {
+        Box::pin(async move {
+            self.resolve()?
+                .transport_hop(dst, hop_limit, packet_len, source, is_local)
                 .await
         })
     }
@@ -444,6 +463,28 @@ impl TcpOutbound for MeshOutbound {
             payload,
             timeout,
             probe,
+        ))
+    }
+
+    fn is_mesh_broadcast(&self, dst: IpAddr) -> bool {
+        self.instance.settings().address.is_directed_broadcast(dst)
+    }
+
+    fn transport_hop(
+        &self,
+        dst: IpAddr,
+        hop_limit: u8,
+        packet_len: usize,
+        source: IpAddr,
+        is_local: fn(IpAddr) -> bool,
+    ) -> BoxFuture<'_, io::Result<Option<HopMeasurement>>> {
+        Box::pin(probe::transport_hop(
+            &self.instance,
+            dst,
+            hop_limit,
+            packet_len,
+            source,
+            is_local,
         ))
     }
 
