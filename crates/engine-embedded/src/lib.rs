@@ -726,6 +726,10 @@ pub const MESH_CONFIG_FEATURES: &[&str] = &[
     "mesh_address_allocations",
 ];
 
+/// Config sections a local proxy host may accept while staging a network.
+pub(crate) const LOCAL_PROXY_MESH_SECTIONS: &[(&str, &str)] =
+    &[("region_info", "mesh_region_info")];
+
 /// Every `mesh_*` command this engine runs (answers with something other
 /// than `unsupported`), listed as `capabilities.mesh_commands` so that a
 /// client shows a control only when its command is there
@@ -744,8 +748,8 @@ pub const MESH_COMMANDS: &[&str] = &[];
 /// `{"capabilities": {"mesh": bool, "mesh_features": [..], "mesh_commands": [..]}}`
 /// (`mesh-status.md`). `mesh` says whether this runtime answers `mesh_*`
 /// commands: the VPN runtime does when the engine is built with the `mesh`
-/// feature and its config sets `allow_mesh`, the desktop local proxy never
-/// does. When it does not, every `mesh_*` command answers `unsupported` here.
+/// feature and its config sets `allow_mesh`. A runtime without active mesh
+/// answers every `mesh_*` command with `unsupported` here.
 /// `mesh_features` is [`MESH_CONFIG_FEATURES`] (config sections only) and
 /// `mesh_commands` is [`MESH_COMMANDS`] when `mesh` is true; both are empty
 /// otherwise. `None` for any other request.
@@ -758,28 +762,143 @@ pub const MESH_COMMANDS: &[&str] = &[];
 /// guaranteed to be recognised: the byte test only finds it when the plain
 /// name also appears elsewhere in the request.
 pub(crate) fn feature_control(request: &[u8], mesh: bool) -> Option<Result<Vec<u8>, RuntimeError>> {
-    if !control::names(request, b"capabilities") && (mesh || !control::names(request, b"mesh_")) {
+    feature_control_with_mesh_adapter(request, mesh, None)
+}
+
+#[cfg(feature = "local-proxy")]
+pub(crate) fn local_proxy_feature_control(request: &[u8]) -> Option<Result<Vec<u8>, RuntimeError>> {
+    // Existing listeners have no in-process staging host, even with allow_mesh.
+    feature_control_with_mesh_adapter(request, false, None)
+}
+
+/// Supplied by the current user connection's in-process staging host once it
+/// implements the full coexistence lifecycle. Absence means no host support.
+struct LocalProxyMeshCapabilities<'a> {
+    authorized: bool,
+    stageable_sections: &'a [&'a str],
+    state: &'a str,
+    failure: Option<MeshFailure<'a>>,
+    mesh_features: &'a [&'a str],
+    mesh_commands: &'a [&'a str],
+}
+
+struct MeshFailure<'a> {
+    code: &'a str,
+    adapter_wide: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum MeshAdapterStatus {
+    Idle,
+    Starting,
+    Ready,
+    Failed { error_code: &'static str },
+}
+
+impl LocalProxyMeshCapabilities<'_> {
+    fn status(&self) -> Option<MeshAdapterStatus> {
+        const ERROR_CODES: &[&str] = &[
+            "permission_denied",
+            "adapter_unavailable",
+            "firewall_failed",
+            "route_failed",
+            "dns_failed",
+            "policy_override",
+        ];
+        if !cfg!(all(feature = "local-proxy", feature = "mesh")) || !self.authorized {
+            return None;
+        }
+        let has_management_commands = self.mesh_commands.contains(&"mesh_status")
+            && self.mesh_commands.contains(&"mesh_leave");
+        let adapter_error = self.failure.as_ref().filter(|failure| failure.adapter_wide);
+        match (self.state, adapter_error.map(|failure| failure.code)) {
+            ("idle", None) => Some(MeshAdapterStatus::Idle),
+            ("starting", None) => Some(MeshAdapterStatus::Starting),
+            ("ready", None) if has_management_commands => Some(MeshAdapterStatus::Ready),
+            ("failed", Some(reported)) => ERROR_CODES
+                .iter()
+                .copied()
+                .find(|&code| code == reported)
+                .map(|error_code| MeshAdapterStatus::Failed { error_code }),
+            _ => None,
+        }
+    }
+
+    fn stageable_features(&self) -> Vec<&'static str> {
+        LOCAL_PROXY_MESH_SECTIONS
+            .iter()
+            .filter_map(|&(section, feature)| {
+                self.stageable_sections
+                    .contains(&section)
+                    .then_some(feature)
+            })
+            .collect()
+    }
+}
+
+fn mesh_adapter_requested(request: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct ExtensionRequest {
+        #[serde(default)]
+        include_mesh_adapter: bool,
+    }
+
+    serde_json::from_slice::<ExtensionRequest>(request)
+        .is_ok_and(|request| request.include_mesh_adapter)
+}
+
+fn feature_control_with_mesh_adapter(
+    request: &[u8],
+    mesh: bool,
+    host: Option<&LocalProxyMeshCapabilities<'_>>,
+) -> Option<Result<Vec<u8>, RuntimeError>> {
+    let adapter = host.and_then(|host| Some((host, host.status()?)));
+    let active_host = adapter
+        .as_ref()
+        .filter(|(_, status)| matches!(status, MeshAdapterStatus::Ready));
+    let mesh = host.map_or(mesh, |_| active_host.is_some());
+    if host.is_none()
+        && !control::names(request, b"capabilities")
+        && (mesh || !control::names(request, b"mesh_"))
+    {
         return None;
     }
     let name = control::command_name(request)?;
+    let unsupported_mesh_command =
+        active_host.is_some_and(|(host, _)| !host.mesh_commands.contains(&name.as_str()));
     let answer = if name == "capabilities" {
         if request.len() > control::MAX_REQUEST_LEN {
             return None;
         }
-        let (mesh_features, mesh_commands) = if mesh {
+        let (mesh_features, mesh_commands) = if let Some((host, _)) = active_host {
+            (host.mesh_features, host.mesh_commands)
+        } else if mesh {
             (MESH_CONFIG_FEATURES, MESH_COMMANDS)
         } else {
             (&[][..], &[][..])
         };
-        serde_json::json!({"capabilities": {
+        let mut capabilities = serde_json::json!({
             "mesh": mesh,
             "mesh_features": mesh_features,
             "mesh_commands": mesh_commands,
-        }})
-    } else if !mesh && name.starts_with("mesh_") {
+        });
+        if let Some((host, status)) = adapter.filter(|_| mesh_adapter_requested(request)) {
+            let stageable = host.stageable_features();
+            capabilities["mesh_local_proxy"] = serde_json::json!(true);
+            capabilities["mesh_local_proxy_features"] = serde_json::json!(stageable);
+            capabilities["mesh_adapter"] = serde_json::json!(status);
+        }
+        serde_json::json!({"capabilities": capabilities})
+    } else if name.starts_with("mesh_") && (!mesh || unsupported_mesh_command) {
+        let detail = if mesh {
+            "this runtime does not support this mesh command"
+        } else {
+            "this runtime does not run mesh networks"
+        };
         serde_json::json!({
             "ok": false,
-            "error": {"code": "unsupported", "detail": "this runtime does not run mesh networks"},
+            "error": {"code": "unsupported", "detail": detail},
         })
     } else {
         return None;
@@ -794,12 +913,188 @@ pub(crate) fn feature_control(request: &[u8], mesh: bool) -> Option<Result<Vec<u
 
 #[cfg(test)]
 mod feature_control_tests {
-    use super::{feature_control, MESH_COMMANDS, MESH_CONFIG_FEATURES};
+    use super::{
+        feature_control, feature_control_with_mesh_adapter, LocalProxyMeshCapabilities,
+        MESH_COMMANDS, MESH_CONFIG_FEATURES,
+    };
     use serde_json::{json, Value};
+
+    const EXTENDED: &str = r#"{"cmd":"capabilities","include_mesh_adapter":true}"#;
+    #[cfg(all(feature = "local-proxy", feature = "mesh"))]
+    const MANAGEMENT: [&str; 2] = [r#"{"cmd":"mesh_status"}"#, r#"{"cmd":"mesh_leave"}"#];
 
     fn ask(request: &str, mesh: bool) -> Option<Value> {
         feature_control(request.as_bytes(), mesh)
             .map(|answer| serde_json::from_slice(&answer.unwrap()).unwrap())
+    }
+
+    fn host() -> LocalProxyMeshCapabilities<'static> {
+        LocalProxyMeshCapabilities {
+            authorized: true,
+            stageable_sections: &["region_info", "native_keys"],
+            state: "idle",
+            failure: None,
+            mesh_features: &["mesh_region_info"],
+            mesh_commands: &["mesh_status", "mesh_join", "mesh_leave"],
+        }
+    }
+
+    fn ask_host(request: &str, host: &LocalProxyMeshCapabilities<'_>) -> Option<Value> {
+        feature_control_with_mesh_adapter(request.as_bytes(), false, Some(host))
+            .map(|answer| serde_json::from_slice(&answer.unwrap()).unwrap())
+    }
+
+    #[test]
+    fn older_runtimes_and_ineligible_hosts_keep_the_ordinary_answer() {
+        let ordinary = r#"{"cmd":"capabilities"}"#;
+        for mesh in [true, false] {
+            assert_eq!(ask(EXTENDED, mesh), ask(ordinary, mesh));
+        }
+        let mut host = host();
+        host.authorized = false;
+        assert_eq!(ask_host(EXTENDED, &host), ask(ordinary, false));
+        #[cfg(not(all(feature = "local-proxy", feature = "mesh")))]
+        {
+            host.authorized = true;
+            assert_eq!(ask_host(EXTENDED, &host), ask(ordinary, false));
+        }
+    }
+
+    #[cfg(all(feature = "local-proxy", feature = "mesh"))]
+    #[test]
+    fn only_one_top_level_boolean_true_requests_the_extension() {
+        let host = host();
+        for query in [
+            r#"{"cmd":"capabilities"}"#,
+            r#"{"cmd":"capabilities","include_mesh_adapter":false}"#,
+            r#"{"cmd":"capabilities","include_mesh_adapter":"true"}"#,
+            r#"{"cmd":"capabilities","include_mesh_adapter":1}"#,
+            r#"{"cmd":"capabilities","include_mesh_adapter":null}"#,
+            r#"{"cmd":"capabilities","nested":{"include_mesh_adapter":true}}"#,
+            r#"{"cmd":"capabilities","include_mesh_adapter":true,"include_mesh_adapter":true}"#,
+        ] {
+            assert_eq!(ask_host(query, &host), ask(query, false));
+        }
+        let array = r#"["capabilities",true]"#;
+        let incomplete = r#"{"cmd":"capabilities","include_mesh_adapter":true"#;
+        let nested = r#"{"cmd":"traffic","x":{"cmd":"capabilities"},"include_mesh_adapter":true}"#;
+        for invalid in [array, incomplete, nested] {
+            assert_eq!(ask_host(invalid, &host), None);
+        }
+        let long = format!("{}{EXTENDED}", " ".repeat(crate::control::MAX_REQUEST_LEN));
+        assert_eq!(ask_host(&long, &host), None);
+    }
+
+    #[cfg(all(feature = "local-proxy", feature = "mesh"))]
+    #[test]
+    fn staged_sections_and_live_commands_are_advertised_separately() {
+        let mut host = host();
+        for state in ["idle", "starting"] {
+            host.state = state;
+            assert_eq!(
+                ask_host(EXTENDED, &host),
+                Some(json!({"capabilities": {
+                    "mesh": false,
+                    "mesh_features": [],
+                    "mesh_commands": [],
+                    "mesh_local_proxy": true,
+                    "mesh_local_proxy_features": ["mesh_region_info"],
+                    "mesh_adapter": {"state": state},
+                }}))
+            );
+            assert_eq!(
+                ask_host(r#"{"cmd":"mesh_status"}"#, &host).unwrap()["error"]["code"],
+                "unsupported"
+            );
+        }
+        host.state = "ready";
+        host.stageable_sections = &[];
+        let ready = ask_host(EXTENDED, &host).unwrap();
+        host.failure = Some(super::MeshFailure {
+            code: "route_failed",
+            adapter_wide: false,
+        });
+        assert_eq!(ask_host(EXTENDED, &host).as_ref(), Some(&ready));
+        assert_eq!(
+            ready["capabilities"],
+            json!({
+                "mesh": true,
+                "mesh_features": ["mesh_region_info"],
+                "mesh_commands": ["mesh_status", "mesh_join", "mesh_leave"],
+                "mesh_local_proxy": true,
+                "mesh_local_proxy_features": [],
+                "mesh_adapter": {"state": "ready"},
+            })
+        );
+        let ordinary = ask_host(r#"{"cmd":"capabilities"}"#, &host).unwrap();
+        assert_eq!(ordinary["capabilities"].as_object().unwrap().len(), 3);
+        assert_eq!(ordinary["capabilities"]["mesh"], true);
+        for cmd in MANAGEMENT {
+            assert_eq!(ask_host(cmd, &host), None);
+        }
+        let plain = r#"{"cmd":"mesh_set_paths"}"#;
+        let escaped = r#"{"cmd":"mesh\u005fset_paths"}"#;
+        for cmd in [plain, escaped] {
+            assert_eq!(
+                ask_host(cmd, &host).unwrap()["error"]["code"],
+                "unsupported"
+            );
+        }
+        host.failure = None;
+        for commands in [&["mesh_status", "mesh_join"][..], &["mesh_leave"][..]] {
+            host.mesh_commands = commands;
+            assert_eq!(ask_host(EXTENDED, &host), ask(EXTENDED, false));
+            for cmd in MANAGEMENT {
+                assert_eq!(
+                    ask_host(cmd, &host).unwrap()["error"]["code"],
+                    "unsupported"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "local-proxy", feature = "mesh"))]
+    #[test]
+    fn failed_adapters_only_report_fixed_codes() {
+        let mut host = host();
+        host.state = "failed";
+        for error_code in [
+            "permission_denied",
+            "adapter_unavailable",
+            "firewall_failed",
+            "route_failed",
+            "dns_failed",
+            "policy_override",
+        ] {
+            host.failure = Some(super::MeshFailure {
+                code: error_code,
+                adapter_wide: true,
+            });
+            assert_eq!(
+                ask_host(EXTENDED, &host).unwrap()["capabilities"],
+                json!({
+                    "mesh": false,
+                    "mesh_features": [],
+                    "mesh_commands": [],
+                    "mesh_local_proxy": true,
+                    "mesh_local_proxy_features": ["mesh_region_info"],
+                    "mesh_adapter": {"state": "failed", "error_code": error_code},
+                })
+            );
+            for cmd in MANAGEMENT {
+                assert_eq!(
+                    ask_host(cmd, &host).unwrap()["error"]["code"],
+                    "unsupported"
+                );
+            }
+        }
+        host.failure.as_mut().unwrap().code = "unrecognized error from peer.example";
+        assert_eq!(ask_host(EXTENDED, &host), ask(EXTENDED, false));
+        host.failure.as_mut().unwrap().code = "permission_denied";
+        for invalid_state in ["starting", "ready"] {
+            host.state = invalid_state;
+            assert_eq!(ask_host(EXTENDED, &host), ask(EXTENDED, false));
+        }
     }
 
     #[test]
