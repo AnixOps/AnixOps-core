@@ -260,6 +260,33 @@ async fn a_stream_survives_set_paths_and_set_policy_on_a_running_engine() {
     let still = member(&status(&registry_a), B).unwrap();
     assert_eq!(still["pathState"], "custom", "{still}");
 
+    // 切换方向后立即放弃单向路径。旧模式即使已预热也只能回落。
+    assert_eq!(status_after["paths"][0]["bidirectional"], false);
+    let replace = |flag: Value| {
+        control(
+            &registry_a,
+            json!({"cmd": "mesh_set_paths", "network": "hot-paths", "paths": [
+                {"to_peer": B, "via": [C], "bidirectional": flag}
+            ]}),
+        )
+    };
+    assert_eq!(replace(json!(true)), json!({"ok": true}));
+    probe
+        .until(Duration::from_secs(30), "双向路径回落", || {
+            let current = status(&registry_a);
+            let path = &current["paths"][0];
+            path["bidirectional"] == true
+                && path["state"] == "fallback"
+                && path["reason"] == "bidirectional_unsupported"
+                && path["unreachable"] == path["via"][0]
+                && member(&current, B).is_some_and(|peer| peer["pathState"] == "fallback")
+        })
+        .await;
+    let invalid = replace(json!("invalid-direction"));
+    assert_eq!(invalid["error"]["code"], "invalid_argument");
+    assert!(!invalid.to_string().contains("invalid-direction"));
+    assert!(instance_a.paths()[0].bidirectional);
+
     // Hot: no custom path any more.
     let set = control(
         &registry_a,

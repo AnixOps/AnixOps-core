@@ -608,19 +608,18 @@ impl WaypointView {
     }
 }
 
-/// Why a path fell back or is only partly kept (spec §17.2.7; status
-/// `path.reason`).
+/// 路径状态原因（§17.2.7）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     Unreachable,
     Unsupported,
+    BidirectionalUnsupported,
+    BidirectionalUnavailable,
     NotRelay,
     HopLimit,
-    /// Probes went unanswered while the waypoint stays reachable in the
-    /// topology (spec §17.2.6 rule 3).
+    /// 途经点可达，但未收到探测回显（§17.2.6 第 3 条）。
     NoEcho,
-    /// The path stayed `pending` for 60 s (spec §17.2.3); the node keeps
-    /// that timer.
+    /// 路径持续等待 60 秒（§17.2.3）。
     PendingTimeout,
 }
 
@@ -629,6 +628,8 @@ impl Reason {
         match self {
             Self::Unreachable => "unreachable",
             Self::Unsupported => "unsupported",
+            Self::BidirectionalUnsupported => "bidirectional_unsupported",
+            Self::BidirectionalUnavailable => "bidirectional_unavailable",
             Self::NotRelay => "not_relay",
             Self::HopLimit => "hop_limit",
             Self::NoEcho => "no_echo",
@@ -637,10 +638,9 @@ impl Reason {
     }
 }
 
-/// The node a state names (status `path.unreachable`).
+/// `path.unreachable` 指向目的节点或配置中指定下标的途经点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Culprit {
-    /// Index in the configured `via` (after cutting at the destination).
     Waypoint(usize),
     /// The destination itself.
     Destination,
@@ -1176,11 +1176,8 @@ pub fn probe_interval(sequences: u32) -> u32 {
     10u32.max(sequences.div_ceil(ECHO_BUDGET))
 }
 
-/// The path a packet to `destination` uses (spec §17.2.2): a member's
-/// virtual address uses that member's `to_peer` path; otherwise the
-/// longest `to_subnet` holding the address, else the `to_peer` path of the
-/// advertiser `owner`. `member` tells whether the address is a member's
-/// virtual address. Returns the index in `paths`.
+/// 返回匹配路径的下标（§17.2.2）。成员地址只匹配自身路径；
+/// 其余地址先取最长子网前缀，再查通告者路径。
 pub fn match_path(
     paths: &[CustomPath],
     destination: IpAddr,
@@ -2380,14 +2377,17 @@ mod tests {
         let addr = |s: &str| s.parse::<IpAddr>().unwrap();
         let paths = vec![
             CustomPath {
+                bidirectional: false,
                 target: PathTarget::Peer(addr("10.144.0.7")),
                 via: vec![addr("10.144.0.3")],
             },
             CustomPath {
+                bidirectional: false,
                 target: PathTarget::Subnet(IpNet::parse("192.168.0.0/16").unwrap()),
                 via: vec![addr("10.144.0.3")],
             },
             CustomPath {
+                bidirectional: false,
                 target: PathTarget::Subnet(IpNet::parse("192.168.20.0/24").unwrap()),
                 via: vec![addr("10.144.0.4")],
             },
