@@ -9,6 +9,8 @@ use crate::paths::Route as PathRoute;
 use crate::waypoint::Payload;
 use crate::wire::header::LATENCY_FIRST_MAX_COUNTER;
 
+mod probe;
+
 impl Node {
     /// An IP packet for node `to`, on the custom path it matches if any
     /// (spec §17.2.2, §17.2.5).
