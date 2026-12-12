@@ -405,15 +405,14 @@ impl RoutePeerInfo {
                     }
                     info.noise_pubkey = key.to_vec();
                 }
-                PROFILE_AUTO_ADDRS_FIELD => {
+                PROFILE_AUTO_ADDRS_FIELD
                     if value
                         .bytes(field)
                         .and_then(|message| info.profile_auto_addrs.decode_fields(message))
-                        .is_err()
-                    {
-                        // A malformed envelope has no reliable family boundary.
-                        info.profile_auto_addrs = ProfileAutoAddrs::INVALID;
-                    }
+                        .is_err() =>
+                {
+                    // A malformed envelope has no reliable family boundary.
+                    info.profile_auto_addrs = ProfileAutoAddrs::INVALID;
                 }
                 _ => {}
             }
