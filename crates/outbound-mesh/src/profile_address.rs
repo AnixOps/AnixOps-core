@@ -242,9 +242,14 @@ impl Acquisition {
             return;
         }
         let addresses = self.offer.addresses;
-        if self.requests.iter().zip(addresses).any(|(request, address)| {
-            matches!(request, FamilyRequest::Automatic { .. }) && address.is_none()
-        }) {
+        if self
+            .requests
+            .iter()
+            .zip(addresses)
+            .any(|(request, address)| {
+                matches!(request, FamilyRequest::Automatic { .. }) && address.is_none()
+            })
+        {
             return;
         }
         let saved = std::array::from_fn(|index| addresses[index].or(self.saved[index]));

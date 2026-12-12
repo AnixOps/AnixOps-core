@@ -198,8 +198,14 @@ mod tests {
         assert_eq!(selected.address(), saved.address());
         assert_eq!(selected.prefix(), 29);
 
-        let selected =
-            choose_host(subnet, [saved.address()].into_iter(), &[], Some(saved), "abc").unwrap();
+        let selected = choose_host(
+            subnet,
+            [saved.address()].into_iter(),
+            &[],
+            Some(saved),
+            "abc",
+        )
+        .unwrap();
         assert_eq!(selected.address(), original.address());
     }
 
@@ -223,8 +229,14 @@ mod tests {
         let subnet = net("2001:db8::/32");
         let blocked = net("2001:db8::/33");
         let preferred = net("2001:db8::1/32");
-        let selected =
-            choose_host(subnet, std::iter::empty(), &[blocked], Some(preferred), "abc").unwrap();
+        let selected = choose_host(
+            subnet,
+            std::iter::empty(),
+            &[blocked],
+            Some(preferred),
+            "abc",
+        )
+        .unwrap();
         assert!(subnet.is_host(selected.address()));
         assert!(!blocked.contains(selected.address()));
         assert!(choose_host(subnet, std::iter::empty(), &[subnet], None, "abc").is_none());
