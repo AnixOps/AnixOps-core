@@ -195,9 +195,9 @@ pub enum RegistryError {
     InstanceIdMismatch,
     /// `mesh_set_subnet_route` beyond [`MAX_ROUTE_OVERRIDES`].
     TooManyOverrides,
-    /// `mesh_set_paths` with a list the network's rules refuse: the
-    /// reason, as the configuration gives it.
+    /// 自定义路径或双向途经点配置未通过网络校验。
     InvalidPaths(&'static str),
+    ProfileReadOnly,
     ManagedOwnerConflict,
     ManagedRevisionConflict,
     InvalidManagedInventory,
@@ -247,6 +247,7 @@ impl RegistryError {
             Self::ManagedRouteHistoryFull => {
                 ("resource_exhausted", "managed tunnel route history is full")
             }
+            Self::ProfileReadOnly => ("not_allowed", "配置文件网络只读"),
             Self::InvalidPaths(reason) => ("invalid_argument", reason),
             Self::TooManyOverrides => (
                 "invalid_argument",
@@ -728,16 +729,7 @@ impl Registry {
     pub fn leave(&self, name: &str) -> Result<(), RegistryError> {
         let _write = self.publication.write();
         let mut inner = self.lock();
-        if inner.closed {
-            return Err(RegistryError::Closed);
-        }
-        if is_managed(&inner, name) {
-            return Err(RegistryError::ManagedOwnerConflict);
-        }
-        let network = inner
-            .networks
-            .get_mut(name)
-            .ok_or(RegistryError::NotFound)?;
+        let network = editable_network(&mut inner, name)?;
         network.joined = false;
         network.failure = None;
         network.stop(&self.claims, &self.names);
@@ -775,16 +767,7 @@ impl Registry {
     ) -> Result<(), RegistryError> {
         let _write = self.publication.write();
         let mut inner = self.lock();
-        if inner.closed {
-            return Err(RegistryError::Closed);
-        }
-        if is_managed(&inner, name) {
-            return Err(RegistryError::ManagedOwnerConflict);
-        }
-        let network = inner
-            .networks
-            .get_mut(name)
-            .ok_or(RegistryError::NotFound)?;
+        let network = editable_network(&mut inner, name)?;
         let mut overrides = network.route_overrides.clone();
         overrides.retain(|net| *net != cidr);
         if mesh {
@@ -841,26 +824,32 @@ impl Registry {
         Ok(())
     }
 
-    /// `mesh_set_paths`: the local list of custom paths of `name`, checked
-    /// against its settings with the rules of `routing.paths` (virtual
-    /// subnets, host groups, limits). A list the rules refuse changes
-    /// nothing. An empty list means no custom paths. A running network
-    /// takes the list without a restart (spec §17.2.8). Kept while the
-    /// engine runs and the network is known, like the `mesh_set_dns`
-    /// override.
+    pub(super) fn set_bidirectional_waypoint(
+        &self,
+        name: &str,
+        config: crate::config::WaypointConfig,
+    ) -> Result<(), RegistryError> {
+        let _write = self.publication.write();
+        let mut inner = self.lock();
+        let network = editable_network(&mut inner, name)?;
+        if !network.saved {
+            return Err(RegistryError::ProfileReadOnly);
+        }
+        let value = config
+            .validate(&network.settings)
+            .map_err(RegistryError::InvalidPaths)?;
+        if let Some(instance) = &network.instance {
+            instance.set_bidirectional_waypoint(value.clone());
+        }
+        network.settings.bidirectional_waypoint = value;
+        Ok(())
+    }
+
+    /// 按网络校验并热替换本机路径覆盖。空列表清除路径，失败保留旧列表。
     pub fn set_paths(&self, name: &str, paths: Vec<PathConfig>) -> Result<(), RegistryError> {
         let _write = self.publication.write();
         let mut inner = self.lock();
-        if inner.closed {
-            return Err(RegistryError::Closed);
-        }
-        if is_managed(&inner, name) {
-            return Err(RegistryError::ManagedOwnerConflict);
-        }
-        let network = inner
-            .networks
-            .get_mut(name)
-            .ok_or(RegistryError::NotFound)?;
+        let network = editable_network(&mut inner, name)?;
         let paths = crate::config::validate_paths(paths, &network.settings)
             .map_err(RegistryError::InvalidPaths)?;
         if let Some(instance) = &network.instance {
@@ -875,16 +864,7 @@ impl Registry {
     pub fn set_route_policy(&self, name: &str, policy: RoutePolicy) -> Result<(), RegistryError> {
         let _write = self.publication.write();
         let mut inner = self.lock();
-        if inner.closed {
-            return Err(RegistryError::Closed);
-        }
-        if is_managed(&inner, name) {
-            return Err(RegistryError::ManagedOwnerConflict);
-        }
-        let network = inner
-            .networks
-            .get_mut(name)
-            .ok_or(RegistryError::NotFound)?;
+        let network = editable_network(&mut inner, name)?;
         if let Some(instance) = &network.instance {
             instance.set_route_policy(policy);
         }
@@ -1130,16 +1110,14 @@ impl Registry {
                 // replaces the local override; the same value keeps it.
                 let paths_changed = network.settings.paths != settings.paths;
                 let policy_changed = network.settings.route_policy != settings.route_policy;
-                // A network stopped for its device ID starts again once a
-                // profile or `mesh_save_network` adopts it as it is. The
-                // snapshot reads display-only settings from here.
-                // Changing them, the paths or the policy alone keeps the
-                // running network, which takes the latter two hot.
+                // 实例标识冲突解除后重新启动。仅更改显示字段、路径、途经点
+                // 或策略时保留运行实例，快照直接读取更新后的配置。
                 if same_but_labels(&network.settings, &settings)
                     && network.failure != Some(Failure::InstanceIdChanged)
                 {
                     network.settings.copy_display_settings_from(&settings);
                     network.settings.paths.clone_from(&settings.paths);
+                    network.settings.bidirectional_waypoint = settings.bidirectional_waypoint;
                     network.settings.route_policy = settings.route_policy;
                     if paths_changed {
                         network.paths_override = None;
@@ -1148,6 +1126,9 @@ impl Registry {
                         network.policy_override = None;
                     }
                     if let Some(instance) = &network.instance {
+                        instance.set_bidirectional_waypoint(
+                            network.settings.bidirectional_waypoint.clone(),
+                        );
                         instance.set_paths(network.paths());
                         instance.set_route_policy(network.route_policy());
                     }
@@ -1397,6 +1378,23 @@ async fn follow_claims(
             _ = foreign.changed() => look = true,
         }
     }
+}
+
+fn editable_network<'a>(
+    inner: &'a mut Inner,
+    name: &str,
+) -> Result<&'a mut Network, RegistryError> {
+    if inner.closed {
+        return Err(RegistryError::Closed);
+    }
+    let row = inner
+        .networks
+        .get_mut(name)
+        .ok_or(RegistryError::NotFound)?;
+    if row.managed_id.is_some() {
+        return Err(RegistryError::ManagedOwnerConflict);
+    }
+    Ok(row)
 }
 
 fn is_managed(inner: &Inner, name: &str) -> bool {

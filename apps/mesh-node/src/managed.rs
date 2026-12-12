@@ -120,11 +120,7 @@ pub const FEATURES: &[&str] = &[
     ADDRESS_ALLOCATIONS_FEATURE,
 ];
 
-/// Listed only while host groups are enabled (`mesh_host_groups`; `anixcore`
-/// enables it unless its config says false): the `host_groups` section of a network is then applied
-/// (spec §15.7: gateway and standby gateway advertisement, DNS answers and
-/// reverse zones for the group ranges). Off, an `apply` whose networks
-/// carry a non-empty `host_groups` is refused ([`HOST_GROUPS_DISABLED`]).
+/// 启用后接受宿主组并处理组内路由和名称解析（§15.7）。
 pub const HOST_GROUPS_FEATURE: &str = "mesh_host_groups";
 
 /// The refusal of `host_groups` while host groups are off.
@@ -1038,7 +1034,10 @@ impl ManagedMesh {
             }
         }
         for network in &networks {
-            if network.settings.paths.iter().any(|path| path.bidirectional) {
+            let settings = &network.settings;
+            if settings.bidirectional_waypoint != Default::default()
+                || settings.paths.iter().any(|path| path.bidirectional)
+            {
                 let error = outbound_mesh::status::BIDIRECTIONAL_UNSUPPORTED;
                 return Box::pin(async move { Err(ApplyError::Invalid(error.into())) });
             }

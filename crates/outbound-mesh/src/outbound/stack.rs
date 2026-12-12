@@ -33,8 +33,9 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 use super::ping::{self, ReplyKey};
 
+use crate::config::BidirectionalWaypoint;
 use crate::dns::DnsSettings;
-use crate::driver::{self, Channels, Listeners, Snapshot};
+use crate::driver::{self, Channels, Listeners, Snapshot, WaypointUpdates};
 use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
 
@@ -292,6 +293,7 @@ struct Core {
     /// The custom paths in force: the settings' list or the local override
     /// (`mesh_set_paths`), changed without a restart.
     paths: watch::Sender<Vec<CustomPath>>,
+    bidirectional_waypoint: watch::Sender<(u64, BidirectionalWaypoint)>,
     /// The route policy in force: the settings' or the local override
     /// (`mesh_set_policy`), changed without a restart.
     route_policy: watch::Sender<RoutePolicy>,
@@ -346,6 +348,8 @@ impl Instance {
         let (native_keys, _) = watch::channel(settings.native_keys.clone());
         let (dns, _) = watch::channel(settings.dns.clone());
         let (paths, _) = watch::channel(settings.paths.clone());
+        let initial = settings.bidirectional_waypoint.clone();
+        let (bidirectional_waypoint, _) = watch::channel((0, initial));
         let (route_policy, _) = watch::channel(settings.route_policy);
         let (snapshot, _) = watch::channel(Snapshot::default());
         Arc::new(Self {
@@ -364,6 +368,7 @@ impl Instance {
                 native_keys,
                 dns,
                 paths,
+                bidirectional_waypoint,
                 route_policy,
                 next_port,
                 pings: std::collections::HashMap::new(),
@@ -507,6 +512,27 @@ impl Instance {
     /// The custom paths in force.
     pub fn paths(&self) -> Vec<CustomPath> {
         self.lock().paths.borrow().clone()
+    }
+
+    /// 热替换已校验的双向途经点配置。
+    pub(super) fn set_bidirectional_waypoint(&self, value: BidirectionalWaypoint) {
+        self.lock()
+            .bidirectional_waypoint
+            .send_if_modified(|(generation, current)| {
+                if *current == value {
+                    return false;
+                }
+                if current.enabled != value.enabled {
+                    *generation = generation.wrapping_add(1);
+                }
+                *current = value;
+                true
+            });
+    }
+
+    /// 返回本实例的双向途经点配置。
+    pub fn bidirectional_waypoint(&self) -> BidirectionalWaypoint {
+        self.lock().bidirectional_waypoint.borrow().1.clone()
     }
 
     /// The route policy in force, `mesh_set_policy` applied: a running
@@ -894,6 +920,9 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
         // (`mesh_set_paths`, `mesh_set_policy`).
         let paths = core.paths.subscribe();
         settings.paths = paths.borrow().clone();
+        let receiver = core.bidirectional_waypoint.subscribe();
+        let (generation, value) = receiver.borrow().clone();
+        settings.bidirectional_waypoint = value;
         let route_policy = core.route_policy.subscribe();
         settings.route_policy = *route_policy.borrow();
         Channels {
@@ -904,6 +933,10 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
             native_keys: core.native_keys.subscribe(),
             dns,
             paths,
+            waypoint_updates: Some(WaypointUpdates {
+                receiver,
+                generation,
+            }),
             route_policy,
             host_groups,
             route_overrides: core.route_overrides.subscribe(),
@@ -1234,6 +1267,45 @@ mod tests {
         instance.set_paths(Vec::new());
         assert!(paths.has_changed().unwrap());
         assert!(instance.paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bidirectional_waypoint_toggle_refreshes_route_info_even_if_coalesced() {
+        let mut settings = settings();
+        settings.security = crate::config::SecurityMode::ForwardSecrecy;
+        settings.role = crate::config::Role::Full;
+        settings.relay = true;
+        settings.waypoint_relay = true;
+        let instance = Instance::new(settings.clone()).unwrap();
+        let off = instance.bidirectional_waypoint();
+        assert!(!off.enabled);
+        let mut on = off.clone();
+        on.enabled = true;
+        instance.set_bidirectional_waypoint(on.clone());
+        let receiver = instance.lock().bidirectional_waypoint.subscribe();
+        let (generation, value) = receiver.borrow().clone();
+        let mut updates = WaypointUpdates {
+            receiver,
+            generation,
+        };
+        settings.bidirectional_waypoint = value;
+        let now = Instant::now();
+        let rng = SystemRandom::new();
+        let key = KeyPair::generate(&rng).unwrap();
+        let mut node = crate::node::Node::new(settings, key, &rng, now).unwrap();
+        assert!(node.settings().bidirectional_waypoint.enabled);
+        let version = node.own_info().version;
+
+        instance.set_bidirectional_waypoint(off);
+        instance.set_bidirectional_waypoint(on.clone());
+        assert!(updates.receiver.has_changed().unwrap());
+        let (value, changed) = updates.changed().await.unwrap();
+        node.set_bidirectional_waypoint(value, changed, now);
+        assert!(node.settings().bidirectional_waypoint.enabled);
+        assert_eq!(node.own_info().version, version + 1);
+
+        instance.set_bidirectional_waypoint(on);
+        assert!(!updates.receiver.has_changed().unwrap());
     }
 
     #[test]
