@@ -284,7 +284,10 @@ fn adding_a_parallel_link_and_then_closing_the_original_restarts_sync() {
     assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_ready));
 
     let (remote, remote_conn) = net.wires.remove(&(0, original)).unwrap();
-    assert_eq!(net.wires.remove(&(remote, remote_conn)), Some((0, original)));
+    assert_eq!(
+        net.wires.remove(&(remote, remote_conn)),
+        Some((0, original))
+    );
     net.nodes[0].disconnected(original, net.now);
     net.nodes[remote].disconnected(remote_conn, net.now);
     for node in &mut net.nodes {
