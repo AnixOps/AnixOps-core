@@ -20,6 +20,7 @@ pub mod engine;
 pub mod host;
 pub mod name_book;
 mod ping;
+mod probe;
 pub mod registry;
 pub mod snapshot;
 mod stack;
@@ -218,6 +219,22 @@ impl TcpOutbound for RegistryOutbound {
         })
     }
 
+    fn ping_hop<'a>(
+        &'a self,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &'a [u8],
+        timeout: Duration,
+        probe: (u8, usize, bool),
+    ) -> BoxFuture<'a, io::Result<IpAddr>> {
+        Box::pin(async move {
+            self.resolve()?
+                .ping_hop(dst, ident, seq, payload, timeout, probe)
+                .await
+        })
+    }
+
     fn health(&self) -> Option<serde_json::Value> {
         match self.resolve() {
             Ok(outbound) => outbound.health(),
@@ -408,6 +425,26 @@ impl TcpOutbound for MeshOutbound {
         timeout: Duration,
     ) -> BoxFuture<'a, io::Result<Duration>> {
         Box::pin(self.instance.ping(dst, ident, seq, payload, timeout))
+    }
+
+    fn ping_hop<'a>(
+        &'a self,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &'a [u8],
+        timeout: Duration,
+        probe: (u8, usize, bool),
+    ) -> BoxFuture<'a, io::Result<IpAddr>> {
+        Box::pin(probe::ping_hop(
+            &self.instance,
+            dst,
+            ident,
+            seq,
+            payload,
+            timeout,
+            probe,
+        ))
     }
 
     fn health(&self) -> Option<serde_json::Value> {

@@ -107,18 +107,18 @@ fn v6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, icmp: &[u8]) -> u16 {
     ])
 }
 
-/// Where an echo reply came from and which request it answers.
+/// Address pair and request identifier of an echo reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ReplyKey {
     pub(crate) from: IpAddr,
+    pub(crate) to: IpAddr,
     pub(crate) ident: u16,
     pub(crate) seq: u16,
 }
 
-/// The key of `packet` when it is an intact, unfragmented ICMP echo reply
-/// (ICMPv4 type 0, ICMPv6 type 129) with a valid checksum.
-pub(crate) fn parse_reply(packet: &[u8]) -> Option<ReplyKey> {
-    match packet.first()? >> 4 {
+/// Key and payload of a complete, unfragmented ICMP echo reply.
+pub(crate) fn parse_reply(packet: &[u8]) -> Option<(ReplyKey, &[u8])> {
+    let (from, to, icmp) = match packet.first()? >> 4 {
         4 => {
             let header = usize::from(packet[0] & 0x0F) * 4;
             if header < IPV4_HEADER
@@ -128,31 +128,33 @@ pub(crate) fn parse_reply(packet: &[u8]) -> Option<ReplyKey> {
                 return None;
             }
             let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
-            if total < header + ECHO_HEADER || total > packet.len() {
+            if total != packet.len() || checksum(&[&packet[..header]]) != 0 {
                 return None;
             }
             // A fragment is not a whole reply.
-            if u16::from_be_bytes([packet[6], packet[7]]) & 0x3FFF != 0 {
+            if u16::from_be_bytes([packet[6], packet[7]]) & 0xBFFF != 0 {
                 return None;
             }
             let icmp = &packet[header..total];
             if icmp[0] != 0 || icmp[1] != 0 || checksum(&[icmp]) != 0 {
                 return None;
             }
-            Some(ReplyKey {
-                from: IpAddr::V4(Ipv4Addr::new(
-                    packet[12], packet[13], packet[14], packet[15],
-                )),
-                ident: u16::from_be_bytes([icmp[4], icmp[5]]),
-                seq: u16::from_be_bytes([icmp[6], icmp[7]]),
-            })
+            let address = |i: usize| {
+                IpAddr::V4(Ipv4Addr::new(
+                    packet[i],
+                    packet[i + 1],
+                    packet[i + 2],
+                    packet[i + 3],
+                ))
+            };
+            (address(12), address(16), icmp)
         }
         6 => {
             if packet.len() < IPV6_HEADER + ECHO_HEADER || packet[6] != PROTO_ICMPV6 {
                 return None;
             }
             let length = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
-            if length < ECHO_HEADER || IPV6_HEADER + length > packet.len() {
+            if length < ECHO_HEADER || IPV6_HEADER + length != packet.len() {
                 return None;
             }
             let icmp = &packet[IPV6_HEADER..IPV6_HEADER + length];
@@ -162,22 +164,27 @@ pub(crate) fn parse_reply(packet: &[u8]) -> Option<ReplyKey> {
             if icmp[0] != 129 || icmp[1] != 0 || v6_checksum(&src, &dst, icmp) != 0 {
                 return None;
             }
-            Some(ReplyKey {
-                from: IpAddr::V6(src),
-                ident: u16::from_be_bytes([icmp[4], icmp[5]]),
-                seq: u16::from_be_bytes([icmp[6], icmp[7]]),
-            })
+            (src.into(), dst.into(), icmp)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some((
+        ReplyKey {
+            from,
+            to,
+            ident: u16::from_be_bytes([icmp[4], icmp[5]]),
+            seq: u16::from_be_bytes([icmp[6], icmp[7]]),
+        },
+        &icmp[ECHO_HEADER..],
+    ))
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Turns a request into the reply a peer would send.
-    fn reply_to(request: &[u8]) -> Vec<u8> {
+    pub(in crate::outbound) fn reply_to(request: &[u8]) -> Vec<u8> {
         let mut reply = request.to_vec();
         match request[0] >> 4 {
             4 => {
@@ -217,15 +224,20 @@ mod tests {
         assert_eq!(checksum(&[&request[20..]]), 0);
         assert_eq!(request[20], 8);
         assert_eq!(parse_reply(&request), None, "a request is not a reply");
-        let key = parse_reply(&reply_to(&request)).unwrap();
+        let mut reply = reply_to(&request);
+        let (key, payload) = parse_reply(&reply).unwrap();
+        assert_eq!(payload, b"abcdef");
         assert_eq!(
             key,
             ReplyKey {
                 from: dst,
+                to: src,
                 ident: 0x1234,
                 seq: 9
             }
         );
+        reply.push(0);
+        assert!(parse_reply(&reply).is_none());
     }
 
     #[test]
@@ -239,8 +251,12 @@ mod tests {
             unreachable!()
         };
         assert_eq!(v6_checksum(&s, &d, &request[40..]), 0);
-        let key = parse_reply(&reply_to(&request)).unwrap();
-        assert_eq!((key.from, key.ident, key.seq), (dst, 7, 65535));
+        let mut reply = reply_to(&request);
+        let (key, payload) = parse_reply(&reply).unwrap();
+        assert_eq!((key.from, key.to, key.ident, key.seq), (dst, src, 7, 65535));
+        assert_eq!(payload, b"xyz");
+        reply.push(0);
+        assert!(parse_reply(&reply).is_none());
     }
 
     #[test]

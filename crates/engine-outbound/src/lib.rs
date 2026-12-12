@@ -282,6 +282,26 @@ pub trait TcpOutbound: Send + Sync {
         })
     }
 
+    /// Measures an IP hop for a tunneled Echo. `probe` contains the original
+    /// hop limit, packet length and whether the ingress verified the source
+    /// as local. A reply from a different address represents a measured
+    /// intermediate hop. By default only the destination can answer.
+    fn ping_hop<'a>(
+        &'a self,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &'a [u8],
+        timeout: Duration,
+        _probe: (u8, usize, bool),
+    ) -> BoxFuture<'a, io::Result<IpAddr>> {
+        Box::pin(async move {
+            self.ping(dst, ident, seq, payload, timeout)
+                .await
+                .map(|_| dst)
+        })
+    }
+
     /// Checks that `target` answers through this outbound within `timeout`
     /// and returns the round trip, for active health checks. The default
     /// times [`TcpOutbound::connect`], which is the whole path for an
