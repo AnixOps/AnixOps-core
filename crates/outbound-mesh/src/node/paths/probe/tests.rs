@@ -375,7 +375,12 @@ fn inject_echo(node: &mut Node, echo: &Echo, bidirectional: bool, now: Instant) 
     if bidirectional {
         payload[3] |= super::super::BIDIRECTIONAL_ECHO;
     }
-    let mut header = NodeHeader::new(echo.waypoint, 1, packet_type::WAYPOINT, payload.len() as u32);
+    let mut header = NodeHeader::new(
+        echo.waypoint,
+        1,
+        packet_type::WAYPOINT,
+        payload.len() as u32,
+    );
     header.flags |= flags::ENCRYPTED;
     let mut packet = header.encode().to_vec();
     node.legacy.as_ref().unwrap().seal(&mut payload).unwrap();

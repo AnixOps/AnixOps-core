@@ -160,8 +160,7 @@ impl Ingress {
     }
 
     fn is_current(&self, target: &TargetAddr, route: &RouteInfo) -> bool {
-        mesh_flow(&self.dispatcher, target)
-            .is_some_and(|(current, _)| current == *route)
+        mesh_flow(&self.dispatcher, target).is_some_and(|(current, _)| current == *route)
     }
 
     async fn classify(

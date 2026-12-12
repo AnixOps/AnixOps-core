@@ -687,8 +687,11 @@ fn spawn_tasks(
 
     let (packet_rx, candidates_rx) = input;
     tokio::spawn(
-        crate::echo::Ingress::new(dispatcher.clone(), raw_sink.clone(), stats.clone())
-            .run(packet_rx, candidates_rx, stack_sink),
+        crate::echo::Ingress::new(dispatcher.clone(), raw_sink.clone(), stats.clone()).run(
+            packet_rx,
+            candidates_rx,
+            stack_sink,
+        ),
     );
 
     // UDP flows to QUIC's port ask the interceptor first.

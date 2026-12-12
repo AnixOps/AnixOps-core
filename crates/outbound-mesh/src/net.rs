@@ -255,7 +255,11 @@ mod tests {
             ("2001:db8::/64", "2001:db8::ffff:ffff:ffff:ffff", false),
         ] {
             let net = IpNet::parse(network).unwrap();
-            assert_eq!(net.is_directed_broadcast(ip(address)), broadcast, "{network}");
+            assert_eq!(
+                net.is_directed_broadcast(ip(address)),
+                broadcast,
+                "{network}"
+            );
         }
     }
 
