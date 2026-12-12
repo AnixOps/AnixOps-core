@@ -157,5 +157,24 @@ impl ProbePath {
     }
 }
 
+/// Internal route resolution used to associate a waypoint sample with its peers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedProbe {
+    pub(crate) path: ProbePath,
+    #[cfg(feature = "runtime")]
+    pub(crate) peer: u32,
+    #[cfg(feature = "runtime")]
+    pub(crate) forwarding: Vec<u32>,
+}
+
+#[cfg(feature = "runtime")]
+impl ResolvedProbe {
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        self.peer == other.peer
+            && self.forwarding == other.forwarding
+            && self.path.same_route(&other.path)
+    }
+}
+
 /// Config `type` name of a mesh outbound.
 pub const TYPE_NAME: &str = "mesh";

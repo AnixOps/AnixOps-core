@@ -37,7 +37,7 @@ use super::ping::ReplyKey;
 use crate::dns::DnsSettings;
 use crate::driver::{self, Channels, Listeners, PathQuery, Snapshot};
 use crate::secure::noise::KeyPair;
-use crate::{CustomPath, IpNet, MeshSettings, ProbePath, RoutePolicy};
+use crate::{CustomPath, IpNet, MeshSettings, ProbePath, ResolvedProbe, RoutePolicy};
 
 mod echo;
 
@@ -456,15 +456,17 @@ impl Instance {
         destination: IpAddr,
         packet_len: usize,
     ) -> io::Result<Option<ProbePath>> {
-        self.query_probe_path(destination, packet_len, None).await
+        self.query_probe_path(destination, packet_len, None)
+            .await
+            .map(|resolved| resolved.map(|route| route.path))
     }
 
     pub(super) async fn query_probe_path(
         &self,
         destination: IpAddr,
         packet_len: usize,
-        sample: Option<(ProbePath, usize, Instant)>,
-    ) -> io::Result<Option<ProbePath>> {
+        sample: Option<(ResolvedProbe, usize, Instant)>,
+    ) -> io::Result<Option<ResolvedProbe>> {
         let (reply, result) = oneshot::channel();
         let run = {
             let core = self.lock();

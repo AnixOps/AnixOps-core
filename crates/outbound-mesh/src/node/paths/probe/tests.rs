@@ -175,7 +175,8 @@ fn visible_path_uses_selected_member_and_advertiser_in_each_family() {
         for (peer, destination, route, terminal, expected) in &cases {
             let path = node
                 .probe_route(*peer, *destination, route, |id| Some(address(id, ipv6)))
-                .unwrap();
+                .unwrap()
+                .path;
             let hops: Vec<_> = path
                 .hops
                 .iter()
@@ -203,7 +204,8 @@ fn advertised_target_preserves_its_waypoint_and_missing_address_slot() {
             &PathRoute::Encapsulate(vec![4]),
             |id| (id == 3).then(|| address(id, true)),
         )
-        .unwrap();
+        .unwrap()
+        .path;
     assert_eq!(path.destination_hop, 3);
     assert_eq!(path.hops[0].kind, ProbeHopKind::Waypoint);
     assert_eq!(path.hops[0].address, None);
@@ -222,6 +224,7 @@ fn oversized_packet_uses_the_default_route_for_this_query() {
             Some(address(id, false))
         })
         .unwrap()
+        .path
     };
     // The complete outer length is 1424, then 1425.
     assert_eq!(measure(1324).hops[0].kind, ProbeHopKind::Waypoint);
@@ -236,7 +239,8 @@ fn relay_measurement_requires_the_same_forwarding_prefix() {
         .probe_route(6, ProbeDestination::Member, &PathRoute::FirstHop(4), |id| {
             Some(address(id, false))
         })
-        .unwrap();
+        .unwrap()
+        .path;
     assert_eq!(path.destination_hop, 4);
     assert_eq!(path.hops[0].address, Some(address(4, false)));
     assert_eq!(path.hops[2].address, Some(address(5, false)));
@@ -411,28 +415,46 @@ fn dedicated_sample_uses_the_effective_sequence_and_matching_one_way_echo() {
     inject_echo(&mut node, &echo, false, now);
 
     let packet_len = 1320; // Complete encapsulation is 1424 bytes for two waypoints.
-    let expected = node.probe_path(destination, packet_len, now).unwrap();
-    assert_eq!(expected.hops[2].address, Some(address(5, false)));
-    assert_eq!(expected.hops[2].kind, ProbeHopKind::Waypoint);
-    let sample = |node: &mut Node, len| {
+    let expected = node
+        .resolved_probe_path(destination, packet_len, now)
+        .unwrap();
+    assert_eq!(expected.peer, 6);
+    assert_eq!(expected.forwarding, [4, 7, 5, 6]);
+    assert_eq!(expected.path.hops[1].address, None);
+    assert_eq!(expected.path.hops[2].address, Some(address(5, false)));
+    assert_eq!(expected.path.hops[2].kind, ProbeHopKind::Waypoint);
+    let sample = |node: &mut Node, len, route| {
         let (reply, result) = oneshot::channel();
         node.sample_waypoint(
             PathQuery {
                 destination,
                 packet_len: len,
                 reply,
-                sample: Some((expected.clone(), 3, now + Duration::from_secs(3))),
+                sample: Some((route, 3, now + Duration::from_secs(3))),
             },
             now,
         );
         result
     };
     assert_eq!(
-        sample(&mut node, packet_len + 1).try_recv(),
+        sample(&mut node, packet_len + 1, expected.clone()).try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    );
+    let mut stale = expected.clone();
+    stale.forwarding[1] = 3;
+    assert_eq!(
+        sample(&mut node, packet_len, stale).try_recv(),
         Err(oneshot::error::TryRecvError::Closed)
     );
     assert!(node.poll_action().is_none());
-    let mut result = sample(&mut node, packet_len);
+    let measured = Duration::from_millis(17);
+    node.conns.get_mut(&4).unwrap().rtt = Some(measured);
+    let sent = node
+        .resolved_probe_path(destination, packet_len, now)
+        .unwrap();
+    assert_eq!(expected.path.hops[0].measured_rtt, None);
+    assert_eq!(sent.path.hops[0].measured_rtt, Some(measured));
+    let mut result = sample(&mut node, packet_len, expected);
     let sample_token = outgoing_probe(&mut node);
     assert_ne!(sample_token, echo.token);
     inject_echo(&mut node, &echo, false, now);
@@ -444,5 +466,5 @@ fn dedicated_sample_uses_the_effective_sequence_and_matching_one_way_echo() {
     echo.waypoint = 5;
     echo.status = EchoStatus::Unreachable;
     inject_echo(&mut node, &echo, false, now);
-    assert_eq!(result.try_recv(), Ok(Some(expected)));
+    assert_eq!(result.try_recv(), Ok(Some(sent)));
 }

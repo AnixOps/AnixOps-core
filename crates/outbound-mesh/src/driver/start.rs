@@ -9,14 +9,14 @@ use tokio::sync::{mpsc, oneshot};
 use super::{run_inner, Channels, LegacyWitnessServer, Listeners, MigrationRoutes};
 use crate::node::Node;
 use crate::secure::noise::KeyPair;
-use crate::{MeshSettings, ProbePath};
+use crate::{MeshSettings, ResolvedProbe};
 
 pub(crate) struct PathQuery {
     pub destination: IpAddr,
     pub packet_len: usize,
     /// For an active sample, the expected path, one-based hop and deadline.
-    pub sample: Option<(ProbePath, usize, Instant)>,
-    pub reply: oneshot::Sender<Option<ProbePath>>,
+    pub sample: Option<(ResolvedProbe, usize, Instant)>,
+    pub reply: oneshot::Sender<Option<ResolvedProbe>>,
 }
 
 impl PathQuery {
@@ -24,7 +24,7 @@ impl PathQuery {
         if self.sample.is_some() {
             node.sample_waypoint(self, now);
         } else {
-            let path = node.probe_path(self.destination, self.packet_len, now);
+            let path = node.resolved_probe_path(self.destination, self.packet_len, now);
             let _ = self.reply.send(path);
         }
     }

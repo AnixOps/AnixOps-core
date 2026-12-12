@@ -268,7 +268,9 @@ mod tests {
     use crate::outbound::ping::tests::{error_for, error_for_with_mtu, reply_to};
     use crate::outbound::probe::ping_hop;
     use crate::wire::header::HEADER_LEN;
-    use crate::{waypoint, IpNet, ProbeDestination, ProbeHop, ProbeHopKind, ProbePath};
+    use crate::{
+        waypoint, IpNet, ProbeDestination, ProbeHop, ProbeHopKind, ProbePath, ResolvedProbe,
+    };
 
     fn mock_stack() -> (Arc<Instance>, mpsc::Receiver<Vec<u8>>) {
         let mut fixture = super::super::tests::settings();
@@ -400,13 +402,19 @@ mod tests {
                     kind,
                 };
                 let mut hops = vec![hop(gateway, ProbeHopKind::Gateway)];
+                let mut forwarding = vec![3];
                 if fits(packet_len) {
                     hops.insert(0, hop(waypoint, ProbeHopKind::Waypoint));
+                    forwarding.insert(0, 4);
                 }
-                let path = ProbePath {
-                    destination_hop: hops.len() + 1,
-                    hops,
-                    destination_kind: ProbeDestination::Advertised,
+                let path = ResolvedProbe {
+                    path: ProbePath {
+                        destination_hop: hops.len() + 1,
+                        hops,
+                        destination_kind: ProbeDestination::Advertised,
+                    },
+                    peer: 3,
+                    forwarding,
                 };
                 let (result, ()) = tokio::time::timeout(timeout, async {
                     tokio::join!(

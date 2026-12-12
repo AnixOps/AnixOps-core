@@ -960,7 +960,7 @@ impl PathRuntime {
             if self.samples.contains(token) {
                 continue;
             }
-            if !self.budget.take(key, now, |_| 0) {
+            if !self.budget.take(key, now) {
                 sequence.next_at = Some(now + second);
                 continue;
             }

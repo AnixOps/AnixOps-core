@@ -9,7 +9,7 @@ use crate::driver::PathQuery;
 use crate::legacy::cipher::TAIL_LEN;
 #[cfg(feature = "runtime")]
 use crate::paths::Probe;
-use crate::{ProbeDestination, ProbeHop, ProbeHopKind, ProbePath};
+use crate::{ProbeDestination, ProbeHop, ProbeHopKind, ProbePath, ResolvedProbe};
 
 impl Node {
     /// Resolves the path for a packet of `packet_len` bytes, including its IP
@@ -21,16 +21,26 @@ impl Node {
         packet_len: usize,
         now: Instant,
     ) -> Option<ProbePath> {
-        self.resolve_probe_path(destination, packet_len, now)
-            .map(|(path, _, _)| path)
+        self.resolved_probe_path(destination, packet_len, now)
+            .map(|resolved| resolved.path)
     }
 
-    fn resolve_probe_path(
+    pub(crate) fn resolved_probe_path(
         &self,
         destination: IpAddr,
         packet_len: usize,
         now: Instant,
-    ) -> Option<(ProbePath, u32, PathRoute)> {
+    ) -> Option<ResolvedProbe> {
+        self.resolve_probe_route(destination, packet_len, now)
+            .map(|(resolved, _)| resolved)
+    }
+
+    fn resolve_probe_route(
+        &self,
+        destination: IpAddr,
+        packet_len: usize,
+        now: Instant,
+    ) -> Option<(ResolvedProbe, PathRoute)> {
         let destination = destination.to_canonical();
         if self.routes.is_flood(destination) {
             return None;
@@ -66,7 +76,7 @@ impl Node {
         };
         let outbound = self.probe_outbound_route(peer.0, outbound, packet_len, now);
         let same_family = |address: &IpAddr| address.is_ipv6() == destination.is_ipv6();
-        let path = self.probe_route(peer.0, kind, &outbound, |hop| {
+        let resolved = self.probe_route(peer.0, kind, &outbound, |hop| {
             if member && hop == peer.0 {
                 return Some(destination);
             }
@@ -81,7 +91,7 @@ impl Node {
                 .copied()
                 .find(same_family)
         })?;
-        Some((path, peer.0, outbound))
+        Some((resolved, outbound))
     }
 
     /// Measures a hop using a new one-way type-40 Probe on the effective route.
@@ -93,12 +103,12 @@ impl Node {
         if deadline <= now || query.reply.is_closed() {
             return;
         }
-        let Some((current, destination, PathRoute::Encapsulate(waypoints))) =
-            self.resolve_probe_path(query.destination, query.packet_len, now)
+        let Some((current, PathRoute::Encapsulate(waypoints))) =
+            self.resolve_probe_route(query.destination, query.packet_len, now)
         else {
             return;
         };
-        let Some(target) = sample_target(&current, &waypoints, hop) else {
+        let Some(target) = sample_target(&current, hop) else {
             return;
         };
         let Some((&first, remaining)) = waypoints.split_first() else {
@@ -114,18 +124,18 @@ impl Node {
         }
         let token = u64::from_le_bytes(random);
         let origin = self.local.id;
-        let payload =
-            waypoint::encode_transit(origin, destination, remaining, waypoint::Body::Probe(token));
+        let body = waypoint::Body::Probe(token);
+        let payload = waypoint::encode_transit(origin, current.peer, remaining, body);
         let probe = Probe {
             waypoints,
-            destination,
+            destination: current.peer,
             token,
         };
         let started = self.paths.start_sample(
             &probe,
             (origin, target),
             deadline,
-            expected,
+            current,
             query.reply,
             now,
         );
@@ -188,7 +198,7 @@ impl Node {
         destination_kind: ProbeDestination,
         outbound: &PathRoute,
         address_of: impl Fn(u32) -> Option<IpAddr>,
-    ) -> Option<ProbePath> {
+    ) -> Option<ResolvedProbe> {
         let mut graph = ProbeGraph {
             node: self,
             next_hops: BTreeMap::new(),
@@ -253,11 +263,17 @@ impl Node {
                 }
             })
             .collect();
-        Some(ProbePath {
-            hops,
-            destination_hop: ids.len()
-                + usize::from(destination_kind == ProbeDestination::Advertised),
-            destination_kind,
+        Some(ResolvedProbe {
+            path: ProbePath {
+                hops,
+                destination_hop: ids.len()
+                    + usize::from(destination_kind == ProbeDestination::Advertised),
+                destination_kind,
+            },
+            #[cfg(feature = "runtime")]
+            peer,
+            #[cfg(feature = "runtime")]
+            forwarding: ids,
         })
     }
 
@@ -276,16 +292,13 @@ impl Node {
 }
 
 #[cfg(feature = "runtime")]
-fn sample_target(path: &ProbePath, waypoints: &[u32], hop: usize) -> Option<u32> {
-    let (target, earlier) = path.hops.get(..hop)?.split_last()?;
+fn sample_target(resolved: &ResolvedProbe, hop: usize) -> Option<u32> {
+    let index = hop.checked_sub(1)?;
+    let target = resolved.path.hops.get(index)?;
     if target.kind != ProbeHopKind::Waypoint || target.address.is_none() {
         return None;
     }
-    let ordinal = earlier
-        .iter()
-        .filter(|hop| hop.kind == ProbeHopKind::Waypoint)
-        .count();
-    waypoints.get(ordinal).copied()
+    resolved.forwarding.get(index).copied()
 }
 
 struct ProbeGraph<'a> {

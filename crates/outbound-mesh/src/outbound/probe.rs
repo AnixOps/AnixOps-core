@@ -11,7 +11,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::watch;
 
 use super::{ping, Instance};
-use crate::{ProbeDestination, ProbeHop, ProbeHopKind, ProbePath};
+use crate::{ProbeDestination, ProbeHop, ProbeHopKind, ProbePath, ResolvedProbe};
 
 const HOP_TIMEOUT: Duration = Duration::from_secs(3);
 const SOURCE_RATE: u64 = 96;
@@ -107,8 +107,11 @@ fn unavailable() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "mesh echo did not answer")
 }
 
-async fn path(instance: &Instance, dst: IpAddr, len: usize) -> io::Result<ProbePath> {
-    instance.probe_path(dst, len).await?.ok_or_else(unavailable)
+async fn path(instance: &Instance, dst: IpAddr, len: usize) -> io::Result<ResolvedProbe> {
+    instance
+        .query_probe_path(dst, len, None)
+        .await?
+        .ok_or_else(unavailable)
 }
 
 fn same_hop(a: &ProbeHop, b: &ProbeHop) -> bool {
@@ -155,7 +158,7 @@ fn compatible(prefix: &[ProbeHop], echo: &ProbePath) -> bool {
 struct ProbeRoute {
     dst: IpAddr,
     packet_len: usize,
-    original: ProbePath,
+    original: ResolvedProbe,
     changes: watch::Receiver<()>,
 }
 
@@ -208,7 +211,7 @@ pub(super) async fn transport_hop(
     }
     let route = ProbeRoute::read(instance, dst, packet_len, deadline).await?;
     let hop = usize::from(hop_limit);
-    if hop >= route.original.destination_hop {
+    if hop >= route.original.path.destination_hop {
         return Ok(None);
     }
     if !is_local(source) || !allow(instance) {
@@ -240,19 +243,20 @@ pub(super) async fn ping_hop(
     let deadline = began.checked_add(timeout).ok_or_else(unavailable)?;
     let route = ProbeRoute::read(instance, dst, packet_len, deadline).await?;
     let hop = usize::from(hop_limit);
-    if hop >= route.original.destination_hop {
+    let destination_hop = route.original.path.destination_hop;
+    if hop >= destination_hop {
         return tokio::time::timeout(remaining(deadline), async {
             let time_left = remaining(deadline);
             if time_left.is_zero() {
                 return Err(unavailable());
             }
-            let reply = match route.original.destination_kind {
+            let reply = match route.original.path.destination_kind {
                 ProbeDestination::Member => {
                     instance.ping(dst, ident, seq, payload, time_left).await?;
                     PingHopReply::Echo
                 }
                 ProbeDestination::Advertised => {
-                    let limit = gateway_ingress_limit(hop_limit, route.original.destination_hop)
+                    let limit = gateway_ingress_limit(hop_limit, destination_hop)
                         .ok_or_else(unavailable)?;
                     match instance
                         .ping_advertised(dst, payload, time_left, limit, packet_len)
@@ -271,7 +275,7 @@ pub(super) async fn ping_hop(
             };
             let current = path(instance, dst, packet_len).await?;
             if route.changes.has_changed().unwrap_or(true)
-                || !route.original.same_route(&current)
+                || !route.original.path.same_route(&current.path)
                 || remaining(deadline).is_zero()
             {
                 return Err(unavailable());
@@ -310,7 +314,7 @@ async fn measure(
         if remaining().is_zero() || changes.has_changed().unwrap_or(true) {
             return Err(unavailable());
         }
-        let prefix = original.hops.get(..hop).ok_or_else(unavailable)?;
+        let prefix = original.path.hops.get(..hop).ok_or_else(unavailable)?;
         let entry = prefix.last().ok_or_else(unavailable)?;
         let target = entry
             .address
@@ -318,13 +322,14 @@ async fn measure(
             .ok_or_else(unavailable)?;
         if entry.kind == ProbeHopKind::Waypoint {
             let sample = async {
-                let reply = instance
+                let sampled = instance
                     .query_probe_path(dst, packet_len, Some((original.clone(), hop, deadline)))
                     .await
                     .map_err(|_| unavailable())?
                     .ok_or_else(unavailable)?;
                 let current = path(instance, dst, packet_len).await?;
-                if !original.same_route(&reply) || !original.same_route(&current) {
+                // A peer can change even if the visible path stays the same.
+                if !original.same_route(&sampled) || !sampled.same_route(&current) {
                     return Err(unavailable());
                 }
                 Ok(target)
@@ -350,7 +355,7 @@ async fn measure(
         let payload = &challenge[4..];
         let echo_len = ping::header_len(target) + ping::ECHO_HEADER + payload.len();
         let echo = path(instance, target, echo_len).await?;
-        if changes.has_changed().unwrap_or(true) || !compatible(prefix, &echo) {
+        if changes.has_changed().unwrap_or(true) || !compatible(prefix, &echo.path) {
             return Err(unavailable());
         }
         let ident = u16::from_be_bytes([challenge[0], challenge[1]]);
@@ -367,8 +372,8 @@ async fn measure(
             path(instance, target, echo_len),
         )?;
         if changes.has_changed().unwrap_or(true)
-            || !original.same_route(&current)
-            || !echo.same_route(&current_echo)
+            || !original.path.same_route(&current.path)
+            || !echo.path.same_route(&current_echo.path)
             || remaining().is_zero()
         {
             return Err(unavailable());
