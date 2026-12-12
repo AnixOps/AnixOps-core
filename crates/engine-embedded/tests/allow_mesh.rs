@@ -286,14 +286,10 @@ fn local_proxy_preflight_checks_stageable_sections_and_redacts_parse_errors() {
     let mut outbound = mesh();
     outbound["region_info"] = json!("fixture-value");
     let bytes = routing(json!({"a": outbound}), Some(true));
-    assert_eq!(
-        candidate_refusal(&bytes, "office", &["unknown_feature"]).message,
-        unavailable
-    );
-    assert_eq!(
-        candidate_refusal(&bytes, "office", &["mesh_region_info"]).message,
-        "mesh settings are missing or invalid"
-    );
+    let absent = candidate_refusal(&bytes, "office", &["unknown_feature"]);
+    let malformed = candidate_refusal(&bytes, "office", &["mesh_region_info"]);
+    assert_eq!(absent.message, unavailable);
+    assert_eq!(malformed.message, "mesh settings are missing or invalid");
 
     for (field, capability) in [
         ("address_allocations", "mesh_address_allocations"),
@@ -306,10 +302,8 @@ fn local_proxy_preflight_checks_stageable_sections_and_redacts_parse_errors() {
             outbound[field] = json!({});
         }
         let bytes = routing(json!({"a": outbound}), Some(true));
-        assert_eq!(
-            candidate_refusal(&bytes, "office", &[capability]).message,
-            unavailable
-        );
+        let error = candidate_refusal(&bytes, "office", &[capability]);
+        assert_eq!(error.message, unavailable);
     }
 }
 
@@ -343,13 +337,17 @@ fn authorized_local_proxy_candidates_pass_real_mesh_validation() {
 
     outbound["network"]["kind"] = json!("managed");
     outbound["region_info"] = json!({"code": "eu", "directory": [], "border_addresses": []});
+    let features = ["mesh_region_info"];
     let bytes = routing(json!({"a": outbound}), Some(true));
-    RuntimeConfig::validate_local_proxy_mesh_candidate(&bytes, "orchard", &["mesh_region_info"])
-        .unwrap();
-    assert_eq!(
-        candidate_refusal(&bytes, "orchard", &[]).message,
-        "mesh candidate includes an unavailable config section"
-    );
+    let missing_key = candidate_refusal(&bytes, "orchard", &features);
+    assert_eq!(missing_key.message, "private_key_required");
+
+    outbound["node"]["private_key"] = json!(outbound_mesh::config::encode_key(&[9; 32]));
+    let bytes = routing(json!({"a": outbound}), Some(true));
+    RuntimeConfig::validate_local_proxy_mesh_candidate(&bytes, "orchard", &features).unwrap();
+    let error = candidate_refusal(&bytes, "orchard", &[]);
+    let unavailable = "mesh candidate includes an unavailable config section";
+    assert_eq!(error.message, unavailable);
 }
 
 #[cfg(feature = "mesh")]
@@ -383,4 +381,20 @@ fn local_proxy_preflight_requires_consistent_instance_ids() {
         Some(true),
     );
     assert_eq!(candidate_refusal(&bytes, "orchard", &[]).message, conflict);
+
+    let mut outbounds = json!({"a": target, "b": other});
+    for tag in ["a", "b"] {
+        let node = &mut outbounds[tag]["node"];
+        let (addr, host, id) = (&node["address"], &node["hostname"], &node["instance_id"]);
+        let array = json!([addr, null, "access", [], [], null, host, null, null, null, null, id]);
+        let parsed: outbound_mesh::config::NodeConfig =
+            serde_json::from_value(array.clone()).unwrap();
+        assert_eq!(parsed.instance_id.as_deref(), id.as_str());
+        *node = array;
+        let bytes = routing(outbounds.clone(), Some(true));
+        for network in ["orchard", "garden"] {
+            let error = candidate_refusal(&bytes, network, &[]);
+            assert_eq!(error.message, "mesh settings are missing or invalid");
+        }
+    }
 }

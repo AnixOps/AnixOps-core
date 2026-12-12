@@ -22,7 +22,11 @@ use config_core::rule_set::{BareDomain, RuleSet, RuleSetEntries, MAX_RULE_SET_EN
 use engine_outbound::mux::{MuxConfig, MuxOutbound};
 use engine_outbound::registry::{OutboundRegistry, Settings};
 use engine_outbound::{Dialer, OutboundDialer, TcpOutbound};
+#[cfg(feature = "mesh")]
+use outbound_mesh::config::NetworkKind;
 use serde::Deserialize;
+#[cfg(feature = "mesh")]
+use serde_json::Value;
 
 use crate::connections::{Dispatcher, Mode};
 use crate::direct::DirectOutbound;
@@ -816,22 +820,33 @@ impl RuntimeConfig {
         {
             let outbound = config.local_proxy_mesh_outbound(network)?;
             validate_local_proxy_mesh_sections(&outbound.settings, stageable_features)?;
-            let mesh = engine_outbound::registry::parse_settings::<outbound_mesh::MeshConfig>(
-                &outbound.settings,
-                "mesh settings are missing or invalid",
-            )
-            .map_err(rejected)?;
-            let instance_id = mesh_instance_id(outbound);
-            if config
+            let invalid_settings = "mesh settings are missing or invalid";
+            let mesh: outbound_mesh::MeshConfig =
+                engine_outbound::registry::parse_settings(&outbound.settings, invalid_settings)
+                    .map_err(rejected)?;
+            for other in config
                 .routed_outbounds()
                 .flat_map(outbound_and_inline_vias)
-                .any(|other| other.kind == MESH_TYPE && mesh_instance_id(other) != instance_id)
+                .filter(|other| other.kind == MESH_TYPE)
             {
-                return Err(rejected(
-                    "mesh node instance_id differs from that of another mesh network",
-                ));
+                let node = other.settings.get("node").and_then(Value::as_object);
+                let node = node.ok_or_else(|| rejected(invalid_settings))?;
+                let same_id = match node.get("instance_id") {
+                    None | Some(Value::Null) => mesh.node.instance_id.is_none(),
+                    Some(Value::String(id)) => mesh.node.instance_id.as_ref() == Some(id),
+                    _ => false,
+                };
+                if !same_id {
+                    return Err(rejected(
+                        "mesh node instance_id differs from that of another mesh network",
+                    ));
+                }
             }
-            mesh.validate().map(|_| ()).map_err(rejected)
+            let settings = mesh.validate().map_err(rejected)?;
+            if settings.kind == NetworkKind::Managed && settings.private_key.is_none() {
+                return Err(rejected("private_key_required"));
+            }
+            Ok(())
         }
         #[cfg(not(feature = "mesh"))]
         {
@@ -847,14 +862,9 @@ impl RuntimeConfig {
             .routed_outbounds()
             .flat_map(|outbound| outbound_and_inline_vias(outbound).enumerate())
         {
-            if outbound.kind != MESH_TYPE
-                || outbound
-                    .settings
-                    .get("network")
-                    .and_then(|network| network.get("name"))
-                    .and_then(serde_json::Value::as_str)
-                    != Some(network)
-            {
+            let section = outbound.settings.get("network");
+            let name = section.and_then(|section| section.get("name"));
+            if outbound.kind != MESH_TYPE || name.and_then(Value::as_str) != Some(network) {
                 continue;
             }
             if depth != 0 || outbound.via.is_some() {
@@ -1423,21 +1433,11 @@ fn rejected(message: &'static str) -> RuntimeError {
 }
 
 #[cfg(feature = "mesh")]
-fn mesh_instance_id(outbound: &OutboundConfig) -> Option<&serde_json::Value> {
-    // MeshConfig admits only strings for the candidate ID. Keep other
-    // values type-sensitive and normalize null to the absent ID.
-    let id = outbound.settings.get("node")?.get("instance_id")?;
-    (!id.is_null()).then_some(id)
-}
-
-#[cfg(feature = "mesh")]
 fn validate_local_proxy_mesh_sections(
     settings: &Settings,
     stageable_features: &[&str],
 ) -> Result<(), RuntimeError> {
-    fn present(section: Option<&serde_json::Value>) -> bool {
-        section.is_some_and(|value| !value.is_null())
-    }
+    let present = |section: Option<&Value>| section.is_some_and(|value| !value.is_null());
     let network = settings.get("network");
     let unsupported = present(settings.get("address_allocations"))
         || present(network.and_then(|network| network.get("native_keys")))
