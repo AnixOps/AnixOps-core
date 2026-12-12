@@ -410,7 +410,15 @@ mod tests {
                 };
                 let (result, ()) = tokio::time::timeout(timeout, async {
                     tokio::join!(
-                        ping_hop(&instance, dst, 1, 2, &payload, timeout, (3, packet_len, true)),
+                        ping_hop(
+                            &instance,
+                            dst,
+                            1,
+                            2,
+                            &payload,
+                            timeout,
+                            (3, packet_len, true)
+                        ),
                         async {
                             let query = queries.recv().await.unwrap();
                             assert_eq!((query.destination, query.packet_len), (dst, packet_len));

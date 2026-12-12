@@ -39,9 +39,8 @@ impl ProbeReturns {
         now: Instant,
     ) {
         self.expire(now);
-        self.entries.retain(|entry| {
-            entry.direction != direction || entry.peer != peer || entry.key != key
-        });
+        self.entries
+            .retain(|entry| entry.direction != direction || entry.peer != peer || entry.key != key);
         if self.entries.len() < RETURN_CAPACITY {
             self.entries.push_back(ProbeReturn {
                 direction,
@@ -216,7 +215,8 @@ impl Node {
         let Some(error) = ping::parse_error(packet) else {
             return false;
         };
-        if self.is_member_address(error.source) || !self.advertises_probe_destination(error.key.from)
+        if self.is_member_address(error.source)
+            || !self.advertises_probe_destination(error.key.from)
         {
             return false;
         }
@@ -252,15 +252,12 @@ impl Node {
             return false;
         };
         let paths = std::cell::OnceCell::new();
-        if self
-            .routes
-            .lookup_by(error.key.from, |peer| {
-                paths
-                    .get_or_init(|| self.compute_routes(Metric::Hops))
-                    .get(&peer.0)
-                    .map(|route| route.hops)
-            })
-            != Ok(PeerId(from))
+        if self.routes.lookup_by(error.key.from, |peer| {
+            paths
+                .get_or_init(|| self.compute_routes(Metric::Hops))
+                .get(&peer.0)
+                .map(|route| route.hops)
+        }) != Ok(PeerId(from))
             || !self.settings.local_addresses().contains(&error.key.to)
         {
             return false;
