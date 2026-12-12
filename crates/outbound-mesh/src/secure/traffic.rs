@@ -177,10 +177,17 @@ impl Sender {
         Ok(())
     }
 
+    fn rotation_due(&self, now: Instant) -> bool {
+        self.seq >= MAX_PACKETS_PER_EPOCH
+            || now.saturating_duration_since(self.epoch_started) >= EPOCH_DURATION
+    }
+
+    pub(crate) fn can_seal(&self, now: Instant) -> bool {
+        self.epoch != u32::MAX || !self.rotation_due(now)
+    }
+
     fn rotate_if_due(&mut self, now: Instant) -> Result<(), TrafficError> {
-        let due = self.seq >= MAX_PACKETS_PER_EPOCH
-            || now.saturating_duration_since(self.epoch_started) >= EPOCH_DURATION;
-        if !due {
+        if !self.rotation_due(now) {
             return Ok(());
         }
         let epoch = self

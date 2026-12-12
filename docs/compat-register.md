@@ -30,6 +30,8 @@
 
 原生证书续签与密钥轮换的过渡项是 v1 协议的常规授权规则，生命周期与 §2.6、§3.8 相同，实现在 `crates/mesh-native-graph`。
 
+实时路径查询遵循当前路由与路径状态。按报文长度采用默认路径属于[组网协议 §14.1](protocols/intranet-mesh.md#141-路径探测) 的常规选路行为，无迁移期或移除条件。
+
 ## 版本承诺中的例外（不是代码，供移除时对照）
 
 - `anixcore` 配置文件的 `mesh_regions`、`mesh_host_groups`、`mesh_backbone`、`mesh_external_bridge`、`mesh_paths` 在 0.4.0 把省略时的默认值从 `false` 改为 `true`，登记于 [compatibility-surface.md](compatibility-surface.md)；回退到 0.3.x 的处理见 0.4.0 发布说明。

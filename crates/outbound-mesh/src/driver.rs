@@ -24,6 +24,10 @@ use tokio::time::{interval, sleep, MissedTickBehavior};
 use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
+#[cfg(feature = "outbound")]
+pub(crate) use self::start::run_with_path_queries;
+pub(crate) use self::start::PathQuery;
+pub use self::start::{run, run_with_migration, run_with_migration_and_witness};
 use crate::config::{
     BidirectionalWaypoint, CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role,
     RoutePolicy, SecurityMode, Transport,
@@ -616,35 +620,14 @@ impl MigrationRouteSender {
     }
 }
 
-/// Runs one network until `shutdown` turns true.
-pub async fn run(
-    settings: MeshSettings,
-    static_key: KeyPair,
-    listeners: Listeners,
-    channels: Channels,
-) -> io::Result<()> {
-    run_with_migration(settings, static_key, listeners, channels, None).await
-}
-
-/// Runs a network with an optional local channel for installed migration routes.
-pub async fn run_with_migration(
-    settings: MeshSettings,
-    static_key: KeyPair,
-    listeners: Listeners,
-    channels: Channels,
-    migration: Option<mpsc::Receiver<MigrationRoutes>>,
-) -> io::Result<()> {
-    run_with_migration_and_witness(settings, static_key, listeners, channels, migration, None).await
-}
-
-/// The witness channel is optional and never changes routing or transport.
-pub async fn run_with_migration_and_witness(
+async fn run_inner(
     settings: MeshSettings,
     static_key: KeyPair,
     listeners: Listeners,
     channels: Channels,
     mut migration: Option<mpsc::Receiver<MigrationRoutes>>,
     witness: Option<LegacyWitnessServer>,
+    mut path_queries: Option<mpsc::Receiver<PathQuery>>,
 ) -> io::Result<()> {
     let (mut witness_requests, mut managed_requests) = match witness {
         Some(server) => (Some(server.requests), Some(server.managed_requests)),
@@ -702,6 +685,7 @@ pub async fn run_with_migration_and_witness(
     }
     if node.waits_for_native_keys() {
         // 本节点不在准入名单时保持离线。
+        drop(path_queries.take());
         drop(listeners);
         publish(&snapshots, snapshot(&node, local_read));
         while !*shutdown.borrow_and_update() {
@@ -791,6 +775,16 @@ pub async fn run_with_migration_and_witness(
             .chain(waiting.iter().map(|(_, at, _)| *at))
             .min();
         tokio::select! {
+            query = start::next_path_query(&mut path_queries) => {
+                if let Some(query) = query {
+                    if !query.reply.is_closed() && !*shutdown.borrow() {
+                        let path = node.probe_path(query.destination, query.packet_len, Instant::now());
+                        let _ = query.reply.send(path);
+                    }
+                } else {
+                    path_queries = None;
+                }
+            }
             request = async {
                 match managed_requests.as_mut() {
                     Some(requests) => requests.recv().await,
@@ -862,6 +856,7 @@ pub async fn run_with_migration_and_witness(
             }
             changed = shutdown.changed(), if closing_at.is_none() => {
                 if changed.is_err() || *shutdown.borrow() {
+                    drop(path_queries.take());
                     let now = Instant::now();
                     if !node.withdraw(now, unix_now()) {
                         break;
@@ -1579,6 +1574,7 @@ async fn run_tcp(
 }
 
 mod dialing;
+mod start;
 
 #[cfg(test)]
 mod tests;

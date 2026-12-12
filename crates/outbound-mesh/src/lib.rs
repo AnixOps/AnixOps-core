@@ -103,5 +103,43 @@ pub use config::{
 pub use net::IpNet;
 pub use routes::{Denied, PeerId, RouteTable};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeDestination {
+    Member,
+    /// A subnet reached through its current advertiser. Remote regional
+    /// summaries have the same local cutoff and expose no downstream hops.
+    Advertised,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeHopKind {
+    Relay {
+        /// A default-route Echo to this hop would follow the same prefix.
+        prefix_matches: bool,
+    },
+    Waypoint,
+    Gateway,
+    Destination,
+}
+
+/// A visible hop. A missing same-family address still occupies its slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeHop {
+    pub address: Option<std::net::IpAddr>,
+    /// Last measured link RTT from the preceding node, if available. This
+    /// telemetry does not substitute for an individual probe's timing.
+    pub measured_rtt: Option<std::time::Duration>,
+    pub kind: ProbeHopKind,
+}
+
+/// The local mesh path through the member or the selected advertiser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbePath {
+    pub hops: Vec<ProbeHop>,
+    /// One-based hop index at which destination handling starts.
+    pub destination_hop: usize,
+    pub destination_kind: ProbeDestination,
+}
+
 /// Config `type` name of a mesh outbound.
 pub const TYPE_NAME: &str = "mesh";

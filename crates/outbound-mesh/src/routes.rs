@@ -29,6 +29,10 @@ use crate::net::IpNet;
 use crate::packet::{self, Malformed};
 use crate::scope::{is_intranet_address, is_intranet_network};
 
+mod selection;
+
+pub(crate) use selection::sole_selected_peer;
+
 /// Most subnets one peer may advertise; the rest are refused.
 pub const MAX_SUBNETS_PER_PEER: usize = 256;
 /// Most virtual addresses one peer may claim.
@@ -165,6 +169,8 @@ pub struct RouteTable {
     /// so that nobody singles out a member of a group (requirement R25).
     host_groups: Vec<IpNet>,
     peers: BTreeMap<PeerId, PeerRoutes>,
+    #[cfg(test)]
+    documentation_routes: bool,
 }
 
 impl RouteTable {
@@ -185,7 +191,29 @@ impl RouteTable {
                 .map(|group| group.cidr)
                 .collect(),
             peers: BTreeMap::new(),
+            #[cfg(test)]
+            documentation_routes: false,
         }
+    }
+
+    /// Lets this test table admit and look up routes using documentation addresses.
+    #[cfg(test)]
+    pub(crate) fn allow_documentation_routes(&mut self) {
+        self.documentation_routes = true;
+    }
+
+    #[cfg(test)]
+    fn documentation_route_allowed(&self, net: &IpNet) -> bool {
+        const RANGES: [&str; 4] = [
+            "192.0.2.0/24",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "2001:db8::/32",
+        ];
+        self.documentation_routes
+            && RANGES
+                .iter()
+                .any(|range| IpNet::parse(range).unwrap().covers(net))
     }
 
     /// Replaces the host group ranges. Peers' subnets that now split one
@@ -461,7 +489,10 @@ impl RouteTable {
     }
 
     fn admit_address(&self, address: IpAddr) -> Result<(), Denied> {
-        if !is_intranet_address(address) {
+        let in_scope = is_intranet_address(address);
+        #[cfg(test)]
+        let in_scope = in_scope || self.documentation_route_allowed(&IpNet::host(address));
+        if !in_scope {
             return Err(Denied::NotIntranet);
         }
         if self.local.contains(&address) {
@@ -487,7 +518,10 @@ impl RouteTable {
     }
 
     fn admit_subnet(&self, subnet: &IpNet) -> Result<(), Denied> {
-        if !is_intranet_network(subnet) {
+        let in_scope = is_intranet_network(subnet);
+        #[cfg(test)]
+        let in_scope = in_scope || self.documentation_route_allowed(subnet);
+        if !in_scope {
             return Err(Denied::NotIntranet);
         }
         if self.virtual_subnets.iter().any(|own| own.overlaps(subnet)) {
@@ -513,7 +547,10 @@ impl RouteTable {
         hops: impl Fn(PeerId) -> Option<u32>,
     ) -> Result<PeerId, Denied> {
         let destination = unmap(destination);
-        if !is_intranet_address(destination) {
+        let in_scope = is_intranet_address(destination);
+        #[cfg(test)]
+        let in_scope = in_scope || self.documentation_route_allowed(&IpNet::host(destination));
+        if !in_scope {
             return Err(Denied::NotIntranet);
         }
         if self.local.contains(&destination) {
@@ -751,40 +788,6 @@ impl RouteTable {
             Err(Denied::Spoofed)
         }
     }
-}
-
-/// 仅当所有有路由的目的均选中同一通告者时返回该节点。输入为已准入的可达路由。
-pub(crate) fn sole_selected_peer(
-    target: IpNet,
-    rows: impl Iterator<Item = (IpNet, u32, PeerId)>,
-) -> Option<PeerId> {
-    let mut best = BTreeMap::new();
-    for (net, hops, peer) in rows {
-        // 覆盖目标的上级前缀裁至目标范围，仍按原前缀长度、跳数、节点编号选路。
-        let range = if net.covers(&target) { target } else { net };
-        let rank = (std::cmp::Reverse(net.prefix()), hops, peer);
-        let current = best.entry(range).or_insert(rank);
-        *current = (*current).min(rank);
-    }
-    // 按网络地址和前缀长度逆序遍历，子网先于父网。栈中各段互不重叠。
-    let width = if target.is_ipv4() { 32 } else { 128 };
-    let size = |net: IpNet| 1u128 << (width - net.prefix());
-    let mut covered = Vec::new();
-    let mut selected = None;
-    for (net, (_, _, peer)) in best.into_iter().rev() {
-        let mut remaining = size(net);
-        while covered.last().is_some_and(|child| net.covers(child)) {
-            remaining -= size(covered.pop()?);
-        }
-        if remaining != 0 {
-            if selected.is_some_and(|previous| previous != peer) {
-                return None;
-            }
-            selected = Some(peer);
-        }
-        covered.push(net);
-    }
-    selected
 }
 
 fn unmap(address: IpAddr) -> IpAddr {

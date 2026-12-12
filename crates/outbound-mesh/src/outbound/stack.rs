@@ -35,12 +35,16 @@ use super::ping::{self, ReplyKey};
 
 use crate::config::BidirectionalWaypoint;
 use crate::dns::DnsSettings;
-use crate::driver::{self, Channels, Listeners, Snapshot, WaypointUpdates};
+use crate::driver::{self, Channels, Listeners, PathQuery, Snapshot, WaypointUpdates};
 use crate::secure::noise::KeyPair;
-use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
+use crate::{CustomPath, IpNet, MeshSettings, ProbePath, RoutePolicy};
 
 /// The longest the pump sleeps without a packet or a socket change.
 const MAX_SLEEP: Duration = Duration::from_millis(250);
+/// Maximum number of path queries queued per driver.
+const PATH_QUERY_QUEUE: usize = 16;
+/// Longest a path query waits for the driver's answer.
+const PATH_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// A closed TCP socket is removed after this long even without a final ACK.
 const LINGER: Duration = Duration::from_secs(30);
 /// Packets from the driver queued for the stack between two polls.
@@ -279,6 +283,7 @@ struct Core {
     shutdown: Option<watch::Sender<bool>>,
     /// The packets out of the stack go here, to the driver.
     to_driver: Option<mpsc::Sender<Vec<u8>>>,
+    path_queries: Option<mpsc::Sender<PathQuery>>,
     /// Networks of this machine; `None` until the engine reads them, and
     /// then no advertised subnet is routed (spec §15.4).
     local_networks: watch::Sender<Option<Vec<IpNet>>>,
@@ -362,6 +367,7 @@ impl Instance {
                 failure: None,
                 shutdown: None,
                 to_driver: None,
+                path_queries: None,
                 local_networks,
                 foreign_routes,
                 route_overrides,
@@ -414,6 +420,47 @@ impl Instance {
     /// The driver's state after its last tick.
     pub fn snapshot(&self) -> watch::Receiver<Snapshot> {
         self.snapshot.subscribe()
+    }
+
+    /// Reads the current path for an IP packet, whose length includes its IP
+    /// header. This neither starts a driver nor sends any probe traffic.
+    /// A running driver returns `None` when it cannot resolve a path.
+    /// A full query queue returns [`io::ErrorKind::WouldBlock`].
+    pub async fn probe_path(
+        &self,
+        destination: IpAddr,
+        packet_len: usize,
+    ) -> io::Result<Option<ProbePath>> {
+        let (reply, result) = oneshot::channel();
+        let run = {
+            let core = self.lock();
+            let queries = core
+                .path_queries
+                .as_ref()
+                .ok_or_else(|| core.failure.unwrap_or(Failure::Stopped).error())?;
+            queries
+                .try_send(PathQuery {
+                    destination,
+                    packet_len,
+                    reply,
+                })
+                .map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(_) => {
+                        io::Error::new(io::ErrorKind::WouldBlock, "mesh path query queue is full")
+                    }
+                    mpsc::error::TrySendError::Closed(_) => Failure::Stopped.error(),
+                })?;
+            core.run
+        };
+        let path = tokio::time::timeout(PATH_QUERY_TIMEOUT, result)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mesh path query timed out"))?
+            .map_err(|_| Failure::Stopped.error())?;
+        let core = self.lock();
+        if core.run != run || !core.running {
+            return Err(core.failure.unwrap_or(Failure::Stopped).error());
+        }
+        Ok(path)
     }
 
     /// Ticks when a driver starts or stops, or the network retires: the
@@ -737,6 +784,7 @@ impl Instance {
         core.run += 1;
         core.shutdown = None;
         core.to_driver = None;
+        core.path_queries = None;
         core.stack.abort_all();
         core.pings.clear();
         drop(core);
@@ -872,6 +920,7 @@ impl Instance {
         core.failure = Some(failure);
         core.shutdown = None;
         core.to_driver = None;
+        core.path_queries = None;
         core.stack.abort_all();
         core.pings.clear();
         drop(core);
@@ -895,6 +944,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     };
     let (to_driver, from_interface) = mpsc::channel(CHANNEL_PACKETS);
     let (to_interface, from_driver) = mpsc::channel(CHANNEL_PACKETS);
+    let (path_queries_tx, path_queries) = mpsc::channel(PATH_QUERY_QUEUE);
     let (shutdown_tx, shutdown) = watch::channel(false);
     // The engine restarts the instance for a new configuration, so the
     // host groups the settings carry never change while it runs; the
@@ -911,6 +961,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
         }
         core.shutdown = Some(shutdown_tx);
         core.to_driver = Some(to_driver);
+        core.path_queries = Some(path_queries_tx);
         // The driver starts with the settings in force, read under the
         // lock `set_dns` takes: the receiver has seen that value, and any
         // later `set_dns` is a change the driver applies once it runs.
@@ -950,7 +1001,8 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     let wake = instance.wake.clone();
     drop(instance);
     tokio::spawn(pump(weak.clone(), wake, run, from_driver));
-    let result = driver::run(settings, key, listeners, channels).await;
+    let result =
+        driver::run_with_path_queries(settings, key, listeners, channels, path_queries).await;
     drop(host_groups_tx);
     // The driver only ends on its own after an error: a shutdown comes from
     // dropping the instance, and then nobody is left to tell.
@@ -1233,6 +1285,43 @@ mod tests {
         }))
         .unwrap();
         config.validate().unwrap()
+    }
+
+    #[tokio::test]
+    async fn path_queries_use_the_current_driver_and_refuse_a_full_queue() {
+        let mut fixture = settings();
+        fixture.address = IpNet::parse("192.0.2.2/24").unwrap();
+        fixture.peers.clear();
+        let instance = Instance::new(fixture).unwrap();
+        let destination = "192.0.2.7".parse().unwrap();
+        let stopped = instance.probe_path(destination, 84).await.unwrap_err();
+        assert_eq!(stopped.kind(), io::ErrorKind::NotConnected);
+
+        let (sender, mut queries) = mpsc::channel(1);
+        let permit = sender.try_reserve().unwrap();
+        {
+            let mut core = instance.lock();
+            core.running = true;
+            core.path_queries = Some(sender.clone());
+        }
+        let busy = instance.probe_path(destination, 84).await.unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        drop(permit);
+
+        let (path, ()) = tokio::join!(instance.probe_path(destination, 84), async {
+            let query = queries.recv().await.unwrap();
+            assert_eq!(query.destination, destination);
+            assert_eq!(query.packet_len, 84);
+            query.reply.send(None).unwrap();
+        });
+        assert!(path.unwrap().is_none());
+
+        let (path, ()) = tokio::join!(instance.probe_path(destination, 84), async {
+            let query = queries.recv().await.unwrap();
+            instance.retire();
+            query.reply.send(None).unwrap();
+        });
+        assert_eq!(path.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
     }
 
     /// The values in force start as the settings' and change while the

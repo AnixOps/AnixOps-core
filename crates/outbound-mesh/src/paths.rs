@@ -582,6 +582,7 @@ pub trait Facts {
 }
 
 /// Probing of one encapsulated waypoint sequence.
+#[derive(Clone)]
 struct Sequence {
     probe: ProbeState,
     destination: u32,
@@ -599,6 +600,7 @@ struct Sequence {
 }
 
 /// One configured path and its state.
+#[derive(Clone)]
 struct Entry {
     path: CustomPath,
     destination: Option<u32>,
@@ -1186,79 +1188,6 @@ impl PathRuntime {
         out
     }
 
-    /// How to send an IP packet to `destination` (an address) that goes to
-    /// node `b`, whose virtual addresses are `owner` (spec §17.2.2). `member`
-    /// tells whether `destination` is a member's virtual address. `None`
-    /// when no path matches.
-    /// 单向子网路径随当前报文的通告者重判，双向路径按整段选路汇总。
-    pub fn outbound(
-        &mut self,
-        destination: IpAddr,
-        member: bool,
-        b: u32,
-        owner: &[IpAddr],
-        facts: &dyn Facts,
-        now: Instant,
-    ) -> Option<Outbound> {
-        let index = self.find(destination, member, owner)?;
-        let entry = &mut self.entries[index];
-        let aggregate =
-            entry.path.bidirectional && matches!(entry.path.target, PathTarget::Subnet(_));
-        if !aggregate && entry.destination != Some(b) {
-            entry.destination = Some(b);
-            self.evaluate(facts, now);
-        }
-        let entry = &mut self.entries[index];
-        entry.used = Some(now);
-        let ipv6 = destination.is_ipv6();
-        Some(match &entry.plan {
-            Plan::Strict(waypoints) | Plan::Prefix { waypoints, .. } => Outbound {
-                mss: Some(waypoint::max_mss(waypoints.len() - 1, ipv6)),
-                route: Route::Encapsulate(waypoints.clone()),
-            },
-            Plan::FirstHop { neighbour, .. } => Outbound {
-                route: Route::FirstHop(*neighbour),
-                mss: None,
-            },
-            Plan::Pending => Outbound {
-                route: Route::Default,
-                mss: Some(waypoint::max_mss(
-                    entry.path.via.len().saturating_sub(1),
-                    ipv6,
-                )),
-            },
-            Plan::Direct | Plan::Fallback { .. } => Outbound::DEFAULT,
-        })
-    }
-
-    /// The MSS limit for a TCP SYN or SYN-ACK that arrived from the network
-    /// with source address `source`, sent by a node whose virtual addresses
-    /// are `sender` (spec §17.2.5, size, rule 2, matched by source).
-    pub fn inbound_mss(&self, source: IpAddr, member: bool, sender: &[IpAddr]) -> Option<u16> {
-        let index = self.find(source, member, sender)?;
-        let entry = &self.entries[index];
-        let ipv6 = source.is_ipv6();
-        match &entry.plan {
-            Plan::Strict(waypoints) | Plan::Prefix { waypoints, .. } => {
-                Some(waypoint::max_mss(waypoints.len() - 1, ipv6))
-            }
-            Plan::Pending => Some(waypoint::max_mss(
-                entry.path.via.len().saturating_sub(1),
-                ipv6,
-            )),
-            _ => None,
-        }
-    }
-
-    fn find(&self, address: IpAddr, member: bool, owner: &[IpAddr]) -> Option<usize> {
-        if owner.is_empty() {
-            return waypoint::match_path(&self.paths, address, member, None);
-        }
-        owner
-            .iter()
-            .find_map(|owner| waypoint::match_path(&self.paths, address, member, Some(*owner)))
-    }
-
     /// The waypoints that traffic to member `destination` is sure to
     /// cross, in order, while its `to_peer` path is `active` or
     /// `first_hop_only`: every waypoint, the leading run that is
@@ -1576,6 +1505,8 @@ fn commit(entry: &mut Entry, candidate: Plan, by_error: bool, now: Instant) {
         entry.clear_since = None;
     }
 }
+
+mod selection;
 
 #[cfg(test)]
 mod tests {

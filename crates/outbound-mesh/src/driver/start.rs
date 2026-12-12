@@ -1,0 +1,81 @@
+//! Driver entry points and the embedded path query channel.
+
+use std::io;
+use std::net::IpAddr;
+
+use tokio::sync::{mpsc, oneshot};
+
+use super::{run_inner, Channels, LegacyWitnessServer, Listeners, MigrationRoutes};
+use crate::secure::noise::KeyPair;
+use crate::{MeshSettings, ProbePath};
+
+pub(crate) struct PathQuery {
+    pub destination: IpAddr,
+    pub packet_len: usize,
+    pub reply: oneshot::Sender<Option<ProbePath>>,
+}
+
+pub(super) async fn next_path_query(
+    receiver: &mut Option<mpsc::Receiver<PathQuery>>,
+) -> Option<PathQuery> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Runs one network until `shutdown` turns true.
+pub async fn run(
+    settings: MeshSettings,
+    static_key: KeyPair,
+    listeners: Listeners,
+    channels: Channels,
+) -> io::Result<()> {
+    run_with_migration(settings, static_key, listeners, channels, None).await
+}
+
+/// Runs a network with an optional local channel for installed migration routes.
+pub async fn run_with_migration(
+    settings: MeshSettings,
+    static_key: KeyPair,
+    listeners: Listeners,
+    channels: Channels,
+    migration: Option<mpsc::Receiver<MigrationRoutes>>,
+) -> io::Result<()> {
+    run_with_migration_and_witness(settings, static_key, listeners, channels, migration, None).await
+}
+
+/// The witness channel is optional and never changes routing or transport.
+pub async fn run_with_migration_and_witness(
+    settings: MeshSettings,
+    static_key: KeyPair,
+    listeners: Listeners,
+    channels: Channels,
+    migration: Option<mpsc::Receiver<MigrationRoutes>>,
+    witness: Option<LegacyWitnessServer>,
+) -> io::Result<()> {
+    run_inner(
+        settings, static_key, listeners, channels, migration, witness, None,
+    )
+    .await
+}
+
+#[cfg(feature = "outbound")]
+pub(crate) async fn run_with_path_queries(
+    settings: MeshSettings,
+    static_key: KeyPair,
+    listeners: Listeners,
+    channels: Channels,
+    path_queries: mpsc::Receiver<PathQuery>,
+) -> io::Result<()> {
+    run_inner(
+        settings,
+        static_key,
+        listeners,
+        channels,
+        None,
+        None,
+        Some(path_queries),
+    )
+    .await
+}
