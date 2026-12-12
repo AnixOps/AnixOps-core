@@ -131,10 +131,10 @@ fn registration_budget_is_shared_across_methods_and_sessions_per_network_member(
         target: Target::Subnet("198.51.100.8".parse().unwrap()),
         registration_id: 0,
     };
-    let reply = node
-        .waypoint_authority()
-        .leases
-        .register(session.identity, request, registered_at, &rng);
+    let reply =
+        node.waypoint_authority()
+            .leases
+            .register(session.identity, request, registered_at, &rng);
     let Some(Reply::Granted(id)) = reply else {
         panic!("测试登记未成功");
     };
