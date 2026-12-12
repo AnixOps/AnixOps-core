@@ -10,9 +10,9 @@ fn mesh() -> Value {
     json!({
         "type": "mesh",
         "config_version": 1,
-        "network": {"name": "office", "secret": "s3cr3t", "kind": "legacy"},
-        "node": {"address": "10.160.0.2/24", "role": "access"},
-        "peers": [{"server": "127.0.0.1", "port": 1}],
+        "network": {"name": "office", "secret": "mesh-fixture-only", "kind": "legacy"},
+        "node": {"address": "192.0.2.3/24", "role": "access"},
+        "peers": [{"server": "198.51.100.2", "port": 40000}],
     })
 }
 
@@ -119,13 +119,17 @@ fn only_a_json_true_allows_mesh_outbounds() {
         )
     };
     for allow in [r#""true""#, "null", "1"] {
-        let error = refusal(envelope(allow).as_bytes());
+        let bytes = envelope(allow);
+        let error = refusal(bytes.as_bytes());
         assert_eq!(error.code, RuntimeErrorCode::ConfigRejected, "{allow}");
+        assert_eq!(candidate_refusal(bytes.as_bytes(), "office", &[]), error);
     }
     // A repeated key is refused, whichever comes last.
     for repeated in [r#"true,"allow_mesh":false"#, r#"false,"allow_mesh":true"#] {
-        let error = refusal(envelope(repeated).as_bytes());
+        let bytes = envelope(repeated);
+        let error = refusal(bytes.as_bytes());
         assert_eq!(error.code, RuntimeErrorCode::ConfigRejected, "{repeated}");
+        assert_eq!(candidate_refusal(bytes.as_bytes(), "office", &[]), error);
     }
 }
 
@@ -171,4 +175,140 @@ fn a_runtime_allowed_mesh_says_whether_it_runs_them() {
         ask(&runtime, json!({"cmd": "capabilities"})),
         json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info", "mesh_native_keys", "mesh_address_allocations"] } else { vec![] }, "mesh_commands": if cfg!(feature = "mesh") { vec!["mesh_status", "mesh_join", "mesh_leave", "mesh_remove_network", "mesh_save_network", "mesh_managed_generation", "mesh_apply_managed_generation", "mesh_set_subnet_route", "mesh_set_dns", "mesh_set_paths", "mesh_set_policy", "mesh_engine_stop"] } else { vec![] }}})
     );
+}
+
+#[test]
+fn the_tunnel_keeps_its_capabilities_when_asked_for_the_adapter() {
+    for allow_mesh in [None, Some(false), Some(true)] {
+        let runtime = runtime(&routing(json!({"a": {"type": "direct"}}), allow_mesh));
+        let plain = ask(&runtime, json!({"cmd": "capabilities"}));
+        assert_eq!(
+            ask(
+                &runtime,
+                json!({"cmd": "capabilities", "include_mesh_adapter": true}),
+            ),
+            plain
+        );
+    }
+}
+
+fn candidate_refusal(bytes: &[u8], network: &str, features: &[&str]) -> RuntimeError {
+    let result = RuntimeConfig::validate_local_proxy_mesh_candidate(bytes, network, features);
+    let error = result.unwrap_err();
+    assert_eq!(error.code, RuntimeErrorCode::ConfigRejected);
+    error
+}
+
+#[test]
+fn local_proxy_preflight_requires_explicit_mesh_authorization() {
+    for allow_mesh in [None, Some(false)] {
+        for outbounds in [json!({"a": {"type": "direct"}}), json!({"a": mesh()})] {
+            let bytes = routing(outbounds, allow_mesh);
+            let error = candidate_refusal(&bytes, "office", &[]);
+            assert_eq!(error.message, MESH_NOT_ALLOWED);
+        }
+    }
+}
+
+#[cfg(not(feature = "mesh"))]
+#[test]
+fn a_build_without_mesh_rejects_local_proxy_candidates() {
+    let bytes = routing(json!({"a": mesh()}), Some(true));
+    let error = candidate_refusal(&bytes, "office", &["mesh_region_info"]);
+    let expected = "mesh candidates are not supported by this build";
+    assert_eq!(error.message, expected);
+}
+
+#[cfg(feature = "mesh")]
+#[test]
+fn local_proxy_preflight_requires_a_unique_named_direct_outbound() {
+    let missing = "mesh candidate outbound is missing";
+    let bytes = routing(json!({"a": {"type": "direct"}}), Some(true));
+    assert_eq!(candidate_refusal(&bytes, "office", &[]).message, missing);
+    assert_eq!(
+        candidate_refusal(&single(mesh(), Some(true)), "office", &[]).message,
+        missing
+    );
+
+    let bytes = routing(json!({"a": mesh(), "b": mesh()}), Some(true));
+    assert_eq!(
+        candidate_refusal(&bytes, "office", &[]).message,
+        "mesh candidate matches multiple outbounds"
+    );
+
+    let mut inline_via = mesh();
+    inline_via["via"] = json!({"type": "direct"});
+    let mut named_via = mesh();
+    named_via["via"] = json!("b");
+    for outbounds in [
+        json!({"a": inline_via}),
+        json!({"a": named_via, "b": {"type": "direct"}}),
+        json!({"a": {"type": "direct", "via": mesh()}}),
+        json!({"a": mesh(), "b": {"type": "direct", "via": mesh()}}),
+    ] {
+        let bytes = routing(outbounds, Some(true));
+        assert_eq!(
+            candidate_refusal(&bytes, "office", &[]).message,
+            "mesh candidate cannot use a via chain"
+        );
+    }
+}
+
+#[cfg(feature = "mesh")]
+#[test]
+fn local_proxy_preflight_rejects_multiplexed_candidates() {
+    let mut outbound = mesh();
+    outbound["multiplex"] = json!({"enabled":true});
+    let bytes = routing(json!({"a": outbound}), Some(true));
+    let error = candidate_refusal(&bytes, "office", &[]);
+    assert_eq!(error.message, "mesh candidate cannot use multiplex");
+}
+
+#[cfg(feature = "mesh")]
+#[test]
+fn local_proxy_preflight_passes_selected_settings_to_mesh_validation() {
+    let bytes = routing(json!({"a": mesh()}), Some(true));
+    let error = candidate_refusal(&bytes, "office", &[]);
+    assert_eq!(
+        error.message,
+        "mesh node address is outside the intranet ranges"
+    );
+    assert_eq!(
+        candidate_refusal(&bytes, "a", &[]).message,
+        "mesh candidate outbound is missing"
+    );
+}
+
+#[cfg(feature = "mesh")]
+#[test]
+fn local_proxy_preflight_checks_stageable_sections_and_redacts_parse_errors() {
+    let unavailable = "mesh candidate includes an unavailable config section";
+    let mut outbound = mesh();
+    outbound["region_info"] = json!("fixture-value");
+    let bytes = routing(json!({"a": outbound}), Some(true));
+    assert_eq!(
+        candidate_refusal(&bytes, "office", &["unknown_feature"]).message,
+        unavailable
+    );
+    assert_eq!(
+        candidate_refusal(&bytes, "office", &["mesh_region_info"]).message,
+        "mesh settings are missing or invalid"
+    );
+
+    for (field, capability) in [
+        ("address_allocations", "mesh_address_allocations"),
+        ("native_keys", "mesh_native_keys"),
+    ] {
+        let mut outbound = mesh();
+        if field == "native_keys" {
+            outbound["network"][field] = json!([]);
+        } else {
+            outbound[field] = json!({});
+        }
+        let bytes = routing(json!({"a": outbound}), Some(true));
+        assert_eq!(
+            candidate_refusal(&bytes, "office", &[capability]).message,
+            unavailable
+        );
+    }
 }
