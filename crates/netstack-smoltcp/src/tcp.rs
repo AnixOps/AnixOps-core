@@ -197,8 +197,8 @@ impl SocketTemplate {
         socket.set_keep_alive(Some(Duration::from_secs(28)));
         // FIXME: It should follow system's setting. 7200 is Linux's default.
         socket.set_timeout(Some(Duration::from_secs(7200)));
-        // NO ACK delay
-        // socket.set_ack_delay(None);
+        // Keep the stack's delayed ACK policy. Reopening a zero window
+        // schedules an immediate update independently of the ACK timer.
 
         if let Err(err) = socket.listen(dst_addr) {
             error!("listen error: {:?}", err);
@@ -1091,6 +1091,7 @@ mod tests {
         fin: bool,
         seq: u32,
         ack_number: u32,
+        window: u16,
     }
 
     /// The next segment the stack sends the app, with the app's port.
@@ -1114,6 +1115,7 @@ mod tests {
                         fin: tcp.fin(),
                         seq: tcp.sequence_number(),
                         ack_number: tcp.acknowledgment_number(),
+                        window: tcp.window_size(),
                     },
                 );
             }
@@ -1212,6 +1214,40 @@ mod tests {
             .await
             .unwrap();
         syn_ack.seq
+    }
+
+    #[test]
+    fn staging_is_bounded_even_with_large_socket_windows() {
+        assert_eq!(super::stream_buffer_size(4096), 4096);
+        assert_eq!(super::stream_buffer_size(65536), 16384);
+        assert_eq!(super::stream_buffer_size(1 << 20), 16384);
+    }
+
+    // With the reader stalled, fill staging and then the socket. The app
+    // sends nothing after seeing zero, so only the stream read can wake
+    // the socket loop to advertise room again. No outbound socket exists.
+    #[tokio::test]
+    async fn draining_staging_reopens_the_app_window_without_a_probe() {
+        let (mut stack, mut listener) = start(4096);
+        let port = 40060;
+        let ack = handshake(&mut stack, port, 100).await.wrapping_add(1);
+        let (mut stream, _, _) = accept(&mut listener).await;
+        let mut seq = 101;
+        for byte in 0..8 {
+            let packet = tcp(port, seq, ack, "A", &[byte; 1024]);
+            stack.send(packet).await.unwrap();
+            seq += 1024;
+            let reply = segment_where(&mut stack, port, |s| s.ack && s.ack_number == seq).await;
+            if byte == 7 {
+                assert_eq!(reply.window, 0);
+            }
+        }
+        let expected: Vec<u8> = (0..8).flat_map(|byte| [byte; 1024]).collect();
+        assert_eq!(read(&mut stream).await, &expected[..4096]);
+        let update = segment_where(&mut stack, port, |s| s.window > 0).await;
+        assert_eq!(update.ack_number, seq);
+        assert_eq!(update.window, 4096);
+        assert_eq!(read(&mut stream).await, &expected[4096..]);
     }
 
     // A SYN the app sends again before the SYN-ACK came reaches the socket
