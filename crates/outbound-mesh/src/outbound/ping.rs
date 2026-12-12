@@ -9,12 +9,14 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+#[path = "ping/error.rs"]
 mod error;
-pub(crate) use error::parse_error;
+pub(crate) use error::{parse_error, parse_request, ProbeError};
 
 pub(crate) const IPV4_HEADER: usize = 20;
 pub(crate) const IPV6_HEADER: usize = 40;
 pub(crate) const ECHO_HEADER: usize = 8;
+#[cfg(any(feature = "outbound", test))]
 const TTL: u8 = 64;
 const PROTO_ICMP: u8 = 1;
 const PROTO_ICMPV6: u8 = 58;
@@ -42,6 +44,7 @@ pub(crate) fn checksum(parts: &[&[u8]]) -> u16 {
 
 /// The IP header bytes an echo packet of `ip_len` bytes after the header
 /// needs, per family.
+#[cfg(any(feature = "outbound", test))]
 pub(crate) fn header_len(address: IpAddr) -> usize {
     match address {
         IpAddr::V4(_) => IPV4_HEADER,
@@ -52,6 +55,7 @@ pub(crate) fn header_len(address: IpAddr) -> usize {
 /// An echo request from `src` to `dst` as an IP packet; `None` when the two
 /// addresses are of different families or the packet would not fit a
 /// length field.
+#[cfg(any(feature = "outbound", test))]
 pub(crate) fn echo_request(
     src: IpAddr,
     dst: IpAddr,
@@ -64,6 +68,7 @@ pub(crate) fn echo_request(
 
 /// Builds an Echo request carrying the specified TTL or Hop Limit. Only
 /// routed probes supply their own budget. Ordinary Echo uses `TTL`.
+#[cfg(any(feature = "outbound", test))]
 pub(crate) fn echo_request_with_hop_limit(
     src: IpAddr,
     dst: IpAddr,
@@ -199,10 +204,10 @@ pub(crate) fn parse_reply(packet: &[u8]) -> Option<(ReplyKey, &[u8])> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(in crate::outbound) fn error_for(
+    pub(crate) fn error_for(
         request: &[u8],
         responder: IpAddr,
         kind: u8,
@@ -212,7 +217,7 @@ pub(super) mod tests {
         error_for_with_mtu(request, responder, kind, code, 0, quote_len)
     }
 
-    pub(in crate::outbound) fn error_for_with_mtu(
+    pub(crate) fn error_for_with_mtu(
         request: &[u8],
         responder: IpAddr,
         kind: u8,
@@ -240,7 +245,7 @@ pub(super) mod tests {
     }
 
     /// Turns a request into the reply a peer would send.
-    pub(in crate::outbound) fn reply_to(request: &[u8]) -> Vec<u8> {
+    pub(crate) fn reply_to(request: &[u8]) -> Vec<u8> {
         let mut reply = request.to_vec();
         match request[0] >> 4 {
             4 => {

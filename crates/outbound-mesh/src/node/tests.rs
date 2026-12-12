@@ -1,13 +1,11 @@
 use super::*;
-use crate::config::CustomPath;
-use crate::config::MeshConfig;
+use crate::config::{CustomPath, MeshConfig};
 use crate::direct::IpList;
-use crate::route::messages::SyncRouteRequest;
-use crate::route::messages::SyncRouteResponse;
-use crate::rpc::packet::RpcError;
-use crate::rpc::packet::RpcRequest;
-use crate::rpc::packet::RpcResponse;
+use crate::route::messages::{SyncRouteRequest, SyncRouteResponse};
+use crate::rpc::packet::{RpcError, RpcRequest, RpcResponse};
 use ring::rand::SystemRandom;
+
+mod probe_returns;
 
 /// `secure`: a managed network (secure mode); otherwise a legacy
 /// network in the default mode.

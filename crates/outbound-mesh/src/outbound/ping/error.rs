@@ -4,8 +4,11 @@ use super::*;
 
 pub(crate) struct ProbeError<'a> {
     pub(crate) source: IpAddr,
+    #[cfg(any(feature = "outbound", test))]
     pub(crate) kind: u8,
+    #[cfg(any(feature = "outbound", test))]
     pub(crate) code: u8,
+    #[cfg(any(feature = "outbound", test))]
     pub(crate) mtu: u32,
     pub(crate) key: ReplyKey,
     quote_checksum: u16,
@@ -36,36 +39,47 @@ pub(crate) fn parse_error(packet: &[u8]) -> Option<ProbeError<'_>> {
     {
         return None;
     }
-    let quote = IcmpPacket::read(&outer.message[ECHO_HEADER..], true)?;
-    let request_type = if quote.src.is_ipv4() { 8 } else { 128 };
+    let quote = IcmpPacket::read(outer.original_datagram()?, true)?;
     if quote.src != outer.dst
-        || !unicast(quote.src)
-        || !unicast(quote.dst)
-        || quote.message[0] != request_type
-        || quote.message[1] != 0
         || (quote.message.len() == quote.declared_len && !quote.checksum_valid())
     {
         return None;
     }
     Some(ProbeError {
         source: outer.src,
+        #[cfg(any(feature = "outbound", test))]
         kind,
+        #[cfg(any(feature = "outbound", test))]
         code,
+        #[cfg(any(feature = "outbound", test))]
         mtu: match (outer.src, kind, code) {
             (IpAddr::V4(_), 3, 4) => u32::from(read_u16(outer.message, 6)?),
             (IpAddr::V6(_), 2, 0) => u32::from_be_bytes(outer.message[4..8].try_into().ok()?),
             _ => 0,
         },
-        key: ReplyKey {
-            from: quote.dst,
-            to: quote.src,
-            ident: read_u16(quote.message, 4)?,
-            seq: read_u16(quote.message, 6)?,
-        },
+        key: quote.request_key()?,
         quote_checksum: read_u16(quote.message, 2)?,
         requested_payload_len: quote.declared_len - ECHO_HEADER,
         quoted_payload: &quote.message[ECHO_HEADER..],
     })
+}
+
+/// Parses a complete Echo request with the same header constraints as an
+/// error quote. The key names the expected return direction.
+pub(crate) fn parse_request(packet: &[u8]) -> Option<(ReplyKey, u16, &[u8])> {
+    let request = IcmpPacket::read(packet, true)?;
+    if request.hop_limit == 0
+        || request.src == request.dst
+        || request.message.len() != request.declared_len
+        || !request.checksum_valid()
+    {
+        return None;
+    }
+    Some((
+        request.request_key()?,
+        read_u16(request.message, 2)?,
+        &request.message[ECHO_HEADER..],
+    ))
 }
 
 fn error_type(src: IpAddr, kind: u8, code: u8) -> bool {
@@ -95,6 +109,32 @@ fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
 }
 
+fn datagram_len(packet: &[u8]) -> Option<usize> {
+    match packet.first()? >> 4 {
+        4 => Some(usize::from(read_u16(packet, 2)?)),
+        6 => Some(IPV6_HEADER + usize::from(read_u16(packet, 4)?)),
+        _ => None,
+    }
+}
+
+fn verify_extensions(structure: &[u8]) -> Option<()> {
+    if structure.len() < 8
+        || !structure.starts_with(&[0x20, 0])
+        || (read_u16(structure, 2)? != 0 && checksum(&[structure]) != 0)
+    {
+        return None;
+    }
+    let mut objects = &structure[4..];
+    while !objects.is_empty() {
+        let len = usize::from(read_u16(objects, 0)?);
+        if len < 4 || len & 3 != 0 {
+            return None;
+        }
+        objects = objects.get(len..)?;
+    }
+    Some(())
+}
+
 struct IcmpPacket<'a> {
     src: IpAddr,
     dst: IpAddr,
@@ -107,7 +147,7 @@ impl<'a> IcmpPacket<'a> {
     /// The quoted request is generated with a base IP header, and its
     /// trailing payload can be omitted by the reporting router.
     fn read(packet: &'a [u8], quote: bool) -> Option<Self> {
-        let (src, dst, hop_limit, header_len, total_len) = match packet.first()? >> 4 {
+        let (src, dst, hop_limit, header_len) = match packet.first()? >> 4 {
             4 => {
                 let header_len = usize::from(packet[0] & 0x0f) * 4;
                 if header_len < IPV4_HEADER
@@ -123,7 +163,6 @@ impl<'a> IcmpPacket<'a> {
                     IpAddr::from(<[u8; 4]>::try_from(packet.get(16..20)?).ok()?),
                     packet[8],
                     header_len,
-                    usize::from(read_u16(packet, 2)?),
                 )
             }
             6 => {
@@ -136,11 +175,11 @@ impl<'a> IcmpPacket<'a> {
                     IpAddr::from(<[u8; 16]>::try_from(packet.get(24..40)?).ok()?),
                     packet[7],
                     header_len,
-                    IPV6_HEADER + usize::from(read_u16(packet, 4)?),
                 )
             }
             _ => return None,
         };
+        let total_len = datagram_len(packet)?;
         if total_len < header_len + ECHO_HEADER
             || packet.len() > total_len
             || (!quote && packet.len() != total_len)
@@ -158,6 +197,49 @@ impl<'a> IcmpPacket<'a> {
             declared_len: total_len - header_len,
             hop_limit,
         })
+    }
+
+    fn request_key(&self) -> Option<ReplyKey> {
+        let request_type = if self.src.is_ipv4() { 8 } else { 128 };
+        if self.message[0] != request_type
+            || self.message[1] != 0
+            || !unicast(self.src)
+            || !unicast(self.dst)
+        {
+            return None;
+        }
+        Some(ReplyKey {
+            from: self.dst,
+            to: self.src,
+            ident: read_u16(self.message, 4)?,
+            seq: read_u16(self.message, 6)?,
+        })
+    }
+
+    fn original_datagram(&self) -> Option<&'a [u8]> {
+        // RFC 4884 §4 assigns different octets and units for the two
+        // families. Packet Too Big uses the entire word for its MTU.
+        let padded_len = match (self.src, self.message[0]) {
+            (IpAddr::V4(_), 3 | 11) => usize::from(self.message[5]) * 4,
+            (IpAddr::V6(_), 1 | 3) => usize::from(self.message[4]) * 8,
+            _ => 0,
+        };
+        let body = &self.message[ECHO_HEADER..];
+        if padded_len == 0 {
+            return Some(body);
+        }
+        if padded_len < 128 {
+            return None;
+        }
+        let quote = body.get(..padded_len)?;
+        verify_extensions(body.get(padded_len..)?)?;
+        // A short complete datagram can be followed by zero padding. For a
+        // truncated datagram the length attribute alone bounds the quote.
+        let quote_len = datagram_len(quote)?.min(padded_len);
+        if quote[quote_len..].iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        Some(&quote[..quote_len])
     }
 
     fn checksum_valid(&self) -> bool {
@@ -190,7 +272,7 @@ fn icmpv6_offset(packet: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::outbound::ping::tests::{error_for, error_for_with_mtu};
+    use crate::ping::tests::{error_for, error_for_with_mtu};
 
     const PAYLOAD: &[u8] = b"sample-echo";
 
@@ -217,6 +299,100 @@ mod tests {
         packet[10..12].fill(0);
         let sum = checksum(&[&packet[..IPV4_HEADER]]);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    }
+
+    fn extension() -> [u8; 12] {
+        // Version 2, with one eight-byte extension object.
+        let mut data = [0x20, 0, 0, 0, 0, 8, 1, 1, 0, 0x10, 1, 64];
+        let sum = checksum(&[&data]);
+        data[2..4].copy_from_slice(&sum.to_be_bytes());
+        data
+    }
+
+    fn multipart(
+        body: &[u8],
+        router: IpAddr,
+        (kind, code, mtu): (u8, u8, u16),
+        padded_len: usize,
+    ) -> Vec<u8> {
+        let word = if router.is_ipv4() {
+            ((padded_len as u32 / 4) << 16) | u32::from(mtu)
+        } else {
+            (padded_len as u32 / 8) << 24
+        };
+        error_for_with_mtu(body, router, kind, code, word, body.len())
+    }
+
+    #[test]
+    fn ignores_multipart_padding_and_extensions_after_a_complete_quote() {
+        for (src, dst, router, exceeded, unreachable) in cases() {
+            let request = echo_request(src, dst, 7, 42, PAYLOAD).unwrap();
+            let (key, sum, _) = parse_request(&request).unwrap();
+            let mut body = request;
+            body.resize(128, 0);
+            body.extend_from_slice(&extension());
+            let unreachable_fields = if router.is_ipv4() {
+                (unreachable, 4, 1400)
+            } else {
+                (unreachable, 1, 0)
+            };
+            for (kind, code, mtu) in [(exceeded, 0, 0), unreachable_fields] {
+                let packet = multipart(&body, router, (kind, code, mtu), 128);
+                let error = parse_error(&packet).unwrap();
+                assert_eq!(error.key, key);
+                assert_eq!(error.source, router);
+                assert_eq!(
+                    (error.kind, error.code, error.mtu),
+                    (kind, code, u32::from(mtu))
+                );
+                assert!(error.matches(sum, PAYLOAD));
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_a_truncated_multipart_quote_by_its_length_field() {
+        for (src, dst, router, exceeded, _) in cases() {
+            let payload = [0xa5; 320];
+            let request = echo_request(src, dst, 7, 42, &payload).unwrap();
+            let (_, sum, _) = parse_request(&request).unwrap();
+            let quote_len = 152;
+            let mut body = request[..quote_len].to_vec();
+            body.extend_from_slice(&extension());
+            let packet = multipart(&body, router, (exceeded, 0, 0), quote_len);
+            let error = parse_error(&packet).unwrap();
+            assert_eq!(
+                error.quoted_payload,
+                &request[header_len(src) + ECHO_HEADER..quote_len]
+            );
+            assert!(error.matches(sum, &payload));
+            assert!(!error.matches(sum ^ 1, &payload));
+            let mut wrong = payload;
+            wrong[1] ^= 1;
+            assert!(!error.matches(sum, &wrong));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_multipart_boundaries_and_padding() {
+        for (src, dst, router, exceeded, _) in cases() {
+            let mut body = echo_request(src, dst, 7, 42, PAYLOAD).unwrap();
+            let first_pad = body.len();
+            body.resize(128, 0);
+            let fields = (exceeded, 0, 0);
+            // The nonzero length requires an extension, including an object.
+            assert!(parse_error(&multipart(&body, router, fields, 128)).is_none());
+            body.extend_from_slice(&extension());
+            for wrong in [0, 120, 144, 248] {
+                assert!(parse_error(&multipart(&body, router, fields, wrong)).is_none());
+            }
+            body[first_pad] = 1;
+            assert!(parse_error(&multipart(&body, router, fields, 128)).is_none());
+            body[first_pad] = 0;
+            // The outer checksum is recomputed. The extension checksum fails.
+            body[139] ^= 1;
+            assert!(parse_error(&multipart(&body, router, fields, 128)).is_none());
+        }
     }
 
     #[test]
@@ -271,7 +447,7 @@ mod tests {
                 (3, 4, 1400)
             } else {
                 // Distinguish the IPv6 32-bit field from the IPv4 MTU.
-                (2, 0, 70_000)
+                (2, 0, 0x0101_1170)
             };
             let packet = error_for_with_mtu(&request, router, kind, code, mtu, header + ECHO_HEADER);
             let error = parse_error(&packet).unwrap();

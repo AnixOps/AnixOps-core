@@ -430,6 +430,7 @@ pub struct Node {
     sessions: Sessions,
     sync: RouteSync,
     routes: RouteTable,
+    probe_returns: data::ProbeReturns,
     /// The system routes chosen from `routes`, and how many routable
     /// subnets did not fit; chosen again whenever `routes` changes.
     system_routes: Vec<IpNet>,
@@ -824,6 +825,7 @@ impl Node {
                 sync
             },
             routes,
+            probe_returns: data::ProbeReturns::default(),
             system_routes: Vec::new(),
             system_routes_truncated: 0,
             local_networks: Vec::new(),
@@ -1205,6 +1207,7 @@ impl Node {
         self.last_report = None;
         self.last_fetch = None;
         self.relays.clear();
+        self.probe_returns = data::ProbeReturns::default();
         self.duplicate_id = false;
         self.renewed_at = Some(now);
         self.counters.id_renewals += 1;
@@ -1615,18 +1618,7 @@ impl Node {
                 self.actions.push_back(Action::Send { conn, packet: pong });
             }
             packet_type::PONG => self.pong(conn, &inbound.payload, now),
-            packet_type::DATA => match self.routes.check_incoming(PeerId(from), &inbound.payload) {
-                Ok(()) => {
-                    self.direct.note_traffic(from, now);
-                    let delivered = self.clamp_inbound(from, inbound.payload);
-                    if self.routes.for_backbone(&delivered) {
-                        self.actions.push_back(Action::ToBackbone(delivered));
-                    } else {
-                        self.actions.push_back(Action::Deliver(delivered));
-                    }
-                }
-                Err(_) => self.counters.refused_incoming += 1,
-            },
+            packet_type::DATA => self.receive_data(from, inbound.payload, now),
             packet_type::WAYPOINT => {
                 self.waypoint_packet(conn, neighbour, &inbound.header, &inbound.payload, rng, now)
             }
@@ -1741,55 +1733,6 @@ impl Node {
         }
         self.actions.push_back(Action::Send { conn, packet });
         true
-    }
-
-    /// An IP packet from the virtual interface.
-    ///
-    /// A broadcast or multicast goes to every direct neighbour, addressed
-    /// to each of them, and is not relayed further (spec §15.3).
-    pub fn send_ip(&mut self, packet: &[u8], now: Instant) -> Result<(), Denied> {
-        // Queries to the network's resolver address are answered here and
-        // never routed (spec §15.9.2 item 8).
-        if let Some(replies) = self.resolver.handle(packet, &self.names, now) {
-            self.actions
-                .extend(replies.into_iter().map(Action::Deliver));
-            return Ok(());
-        }
-        // Among several advertisers of a subnet the one with the fewest hops
-        // is used (spec §15.2, requirement R7); unreachable ones are
-        // skipped. The count is fixed to hops, whatever the path policy,
-        // so that changing latencies do not move the gateway from packet
-        // to packet; the next hop towards it still follows the policy.
-        // The paths are only worked out when a subnet destination needs
-        // them.
-        let paths = std::cell::OnceCell::new();
-        let hops = |peer: PeerId| {
-            paths
-                .get_or_init(|| self.compute_routes(Metric::Hops))
-                .get(&peer.0)
-                .map(|route: &Route| route.hops)
-        };
-        let outgoing = match self.routes.classify_outgoing_by(packet, hops) {
-            Ok(outgoing) => outgoing,
-            Err(denied) => {
-                self.counters.refused_outgoing += 1;
-                return Err(denied);
-            }
-        };
-        let sent = match outgoing {
-            routes::Outgoing::Peer(peer) => self.send_data(peer.0, packet, now),
-            routes::Outgoing::Neighbours => {
-                let mut any = false;
-                for neighbour in self.neighbours() {
-                    any |= self.originate(neighbour, packet_type::DATA, packet, now);
-                }
-                any
-            }
-        };
-        if !sent {
-            return Err(Denied::NoRoute);
-        }
-        Ok(())
     }
 
     fn is_neighbour(&self, peer: u32) -> bool {
@@ -1914,6 +1857,7 @@ impl Node {
         self.handshake_timeouts(now);
         self.keep_alive(now);
         self.expire_calls(rng, now);
+        self.probe_returns.expire(now);
 
         self.standby_round(now);
         self.update_advertising(now);
@@ -2417,6 +2361,7 @@ fn fair_share(lists: &[Vec<IpNet>], limit: usize) -> (Vec<IpNet>, usize) {
 }
 
 mod advertise;
+mod data;
 mod paths;
 mod punch;
 mod rpc;

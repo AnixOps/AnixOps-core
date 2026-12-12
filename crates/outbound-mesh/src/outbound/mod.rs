@@ -19,7 +19,6 @@ pub mod control;
 pub mod engine;
 pub mod host;
 pub mod name_book;
-mod ping;
 mod probe;
 pub mod registry;
 pub mod snapshot;
@@ -41,7 +40,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::{MeshConfig, MeshSettings, TYPE_NAME};
+use crate::{ping, MeshConfig, MeshSettings, TYPE_NAME};
 
 use engine::EngineSlot;
 use stack::{closed, unreachable_address, UdpHandle};

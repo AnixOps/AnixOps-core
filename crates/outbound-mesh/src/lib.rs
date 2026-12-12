@@ -82,6 +82,8 @@ pub mod node;
 pub mod outbound;
 pub mod packet;
 pub mod paths;
+#[path = "outbound/ping.rs"]
+mod ping;
 pub mod policy;
 pub mod proactive;
 pub mod punch_limit;

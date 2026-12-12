@@ -1,5 +1,6 @@
 //! Echo requests, including hop-limited requests to advertised subnets.
 
+use std::borrow::Cow;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -103,15 +104,35 @@ impl Instance {
     }
 
     /// Sends an Echo through the selected subnet gateway. The limit includes
-    /// the gateway's IP forwarding decrement. The engine keeps the user's
-    /// identifier and sequence for its reply.
+    /// the gateway's IP forwarding decrement. The original packet length
+    /// determines whether this request fits a custom path's encapsulation.
     pub(in crate::outbound) async fn ping_advertised(
         self: &Arc<Self>,
         dst: IpAddr,
         payload: &[u8],
         timeout: Duration,
         limit: u8,
+        packet_len: usize,
     ) -> io::Result<EchoResult> {
+        let payload_len = packet_len
+            .checked_sub(ping::header_len(dst) + ping::ECHO_HEADER)
+            .filter(|&len| len >= payload.len() && packet_len <= usize::from(self.settings.mtu))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid advertised echo packet length",
+                )
+            })?;
+        // Use a base IP header and replace the space occupied by any options
+        // or extension headers with padding in the private Echo payload.
+        let payload = if payload_len == payload.len() {
+            Cow::Borrowed(payload)
+        } else {
+            let mut padded = Vec::with_capacity(payload_len);
+            padded.extend_from_slice(payload);
+            padded.resize(payload_len, 0);
+            Cow::Owned(padded)
+        };
         // The private request has a fresh wire identity. Even a minimal
         // ICMP quote then distinguishes it from earlier requests.
         let mut identity = [0; 4];
@@ -120,7 +141,7 @@ impl Instance {
             .map_err(|_| io::Error::other("mesh echo identity could not be made"))?;
         let ident = u16::from_be_bytes([identity[0], identity[1]]);
         let seq = u16::from_be_bytes([identity[2], identity[3]]);
-        self.ping_request(dst, (ident, seq), payload, timeout, Some(limit))
+        self.ping_request(dst, (ident, seq), &payload, timeout, Some(limit))
             .await
             .map(|(_, error)| error)
     }
@@ -239,11 +260,15 @@ fn echo_timed_out() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use engine_outbound::PingHopReply;
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::legacy::cipher::TAIL_LEN;
     use crate::outbound::ping::tests::{error_for, error_for_with_mtu, reply_to};
-    use crate::IpNet;
+    use crate::outbound::probe::ping_hop;
+    use crate::wire::header::HEADER_LEN;
+    use crate::{waypoint, IpNet, ProbeDestination, ProbeHop, ProbeHopKind, ProbePath};
 
     fn mock_stack() -> (Arc<Instance>, mpsc::Receiver<Vec<u8>>) {
         let mut fixture = super::super::tests::settings();
@@ -313,7 +338,13 @@ mod tests {
             let router = router.parse().unwrap();
             let limit = 2;
             let (result, ()) = tokio::join!(
-                instance.ping_advertised(dst, b"sample", timeout, limit),
+                instance.ping_advertised(
+                    dst,
+                    b"sample",
+                    timeout,
+                    limit,
+                    ping::header_len(dst) + ping::ECHO_HEADER + b"sample".len(),
+                ),
                 async {
                     let request = next_packet(&mut packets).await;
                     assert_eq!(request[limit_offset], limit);
@@ -343,6 +374,84 @@ mod tests {
                 instance.deliver(0, [reply]);
             });
             assert!(result.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn advertised_echo_keeps_the_size_used_to_select_the_gateway_path() {
+        let (instance, mut packets) = mock_stack();
+        let (path_queries, mut queries) = mpsc::channel(1);
+        instance.lock().path_queries = Some(path_queries);
+        let timeout = Duration::from_secs(3);
+        let fits = |len| waypoint::fits(HEADER_LEN + TAIL_LEN + len, 0);
+        let cases = [
+            ("198.51.100.7", "192.0.2.3", "192.0.2.4", 4, 8),
+            ("2001:db8:1::7", "2001:db8::3", "2001:db8::4", 8, 7),
+        ];
+        for (dst, gateway, waypoint, extra_header, limit_offset) in cases {
+            let dst: IpAddr = dst.parse().unwrap();
+            for (packet_len, ingress_limit) in [(1324, 2), (1325, 3)] {
+                let headers = ping::header_len(dst) + ping::ECHO_HEADER + extra_header;
+                let payload = vec![0x42; packet_len - headers];
+                assert!(fits(packet_len - extra_header));
+                let hop = |address: &str, kind| ProbeHop {
+                    address: Some(address.parse().unwrap()),
+                    measured_rtt: None,
+                    kind,
+                };
+                let mut hops = vec![hop(gateway, ProbeHopKind::Gateway)];
+                if fits(packet_len) {
+                    hops.insert(0, hop(waypoint, ProbeHopKind::Waypoint));
+                }
+                let path = ProbePath {
+                    destination_hop: hops.len() + 1,
+                    hops,
+                    destination_kind: ProbeDestination::Advertised,
+                };
+                let (result, ()) = tokio::time::timeout(timeout, async {
+                    tokio::join!(
+                        ping_hop(&instance, dst, 1, 2, &payload, timeout, (3, packet_len, true)),
+                        async {
+                            let query = queries.recv().await.unwrap();
+                            assert_eq!((query.destination, query.packet_len), (dst, packet_len));
+                            query.reply.send(Some(path.clone())).unwrap();
+
+                            let request = next_packet(&mut packets).await;
+                            assert_eq!(request.len(), packet_len);
+                            assert_eq!(request[limit_offset], ingress_limit);
+                            let reply = reply_to(&request);
+                            let (_, echoed) = ping::parse_reply(&reply).unwrap();
+                            assert_eq!(&echoed[..payload.len()], payload.as_slice());
+                            assert!(echoed[payload.len()..].iter().all(|&byte| byte == 0));
+                            instance.deliver(0, [reply]);
+
+                            let query = queries.recv().await.unwrap();
+                            assert_eq!((query.destination, query.packet_len), (dst, request.len()));
+                            query.reply.send(Some(path)).unwrap();
+                        },
+                    )
+                })
+                .await
+                .unwrap();
+                assert!(matches!(result.unwrap(), PingHopReply::Echo));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn advertised_echo_refuses_invalid_packet_lengths() {
+        let (instance, mut packets) = mock_stack();
+        for dst in ["198.51.100.7", "2001:db8:1::7"] {
+            let dst = dst.parse().unwrap();
+            let headers = ping::header_len(dst) + ping::ECHO_HEADER;
+            for packet_len in [headers - 1, headers, usize::from(instance.settings.mtu) + 1] {
+                let error = instance
+                    .ping_advertised(dst, b"x", Duration::from_secs(3), 2, packet_len)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert!(packets.try_recv().is_err());
+            }
         }
     }
 }

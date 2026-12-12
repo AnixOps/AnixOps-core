@@ -204,7 +204,7 @@ pub(super) async fn ping_hop(
                     let limit = gateway_ingress_limit(hop_limit, original.destination_hop)
                         .ok_or_else(unavailable)?;
                     match instance
-                        .ping_advertised(dst, payload, time_left, limit)
+                        .ping_advertised(dst, payload, time_left, limit, packet_len)
                         .await?
                     {
                         Some((source, kind, code, mtu)) if local_source => PingHopReply::Error {
