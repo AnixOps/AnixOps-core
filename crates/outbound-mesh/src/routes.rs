@@ -165,6 +165,8 @@ pub struct RouteTable {
     /// so that nobody singles out a member of a group (requirement R25).
     host_groups: Vec<IpNet>,
     peers: BTreeMap<PeerId, PeerRoutes>,
+    #[cfg(test)]
+    documentation_routes: bool,
 }
 
 impl RouteTable {
@@ -185,7 +187,29 @@ impl RouteTable {
                 .map(|group| group.cidr)
                 .collect(),
             peers: BTreeMap::new(),
+            #[cfg(test)]
+            documentation_routes: false,
         }
+    }
+
+    /// Lets this test table admit and look up routes using documentation addresses.
+    #[cfg(test)]
+    pub(crate) fn allow_documentation_routes(&mut self) {
+        self.documentation_routes = true;
+    }
+
+    #[cfg(test)]
+    fn documentation_route_allowed(&self, net: &IpNet) -> bool {
+        const RANGES: [&str; 4] = [
+            "192.0.2.0/24",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "2001:db8::/32",
+        ];
+        self.documentation_routes
+            && RANGES
+                .iter()
+                .any(|range| IpNet::parse(range).unwrap().covers(net))
     }
 
     /// Replaces the host group ranges. Peers' subnets that now split one
@@ -461,7 +485,10 @@ impl RouteTable {
     }
 
     fn admit_address(&self, address: IpAddr) -> Result<(), Denied> {
-        if !is_intranet_address(address) {
+        let in_scope = is_intranet_address(address);
+        #[cfg(test)]
+        let in_scope = in_scope || self.documentation_route_allowed(&IpNet::host(address));
+        if !in_scope {
             return Err(Denied::NotIntranet);
         }
         if self.local.contains(&address) {
@@ -487,7 +514,10 @@ impl RouteTable {
     }
 
     fn admit_subnet(&self, subnet: &IpNet) -> Result<(), Denied> {
-        if !is_intranet_network(subnet) {
+        let in_scope = is_intranet_network(subnet);
+        #[cfg(test)]
+        let in_scope = in_scope || self.documentation_route_allowed(subnet);
+        if !in_scope {
             return Err(Denied::NotIntranet);
         }
         if self.virtual_subnets.iter().any(|own| own.overlaps(subnet)) {
@@ -513,7 +543,10 @@ impl RouteTable {
         hops: impl Fn(PeerId) -> Option<u32>,
     ) -> Result<PeerId, Denied> {
         let destination = unmap(destination);
-        if !is_intranet_address(destination) {
+        let in_scope = is_intranet_address(destination);
+        #[cfg(test)]
+        let in_scope = in_scope || self.documentation_route_allowed(&IpNet::host(destination));
+        if !in_scope {
             return Err(Denied::NotIntranet);
         }
         if self.local.contains(&destination) {

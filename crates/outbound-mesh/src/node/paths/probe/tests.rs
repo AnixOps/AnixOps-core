@@ -4,14 +4,24 @@ use std::time::{Duration, Instant};
 use ring::rand::SystemRandom;
 
 use super::{ProbeDestination, ProbeHopKind};
-use crate::config::{Cipher, MeshSettings, NetworkKind, Role, RoutePolicy, SecurityMode};
+use crate::config::{
+    Cipher, CustomPath, MeshSettings, NetworkKind, PathTarget, Role, RoutePolicy, SecurityMode,
+};
 use crate::net::IpNet;
 use crate::node::{Identity, Node};
-use crate::paths::Route as PathRoute;
+use crate::paths::{Answer, Route as PathRoute};
 use crate::route::messages::{ConnGraph, RoutePeerInfo, SyncRouteRequest};
+use crate::routes::{Denied, PeerId};
 use crate::secure::noise::KeyPair;
 
 fn fixture() -> (Node, Instant) {
+    // Member 3 can be reached through 2 or 4. The path to 6 continues
+    // beyond 5, the final visible hop for the cross-region fixture.
+    let edges = [(1, 2), (1, 4), (2, 3), (3, 4), (2, 5), (5, 6), (4, 7), (5, 7)];
+    fixture_with_edges(&edges)
+}
+
+fn fixture_with_edges(edges: &[(usize, usize)]) -> (Node, Instant) {
     let settings = MeshSettings {
         network_name: "sample".to_owned(),
         network_secret: Default::default(),
@@ -56,10 +66,6 @@ fn fixture() -> (Node, Instant) {
         node.accept(u64::from(peer), now);
         node.conns.get_mut(&u64::from(peer)).unwrap().peer = Some(peer);
     }
-    // Compute real routes without admitting documentation addresses to the data plane.
-    // The source reaches member 3 through 2 by default and can instead go through 4.
-    // The path to 6 continues past 5, the last visible hop for the cross-region fixture.
-    let edges = [(1, 2), (1, 4), (2, 3), (3, 4), (2, 5), (5, 6), (4, 7), (5, 7)];
     let result = node.sync.on_request(
         2,
         SyncRouteRequest {
@@ -68,6 +74,7 @@ fn fixture() -> (Node, Instant) {
                 .map(|peer| RoutePeerInfo {
                     peer_id: peer,
                     cost: 1,
+                    ipv4: Some(ipv4_address(peer)),
                     version: 1,
                     ..RoutePeerInfo::default()
                 })
@@ -75,8 +82,8 @@ fn fixture() -> (Node, Instant) {
             conn_graph: Some(ConnGraph {
                 peers: (1..=7).map(|peer| (peer, 1)).collect(),
                 edges: edges
-                    .into_iter()
-                    .flat_map(|(a, b)| [(a - 1, b - 1), (b - 1, a - 1)])
+                    .iter()
+                    .flat_map(|&(a, b)| [(a - 1, b - 1), (b - 1, a - 1)])
                     .collect(),
             }),
             ..SyncRouteRequest::default()
@@ -87,11 +94,25 @@ fn fixture() -> (Node, Instant) {
     (node, now)
 }
 
+fn ipv4_address(peer: u32) -> Ipv4Addr {
+    Ipv4Addr::new(192, 0, 2, u8::try_from(peer).unwrap())
+}
+
 fn address(peer: u32, ipv6: bool) -> IpAddr {
     if ipv6 {
         Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::try_from(peer).unwrap()).into()
     } else {
-        Ipv4Addr::new(192, 0, 2, u8::try_from(peer).unwrap()).into()
+        ipv4_address(peer).into()
+    }
+}
+
+fn admit_probe_routes(node: &mut Node, peers: &[(u32, &[IpNet])]) {
+    node.routes.allow_documentation_routes();
+    for &(id, subnets) in peers {
+        let addresses = [address(id, true), address(id, false)];
+        let update = node.routes.set_peer(PeerId(id), &addresses, subnets);
+        assert_eq!(update.addresses, addresses);
+        assert_eq!(update.subnets.as_slice(), subnets);
     }
 }
 
@@ -212,9 +233,92 @@ fn relay_measurement_requires_the_same_forwarding_prefix() {
 }
 
 #[test]
+fn probe_selects_the_member_and_nearest_advertiser_for_ipv4_and_mapped_targets() {
+    let (mut node, now) = fixture();
+    let subnet = [IpNet::parse("198.51.100.0/24").unwrap()];
+    // Both 3 and 4 advertise the subnet. Node 4 is one hop closer.
+    admit_probe_routes(&mut node, &[(2, &[]), (3, &subnet), (4, &subnet)]);
+    let cases = [
+        (
+            ipv4_address(2),
+            2,
+            ProbeDestination::Member,
+            1,
+            ProbeHopKind::Destination,
+        ),
+        (
+            Ipv4Addr::new(198, 51, 100, 2),
+            4,
+            ProbeDestination::Advertised,
+            2,
+            ProbeHopKind::Gateway,
+        ),
+    ];
+    for (destination, peer, kind, terminal, hop_kind) in cases {
+        for query in [destination.into(), destination.to_ipv6_mapped().into()] {
+            let path = node.probe_path(query, 60, now).unwrap();
+            assert_eq!(path.destination_kind, kind, "{query}");
+            assert_eq!(path.destination_hop, terminal, "{query}");
+            assert_eq!(path.hops.len(), 1, "{query}");
+            assert_eq!(path.hops[0].kind, hop_kind, "{query}");
+            assert_eq!(path.hops[0].address, Some(address(peer, false)), "{query}");
+        }
+    }
+}
+
+#[test]
+fn probe_reports_the_local_address_when_a_forced_first_hop_returns_to_it() {
+    let (mut node, now) = fixture_with_edges(&[(1, 2), (1, 4)]);
+    admit_probe_routes(&mut node, &[(2, &[]), (4, &[])]);
+    let rng = SystemRandom::new();
+    let destination = ipv4_address(2);
+    node.set_paths(
+        vec![CustomPath {
+            target: PathTarget::Peer(destination.into()),
+            via: vec![address(4, false)],
+        }],
+        &rng,
+        now,
+    );
+    node.paths.answered(4, Answer::InvalidService, now);
+    node.path_round(&rng, now);
+
+    for query in [destination.into(), destination.to_ipv6_mapped().into()] {
+        let path = node.probe_path(query, 60, now).unwrap();
+        assert_eq!(path.destination_kind, ProbeDestination::Member);
+        assert_eq!(path.destination_hop, 3);
+        let hops: Vec<_> = path
+            .hops
+            .iter()
+            .map(|hop| (hop.address, hop.kind))
+            .collect();
+        assert_eq!(
+            hops,
+            [
+                (
+                    Some(address(4, false)),
+                    ProbeHopKind::Relay {
+                        prefix_matches: true,
+                    },
+                ),
+                (
+                    Some(address(1, false)),
+                    ProbeHopKind::Relay {
+                        prefix_matches: false,
+                    },
+                ),
+                (Some(address(2, false)), ProbeHopKind::Destination),
+            ]
+        );
+    }
+}
+
+#[test]
 fn out_of_scope_destinations_have_no_probe_path() {
     let (node, now) = fixture();
     for ipv6 in [false, true] {
-        assert!(node.probe_path(address(3, ipv6), 60, now).is_none());
+        let destination = address(3, ipv6);
+        assert_eq!(node.routes.lookup(destination), Err(Denied::NotIntranet));
+        assert!(node.probe_path(destination, 60, now).is_none());
     }
 }
