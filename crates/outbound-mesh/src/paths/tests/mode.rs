@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn bidirectional_capability_is_cached_only_for_supporting_relays() {
+    let now = Instant::now();
+    let mut runtime = PathRuntime::new(Vec::new(), true, now);
+    let kept = BTreeSet::from([W]);
+    let remote = [8, 1, 16, 6, 24, 1, 32, 1];
+    let legacy = &remote[..6];
+    assert_eq!(Capabilities::local(true).encode().as_slice(), legacy);
+    assert!(Capabilities::decode(&[32]).is_none());
+    assert!(!runtime.supports_bidirectional(W));
+    runtime.caps.want(W, &kept, now);
+    for (wire, supported, changed) in [
+        (legacy, false, true),
+        (&remote, true, true),
+        (&remote, true, false),
+        (legacy, false, true),
+        (&[8, 1, 32, 1], false, true),
+        (&[24, 1, 32, 1], false, true),
+    ] {
+        let caps = Capabilities::decode(wire).unwrap();
+        assert_eq!(caps.encode().as_slice(), wire);
+        let cache = &mut runtime.caps;
+        cache.requery(W, now);
+        assert_eq!(cache.take_due(|_| true, |_| None, &kept, now), vec![W]);
+        assert_eq!(cache.answered(W, Answer::Capabilities(caps), now), changed);
+        assert_eq!(runtime.supports_bidirectional(W), supported);
+    }
+}
+
+#[test]
 fn a_waypoint_that_never_answers_times_out_and_comes_back_slowly() {
     let world = World::new();
     let t0 = Instant::now();
