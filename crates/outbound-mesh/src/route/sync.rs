@@ -37,6 +37,9 @@ use super::topology::{Metric, NodeEntry, Topology};
 
 mod initial;
 #[cfg(test)]
+mod profile_round_tests;
+
+#[cfg(test)]
 use initial::graph_bound;
 use initial::{graph_rows_within, Evidence};
 
@@ -813,13 +816,7 @@ impl RouteSync {
         }
         // A new session number: the neighbour sees a new session and the
         // next request is full.
-        session.retire_initial();
-        session.mine = session.mine.wrapping_add(1);
-        session.theirs = None;
-        session.forget_sent();
-        session.graph_since = None;
-        session.graph_cut = None;
-        session.graph_timeouts = 0;
+        session.restart_local(session.mine.wrapping_add(1));
         session.retry = Duration::ZERO;
         session.rebuild_wait = if session.rebuild_wait.is_zero() {
             REBUILD_FIRST
@@ -861,15 +858,7 @@ impl RouteSync {
         match response.error {
             Some(sync_error::STOPPED) => {
                 self.refused.error_answers += 1;
-                let mine = session_id(rng)?;
-                session.retire_initial();
-                session.mine = mine;
-                session.theirs = None;
-                session.forget_sent();
-                // A new session starts its deadline anew.
-                session.graph_since = None;
-                session.graph_cut = None;
-                session.graph_timeouts = 0;
+                session.restart_local(session_id(rng)?);
                 session.failed(Failure::Error, &batch, now);
                 Ok(None)
             }

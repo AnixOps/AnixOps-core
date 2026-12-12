@@ -33,6 +33,16 @@ pub(super) struct Evidence {
     i22_verified: bool,
 }
 
+impl Evidence {
+    fn clear_round(&mut self) {
+        *self = Self {
+            retired: std::mem::take(&mut self.retired),
+            saturated: self.saturated,
+            ..Self::default()
+        };
+    }
+}
+
 impl Session {
     pub(super) fn stale_initial(&self, remote: u64) -> bool {
         self.initial
@@ -49,12 +59,28 @@ impl Session {
                     old.saturated = true;
                 }
             }
-            *old = Evidence {
-                retired: std::mem::take(&mut old.retired),
-                saturated: old.saturated,
-                ..Evidence::default()
-            };
+            old.clear_round();
         }
+    }
+
+    /// Rotate the local session number and discard evidence for its old pair.
+    /// The remote session number can stay the same across the full resend.
+    pub(super) fn restart_local(&mut self, mut mine: u64) {
+        if let Some(proof) = &mut self.initial {
+            if mine == self.mine {
+                mine = mine.wrapping_add(1);
+            }
+            proof.clear_round();
+            self.graph_confirmed = None;
+            self.graph_sent_at = None;
+        } else {
+            self.theirs = None;
+        }
+        self.mine = mine;
+        self.forget_sent();
+        self.graph_since = None;
+        self.graph_cut = None;
+        self.graph_timeouts = 0;
     }
 
     fn pair(&self) -> Option<Sessions> {
@@ -74,7 +100,8 @@ impl RouteSync {
         }
         for session in self.sessions.values_mut() {
             session.initial = Some(Evidence::default());
-            session.forget_sent();
+            // The changed number prompts the neighbour to resend its full state.
+            session.restart_local(session.mine.wrapping_add(1));
         }
     }
 
@@ -86,10 +113,12 @@ impl RouteSync {
     /// The caller must isolate late packets from the old connection.
     pub fn invalidate_profile_peer(&mut self, peer: u32) {
         if let Some(session) = self.sessions.get_mut(&peer).filter(|s| s.initial.is_some()) {
-            session.retire_initial();
-            let initial = session.initial.take();
-            *session = Session::new(session.mine.wrapping_add(1), session.since);
-            session.initial = initial;
+            session.restart_local(session.mine.wrapping_add(1));
+            *session = Session {
+                theirs: session.theirs,
+                initial: session.initial.take(),
+                ..Session::new(session.mine, session.since)
+            };
         }
     }
 
@@ -457,6 +486,58 @@ mod tests {
         };
         sync.on_response(2, batch.id, Ok(response), &SystemRandom::new(), now)
             .unwrap();
+    }
+
+    #[test]
+    fn local_restarts_reject_old_snapshots_and_keep_retired_remote_sessions() {
+        let now = Instant::now();
+        let mut sync = fixture(now);
+        receive(&mut sync, 7, &[2], false, now);
+        receive(&mut sync, 8, &[2], false, now);
+        let mut pair = sync.snapshot_request(2).unwrap();
+        let snapshot = Snapshot {
+            sessions: pair,
+            items: Some(vec![Item {
+                peer_id: 2,
+                route_id: 2,
+                route_version: 1,
+                conn_version: 1,
+            }]),
+        };
+        sync.accept_snapshot(2, snapshot.clone());
+        assert!(sync.snapshot_request(2).is_none());
+
+        let session = sync.sessions.get_mut(&2).unwrap();
+        session.restart_local(pair.requester);
+        pair.requester += 1;
+        sync.accept_snapshot(2, snapshot);
+        receive(&mut sync, 7, &[2], false, now);
+        assert_eq!(sync.snapshot_request(2), Some(pair));
+
+        sync.invalidate_profile_peer(2);
+        receive(&mut sync, 7, &[2], false, now);
+        pair.requester += 1;
+        assert_eq!(sync.snapshot_request(2), Some(pair));
+    }
+
+    #[test]
+    fn enabling_profile_sync_rotates_existing_sessions_once() {
+        let now = Instant::now();
+        let mut sync = RouteSync::new(info(1), now);
+        sync.neighbour_up(2, &SystemRandom::new(), now).unwrap();
+        receive(&mut sync, 7, &[2], false, now);
+        ack(&mut sync, 7, now);
+        let previous = sync.sessions[&2].mine;
+
+        sync.enable_profile_sync();
+        let pair = sync.snapshot_request(2).unwrap();
+        assert_eq!(pair.requester, previous.wrapping_add(1));
+        assert_eq!(pair.responder, 7);
+        sync.snapshot_unsupported(2, pair);
+
+        sync.enable_profile_sync();
+        assert_eq!(sync.sessions[&2].mine, pair.requester);
+        assert!(sync.snapshot_request(2).is_none());
     }
 
     #[test]
