@@ -226,7 +226,10 @@ impl RouteSync {
                     .is_some_and(|&v| v > item.conn_version)
             });
             if replaced
-                || (newer_graph && pinned.iter().any(|item| !current.contains_key(&item.peer_id)))
+                || (newer_graph
+                    && pinned
+                        .iter()
+                        .any(|item| !current.contains_key(&item.peer_id)))
             {
                 proof.pinned = None;
                 return false;
@@ -314,7 +317,11 @@ impl RouteSync {
                     .insert(info.peer_id, (info.route_id, info.version));
             }
         }
-        let Some(graph) = request.conn_graph.as_ref().filter(|_| !request.graph_dropped) else {
+        let Some(graph) = request
+            .conn_graph
+            .as_ref()
+            .filter(|_| !request.graph_dropped)
+        else {
             return (seen, None);
         };
         seen.rows.extend(graph.peers.iter().copied());
@@ -333,7 +340,11 @@ impl RouteSync {
     pub(super) fn record_initial(&mut self, peer: u32, batch: (Received, Option<Vec<Item>>)) {
         let (seen, first_full) = batch;
         let own = self.id();
-        let Some(proof) = self.sessions.get_mut(&peer).and_then(|s| s.initial.as_mut()) else {
+        let Some(proof) = self
+            .sessions
+            .get_mut(&peer)
+            .and_then(|s| s.initial.as_mut())
+        else {
             return;
         };
         let infos = &self.infos;
@@ -360,7 +371,11 @@ impl RouteSync {
         proof.received.rows.retain(|id, _| rows.contains_key(id));
         for (id, (route_id, version)) in seen.infos {
             if valid_info(&id, route_id, version) {
-                let entry = proof.received.infos.entry(id).or_insert((route_id, version));
+                let entry = proof
+                    .received
+                    .infos
+                    .entry(id)
+                    .or_insert((route_id, version));
                 entry.1 = entry.1.max(version);
             }
         }
@@ -388,7 +403,13 @@ fn same_batch_snapshot(
         .iter()
         .map(|(&id, &version)| {
             let neighbours = BTreeSet::new();
-            (id, Row { version, neighbours })
+            (
+                id,
+                Row {
+                    version,
+                    neighbours,
+                },
+            )
         })
         .collect();
     for &(from, to) in &graph.edges {

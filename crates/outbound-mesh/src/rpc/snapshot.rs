@@ -90,7 +90,9 @@ pub(crate) fn valid_items(items: &[Item]) -> bool {
         && items
             .iter()
             .all(|item| item.route_version != 0 && item.conn_version != 0)
-        && items.windows(2).all(|pair| pair[0].peer_id < pair[1].peer_id)
+        && items
+            .windows(2)
+            .all(|pair| pair[0].peer_id < pair[1].peer_id)
 }
 
 impl Snapshot {
