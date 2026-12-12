@@ -1,6 +1,6 @@
 //! 发起端按实际目的维护双向登记。调用方负责验证选路和执行返回的操作。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
@@ -10,6 +10,7 @@ use super::super::Reason;
 use super::{ClientLease, Pending, PendingOutcome, RequestSession, LIFETIME};
 
 const MAX_PER_WAYPOINT: usize = 64;
+const MAX_DISPLACED_REQUESTS: usize = super::MAX_PER_PROCESS;
 static PROCESS_DESTINATIONS: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
 type Waypoint = Option<[u8; 32]>;
 
@@ -47,10 +48,28 @@ pub enum State {
 }
 
 /// 令牌仅用于本表内 RPC 关联。发送及接收须绑定指定会话。
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     pub token: u64,
     pub session: RequestSession,
     pub registration: Registration,
+}
+
+struct Exchange {
+    request: Request,
+    sent: Option<Pending>,
+}
+
+impl Exchange {
+    fn queued(&self, request: &Request) -> bool {
+        self.sent.is_none() && &self.request == request
+    }
+}
+
+struct DisplacedRequest {
+    scope: u64,
+    request: Registration,
+    pending: Pending,
 }
 
 /// 立即废止此目的的旧流关联，并按仍可用的旧会话尽力撤销登记。
@@ -90,6 +109,10 @@ impl Grant {
             Self::Expired(_) => false,
         }
     }
+
+    fn permits_renewal(&self, id: u64, now: Instant) -> bool {
+        self.id() == id && !matches!(self, Self::Expired(_)) && !self.needs_retirement(now)
+    }
 }
 
 struct Destination {
@@ -98,7 +121,7 @@ struct Destination {
     last_used: Instant,
     has_flows: bool,
     grant: Option<Grant>,
-    pending: Option<(u64, Pending)>,
+    pending: Option<Exchange>,
     failure: Option<Reason>,
 }
 
@@ -129,6 +152,11 @@ impl Destination {
         let grant = self.grant.as_ref().filter(|grant| grant.needs_retirement(now))?;
         self.grant = Some(Grant::Expired(grant.id()));
         self.has_flows = false;
+        if self.pending.as_ref().is_some_and(|exchange| {
+            exchange.sent.is_none() && exchange.request.registration.registration_id != 0
+        }) {
+            self.pending = None;
+        }
         // 本地保守截止时刻可能早于远端。撤销会使在途续期失效。
         Some(Retired {
             target,
@@ -160,24 +188,20 @@ impl Destination {
             Some(Grant::Expired(_)) | None => 0,
             Some(grant) => grant.id(),
         };
-        let token = next(sequence);
-        self.pending = Some((
-            token,
-            Pending {
-                session,
-                registration_id: id,
-                sent_at: now,
-            },
-        ));
-        Some(Request {
-            token,
+        let request = Request {
+            token: next(sequence),
             session,
             registration: Registration {
                 final_peer_id: gateway,
                 target,
                 registration_id: id,
             },
-        })
+        };
+        self.pending = Some(Exchange {
+            request,
+            sent: None,
+        });
+        Some(request)
     }
 
     fn state(&self) -> State {
@@ -201,11 +225,20 @@ fn next(sequence: &mut u64) -> u64 {
     id
 }
 
+fn granted_id(outcome: Result<PendingOutcome, Reason>) -> Option<u64> {
+    match outcome {
+        Ok(PendingOutcome::Active(lease)) => Some(lease.id),
+        Ok(PendingOutcome::Renew { id, .. }) => Some(id),
+        Err(_) => None,
+    }
+}
+
 /// 一个网络实例的发起端登记表。子网目的份额包含等待登记及回落的项。
 pub struct Destinations {
     pool: Arc<AtomicUsize>,
     slots: HashMap<Target, Destination>,
     counts: HashMap<Waypoint, usize>,
+    displaced: BTreeMap<u64, DisplacedRequest>,
     sequence: u64,
 }
 
@@ -221,6 +254,7 @@ impl Destinations {
             pool,
             slots: HashMap::new(),
             counts: HashMap::new(),
+            displaced: BTreeMap::new(),
             sequence: 0,
         }
     }
@@ -261,7 +295,7 @@ impl Destinations {
             failure: None,
         };
         let previous = self.slots.insert(target, slot);
-        Ok(previous.map(|mut old| old.take_grant(target)))
+        Ok(previous.map(|old| self.retire(target, old)))
     }
 
     /// 首次子网流量或成员能力确认时创建目的，并记录实际活动。
@@ -324,7 +358,8 @@ impl Destinations {
         if slot
             .pending
             .as_ref()
-            .is_some_and(|(_, pending)| now >= pending.sent_at + LIFETIME)
+            .and_then(|exchange| exchange.sent.as_ref())
+            .is_some_and(|pending| now >= pending.sent_at + LIFETIME)
         {
             slot.pending = None;
             slot.failure = Some(Reason::BidirectionalUnavailable);
@@ -337,8 +372,54 @@ impl Destinations {
         }
     }
 
-    /// 仅处理当前目的、请求和会话的响应。超时传入空会话及空响应。
-    /// 不匹配的响应返回空更新，保留当前状态。
+    /// 完成选路复查并执行需要的撤销后，在实际发送前调用一次。
+    /// 只有当前排队请求可发送。续期已过期时清除该请求，调用方可重新复查。
+    pub fn dispatch(&mut self, request: &Request, now: Instant) -> bool {
+        let target = request.registration.target;
+        let Some(slot) = self.slots.get_mut(&target) else {
+            return false;
+        };
+        if slot.idle(target, now) {
+            return false;
+        }
+        let pending = slot.pending.as_mut();
+        let Some(exchange) = pending.filter(|exchange| exchange.queued(request)) else {
+            return false;
+        };
+        let id = request.registration.registration_id;
+        if id != 0
+            && !slot
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.permits_renewal(id, now))
+        {
+            slot.pending = None;
+            return false;
+        }
+        exchange.sent = Some(Pending {
+            session: request.session,
+            registration_id: id,
+            sent_at: now,
+        });
+        true
+    }
+
+    /// 显式取消尚未发送的当前请求。后续可按回落规则重试。
+    pub fn cancel(&mut self, request: &Request) -> bool {
+        let Some(slot) = self.slots.get_mut(&request.registration.target) else {
+            return false;
+        };
+        let pending = slot.pending.as_ref();
+        if !pending.is_some_and(|exchange| exchange.queued(request)) {
+            return false;
+        }
+        slot.pending = None;
+        slot.failure = Some(Reason::BidirectionalUnavailable);
+        true
+    }
+
+    /// 已发送请求的超时传入空会话及空响应。忽略未发送或不匹配的响应。
+    /// 失效的首次登记响应只可产生撤销，不能改变当前目的状态。
     pub fn finish(
         &mut self,
         target: Target,
@@ -348,28 +429,35 @@ impl Destinations {
         reply: Option<Reply>,
         now: Instant,
     ) -> Update {
-        let Some(slot) = self.slots.get_mut(&target) else {
-            return Update::default();
+        let Some(slot) = self.slots.get_mut(&target).filter(|slot| {
+            slot.pending.as_ref().is_some_and(|exchange| {
+                exchange.request.token == token
+                    && exchange.sent.as_ref().is_some_and(|pending| {
+                        session == Some(pending.session) || (session.is_none() && reply.is_none())
+                    })
+            })
+        }) else {
+            return self.finish_displaced(target, token, session, reply, now);
         };
-        let matches = slot.pending.as_ref().is_some_and(|(expected, pending)| {
-            *expected == token
-                && (session == Some(pending.session) || (session.is_none() && reply.is_none()))
-        });
-        if !matches {
-            return Update::default();
-        }
-        let (_, pending) = slot.pending.take().expect("已匹配待处理请求");
+        let exchange = slot.pending.take().expect("已匹配待处理请求");
+        let pending = exchange.sent.expect("已匹配发送时刻");
         let origin = pending.session;
-        let outcome = pending.finish(session, reply, now);
+        let outcome = if session.is_none()
+            && pending.registration_id == 0
+            && now < pending.sent_at + LIFETIME
+        {
+            Self::remember(&mut self.displaced, exchange.request, slot.scope, pending);
+            Err(Reason::BidirectionalUnavailable)
+        } else {
+            pending.finish(session, reply, now)
+        };
         if slot.route != route || slot.idle(target, now) {
             let mut update = self.refresh(target, route, now);
-            let id = match outcome {
-                Ok(PendingOutcome::Active(lease)) => Some(lease.id),
-                Ok(PendingOutcome::Renew { id, .. }) => Some(id),
-                Err(_) => None,
-            };
-            if let (Some(retired), Some(id)) = (&mut update.retired, id) {
-                retired.revoke = Some((origin, Revoke(id)));
+            if let Some(retired) = &mut update.retired {
+                retired.revoke = granted_id(outcome)
+                    .map(|id| (origin, Revoke(id)))
+                    .or(retired.revoke)
+                    .filter(|(session, revoke)| !self.may_share(*session, revoke.0, None));
             }
             return update;
         }
@@ -401,6 +489,57 @@ impl Destinations {
         }
     }
 
+    fn finish_displaced(
+        &mut self,
+        target: Target,
+        token: u64,
+        session: Option<RequestSession>,
+        reply: Option<Reply>,
+        now: Instant,
+    ) -> Update {
+        let Some(old) = self.displaced.get(&token) else {
+            return Update::default();
+        };
+        let origin = old.pending.session;
+        if now >= old.pending.sent_at + LIFETIME {
+            self.displaced.remove(&token);
+            return Update::default();
+        }
+        if old.request.target != target || session != Some(origin) || reply.is_none() {
+            return Update::default();
+        }
+        let old = self.displaced.remove(&token).expect("已匹配失效登记请求");
+        let Some(id) = granted_id(old.pending.finish(session, reply, now)) else {
+            return Update::default();
+        };
+        if self.may_share(origin, id, Some((target, old.request.final_peer_id))) {
+            return Update::default();
+        }
+        Update {
+            retired: Some(Retired {
+                target,
+                scope: old.scope,
+                revoke: Some((origin, Revoke(id))),
+            }),
+            ..Update::default()
+        }
+    }
+
+    fn may_share(&self, origin: RequestSession, id: u64, key: Option<(Target, u32)>) -> bool {
+        self.slots.iter().any(|(address, slot)| {
+            let Route::Verified {
+                gateway, session, ..
+            } = slot.route
+            else {
+                return false;
+            };
+            // W 的登记键不包含 A 侧路径标识或会话代次。
+            session.identity == origin.identity
+                && (key == Some((*address, gateway))
+                    || slot.grant.as_ref().is_some_and(|grant| grant.id() == id))
+        })
+    }
+
     /// 调用方仅为仍关联到同一登记范围的流更新存活标记。
     pub fn set_has_flows(&mut self, target: Target, scope: u64, has_flows: bool) -> bool {
         let Some(slot) = self.slots.get_mut(&target) else {
@@ -415,12 +554,44 @@ impl Destinations {
 
     /// 移除路径、撤回授权或关闭双向时，立即清理指定目的。
     pub fn remove(&mut self, target: Target) -> Option<Retired> {
-        let mut slot = self.slots.remove(&target)?;
+        let slot = self.slots.remove(&target)?;
         if matches!(target, Target::Subnet(_)) {
             self.release_waypoint(slot.route.waypoint());
             self.pool.fetch_sub(1, Ordering::Relaxed);
         }
-        Some(slot.take_grant(target))
+        Some(self.retire(target, slot))
+    }
+
+    fn retire(&mut self, target: Target, mut slot: Destination) -> Retired {
+        if let Some(Exchange {
+            request,
+            sent: Some(pending),
+        }) = slot.pending.take()
+        {
+            if pending.registration_id == 0 {
+                Self::remember(&mut self.displaced, request, slot.scope, pending);
+            }
+        }
+        slot.take_grant(target)
+    }
+
+    fn remember(
+        displaced: &mut BTreeMap<u64, DisplacedRequest>,
+        request: Request,
+        scope: u64,
+        pending: Pending,
+    ) {
+        if displaced.len() >= MAX_DISPLACED_REQUESTS {
+            displaced.pop_first();
+        }
+        displaced.insert(
+            request.token,
+            DisplacedRequest {
+                scope,
+                request: request.registration,
+                pending,
+            },
+        );
     }
 
     fn release_waypoint(&mut self, waypoint: Waypoint) {
@@ -446,9 +617,13 @@ impl Destinations {
             .iter()
             .filter_map(|(&target, slot)| slot.idle(target, now).then_some(target))
             .collect();
-        idle.into_iter()
+        let retired = idle
+            .into_iter()
             .filter_map(|target| self.remove(target))
-            .collect()
+            .collect();
+        self.displaced
+            .retain(|_, old| now < old.pending.sent_at + LIFETIME);
+        retired
     }
 }
 
