@@ -72,6 +72,7 @@ jobs:
       macos: ${{ steps.changes.outputs.macos }}
       macos_deferred: ${{ steps.changes.outputs.macos_deferred }}
       verified_by_merge_queue: ${{ steps.changes.outputs.verified_by_merge_queue }}
+      verified_tests: ${{ steps.verified.outputs.verified_tests }}
       mesh_upgrade_harness: ${{ steps.upgrade-scope.outputs.changed }}
     steps:
       - name: Checkout
@@ -96,8 +97,8 @@ jobs:
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: bash .github/scripts/ci-merge-queue.sh defer
 
-      # A push to main whose exact commit the merge queue already verified is not
-      # rebuilt. Never applies to release/* branches, tags or manual runs.
+      # Reuse only the queue's exact commit on main. Cache writers still build.
+      # Extra Linux/Windows test reuse requires matching job and step evidence.
       - name: Merge queue run for this commit (push to main)
         id: verified
         if: github.event_name == 'push' && github.ref_type == 'branch' && github.ref == 'refs/heads/main'
@@ -169,8 +170,6 @@ jobs:
     name: Repository policy (fast)
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs:
-      - changes
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -366,6 +365,16 @@ jobs:
           grep -qx 'rust=true' "${shared_output}"
           grep -qx 'full_matrix=true' "${shared_output}"
 
+          # A move into docs must still test the removed source on every affected platform.
+          base_sha="${head_sha}"
+          mkdir -p "${fixture}/docs"
+          git -C "${fixture}" mv crates/control-domain/src/lib.rs docs/example.md
+          git -C "${fixture}" commit --quiet -m move-to-docs
+          head_sha="$(git -C "${fixture}" rev-parse HEAD)"
+          classify_commit "${base_sha}" "${head_sha}" "${fixture}/move.output"
+          grep -qx 'full_matrix=true' "${fixture}/move.output"
+          grep -qx 'docs=true' "${fixture}/move.output"
+
           base_sha="${head_sha}"
           mkdir -p "${fixture}/apps/windows-cli/src"
           echo windows > "${fixture}/apps/windows-cli/src/main.rs"
@@ -489,7 +498,7 @@ jobs:
           grep -qx 'macos_deferred=false' "${push_deferred_output}"
           push_verified_output="${fixture}/push-verified.output"
           classify_event push "${push_verified_output}" VERIFIED_RUN_ID=123456
-          # Classified like any push (Linux and Windows jobs still refresh main's caches); only macOS goes.
+          # Classify as usual. A summary alone still requires all Linux/Windows jobs.
           grep -qx 'change_source=diff' "${push_verified_output}"
           grep -qx 'verified_by_merge_queue=123456' "${push_verified_output}"
           grep -qx 'apple=true' "${push_verified_output}"
@@ -598,6 +607,9 @@ jobs:
           grep -qx 'verified_by_merge_queue=' "${tag_verified_output}"
           grep -qx 'macos=true' "${tag_verified_output}"
 
+      - name: macOS mesh build and installer orchestration contracts
+        run: python3 .github/scripts/test-ci-mesh-macos.py
+
       # The merge queue helper against a stand-in gh, and the workflow text the
       # merge queue flow depends on (AGENT.md「合并队列」).
       - name: Merge queue contracts
@@ -621,9 +633,6 @@ jobs:
     name: Detect project types
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs:
-      - changes
-      - policy-fast
     outputs:
       go: ${{ steps.detect.outputs.go }}
       rust: ${{ steps.detect.outputs.rust }}
@@ -653,7 +662,7 @@ jobs:
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
 
-          echo "Project detection is informational only; job execution is governed by changed paths."
+          echo "Platform jobs also require matching changed paths."
 
   workspace-smoke:
     name: Workspace smoke (${{ matrix.os }})
@@ -662,15 +671,20 @@ jobs:
     needs:
       - changes
       - policy-fast
+      - detect-projects
+    # The Rust matrix verifies these files before toolchain setup. Keep this
+    # fallback for checkouts without a Rust workspace, including Go-only ones.
     if: >-
       ${{
-        needs.changes.outputs.full_matrix == 'true' ||
-        needs.changes.outputs.go == 'true' ||
-        needs.changes.outputs.rust == 'true' ||
-        needs.changes.outputs.windows == 'true' ||
-        needs.changes.outputs.linux == 'true' ||
-        needs.changes.outputs.apple == 'true' ||
-        needs.changes.outputs.ios == 'true'
+        needs.detect-projects.outputs.rust != 'true' && (
+          needs.changes.outputs.full_matrix == 'true' ||
+          needs.changes.outputs.go == 'true' ||
+          needs.changes.outputs.rust == 'true' ||
+          needs.changes.outputs.windows == 'true' ||
+          needs.changes.outputs.linux == 'true' ||
+          needs.changes.outputs.apple == 'true' ||
+          needs.changes.outputs.ios == 'true'
+        )
       }}
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
@@ -681,12 +695,7 @@ jobs:
 
       - name: Verify workspace
         shell: bash
-        run: |
-          set -euo pipefail
-          test -f README.md
-          test -f AGENT.md
-          test -f LICENSE
-          find . -maxdepth 3 -type f | sort | sed -n '1,160p'
+        run: bash .github/scripts/verify-ci-workspace.sh
 
   go-build-test:
     name: Go build and test
@@ -867,6 +876,11 @@ jobs:
         with:
           submodules: true
 
+      - name: Verify workspace
+        timeout-minutes: 10
+        shell: bash
+        run: bash .github/scripts/verify-ci-workspace.sh
+
       - name: Setup Windows C toolchain
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
@@ -931,6 +945,7 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     needs:
       - changes
       - policy-fast
@@ -952,17 +967,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each entry is tested alone, including the empty feature set. Keep
-        # the larger feature builds on separate runners to balance the shards.
-        include:
-          - shard: mesh
-            features: [mesh, dns-quic, tuic, wireguard]
-          - shard: scripts
-            features: ["", http, local-proxy, scripts]
-          - shard: mitm
-            features: [dns-tls, iwan, mitm, socks, trojan]
-          - shard: proxies
-            features: [hysteria2, mieru, shadowsocks, snell, vless, vmess]
+        # Only mesh populates the shared cache on main.
+        shard: ${{ fromJSON(needs.changes.outputs.verified_tests == 'true' && '["mesh"]' || '["mesh","scripts","mitm","proxies"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -984,17 +990,23 @@ jobs:
       - name: Lint and test each protocol feature alone
         shell: bash
         env:
-          FEATURE_SETS: ${{ toJSON(matrix.features) }}
+          SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          # Read the JSON array without dropping its empty-string feature set.
-          feature_sets="$(jq -r '.[]' <<< "${FEATURE_SETS}")"
-          while IFS= read -r features; do
+          # Test each entry alone, including the empty feature set.
+          case "${SHARD}" in
+            mesh) feature_sets=(mesh dns-quic tuic wireguard) ;;
+            scripts) feature_sets=("" http local-proxy scripts) ;;
+            mitm) feature_sets=(dns-tls iwan mitm socks trojan) ;;
+            proxies) feature_sets=(hysteria2 mieru shadowsocks snell vless vmess) ;;
+            *) exit 1 ;;
+          esac
+          for features in "${feature_sets[@]}"; do
             echo "::group::engine-embedded features=[${features}]"
             cargo clippy --locked -p engine-embedded --no-default-features --features "${features}" --all-targets -- -D warnings
             cargo test --locked -p engine-embedded --no-default-features --features "${features}" --tests
             echo "::endgroup::"
-          done <<< "${feature_sets}"
+          done
 
       - name: Lint and test the mesh outbound
         if: matrix.shard == 'mesh'
@@ -1232,6 +1244,7 @@ jobs:
       # root and /dev/net/tun, which this runner has; the program is the
       # static x86_64 build above.
       - name: Device identity switch (root, system user)
+        if: needs.changes.outputs.verified_tests != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1240,6 +1253,7 @@ jobs:
             "${RUNNER_TEMP}/mesh-privdrop"
 
       - name: Device address conflict and reassignment (namespaces)
+        if: needs.changes.outputs.verified_tests != 'true'
         timeout-minutes: 7
         run: |
           sudo python3 .github/scripts/mesh-e2e/device-address-reassignment.py \
@@ -1251,6 +1265,7 @@ jobs:
       # local origin whose private CA the runner trusts. Node builds are a
       # stand-in, the real one does not list `run` yet (see the script).
       - name: Node installer (Linux, systemd)
+        if: needs.changes.outputs.verified_tests != 'true'
         timeout-minutes: 8
         shell: bash
         run: |
@@ -1270,8 +1285,8 @@ jobs:
       - policy-fast
       - detect-projects
     # The release form of anixops-mesh for macOS and Windows, built with the
-    # script the release workflow uses. One macOS job builds both Apple targets
-    # one after the other; a pull request defers it to the merge queue (the
+    # script the release workflow uses. One Mac builds both Apple targets and
+    # runs the launchd checks; a pull request defers it to the merge queue (the
     # matrix then holds only the Windows entries, see detect-ci-changes.sh).
     if: >-
       ${{
@@ -1304,17 +1319,20 @@ jobs:
           key: mesh-node-${{ matrix.label }}
           save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
 
+      - name: Build both macOS targets and test device service and node installer (launchd)
+        if: runner.os == 'macOS'
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: python3 .github/scripts/ci-mesh-macos.py
+
       - name: Build anixops-mesh
+        if: runner.os == 'Windows'
         shell: bash
         env:
           TARGETS: ${{ matrix.targets }}
         run: |
           set -euo pipefail
-          for target in ${TARGETS}; do
-            echo "::group::${target}"
-            .github/scripts/build-mesh-node.sh "${target}" ci dist/mesh-node
-            echo "::endgroup::"
-          done
+          .github/scripts/build-mesh-node.sh "${TARGETS}" ci dist/mesh-node
 
       # The release ships wintun.dll beside the Windows program: the pinned
       # package and the architecture of each DLL are checked here first.
@@ -1328,41 +1346,15 @@ jobs:
           $arch = if ($env:TARGET -like "aarch64-*") { "arm64" } else { "amd64" }
           & .github/scripts/fetch-wintun.ps1 -Destination (Join-Path $env:RUNNER_TEMP "wintun") -Arch $arch
 
-      # The device without the Agent on the runner's own architecture:
-      # install as a launchd daemon or Windows service, enroll against a
-      # stand-in for Control (private CA), report, revoke the token,
-      # uninstall (docs/deploy/mesh-device.md).
-      - name: Device service smoke test (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          TARGET: aarch64-apple-darwin
-        run: |
-          set -euo pipefail
-          .github/scripts/mesh-device-smoke-macos.sh "${PWD}/dist/mesh-node/anixops-mesh-ci-${TARGET}" "${RUNNER_TEMP}/mesh-device"
-
-      # install-macos.sh for real as root against launchd: the same cases as
-      # on Linux (mesh-node-installer-test.sh), including installation over
-      # the running daemon.
-      - name: Node installer (macOS, launchd)
-        if: runner.os == 'macOS'
-        timeout-minutes: 8
-        shell: bash
-        env:
-          TARGET: aarch64-apple-darwin
-        run: |
-          set -euo pipefail
-          .github/scripts/mesh-node-installer-test.sh "${PWD}/dist/mesh-node/anixops-mesh-ci-${TARGET}" "${RUNNER_TEMP}/mesh-node-installer"
-
       - name: Device service smoke certificates (Windows)
-        if: matrix.targets == 'x86_64-pc-windows-msvc'
+        if: matrix.targets == 'x86_64-pc-windows-msvc' && needs.changes.outputs.verified_tests != 'true'
         shell: bash
         run: |
           set -euo pipefail
           .github/scripts/mesh-device-certs.sh "${RUNNER_TEMP}/mesh-device/certs"
 
       - name: Device service smoke test (Windows)
-        if: matrix.targets == 'x86_64-pc-windows-msvc'
+        if: matrix.targets == 'x86_64-pc-windows-msvc' && needs.changes.outputs.verified_tests != 'true'
         shell: pwsh
         env:
           TARGET: ${{ matrix.targets }}
@@ -1381,14 +1373,14 @@ jobs:
       # 5.1. Runs on the x86_64 job only: the stand-in is built for this
       # runner. See .github/scripts/mesh-node-installer-test-windows.ps1.
       - name: Node installer certificates (Windows)
-        if: matrix.targets == 'x86_64-pc-windows-msvc'
+        if: matrix.targets == 'x86_64-pc-windows-msvc' && needs.changes.outputs.verified_tests != 'true'
         shell: bash
         run: |
           set -euo pipefail
           .github/scripts/mesh-device-certs.sh "${RUNNER_TEMP}/mesh-node-installer/certs"
 
       - name: Node installer test (Windows)
-        if: matrix.targets == 'x86_64-pc-windows-msvc'
+        if: matrix.targets == 'x86_64-pc-windows-msvc' && needs.changes.outputs.verified_tests != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1412,6 +1404,7 @@ jobs:
     # what is dropped.
     if: >-
       ${{
+        needs.changes.outputs.verified_tests != 'true' &&
         needs.detect-projects.outputs.rust == 'true' &&
         (
           needs.changes.outputs.full_matrix == 'true' ||
@@ -1490,6 +1483,7 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     needs:
       - changes
       - policy-fast
@@ -1619,6 +1613,7 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
       XRAY_VERSION: latest
       SINGBOX_VERSION: latest
       HYSTERIA_VERSION: latest
@@ -1858,6 +1853,7 @@ jobs:
           CHANGE_MACOS: ${{ needs.changes.outputs.macos }}
           CHANGE_MACOS_DEFERRED: ${{ needs.changes.outputs.macos_deferred }}
           VERIFIED_BY_MERGE_QUEUE: ${{ needs.changes.outputs.verified_by_merge_queue }}
+          VERIFIED_TESTS: ${{ needs.changes.outputs.verified_tests }}
           EVENT_NAME: ${{ github.event_name }}
           DETECTED_GO: ${{ needs.detect-projects.outputs.go }}
           DETECTED_RUST: ${{ needs.detect-projects.outputs.rust }}
@@ -1903,6 +1899,8 @@ jobs:
                 "${CHANGE_APPLE}" == true) ]]; then
             rust_required=true
             audit_required=true
+            # Verify workspace is a required step in each Rust test matrix job.
+            workspace_required=false
           fi
           if [[ "${CHANGE_FULL_MATRIX}" == true || "${CHANGE_RUST}" == true ]]; then
             reality_interop_required=true
@@ -1936,8 +1934,19 @@ jobs:
           elif [[ "${CHANGE_MACOS}" != true && -z "${VERIFIED_BY_MERGE_QUEUE}" ]]; then
             gate_failures+=("macOS jobs were disabled without a merge queue deferral")
           fi
-          if [[ -n "${VERIFIED_BY_MERGE_QUEUE}" && "${EVENT_NAME}" != push ]]; then
+          if [[ -n "${VERIFIED_BY_MERGE_QUEUE}" && ( "${EVENT_NAME}" != push || "${GITHUB_REF}" != refs/heads/main ) ]]; then
             gate_failures+=("merge queue verification applies only to a push to main")
+          fi
+
+          bridge_required="${rust_required}"
+          reused_tests=none
+          if [[ "${VERIFIED_TESTS}" == true ]]; then
+            if [[ "${EVENT_NAME}" != push || "${GITHUB_REF}" != refs/heads/main || ! "${VERIFIED_BY_MERGE_QUEUE}" =~ ^[0-9]+$ ]]; then
+              gate_failures+=("test reuse requires a verified merge queue run on main")
+            else
+              bridge_required=false
+              reused_tests="protocol shards (scripts, mitm, proxies), nftables, Linux and Windows device and installer tests (run ${VERIFIED_BY_MERGE_QUEUE})"
+            fi
           fi
 
           # JavaScriptCore conformance and the iOS static libraries run only on macOS runners.
@@ -2006,7 +2015,7 @@ jobs:
           record_job "Protocol feature matrix" "${RESULT_PROTOCOL_FEATURES}" "${rust_required}"
           record_job "Mesh node static build" "${RESULT_MESH_NODE_STATIC}" "${rust_required}"
           record_job "Mesh node desktop build" "${RESULT_MESH_NODE_DESKTOP}" "${rust_required}"
-          record_job "Mesh external bridge (nftables)" "${RESULT_MESH_BRIDGE_NETNS}" "${rust_required}"
+          record_job "Mesh external bridge (nftables)" "${RESULT_MESH_BRIDGE_NETNS}" "${bridge_required}"
           record_job "JavaScriptCore script conformance" "${RESULT_SCRIPT_RUNTIME_JSC}" "${jsc_required}"
           record_job "iOS runtime static libraries" "${RESULT_IOS_RUNTIME_LIBS}" "${ios_runtime_job_required}"
           record_job "Extended checks (fuzz, client interop)" "${RESULT_EXTENDED_CHECKS}" "${extended_required}"
@@ -2044,6 +2053,7 @@ jobs:
             echo "| Skipped jobs | $(join_list "${skipped_jobs[@]}") |"
             echo "| macOS jobs not run here (deferred or verified in merge queue) | $(join_list "${deferred_jobs[@]}") |"
             echo "| Verified by merge queue run | ${VERIFIED_BY_MERGE_QUEUE:-none} |"
+            echo "| Linux/Windows tests verified in queue | ${reused_tests} |"
             echo "| Failed jobs | $(join_list "${failed_jobs[@]}") |"
             echo "| Next action | ${next_action} |"
             echo
@@ -2068,7 +2078,7 @@ jobs:
             echo "| Repository policy (fast) | true | ${RESULT_POLICY_FAST} |"
             echo "| Repository policy | true | ${RESULT_POLICY_FULL} |"
             echo "| Detect project types | true | ${RESULT_DETECT_PROJECTS} |"
-            echo "| Workspace smoke | ${workspace_required} | ${RESULT_WORKSPACE_SMOKE} |"
+            echo "| Standalone workspace smoke (otherwise in Rust build and test) | ${workspace_required} | ${RESULT_WORKSPACE_SMOKE} |"
             echo "| Go build and test | ${go_required} | ${RESULT_GO_BUILD_TEST} |"
             echo "| Rust build and test | ${rust_required} | ${RESULT_RUST_BUILD_TEST} |"
             echo "| Rust format and lint | ${rust_required} | ${RESULT_RUST_LINT} |"
@@ -2077,7 +2087,7 @@ jobs:
             echo "| Protocol feature matrix | ${rust_required} | ${RESULT_PROTOCOL_FEATURES} |"
             echo "| Mesh node static build | ${rust_required} | ${RESULT_MESH_NODE_STATIC} |"
             echo "| Mesh node desktop build | ${rust_required} | ${RESULT_MESH_NODE_DESKTOP} |"
-            echo "| Mesh external bridge (nftables) | ${rust_required} | ${RESULT_MESH_BRIDGE_NETNS} |"
+            echo "| Mesh external bridge (nftables) | ${bridge_required} | ${RESULT_MESH_BRIDGE_NETNS} |"
             echo "| JavaScriptCore script conformance | ${jsc_required} | ${RESULT_SCRIPT_RUNTIME_JSC} |"
             echo "| iOS runtime static libraries | ${ios_runtime_job_required} | ${RESULT_IOS_RUNTIME_LIBS} |"
             echo "| Extended checks (fuzz, client interop) | ${extended_required} | ${RESULT_EXTENDED_CHECKS} |"

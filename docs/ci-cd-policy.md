@@ -18,7 +18,7 @@
 #### Fast CI、Full CI 与路径门控
 
 整体验证分为 Fast CI、Full CI 和下文独立的 Release CI；`ci.yml` 保留顶层 `CI summary`
-作为稳定的最终门禁名称。启动顺序：
+作为稳定的最终门禁名称。`changes`、`policy-fast` 和 `detect-projects` 并行启动，平台任务仍等路径分类和快速策略检查通过。
 
 1. `changes`：根据 PR base/head、push before/head 或触发类型计算变更范围，输出 `docs`、
    `governance`、`go`、`rust`、`windows`、`linux`、`ios`、`apple`、`workflow`、
@@ -28,8 +28,8 @@
    manifest、已提交的 `Cargo.lock`、本地构建产物、签名/私钥文件、明显凭据模式和 workflow 入口。
 3. `policy-full`：运行 `.github/scripts/verify-repository-policy.sh full`，只保留脚本内的少量状态 marker；
    逐句检查文档与源码字符串的内联断言已删除（行为由 Rust 测试验证）；只依赖 `changes`，与 `policy-fast` 和平台验证并行，不作为平台 job 的串行前置条件。
-4. `detect-projects`：检测 Go、Rust 项目，仅作信息参考；实际 job 执行完全由
-   `changes` 的路径分类决定，不因“仓库存在 Cargo.toml”就无条件运行全部 Rust 平台。
+4. `detect-projects` 检测 Go、Rust 项目，结合 `changes` 路径分类选择平台。
+   各平台的 `rust-build-test` 在安装工具链前执行工作区检查。没有 Rust 项目时，由独立的 `workspace-smoke` 矩阵执行同一脚本。
 
 路径门控：
 
@@ -159,7 +159,19 @@ sing-box 的 `naive` 出站要从二进制同目录加载 release 包里的 `lib
 
 CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 run。`main`、tag、手动触发和合并队列（`merge_group`）的 run 不会被取消，保证每个合并提交都有完整的验证结果。
 
-启用合并队列后：pull request 上 `changes` 作业输出 `macos=false`、`macos_deferred=true`，去掉 `validation_matrix` 与 `mesh-node-desktop` 里的 macOS 项并跳过 `script-runtime-jsc`、`ios-runtime-static-libs`，`CI summary` 把它们记为“deferred to merge queue”；`merge_group` 运行与 PR 相同的分类（`base_sha..head_sha`），所有选中的任务都必须通过。推迟适用于指向 `main` 的 PR 和叠放 PR（base 不是 `release/*`，且 `rules/branches/<base>` 为空、`branches/<base>` 的 `protected` 为 `false`）；检测队列（`rules/branches/main` 中存在 `merge_queue` 规则）失败、规则不存在、base 受保护或查询失败、或 PR 带 `ci:apple` 标签时不推迟。推送到 `main` 的提交若已有同一 SHA 且 `CI summary` 成功的 `merge_group` run，则照常分类并运行 Linux 和 Windows 任务（它们在 `main` 上保存构建缓存），只去掉 macOS 任务（`verified_by_merge_queue`，`CI summary` 记为 verified in merge queue run N）；tag、`release/*` 和手动触发不适用。`schedule`（每天 02:47 UTC，仅默认分支）运行与手动触发相同的完整矩阵并允许保存缓存，用来刷新 macOS 缓存。发布门禁（`release-ci-gate`）同样接受该 `merge_group` run，但不接受 `schedule` 的 run。
+启用合并队列后：pull request 上 `changes` 作业输出 `macos=false`、`macos_deferred=true`，去掉 `validation_matrix` 与 `mesh-node-desktop` 里的 macOS 项并跳过 `script-runtime-jsc`、`ios-runtime-static-libs`，`CI summary` 把它们记为“deferred to merge queue”；`merge_group` 运行与 PR 相同的分类（`base_sha..head_sha`），所有选中的任务都必须通过。推迟适用于指向 `main` 的 PR 和叠放 PR（base 不是 `release/*`，且 `rules/branches/<base>` 为空、`branches/<base>` 的 `protected` 为 `false`）；检测队列（`rules/branches/main` 中存在 `merge_queue` 规则）失败、规则不存在、base 受保护或查询失败、或 PR 带 `ci:apple` 标签时不推迟。
+
+`main` 的 push 照常分类。仅在同仓库、同一 SHA、来自 `gh-readonly-queue/main/` 的最新 `merge_group` CI 及其 `CI summary` 均成功时，才复用 macOS 结果（`verified_by_merge_queue`）。CI 核对运行 ID、尝试编号、提交 SHA 和返回数量。API 失败、分页不完整或身份不匹配时照常执行。
+
+Linux 和 Windows 仍执行构建、缓存写入、工作区测试、依赖审计和互通检查。若同一次队列运行还提供下列每个作业及其关键步骤唯一且成功的记录，`main` 才复用这些测试结果（`verified_tests`）。缺失、重复、跳过或未完成的步骤都会让整组测试重跑。可在 `CI summary` 查看复用范围和运行编号。
+
+- 协议分片 `scripts`、`mitm`、`proxies`。写入共享缓存的 `mesh` 分片始终运行。
+- Linux 网络命名空间中的 nftables、root 目录权限检查，以及设备身份切换、地址冲突和 systemd 安装验证。
+- Windows x86_64 的设备服务与安装验证。
+
+macOS 桌面作业先构建原生 arm64 程序，再并行构建 Intel 版本和验证原生程序。两个 launchd 测试仍按顺序运行，安装测试保留 8 分钟上限。任一目标或测试失败都会阻止合并。
+
+tag、`release/*` 和手动触发均不复用队列结果。`schedule`（每天 02:47 UTC，仅默认分支）运行与手动触发相同的平台矩阵并允许保存缓存，用来刷新 macOS 缓存。发布门禁（`release-ci-gate`）同样接受该 `merge_group` run，但不接受 `schedule` 的 run。
 
 #### 分层 CI（2026-12-06 决定）
 
@@ -197,8 +209,8 @@ CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 ru
   - Rust：`Swatinem/rust-cache` 缓存 cargo registry、git 依赖和 `target/`。key 由 job、runner OS 与架构、rustc
     版本、相关 `CARGO_*` 环境变量、`Cargo.lock`、`Cargo.toml`、`.cargo/config.toml` 与 `rust-toolchain` 决定。
     只有成功的 run 保存缓存。Rust 验证 job 设置 `CARGO_INCREMENTAL=0`。
-  - Rust 缓存只由 `main` 的 push run 写入（`save-if`），pull request 只恢复不保存，避免各 PR 分支在仓库缓存配额内
-    互相驱逐。Windows 的 `rust-build-test` 使用 `shared-key: windows-gnu`；格式与 clippy 在并行的 `rust-lint` 作业里运行，使用独立的缓存键（`windows-gnu-lint` / `lint`），不再串在 `rust-build-test` 之前。`rust-build-test` 设置 `CARGO_PROFILE_DEV_DEBUG=0`（只去掉调试符号，测试集、debug assertions 与溢出检查不变），降低 Windows GNU 逐个测试二进制链接的耗时。
+  - Rust 缓存只由 `main` 的 push 和 schedule run 写入（`save-if`），pull request 只恢复不保存，避免各 PR 分支在仓库缓存配额内
+    互相驱逐。Windows 的 `rust-build-test` 使用 `shared-key: windows-gnu`；格式与 clippy 在并行的 `rust-lint` 作业里运行，使用独立的缓存键（`windows-gnu-lint` / `lint`），不再串在 `rust-build-test` 之前。`rust-build-test`、`script-runtime-jsc`、`protocol-features` 和 `reality-interop` 设置 `CARGO_PROFILE_DEV_DEBUG=0`，去掉调试符号以减少编译和链接开销。测试集、debug assertions、溢出检查和发布配置保持不变。
   - CI 工具：`cargo-audit` 通过 `taiki-e/install-action` 安装预编译二进制。
   - Go：`setup-go` 的模块缓存。
 - 禁止的缓存：
