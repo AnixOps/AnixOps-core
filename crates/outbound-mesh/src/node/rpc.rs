@@ -340,7 +340,16 @@ impl Node {
                 // Only a direct neighbour synchronises with this node.
                 let request =
                     SyncRouteRequest::decode(&request.request).map_err(|_| RpcError::Decode)?;
+                let traced = crate::route::sync_debug::enabled().then(|| {
+                    (
+                        crate::route::sync_debug::request_received(from, &request),
+                        request.my_peer_id,
+                    )
+                });
                 let response = self.sync.on_request(from, request, now);
+                if let Some((received, claimed)) = traced {
+                    crate::route::sync_debug::request_handled(from, &received, claimed, &response);
+                }
                 self.refresh_routes(now);
                 Ok(response.encode())
             }
@@ -398,6 +407,12 @@ impl Node {
             return;
         }
         if outgoing.kind == CallKind::SyncRoute && from != neighbour {
+            if crate::route::sync_debug::enabled() {
+                crate::route::sync_debug::dropped(
+                    from,
+                    "response over another neighbour's connection",
+                );
+            }
             self.counters.dropped += 1;
             return;
         }
@@ -434,6 +449,13 @@ impl Node {
                 let response = result
                     .and_then(|bytes| SyncRouteResponse::decode(&bytes).ok())
                     .ok_or(Failure::Error);
+                if crate::route::sync_debug::enabled() {
+                    crate::route::sync_debug::response_received(
+                        from,
+                        outgoing.batch,
+                        response.as_ref().ok(),
+                    );
+                }
                 if let Ok(Some(Notice::DuplicatePeerId)) =
                     self.sync
                         .on_response(from, outgoing.batch, response, rng, now)
