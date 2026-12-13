@@ -26,6 +26,7 @@ fn settings(member: u8, secure: bool) -> MeshSettings {
         relay: true,
         waypoint_relay: false,
         bidirectional_waypoint: Default::default(),
+        auto_address: None,
         listen: Vec::new(),
         stun: Vec::new(),
         p2p: false,
