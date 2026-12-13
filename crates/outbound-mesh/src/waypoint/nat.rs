@@ -63,7 +63,7 @@ static PROCESS_BUDGET: LazyLock<Budget> = LazyLock::new(Budget::default);
 impl Budget {
     fn reserve(&self) -> bool {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 (used < MAX_ENTRIES).then_some(used + 1)
             })
             .is_ok()
