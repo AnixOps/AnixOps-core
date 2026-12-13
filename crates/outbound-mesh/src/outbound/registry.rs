@@ -256,9 +256,7 @@ impl RegistryError {
                 ("resource_exhausted", "managed tunnel route history is full")
             }
             Self::ProfileReadOnly => ("not_allowed", "配置文件网络只读"),
-            Self::InvalidPaths(reason) | Self::RelayRefused(reason) => {
-                ("invalid_argument", reason)
-            }
+            Self::InvalidPaths(reason) | Self::RelayRefused(reason) => ("invalid_argument", reason),
             Self::TooManyOverrides => (
                 "invalid_argument",
                 "the network already has 256 subnet route overrides",

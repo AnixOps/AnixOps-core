@@ -57,7 +57,10 @@ pub enum Command {
         network: String,
         policy: RoutePolicy,
     },
-    SetRelay { network: String, enabled: bool },
+    SetRelay {
+        network: String,
+        enabled: bool,
+    },
 }
 
 /// The command name of a request; every other field is skipped unread.
