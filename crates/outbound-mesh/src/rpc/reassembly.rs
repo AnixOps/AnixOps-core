@@ -75,6 +75,9 @@ pub struct Reassembler {
     bytes: usize,
 }
 
+/// A complete call with the session and direct connection every piece shared.
+pub(crate) type Bound = (Call, Option<RequestSession>, Option<u64>);
+
 impl Reassembler {
     pub fn new() -> Self {
         Self::default()
@@ -132,7 +135,7 @@ impl Reassembler {
         now: Instant,
         session: Option<RequestSession>,
         direct: Option<u64>,
-    ) -> Result<Option<(Call, Option<RequestSession>, Option<u64>)>, Dropped> {
+    ) -> Result<Option<Bound>, Dropped> {
         if piece.from_peer != source {
             return Err(Dropped::WrongSource);
         }
