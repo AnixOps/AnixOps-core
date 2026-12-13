@@ -44,7 +44,7 @@
 
 `outbound-mesh/src/node/data.rs` 按 §14.1 关联通告子网的下游 ICMP 错误。关联只使用现有 Data 报文，无迁移期或移除条件。
 
-`engine-embedded/src/echo/transport/` 的 UDP 与 TCP 探测分类遵循 §14.1。跳数预算足以覆盖协议终点跳数上界的报文直接交给本地栈，组网子网定向广播沿用普通转发。两种绕行均为常规行为，无迁移期或移除条件。
+`engine-embedded/src/echo/transport/` 的 UDP 与 TCP 探测分类遵循 §14.1。跳数预算足以覆盖协议终点跳数上界的 UDP 报文直接交给本地栈，组网子网定向广播沿用普通转发；到达终点的初始 TCP SYN 先完成出站握手再交本地栈（`echo/transport/handshake.rs`）。这些均为常规行为，无迁移期或移除条件。
 
 ## 版本承诺中的例外（不是代码，供移除时对照）
 

@@ -37,8 +37,9 @@ impl TcpOutbound for StalledClassifier {
         "sample-peer"
     }
 
+    // A normal SYN is held for this handshake, then released.
     fn connect<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
-        Box::pin(async { Err(io::Error::other("unexpected dial")) })
+        Box::pin(async { Ok(Box::new(tokio::io::duplex(64).0) as BoxStream) })
     }
 
     fn is_mesh_broadcast(&self, dst: IpAddr) -> bool {

@@ -109,7 +109,7 @@
 
 组网路径探测由 `engine-embedded` 核验本机来源并生成同族错误引用，`outbound-mesh` 负责选路、限额及匹配当次回执。合同以[组网协议 §14.1](protocols/intranet-mesh.md#141-路径探测)为准。
 
-`engine-embedded/src/echo/transport/` 与 `echo/transport.rs` 在原始 IP 入口识别 UDP 高位目的端口和初始 TCP SYN，通过 `engine-outbound` 的 `TcpOutbound::transport_hop` 查验中间跳。分片、组网子网定向广播和跳数预算足以覆盖协议终点跳数上界的原包沿用常规本地栈。`echo/transport/saturation.rs` 覆盖分类饱和、并发查路和网关跳数边界。评审核对两条组网路由入口、限额共用、探测静默和 ICMP 原包引用。
+`engine-embedded/src/echo/transport/` 与 `echo/transport.rs` 在原始 IP 入口识别 UDP 高位目的端口和初始 TCP SYN，通过 `engine-outbound` 的 `TcpOutbound::transport_hop` 查验中间跳。分片、组网子网定向广播和跳数预算足以覆盖协议终点跳数上界的原包沿用常规本地栈。`echo/transport/handshake.rs` 保存已被暂存的 TCP 握手（按应用与目的端点、初始序号去重，出站成功后才把 SYN 交本地栈，被接受的流复用该出站连接），并决定失败时的 RST、ICMP 不可达或静默；`tunnel.rs` 的接受循环只在认领时读取它。`echo/transport/saturation.rs` 覆盖分类饱和、并发查路和网关跳数边界，`terminal_tests.rs` 覆盖终点应答。评审核对两条组网路由入口、限额共用、探测静默和 ICMP 原包引用。
 
 首次路径查询与驱动就绪等待共用请求期限。完成回显后重新核对有效路径。`outbound-mesh/src/outbound/stack/probe_tests.rs` 覆盖驱动启动和在途路径变更。
 
