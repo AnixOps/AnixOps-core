@@ -77,6 +77,8 @@ pub mod local_proxy;
 #[cfg(feature = "mesh")]
 pub(crate) mod mesh;
 #[cfg(feature = "mesh")]
+pub mod mesh_coexist;
+#[cfg(feature = "mesh")]
 pub mod mesh_host;
 pub mod metrics;
 #[cfg(feature = "mitm")]
