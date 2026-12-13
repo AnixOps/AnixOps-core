@@ -145,7 +145,7 @@ impl Rig {
     async fn assert_quiet(&mut self) {
         sleep(QUIET).await;
         assert!(
-            self.forwarded.try_next().is_err(),
+            self.forwarded.try_recv().is_err(),
             "nothing reaches the stack"
         );
         assert!(self.replies.try_recv().is_err(), "nothing is answered");
