@@ -153,6 +153,7 @@ pub(super) fn fill_running(
         .paths
         .iter()
         .map(|path| ManagedPath {
+            bidirectional: path.bidirectional,
             id: path.id.clone(),
             target: match path.target {
                 PathTarget::Peer(address) => ManagedPathTarget::Peer(address),

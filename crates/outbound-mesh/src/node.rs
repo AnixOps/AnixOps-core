@@ -41,8 +41,7 @@ use crate::config::{
 use crate::direct::{self, Connector};
 use crate::dns::intercept::Interceptor;
 use crate::dns::{Names, NetworkView};
-use crate::legacy::keys::digest;
-use crate::legacy::LegacyCipher;
+use crate::legacy::{keys::digest, LegacyCipher};
 use crate::link::{self, CloseReason, Crypto, Dropped, Handshaking, Link, Refusal, Step, Up};
 use crate::nat::{self, Endpoint, Nat};
 use crate::net::IpNet;
@@ -60,8 +59,7 @@ use crate::secure::messages::Action as SessionAction;
 use crate::secure::noise::{KeyPair, LEN};
 use crate::secure::session::{Namespace, SessionKey, Sessions};
 use crate::waypoint::{self, Capabilities};
-use crate::wire::header::relay_in_place;
-use crate::wire::{flags, packet_type, NodeHeader, HEADER_LEN};
+use crate::wire::{flags, header::relay_in_place, packet_type, NodeHeader, HEADER_LEN};
 
 /// The driver's name for one connection.
 pub type ConnId = u64;
@@ -515,8 +513,7 @@ struct RouteCache {
     latency: Option<BTreeMap<u32, Route>>,
 }
 
-/// Routes from any node of the topology, with the latencies the centre
-/// measured (spec §13).
+/// 按中心测得的时延计算指定起点的路由（§13）。
 fn routes_from(
     sync: &RouteSync,
     peer_map: &GlobalPeerMap,
@@ -540,8 +537,8 @@ struct NodeFacts<'a> {
     metric: Metric,
     own: BTreeMap<u32, Route>,
     direct: BTreeSet<u32>,
-    unverified_direct: bool,
-    /// Routes from other nodes, computed when first asked.
+    secure_mode: bool,
+    has_native_keys: bool,
     others: RefCell<BTreeMap<u32, BTreeMap<u32, Route>>>,
 }
 
@@ -565,8 +562,8 @@ fn node_facts<'a>(
         metric,
         own: routes_from(sync, peer_map, id, metric),
         direct: conns.values().filter_map(|conn| conn.peer).collect(),
-        unverified_direct: settings.security == SecurityMode::ForwardSecrecy
-            && settings.native_keys.is_none(),
+        secure_mode: settings.security == SecurityMode::ForwardSecrecy,
+        has_native_keys: settings.native_keys.is_some(),
         others: RefCell::new(BTreeMap::new()),
     }
 }
@@ -620,17 +617,21 @@ impl Facts for NodeFacts<'_> {
         routes.get(&to).map(|route| route.hops)
     }
 
-    fn advertiser(&self, subnet: &IpNet) -> Option<u32> {
-        self.routes
-            .lookup_by(subnet.network(), |peer| {
-                self.own.get(&peer.0).map(|route| route.hops)
-            })
-            .ok()
-            .map(|peer| peer.0)
+    fn advertiser(&self, subnet: &IpNet, bidirectional: bool) -> Option<u32> {
+        let hops = |peer: PeerId| self.own.get(&peer.0).map(|route| route.hops);
+        let peer = if bidirectional {
+            self.routes.sole_advertiser(*subnet, hops)?
+        } else {
+            self.routes.lookup_by(subnet.network(), hops).ok()?
+        };
+        Some(peer.0)
     }
 
     fn unverified_direct(&self) -> bool {
-        self.unverified_direct
+        self.secure_mode && !self.has_native_keys
+    }
+    fn secure_mode(&self) -> bool {
+        self.secure_mode
     }
 
     fn in_topology(&self, id: u32) -> bool {
@@ -648,8 +649,7 @@ impl Facts for NodeFacts<'_> {
     }
 }
 
-/// The facts of `$node` for its path runtime, borrowing only the fields the
-/// runtime does not live in.
+/// 仅借用路径运行状态以外的字段。
 macro_rules! facts {
     ($node:expr) => {
         node_facts(

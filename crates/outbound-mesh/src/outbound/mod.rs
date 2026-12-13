@@ -57,14 +57,12 @@ fn same_settings(running: &MeshSettings, wanted: &MeshSettings) -> bool {
     running == wanted && running.local_addresses() == wanted.local_addresses()
 }
 
-/// [`same_settings`] apart from the `external_routes` labels and
-/// `region_info` and `address_allocations`, which only affect the snapshot,
-/// and from `routing.paths` and `routing.policy`, which a running network
-/// takes without a restart.
+/// 忽略仅供显示的字段及可热更新的路径、途经点授权和选路策略。
 fn same_but_labels(running: &MeshSettings, wanted: &MeshSettings) -> bool {
     let mut running = running.clone();
     running.copy_display_settings_from(wanted);
     running.paths.clone_from(&wanted.paths);
+    running.bidirectional_waypoint = wanted.bidirectional_waypoint.clone();
     running.route_policy = wanted.route_policy;
     same_settings(&running, wanted)
 }

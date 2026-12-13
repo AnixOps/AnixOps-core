@@ -41,6 +41,9 @@ use crate::dns::{DnsConfig, DnsSettings};
 use crate::net::IpNet;
 use crate::scope::is_intranet_network;
 
+mod bidirectional;
+pub use bidirectional::{BidirectionalWaypoint, WaypointConfig, WaypointGrant};
+
 /// The only `config_version` this build reads.
 pub const CONFIG_VERSION: u32 = 1;
 /// Longest accepted network name, in bytes.
@@ -376,6 +379,8 @@ pub struct NodeConfig {
     /// with a state directory replace it with their own.
     #[serde(default)]
     pub instance_id: Option<String>,
+    #[serde(default)]
+    pub bidirectional_waypoint: WaypointConfig,
 }
 
 /// Secret text, wiped from memory when dropped.
@@ -546,6 +551,9 @@ pub struct PathConfig {
     #[serde(default)]
     pub to_subnet: Option<String>,
     pub via: Vec<IpAddr>,
+    /// 请求双向转发，缺省为 false。
+    #[serde(default)]
+    pub bidirectional: bool,
 }
 
 /// Where a path leads.
@@ -560,6 +568,8 @@ pub struct CustomPath {
     pub target: PathTarget,
     /// Virtual addresses of the waypoints, first hop first.
     pub via: Vec<IpAddr>,
+    /// 是否请求双向转发。
+    pub bidirectional: bool,
 }
 
 /// Where a bootstrap peer listens.
@@ -634,9 +644,8 @@ pub struct MeshSettings {
     pub mtu: u16,
     /// Whether this node relays for others; always `false` on access nodes.
     pub relay: bool,
-    /// Whether this node serves as a waypoint of custom paths (spec
-    /// §17.2.4); never without `relay`.
     pub waypoint_relay: bool,
+    pub bidirectional_waypoint: BidirectionalWaypoint,
     pub listen: Vec<ListenConfig>,
     /// The `node.stun` servers, `host:port` each.
     pub stun: Vec<String>,
@@ -704,6 +713,7 @@ impl PartialEq for MeshSettings {
             mtu,
             relay,
             waypoint_relay,
+            bidirectional_waypoint,
             listen,
             stun,
             p2p,
@@ -737,6 +747,7 @@ impl PartialEq for MeshSettings {
             && *mtu == other.mtu
             && *relay == other.relay
             && *waypoint_relay == other.waypoint_relay
+            && *bidirectional_waypoint == other.bidirectional_waypoint
             && *listen == other.listen
             && *stun == other.stun
             && *p2p == other.p2p
@@ -1120,6 +1131,7 @@ impl MeshConfig {
             mtu,
             relay,
             waypoint_relay,
+            bidirectional_waypoint: BidirectionalWaypoint::default(),
             listen: node.listen,
             stun,
             p2p: node.p2p.unwrap_or(true),
@@ -1156,8 +1168,8 @@ impl MeshConfig {
             external_routes(&self.external_routes, &settings.virtual_subnets())?;
 
         settings.check_advertised_total()?;
-
         settings.paths = validate_paths(self.routing.paths, &settings)?;
+        settings.bidirectional_waypoint = node.bidirectional_waypoint.validate(&settings)?;
         Ok(settings)
     }
 }
@@ -1244,32 +1256,15 @@ pub fn validate_paths(
         custom.push(CustomPath {
             target,
             via: path.via,
+            bidirectional: path.bidirectional,
         });
     }
     check_paths_against_host_groups(&custom, &settings.host_groups)?;
     Ok(custom)
 }
 
-/// Whether `paths`, a list in force, would still pass [`validate_paths`]
-/// against `settings`, such as new settings of the same network.
-pub fn paths_fit(paths: &[CustomPath], settings: &MeshSettings) -> bool {
-    let list = paths
-        .iter()
-        .map(|path| match path.target {
-            PathTarget::Peer(peer) => PathConfig {
-                to_peer: Some(peer),
-                to_subnet: None,
-                via: path.via.clone(),
-            },
-            PathTarget::Subnet(subnet) => PathConfig {
-                to_peer: None,
-                to_subnet: Some(subnet.to_string()),
-                via: path.via.clone(),
-            },
-        })
-        .collect();
-    validate_paths(list, settings).is_ok_and(|checked| checked == paths)
-}
+mod path;
+pub use path::paths_fit;
 
 /// Validates `host_groups` (spec §15.7 rule 1): at most
 /// [`MAX_HOST_GROUPS`]; each range an intranet network with its host bits
@@ -1589,7 +1584,7 @@ mod tests {
 
     use super::*;
 
-    fn base() -> Value {
+    pub(super) fn base() -> Value {
         json!({
             "config_version": 1,
             "network": {"name": "office", "secret": "s3cret", "kind": "legacy"},
@@ -2080,7 +2075,7 @@ mod tests {
 
     #[test]
     fn custom_paths_by_peer_and_by_subnet() {
-        let config = with(
+        let mut config = with(
             "routing",
             json!({
                 "policy": "latency",
@@ -2090,14 +2085,17 @@ mod tests {
                 ]
             }),
         );
+        config["routing"]["paths"][1]["bidirectional"] = json!(true);
         let settings = validate(config).unwrap();
         assert_eq!(settings.route_policy, RoutePolicy::Latency);
+        assert!(paths_fit(&settings.paths, &settings));
         assert_eq!(
             settings.paths,
             vec![
                 CustomPath {
                     target: PathTarget::Peer("10.144.144.7".parse().unwrap()),
                     via: vec!["10.144.144.3".parse().unwrap()],
+                    bidirectional: false,
                 },
                 CustomPath {
                     target: PathTarget::Subnet(IpNet::parse("192.168.10.0/24").unwrap()),
@@ -2105,6 +2103,7 @@ mod tests {
                         "10.144.144.3".parse().unwrap(),
                         "10.144.144.4".parse().unwrap()
                     ],
+                    bidirectional: true,
                 },
             ]
         );
@@ -2794,6 +2793,7 @@ mod tests {
         let to = |text: &str| CustomPath {
             target: PathTarget::Subnet(IpNet::parse(text).unwrap()),
             via: vec!["10.144.144.9".parse().unwrap()],
+            bidirectional: false,
         };
         assert!(check_paths_against_host_groups(&[to("10.127.1.7/32")], &groups).is_err());
         assert!(check_paths_against_host_groups(&[to("10.127.1.0/24")], &groups).is_ok());
