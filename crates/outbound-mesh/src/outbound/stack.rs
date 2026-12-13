@@ -33,6 +33,7 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 use self::echo::PingWaiter;
+pub(crate) use self::unclaimed::unclaimed_address;
 use super::ping::ReplyKey;
 
 use crate::config::BidirectionalWaypoint;
@@ -45,6 +46,7 @@ use crate::{CustomPath, IpNet, MeshSettings, ProbePath, ResolvedProbe, RoutePoli
 
 mod echo;
 mod udp_error;
+mod unclaimed;
 
 /// The longest the pump sleeps without a packet or a socket change.
 const MAX_SLEEP: Duration = Duration::from_millis(250);

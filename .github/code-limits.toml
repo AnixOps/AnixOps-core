@@ -322,7 +322,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/outbound-mesh/src/driver.rs"
-baseline = 1565
+baseline = 1548
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 

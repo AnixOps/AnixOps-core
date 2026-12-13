@@ -38,6 +38,7 @@ use super::topology::{Metric, NodeEntry, Topology};
 mod initial;
 #[cfg(test)]
 mod profile_round_tests;
+mod settled;
 
 #[cfg(test)]
 use initial::graph_bound;
@@ -1273,7 +1274,7 @@ mod tests {
     use super::*;
     use ring::rand::SystemRandom;
 
-    fn info(id: u32, route_id: u64) -> RoutePeerInfo {
+    pub(super) fn info(id: u32, route_id: u64) -> RoutePeerInfo {
         RoutePeerInfo {
             peer_id: id,
             cost: 1,
@@ -1285,7 +1286,7 @@ mod tests {
         }
     }
 
-    fn node(id: u32, now: Instant) -> RouteSync {
+    pub(super) fn node(id: u32, now: Instant) -> RouteSync {
         RouteSync::new(info(id, u64::from(id) * 1000), now)
     }
 
@@ -1310,7 +1311,7 @@ mod tests {
     }
 
     /// Runs one sync round between every pair in both directions.
-    fn round(nodes: &mut [RouteSync], now: Instant) {
+    pub(super) fn round(nodes: &mut [RouteSync], now: Instant) {
         for i in 0..nodes.len() {
             let requests = nodes[i].poll(now, (0, 0));
             for batch in requests {
@@ -1327,7 +1328,7 @@ mod tests {
         }
     }
 
-    fn connect(a: &mut RouteSync, b: &mut RouteSync, now: Instant) {
+    pub(super) fn connect(a: &mut RouteSync, b: &mut RouteSync, now: Instant) {
         let rng = SystemRandom::new();
         a.neighbour_up(b.id(), &rng, now).unwrap();
         b.neighbour_up(a.id(), &rng, now).unwrap();

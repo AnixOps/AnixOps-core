@@ -24,7 +24,7 @@ use tokio::time::{interval, sleep, MissedTickBehavior};
 use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
-use self::report::{nat_status, refusal_warning};
+use self::report::{nat_status, overlaps, refusal_warning};
 #[cfg(feature = "outbound")]
 pub(crate) use self::start::run_with_path_queries;
 pub(crate) use self::start::PathQuery;
@@ -196,6 +196,10 @@ pub struct Snapshot {
     pub refusal: Option<RefusalInfo>,
     /// Every reachable member, by node ID (requirement R16).
     pub members: Vec<Member>,
+    /// The member list is complete: every neighbour has sent its connection
+    /// graph and every node it names has its information, so a virtual
+    /// address missing from `members` is one no member has.
+    pub view_settled: bool,
     /// Subnets refused from the members' current advertisements (R16, R17).
     pub rejected_advertisements: u64,
     /// Accepted subnets that overlap this node's own networks: kept, but
@@ -1224,6 +1228,7 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
         not_native: node.last_not_native(),
         refusal: node.last_refusal(),
         members: members(node, &paths),
+        view_settled: node.view_settled(),
         rejected_advertisements: node.route_table().refused_subnet_count(),
         overlaps: overlaps(node),
         foreign_overlaps: node.foreign_overlaps(),
@@ -1330,28 +1335,6 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
             }
         })
         .collect()
-}
-
-/// Accepted subnets overlapping this node's networks. The range of a host
-/// group this node is a gateway of is not one: the other gateway
-/// advertising it is expected (spec §15.7 rule 5).
-fn overlaps(node: &Node) -> Vec<IpNet> {
-    let groups: Vec<IpNet> = node
-        .settings()
-        .gateway_groups()
-        .into_iter()
-        .map(|(group, _)| group.cidr)
-        .collect();
-    let mut nets: Vec<IpNet> = node
-        .route_table()
-        .local_conflicts()
-        .into_iter()
-        .map(|(_, net)| net)
-        .filter(|net| !groups.contains(net))
-        .collect();
-    nets.sort_by_key(ToString::to_string);
-    nets.dedup();
-    nets
 }
 
 /// Publishes `next` only when it differs, so that readers wake on changes.
