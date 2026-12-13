@@ -1,3 +1,5 @@
+mod hot_updates;
+
 #[cfg(target_os = "linux")]
 use super::bridging::RouterRefusal;
 #[cfg(target_os = "linux")]
@@ -1549,44 +1551,8 @@ async fn a_running_network_gets_its_overrides_at_once() {
     let dir = temp_dir("overrides-running");
     let mesh = open(&dir).expect("open");
     let net = |text: &str| IpNet::parse(text).unwrap();
-    let (stop, _stopped) = oneshot::channel();
-    let (native_keys, _keys) = watch::channel(None);
-    let (dns, _dns) = watch::channel(DnsSettings::default());
-    let (paths, _paths) = watch::channel(Vec::new());
-    let (host_groups, _groups) = watch::channel(HostGroupUpdate::default());
-    let (route_overrides, mut overrides) = watch::channel(Vec::new());
-    let (_snapshots, snapshot) = watch::channel(Snapshot::default());
-    lock(&mesh.inner.networks).push(Instance {
-        tag: "mesh-cn".into(),
-        settings: settings(),
-        public: None,
-        state: State::Running(Box::new(Running {
-            interface: "anixmesh-0".into(),
-            #[cfg(target_os = "linux")]
-            forwarding_interface: None,
-            #[cfg(target_os = "linux")]
-            migration_updates: None,
-            #[cfg(target_os = "linux")]
-            legacy_witness: None,
-            stop: Some(stop),
-            native_keys,
-            dns,
-            paths,
-            host_groups,
-            route_overrides,
-            snapshot,
-            exit: Arc::new(Mutex::new(None)),
-            task: tokio::spawn(async {}),
-            bridge: None,
-            started: Instant::now(),
-            host_alerts: HostAlerts::default(),
-            host: Arc::new(HostHold::new("office", None)),
-            host_carried: Vec::new(),
-            withheld: Vec::new(),
-            withheld_listed: Vec::new(),
-            group_alert: None,
-        })),
-    });
+    let (instance, mut overrides) = hot_updates::running_instance("mesh-cn", settings());
+    lock(&mesh.inner.networks).push(instance);
     mesh.set_subnet_route("mesh-cn".into(), net("192.168.10.0/24"), SubnetRoute::Mesh)
         .await
         .unwrap();
@@ -1640,6 +1606,7 @@ async fn update_groups_withholds_ranges_the_host_side_did_not_set_up() {
         native_keys,
         dns,
         paths,
+        waypoint: WaypointSender::new(Default::default()),
         host_groups,
         route_overrides,
         snapshot,
@@ -1749,6 +1716,7 @@ async fn the_host_side_alerts_follow_the_host_group_updates() {
         native_keys,
         dns,
         paths,
+        waypoint: WaypointSender::new(Default::default()),
         host_groups,
         route_overrides,
         snapshot,
@@ -1965,6 +1933,7 @@ async fn custom_paths_are_off_unless_the_operator_turns_them_on() {
     let dir = temp_dir("paths-off");
     let mesh = open(&dir).expect("open");
     assert!(!mesh.features().contains(&PATHS_FEATURE));
+    assert!(!mesh.features().contains(&BIDIRECTIONAL_FEATURE));
     let plain = || ManagedNetwork {
         tag: "mesh-cn".into(),
         settings: settings(),
@@ -1982,6 +1951,14 @@ async fn custom_paths_are_off_unless_the_operator_turns_them_on() {
         }
     };
     let before = mesh.apply(vec![plain()], None).await.unwrap();
+    let mut changed = routed();
+    changed.settings.paths[0].bidirectional = true;
+    let mut waypoint = plain();
+    waypoint.settings.bidirectional_waypoint.enabled = true;
+    for network in [changed, waypoint] {
+        let error = mesh.apply(vec![network], None).await.unwrap_err();
+        assert!(matches!(error, ApplyError::Invalid(code) if code == BIDIRECTIONAL_UNSUPPORTED));
+    }
     let error = mesh.apply(vec![routed()], None).await.unwrap_err();
     assert!(matches!(error, ApplyError::Invalid(code) if code.starts_with(PATHS_DISABLED)));
     assert_eq!(mesh.status(), before);
@@ -2008,20 +1985,17 @@ async fn custom_paths_are_off_unless_the_operator_turns_them_on() {
 
     let dir = temp_dir("paths-on");
     let mesh = open(&dir).expect("open").with_paths(true);
-    assert_eq!(mesh.features().last(), Some(&PATHS_FEATURE));
+    assert!(mesh.features().contains(&PATHS_FEATURE));
+    assert!(mesh.features().contains(&BIDIRECTIONAL_FEATURE));
     let status = mesh.apply(vec![routed()], None).await.unwrap();
     assert_eq!(status.networks.len(), 1);
-    let mut changed = routed();
-    changed.settings.paths[0].bidirectional = true;
-    let mut waypoint = routed();
-    waypoint.settings.bidirectional_waypoint.enabled = true;
-    for network in [changed, waypoint] {
-        let error = mesh.apply(vec![network], None).await.unwrap_err();
-        let expected = "mesh_path_bidirectional_unsupported";
-        assert!(matches!(error, ApplyError::Invalid(code) if code == expected));
-    }
     let original = routed().settings.paths;
     assert_eq!(lock(&mesh.inner.networks)[0].settings.paths, original);
+    let mut network = routed();
+    network.settings.paths[0].bidirectional = true;
+    let status = mesh.apply(vec![network], None).await.unwrap();
+    assert_eq!(status.networks.len(), 1);
+    assert!(lock(&mesh.inner.networks)[0].settings.paths[0].bidirectional);
     let _ = mesh.apply(Vec::new(), None).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2051,6 +2025,7 @@ fn every_feature_list_holds_the_base_and_the_backbone_only_when_on() {
         FEATURES_WITH_BRIDGE_AND_BACKBONE,
     ] {
         assert!(!list.contains(&PATHS_FEATURE), "{list:?}");
+        assert!(!list.contains(&BIDIRECTIONAL_FEATURE), "{list:?}");
         assert!(!list.contains(&REGION_PROBE_FEATURE), "{list:?}");
         assert!(!list.contains(&REGION_REQUEST_FEATURE), "{list:?}");
         assert!(!list.contains(&HOST_GROUPS_FEATURE), "{list:?}");
@@ -2483,6 +2458,7 @@ fn a_running_status_names_members_by_address() {
         members: vec![
             member(3, "10.150.0.3", Vec::new(), 1),
             Member {
+                authenticated_static_key: Some(outbound_mesh::driver::MemberStaticKey([4; 32])),
                 path_state: "fallback",
                 unreachable: Some("10.150.0.3".parse().unwrap()),
                 instance: "88398d47-03ef-483b-99c7-ed264b8df880".into(),
@@ -2536,6 +2512,9 @@ fn a_running_status_names_members_by_address() {
     assert!(status.running);
     assert_eq!(status.address, Some(base.address));
     assert_eq!(status.peers.len(), 2);
+    let report = serde_json::to_string(&status).unwrap();
+    assert!(!report.contains("authenticatedStaticKey"));
+    assert!(!report.contains(&encode_key(&[4; 32])));
     assert_eq!(
         status.peers[1].via,
         ["10.150.0.3".parse::<IpAddr>().unwrap()]

@@ -79,21 +79,32 @@ def check_delay():
 def sample_sender(port, upload, stop):
     # Only the sender on the delayed leg. Never print endpoints or raw ss output.
     field = "dport" if upload else "sport"
-    peak = window = 0
+    peak = window = cwnd = retrans = 0
     while not stop.wait(0.1):
         info = subprocess.check_output(
             ["ss", "-Htin", "state", "established", field, "=", f":{port}"],
             text=True, timeout=3,
         )
         for line in info.splitlines():
-            pattern = r"(bytes_sent|bytes_retrans|bytes_acked|snd_wnd):(\d+)"
+            pattern = r"(bytes_sent|bytes_retrans|bytes_acked|snd_wnd|cwnd):(\d+)"
             counters = {k: int(v) for k, v in re.findall(pattern, line)}
             if "bytes_sent" in counters and "bytes_acked" in counters:
                 # Approximate unique sent bytes still awaiting cumulative ACK.
                 sent = counters["bytes_sent"] - counters.get("bytes_retrans", 0)
                 peak = max(peak, sent - counters["bytes_acked"])
             window = max(window, counters.get("snd_wnd", 0))
-    return peak, window
+            cwnd = max(cwnd, counters.get("cwnd", 0))
+            retrans = max(retrans, counters.get("bytes_retrans", 0))
+    return peak, window, cwnd, retrans
+
+
+def backlog_drops():
+    # Packets the loopback receive backlog dropped (second column, hex, per CPU).
+    try:
+        with open("/proc/net/softnet_stat") as stat:
+            return sum(int(line.split()[1], 16) for line in stat if line.strip())
+    except OSError:
+        return 0
 
 
 def transfer(upload, blocks):
@@ -119,17 +130,21 @@ def transfer(upload, blocks):
 
 def measure(label, port, upload, blocks=128):
     stop = threading.Event()
+    drops = backlog_drops()
     with ThreadPoolExecutor(1) as pool:
         sample = pool.submit(sample_sender, port, upload, stop)
         try:
             rate = transfer(upload, blocks)
         finally:
             stop.set()
-        peak, window = sample.result()
+        peak, window, cwnd, retrans = sample.result()
+    drops = backlog_drops() - drops
     kib = rate * RTT / KIB
     direction = "upload" if upload else "download"
     samples = " | ".join(f"{n / KIB:.1f}" if n else "n/a" for n in (peak, window))
-    print(f"| {label} | {direction} | {rate * 8 / 1e6:.2f} | {kib:.1f} | {samples} |", flush=True)
+    # Diagnostics only (not gated): what the sender's TCP did in this run.
+    extra = f"{cwnd} | {retrans / KIB:.1f} | {drops}"
+    print(f"| {label} | {direction} | {rate * 8 / 1e6:.2f} | {kib:.1f} | {samples} | {extra} |", flush=True)
     return kib
 
 
@@ -162,8 +177,8 @@ def control():
 
 def main():
     print("### Single flow at 170 ms RTT (64 KiB local TCP windows)\n")
-    print("| Path | Direction | Mbit/s | Delivered KiB/RTT | Peak unacked KiB | Peak peer window KiB |")
-    print("| --- | --- | ---: | ---: | ---: | ---: |")
+    print("| Path | Direction | Mbit/s | Delivered KiB/RTT | Peak unacked KiB | Peak peer window KiB | Peak cwnd (segments) | Retransmitted KiB | Backlog drops |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     failures = []
     if control() >= 96:
         failures.append("clamped control reached 96 KiB/RTT")
