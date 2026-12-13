@@ -196,6 +196,12 @@ impl RouteTable {
         }
     }
 
+    /// Follows a change of the node's own addresses (spec §15.10.3 item 5).
+    pub fn set_own_addresses(&mut self, settings: &MeshSettings) {
+        self.local = settings.local_addresses();
+        self.virtual_subnets = settings.virtual_subnets();
+    }
+
     /// Lets this test table admit and look up routes using documentation addresses.
     #[cfg(test)]
     pub(crate) fn allow_documentation_routes(&mut self) {

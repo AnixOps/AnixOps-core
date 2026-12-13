@@ -41,7 +41,9 @@ use crate::dns::{DnsConfig, DnsSettings};
 use crate::net::IpNet;
 use crate::scope::is_intranet_network;
 
+mod auto_address;
 mod bidirectional;
+pub use auto_address::{AutoAddress, AutoFamily};
 pub use bidirectional::{BidirectionalWaypoint, WaypointConfig, WaypointGrant};
 
 /// The only `config_version` this build reads.
@@ -327,10 +329,18 @@ pub enum NetworkKind {
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     /// IPv4 address with prefix, for example `10.144.144.5/24`; the prefix
-    /// is the virtual subnet.
+    /// is the virtual subnet. Empty or absent: the kernel chooses it
+    /// (spec §15.10.3; [`MeshConfig::validate_profile_auto`] only).
+    #[serde(default)]
     pub address: String,
+    /// IPv6 address with prefix, or `auto` to have it chosen.
     #[serde(default)]
     pub address_v6: Option<String>,
+    /// CIDR of the automatic addresses, by family; see [`auto_address`].
+    #[serde(default)]
+    pub auto_network: Option<String>,
+    #[serde(default)]
+    pub auto_network_v6: Option<String>,
     /// Absent: the platform's role (full on desktop and server, access on
     /// phones). Phones are always access nodes (requirement R10).
     #[serde(default)]
@@ -638,6 +648,9 @@ pub struct MeshSettings {
     /// This node's IPv4 address; [`IpNet::trunc`] is the virtual subnet.
     pub address: IpNet,
     pub address_v6: Option<IpNet>,
+    /// Families whose address the kernel chooses; `address` and
+    /// `address_v6` hold no address for them until it is installed.
+    pub auto_address: Option<AutoAddress>,
     pub role: Role,
     /// `None`: the system host name.
     pub hostname: Option<String>,
@@ -708,6 +721,7 @@ impl PartialEq for MeshSettings {
             cipher,
             address,
             address_v6,
+            auto_address,
             role,
             hostname,
             mtu,
@@ -742,6 +756,7 @@ impl PartialEq for MeshSettings {
             && *cipher == other.cipher
             && exact(address) == exact(&other.address)
             && address_v6.as_ref().map(exact) == other.address_v6.as_ref().map(exact)
+            && *auto_address == other.auto_address
             && *role == other.role
             && *hostname == other.hostname
             && *mtu == other.mtu
@@ -793,20 +808,6 @@ impl MeshSettings {
                 .native_keys
                 .as_ref()
                 .is_some_and(|keys| keys.contains(key))
-    }
-
-    /// The virtual subnets of the network, IPv4 first.
-    pub fn virtual_subnets(&self) -> Vec<IpNet> {
-        let mut subnets = vec![self.address.trunc()];
-        subnets.extend(self.address_v6.map(|address| address.trunc()));
-        subnets
-    }
-
-    /// This node's own virtual addresses.
-    pub fn local_addresses(&self) -> Vec<IpAddr> {
-        let mut addresses = vec![self.address.address()];
-        addresses.extend(self.address_v6.map(|address| address.address()));
-        addresses
     }
 
     /// The host groups this node is the gateway or the standby gateway
@@ -915,6 +916,17 @@ pub fn encode_key(key: &[u8; 32]) -> String {
 
 impl MeshConfig {
     pub fn validate(self) -> Result<MeshSettings, &'static str> {
+        self.validate_with(false)
+    }
+
+    /// Like [`validate`](Self::validate), and accepts automatic addresses
+    /// for a user-added network. Release builds keep calling `validate`
+    /// until interop case I22 passes (spec §15.10.3 item 4).
+    pub fn validate_profile_auto(self) -> Result<MeshSettings, &'static str> {
+        self.validate_with(true)
+    }
+
+    fn validate_with(self, allow_auto: bool) -> Result<MeshSettings, &'static str> {
         if self.config_version != CONFIG_VERSION {
             return Err("mesh config_version is not supported by this build");
         }
@@ -948,24 +960,11 @@ impl MeshConfig {
         }
 
         let node = self.node;
-        let address =
-            IpNet::parse(&node.address).ok_or("mesh node address is not address/prefix")?;
-        if !address.is_ipv4() {
-            return Err("mesh node address must be IPv4; use address_v6 for IPv6");
-        }
-        check_interface_address(&address, 8, 30)?;
-        let address_v6 = match node.address_v6.as_deref() {
-            None => None,
-            Some(text) => {
-                let address =
-                    IpNet::parse(text).ok_or("mesh node address_v6 is not address/prefix")?;
-                if address.is_ipv4() {
-                    return Err("mesh node address_v6 must be IPv6");
-                }
-                check_interface_address(&address, 8, 126)?;
-                Some(address)
-            }
-        };
+        let auto_address::Parsed {
+            address,
+            address_v6,
+            auto,
+        } = auto_address::parse(&node, allow_auto, network.kind)?;
 
         let role = node.role.unwrap_or_else(Role::platform_default);
         if !Role::allowed(role, IS_PHONE) {
@@ -1102,8 +1101,7 @@ impl MeshConfig {
             ),
         };
 
-        let mut virtual_subnets = vec![address.trunc()];
-        virtual_subnets.extend(address_v6.map(|address| address.trunc()));
+        let virtual_subnets = auto_address::subnets(address, address_v6, auto.as_ref());
         let dns = match self.dns {
             None => DnsSettings::default(),
             Some(dns) => dns.validate(&virtual_subnets)?,
@@ -1126,6 +1124,7 @@ impl MeshConfig {
             cipher: network.cipher,
             address,
             address_v6,
+            auto_address: auto,
             role,
             hostname: node.hostname.or_else(system_hostname),
             mtu,
@@ -1168,6 +1167,7 @@ impl MeshConfig {
             external_routes(&self.external_routes, &settings.virtual_subnets())?;
 
         settings.check_advertised_total()?;
+        auto_address::check_eligible(&settings)?;
         settings.paths = validate_paths(self.routing.paths, &settings)?;
         settings.bidirectional_waypoint = node.bidirectional_waypoint.validate(&settings)?;
         Ok(settings)
