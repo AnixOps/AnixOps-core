@@ -46,13 +46,23 @@ fn rewrite_keeps_every_checksum_valid_in_both_directions() {
         let v6 = flow.src.is_ipv6();
         let translated: IpAddr = if v6 { local6() } else { local4() };
         let parsed = parse(&packet).unwrap();
-        assert!(rewrite(&mut packet, &parsed, Some((translated, 50001)), None));
+        assert!(rewrite(
+            &mut packet,
+            &parsed,
+            Some((translated, 50001)),
+            None
+        ));
         let (src, dst, (src_port, dst_port)) = check(&packet);
         assert_eq!((src, dst), (translated, flow.dst));
         assert_eq!((src_port, dst_port), (50001, flow.dst_port));
         // 回包把目的改回原始地址与端口。
         let parsed = parse(&packet).unwrap();
-        assert!(rewrite(&mut packet, &parsed, None, Some((flow.src, flow.src_port))));
+        assert!(rewrite(
+            &mut packet,
+            &parsed,
+            None,
+            Some((flow.src, flow.src_port))
+        ));
         let (_, dst, ports) = check(&packet);
         assert_eq!(dst, flow.src);
         // Echo 的标识符在同一字段，回包还原的是它。
@@ -79,7 +89,12 @@ fn rewrite_refuses_a_foreign_family_without_touching_the_packet() {
     let mut packet = udp(host4(), remote4(), (5000, 53));
     let before = packet.clone();
     let parsed = parse(&packet).unwrap();
-    assert!(!rewrite(&mut packet, &parsed, Some((local6(), 50001)), None));
+    assert!(!rewrite(
+        &mut packet,
+        &parsed,
+        Some((local6(), 50001)),
+        None
+    ));
     assert!(!rewrite(&mut packet, &parsed, None, Some((local6(), 1))));
     assert_eq!(packet, before);
 }
@@ -118,7 +133,10 @@ fn unsupported_and_malformed_packets_are_rejected() {
     let zero_port = tcp(host4(), remote4(), (0, 80), TCP_SYN);
     assert_eq!(reject(&zero_port), Some(Unsupported::Malformed));
     let short = udp(host4(), remote4(), (5000, 53));
-    assert_eq!(reject(&short[..short.len() - 1]), Some(Unsupported::Malformed));
+    assert_eq!(
+        reject(&short[..short.len() - 1]),
+        Some(Unsupported::Malformed)
+    );
     assert_eq!(reject(&short[..19]), Some(Unsupported::Malformed));
     assert_eq!(reject(&[]), Some(Unsupported::Malformed));
     let mut options = tcp(host4(), remote4(), (1, 2), TCP_SYN);
