@@ -2,8 +2,7 @@
 //!
 //! 节点提供拓扑、能力、错误和探测结果，并负责 I/O、定时及类型 40 的接收资格（§17.2.5）。
 
-use std::collections::BTreeSet;
-use std::net::IpAddr;
+use std::{collections::BTreeSet, net::IpAddr};
 
 use crate::config::{CustomPath, PathTarget};
 use crate::wire::header::{
