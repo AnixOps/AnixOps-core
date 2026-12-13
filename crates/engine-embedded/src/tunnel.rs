@@ -49,6 +49,7 @@ use crate::connections::{Dispatcher, FlowOrigin, Mode, OrdinaryRouteGuard, Proce
 use crate::dns::{self, OutboundFailure};
 use crate::dns_cache::{CacheKey, DnsCache, DnsPools, Lookup, Waiter};
 use crate::dns_policy::{DnsPolicy, Plan};
+use crate::echo::{Deferred, Flow};
 use crate::fake_ip::FakeAnswer;
 use crate::first_payload::Wait;
 use crate::routing::FlowSource;
@@ -447,7 +448,7 @@ fn last_failure(slot: &AtomicU8) -> Option<&'static str> {
     OutboundFailure::from_code(slot.load(Ordering::Relaxed)).map(OutboundFailure::as_str)
 }
 
-fn record(slot: &AtomicU8, failure: OutboundFailure) {
+pub(crate) fn record(slot: &AtomicU8, failure: OutboundFailure) {
     slot.store(failure as u8, Ordering::Relaxed);
 }
 
@@ -686,12 +687,11 @@ fn spawn_tasks(
     });
 
     let (packet_rx, candidates_rx) = input;
+    let deferred = Arc::new(Deferred::default());
     tokio::spawn(
-        crate::echo::Ingress::new(dispatcher.clone(), raw_sink.clone(), stats.clone()).run(
-            packet_rx,
-            candidates_rx,
-            stack_sink,
-        ),
+        crate::echo::Ingress::new(dispatcher.clone(), raw_sink.clone(), stats.clone())
+            .deferring(deferred.clone(), settings.connect_timeout)
+            .run(packet_rx, candidates_rx, stack_sink),
     );
 
     // UDP flows to QUIC's port ask the interceptor first.
@@ -744,6 +744,7 @@ fn spawn_tasks(
             let settings = tcp_settings.clone();
             let interceptor = interceptor.clone();
             let shared = tcp_shared.clone();
+            let deferred = deferred.clone();
             tokio::spawn(async move {
                 let _permit = match permit {
                     Some(permit) => permit,
@@ -772,6 +773,7 @@ fn spawn_tasks(
                         &settings,
                         &shared,
                         &activity,
+                        &deferred,
                     ) => {}
                     // Closed to make room: dropping the flow closes both sides.
                     () = live.evicted() => {}
@@ -1938,6 +1940,15 @@ async fn flow_process(
     tokio::task::spawn_blocking(lookup).await.ok().flatten()
 }
 
+/// The local process behind a TCP flow of the tunnel, if rules ask for it.
+pub(crate) async fn tcp_flow_process(
+    dispatcher: &Dispatcher,
+    app: SocketAddr,
+    server: SocketAddr,
+) -> Option<ProcessInfo> {
+    flow_process(dispatcher, move || flow_lookup::tcp(app, server)).await
+}
+
 /// Length of the TLS handshake record `bytes` starts with, header included.
 fn tls_record_len(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 5 || bytes[0] != 0x16 || bytes[1] != 0x03 {
@@ -1957,6 +1968,7 @@ async fn handle_tcp(
     settings: &TunnelSettings,
     shared: &TcpShared,
     activity: &Arc<LastActive>,
+    deferred: &Arc<Deferred>,
 ) {
     // The app (or, with the tunnel as a gateway, the device) that opened
     // the flow, for SRC-IP rules; the tunnel has no listener port.
@@ -1972,6 +1984,17 @@ async fn handle_tcp(
     // side: a FIN would tell the app the server finished, and a response
     // that ends with the connection would be taken as whole.
     let mut reset = ResetOnDrop(Some(inbound.abort_handle()));
+    // A SYN to a mesh route was held until its outbound handshake finished:
+    // the flow continues on that connection, with no first-byte wait,
+    // interception or second dial.
+    let flow = Flow {
+        app: inbound_app,
+        destination: target,
+    };
+    if let Some((remote, _claim)) = deferred.claim(flow) {
+        relay(inbound, remote, reset, stats, settings, activity).await;
+        return;
+    }
     let server_first = dispatcher.server_first();
     let wait = server_first.wait(target);
     if wait == Wait::Skip {
@@ -2067,6 +2090,18 @@ async fn handle_tcp(
     }
     drop(first);
 
+    relay(inbound, remote, reset, stats, settings, activity).await;
+}
+
+/// Copies both ways between the app and `remote` until the flow ends.
+async fn relay(
+    inbound: netstack_smoltcp::TcpStream,
+    remote: BoxStream,
+    reset: ResetOnDrop,
+    stats: &TunnelStats,
+    settings: &TunnelSettings,
+    activity: &Arc<LastActive>,
+) {
     let mut inbound = Counted::new(inbound, activity.clone(), &stats.bytes_up);
     let mut remote = Counted::new(remote, activity.clone(), &stats.bytes_down);
     // Locals drop in reverse order: moved here, the guard drops before the

@@ -11,15 +11,25 @@ const UDP: u8 = 17;
 const IPV4_HEADER: usize = 20;
 const IPV6_HEADER: usize = 40;
 
+#[derive(Clone, Copy)]
 pub(super) struct Request {
     pub(super) src: IpAddr,
     pub(super) dst: IpAddr,
     pub(super) hop_limit: u8,
     pub(super) packet_len: usize,
+    /// Ports and initial sequence number, for an initial TCP SYN.
+    pub(super) syn: Option<Syn>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Syn {
+    pub(super) src_port: u16,
+    pub(super) dst_port: u16,
+    pub(super) seq: u32,
 }
 
 pub(super) fn parse(packet: &[u8]) -> Option<Request> {
-    let (request, protocol, offset) = match packet.first()? >> 4 {
+    let (mut request, protocol, offset) = match packet.first()? >> 4 {
         4 => ipv4(packet)?,
         6 => ipv6(packet)?,
         _ => return None,
@@ -38,6 +48,13 @@ pub(super) fn parse(packet: &[u8]) -> Option<Request> {
         }
         _ => false,
     };
+    if protocol == TCP && eligible {
+        request.syn = Some(Syn {
+            src_port: u16::from_be_bytes([segment[0], segment[1]]),
+            dst_port: u16::from_be_bytes([segment[2], segment[3]]),
+            seq: u32::from_be_bytes([segment[4], segment[5], segment[6], segment[7]]),
+        });
+    }
     (eligible && is_unicast(request.dst)).then_some(request)
 }
 
@@ -60,6 +77,7 @@ fn ipv4(packet: &[u8]) -> Option<(Request, u8, usize)> {
             dst: Ipv4Addr::from(<[u8; 4]>::try_from(&base[16..20]).ok()?).into(),
             hop_limit: base[8],
             packet_len,
+            syn: None,
         },
         base[9],
         offset,
@@ -89,6 +107,7 @@ fn ipv6(packet: &[u8]) -> Option<(Request, u8, usize)> {
             dst: Ipv6Addr::from(<[u8; 16]>::try_from(&base[24..40]).ok()?).into(),
             hop_limit: base[7],
             packet_len,
+            syn: None,
         },
         next,
         offset,

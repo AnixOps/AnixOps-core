@@ -1,28 +1,39 @@
 //! Raw ingress for mesh hop measurements before the TCP and UDP flow stack.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use engine_outbound::reject::rejection;
 use engine_outbound::TargetAddr;
+use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{Sink, SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::{is_unicast, EchoProxy};
-use crate::connections::{Dispatcher, ManagedMeshFlow};
+use crate::connections::{Dispatcher, FlowOrigin, ManagedMeshFlow};
+use crate::dns::OutboundFailure;
 use crate::icmp::{echo_error, error_quote_len};
-use crate::routing::RouteInfo;
-use crate::tunnel::{bump, PacketWriter, TunnelStats};
+use crate::routing::{FlowSource, RouteInfo};
+use crate::tunnel::{bump, record, tcp_flow_process, PacketWriter, TunnelStats};
 
+mod handshake;
 mod packet;
+pub(crate) use handshake::{Deferred, Flow};
+use handshake::{answer_for, failure_reply, Answer, Begin, MAX_DIALING};
 #[cfg(all(test, feature = "mesh"))]
 mod saturation;
+#[cfg(all(test, feature = "mesh"))]
+mod terminal_tests;
 
 const MAX_CLASSIFY: usize = 128;
 const HOP_TIMEOUT: Duration = Duration::from_secs(3);
+/// The outbound handshake wait of an `Ingress` the tunnel did not configure.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 // The originating counter starts at one. Each permitted relay adds one
 // hop, followed by the destination node and possibly the first subnet hop.
@@ -87,11 +98,24 @@ pub(crate) fn enqueue_input_packet(
     }
 }
 
+/// A packet whose hop count reaches the destination, with what it was
+/// classified by.
+struct Terminal {
+    packet: Vec<u8>,
+    request: packet::Request,
+    target: TargetAddr,
+    route: RouteInfo,
+}
+
+type Dialing = FuturesUnordered<BoxFuture<'static, Option<Terminal>>>;
+
 pub(crate) struct Ingress {
     dispatcher: Arc<Dispatcher>,
     sink: Arc<dyn PacketWriter>,
     stats: Arc<TunnelStats>,
     echo: EchoProxy,
+    deferred: Arc<Deferred>,
+    connect_timeout: Duration,
 }
 
 impl Ingress {
@@ -105,7 +129,17 @@ impl Ingress {
             sink,
             stats,
             echo: EchoProxy::new(),
+            deferred: Arc::default(),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
+    }
+
+    /// Shares the table of held handshakes with the TCP accept loop and
+    /// bounds each by the outbound's connect timeout.
+    pub(crate) fn deferring(mut self, deferred: Arc<Deferred>, connect_timeout: Duration) -> Self {
+        self.deferred = deferred;
+        self.connect_timeout = connect_timeout;
+        self
     }
 
     pub(crate) async fn run(
@@ -116,22 +150,37 @@ impl Ingress {
     ) {
         let ingress = Arc::new(self);
         let mut pending = FuturesUnordered::new();
+        let mut dialing = Dialing::new();
         let mut input_open = true;
         let mut candidates_open = true;
         loop {
-            let ready = tokio::select! {
-                ready = pending.next(), if !pending.is_empty() => ready,
+            tokio::select! {
+                ready = pending.next(), if !pending.is_empty() => {
+                    if let Some(Some(terminal)) = ready {
+                        ingress.terminal(terminal, &mut dialing, &mut stack).await;
+                    }
+                }
+                dialed = dialing.next(), if !dialing.is_empty() => {
+                    if let Some(Some(terminal)) = dialed {
+                        let _ = stack.send(terminal.packet).await;
+                    }
+                }
                 packet = input.recv(), if input_open => {
                     let Some(packet) = packet else {
                         input_open = false;
                         continue;
                     };
-                    if !ingress.echo.intercept(
+                    if ingress.echo.intercept(
                         &packet, &ingress.dispatcher, &ingress.sink, &ingress.stats,
                     ) {
-                        let _ = stack.send(packet).await;
+                        continue;
                     }
-                    continue;
+                    match ingress.syn_terminal(packet) {
+                        Ok(terminal) => ingress.terminal(terminal, &mut dialing, &mut stack).await,
+                        Err(packet) => {
+                            let _ = stack.send(packet).await;
+                        }
+                    }
                 }
                 // A full classifier set applies backpressure to candidates only.
                 packet = candidates.recv(), if candidates_open && pending.len() < MAX_CLASSIFY => {
@@ -146,15 +195,125 @@ impl Ingress {
                     };
                     let deadline = Instant::now() + HOP_TIMEOUT;
                     pending.push(ingress.classify(packet, request, target, flow, deadline));
-                    continue;
                 }
                 else => break,
-            };
-            let Some(Some((packet, target, route))) = ready else {
-                continue;
-            };
-            if ingress.is_current(&target, &route) {
-                let _ = stack.send(packet).await;
+            }
+        }
+    }
+
+    /// An initial SYN to a mesh route, or `packet` back.
+    fn syn_terminal(&self, packet: Vec<u8>) -> Result<Terminal, Vec<u8>> {
+        let Some(request) = packet::parse(&packet).filter(|request| request.syn.is_some()) else {
+            return Err(packet);
+        };
+        let target = TargetAddr::Ip(SocketAddr::new(request.dst, 0));
+        match mesh_flow(&self.dispatcher, &target) {
+            Some((route, outbound)) if !outbound.is_mesh_broadcast(request.dst) => Ok(Terminal {
+                packet,
+                request,
+                target,
+                route,
+            }),
+            _ => Err(packet),
+        }
+    }
+
+    /// Hands a packet that reached its destination on: an initial SYN starts
+    /// (or joins) the outbound handshake it waits for, anything else goes to
+    /// the stack as it is.
+    async fn terminal(
+        self: &Arc<Self>,
+        terminal: Terminal,
+        dialing: &mut Dialing,
+        stack: &mut (impl Sink<Vec<u8>> + Unpin),
+    ) {
+        if !self.is_current(&terminal.target, &terminal.route) {
+            return;
+        }
+        let Some(syn) = terminal.request.syn else {
+            let _ = stack.send(terminal.packet).await;
+            return;
+        };
+        let flow = Flow::of(&terminal.request, syn);
+        match self.deferred.begin(flow, syn.seq) {
+            Begin::Established => {
+                let _ = stack.send(terminal.packet).await;
+            }
+            // A retransmission joins the handshake in progress and keeps its deadline.
+            Begin::Duplicate => {}
+            Begin::Dial(ticket) => {
+                if dialing.len() >= MAX_DIALING {
+                    self.deferred.cancel(flow, ticket);
+                    bump(&self.stats.packets_in_dropped);
+                    return;
+                }
+                dialing.push(Box::pin(self.clone().dial(terminal, flow, ticket)));
+            }
+        }
+    }
+
+    /// Dials the SYN's destination. The packet comes back once the
+    /// connection is made, for the stack to answer; a refusal or an
+    /// unreachable destination is answered here instead.
+    async fn dial(
+        self: Arc<Self>,
+        terminal: Terminal,
+        flow: Flow,
+        ticket: u64,
+    ) -> Option<Terminal> {
+        let connect = async {
+            let process = tcp_flow_process(&self.dispatcher, flow.app, flow.destination).await;
+            let origin = FlowOrigin {
+                source: FlowSource {
+                    address: Some(flow.app.ip().to_canonical()),
+                    in_port: None,
+                    port: Some(flow.app.port()),
+                },
+                ..FlowOrigin::default()
+            }
+            .with_process(process.as_ref());
+            let destination = TargetAddr::Ip(flow.destination);
+            self.dispatcher
+                .connect_with_managed_route(&destination, None, origin, None, None)
+                .await
+        };
+        let result = tokio::time::timeout(self.connect_timeout, connect).await;
+        let stats = &self.stats;
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "mesh connect timed out",
+            )),
+        };
+        match result {
+            Ok(stream) => {
+                let held = self.deferred.finish(flow, ticket, Ok(stream));
+                if !held || !self.is_current(&terminal.target, &terminal.route) {
+                    self.deferred.cancel(flow, ticket);
+                    return None;
+                }
+                self.deferred
+                    .schedule_expiry(flow, ticket, self.connect_timeout);
+                Some(terminal)
+            }
+            Err(error) => {
+                bump(&stats.tcp_connect_failed);
+                record(&stats.tcp_last_failure, OutboundFailure::connect(&error));
+                // A rule's rejection or a timeout is silence; a refusal is a RST.
+                let answer = if rejection(&error).is_some() {
+                    Answer::Silent
+                } else {
+                    answer_for(&error)
+                };
+                if self.deferred.finish(flow, ticket, Err(error)) {
+                    let reply = failure_reply(&answer, &terminal.request, &terminal.packet);
+                    if let Some(reply) = reply {
+                        stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                        self.sink.write(&reply);
+                    }
+                }
+                None
             }
         }
     }
@@ -170,7 +329,7 @@ impl Ingress {
         target: TargetAddr,
         (route, outbound): ManagedMeshFlow,
         deadline: Instant,
-    ) -> Option<(Vec<u8>, TargetAddr, RouteInfo)> {
+    ) -> Option<Terminal> {
         if Instant::now() >= deadline {
             return None;
         }
@@ -193,7 +352,12 @@ impl Ingress {
         .ok()?
         .ok()?;
         let Some(measurement) = measurement else {
-            return Some((original, target, route));
+            return Some(Terminal {
+                packet: original,
+                request,
+                target,
+                route,
+            });
         };
         if Instant::now() >= deadline || !self.is_current(&target, &route) {
             return None;
@@ -249,8 +413,9 @@ mod tests {
             "sample-peer"
         }
 
+        // A terminal SYN is held for this handshake, then released.
         fn connect<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
-            Box::pin(async { Err(io::Error::other("unexpected dial")) })
+            Box::pin(async { Ok(Box::new(tokio::io::duplex(64).0) as BoxStream) })
         }
 
         fn transport_hop(
