@@ -243,6 +243,24 @@ fn read_with_scratch(read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::R
     })
 }
 
+/// A reply to a tunneled Echo request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PingHopReply {
+    /// The requested destination returned an Echo Reply.
+    Echo,
+    /// The ICMP error for a measured hop or received from a downstream router.
+    Error {
+        source: IpAddr,
+        kind: u8,
+        code: u8,
+        /// The next-hop MTU for an MTU error, zero for other errors.
+        mtu: u32,
+    },
+}
+
+/// An in-flight mesh hop measurement that returns a verified reply address.
+pub type HopMeasurement = BoxFuture<'static, io::Result<IpAddr>>;
+
 /// A TCP-capable outbound protocol.
 ///
 /// Implementations receive their [`Dialer`] at construction time; `connect`
@@ -280,6 +298,48 @@ pub trait TcpOutbound: Send + Sync {
                 "this outbound cannot carry ICMP echo",
             ))
         })
+    }
+
+    /// Measures an IP hop for a tunneled Echo. `probe` contains the original
+    /// hop limit, packet length and whether the ingress verified the source
+    /// as local. Only verified requests can return an ICMP error. By
+    /// default only the destination can answer.
+    fn ping_hop<'a>(
+        &'a self,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &'a [u8],
+        timeout: Duration,
+        _probe: (u8, usize, bool),
+    ) -> BoxFuture<'a, io::Result<PingHopReply>> {
+        Box::pin(async move {
+            self.ping(dst, ident, seq, payload, timeout)
+                .await
+                .map(|_| PingHopReply::Echo)
+        })
+    }
+
+    /// Whether `dst` is a directed broadcast of this mesh's virtual subnet.
+    /// This check uses the outbound's settings without starting a driver.
+    fn is_mesh_broadcast(&self, _dst: IpAddr) -> bool {
+        false
+    }
+
+    /// Classifies an original UDP datagram or TCP SYN on this mesh outbound.
+    /// `Ok(None)` lets a terminal packet enter the regular transport stack.
+    /// A measurement consumes the packet and returns the verified hop address
+    /// when it answers. An error consumes the packet without a reply. An
+    /// intermediate measurement requires `is_local` to verify the source.
+    fn transport_hop(
+        &self,
+        _dst: IpAddr,
+        _hop_limit: u8,
+        _packet_len: usize,
+        _source: IpAddr,
+        _is_local: fn(IpAddr) -> bool,
+    ) -> BoxFuture<'_, io::Result<Option<HopMeasurement>>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Checks that `target` answers through this outbound within `timeout`
@@ -397,6 +457,35 @@ pub trait DatagramRecv: Send {
     /// The next datagram from the flow's destination. Fails once the flow
     /// has ended.
     fn recv(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>>;
+
+    /// The next datagram, or a notice that the destination refused one the
+    /// flow sent. Only a flow whose carrier hears such refusals (the mesh
+    /// outbound) reports them; the default has none. A consumer that does
+    /// not call this never sees them.
+    fn recv_event(&mut self) -> BoxFuture<'_, io::Result<UdpEvent>> {
+        Box::pin(async move { self.recv().await.map(UdpEvent::Datagram) })
+    }
+}
+
+/// What a [`DatagramRecv::recv_event`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UdpEvent {
+    /// A datagram from the flow's destination.
+    Datagram(Vec<u8>),
+    /// The destination answered one datagram of the flow with ICMP port
+    /// unreachable.
+    PortUnreachable(PortUnreachable),
+}
+
+/// The destination's refusal of one datagram of a flow, as far as it quoted
+/// the datagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortUnreachable {
+    /// Length of the refused datagram's payload.
+    pub payload_len: usize,
+    /// The leading payload bytes the destination's error quoted; may be
+    /// shorter than `payload_len`.
+    pub quoted_payload: Vec<u8>,
 }
 
 /// UDP to one destination: replies are attributed to that destination

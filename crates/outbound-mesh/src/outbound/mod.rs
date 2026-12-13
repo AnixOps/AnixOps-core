@@ -19,7 +19,7 @@ pub mod control;
 pub mod engine;
 pub mod host;
 pub mod name_book;
-mod ping;
+mod probe;
 pub mod registry;
 pub mod snapshot;
 mod stack;
@@ -33,13 +33,14 @@ use std::time::Duration;
 
 use engine_outbound::registry::{parse_settings, BuildError, OutboundFactory, Settings};
 use engine_outbound::{
-    BoxFuture, BoxStream, DatagramRecv, DatagramSend, Dialer, TargetAddr, TcpOutbound, UdpFlow,
+    BoxFuture, BoxStream, DatagramRecv, DatagramSend, Dialer, HopMeasurement, PingHopReply,
+    TargetAddr, TcpOutbound, UdpEvent, UdpFlow,
 };
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::{MeshConfig, MeshSettings, TYPE_NAME};
+use crate::{ping, MeshConfig, MeshSettings, TYPE_NAME};
 
 use engine::EngineSlot;
 use stack::{closed, unreachable_address, UdpHandle};
@@ -216,6 +217,41 @@ impl TcpOutbound for RegistryOutbound {
         })
     }
 
+    fn ping_hop<'a>(
+        &'a self,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &'a [u8],
+        timeout: Duration,
+        probe: (u8, usize, bool),
+    ) -> BoxFuture<'a, io::Result<PingHopReply>> {
+        Box::pin(async move {
+            self.resolve()?
+                .ping_hop(dst, ident, seq, payload, timeout, probe)
+                .await
+        })
+    }
+
+    fn is_mesh_broadcast(&self, dst: IpAddr) -> bool {
+        self.settings.address.is_directed_broadcast(dst)
+    }
+
+    fn transport_hop(
+        &self,
+        dst: IpAddr,
+        hop_limit: u8,
+        packet_len: usize,
+        source: IpAddr,
+        is_local: fn(IpAddr) -> bool,
+    ) -> BoxFuture<'_, io::Result<Option<HopMeasurement>>> {
+        Box::pin(async move {
+            self.resolve()?
+                .transport_hop(dst, hop_limit, packet_len, source, is_local)
+                .await
+        })
+    }
+
     fn health(&self) -> Option<serde_json::Value> {
         match self.resolve() {
             Ok(outbound) => outbound.health(),
@@ -374,6 +410,7 @@ impl MeshOutbound {
         self.instance.ensure_running()?;
         let remote = self.remote(target).await?;
         let socket = Arc::new(UdpHandle::open(&self.instance, port)?);
+        socket.watch(remote);
         Ok(UdpFlow::new(
             Box::new(MeshUdpSend {
                 socket: socket.clone(),
@@ -406,6 +443,48 @@ impl TcpOutbound for MeshOutbound {
         timeout: Duration,
     ) -> BoxFuture<'a, io::Result<Duration>> {
         Box::pin(self.instance.ping(dst, ident, seq, payload, timeout))
+    }
+
+    fn ping_hop<'a>(
+        &'a self,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
+        payload: &'a [u8],
+        timeout: Duration,
+        probe: (u8, usize, bool),
+    ) -> BoxFuture<'a, io::Result<PingHopReply>> {
+        Box::pin(probe::ping_hop(
+            &self.instance,
+            dst,
+            ident,
+            seq,
+            payload,
+            timeout,
+            probe,
+        ))
+    }
+
+    fn is_mesh_broadcast(&self, dst: IpAddr) -> bool {
+        self.instance.settings().address.is_directed_broadcast(dst)
+    }
+
+    fn transport_hop(
+        &self,
+        dst: IpAddr,
+        hop_limit: u8,
+        packet_len: usize,
+        source: IpAddr,
+        is_local: fn(IpAddr) -> bool,
+    ) -> BoxFuture<'_, io::Result<Option<HopMeasurement>>> {
+        Box::pin(probe::transport_hop(
+            &self.instance,
+            dst,
+            hop_limit,
+            packet_len,
+            source,
+            is_local,
+        ))
     }
 
     fn health(&self) -> Option<serde_json::Value> {
@@ -550,5 +629,11 @@ struct MeshUdpRecv {
 impl DatagramRecv for MeshUdpRecv {
     fn recv(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
         Box::pin(self.socket.recv(Some(self.remote)))
+    }
+
+    /// Also tells of the destination's port unreachable for a datagram of
+    /// the flow (spec §14.1, UDP 高端口); [`Self::recv`] skips them.
+    fn recv_event(&mut self) -> BoxFuture<'_, io::Result<UdpEvent>> {
+        Box::pin(self.socket.recv_event(self.remote))
     }
 }

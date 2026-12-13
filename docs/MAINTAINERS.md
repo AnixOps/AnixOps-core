@@ -74,6 +74,7 @@
 | `crates/outbound-mesh/src/config/path.rs`、`paths.rs`、`paths/tests/**` | 自定义路径重校验、方向判定和状态投影 | `routing.paths`、`mesh_set_paths`、`paths[]` | 组网模块内部 | 配置、路径回落与热更新合同测试 | kalijerry | 双向能力未确认时禁止按单向路径转发 |
 | `crates/outbound-mesh/src/config/bidirectional.rs`、`driver/waypoint.rs`、`node/registration/authority.rs`、`apps/mesh-node/src/managed/tests/hot_updates.rs` | 双向途经点资格、整表授权校验、热更新与同步撤销 | `node.bidirectional_waypoint`、`mesh_set_bidirectional_waypoint` | 组网模块内部 | 身份、目标、所有权、热替换、撤销与脱敏测试 | kalijerry | 更新返回前逐次应用授权并撤销失效登记。快照只显示开关，错误不得回显授权 |
 | `crates/outbound-mesh/src/waypoint/registration.rs`、`waypoint/leases.rs`、`node/rpc.rs`、`node/registration.rs`、`node/registration/route.rs`、`routes/bidirectional.rs` | 双向登记及撤销、认证会话绑定、租约确认与续期、登记容量与速率、实际目的准入及局域网广播边界 | `MeshPathRpc` 方法 2、3（组网协议 §17.2.9） | 组网模块内部 | 编解码、混合会话分片、登记容量、认证成员令牌桶、重复响应、目的准入与登记失效合同测试 | kalijerry | 仅在来路认证会话内应答。核对已认证身份和可核实的目的，目的归属或成员准入变化时清除已失效登记。超额 RPC 错误不带请求细节，身份及登记标识不进入诊断 |
+| `crates/outbound-mesh/src/waypoint/nat.rs`、`waypoint/nat/**` | 末端途经点的源地址转换：报文解析与改写，以及后续的连接表、退役记录与回包还原 | `waypoint::nat`（组网协议 §17.2.9） | 组网模块内部 | 各协议与地址族的改写和校验和、不支持报文拒绝合同测试 | kalijerry | 只转换持有有效登记的成员发往其登记目标的包，不得成为开放代理。表项有界、不驱逐既有项；撤销在同一把锁内清除。逐流地址不进入日志或诊断 |
 | `crates/outbound-mesh/src/waypoint/leases/initiator.rs` | 发起端逐目的登记状态、续期、子网目的配额及路由变化时的撤销 | `waypoint::leases::initiator`（组网协议 §17.2.9） | 组网模块内部 | 独立回落、会话绑定、网关切换、租约时效及配额合同测试 | kalijerry | 调用方负责核实目的归属、授权和有效路径。登记状态按实际目的隔离，撤销和流退役信息限于运行时内部使用 |
 | `crates/outbound-mesh/src/driver.rs`、`apps/mesh-node/src/serve.rs` | 局域网接口发现、组网前缀冲突与定向广播判定 | `driver::LocalNetworks`、通告子网交付（组网协议 §17.2.9） | `apps/mesh-node` 使用 `outbound-mesh` | 局域网交付、接口发现状态与其他网络前缀变更合同测试 | kalijerry | 接口首次读取成功后才向局域网交付发往通告子网的包。定向广播检查使用实际接口前缀。前缀声明只参与冲突检查 |
 | `crates/outbound-mesh/src/profile_address.rs`、`profile_address/**`、`node/auto_address.rs`、`config/auto_address.rs` | 自行添加网络的自动选址、运行时控制、Data 门控、状态与本机地址缓存（§15.10.3） | 内核 Rust API；部署层提供 Profile 标识和私有状态目录 | 组网模块内部接口与既有依赖 | 通用 Rust 作业 | kalijerry | 候选不启用数据面；缓存按网络及设备实例隔离，错误不含文件路径或地址 |
@@ -110,3 +111,17 @@
 | `.github/code-limits.toml`、`.github/artifact-budget.toml`、`.github/scripts/check-code-limits.py`、`check-core-lines.py`、`check-pr-size.py`、`check-function-size.py`、`check-artifact-budget.py`、`check-module-deps.py`、`check-dependency-register.py`、`docs/dependency-register.md` | 代码限额检查：文件行数、原生组网协议核心行数与 TODO 标记（阻断）、PR 规模与函数长度/分支数（仅提示，函数上限 80 行、20 个分支，只检查本 PR 改动触及的 Rust/Go/Python 函数，跳过测试函数）、构建产物体积预算（阻断；OpenWrt 软件包与静态程序，另与最新发布版同名资产比较，增长超过 10% 即失败）、模块依赖方向（对照本表）、新增第三方直接依赖登记 | `.github/code-limits.toml`（例外、基线与函数阈值）；`.github/artifact-budget.toml`（各产物体积预算、基线与来源）；`docs/dependency-register.md`（依赖登记表）；各脚本 `--self-test` | 无 | `policy-fast`（体积预算在 `ci.yml` 的 `mesh-node-static` 与 `openwrt.yml` 的 `package` 构建之后执行，发布 tag、`release/*` 分支与发布工作流的调用不受其阻断）；改动按完整矩阵运行（`.github/scripts/*`） | kalijerry | 例外只减不增，新增例外须负责人批准；不得放宽限额；提高体积预算须在同一 PR 的预算文件中写明 `raise_reason`；OpenWrt 设备最小闪存 32 MB（2026-12-08 决定），软件包体积须为系统镜像与用户软件留出空间；「允许依赖」列与 `Cargo.toml` 同步 |
 | `changelog.d/**`、`.github/scripts/changelog_fragments.py`、`.github/scripts/test_changelog_fragments.py` | 更新日志片段与其检查 | 片段文件格式（`changelog.d/README.md`） | 无 | `policy-fast` 的片段自测与 PR 检查 | kalijerry | 片段命名与分类；不得直接编辑 `CHANGELOG.md` 的 Unreleased |
 | `Cargo.toml`、`Cargo.lock`、`deny.toml`、`.cargo/**`、`.github/scripts/fuzz_lockfiles.py`、`.github/scripts/test_fuzz_lockfiles.py` | workspace 成员、版本、依赖锁定与许可证、安全策略；cargo-fuzz 工作区 `crates/*/fuzz/Cargo.lock` 与根锁的一致性检查和同步 | workspace 成员清单；`[workspace.package]` 版本 | 无 | 按完整矩阵并带发布敏感标记；`rust-security-audit`（含 fuzz 锁一致性与审计）、`policy-fast`（`test_fuzz_lockfiles.py`） | kalijerry | 新增依赖的许可证与来源；许可证策略见 `deny.toml`（GPL、AGPL、仅 LGPL、SSPL 等不得引入）；成员变更须同步本表 |
+
+组网路径探测由 `engine-embedded` 核验本机来源并生成同族错误引用，`outbound-mesh` 负责选路、限额及匹配当次回执。合同以[组网协议 §14.1](protocols/intranet-mesh.md#141-路径探测)为准。
+
+`engine-embedded/src/echo/transport/` 与 `echo/transport.rs` 在原始 IP 入口识别 UDP 高位目的端口和初始 TCP SYN，通过 `engine-outbound` 的 `TcpOutbound::transport_hop` 查验中间跳。分片、组网子网定向广播和跳数预算足以覆盖协议终点跳数上界的原包沿用常规本地栈。`echo/transport/handshake.rs` 保存已被暂存的 TCP 握手（按应用与目的端点、初始序号去重，出站成功后才把 SYN 交本地栈，被接受的流复用该出站连接），并决定失败时的 RST、ICMP 不可达或静默；`tunnel.rs` 的接受循环只在认领时读取它。`echo/transport/saturation.rs` 覆盖分类饱和、并发查路和网关跳数边界，`terminal_tests.rs` 覆盖终点应答。评审核对两条组网路由入口、限额共用、探测静默和 ICMP 原包引用。
+
+首次路径查询与驱动就绪等待共用请求期限。完成回显后重新核对有效路径。`outbound-mesh/src/outbound/stack/probe_tests.rs` 覆盖驱动启动和在途路径变更。
+
+`outbound-mesh/src/node/paths/probe.rs` 在驱动发包前按原目的及原包长度重新核对单向封装路径。`outbound-mesh/src/paths/diagnostic.rs` 管理途经点 Probe 的关联和每途经点发送预算。评审核对回显身份、期限、重复回执和为预热及周期探测保留的额度。
+
+`outbound-mesh/src/outbound/stack/echo.rs` 管理 Echo 等待状态及通告子网的剩余跳数，`outbound-mesh/src/outbound/ping/error.rs` 核验下游错误及引用。只有与当次请求匹配的下游错误才交还入口。
+
+`outbound-mesh/src/node/data.rs` 在网关和起点分别关联近期子网 Echo 请求，核对请求方向和对端后才允许通告范围之外的下游 ICMP 错误通过。常规数据包及跨区转发沿用已有来源校验。
+
+`outbound-mesh/src/outbound/stack/udp_error.rs` 记录组网 UDP 流最近发出的数据报，仅在收到该流真实目的端发给本节点、引用了尚未被应答的数据报的端口不可达时，经 `engine-outbound` 的 `DatagramRecv::recv_event` 交给入口，每个数据报至多一次；`engine-embedded/src/icmp.rs` 的 `udp_refusal` 只对本机单播来源重建同族错误并引用原数据报。`stack/udp_error_tests.rs` 与 `echo/tunnel_tests.rs` 覆盖映射、限额与静默。评审核对来源核验、状态上界和非组网 UDP 不受影响。

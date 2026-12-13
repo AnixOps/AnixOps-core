@@ -27,12 +27,28 @@
 | `crates/config-core/src/routing.rs`（逻辑规则接受 `no-resolve` 选项）；`crates/config-core/src/routing_import.rs`（Clash 等外部规则导入） | 导入外部规则文本时接受其常见写法，导入后按本项目语义处理 | 无移除计划 | 长期保留 | `routing.rs` 注释 |
 | 字段别名：`crates/outbound-vmess/src/factory.rs`、`crates/outbound-trojan/src/factory.rs`、`crates/inbound-transport/src/transport.rs`（`splithttp`、`http_upgrade`）；`crates/config-core/src/raw_documents.rs`（`alter-id`） | 接受外部配置和订阅里的常见别名，避免导入后改名 | 无移除计划 | 长期保留 | 各处 `#[serde(alias = ...)]` |
 | `crates/outbound-mesh/src/node.rs`（`VERSION_STRING = "2.6.4-compat"`） | 路由信息里通告的版本字符串，带 `-compat` 后缀以便与组网规格 §12.3 的对端互通 | 兼容平面退役：内核 1.0.0 之后，自研协议全面替代、不再支持与原版实现互通时 | 保留，退役前任何版本字符串变更须先通过 `mesh-interop` 验证 | `node.rs` 注释（规格 §12.3） |
+| `crates/engine-outbound/src/lib.rs`（`TcpOutbound::ping_hop`） | 默认实现调用已有的终点 Echo 接口，使仅实现终点回显的出站继续可用 | 无移除计划 | 长期保留 | 接口注释 |
+| `crates/engine-outbound/src/lib.rs`（`DatagramRecv::recv_event`） | 默认实现只转发 `recv`，使不听取目的端端口不可达的出站和消费者继续可用；组网 UDP 流覆盖它 | 无移除计划 | 长期保留 | 接口注释 |
+| `crates/engine-outbound/src/lib.rs`（`TcpOutbound::transport_hop`） | 默认实现交还原包给常规入口，供未实现中间跳取样的出站沿用正常处理 | 无移除计划 | 长期保留 | 接口注释 |
+| `crates/engine-outbound/src/lib.rs`（`TcpOutbound::is_mesh_broadcast`） | 默认返回 `false`，只有能核实定向广播的组网出站报告匹配 | 无移除计划 | 长期保留 | 接口注释 |
 | `crates/outbound-mesh/src/profile_address.rs`、`profile_address/**`、`route/profile.rs`、`route/arbitration.rs`、`rpc/snapshot.rs`、`route/sync/initial.rs`、`node/rpc.rs` | 分阶段引入 Profile 自动选址、通告、仲裁与初始路由同步。初始快照已接入节点认证直连 RPC；`MeshConfig::validate_profile_auto` 与 `profile_address::Runtime` 已接入节点计时与屏障，发布入口 `validate` 继续要求固定地址 | 完成宿主配置、数据面及地址安装接入，并通过 I22 后移除过渡登记 | 分阶段接入 | [组网协议 §12.3](protocols/intranet-mesh.md#123-routepeerinfo)、[组网协议 §15.10.3](protocols/intranet-mesh.md#15103-自行添加网络profile的自动地址-扩展)、[互通用例 I22](mesh-interop.md#i22-自行添加网络的混合选址r29t14-实现) |
 | `crates/mitm-anixops-sys/src/lib.rs`（`AnixOpsCompatProfile`：Portable、Loon、Surge、QuantumultX 严格档）；`crates/mitm-policy/src/loon_plugin.rs`（M3 P0 兼容档） | 按外部脚本和插件生态的行为差异提供兼容档位 | 无移除计划 | 长期保留 | 两处模块注释 |
 
 原生证书续签与密钥轮换的过渡项是 v1 协议的常规授权规则，生命周期与 §2.6、§3.8 相同，实现在 `crates/mesh-native-graph`。
 
 实时路径查询遵循当前路由与路径状态。按报文长度采用默认路径属于[组网协议 §14.1](protocols/intranet-mesh.md#141-路径探测) 的常规选路行为，无迁移期或移除条件。
+
+驱动就绪等待和回显后复核路径属于实时查询的常规生命周期，无临时兼容分支。
+
+`outbound-mesh/src/paths/diagnostic.rs` 按 §14.1 和 §17.2.6 将单向途经点取样与预热及周期探测分别关联。取样沿用类型 40 Probe/Echo 线格式，无迁移期或移除条件。
+
+通告子网的 Echo 跳数与下游错误匹配遵循同一协议章节，见 `outbound-mesh/src/outbound/stack/echo.rs` 和 `outbound-mesh/src/outbound/ping/error.rs`。普通 Echo 接口继续按现有回执合同处理。两者均无迁移期。
+
+`outbound-mesh/src/node/data.rs` 按 §14.1 关联通告子网的下游 ICMP 错误。关联只使用现有 Data 报文，无迁移期或移除条件。
+
+`engine-embedded/src/echo/transport/` 的 UDP 与 TCP 探测分类遵循 §14.1。跳数预算足以覆盖协议终点跳数上界的 UDP 报文直接交给本地栈，组网子网定向广播沿用普通转发；到达终点的初始 TCP SYN 先完成出站握手再交本地栈（`echo/transport/handshake.rs`）。这些均为常规行为，无迁移期或移除条件。
+
+组网 UDP 流收到真实目的端的端口不可达后，由 `engine-embedded/src/icmp.rs` 向本机来源回同族错误并重建引用（`tunnel.rs` 的流循环调用），该路径遵循 §14.1 UDP 行，无迁移期或移除条件。
 
 ## 版本承诺中的例外（不是代码，供移除时对照）
 

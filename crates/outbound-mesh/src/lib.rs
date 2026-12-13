@@ -82,6 +82,8 @@ pub mod node;
 pub mod outbound;
 pub mod packet;
 pub mod paths;
+#[path = "outbound/ping.rs"]
+mod ping;
 pub mod policy;
 pub mod proactive;
 pub mod profile_address;
@@ -140,6 +142,39 @@ pub struct ProbePath {
     /// One-based hop index at which destination handling starts.
     pub destination_hop: usize,
     pub destination_kind: ProbeDestination,
+}
+
+#[cfg(feature = "runtime")]
+impl ProbePath {
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        self.destination_hop == other.destination_hop
+            && self.destination_kind == other.destination_kind
+            && self.hops.len() == other.hops.len()
+            && self
+                .hops
+                .iter()
+                .zip(&other.hops)
+                .all(|(a, b)| a.address == b.address && a.kind == b.kind)
+    }
+}
+
+/// Internal route resolution used to associate a waypoint sample with its peers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedProbe {
+    pub(crate) path: ProbePath,
+    #[cfg(feature = "runtime")]
+    pub(crate) peer: u32,
+    #[cfg(feature = "runtime")]
+    pub(crate) forwarding: Vec<u32>,
+}
+
+#[cfg(feature = "runtime")]
+impl ResolvedProbe {
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        self.peer == other.peer
+            && self.forwarding == other.forwarding
+            && self.path.same_route(&other.path)
+    }
 }
 
 /// Config `type` name of a mesh outbound.

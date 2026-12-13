@@ -117,6 +117,16 @@ impl IpNet {
         }
     }
 
+    /// Whether `address` is the directed broadcast of this IPv4 subnet.
+    pub(crate) fn is_directed_broadcast(&self, address: IpAddr) -> bool {
+        let IpAddr::V4(v4) = address.to_canonical() else {
+            return false;
+        };
+        self.prefix <= 30
+            && self.contains(IpAddr::V4(v4))
+            && u32::from(v4) | mask32(self.prefix) == u32::MAX
+    }
+
     /// The same network with the host bits cleared.
     pub fn trunc(&self) -> Self {
         Self {
@@ -230,6 +240,27 @@ mod tests {
         let v6 = IpNet::parse("fd00::/64").unwrap();
         assert!(!v6.is_host("fd00::".parse().unwrap()));
         assert!(v6.is_host("fd00::ffff:ffff:ffff:ffff".parse().unwrap()));
+    }
+
+    #[test]
+    fn directed_broadcasts_require_the_subnet_and_host_bits() {
+        for (network, address, broadcast) in [
+            ("192.0.2.10/24", "192.0.2.255", true),
+            ("192.0.2.10/24", "::ffff:192.0.2.255", true),
+            ("192.0.2.10/24", "192.0.2.0", false),
+            ("192.0.2.10/24", "198.51.100.255", false),
+            ("192.0.2.10/30", "192.0.2.11", true),
+            ("192.0.2.10/31", "192.0.2.11", false),
+            ("192.0.2.11/32", "192.0.2.11", false),
+            ("2001:db8::/64", "2001:db8::ffff:ffff:ffff:ffff", false),
+        ] {
+            let net = IpNet::parse(network).unwrap();
+            assert_eq!(
+                net.is_directed_broadcast(ip(address)),
+                broadcast,
+                "{network}"
+            );
+        }
     }
 
     #[test]

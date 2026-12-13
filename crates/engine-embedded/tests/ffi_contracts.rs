@@ -803,14 +803,16 @@ fn measure_delay_maps_failures_to_stable_codes() {
         (NETWORKCORE_IOS_ERR_DELAY_FAILED, 0)
     );
 
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Reserve the port without listening so another test cannot reuse it.
+    let closed_socket = tokio::net::TcpSocket::new_v4().unwrap();
+    let loopback = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+    closed_socket.bind(loopback).unwrap();
+    let closed = closed_socket.local_addr().unwrap();
     assert_eq!(
         measure_delay(DIRECT_CONFIG, &format!("http://{closed}/"), 10_000),
         (NETWORKCORE_IOS_ERR_DELAY_FAILED, 0)
     );
+    drop(closed_socket);
 
     // Accepts but never answers.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
