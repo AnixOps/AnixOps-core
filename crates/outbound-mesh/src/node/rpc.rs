@@ -7,8 +7,10 @@ use crate::route::sync::Notice;
 use crate::rpc::packet::{reassembly_timeout_ms, route_sync_timeout_ms, split};
 use crate::rpc::packet::{Descriptor, RpcError, RpcPacket};
 use crate::rpc::packet::{RpcRequest, RpcResponse, DEFAULT_TIMEOUT_MS};
-use crate::rpc::reassembly::{Call, Dropped as RpcDropped};
+use crate::rpc::reassembly::{Binding, Call, Dropped as RpcDropped};
 use crate::rpc::snapshot;
+use crate::waypoint::leases::RequestSession;
+use crate::waypoint::registration::{RPC_REGISTER, RPC_REVOKE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CallKind {
@@ -353,16 +355,43 @@ impl Node {
         transaction
     }
 
-    /// One RPC piece and its authenticated direct connection, if any.
+    fn rpc_session(&self, inbound: &link::Inbound, piece: &RpcPacket) -> Option<RequestSession> {
+        if self.settings.security != SecurityMode::ForwardSecrecy
+            || !inbound.was_encrypted
+            || inbound.header.packet_type != packet_type::RPC_REQ
+            || piece.to_peer != self.local.id
+            || piece
+                .descriptor
+                .as_ref()
+                .is_some_and(|descriptor| descriptor.domain != self.settings.network_name)
+        {
+            return None;
+        }
+        let mut key = self.direct_key(inbound.header.from);
+        if inbound.relay_session {
+            key.namespace = Namespace::Relay;
+        }
+        let session = self.sessions.get(&key)?;
+        Some(RequestSession {
+            peer: key.peer_id,
+            namespace: key.namespace,
+            generation: session.generation(),
+            identity: session.peer_static(),
+        })
+    }
+
+    /// One RPC piece that arrived over a connection to `neighbour`.
     pub(super) fn rpc_piece(
         &mut self,
-        from: u32,
-        direct: Option<ConnId>,
-        payload: &[u8],
+        inbound: &link::Inbound,
+        conn: ConnId,
+        neighbour: u32,
         rng: &dyn SecureRandom,
         now: Instant,
     ) {
-        let Ok(piece) = RpcPacket::decode(payload) else {
+        let from = inbound.header.from;
+        let direct = (from == neighbour).then_some(conn);
+        let Ok(piece) = RpcPacket::decode(&inbound.payload) else {
             self.counters.dropped += 1;
             return;
         };
@@ -383,7 +412,14 @@ impl Node {
                 descriptor.service == ROUTE_SERVICE
                     && descriptor.method_index == METHOD_SYNC_ROUTE_INFO
             });
-        let (call, proof) = match self.reassembler.push_on(from, piece, timeout, now, direct) {
+        let binding = Binding {
+            direct,
+            session: self.rpc_session(inbound, &piece),
+        };
+        let assembled = self
+            .reassembler
+            .push_bound(from, piece, timeout, now, binding);
+        let (call, binding) = match assembled {
             Ok(Some(call)) => call,
             Ok(None) => return,
             Err(RpcDropped::CallTooLarge(bytes)) => {
@@ -399,6 +435,32 @@ impl Node {
                 return;
             }
         };
+        self.dispatch_rpc(call, binding, direct.is_some(), rng, now);
+    }
+
+    fn dispatch_rpc(
+        &mut self,
+        call: Call,
+        binding: Binding,
+        arrived_direct: bool,
+        rng: &dyn SecureRandom,
+        now: Instant,
+    ) {
+        let from = call.from_peer;
+        let proof = binding.direct;
+        let session = binding.session;
+        let registration = self.paths_on()
+            && matches!(
+                (
+                    call.descriptor.service.as_str(),
+                    call.descriptor.method_index
+                ),
+                (waypoint::RPC_SERVICE, RPC_REGISTER | RPC_REVOKE)
+            );
+        if registration && (!call.is_request || session.is_none()) {
+            self.counters.dropped += 1;
+            return;
+        }
         if call.is_request {
             // Route synchronisation only with the neighbour the connection
             // authenticated, never with a header `from` (spec §12.2).
@@ -406,11 +468,25 @@ impl Node {
                 && call.descriptor.method_index == METHOD_SYNC_ROUTE_INFO;
             let bound = call.descriptor.service == snapshot::SERVICE
                 || (route_sync && self.sync.profile_sync_enabled());
-            if (bound && proof.is_none()) || (route_sync && direct.is_none()) {
+            if (bound && proof.is_none()) || (route_sync && !arrived_direct) {
                 self.counters.dropped += 1;
                 return;
             }
-            let result = self.serve_on(from, &call.descriptor, &call.body, proof, now);
+            let result = if let Some(session) = session.filter(|_| registration) {
+                let method = call.descriptor.method_index;
+                let result = RpcRequest::decode(&call.body)
+                    .map_err(|_| RpcError::Decode)
+                    .and_then(|request| {
+                        self.serve_registration(session, method, &request.request, rng, now)
+                    });
+                if (session.namespace == Namespace::Direct) != self.is_neighbour(from) {
+                    self.counters.unroutable += 1;
+                    return;
+                }
+                result
+            } else {
+                self.serve_on(from, &call.descriptor, &call.body, proof, now)
+            };
             let body = RpcResponse {
                 result,
                 runtime_us: 0,
@@ -425,7 +501,7 @@ impl Node {
                 now,
             );
         } else {
-            self.answered(call, (direct.is_some(), proof), rng, now);
+            self.answered(call, (arrived_direct, proof), rng, now);
         }
     }
 

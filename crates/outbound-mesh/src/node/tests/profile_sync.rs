@@ -110,28 +110,35 @@ fn take_rpc_request(node: &mut Node) -> (ConnId, Vec<u8>) {
     (conn, packet)
 }
 
-fn receive_snapshot(
-    local: &mut Node,
-    transaction: i64,
-    connection: ConnId,
-    snapshot: &Snapshot,
-    now: Instant,
-) {
+fn receive_snapshot(net: &mut Net, transaction: i64, connection: ConnId, snapshot: &Snapshot) {
+    let now = net.now;
     let body = RpcResponse {
         result: Ok(snapshot.encode()),
         runtime_us: 0,
     }
     .encode();
-    let descriptor = local.descriptor(snapshot::SERVICE, snapshot::METHOD);
+    let descriptor = net.nodes[0].descriptor(snapshot::SERVICE, snapshot::METHOD);
     let rng = SystemRandom::new();
     for piece in split(101, 100, transaction, &descriptor, false, &body) {
-        local.rpc_piece(101, Some(connection), &piece.encode(), &rng, now);
+        let packet = link::seal(
+            &mut net.nodes[1].crypto(),
+            101,
+            100,
+            100,
+            packet_type::RPC_RESP,
+            &piece.encode(),
+            now,
+        )
+        .unwrap();
+        net.nodes[0].receive(connection, &packet, &rng, now);
     }
 }
 
 #[test]
 fn profiles_exchange_snapshots_on_the_requesting_connection_and_session() {
-    let mut net = connected_profiles();
+    let (mut net, [(conn, remote_conn), (other_conn, _)]) = parallel_profiles();
+    prefer_connection(&mut net.nodes[0], conn);
+    prefer_connection(&mut net.nodes[1], remote_conn);
     assert!(!net.nodes[0].profile_initial_sync_ready());
     net.tick(Duration::from_secs(1));
 
@@ -139,22 +146,21 @@ fn profiles_exchange_snapshots_on_the_requesting_connection_and_session() {
     let mut snapshot = net.nodes[1].sync.snapshot_response(100, sessions).unwrap();
     assert_eq!(snapshot.items.as_ref().unwrap().len(), 1);
     let now = net.now;
-    let local = &mut net.nodes[0];
-    let conn = local.next_hop_conn(101, false).unwrap();
-    let transaction = local.call(
+    let transaction = net.nodes[0].call(
         101,
         CallKind::InitialSnapshot(sessions),
         sessions.encode(),
         now,
     );
-    receive_snapshot(local, transaction, conn + 100, &snapshot, now);
-    assert!(local.calls.contains_key(&transaction));
-    assert!(!local.profile_initial_sync_ready());
+    receive_snapshot(&mut net, transaction, other_conn, &snapshot);
+    assert!(net.nodes[0].calls.contains_key(&transaction));
+    assert!(!net.nodes[0].profile_initial_sync_ready());
 
     snapshot.sessions.responder = sessions.responder.wrapping_add(1);
-    receive_snapshot(local, transaction, conn, &snapshot, now);
-    assert!(local.sync.snapshot_request(101).is_some());
-    assert!(!local.profile_initial_sync_ready());
+    receive_snapshot(&mut net, transaction, conn, &snapshot);
+    assert!(!net.nodes[0].calls.contains_key(&transaction));
+    assert!(net.nodes[0].sync.snapshot_request(101).is_some());
+    assert!(!net.nodes[0].profile_initial_sync_ready());
 
     net.settle();
     exchange(&mut net);
@@ -261,7 +267,8 @@ fn profile_session_rebuild_accepts_the_unchanged_remote_session() {
         current.encode(),
         now,
     );
-    receive_snapshot(local, transaction, conn, &snapshot, now);
+    receive_snapshot(&mut net, transaction, conn, &snapshot);
+    let local = &mut net.nodes[0];
     assert_eq!(local.sync.snapshot_request(101), Some(current));
     assert!(!local.profile_initial_sync_ready());
 

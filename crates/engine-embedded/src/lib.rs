@@ -77,6 +77,8 @@ pub mod local_proxy;
 #[cfg(feature = "mesh")]
 pub(crate) mod mesh;
 #[cfg(feature = "mesh")]
+pub mod mesh_coexist;
+#[cfg(feature = "mesh")]
 pub mod mesh_host;
 pub mod metrics;
 #[cfg(feature = "mitm")]
@@ -806,6 +808,7 @@ impl LocalProxyMeshCapabilities<'_> {
             "route_failed",
             "dns_failed",
             "policy_override",
+            "block_failed",
         ];
         if !cfg!(all(feature = "local-proxy", feature = "mesh")) || !self.authorized {
             return None;
@@ -1066,6 +1069,7 @@ mod feature_control_tests {
             "route_failed",
             "dns_failed",
             "policy_override",
+            "block_failed",
         ] {
             host.failure = Some(super::MeshFailure {
                 code: error_code,

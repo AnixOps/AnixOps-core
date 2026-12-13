@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use super::packet::{Descriptor, RpcPacket};
+use crate::waypoint::leases::RequestSession;
 
 /// Most calls one peer may have in reassembly at once (spec §19.3).
 pub const MAX_PENDING_PER_PEER: usize = 16;
@@ -57,14 +58,20 @@ pub enum Dropped {
     NoDescriptor,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pub direct: Option<u64>,
+    pub session: Option<RequestSession>,
+}
+
 struct Pending {
     total: u32,
     is_request: bool,
+    binding: Binding,
     descriptor: Option<Descriptor>,
     pieces: BTreeMap<u32, Vec<u8>>,
     bytes: usize,
     deadline: Instant,
-    direct: Option<u64>,
 }
 
 #[derive(Default)]
@@ -88,19 +95,19 @@ impl Reassembler {
         timeout: Duration,
         now: Instant,
     ) -> Result<Option<Call>, Dropped> {
-        self.push_on(source, piece, timeout, now, None)
+        self.push_bound(source, piece, timeout, now, Binding::default())
             .map(|assembled| assembled.map(|(call, _)| call))
     }
 
-    /// Returns the authenticated direct connection only if every piece arrived on it.
-    pub(crate) fn push_on(
+    /// Retains each binding independently if every piece carried the same proof.
+    pub(crate) fn push_bound(
         &mut self,
         source: u32,
         piece: RpcPacket,
         timeout: Duration,
         now: Instant,
-        direct: Option<u64>,
-    ) -> Result<Option<(Call, Option<u64>)>, Dropped> {
+        mut binding: Binding,
+    ) -> Result<Option<(Call, Binding)>, Dropped> {
         if piece.from_peer != source {
             return Err(Dropped::WrongSource);
         }
@@ -147,17 +154,21 @@ impl Reassembler {
                 return Err(Dropped::TooLarge);
             }
         }
+        binding.session = binding.session.filter(|session| session.peer == source);
         let pending = self.pending.entry(key).or_insert_with(|| Pending {
             total: piece.total_pieces,
             is_request: piece.is_request,
+            binding,
             descriptor: None,
             pieces: BTreeMap::new(),
             bytes: 0,
             deadline: now + timeout,
-            direct,
         });
-        if pending.direct != direct {
-            pending.direct = None;
+        if pending.binding.direct != binding.direct {
+            pending.binding.direct = None;
+        }
+        if pending.binding.session != binding.session {
+            pending.binding.session = None;
         }
         if pending.descriptor.is_none() {
             pending.descriptor = piece.descriptor;
@@ -172,16 +183,14 @@ impl Reassembler {
         }
         let pending = self.remove(&key).expect("present");
         let descriptor = pending.descriptor.ok_or(Dropped::NoDescriptor)?;
-        Ok(Some((
-            Call {
-                from_peer: key.0,
-                transaction_id: key.1,
-                is_request: pending.is_request,
-                descriptor,
-                body: pending.pieces.into_values().flatten().collect(),
-            },
-            pending.direct,
-        )))
+        let call = Call {
+            from_peer: key.0,
+            transaction_id: key.1,
+            is_request: pending.is_request,
+            descriptor,
+            body: pending.pieces.into_values().flatten().collect(),
+        };
+        Ok(Some((call, pending.binding)))
     }
 
     /// Frees room for `len` more bytes from `source`, which holds
@@ -225,7 +234,7 @@ impl Reassembler {
     /// Drops partial calls whose direct proof belongs to the closed connection.
     pub(crate) fn forget_connection(&mut self, connection: u64) {
         self.pending.retain(|_, pending| {
-            let keep = pending.direct != Some(connection);
+            let keep = pending.binding.direct != Some(connection);
             if !keep {
                 self.bytes -= pending.bytes;
             }
@@ -262,6 +271,7 @@ impl Reassembler {
 mod tests {
     use super::*;
     use crate::rpc::packet::split;
+    use crate::secure::session::Namespace;
 
     fn descriptor() -> Descriptor {
         Descriptor {
@@ -272,6 +282,91 @@ mod tests {
     }
 
     const TIMEOUT: Duration = Duration::from_secs(3);
+
+    fn request_session() -> RequestSession {
+        RequestSession {
+            peer: 4,
+            namespace: Namespace::Direct,
+            generation: 1,
+            identity: [2; 32],
+        }
+    }
+
+    fn direct_binding(direct: Option<u64>) -> Binding {
+        Binding {
+            direct,
+            ..Binding::default()
+        }
+    }
+
+    #[test]
+    fn binds_only_pieces_from_the_same_authenticated_session() {
+        let now = Instant::now();
+        let session = request_session();
+        let rekeyed = RequestSession {
+            generation: 2,
+            ..session
+        };
+        let bind = |session| Binding {
+            session,
+            ..Binding::default()
+        };
+        for last in [Some(session), Some(rekeyed), None] {
+            let body = [0; 1500];
+            let mut pieces = split(4, 1, 77, &descriptor(), true, &body);
+            let mut reassembler = Reassembler::new();
+            assert!(reassembler
+                .push_bound(4, pieces.remove(0), TIMEOUT, now, bind(Some(session)))
+                .unwrap()
+                .is_none());
+            let (call, bound) = reassembler
+                .push_bound(4, pieces.remove(0), TIMEOUT, now, bind(last))
+                .unwrap()
+                .unwrap();
+            assert_eq!(call.body, body);
+            assert!(bound.session == last.filter(|last| *last == session));
+        }
+    }
+
+    #[test]
+    fn connection_and_session_bindings_are_lost_independently() {
+        let now = Instant::now();
+        let session = request_session();
+        let original = Binding {
+            direct: Some(8),
+            session: Some(session),
+        };
+        let moved = Binding {
+            direct: Some(9),
+            ..original
+        };
+        let rekeyed = Binding {
+            session: Some(RequestSession {
+                generation: 2,
+                ..session
+            }),
+            ..original
+        };
+        let cases = [(moved, None, Some(session)), (rekeyed, Some(8), None)];
+        for (middle, direct, session) in cases {
+            let body = [0; 2500];
+            let mut pieces = split(4, 1, 77, &descriptor(), true, &body);
+            let mut reassembler = Reassembler::new();
+            for binding in [original, middle] {
+                assert!(reassembler
+                    .push_bound(4, pieces.remove(0), TIMEOUT, now, binding)
+                    .unwrap()
+                    .is_none());
+            }
+            let (call, binding) = reassembler
+                .push_bound(4, pieces.remove(0), TIMEOUT, now, original)
+                .unwrap()
+                .unwrap();
+            assert_eq!(call.body, body);
+            assert_eq!(binding.direct, direct);
+            assert!(binding.session == session);
+        }
+    }
 
     #[test]
     fn reassembles_out_of_order_and_ignores_duplicates() {
@@ -305,15 +400,15 @@ mod tests {
             let body = [0; 2500];
             let mut pieces = split(4, 1, 77, &descriptor(), true, &body);
             for (piece, direct) in pieces.drain(1..).rev().zip([Some(8), second]) {
-                let result = reassembler.push_on(4, piece, TIMEOUT, now, direct);
-                assert_eq!(result, Ok(None));
+                let result = reassembler.push_bound(4, piece, TIMEOUT, now, direct_binding(direct));
+                assert!(matches!(result, Ok(None)));
             }
-            let (call, direct) = reassembler
-                .push_on(4, pieces.remove(0), TIMEOUT, now, Some(8))
+            let (call, binding) = reassembler
+                .push_bound(4, pieces.remove(0), TIMEOUT, now, direct_binding(Some(8)))
                 .unwrap()
                 .unwrap();
             assert_eq!(call.body, body);
-            assert_eq!(direct, expected);
+            assert_eq!(binding.direct, expected);
         }
     }
 
@@ -326,14 +421,14 @@ mod tests {
         let held = first.body.len();
         let other = split(4, 1, 78, &descriptor(), true, &[0; 1500]).remove(0);
         let other_held = other.body.len();
-        assert_eq!(
-            reassembler.push_on(4, first, TIMEOUT, now, Some(8)),
+        assert!(matches!(
+            reassembler.push_bound(4, first, TIMEOUT, now, direct_binding(Some(8))),
             Ok(None)
-        );
-        assert_eq!(
-            reassembler.push_on(4, other, TIMEOUT, now, Some(9)),
+        ));
+        assert!(matches!(
+            reassembler.push_bound(4, other, TIMEOUT, now, direct_binding(Some(9))),
             Ok(None)
-        );
+        ));
         assert_eq!(reassembler.bytes(), held + other_held);
         reassembler.forget_connection(8);
         assert_eq!(reassembler.in_progress(), 1);
@@ -341,10 +436,10 @@ mod tests {
 
         // A new connection cannot finish the old connection's partial call.
         let last = pieces.remove(0);
-        assert_eq!(
-            reassembler.push_on(4, last, TIMEOUT, now, Some(10)),
+        assert!(matches!(
+            reassembler.push_bound(4, last, TIMEOUT, now, direct_binding(Some(10))),
             Ok(None)
-        );
+        ));
     }
 
     #[test]
