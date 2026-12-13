@@ -38,7 +38,8 @@ use super::topology::{Metric, NodeEntry, Topology};
 mod initial;
 #[cfg(test)]
 mod profile_round_tests;
-
+#[cfg(test)]
+mod push_wait_tests;
 #[cfg(test)]
 use initial::graph_bound;
 use initial::{graph_rows_within, Evidence};
@@ -64,6 +65,11 @@ pub const MAX_NODES: usize = MAX_GRAPH_NODES - 1;
 /// counts as pushing; a connection must also be up this long before the
 /// node with the greater ID starts pushing on it (spec §12.2).
 pub const PUSH_EXPIRY: Duration = Duration::from_secs(30);
+/// A neighbour that has not pushed as the initiator at all since the
+/// connection came up is waited for only this long: an original node that
+/// picked another neighbour as its target never pushes to the greater ID,
+/// and until it is pushed to it forwards nothing it learned from others.
+pub const FIRST_PUSH_WAIT: Duration = Duration::from_secs(5);
 /// A full table makes room only from nodes unreachable at least this long,
 /// so that a new node is not pushed out before its connection row arrives.
 pub const EVICTION_GRACE: Duration = Duration::from_secs(5);
@@ -491,15 +497,20 @@ impl RouteSync {
     }
 
     /// Whether this node pushes to `peer` as the initiator (spec §12.2):
-    /// the smaller ID does; the greater one only once the connection is up
-    /// [`PUSH_EXPIRY`] and the neighbour has not pushed for as long.
+    /// the smaller ID does; the greater one once the connection is up
+    /// [`FIRST_PUSH_WAIT`] with no push from the neighbour as the initiator
+    /// yet, or [`PUSH_EXPIRY`] after the neighbour's last push.
     pub fn initiates(&self, peer: u32, now: Instant) -> bool {
         self.id() < peer
             || self.sessions.get(&peer).is_some_and(|session| {
-                now.saturating_duration_since(session.since) >= PUSH_EXPIRY
-                    && session
-                        .pushed_at
-                        .is_none_or(|at| now.saturating_duration_since(at) >= PUSH_EXPIRY)
+                let up = now.saturating_duration_since(session.since);
+                match session.pushed_at {
+                    // Never pushed to this node: a short wait, not 30 s.
+                    None => up >= FIRST_PUSH_WAIT,
+                    Some(at) => {
+                        up >= PUSH_EXPIRY && now.saturating_duration_since(at) >= PUSH_EXPIRY
+                    }
+                }
             })
     }
 
