@@ -1,9 +1,9 @@
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use super::{ping, tests::settings, Instance, IpNet, ProbePath};
+use super::{tests::settings, Instance, IpNet, ProbePath};
 use crate::outbound::{ping::tests::reply_to, probe::ping_hop};
 use crate::{ProbeDestination, ProbeHop, ProbeHopKind};
 
@@ -86,32 +86,13 @@ async fn mismatched_echoes_leave_the_waiter_pending_until_cancellation() {
     fixture.address_v6 = IpNet::parse("2001:db8::2/64");
     fixture.peers.clear();
     let instance = Instance::new(fixture).unwrap();
-    let (tx, mut packets) = mpsc::channel(1);
+    let (tx, packets) = mpsc::channel(1);
     {
         let mut core = instance.lock();
         core.to_driver = Some(tx);
         core.running = true;
     }
-    for (dst, other) in [("192.0.2.7", "192.0.2.3"), ("2001:db8::7", "2001:db8::3")] {
-        let dst = dst.parse().unwrap();
-        let timeout = Duration::from_secs(3);
-        let mut waiting = Box::pin(instance.ping(dst, 1, 2, b"sample", timeout));
-        let request = tokio::select! {
-            _ = &mut waiting => panic!("echo finished before receiving a reply"),
-            packet = packets.recv() => packet.unwrap(),
-        };
-        let reply = reply_to(&request);
-        let (key, _) = ping::parse_reply(&reply).unwrap();
-        let wrong_to = ping::echo_request(other.parse().unwrap(), dst, 1, 2, b"sample").unwrap();
-        let wrong_payload = ping::echo_request(key.to, dst, 1, 2, b"butter").unwrap();
-        instance.deliver(0, [reply_to(&wrong_to), reply_to(&wrong_payload)]);
-        assert!(instance.lock().pings[&key].reply.is_some());
-        instance.lock().pings.get_mut(&key).unwrap().deadline = Instant::now();
-        instance.deliver(0, [reply]);
-        assert!(instance.lock().pings[&key].reply.is_some());
-        drop(waiting);
-        assert!(instance.lock().pings.is_empty());
-    }
+    super::echo::tests::assert_mismatched_echoes(instance, packets).await;
 }
 
 #[tokio::test]
