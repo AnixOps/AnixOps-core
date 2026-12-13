@@ -366,8 +366,15 @@ mod tests {
     }
 
     impl Fake {
+        /// Record the call, then apply the configured fault for `name`.
         fn step(&mut self, name: &'static str) -> Result<(), FaultCode> {
             self.calls.push(name.to_owned());
+            self.fault(name)
+        }
+
+        /// Apply the configured fault for `name` without recording a call
+        /// (routes and DNS record their own `name:count` entry).
+        fn fault(&mut self, name: &'static str) -> Result<(), FaultCode> {
             match self.fail_at {
                 Some((at, code)) if at == name => {
                     if self.fail_once {
@@ -389,11 +396,11 @@ mod tests {
         }
         fn set_routes(&mut self, routes: &[IpNet]) -> Result<(), FaultCode> {
             self.calls.push(format!("routes:{}", routes.len()));
-            self.step("routes")
+            self.fault("routes")
         }
         fn set_dns(&mut self, _: &[IpAddr], suffixes: &[String]) -> Result<(), FaultCode> {
             self.calls.push(format!("dns:{}", suffixes.len()));
-            self.step("dns")
+            self.fault("dns")
         }
         fn close(&mut self, _: u64) {
             self.calls.push("close".to_owned());
