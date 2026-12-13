@@ -22,7 +22,11 @@ use config_core::rule_set::{BareDomain, RuleSet, RuleSetEntries, MAX_RULE_SET_EN
 use engine_outbound::mux::{MuxConfig, MuxOutbound};
 use engine_outbound::registry::{OutboundRegistry, Settings};
 use engine_outbound::{Dialer, OutboundDialer, TcpOutbound};
+#[cfg(feature = "mesh")]
+use outbound_mesh::config::NetworkKind;
 use serde::Deserialize;
+#[cfg(feature = "mesh")]
+use serde_json::Value;
 
 use crate::connections::{Dispatcher, Mode};
 use crate::direct::DirectOutbound;
@@ -124,17 +128,14 @@ pub const MESH_NOT_ALLOWED: &str = "mesh outbounds are not allowed by this confi
 /// Whether `outbound`, or an outbound its inline `via` chain builds, is a
 /// mesh outbound.
 fn builds_mesh(outbound: &OutboundConfig) -> bool {
-    let mut next = Some(outbound);
-    while let Some(outbound) = next {
-        if outbound.kind == MESH_TYPE {
-            return true;
-        }
-        next = match &outbound.via {
-            Some(Via::Inline(via)) => Some(via.as_ref()),
-            _ => None,
-        };
-    }
-    false
+    outbound_and_inline_vias(outbound).any(|outbound| outbound.kind == MESH_TYPE)
+}
+
+fn outbound_and_inline_vias(outbound: &OutboundConfig) -> impl Iterator<Item = &OutboundConfig> {
+    std::iter::successors(Some(outbound), |&outbound| match &outbound.via {
+        Some(Via::Inline(via)) => Some(via.as_ref()),
+        _ => None,
+    })
 }
 
 /// The `mitm` section: plugins and the device root (see `crate::mitm`).
@@ -802,6 +803,93 @@ impl RuntimeConfig {
         Ok(config)
     }
 
+    /// Preflight an authorized local proxy candidate and its instance ID
+    /// agreement with the other mesh networks in the envelope.
+    /// The host supplies its stageable features and checks live intent and
+    /// adapter readiness separately. Preflight starts no resources.
+    pub fn validate_local_proxy_mesh_candidate(
+        bytes: &[u8],
+        network: &str,
+        stageable_features: &[&str],
+    ) -> Result<(), RuntimeError> {
+        let config = Self::from_json(bytes)?;
+        if !config.allow_mesh {
+            return Err(rejected(MESH_NOT_ALLOWED));
+        }
+        #[cfg(feature = "mesh")]
+        {
+            let outbound = config.local_proxy_mesh_outbound(network)?;
+            validate_local_proxy_mesh_sections(&outbound.settings, stageable_features)?;
+            let invalid_settings = "mesh settings are missing or invalid";
+            let mesh: outbound_mesh::MeshConfig =
+                engine_outbound::registry::parse_settings(&outbound.settings, invalid_settings)
+                    .map_err(rejected)?;
+            for other in config
+                .routed_outbounds()
+                .flat_map(outbound_and_inline_vias)
+                .filter(|other| other.kind == MESH_TYPE)
+            {
+                let node = other.settings.get("node").and_then(Value::as_object);
+                let node = node.ok_or_else(|| rejected(invalid_settings))?;
+                let same_id = match node.get("instance_id") {
+                    None | Some(Value::Null) => mesh.node.instance_id.is_none(),
+                    Some(Value::String(id)) => mesh.node.instance_id.as_ref() == Some(id),
+                    _ => false,
+                };
+                if !same_id {
+                    return Err(rejected(
+                        "mesh node instance_id differs from that of another mesh network",
+                    ));
+                }
+            }
+            let settings = mesh.validate().map_err(rejected)?;
+            if settings.kind == NetworkKind::Managed && settings.private_key.is_none() {
+                return Err(rejected("private_key_required"));
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "mesh"))]
+        {
+            let _ = (network, stageable_features);
+            Err(rejected("mesh candidates are not supported by this build"))
+        }
+    }
+
+    #[cfg(feature = "mesh")]
+    fn local_proxy_mesh_outbound(&self, network: &str) -> Result<&OutboundConfig, RuntimeError> {
+        let mut candidate = None;
+        for (depth, outbound) in self
+            .routed_outbounds()
+            .flat_map(|outbound| outbound_and_inline_vias(outbound).enumerate())
+        {
+            let section = outbound.settings.get("network");
+            let name = section.and_then(|section| section.get("name"));
+            if outbound.kind != MESH_TYPE || name.and_then(Value::as_str) != Some(network) {
+                continue;
+            }
+            if depth != 0 || outbound.via.is_some() {
+                return Err(rejected("mesh candidate cannot use a via chain"));
+            }
+            if candidate.replace(outbound).is_some() {
+                return Err(rejected("mesh candidate matches multiple outbounds"));
+            }
+        }
+        let outbound = candidate.ok_or_else(|| rejected("mesh candidate outbound is missing"))?;
+        let Some(multiplex) = &outbound.multiplex else {
+            return Ok(outbound);
+        };
+        if MuxConfig::parse(multiplex).map_err(rejected)?.is_some() {
+            return Err(rejected("mesh candidate cannot use multiplex"));
+        }
+        Ok(outbound)
+    }
+
+    fn routed_outbounds(&self) -> impl Iterator<Item = &OutboundConfig> {
+        self.routing
+            .iter()
+            .flat_map(|routing| routing.outbounds.values())
+    }
+
     /// Applies `tls_fingerprints` to the process; see the field.
     #[cfg(feature = "tls-fingerprints")]
     pub fn install_tls_fingerprints(&self) {
@@ -876,11 +964,7 @@ impl RuntimeConfig {
 
     fn validate(&self) -> Result<(), RuntimeError> {
         if !self.allow_mesh {
-            let mut outbounds = self.outbound.iter().chain(
-                self.routing
-                    .iter()
-                    .flat_map(|routing| routing.outbounds.values()),
-            );
+            let mut outbounds = self.outbound.iter().chain(self.routed_outbounds());
             if outbounds.any(builds_mesh) {
                 return Err(rejected(MESH_NOT_ALLOWED));
             }
@@ -1348,10 +1432,66 @@ fn rejected(message: &'static str) -> RuntimeError {
     RuntimeError::new(RuntimeErrorCode::ConfigRejected, message)
 }
 
+#[cfg(feature = "mesh")]
+fn validate_local_proxy_mesh_sections(
+    settings: &Settings,
+    stageable_features: &[&str],
+) -> Result<(), RuntimeError> {
+    let present = |section: Option<&Value>| section.is_some_and(|value| !value.is_null());
+    let network = settings.get("network");
+    let unsupported = present(settings.get("address_allocations"))
+        || present(network.and_then(|network| network.get("native_keys")))
+        || crate::LOCAL_PROXY_MESH_SECTIONS
+            .iter()
+            .any(|&(section, feature)| {
+                present(settings.get(section)) && !stageable_features.contains(&feature)
+            });
+    if unsupported {
+        return Err(rejected(
+            "mesh candidate includes an unavailable config section",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "mesh"))]
 mod mesh_type_tests {
+    use super::{validate_local_proxy_mesh_sections, RuntimeConfig};
+    use serde_json::json;
+
     #[test]
     fn the_mesh_type_is_the_mesh_factorys() {
         assert_eq!(super::MESH_TYPE, outbound_mesh::TYPE_NAME);
+    }
+
+    #[test]
+    fn a_local_proxy_candidate_is_selected_by_network_name() {
+        let config = RuntimeConfig::from_json(
+            br#"{"schema_version":1,"profile_id":"proxy","allow_mesh":true,
+            "routing":{"outbounds":{"mesh-profile-a":{"type":"mesh","network":{"name":"orchard"}}},
+            "rules":["FINAL,DIRECT"]}}"#,
+        )
+        .unwrap();
+        let candidate = config.local_proxy_mesh_outbound("orchard").unwrap();
+        assert_eq!(candidate.settings["network"]["name"], "orchard");
+        assert!(config.local_proxy_mesh_outbound("mesh-profile-a").is_err());
+    }
+
+    #[test]
+    fn only_present_config_sections_need_a_staging_capability() {
+        for settings in [
+            json!({"network":{}}),
+            json!({
+                "network":{"native_keys":null}, "region_info":null, "address_allocations":null
+            }),
+        ] {
+            assert!(validate_local_proxy_mesh_sections(settings.as_object().unwrap(), &[]).is_ok());
+        }
+        let settings = json!({
+            "region_info":{"code":"east","directory":[],"border_addresses":[]}
+        });
+        let settings = settings.as_object().unwrap();
+        assert!(validate_local_proxy_mesh_sections(settings, &["mesh_region_info"]).is_ok());
+        assert!(validate_local_proxy_mesh_sections(settings, &["future"]).is_err());
     }
 }

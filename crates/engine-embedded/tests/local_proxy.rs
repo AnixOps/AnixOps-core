@@ -5,12 +5,14 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use engine_embedded::delay::{measure_delay, DelayError};
 use engine_embedded::local_proxy::LocalProxy;
-use engine_embedded::RuntimeErrorCode;
+use engine_embedded::{protocols, RuntimeErrorCode};
+use engine_outbound::TcpDialer;
 use inbound_mixed::MixedSettings;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -476,4 +478,74 @@ fn the_local_proxy_says_it_runs_no_mesh_networks() {
     let refused = ask(r#"{"cmd":"mesh_status"}"#);
     assert_eq!(refused["ok"], false);
     assert_eq!(refused["error"]["code"], "unsupported");
+}
+
+fn assert_proxy_without_host_staging(proxy: &LocalProxy, echo: SocketAddr) {
+    let addr = proxy.local_addr();
+    let (mut existing, reply) = socks_connect(addr, echo);
+    assert_eq!(reply, 0x00);
+
+    let ask = |request: &str| -> serde_json::Value {
+        serde_json::from_slice(&proxy.control_json(request.as_bytes()).unwrap()).unwrap()
+    };
+    let expected = serde_json::json!({
+        "capabilities": {"mesh": false, "mesh_features": [], "mesh_commands": []}
+    });
+    for request in [
+        r#"{"cmd":"capabilities"}"#,
+        r#"{"cmd":"capabilities","include_mesh_adapter":false}"#,
+        r#"{"cmd":"capabilities","include_mesh_adapter":true}"#,
+    ] {
+        assert_eq!(ask(request), expected);
+    }
+    for request in [
+        r#"{"cmd":"mesh_status"}"#,
+        r#"{"cmd":"mesh_join","network":"orchard"}"#,
+        r#"{"cmd":"mesh_leave","network":"orchard"}"#,
+    ] {
+        let refused = ask(request);
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["error"]["code"], "unsupported");
+    }
+
+    assert!(proxy.is_running());
+    assert_eq!(proxy.local_addr(), addr);
+    existing.write_all(b"hello").unwrap();
+    let mut echoed = [0u8; 5];
+    existing.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"hello");
+    let (_new, reply) = socks_connect(addr, echo);
+    assert_eq!(reply, 0x00);
+}
+
+#[test]
+fn local_proxy_capabilities_require_host_staging_support() {
+    let echo = echo_server();
+    let registry = protocols::default_registry();
+    for allow_mesh in [None, Some(false), Some(true)] {
+        let mut envelope = serde_json::json!({
+            "schema_version": 1,
+            "profile_id": "desktop",
+            "routing": {"outbounds": {"node": {"type": "direct"}}, "rules": ["FINAL,node"]},
+        });
+        if let Some(allow_mesh) = allow_mesh {
+            envelope["allow_mesh"] = serde_json::json!(allow_mesh);
+        }
+        let config = serde_json::to_vec(&envelope).unwrap();
+        // The temporary probe uses this same constructor with a free port and
+        // can receive an authorized envelope without any mesh outbounds.
+        let mut proxy = LocalProxy::start(&config, loopback(), MixedSettings::default()).unwrap();
+        assert_proxy_without_host_staging(&proxy, echo);
+        proxy.stop();
+
+        let proxy = LocalProxy::start_with(
+            &config,
+            loopback(),
+            MixedSettings::default(),
+            &registry,
+            Arc::new(TcpDialer),
+        )
+        .unwrap();
+        assert_proxy_without_host_staging(&proxy, echo);
+    }
 }

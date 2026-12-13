@@ -8,7 +8,7 @@ name: Extended checks
 #   - before every tag: release-tag.sh requires a successful run on the exact
 #     release commit, and ci.yml runs the fuzz and client interop jobs for tags,
 #     release/* branches and manual runs,
-#   - on pull requests that change this workflow, its scripts or the native mesh core.
+#   - on pull requests that change this workflow, its scripts or native mesh crates.
 #
 # What moved here:
 #   1. Protocol and parser fuzzing (including the targets formerly in ci.yml).
@@ -44,6 +44,7 @@ on:
       - .github/workflows/extended-checks-report.yml
       - .github/scripts/reality-interop.sh
       - crates/mesh-native-core/**
+      - crates/mesh-native-graph/**
 
 permissions:
   contents: read
@@ -84,6 +85,8 @@ jobs:
           - { target: fragment, crate: crates/mesh-native-core, max_len: 4096, dict: fuzz/dict/fragment.dict }
           - { target: data, crate: crates/mesh-native-core, max_len: 4096, dict: fuzz/dict/data.dict }
           - { target: admission, crate: crates/mesh-native-core, max_len: 4096, dict: "" }
+          # Include lengths above the certificate wire limit to exercise rejection.
+          - { target: certificate_decode, crate: crates/mesh-native-graph, max_len: 1024, dict: "" }
     env:
       CARGO_INCREMENTAL: "0"
       # Pull requests (the workflow's own path filter) fuzz each target for 30 s; nightly, tag and manual runs for 60 s.
@@ -107,7 +110,7 @@ jobs:
           tool: cargo-fuzz
 
       - name: Require the committed lockfile for mesh fuzz builds
-        if: matrix.crate == 'crates/mesh-native-core'
+        if: matrix.crate == 'crates/mesh-native-core' || matrix.crate == 'crates/mesh-native-graph'
         shell: bash
         working-directory: ${{ matrix.crate }}
         run: |
