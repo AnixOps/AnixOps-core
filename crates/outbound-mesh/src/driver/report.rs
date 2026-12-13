@@ -1,6 +1,7 @@
 //! Status and warning text derived from the node state.
 
 use super::NatStatus;
+use crate::net::IpNet;
 use crate::node::{Node, RefusalInfo};
 use crate::stun::NatClass;
 
@@ -27,4 +28,26 @@ pub(super) fn nat_status(node: &Node) -> NatStatus {
         mapped_v6: info.mapped_v6,
         checked_at: info.checked_at.map(|(seconds, _)| seconds),
     }
+}
+
+/// Accepted subnets overlapping this node's networks. The range of a host
+/// group this node is a gateway of is not one: the other gateway
+/// advertising it is expected (spec §15.7 rule 5).
+pub(super) fn overlaps(node: &Node) -> Vec<IpNet> {
+    let groups: Vec<IpNet> = node
+        .settings()
+        .gateway_groups()
+        .into_iter()
+        .map(|(group, _)| group.cidr)
+        .collect();
+    let mut nets: Vec<IpNet> = node
+        .route_table()
+        .local_conflicts()
+        .into_iter()
+        .map(|(_, net)| net)
+        .filter(|net| !groups.contains(net))
+        .collect();
+    nets.sort_by_key(ToString::to_string);
+    nets.dedup();
+    nets
 }

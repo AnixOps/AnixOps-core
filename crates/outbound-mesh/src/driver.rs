@@ -24,7 +24,7 @@ use tokio::time::{interval, sleep, MissedTickBehavior};
 use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
-use self::report::{nat_status, refusal_warning};
+use self::report::{nat_status, overlaps, refusal_warning};
 #[cfg(feature = "outbound")]
 pub(crate) use self::start::run_with_path_queries;
 pub(crate) use self::start::PathQuery;
@@ -1335,28 +1335,6 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
             }
         })
         .collect()
-}
-
-/// Accepted subnets overlapping this node's networks. The range of a host
-/// group this node is a gateway of is not one: the other gateway
-/// advertising it is expected (spec §15.7 rule 5).
-fn overlaps(node: &Node) -> Vec<IpNet> {
-    let groups: Vec<IpNet> = node
-        .settings()
-        .gateway_groups()
-        .into_iter()
-        .map(|(group, _)| group.cidr)
-        .collect();
-    let mut nets: Vec<IpNet> = node
-        .route_table()
-        .local_conflicts()
-        .into_iter()
-        .map(|(_, net)| net)
-        .filter(|net| !groups.contains(net))
-        .collect();
-    nets.sort_by_key(ToString::to_string);
-    nets.dedup();
-    nets
 }
 
 /// Publishes `next` only when it differs, so that readers wake on changes.
