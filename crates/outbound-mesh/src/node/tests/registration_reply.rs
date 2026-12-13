@@ -304,3 +304,71 @@ fn a_reply_with_a_stale_or_missing_session_is_discarded() {
     assert_eq!(node.relays.len(), queued);
     assert_eq!(node.counters.unroutable, dropped + 2);
 }
+
+/// 为 `owner` 登记并转换一个包，返回登记编号。
+fn translated_registration(node: &Node, owner: [u8; 32], now: Instant) -> u64 {
+    use crate::waypoint::nat::testkit::{host4, local4, remote4, udp};
+    use crate::waypoint::nat::{translate_forward, Ingress};
+
+    let request = Registration {
+        final_peer_id: 7,
+        target: Target::Peer(remote4()),
+        registration_id: 0,
+    };
+    let mut guard = node.waypoint_authority();
+    let authority = &mut *guard;
+    authority.leases = waypoint::leases::Leases::isolated();
+    let reply = authority
+        .leases
+        .register_bound(owner, [9; 32], request, now, &SystemRandom::new());
+    let Some(Reply::Granted(id)) = reply else {
+        panic!("测试登记未成功");
+    };
+    let ingress = Ingress {
+        sender: owner,
+        registration: id,
+        local: local4(),
+    };
+    let mut packet = udp(host4(), remote4(), (5000, 53));
+    let owns = |address: IpAddr| address == host4();
+    translate_forward(&mut authority.nat, &authority.leases, ingress, owns, &mut packet, now)
+        .unwrap();
+    assert_eq!(authority.nat.len(), 1);
+    id
+}
+
+#[test]
+fn revoking_a_registration_clears_its_translation_state_before_replying() {
+    let mut net = square(true);
+    let owner = net.nodes[0].static_public();
+    let peer = net.nodes[0].local.id;
+    let now = net.now;
+    let node = &mut net.nodes[3];
+    let id = translated_registration(node, owner, now);
+    let session = RequestSession {
+        peer,
+        namespace: Namespace::Direct,
+        generation: 1,
+        identity: owner,
+    };
+    let request = Revoke(id).encode();
+    assert_eq!(
+        node.serve_registration(session, RPC_REVOKE, &request, &SystemRandom::new(), now),
+        Ok(Vec::new())
+    );
+    let authority = node.waypoint_authority();
+    assert_eq!((authority.nat.len(), authority.nat.retired_len()), (0, 1));
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn replacing_the_authorization_clears_translation_state_before_returning() {
+    let mut net = square(true);
+    let owner = net.nodes[0].static_public();
+    let now = net.now;
+    let node = &mut net.nodes[3];
+    translated_registration(node, owner, now);
+    let mut authority = node.waypoint_authority();
+    authority.replace(Default::default(), now);
+    assert_eq!((authority.nat.len(), authority.nat.retired_len()), (0, 1));
+}

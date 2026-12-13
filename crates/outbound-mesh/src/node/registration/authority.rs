@@ -40,9 +40,7 @@ impl WaypointAuthority {
         self.config = value;
         self.sync_nat(now);
     }
-}
 
-impl WaypointAuthority {
     /// 清除登记已撤销、过期或失去授权的映射。每次租约变化后在同一把锁内调用。
     pub(crate) fn sync_nat(&mut self, now: Instant) {
         let leases = &self.leases;

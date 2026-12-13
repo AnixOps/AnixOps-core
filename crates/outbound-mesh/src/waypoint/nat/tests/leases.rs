@@ -98,7 +98,7 @@ fn return_path_checks_the_lease_even_before_the_sweep() {
         local: local6(),
     };
     let mut packet = udp(host6(), remote6(), (5000, 53));
-    let owns = |address| address == host6();
+    let owns = |address: IpAddr| address == host6();
     translate_forward(&mut table, &leases, ingress, owns, &mut packet, t0).unwrap();
     let mut reply = udp(remote6(), local6(), (53, 5000));
     let returned = translate_return(&mut table, &leases, B, local6(), &mut reply, t0).unwrap();
