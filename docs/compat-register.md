@@ -21,12 +21,18 @@
 | `crates/outbound-mesh/src/paths.rs`、`waypoint.rs`、`waypoint/leases.rs`、`waypoint/leases/initiator.rs` | 解析并缓存中转对端的字段 4，缺少字段按关闭处理。末端已限制登记容量和速率，发起端状态表管理逐目的租约、配额、续期与撤销动作，待接入运行时。本机应答保持字段 4 为假，业务路径按能力未确认回落 | 按目的登记、双向转发和探测齐备并通过协议验证后，按实际结果判定路径并按配置通告能力，保留对旧应答的回落行为 | 过渡中 | [组网协议 §17.2.4、§17.2.9](protocols/intranet-mesh.md) |
 | `crates/node-runtime/src/mesh.rs`、`apps/mesh-node/src/device_run.rs` | 受管接口同时声明 `mesh_paths` 和 `mesh_path_bidirectional` 才接受双向配置。设备接入入口未声明路径能力，继续拒绝显式双向字段 | 设备接入入口支持并声明两项能力后，改为按协商结果校验 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
 | `apps/mesh-node/openwrt/anixops-mesh/files/etc/init.d/anixops-mesh`、`apps/mesh-node/install/install-linux.sh` | 旧式活动标记尚在时阻止服务启动或安装，保留现场供运维恢复 | 发布的升级支持范围已排除所有仅写旧式标记的版本，且其余受支持的升级路径均要求先完成旧标记清理（含跨版本升级） | 迁移中 | [安装与升级](deploy/mesh-node.md)、[主机目录](deploy/openwrt.md#主机目录)、[清理步骤](manual-intervention.md#旧式主机锁与活动标记清理运维) |
+| `crates/engine-embedded/src/lib.rs`（能力应答）、`crates/engine-embedded/src/local_proxy.rs`（本地代理控制入口） | 普通 `capabilities` 查询保留三字段应答。没有暂存入口的宿主及临时代理收到扩展查询时也沿用该形状，使客户端继续按旧模式处理 | 支持范围内依赖旧应答的调用方全部退役，且已发布的接口版本承诺允许移除 | 保留 | [T23 配置与能力上报](architecture/mesh-module.md#配置与能力上报)、[对外承诺](compatibility-surface.md) |
 | `crates/outbound-mesh/src/legacy_forwarding.rs`；`crates/outbound-mesh/src/config.rs` 与 `docs/architecture/mesh-module.md` 中的 `network.kind = "legacy"` | 迁移期间加入旧网（通常是桥接节点上的旧网实例）：旧网可用默认握手或不加密，并由 Linux 迁移网桥在旧网与托管网络之间转发 | 面板确认没有 legacy 网络、迁移网桥全部退役（以面板迁移记录为准） | 迁移中 | `docs/architecture/mesh-module.md`；`legacy_forwarding.rs` 模块注释 |
 | `crates/script-runtime/src/store.rs`（`remove_stale_temporaries` 对旧版本固定临时文件 `<store>.tmp` 的清理） | 旧版本写存储时崩溃会留下固定名的临时文件，新版本启动时清掉 | 升级支持范围不再包含 v0.2.x（最迟内核 1.0.0） | 保留 | `store.rs` 注释；`crates/script-runtime/tests/conformance.rs` |
 | `crates/config-core/src/routing.rs`（逻辑规则接受 `no-resolve` 选项）；`crates/config-core/src/routing_import.rs`（Clash 等外部规则导入） | 导入外部规则文本时接受其常见写法，导入后按本项目语义处理 | 无移除计划 | 长期保留 | `routing.rs` 注释 |
 | 字段别名：`crates/outbound-vmess/src/factory.rs`、`crates/outbound-trojan/src/factory.rs`、`crates/inbound-transport/src/transport.rs`（`splithttp`、`http_upgrade`）；`crates/config-core/src/raw_documents.rs`（`alter-id`） | 接受外部配置和订阅里的常见别名，避免导入后改名 | 无移除计划 | 长期保留 | 各处 `#[serde(alias = ...)]` |
 | `crates/outbound-mesh/src/node.rs`（`VERSION_STRING = "2.6.4-compat"`） | 路由信息里通告的版本字符串，带 `-compat` 后缀以便与组网规格 §12.3 的对端互通 | 兼容平面退役：内核 1.0.0 之后，自研协议全面替代、不再支持与原版实现互通时 | 保留，退役前任何版本字符串变更须先通过 `mesh-interop` 验证 | `node.rs` 注释（规格 §12.3） |
+| `crates/outbound-mesh/src/profile_address.rs`、`profile_address/**` | 分阶段引入 Profile 自动选址，当前运行入口继续要求固定地址 | 接入初始路由同步屏障、数据面及地址安装，并通过 I22 后移除过渡登记 | 分阶段接入 | [组网协议 §15.10.3](protocols/intranet-mesh.md#15103-自行添加网络profile的自动地址-扩展)、[互通用例 I22](mesh-interop.md#i22-自行添加网络的混合选址r29t14-实现) |
 | `crates/mitm-anixops-sys/src/lib.rs`（`AnixOpsCompatProfile`：Portable、Loon、Surge、QuantumultX 严格档）；`crates/mitm-policy/src/loon_plugin.rs`（M3 P0 兼容档） | 按外部脚本和插件生态的行为差异提供兼容档位 | 无移除计划 | 长期保留 | 两处模块注释 |
+
+原生证书续签与密钥轮换的过渡项是 v1 协议的常规授权规则，生命周期与 §2.6、§3.8 相同，实现在 `crates/mesh-native-graph`。
+
+实时路径查询遵循当前路由与路径状态。按报文长度采用默认路径属于[组网协议 §14.1](protocols/intranet-mesh.md#141-路径探测) 的常规选路行为，无迁移期或移除条件。
 
 ## 版本承诺中的例外（不是代码，供移除时对照）
 

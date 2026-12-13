@@ -252,7 +252,7 @@ fn route_socket() -> io::Result<OwnedFd> {
     // SAFETY: `fd` is a fresh descriptor nobody else owns.
     let socket = unsafe { OwnedFd::from_raw_fd(fd) };
     let timeout = libc::timeval {
-        tv_sec: RECEIVE_TIMEOUT.as_secs() as libc::time_t,
+        tv_sec: RECEIVE_TIMEOUT.as_secs() as _,
         tv_usec: 0,
     };
     // SAFETY: the option value is a valid timeval for its size.

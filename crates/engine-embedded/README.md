@@ -132,6 +132,20 @@ A WireGuard envelope replaces `outbound` with the fields of one `wg-quick` peer 
 }
 ```
 
+For TCP stream proxies, `limits.tcp_window_bytes` sizes each direction of the
+local app-to-tunnel connection. The outbound TCP connection has its own ACKs,
+congestion control and peer window. Use the RTT of the corresponding connection
+when estimating a window limit. Adding 192 KiB to both local windows would cost
+another 48 MiB at 128 live sockets, before protocol buffers.
+
+The Tunnel perf workflow measures one upload and one download through the TUN
+with 85 ms delay each way on the outbound TCP leg only. At the default local
+window, both directions must deliver over 192 KiB per 170 ms on average
+(about 9.25 Mbit/s), including setup and final upload confirmation. A control
+with the outbound peer's receive window clamped to 64 KiB must stay below
+96 KiB per RTT. These are delivered bytes per configured RTT, an estimate
+of the bandwidth-delay product, not a measurement of outstanding TCP segments.
+
 `dns` and `limits` are optional. `dns` may also list named `servers` (`tcp://`, DNS over TLS `tls://`, DNS over HTTPS `https://`, each `via` the proxy or `direct`), `hosts` answered locally and per-domain `rules`; see [docs/architecture/embedded-dns.md](../../docs/architecture/embedded-dns.md). `max_tcp_connections` and `max_udp_flows` default per platform (the example shows the iOS values). On iOS the defaults keep the worst case near 128 flows × (2 × 64 KiB window + relay and cipher buffers), about 25 MiB, inside the roughly 50 MiB Network Extension limit; desktop (1024) and Android (512) allow more, up to roughly 200 MiB and 100 MiB in the worst case, where no such limit applies. Each relayed connection or flow holds at least one file descriptor (a system-proxy connection two), so on Linux, Android, macOS and iOS the runtime raises the process's soft `RLIMIT_NOFILE` to the hard limit once (on Apple platforms at most `kern.maxfilesperproc`) and then lowers both caps, configured or default, to fit it: a quarter of the descriptors (64 to 512) stays reserved for DNS, rule sets, health checks and listeners, TCP gets at most half of the rest and UDP what TCP leaves. With a hard limit of 1024 that is 384 TCP connections and 384 UDP flows, so idle connections make room before descriptors run out. Windows keeps the configured caps. Real peak memory is measured on an iPhone during M1 acceptance.
 
 Tests: `crates/outbound-shadowsocks/tests/shadowsocks_interop.rs` and `aead_interop.rs` check the Shadowsocks-2022 and AEAD clients against the shadowsocks-rust server (Unix only, dev-dependency), `tests/tunnel_packets.rs` drives raw IP packets through the stack, `tests/wireguard_packets.rs` round-trips packets through an in-process boringtun peer, and `tests/ffi_contracts.rs` exercises the C ABI. All verification runs in GitHub Actions.
