@@ -313,16 +313,13 @@ impl Rig {
         let node: Arc<dyn TcpOutbound> = Arc::new(lab.outbound(A));
         let routed = routed(BTreeMap::from([(NETWORK.to_owned(), node.clone())]));
         routed.set_resolved_mesh_routes(Arc::new(move |address| {
-            address
-                .to_string()
-                .starts_with("10.144.0.")
-                .then(|| {
-                    if managed {
-                        MeshRoute::Managed(NETWORK.to_owned(), node.clone())
-                    } else {
-                        MeshRoute::Profile(NETWORK.to_owned())
-                    }
-                })
+            address.to_string().starts_with("10.144.0.").then(|| {
+                if managed {
+                    MeshRoute::Managed(NETWORK.to_owned(), node.clone())
+                } else {
+                    MeshRoute::Profile(NETWORK.to_owned())
+                }
+            })
         }));
         let dispatcher = Arc::new(Dispatcher::routed(routed));
         let stats = Arc::new(TunnelStats::default());
@@ -361,7 +358,7 @@ impl Rig {
     /// The next reply written to the application.
     fn reply(&mut self, lab: &Lab, wait: Duration) -> Option<Vec<u8>> {
         lab.runtime
-            .block_on(tokio::time::timeout(wait, self.replies.recv()))
+            .block_on(async { tokio::time::timeout(wait, self.replies.recv()).await })
             .ok()
             .flatten()
     }
@@ -370,7 +367,7 @@ impl Rig {
     /// destination).
     fn released(&mut self, lab: &Lab, wait: Duration) -> Option<Vec<u8>> {
         lab.runtime
-            .block_on(tokio::time::timeout(wait, self.forwarded.next()))
+            .block_on(async { tokio::time::timeout(wait, self.forwarded.next()).await })
             .ok()
             .flatten()
     }
@@ -392,7 +389,7 @@ impl Rig {
 
     fn assert_quiet(&mut self, lab: &Lab) {
         assert!(self.reply(lab, Duration::from_millis(300)).is_none());
-        assert!(self.forwarded.try_next().is_err(), "nothing is released");
+        assert!(self.forwarded.try_recv().is_err(), "nothing is released");
     }
 }
 

@@ -26,9 +26,9 @@ mod packet;
 use handshake::{answer_for, failure_reply, Answer, Begin, MAX_DIALING};
 pub(crate) use handshake::{Deferred, Flow};
 #[cfg(all(test, feature = "mesh"))]
-mod saturation;
-#[cfg(all(test, feature = "mesh"))]
 mod mesh_e2e_tests;
+#[cfg(all(test, feature = "mesh"))]
+mod saturation;
 #[cfg(all(test, feature = "mesh"))]
 mod terminal_tests;
 
