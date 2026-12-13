@@ -808,6 +808,7 @@ impl LocalProxyMeshCapabilities<'_> {
             "route_failed",
             "dns_failed",
             "policy_override",
+            "block_failed",
         ];
         if !cfg!(all(feature = "local-proxy", feature = "mesh")) || !self.authorized {
             return None;
@@ -1068,6 +1069,7 @@ mod feature_control_tests {
             "route_failed",
             "dns_failed",
             "policy_override",
+            "block_failed",
         ] {
             host.failure = Some(super::MeshFailure {
                 code: error_code,
