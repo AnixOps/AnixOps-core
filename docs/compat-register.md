@@ -29,7 +29,7 @@
 | `crates/engine-outbound/src/lib.rs`（`TcpOutbound::ping_hop`） | 默认实现调用已有的终点 Echo 接口，使仅实现终点回显的出站继续可用 | 无移除计划 | 长期保留 | 接口注释 |
 | `crates/engine-outbound/src/lib.rs`（`TcpOutbound::transport_hop`） | 默认实现交还原包给常规入口，供未实现中间跳取样的出站沿用正常处理 | 无移除计划 | 长期保留 | 接口注释 |
 | `crates/engine-outbound/src/lib.rs`（`TcpOutbound::is_mesh_broadcast`） | 默认返回 `false`，只有能核实定向广播的组网出站报告匹配 | 无移除计划 | 长期保留 | 接口注释 |
-| `crates/outbound-mesh/src/profile_address.rs`、`profile_address/**` | 分阶段引入 Profile 自动选址，当前运行入口继续要求固定地址 | 接入初始路由同步屏障、数据面及地址安装，并通过 I22 后移除过渡登记 | 分阶段接入 | [组网协议 §15.10.3](protocols/intranet-mesh.md#15103-自行添加网络profile的自动地址-扩展)、[互通用例 I22](mesh-interop.md#i22-自行添加网络的混合选址r29t14-实现) |
+| `crates/outbound-mesh/src/profile_address.rs`、`profile_address/**`、`route/profile.rs`、`route/arbitration.rs` | 分阶段引入 Profile 自动选址、通告和仲裁，当前运行入口继续要求固定地址 | 接入初始路由同步屏障、数据面及地址安装，并通过 I22 后移除过渡登记 | 分阶段接入 | [组网协议 §12.3](protocols/intranet-mesh.md#123-routepeerinfo)、[组网协议 §15.10.3](protocols/intranet-mesh.md#15103-自行添加网络profile的自动地址-扩展)、[互通用例 I22](mesh-interop.md#i22-自行添加网络的混合选址r29t14-实现) |
 | `crates/mitm-anixops-sys/src/lib.rs`（`AnixOpsCompatProfile`：Portable、Loon、Surge、QuantumultX 严格档）；`crates/mitm-policy/src/loon_plugin.rs`（M3 P0 兼容档） | 按外部脚本和插件生态的行为差异提供兼容档位 | 无移除计划 | 长期保留 | 两处模块注释 |
 
 原生证书续签与密钥轮换的过渡项是 v1 协议的常规授权规则，生命周期与 §2.6、§3.8 相同，实现在 `crates/mesh-native-graph`。

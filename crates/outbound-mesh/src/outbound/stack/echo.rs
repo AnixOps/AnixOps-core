@@ -259,7 +259,7 @@ fn echo_timed_out() -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use engine_outbound::PingHopReply;
     use tokio::sync::mpsc;
 
@@ -299,7 +299,14 @@ mod tests {
 
     #[tokio::test]
     async fn mismatched_echoes_leave_the_waiter_pending_until_cancellation() {
-        let (instance, mut packets) = mock_stack();
+        let (instance, packets) = mock_stack();
+        assert_mismatched_echoes(instance, packets).await;
+    }
+
+    pub(in crate::outbound::stack) async fn assert_mismatched_echoes(
+        instance: Arc<Instance>,
+        mut packets: mpsc::Receiver<Vec<u8>>,
+    ) {
         for (dst, other) in [("192.0.2.7", "192.0.2.3"), ("2001:db8::7", "2001:db8::3")] {
             let dst = dst.parse().unwrap();
             let timeout = Duration::from_secs(3);
