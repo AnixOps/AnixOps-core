@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::Poll as TaskPoll;
 use std::time::{Duration, Instant};
 
+use engine_outbound::UdpEvent;
 use ring::rand::SystemRandom;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -41,6 +42,7 @@ use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, ProbePath, ResolvedProbe, RoutePolicy};
 
 mod echo;
+mod udp_error;
 
 /// The longest the pump sleeps without a packet or a socket change.
 const MAX_SLEEP: Duration = Duration::from_millis(250);
@@ -306,6 +308,8 @@ struct Core {
     next_port: u16,
     /// Echo reservations live until their waiting futures finish or drop.
     pings: std::collections::HashMap<ReplyKey, PingWaiter>,
+    /// UDP flows that listen for the destination's refusals, by local port.
+    udp_watches: udp_error::UdpWatches,
     /// Stopped for good: newer settings replaced the network.
     retired: bool,
 }
@@ -379,6 +383,7 @@ impl Instance {
                 route_policy,
                 next_port,
                 pings: std::collections::HashMap::new(),
+                udp_watches: udp_error::UdpWatches::new(),
                 retired: false,
             }),
             wake: Arc::new(Notify::new()),
@@ -739,6 +744,7 @@ impl Instance {
         core.path_queries = None;
         core.stack.abort_all();
         core.pings.clear();
+        core.udp_watches.clear();
         drop(core);
         self.changes.send_replace(());
     }
@@ -806,7 +812,10 @@ impl Instance {
     }
 
     pub(crate) fn release_udp(&self, handle: SocketHandle) {
-        self.lock().stack.sockets.remove(handle);
+        let mut core = self.lock();
+        let port = core.stack.sockets.get::<udp::Socket>(handle).endpoint().port;
+        core.udp_watches.remove(&port);
+        core.stack.sockets.remove(handle);
     }
 
     /// Polls the stack and hands its packets to the driver. Returns how
@@ -852,6 +861,11 @@ impl Instance {
             if !core.pings.is_empty() && core.finish_echo(&packet) {
                 continue;
             }
+            if !core.udp_watches.is_empty()
+                && core.finish_udp_error(&packet, &self.settings, Instant::now())
+            {
+                continue;
+            }
             if core.stack.device.rx.len() < STACK_QUEUE {
                 core.stack.device.rx.push_back(packet);
             }
@@ -872,6 +886,7 @@ impl Instance {
         core.path_queries = None;
         core.stack.abort_all();
         core.pings.clear();
+        core.udp_watches.clear();
         drop(core);
         self.changes.send_replace(());
     }
@@ -1135,15 +1150,24 @@ fn random() -> u64 {
 pub(crate) struct UdpHandle {
     instance: Arc<Instance>,
     handle: SocketHandle,
+    port: u16,
 }
 
 impl UdpHandle {
     pub(crate) fn open(instance: &Arc<Instance>, port: Option<u16>) -> io::Result<Self> {
         let handle = instance.open_udp(port)?;
+        let port = instance.with_socket::<udp::Socket, _>(handle, |socket| socket.endpoint().port);
         Ok(Self {
             instance: instance.clone(),
             handle,
+            port,
         })
+    }
+
+    /// Listens for the destination's port unreachable for the datagrams
+    /// sent to `remote` ([`Self::recv_event`]).
+    pub(crate) fn watch(&self, remote: SocketAddr) {
+        self.instance.lock().watch_udp(self.port, remote);
     }
 
     pub(crate) async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<()> {
@@ -1171,8 +1195,41 @@ impl UdpHandle {
                 })
         })
         .await?;
+        self.instance
+            .lock()
+            .note_udp_sent(self.port, payload.len(), Instant::now());
         self.instance.wake();
         Ok(())
+    }
+
+    /// The next datagram as [`Self::recv`] reads it, or the destination's
+    /// refusal of one sent; refusals come first.
+    pub(crate) async fn recv_event(&self, from: SocketAddr) -> io::Result<UdpEvent> {
+        let from = endpoint(from);
+        std::future::poll_fn(|cx| {
+            let mut guard = self.instance.lock();
+            let core = &mut *guard;
+            if let Some(notice) = core.take_udp_notice(self.port, cx.waker()) {
+                return TaskPoll::Ready(Ok(UdpEvent::PortUnreachable(notice)));
+            }
+            let socket = core.stack.sockets.get_mut::<udp::Socket>(self.handle);
+            if !socket.is_open() {
+                return TaskPoll::Ready(Err(closed()));
+            }
+            loop {
+                match socket.recv() {
+                    Ok((payload, meta)) if meta.endpoint == from => {
+                        return TaskPoll::Ready(Ok(UdpEvent::Datagram(payload.to_vec())));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        socket.register_recv_waker(cx.waker());
+                        return TaskPoll::Pending;
+                    }
+                }
+            }
+        })
+        .await
     }
 
     /// The next datagram; with `from`, only one whose source is `from`
@@ -1212,6 +1269,8 @@ impl Drop for UdpHandle {
 
 #[cfg(test)]
 mod probe_tests;
+#[cfg(test)]
+mod udp_error_tests;
 
 #[cfg(test)]
 mod tests {

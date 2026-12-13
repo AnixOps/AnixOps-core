@@ -34,7 +34,7 @@ use std::time::Duration;
 use engine_outbound::registry::{parse_settings, BuildError, OutboundFactory, Settings};
 use engine_outbound::{
     BoxFuture, BoxStream, DatagramRecv, DatagramSend, Dialer, HopMeasurement, PingHopReply,
-    TargetAddr, TcpOutbound, UdpFlow,
+    TargetAddr, TcpOutbound, UdpEvent, UdpFlow,
 };
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
@@ -410,6 +410,7 @@ impl MeshOutbound {
         self.instance.ensure_running()?;
         let remote = self.remote(target).await?;
         let socket = Arc::new(UdpHandle::open(&self.instance, port)?);
+        socket.watch(remote);
         Ok(UdpFlow::new(
             Box::new(MeshUdpSend {
                 socket: socket.clone(),
@@ -628,5 +629,11 @@ struct MeshUdpRecv {
 impl DatagramRecv for MeshUdpRecv {
     fn recv(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
         Box::pin(self.socket.recv(Some(self.remote)))
+    }
+
+    /// Also tells of the destination's port unreachable for a datagram of
+    /// the flow (spec §14.1, UDP 高端口); [`Self::recv`] skips them.
+    fn recv_event(&mut self) -> BoxFuture<'_, io::Result<UdpEvent>> {
+        Box::pin(self.socket.recv_event(self.remote))
     }
 }

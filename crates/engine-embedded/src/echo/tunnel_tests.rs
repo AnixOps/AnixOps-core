@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use config_core::routing::RoutingSpec;
-use engine_outbound::{BoxFuture, BoxStream, PingHopReply, TargetAddr, TcpDialer, TcpOutbound};
+use engine_outbound::{
+    BoxFuture, BoxStream, DatagramRecv, DatagramSend, PingHopReply, PortUnreachable, TargetAddr,
+    TcpDialer, TcpOutbound, UdpEvent, UdpFlow,
+};
 use etherparse::PacketBuilder;
 
 use super::{tests::request_packet, EchoProxy, MAX_OUTSTANDING};
@@ -240,5 +243,229 @@ async fn both_mesh_routes_only_report_hops_for_verified_local_sources() {
 
         let non_mesh = packet(src, IpAddr::from([198, 51, 100, 9]), 4);
         assert!(!proxy.intercept(&non_mesh, &dispatcher, &sink, &stats));
+    }
+}
+
+const APP4: [u8; 4] = [192, 0, 2, 10];
+const APP6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+const DESTINATION4: [u8; 4] = [192, 0, 2, 9];
+const DESTINATION6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+
+#[derive(Clone, Copy)]
+enum Answer {
+    /// The destination refuses every datagram with port unreachable.
+    Refuse,
+    /// The destination sends every datagram back.
+    Echo,
+}
+
+/// A mesh peer whose UDP flows answer each datagram as `Answer` says.
+struct UdpPeer(Answer);
+
+impl TcpOutbound for UdpPeer {
+    fn protocol(&self) -> &'static str {
+        "sample-udp-peer"
+    }
+
+    fn connect<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
+        Box::pin(async { Err(io::Error::other("sample peer only carries UDP")) })
+    }
+
+    fn open_udp<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, io::Result<UdpFlow>> {
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let answer = self.0;
+        Box::pin(async move {
+            Ok(UdpFlow::new(
+                Box::new(Forward(send)),
+                Box::new(Answering(receive, answer)),
+            ))
+        })
+    }
+}
+
+struct Forward(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+
+impl DatagramSend for Forward {
+    fn send<'a>(&'a mut self, payload: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+        let _ = self.0.send(payload.to_vec());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Answering(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>, Answer);
+
+impl DatagramRecv for Answering {
+    fn recv(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
+        Box::pin(async move {
+            match self.1 {
+                Answer::Echo => self
+                    .0
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe)),
+                Answer::Refuse => std::future::pending().await,
+            }
+        })
+    }
+
+    fn recv_event(&mut self) -> BoxFuture<'_, io::Result<UdpEvent>> {
+        Box::pin(async move {
+            let payload = self
+                .0
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            Ok(match self.1 {
+                Answer::Echo => UdpEvent::Datagram(payload),
+                Answer::Refuse => UdpEvent::PortUnreachable(PortUnreachable {
+                    payload_len: payload.len(),
+                    quoted_payload: payload,
+                }),
+            })
+        })
+    }
+}
+
+fn udp_tunnel(
+    managed: bool,
+    answer: Answer,
+) -> (Tunnel, std::sync::mpsc::Receiver<Vec<u8>>) {
+    let peer: Arc<dyn TcpOutbound> = Arc::new(UdpPeer(answer));
+    let routed = routed(BTreeMap::from([("sample-net".to_owned(), peer.clone())]));
+    routed.set_resolved_mesh_routes(Arc::new(move |address: IpAddr| {
+        (address == IpAddr::from(DESTINATION4) || address == IpAddr::from(DESTINATION6)).then(
+            || {
+                if managed {
+                    MeshRoute::Managed("sample-net".to_owned(), peer.clone())
+                } else {
+                    MeshRoute::Profile("sample-net".to_owned())
+                }
+            },
+        )
+    }));
+    let config = crate::config::RuntimeConfig::from_json(
+        br#"{"schema_version":1,"profile_id":"test-udp-refusal","outbound":{"type":"direct"}}"#,
+    )
+    .unwrap();
+    let (output, packets) = channel();
+    let tunnel = Tunnel::start_with_dispatcher(
+        crate::tunnel_settings(&config).unwrap(),
+        Arc::new(Dispatcher::routed(routed)),
+        None,
+        None,
+        move |packet: &[u8]| {
+            let _ = output.send(packet.to_vec());
+        },
+    )
+    .unwrap();
+    (tunnel, packets)
+}
+
+fn datagram(ipv6: bool, source_host: u8, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::new();
+    if ipv6 {
+        let mut source = APP6;
+        source[15] = source_host;
+        PacketBuilder::ipv6(source, DESTINATION6, 64)
+            .udp(40000, 5300)
+            .write(&mut packet, payload)
+            .unwrap();
+    } else {
+        let mut source = APP4;
+        source[3] = source_host;
+        PacketBuilder::ipv4(source, DESTINATION4, 64)
+            .udp(40000, 5300)
+            .write(&mut packet, payload)
+            .unwrap();
+    }
+    packet
+}
+
+/// Checks `reply` is the port unreachable the destination sends to the app
+/// for a datagram carrying `payload`.
+fn assert_refusal(reply: &[u8], ipv6: bool, payload: &[u8]) {
+    let ports = [40000u16.to_be_bytes(), 5300u16.to_be_bytes()].concat();
+    if ipv6 {
+        assert_eq!((reply[0] >> 4, reply[6]), (6, 58));
+        assert_eq!(&reply[8..24], &DESTINATION6);
+        assert_eq!(&reply[24..40], &APP6);
+        let icmp = &reply[40..];
+        assert_eq!(&icmp[..2], &[1, 4]);
+        let length = (icmp.len() as u32).to_be_bytes();
+        assert_eq!(
+            checksum(&[&DESTINATION6, &APP6, &length, &[0, 0, 0, 58], icmp]),
+            0
+        );
+        let quote = &icmp[8..];
+        assert_eq!((quote[0] >> 4, quote[6]), (6, 17));
+        assert_eq!(&quote[8..24], &APP6);
+        assert_eq!(&quote[24..40], &DESTINATION6);
+        assert_eq!(&quote[40..44], ports.as_slice());
+        assert_eq!(&quote[44..46], &(8 + payload.len() as u16).to_be_bytes());
+        assert_eq!(&quote[48..], payload);
+    } else {
+        assert_eq!(reply[9], 1, "ICMP");
+        assert_eq!(&reply[12..16], &DESTINATION4);
+        assert_eq!(&reply[16..20], &APP4);
+        assert_eq!(checksum(&[&reply[..20]]), 0);
+        let icmp = &reply[20..];
+        assert_eq!(&icmp[..2], &[3, 3]);
+        assert_eq!(checksum(&[icmp]), 0);
+        let quote = &icmp[8..];
+        assert_eq!(quote[9], 17);
+        assert_eq!(&quote[12..16], &APP4);
+        assert_eq!(&quote[16..20], &DESTINATION4);
+        assert_eq!(&quote[20..24], ports.as_slice());
+        assert_eq!(&quote[24..26], &(8 + payload.len() as u16).to_be_bytes());
+        assert_eq!(&quote[28..], payload);
+    }
+}
+
+#[test]
+fn a_mesh_destinations_port_unreachable_reaches_the_app_for_both_routes_and_families() {
+    for managed in [true, false] {
+        for ipv6 in [false, true] {
+            let (mut tunnel, packets) = udp_tunnel(managed, Answer::Refuse);
+            for payload in [&b"first"[..], &b"second probe"[..]] {
+                assert!(tunnel.input_packet(&datagram(ipv6, 0x10, payload)));
+                let reply = packets.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_refusal(&reply, ipv6, payload);
+            }
+            // One error per datagram: nothing else follows.
+            assert!(packets.recv_timeout(Duration::from_millis(300)).is_err());
+            tunnel.stop();
+        }
+    }
+}
+
+#[test]
+fn a_port_unreachable_is_not_sent_to_a_source_that_is_not_local() {
+    for managed in [true, false] {
+        for ipv6 in [false, true] {
+            let (mut tunnel, packets) = udp_tunnel(managed, Answer::Refuse);
+            assert!(tunnel.input_packet(&datagram(ipv6, 0x63, b"sample")));
+            assert!(packets.recv_timeout(Duration::from_millis(500)).is_err());
+            tunnel.stop();
+        }
+    }
+}
+
+#[test]
+fn ordinary_replies_of_a_mesh_udp_flow_are_unchanged() {
+    for managed in [true, false] {
+        for ipv6 in [false, true] {
+            let (mut tunnel, packets) = udp_tunnel(managed, Answer::Echo);
+            assert!(tunnel.input_packet(&datagram(ipv6, 0x10, b"sample")));
+            let reply = packets.recv_timeout(Duration::from_secs(5)).unwrap();
+            let sliced = etherparse::SlicedPacket::from_ip(&reply).unwrap();
+            let Some(etherparse::TransportSlice::Udp(udp)) = sliced.transport else {
+                panic!("expected a UDP reply");
+            };
+            assert_eq!(
+                (udp.source_port(), udp.destination_port(), udp.payload()),
+                (5300, 40000, &b"sample"[..])
+            );
+            tunnel.stop();
+        }
     }
 }

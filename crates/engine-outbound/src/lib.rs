@@ -457,6 +457,35 @@ pub trait DatagramRecv: Send {
     /// The next datagram from the flow's destination. Fails once the flow
     /// has ended.
     fn recv(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>>;
+
+    /// The next datagram, or a notice that the destination refused one the
+    /// flow sent. Only a flow whose carrier hears such refusals (the mesh
+    /// outbound) reports them; the default has none. A consumer that does
+    /// not call this never sees them.
+    fn recv_event(&mut self) -> BoxFuture<'_, io::Result<UdpEvent>> {
+        Box::pin(async move { self.recv().await.map(UdpEvent::Datagram) })
+    }
+}
+
+/// What a [`DatagramRecv::recv_event`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UdpEvent {
+    /// A datagram from the flow's destination.
+    Datagram(Vec<u8>),
+    /// The destination answered one datagram of the flow with ICMP port
+    /// unreachable.
+    PortUnreachable(PortUnreachable),
+}
+
+/// The destination's refusal of one datagram of a flow, as far as it quoted
+/// the datagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortUnreachable {
+    /// Length of the refused datagram's payload.
+    pub payload_len: usize,
+    /// The leading payload bytes the destination's error quoted; may be
+    /// shorter than `payload_len`.
+    pub quoted_payload: Vec<u8>,
 }
 
 /// UDP to one destination: replies are attributed to that destination

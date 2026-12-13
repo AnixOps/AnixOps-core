@@ -40,7 +40,7 @@ use config_core::routing::{RejectKind, RouteNetwork, RouteQuery, RuleProtocol};
 use engine_outbound::sniff::HttpRequestHead;
 use engine_outbound::{
     BoxFuture, BoxStream, DatagramRecv, DatagramSend, RequestRouter, TargetAddr, TcpDialer,
-    TcpOutbound, UdpFlow,
+    TcpOutbound, UdpEvent, UdpFlow,
 };
 use futures::task::AtomicWaker;
 use serde::{Deserialize, Serialize};
@@ -826,6 +826,21 @@ impl DatagramRecv for TrackedRecv {
             guard.count_download(datagram.len());
             guard.capture(Direction::Down, &datagram);
             Ok(datagram)
+        })
+    }
+
+    fn recv_event(&mut self) -> BoxFuture<'_, io::Result<UdpEvent>> {
+        Box::pin(async move {
+            let guard = self.guard.clone();
+            let event = tokio::select! {
+                event = self.ordinary.run(self.inner.recv_event()) => event?,
+                _ = guard.entry.aborted() => return Err(closed_from_list()),
+            };
+            if let UdpEvent::Datagram(datagram) = &event {
+                guard.count_download(datagram.len());
+                guard.capture(Direction::Down, datagram);
+            }
+            Ok(event)
         })
     }
 }

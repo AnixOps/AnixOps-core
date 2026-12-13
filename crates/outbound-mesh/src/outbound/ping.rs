@@ -120,7 +120,7 @@ pub(crate) fn echo_request_with_hop_limit(
     }
 }
 
-fn v6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, icmp: &[u8]) -> u16 {
+pub(crate) fn v6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, icmp: &[u8]) -> u16 {
     let length = (icmp.len() as u32).to_be_bytes();
     checksum(&[
         &src.octets(),

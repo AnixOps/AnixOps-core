@@ -27,6 +27,7 @@
 | 字段别名：`crates/outbound-vmess/src/factory.rs`、`crates/outbound-trojan/src/factory.rs`、`crates/inbound-transport/src/transport.rs`（`splithttp`、`http_upgrade`）；`crates/config-core/src/raw_documents.rs`（`alter-id`） | 接受外部配置和订阅里的常见别名，避免导入后改名 | 无移除计划 | 长期保留 | 各处 `#[serde(alias = ...)]` |
 | `crates/outbound-mesh/src/node.rs`（`VERSION_STRING = "2.6.4-compat"`） | 路由信息里通告的版本字符串，带 `-compat` 后缀以便与组网规格 §12.3 的对端互通 | 兼容平面退役：内核 1.0.0 之后，自研协议全面替代、不再支持与原版实现互通时 | 保留，退役前任何版本字符串变更须先通过 `mesh-interop` 验证 | `node.rs` 注释（规格 §12.3） |
 | `crates/engine-outbound/src/lib.rs`（`TcpOutbound::ping_hop`） | 默认实现调用已有的终点 Echo 接口，使仅实现终点回显的出站继续可用 | 无移除计划 | 长期保留 | 接口注释 |
+| `crates/engine-outbound/src/lib.rs`（`DatagramRecv::recv_event`） | 默认实现只转发 `recv`，使不听取目的端端口不可达的出站和消费者继续可用；组网 UDP 流覆盖它 | 无移除计划 | 长期保留 | 接口注释 |
 | `crates/engine-outbound/src/lib.rs`（`TcpOutbound::transport_hop`） | 默认实现交还原包给常规入口，供未实现中间跳取样的出站沿用正常处理 | 无移除计划 | 长期保留 | 接口注释 |
 | `crates/engine-outbound/src/lib.rs`（`TcpOutbound::is_mesh_broadcast`） | 默认返回 `false`，只有能核实定向广播的组网出站报告匹配 | 无移除计划 | 长期保留 | 接口注释 |
 | `crates/outbound-mesh/src/profile_address.rs`、`profile_address/**` | 分阶段引入 Profile 自动选址，当前运行入口继续要求固定地址 | 接入初始路由同步屏障、数据面及地址安装，并通过 I22 后移除过渡登记 | 分阶段接入 | [组网协议 §15.10.3](protocols/intranet-mesh.md#15103-自行添加网络profile的自动地址-扩展)、[互通用例 I22](mesh-interop.md#i22-自行添加网络的混合选址r29t14-实现) |
@@ -45,6 +46,8 @@
 `outbound-mesh/src/node/data.rs` 按 §14.1 关联通告子网的下游 ICMP 错误。关联只使用现有 Data 报文，无迁移期或移除条件。
 
 `engine-embedded/src/echo/transport/` 的 UDP 与 TCP 探测分类遵循 §14.1。跳数预算足以覆盖协议终点跳数上界的 UDP 报文直接交给本地栈，组网子网定向广播沿用普通转发；到达终点的初始 TCP SYN 先完成出站握手再交本地栈（`echo/transport/handshake.rs`）。这些均为常规行为，无迁移期或移除条件。
+
+组网 UDP 流收到真实目的端的端口不可达后，由 `engine-embedded/src/icmp.rs` 向本机来源回同族错误并重建引用（`tunnel.rs` 的流循环调用），该路径遵循 §14.1 UDP 行，无迁移期或移除条件。
 
 ## 版本承诺中的例外（不是代码，供移除时对照）
 

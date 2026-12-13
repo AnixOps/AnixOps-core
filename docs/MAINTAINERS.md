@@ -117,3 +117,5 @@
 `outbound-mesh/src/outbound/stack/echo.rs` 管理 Echo 等待状态及通告子网的剩余跳数，`outbound-mesh/src/outbound/ping/error.rs` 核验下游错误及引用。只有与当次请求匹配的下游错误才交还入口。
 
 `outbound-mesh/src/node/data.rs` 在网关和起点分别关联近期子网 Echo 请求，核对请求方向和对端后才允许通告范围之外的下游 ICMP 错误通过。常规数据包及跨区转发沿用已有来源校验。
+
+`outbound-mesh/src/outbound/stack/udp_error.rs` 记录组网 UDP 流最近发出的数据报，仅在收到该流真实目的端发给本节点、引用了尚未被应答的数据报的端口不可达时，经 `engine-outbound` 的 `DatagramRecv::recv_event` 交给入口，每个数据报至多一次；`engine-embedded/src/icmp.rs` 的 `udp_refusal` 只对本机单播来源重建同族错误并引用原数据报。`stack/udp_error_tests.rs` 与 `echo/tunnel_tests.rs` 覆盖映射、限额与静默。评审核对来源核验、状态上界和非组网 UDP 不受影响。

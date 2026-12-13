@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use engine_outbound::gauge::Gauge;
 use engine_outbound::reject::{rejection, RejectAction};
-use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpOutbound, UdpFlow};
+use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpOutbound, UdpEvent, UdpFlow};
 use futures::{FutureExt, SinkExt, StreamExt};
 use netstack_smoltcp::udp::UdpMsg;
 use netstack_smoltcp::StackBuilder;
@@ -1513,11 +1513,11 @@ impl Drop for FlowReceiver {
 /// and comes back with the reply, so a pending read is never cancelled
 /// halfway through a datagram while the flow lives.
 type PendingReply =
-    BoxFuture<'static, (Box<dyn engine_outbound::DatagramRecv>, io::Result<Vec<u8>>)>;
+    BoxFuture<'static, (Box<dyn engine_outbound::DatagramRecv>, io::Result<UdpEvent>)>;
 
 fn next_reply(mut recv: Box<dyn engine_outbound::DatagramRecv>) -> PendingReply {
     Box::pin(async move {
-        let reply = recv.recv().await;
+        let reply = recv.recv_event().await;
         (recv, reply)
     })
 }
@@ -1613,7 +1613,6 @@ async fn run_udp_flow(
             return;
         }
     };
-    drop(raw);
     bump(&stats.udp_flows);
     for packet in held {
         if send.send(&packet).await.is_err() {
@@ -1639,7 +1638,27 @@ async fn run_udp_flow(
                 active = true;
             }
             (recv, reply) = &mut pending => {
-                let Ok(reply) = reply else { break };
+                let reply = match reply {
+                    Ok(UdpEvent::Datagram(reply)) => reply,
+                    // The destination refused a datagram: tell the app as
+                    // the destination would, and keep the flow.
+                    Ok(UdpEvent::PortUnreachable(refused)) => {
+                        if let Some(packet) = crate::icmp::udp_refusal(app, destination, &refused) {
+                            write_guarded_udp_reply(
+                                &route,
+                                UdpReplyKind::Flow,
+                                &packet,
+                                raw.as_ref(),
+                                &stats,
+                            );
+                            packets.touch();
+                            active = true;
+                        }
+                        pending = next_reply(recv);
+                        continue;
+                    }
+                    Err(_) => break,
+                };
                 stats.bytes_down.fetch_add(reply.len() as u64, Ordering::Relaxed);
                 if replies
                     .send(UdpReply::guarded((reply, destination, app), &route, UdpReplyKind::Flow))

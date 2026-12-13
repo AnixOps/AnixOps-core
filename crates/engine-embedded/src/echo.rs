@@ -170,7 +170,7 @@ pub(crate) struct EchoProxy {
     is_own_address: fn(IpAddr) -> bool,
 }
 
-fn is_unicast(address: IpAddr) -> bool {
+pub(crate) fn is_unicast(address: IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(addr) => !addr.is_multicast() && !addr.is_broadcast() && !addr.is_unspecified(),
         IpAddr::V6(addr) => !addr.is_multicast() && !addr.is_unspecified(),
