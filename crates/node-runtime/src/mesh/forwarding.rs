@@ -17,19 +17,9 @@ pub(super) fn declared_kind(item: &Map<String, Value>) -> Option<DeclaredKind> {
     }
 }
 
-/// The existing PUT uses a map for each network to remove the management
-/// tag before settings validation. Reject repeated keys in a replacement
-/// containing grants, before treating that parsed map as a bound endpoint.
-pub(super) fn require_unique_network_keys(body: &[u8]) -> Result<(), String> {
-    #[derive(Deserialize)]
-    struct Networks {
-        #[serde(rename = "networks")]
-        _networks: Vec<UniqueKeys>,
-    }
-
-    serde_json::from_slice::<Networks>(body)
-        .map(|_| ())
-        .map_err(|_| "legacy_forwarding: network settings must have unique keys".into())
+/// 递归检查原始请求中的所有对象，包括数组元素及同名父字段。
+pub(super) fn require_unique_keys(body: &[u8]) -> Result<(), serde_json::Error> {
+    serde_json::from_slice::<UniqueKeys>(body).map(|_| ())
 }
 
 struct UniqueKeys;

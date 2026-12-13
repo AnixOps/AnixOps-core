@@ -584,6 +584,7 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
                 native_keys,
                 dns,
                 paths,
+                waypoint_updates: None,
                 route_policy,
                 host_groups,
                 route_overrides,
@@ -1480,9 +1481,9 @@ pub(crate) struct Updates {
     pub dns: watch::Receiver<DnsSettings>,
     /// A new list of custom paths (spec §17.2.8).
     pub paths: watch::Receiver<Vec<CustomPath>>,
-    /// A new route policy (`mesh_set_policy` of the embedded engine). The
-    /// programs of this crate keep the settings' policy: they change it
-    /// with a new configuration.
+    /// 运行中的双向途经点授权。
+    pub waypoint_updates: Option<driver::WaypointUpdates>,
+    /// 本节点程序在重新启动网络时应用新的选路策略。
     pub route_policy: watch::Receiver<RoutePolicy>,
     /// New host groups and the ranges among them this machine does not
     /// carry (spec §15.7).
@@ -1498,11 +1499,8 @@ pub(crate) struct Updates {
 /// Runs one network over `device` until `until` resolves: moves packets
 /// between the interface and the driver, keeps the system routes in step
 /// with the driver's snapshot and hands each new snapshot to `observe`.
-/// `updates` carries new native keys, a new `dns` section, custom paths,
-/// host groups and subnet route overrides into the running driver;
-/// `border` connects a border node's network to its backbone. With
-/// `host`, the network installs only routes no other network of the
-/// process holds, under the given owner name.
+/// `updates` 向驱动推送热更新，`border` 连接区域网与骨干。
+/// 指定 `host` 时只安装此进程其他网络尚未占用的路由。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_with(
     settings: MeshSettings,
@@ -1519,6 +1517,7 @@ pub(crate) async fn serve_with(
         native_keys,
         dns,
         paths,
+        waypoint_updates,
         route_policy,
         host_groups,
         route_overrides,
@@ -1616,7 +1615,7 @@ pub(crate) async fn serve_with(
             native_keys,
             dns,
             paths,
-            waypoint_updates: None,
+            waypoint_updates,
             route_policy,
             host_groups,
             route_overrides,
@@ -1936,6 +1935,7 @@ mod tests {
         let members = Snapshot {
             members: vec![
                 outbound_mesh::driver::Member {
+                    authenticated_static_key: Some(driver::MemberStaticKey([5; 32])),
                     peer_id: 3,
                     hops: 1,
                     transport: Some("tcp"),
