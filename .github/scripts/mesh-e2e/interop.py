@@ -497,7 +497,10 @@ def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listener
     started = time.monotonic()
     if not proactive:
         reach(lab, y_m, V1)
-        print(f"access_direct: reach {V1} took {time.monotonic() - started:.1f} s", flush=True)
+        status = y.last_status() or {}
+        print(f"access_direct: reach {V1} took {time.monotonic() - started:.1f} s "
+              f"(Y peer_id {status.get('peer_id')}, neighbours {status.get('neighbours')})",
+              flush=True)
 
     def x_member(status):
         # Members carry no virtual address in the status line. Z is Y's
