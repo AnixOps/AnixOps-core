@@ -57,6 +57,9 @@ fn topology(secure: bool) -> Net {
     for node in &mut net.nodes {
         node.routes.allow_documentation_routes();
     }
+    // The gateway has read its interfaces (none match the advertised subnets);
+    // before the first read it delivers nothing into the advertised subnets.
+    net.nodes[1].set_local_networks(&[]);
     net.link(0, 1);
     net.link(0, 2);
     net.settle();
