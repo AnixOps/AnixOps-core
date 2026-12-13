@@ -236,6 +236,7 @@ mod tests {
         "mesh_region_probe",
         "mesh_region_request_state",
         "mesh_paths",
+        "mesh_path_bidirectional",
     ];
 
     #[test]
