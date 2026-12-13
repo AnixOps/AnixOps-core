@@ -27,6 +27,9 @@ pub enum FaultCode {
     RouteFailed,
     DnsFailed,
     PolicyOverride,
+    /// The mesh scope could not be blocked (or unblocked): the host state
+    /// differs from what the controller wanted.
+    BlockFailed,
 }
 
 impl FaultCode {
@@ -38,6 +41,7 @@ impl FaultCode {
             Self::RouteFailed => "route_failed",
             Self::DnsFailed => "dns_failed",
             Self::PolicyOverride => "policy_override",
+            Self::BlockFailed => "block_failed",
         }
     }
 }
@@ -54,8 +58,15 @@ pub trait AdapterHost {
     fn set_routes(&mut self, routes: &[IpNet]) -> Result<(), FaultCode>;
     /// Replaces the split DNS (`suffixes` empty removes it).
     fn set_dns(&mut self, servers: &[IpAddr], suffixes: &[String]) -> Result<(), FaultCode>;
-    /// Removes the adapter with everything installed on it.
+    /// Removes the adapter with everything installed on it. It must not
+    /// remove the scope block.
     fn close(&mut self, generation: u64);
+    /// Drops or rejects traffic to the mesh ranges and the mesh DNS suffixes
+    /// on every interface, independent of the adapter's lifetime. Repeated
+    /// calls widen the block to the union of the scopes given.
+    fn block_scope(&mut self, scope: &MeshScope) -> Result<(), FaultCode>;
+    /// Removes the scope block. On failure the block counts as still in place.
+    fn unblock_scope(&mut self) -> Result<(), FaultCode>;
 }
 
 /// What the mesh may claim: the ranges of the committed and candidate
@@ -178,8 +189,13 @@ pub struct AdapterController<H: AdapterHost> {
     open: bool,
     confirmed: Option<AdapterPlan>,
     state: AdapterState,
-    /// The mesh scope stays blocked after a failure until a retry succeeds.
+    /// The host really blocks the mesh scope: set only after `block_scope`
+    /// succeeded, cleared only after `unblock_scope` succeeded.
     blocked: bool,
+    /// Ranges and suffixes to block on failure (grows until the next switch).
+    scope: MeshScope,
+    /// The fault behind `Failed(BlockFailed)`, when a block could not be set.
+    cause: Option<FaultCode>,
 }
 
 impl<H: AdapterHost> AdapterController<H> {
@@ -192,6 +208,8 @@ impl<H: AdapterHost> AdapterController<H> {
             confirmed: None,
             state: AdapterState::Idle,
             blocked: false,
+            scope: MeshScope::default(),
+            cause: None,
         }
     }
 
@@ -207,8 +225,14 @@ impl<H: AdapterHost> AdapterController<H> {
         self.generation
     }
 
-    /// The confirmed mesh scope is cut off from the physical path: set after
-    /// a failure, kept until the adapter is ready again or the scope is left.
+    /// The fault that led to `Failed(BlockFailed)`, if any.
+    pub fn cause(&self) -> Option<FaultCode> {
+        self.cause
+    }
+
+    /// The host blocks the mesh scope on every interface. Set after a failure
+    /// once `block_scope` succeeded; lifted only by a successful retry or by
+    /// `shutdown`, never by the failure itself.
     pub fn blocked(&self) -> bool {
         self.blocked
     }
@@ -227,11 +251,14 @@ impl<H: AdapterHost> AdapterController<H> {
     ) -> Result<SwitchOutcome, PlanError> {
         if mode.owns_adapter() {
             plan.validate(scope)?;
+            self.scope = scope.clone();
         }
         let was = self.mode;
         // Mesh-only and local-proxy-plus-mesh share one adapter: only the
         // proxy listener is added or removed, sessions and adapter stay.
-        let reuse = self.open && was.owns_adapter() && mode.owns_adapter();
+        let reuse = self.open
+            && !matches!(self.state, AdapterState::Failed(_))
+            && was.owns_adapter() && mode.owns_adapter();
         if self.open && !reuse {
             self.release();
         }
@@ -244,10 +271,12 @@ impl<H: AdapterHost> AdapterController<H> {
             fault: None,
         };
         if !mode.owns_adapter() {
-            // Left for TUN or plain proxy: the new entry takes over the
-            // prefixes, so the block ends with the adapter.
-            self.blocked = false;
-            self.state = AdapterState::Idle;
+            // Left for TUN or plain proxy: the adapter is released. An
+            // existing block is not lifted (only a retry or `shutdown` does).
+            if !self.blocked {
+                self.state = AdapterState::Idle;
+                self.cause = None;
+            }
             return Ok(outcome);
         }
         if let Err(code) = self.bring_up(plan, reuse) {
@@ -268,8 +297,19 @@ impl<H: AdapterHost> AdapterController<H> {
     /// fails as a whole.
     pub fn update(&mut self, plan: &AdapterPlan, scope: &MeshScope) -> Result<(), UpdateError> {
         plan.validate(scope).map_err(UpdateError::Plan)?;
-        if !self.open {
+        if !self.open || matches!(self.state, AdapterState::Failed(_)) {
             return Err(UpdateError::NotRunning);
+        }
+        // A failure below must block the candidate's ranges too.
+        for range in &scope.ranges {
+            if !self.scope.ranges.contains(range) {
+                self.scope.ranges.push(*range);
+            }
+        }
+        for suffix in &scope.suffixes {
+            if !self.scope.suffixes.contains(suffix) {
+                self.scope.suffixes.push(suffix.clone());
+            }
         }
         match self.apply(plan) {
             Ok(()) => {
@@ -286,12 +326,24 @@ impl<H: AdapterHost> AdapterController<H> {
         }
     }
 
-    /// Stops using the adapter (all mesh networks left, or the host quits).
-    pub fn shutdown(&mut self) {
+    /// The user intentionally stops the mesh (all networks left, mesh off, or
+    /// the host quits): release the adapter and lift the scope block. This is
+    /// the only place a block is lifted without a successful retry. When the
+    /// block cannot be lifted it stays (`blocked()` remains true).
+    pub fn shutdown(&mut self) -> Result<(), FaultCode> {
         self.release();
-        self.blocked = false;
-        self.state = AdapterState::Idle;
         self.mode = Mode::LocalProxy;
+        if self.blocked {
+            if let Err(code) = self.host.unblock_scope() {
+                self.state = AdapterState::Failed(FaultCode::BlockFailed);
+                self.cause = Some(code);
+                return Err(code);
+            }
+            self.blocked = false;
+        }
+        self.state = AdapterState::Idle;
+        self.cause = None;
+        Ok(())
     }
 
     fn bring_up(&mut self, plan: &AdapterPlan, reuse: bool) -> Result<(), FaultCode> {
@@ -311,7 +363,17 @@ impl<H: AdapterHost> AdapterController<H> {
         match self.apply(plan) {
             Ok(()) => {
                 self.confirmed = Some(plan.clone());
-                self.blocked = false;
+                // Firewall, routes and DNS are all installed: only now may
+                // the block go.
+                if self.blocked {
+                    if let Err(code) = self.host.unblock_scope() {
+                        self.state = AdapterState::Failed(FaultCode::BlockFailed);
+                        self.cause = Some(code);
+                        return Err(FaultCode::BlockFailed);
+                    }
+                    self.blocked = false;
+                }
+                self.cause = None;
                 self.state = AdapterState::Ready;
                 Ok(())
             }
@@ -329,13 +391,32 @@ impl<H: AdapterHost> AdapterController<H> {
 
     /// The adapter cannot be kept: remove it, keep the scope blocked and
     /// report the fault. The proxy listener is not involved.
+    /// The block goes in before the adapter is closed. If it cannot be set
+    /// the adapter is kept (its firewall still guards) and the state says so.
     fn fail(&mut self, code: FaultCode) {
+        if self.ensure_blocked().is_err() {
+            self.cause = Some(code);
+            self.state = AdapterState::Failed(FaultCode::BlockFailed);
+            return;
+        }
         self.release();
-        self.blocked = true;
+        self.cause = None;
         self.state = AdapterState::Failed(code);
     }
 
+    fn ensure_blocked(&mut self) -> Result<(), FaultCode> {
+        if !self.blocked {
+            self.host.block_scope(&self.scope)?;
+            self.blocked = true;
+        }
+        Ok(())
+    }
+
     fn release(&mut self) {
+        if self.open && self.state == AdapterState::Failed(FaultCode::BlockFailed) {
+            // Retry the block before the adapter's protection goes away.
+            let _ = self.ensure_blocked();
+        }
         if self.open {
             self.host.close(self.generation);
             self.open = false;
@@ -363,6 +444,14 @@ mod tests {
         calls: Vec<String>,
         fail_at: Option<(&'static str, FaultCode)>,
         fail_once: bool,
+        /// Makes `block_scope` fail (kept apart from `fail_at`).
+        block_fault: Option<FaultCode>,
+        /// The adapter exists (open and not yet closed).
+        adapter: bool,
+        /// Host-level block, independent of the adapter.
+        blocked: bool,
+        /// Snapshot of the block state at each `close`.
+        blocked_at_close: Vec<bool>,
     }
 
     impl Fake {
@@ -389,7 +478,9 @@ mod tests {
 
     impl AdapterHost for Fake {
         fn open(&mut self, _: u64) -> Result<(), FaultCode> {
-            self.step("open")
+            let result = self.step("open");
+            self.adapter = result.is_ok();
+            result
         }
         fn apply_firewall(&mut self) -> Result<(), FaultCode> {
             self.step("firewall")
@@ -404,6 +495,22 @@ mod tests {
         }
         fn close(&mut self, _: u64) {
             self.calls.push("close".to_owned());
+            self.adapter = false;
+            self.blocked_at_close.push(self.blocked);
+        }
+        fn block_scope(&mut self, scope: &MeshScope) -> Result<(), FaultCode> {
+            self.calls.push(format!("block:{}", scope.ranges.len()));
+            if let Some(code) = self.block_fault {
+                return Err(code);
+            }
+            self.blocked = true;
+            Ok(())
+        }
+        fn unblock_scope(&mut self) -> Result<(), FaultCode> {
+            self.calls.push("unblock".to_owned());
+            self.fault("unblock")?;
+            self.blocked = false;
+            Ok(())
         }
     }
 
@@ -507,6 +614,7 @@ mod tests {
             assert!(out.engine_retained);
             let closed = c.host().calls.last().map(String::as_str) == Some("close");
             assert_eq!(closed, step != "open", "{step}");
+            assert!(c.host().blocked, "host block in place after {step}");
             if step != "dns" && step != "routes" {
                 assert!(!c.host().calls.iter().any(|call| call.starts_with("routes")));
             }
@@ -585,6 +693,140 @@ mod tests {
         assert_eq!(c.state(), AdapterState::Failed(FaultCode::RouteFailed));
         assert!(c.blocked());
         assert_eq!(c.update(&plan(), &scope()), Err(UpdateError::NotRunning));
+    }
+
+    fn position(calls: &[String], name: &str) -> usize {
+        calls.iter().position(|c| c.starts_with(name)).unwrap()
+    }
+
+    #[test]
+    fn failure_blocks_before_close_and_the_block_outlives_the_adapter() {
+        for (step, code) in [
+            ("open", FaultCode::PermissionDenied),
+            ("firewall", FaultCode::FirewallFailed),
+            ("routes", FaultCode::RouteFailed),
+            ("dns", FaultCode::DnsFailed),
+        ] {
+            let mut c = controller(Some((step, code)));
+            c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+            let calls = &c.host().calls;
+            assert!(c.blocked() && c.host().blocked, "{step}");
+            assert!(!c.host().adapter, "{step}: adapter closed");
+            if step != "open" {
+                assert!(position(calls, "block") < position(calls, "close"), "{step}");
+            }
+            assert!(c.host().blocked_at_close.iter().all(|b| *b), "{step}");
+            assert!(!calls.iter().any(|call| call == "unblock"), "{step}");
+        }
+    }
+
+    #[test]
+    fn unblock_comes_only_after_firewall_routes_and_dns_on_a_retry() {
+        let mut c = controller(Some(("dns", FaultCode::DnsFailed)));
+        c.host.fail_once = true;
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        let start = c.host().calls.len();
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        assert_eq!(
+            c.host().calls[start..],
+            ["open", "firewall", "routes:2", "dns:2", "unblock"]
+        );
+        assert!(!c.blocked() && !c.host().blocked);
+        assert_eq!(c.state(), AdapterState::Ready);
+        // A retry that fails again never unblocks.
+        let mut c = controller(Some(("routes", FaultCode::RouteFailed)));
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        assert!(!c.host().calls.iter().any(|call| call == "unblock"));
+        assert!(c.host().blocked);
+    }
+
+    #[test]
+    fn only_a_user_stop_lifts_the_block_not_a_mode_switch() {
+        let mut c = controller(Some(("firewall", FaultCode::FirewallFailed)));
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        for mode in [Mode::LocalProxy, Mode::Tun] {
+            c.switch(mode, &plan(), &scope()).unwrap();
+            assert!(c.blocked() && c.host().blocked, "{mode:?}");
+            assert_eq!(c.state(), AdapterState::Failed(FaultCode::FirewallFailed));
+        }
+        assert_eq!(c.shutdown(), Ok(()));
+        assert!(!c.blocked() && !c.host().blocked);
+        assert_eq!(c.state(), AdapterState::Idle);
+        // A healthy adapter has no block to lift.
+        let mut c = controller(None);
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        c.switch(Mode::LocalProxy, &plan(), &scope()).unwrap();
+        assert!(!c.host().calls.iter().any(|call| call.starts_with("block")));
+        assert_eq!(c.shutdown(), Ok(()));
+        assert!(!c.host().calls.iter().any(|call| call == "unblock"));
+    }
+
+    #[test]
+    fn a_failed_unblock_on_stop_keeps_the_block() {
+        let mut c = controller(Some(("routes", FaultCode::RouteFailed)));
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        c.host.fail_at = Some(("unblock", FaultCode::BlockFailed));
+        assert_eq!(c.shutdown(), Err(FaultCode::BlockFailed));
+        assert!(c.blocked() && c.host().blocked);
+        assert_eq!(c.state(), AdapterState::Failed(FaultCode::BlockFailed));
+    }
+
+    #[test]
+    fn a_failed_block_is_its_own_state_and_keeps_the_adapter() {
+        let mut c = controller(Some(("routes", FaultCode::RouteFailed)));
+        c.host.block_fault = Some(FaultCode::BlockFailed);
+        let out = c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        assert_eq!(c.state(), AdapterState::Failed(FaultCode::BlockFailed));
+        assert_eq!(c.cause(), Some(FaultCode::RouteFailed));
+        assert!(!c.blocked() && !c.host().blocked, "no pretend block");
+        assert!(c.host().adapter, "adapter kept as the only guard");
+        assert!(!c.host().calls.iter().any(|call| call == "close"));
+        assert_eq!(out.effective, Mode::LocalProxy);
+        assert_eq!(FaultCode::BlockFailed.as_str(), "block_failed");
+        // The adapter is not trusted again: updates are refused.
+        assert_eq!(c.update(&plan(), &scope()), Err(UpdateError::NotRunning));
+    }
+
+    #[test]
+    fn a_failed_block_is_retried_before_the_adapter_is_closed() {
+        let mut c = controller(Some(("firewall", FaultCode::FirewallFailed)));
+        c.host.block_fault = Some(FaultCode::BlockFailed);
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        c.host.block_fault = None;
+        c.host.calls.clear();
+        c.switch(Mode::LocalProxy, &plan(), &scope()).unwrap();
+        let calls = &c.host().calls;
+        assert!(position(calls, "block") < position(calls, "close"));
+        assert!(c.blocked() && c.host().blocked);
+    }
+
+    #[test]
+    fn update_failure_blocks_the_candidate_range_as_well() {
+        let mut c = controller(None);
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        c.host.fail_at = Some(("routes", FaultCode::RouteFailed));
+        let mut wider = scope();
+        wider.ranges.push(net("198.51.100.0/25"));
+        assert!(c.update(&plan(), &wider).is_err());
+        assert!(c.host().calls.iter().any(|call| call == "block:3"));
+    }
+
+    #[test]
+    fn a_successful_rollback_keeps_the_semantics_without_a_block() {
+        let mut c = controller(None);
+        c.switch(Mode::LocalProxyMesh, &plan(), &scope()).unwrap();
+        c.host.fail_at = Some(("dns", FaultCode::DnsFailed));
+        c.host.fail_once = true;
+        let mut wider = plan();
+        wider.routes.push(net("198.51.100.128/25"));
+        assert!(c.update(&wider, &scope()).is_err());
+        assert!(!c.blocked() && !c.host().blocked && c.host().adapter);
+        assert!(!c
+            .host()
+            .calls
+            .iter()
+            .any(|call| call.starts_with("block") || call == "unblock" || call == "close"));
     }
 
     #[cfg(feature = "local-proxy")]
