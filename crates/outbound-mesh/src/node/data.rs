@@ -93,7 +93,7 @@ impl ProbeReturns {
 
 impl Node {
     pub(super) fn receive_data(&mut self, from: u32, packet: Vec<u8>, now: Instant) {
-        match self.routes.check_incoming(PeerId(from), &packet) {
+        match self.check_mesh_delivery(PeerId(from), &packet) {
             Ok(()) => {
                 self.direct.note_traffic(from, now);
                 let packet = self.clamp_inbound(from, packet);

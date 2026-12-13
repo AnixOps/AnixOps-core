@@ -54,6 +54,7 @@ fn topology(secure: bool) -> Net {
         .map(|prefix| IpNet::parse(prefix).unwrap())
         .to_vec();
     let mut net = Net::with(vec![settings(1, secure), gateway, settings(3, secure)]);
+    net.nodes[1].set_local_networks(&[]);
     for node in &mut net.nodes {
         node.routes.allow_documentation_routes();
     }
