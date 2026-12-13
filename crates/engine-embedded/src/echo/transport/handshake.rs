@@ -218,7 +218,11 @@ pub(super) fn failure_reply(answer: &Answer, request: &Request, packet: &[u8]) -
         Answer::Reset => reset(request, syn),
         Answer::Unreachable => {
             // Host unreachable (3/1) or address unreachable (1/3).
-            let (kind, code) = if request.src.is_ipv6() { (1, 3) } else { (3, 1) };
+            let (kind, code) = if request.src.is_ipv6() {
+                (1, 3)
+            } else {
+                (3, 1)
+            };
             let quote = &packet[..request.packet_len.min(packet.len())];
             echo_error(request.src, request.dst, kind, code, 0, quote)
         }
@@ -236,8 +240,13 @@ fn reset(request: &Request, syn: Syn) -> Option<Vec<u8>> {
     let length = u16::try_from(segment.len()).ok()?;
     let (mut packet, sum) = match (request.src, request.dst) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            let pseudo = [&dst.octets()[..], &src.octets(), &[0, TCP], &length.to_be_bytes()]
-                .concat();
+            let pseudo = [
+                &dst.octets()[..],
+                &src.octets(),
+                &[0, TCP],
+                &length.to_be_bytes(),
+            ]
+            .concat();
             (
                 ipv4_header(dst.octets(), src.octets(), TCP, 20 + length),
                 checksum(&[&pseudo[..], &segment[..]]),

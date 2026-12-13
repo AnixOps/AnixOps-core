@@ -144,7 +144,10 @@ impl Rig {
 
     async fn assert_quiet(&mut self) {
         sleep(QUIET).await;
-        assert!(self.forwarded.try_next().is_err(), "nothing reaches the stack");
+        assert!(
+            self.forwarded.try_next().is_err(),
+            "nothing reaches the stack"
+        );
         assert!(self.replies.try_recv().is_err(), "nothing is answered");
     }
 }
@@ -247,7 +250,11 @@ async fn a_refused_connection_is_answered_with_a_matching_reset() {
         rig.send(&packet);
         let reply = timeout(WAIT, rig.replies.recv()).await.unwrap().unwrap();
         let tcp = ip_header_len(v6);
-        let (from, to) = if v6 { (8..24, 24..40) } else { (12..16, 16..20) };
+        let (from, to) = if v6 {
+            (8..24, 24..40)
+        } else {
+            (12..16, 16..20)
+        };
         assert_eq!(reply[from.clone()], packet[to.clone()]);
         assert_eq!(reply[to], packet[from]);
         assert_eq!(reply[tcp..tcp + 2], 55002u16.to_be_bytes());
@@ -316,7 +323,10 @@ async fn syns_to_other_destinations_and_non_syn_traffic_are_not_held() {
         // Not a mesh destination, TTL-expired or not: straight to the stack.
         let other = syn(v6, ttl, 1000, false);
         rig.send(&other);
-        assert_eq!(timeout(WAIT, rig.forwarded.next()).await.unwrap(), Some(other));
+        assert_eq!(
+            timeout(WAIT, rig.forwarded.next()).await.unwrap(),
+            Some(other)
+        );
         // A UDP datagram that reached its destination goes on unchanged.
         let datagram = udp(v6, ttl.max(2));
         rig.send(&datagram);
@@ -390,7 +400,11 @@ async fn an_echo_that_reaches_the_destination_gets_the_real_reply_for_both_route
             assert_eq!(reply[header + 1], 0);
             assert_eq!(reply[header + 4..header + 8], [0, 7, 0, 9]);
             assert_eq!(&reply[header + 8..], b"probe");
-            let (from, to) = if v6 { (8..24, 24..40) } else { (12..16, 16..20) };
+            let (from, to) = if v6 {
+                (8..24, 24..40)
+            } else {
+                (12..16, 16..20)
+            };
             assert_eq!(reply[from], request[to.clone()]);
             assert_eq!(reply[to], request[if v6 { 8..24 } else { 12..16 }]);
         }
