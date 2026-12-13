@@ -386,9 +386,8 @@ pub struct NodeConfig {
     pub instance_id: Option<String>,
     #[serde(default)]
     pub bidirectional_waypoint: WaypointConfig,
-    // New fields go last: node configs are also read in positional form
-    // (see the instance-ID preflight test), so order is part of the layout.
     /// CIDR of the automatic addresses, by family; see [`auto_address`].
+    /// Kept last: positional form (instance-ID preflight test) fixes order.
     #[serde(default)]
     pub auto_network: Option<String>,
     #[serde(default)]
@@ -650,8 +649,7 @@ pub struct MeshSettings {
     /// This node's IPv4 address; [`IpNet::trunc`] is the virtual subnet.
     pub address: IpNet,
     pub address_v6: Option<IpNet>,
-    /// Families whose address the kernel chooses; `address` and
-    /// `address_v6` hold no address for them until it is installed.
+    /// Families whose address the kernel chooses (no address until installed).
     pub auto_address: Option<AutoAddress>,
     pub role: Role,
     /// `None`: the system host name.
