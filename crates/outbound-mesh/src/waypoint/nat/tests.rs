@@ -275,10 +275,6 @@ fn replies_must_come_from_the_registered_destination() {
 }
 
 #[test]
-#[test]
-#[test]
-#[test]
-#[test]
 fn churn_leaves_no_residue() {
     let budget = Budget::default();
     let mut table = NatTable::with_budget(budget.clone());
