@@ -48,7 +48,11 @@ fn describe(request: &SyncRouteRequest) -> String {
         "infos={} [{}{}] graph={} skipped_infos={} graph_dropped={}",
         request.peer_infos.len(),
         ids.join(","),
-        if more > 0 { format!(",+{more}") } else { String::new() },
+        if more > 0 {
+            format!(",+{more}")
+        } else {
+            String::new()
+        },
         graph,
         request.skipped_infos,
         request.graph_dropped,

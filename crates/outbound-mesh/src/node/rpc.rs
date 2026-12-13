@@ -405,7 +405,10 @@ impl Node {
         }
         if outgoing.kind == CallKind::SyncRoute && from != neighbour {
             if crate::route::sync_debug::enabled() {
-                crate::route::sync_debug::dropped(from, "response over another neighbour's connection");
+                crate::route::sync_debug::dropped(
+                    from,
+                    "response over another neighbour's connection",
+                );
             }
             self.counters.dropped += 1;
             return;
