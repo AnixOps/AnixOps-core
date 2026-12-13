@@ -1,9 +1,507 @@
-//! 末端途经点的源地址转换，见协议 §17.2.9「地址转换与回程」。
+//! 末端途经点的源地址转换与连接表，见协议 §17.2.9「地址转换与回程」「连接表与超时」。
 //!
-//! 本部分只含报文解析与改写；连接表与登记绑定在后续部分加入。
-//! 双向能力位仍关闭，数据面不调用本模块。
+//! 表只在内存中。登记撤销、过期或失去授权时，调用方用 [`NatTable::retain_registrations`]
+//! 同步清除其映射并留下只丢包的退役记录；与租约的绑定在后续部分加入。
+//! 本模块尚未接入数据面，双向能力位仍关闭。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 pub mod packet;
 
 #[cfg(test)]
 pub(crate) mod testkit;
+
+use packet::{Flow, Parsed, Proto, Unsupported, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN};
+
+/// 全进程映射与退役记录合计上限。
+pub const MAX_ENTRIES: usize = 4096;
+/// 每个（网络，认证成员）的活动映射上限。
+pub const MAX_PER_MEMBER: usize = 256;
+const TCP_SETUP: Duration = Duration::from_secs(60);
+const TCP_ESTABLISHED: Duration = Duration::from_secs(2 * 60 * 60);
+const TCP_CLOSING: Duration = Duration::from_secs(120);
+const UDP_IDLE: Duration = Duration::from_secs(60);
+const ECHO_IDLE: Duration = Duration::from_secs(30);
+/// 退役记录的最短保护时间。
+const RETIRE_PROTECTION: Duration = Duration::from_secs(120);
+const PORT_MIN: u16 = 49152;
+/// 新连接分配每秒 16 次，突发 32 次。
+const NEW_FLOW_INTERVAL: Duration = Duration::from_micros(62_500);
+const NEW_FLOW_BURST: u32 = 32;
+
+/// 报文被丢弃的原因。`Capacity` 与 `RateLimited` 都按 `bidirectional_capacity` 报告。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reject {
+    Unsupported(Unsupported),
+    /// 登记不存在、已过期、不属于该成员或目的不符。
+    NotAuthorized,
+    /// 源地址不属于发起成员，或目的不在登记的目标内。
+    OutOfScope,
+    /// 地址族与转换地址不一致。
+    Family,
+    /// 非新流首包且没有映射。
+    NoMapping,
+    /// 命中退役记录，旧应答按原样丢弃。
+    Retired,
+    /// 回包的组网发送方不是登记的目的节点。
+    WrongSender,
+    /// 表、单成员份额或端口空间耗尽。
+    Capacity,
+    RateLimited,
+}
+
+/// 进程内共享的表项计数，使多个网络合计受 [`MAX_ENTRIES`] 约束。
+#[derive(Clone, Default)]
+pub struct Budget(Arc<AtomicUsize>);
+
+static PROCESS_BUDGET: LazyLock<Budget> = LazyLock::new(Budget::default);
+
+impl Budget {
+    fn reserve(&self) -> bool {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                (used < MAX_ENTRIES).then_some(used + 1)
+            })
+            .is_ok()
+    }
+
+    fn release(&self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 一条映射所属的登记，由已核实的租约给出。
+#[derive(Clone, Copy, Debug)]
+pub struct Origin {
+    pub registration: u64,
+    pub member: [u8; 32],
+    pub peer: [u8; 32],
+}
+
+/// 回包还原后交给发起方的关联。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Returned {
+    pub registration: u64,
+    pub member: [u8; 32],
+}
+
+// 协议、转换地址、转换端口或标识符、远端地址、远端端口（Echo 为 0）。
+type ReverseKey = (Proto, IpAddr, u16, IpAddr, u16);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum State {
+    Setup { synack: bool },
+    Established,
+    Closing,
+    Datagram,
+}
+
+struct Mapping {
+    origin: Origin,
+    flow: Flow,
+    port: u16,
+    reverse: ReverseKey,
+    state: State,
+    expires_at: Instant,
+}
+
+/// 转换表。表项只增减于本结构，`Drop` 时归还全部份额。
+pub struct NatTable {
+    budget: Budget,
+    mappings: BTreeMap<u64, Mapping>,
+    forward: BTreeMap<(u64, Flow), u64>,
+    reverse: BTreeMap<ReverseKey, u64>,
+    deadlines: BTreeSet<(Instant, u64)>,
+    used_ports: BTreeSet<(bool, Proto, u16)>,
+    per_member: BTreeMap<[u8; 32], usize>,
+    retired: BTreeMap<ReverseKey, Instant>,
+    retired_deadlines: BTreeSet<(Instant, ReverseKey)>,
+    buckets: BTreeMap<[u8; 32], Instant>,
+    reserved: BTreeSet<(Proto, u16)>,
+    next_id: u64,
+    cursor: [u16; 6],
+}
+
+impl Default for NatTable {
+    fn default() -> Self {
+        Self::with_budget(PROCESS_BUDGET.clone())
+    }
+}
+
+impl Drop for NatTable {
+    fn drop(&mut self) {
+        for _ in 0..self.mappings.len() + self.retired.len() {
+            self.budget.release();
+        }
+    }
+}
+
+fn idle(proto: Proto) -> Duration {
+    match proto {
+        Proto::Tcp => TCP_SETUP,
+        Proto::Udp => UDP_IDLE,
+        Proto::Echo => ECHO_IDLE,
+    }
+}
+
+fn slot(v6: bool, proto: Proto) -> usize {
+    usize::from(v6) * 3
+        + match proto {
+            Proto::Tcp => 0,
+            Proto::Udp => 1,
+            Proto::Echo => 2,
+        }
+}
+
+impl NatTable {
+    pub fn with_budget(budget: Budget) -> Self {
+        Self {
+            budget,
+            mappings: BTreeMap::new(),
+            forward: BTreeMap::new(),
+            reverse: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
+            used_ports: BTreeSet::new(),
+            per_member: BTreeMap::new(),
+            retired: BTreeMap::new(),
+            retired_deadlines: BTreeSet::new(),
+            buckets: BTreeMap::new(),
+            reserved: BTreeSet::new(),
+            next_id: 0,
+            cursor: [PORT_MIN; 6],
+        }
+    }
+
+    /// 本机已占用的端口或标识符，转换时一律排除。
+    pub fn set_reserved(&mut self, ports: BTreeSet<(Proto, u16)>) {
+        self.reserved = ports;
+    }
+
+    /// 活动映射数。
+    pub fn len(&self) -> usize {
+        self.mappings.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mappings.is_empty()
+    }
+
+    /// 只丢包的退役记录数。
+    pub fn retired_len(&self) -> usize {
+        self.retired.len()
+    }
+
+    /// 回收超时映射和已过保护期的退役记录。
+    pub fn expire(&mut self, now: Instant) {
+        while let Some(&(at, id)) = self.deadlines.first() {
+            if now < at {
+                break;
+            }
+            self.retire(id, now);
+        }
+        while let Some(&(until, key)) = self.retired_deadlines.first() {
+            if now < until {
+                break;
+            }
+            self.retired_deadlines.remove(&(until, key));
+            self.retired.remove(&key);
+            self.budget.release();
+        }
+    }
+
+    /// 撤销一个登记的全部映射。
+    pub fn remove_registration(&mut self, registration: u64, now: Instant) {
+        self.retain_registrations(|id| id != registration, now);
+    }
+
+    /// 清除登记已不存在的映射，在租约变化的同一把锁内调用。
+    pub fn retain_registrations(&mut self, live: impl Fn(u64) -> bool, now: Instant) {
+        self.expire(now);
+        let gone: Vec<u64> = self
+            .mappings
+            .iter()
+            .filter(|(_, mapping)| !live(mapping.origin.registration))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in gone {
+            self.retire(id, now);
+        }
+    }
+
+    /// 映射退役：反向元组转为只丢包的记录，并移除发起方、登记及原始源信息。
+    /// 记录沿用该映射占用的总额度。
+    fn retire(&mut self, id: u64, now: Instant) {
+        let Some(mapping) = self.mappings.remove(&id) else {
+            return;
+        };
+        self.deadlines.remove(&(mapping.expires_at, id));
+        self.forward
+            .remove(&(mapping.origin.registration, mapping.flow));
+        self.reverse.remove(&mapping.reverse);
+        let v6 = mapping.flow.src.is_ipv6();
+        self.used_ports
+            .remove(&(v6, mapping.flow.proto, mapping.port));
+        if let Some(count) = self.per_member.get_mut(&mapping.origin.member) {
+            *count -= 1;
+            if *count == 0 {
+                self.per_member.remove(&mapping.origin.member);
+            }
+        }
+        // 最后一次发包不晚于现在，保护从现在起算。
+        let until = now + RETIRE_PROTECTION;
+        if let Some(previous) = self.retired.insert(mapping.reverse, until) {
+            self.retired_deadlines.remove(&(previous, mapping.reverse));
+            self.budget.release();
+        }
+        self.retired_deadlines.insert((until, mapping.reverse));
+    }
+
+    fn set_deadline(&mut self, id: u64, expires_at: Instant) {
+        if let Some(mapping) = self.mappings.get_mut(&id) {
+            let previous = std::mem::replace(&mut mapping.expires_at, expires_at);
+            self.deadlines.remove(&(previous, id));
+            self.deadlines.insert((expires_at, id));
+        }
+    }
+
+    fn take_token(&mut self, member: [u8; 32], now: Instant) -> bool {
+        if !self.buckets.contains_key(&member) && self.buckets.len() >= MAX_ENTRIES {
+            self.buckets.retain(|_, full_at| *full_at > now);
+            if self.buckets.len() >= MAX_ENTRIES {
+                return false;
+            }
+        }
+        let previous = self.buckets.get(&member).copied().unwrap_or(now);
+        let full_at = previous.max(now) + NEW_FLOW_INTERVAL;
+        if full_at - now > NEW_FLOW_INTERVAL * NEW_FLOW_BURST {
+            return false;
+        }
+        self.buckets.insert(member, full_at);
+        true
+    }
+
+    /// 选取转换端口：能保留则保留，否则在 49152–65535 轮转。
+    /// 已被活动映射占用的端口一律排除；仅在完整反向键命中退役记录时排除退役端口。
+    fn allocate(&mut self, flow: &Flow, local: IpAddr) -> Option<u16> {
+        let v6 = local.is_ipv6();
+        let free = |table: &Self, port: u16| {
+            let key = (flow.proto, local, port, flow.dst, remote_port(flow));
+            !table.reserved.contains(&(flow.proto, port))
+                && !table.used_ports.contains(&(v6, flow.proto, port))
+                && !table.retired.contains_key(&key)
+        };
+        if flow.src_port != 0 && free(self, flow.src_port) {
+            return Some(flow.src_port);
+        }
+        let cursor = slot(v6, flow.proto);
+        let span = u32::from(u16::MAX - PORT_MIN) + 1;
+        for _ in 0..span {
+            let port = self.cursor[cursor];
+            self.cursor[cursor] = if port == u16::MAX { PORT_MIN } else { port + 1 };
+            if free(self, port) {
+                return Some(port);
+            }
+        }
+        None
+    }
+
+    /// 去程：把发起方的包源地址改为 `local`。调用方须已核实登记、成员、
+    /// 目标范围与源地址归属，本函数只维护映射。
+    pub fn forward(
+        &mut self,
+        packet: &mut [u8],
+        origin: Origin,
+        local: IpAddr,
+        now: Instant,
+    ) -> Result<(), Reject> {
+        self.expire(now);
+        let parsed = packet::parse(packet).map_err(Reject::Unsupported)?;
+        if parsed.flow.src.is_ipv6() != local.is_ipv6() {
+            return Err(Reject::Family);
+        }
+        let id = match self.forward.get(&(origin.registration, parsed.flow)) {
+            Some(&id) => {
+                let mapping = &self.mappings[&id];
+                if mapping.origin.member != origin.member || mapping.origin.peer != origin.peer {
+                    return Err(Reject::NotAuthorized);
+                }
+                self.touch_forward(id, &parsed, now);
+                id
+            }
+            None => self.create(&parsed, origin, local, now)?,
+        };
+        let port = self.mappings[&id].port;
+        let rewritten = packet::rewrite(packet, &parsed, Some((local, port)), None);
+        debug_assert!(rewritten);
+        Ok(())
+    }
+
+    fn create(
+        &mut self,
+        parsed: &Parsed,
+        origin: Origin,
+        local: IpAddr,
+        now: Instant,
+    ) -> Result<u64, Reject> {
+        let flow = parsed.flow;
+        let starts = match flow.proto {
+            Proto::Tcp => parsed.tcp_flags & (TCP_SYN | TCP_ACK | TCP_FIN | TCP_RST) == TCP_SYN,
+            Proto::Udp => true,
+            Proto::Echo => !parsed.echo_reply,
+        };
+        if !starts {
+            return Err(Reject::NoMapping);
+        }
+        if self.per_member.get(&origin.member).copied().unwrap_or(0) >= MAX_PER_MEMBER {
+            return Err(Reject::Capacity);
+        }
+        if !self.take_token(origin.member, now) {
+            return Err(Reject::RateLimited);
+        }
+        if !self.budget.reserve() {
+            return Err(Reject::Capacity);
+        }
+        let Some(port) = self.allocate(&flow, local) else {
+            self.budget.release();
+            return Err(Reject::Capacity);
+        };
+        self.next_id += 1;
+        let id = self.next_id;
+        let reverse = (flow.proto, local, port, flow.dst, remote_port(&flow));
+        let (state, expires_at) = match flow.proto {
+            Proto::Tcp => (State::Setup { synack: false }, now + TCP_SETUP),
+            proto => (State::Datagram, now + idle(proto)),
+        };
+        self.mappings.insert(
+            id,
+            Mapping {
+                origin,
+                flow,
+                port,
+                reverse,
+                state,
+                expires_at,
+            },
+        );
+        self.forward.insert((origin.registration, flow), id);
+        self.reverse.insert(reverse, id);
+        self.deadlines.insert((expires_at, id));
+        self.used_ports.insert((local.is_ipv6(), flow.proto, port));
+        *self.per_member.entry(origin.member).or_default() += 1;
+        Ok(id)
+    }
+
+    /// 去程包推进状态并按需刷新计时。
+    fn touch_forward(&mut self, id: u64, parsed: &Parsed, now: Instant) {
+        let flags = parsed.tcp_flags;
+        let mapping = &self.mappings[&id];
+        let next = match (mapping.flow.proto, mapping.state) {
+            (_, State::Closing) => None,
+            (Proto::Tcp, _) if flags & (TCP_FIN | TCP_RST) != 0 => Some(State::Closing),
+            (Proto::Tcp, State::Setup { synack: true })
+                if flags & (TCP_SYN | TCP_ACK) == TCP_ACK =>
+            {
+                Some(State::Established)
+            }
+            (Proto::Tcp, State::Setup { .. }) if flags & (TCP_SYN | TCP_ACK) == TCP_SYN => {
+                Some(mapping.state)
+            }
+            (Proto::Tcp, State::Setup { .. }) => None,
+            _ => Some(mapping.state),
+        };
+        self.apply(id, next, now);
+    }
+
+    fn apply(&mut self, id: u64, next: Option<State>, now: Instant) {
+        let Some(state) = next else {
+            return;
+        };
+        let Some(mapping) = self.mappings.get_mut(&id) else {
+            return;
+        };
+        let current = mapping.expires_at;
+        mapping.state = state;
+        let proto = mapping.flow.proto;
+        let expires_at = match state {
+            State::Closing => current.min(now + TCP_CLOSING),
+            State::Established => now + TCP_ESTABLISHED,
+            State::Setup { .. } => now + TCP_SETUP,
+            State::Datagram => now + idle(proto),
+        };
+        self.set_deadline(id, expires_at);
+    }
+
+    /// 回程：按反向键查表，要求组网发送方为登记的目的节点，还原目的地址与端口。
+    /// `live` 复核登记仍有效，失效时清除其映射并拒绝。
+    pub fn reverse(
+        &mut self,
+        packet: &mut [u8],
+        local: IpAddr,
+        sender: [u8; 32],
+        live: impl Fn(u64, [u8; 32], [u8; 32]) -> bool,
+        now: Instant,
+    ) -> Result<Returned, Reject> {
+        self.expire(now);
+        let parsed = packet::parse(packet).map_err(Reject::Unsupported)?;
+        let flow = parsed.flow;
+        if flow.dst != local {
+            return Err(Reject::NoMapping);
+        }
+        let (port, remote) = match flow.proto {
+            Proto::Echo if !parsed.echo_reply => return Err(Reject::NoMapping),
+            Proto::Echo => (flow.src_port, 0),
+            _ => (flow.dst_port, flow.src_port),
+        };
+        let key = (flow.proto, local, port, flow.src, remote);
+        let Some(&id) = self.reverse.get(&key) else {
+            return Err(if self.retired.contains_key(&key) {
+                Reject::Retired
+            } else {
+                Reject::NoMapping
+            });
+        };
+        let mapping = &self.mappings[&id];
+        if mapping.origin.peer != sender {
+            return Err(Reject::WrongSender);
+        }
+        let origin = mapping.origin;
+        let original = (mapping.flow.src, mapping.flow.src_port);
+        if !live(origin.registration, origin.member, origin.peer) {
+            self.remove_registration(origin.registration, now);
+            return Err(Reject::NotAuthorized);
+        }
+        let flags = parsed.tcp_flags;
+        let next = match (flow.proto, self.mappings[&id].state) {
+            (_, State::Closing) => None,
+            (Proto::Tcp, _) if flags & (TCP_FIN | TCP_RST) != 0 => Some(State::Closing),
+            (Proto::Tcp, State::Setup { .. })
+                if flags & (TCP_SYN | TCP_ACK) == TCP_SYN | TCP_ACK =>
+            {
+                Some(State::Setup { synack: true })
+            }
+            (Proto::Tcp, State::Setup { .. }) => None,
+            (_, state) => Some(state),
+        };
+        self.apply(id, next, now);
+        let rewritten = packet::rewrite(packet, &parsed, None, Some(original));
+        debug_assert!(rewritten);
+        Ok(Returned {
+            registration: origin.registration,
+            member: origin.member,
+        })
+    }
+}
+
+fn remote_port(flow: &Flow) -> u16 {
+    match flow.proto {
+        Proto::Echo => 0,
+        _ => flow.dst_port,
+    }
+}
+
+#[cfg(test)]
+mod tests;
