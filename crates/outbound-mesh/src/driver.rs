@@ -239,6 +239,8 @@ pub struct Snapshot {
     /// This node's NAT as measured (spec §20.1); `None` before the first
     /// snapshot of a running node.
     pub nat: Option<NatStatus>,
+    /// Why this node has no virtual address yet; `None` for fixed ones.
+    pub address_acquisition: Option<crate::profile_address::Status>,
     /// The route policy in force (`routing.policy`, `mesh_set_policy`
     /// applied).
     pub route_policy: RoutePolicy,
@@ -674,6 +676,7 @@ async fn run_inner(
     let mut node = Node::new(settings, static_key, &rng, started)
         .map_err(|_| io::Error::other("mesh node keys could not be set up"))?;
     waypoint::attach(&mut node, waypoint_updates.as_mut(), started);
+    node.start_profile_addresses(started);
     node.set_route_overrides(&route_overrides.borrow_and_update());
     node.set_foreign_routes(&foreign_routes.borrow_and_update());
     let mut local_read = false;
@@ -1252,6 +1255,7 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
         left_out_subnets: node.left_out_subnets(),
         instance: node.own_info().inst_id.to_string(),
         nat: Some(nat_status(node)),
+        address_acquisition: node.profile_status(),
     }
 }
 
