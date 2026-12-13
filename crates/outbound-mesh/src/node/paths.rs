@@ -9,6 +9,8 @@ use crate::paths::Route as PathRoute;
 use crate::waypoint::Payload;
 use crate::wire::header::LATENCY_FIRST_MAX_COUNTER;
 
+mod probe;
+
 impl Node {
     /// An IP packet for node `to`, on the custom path it matches if any
     /// (spec §17.2.2, §17.2.5).
@@ -286,6 +288,19 @@ impl Node {
         self.settings.paths = paths.clone();
         self.paths.set_paths(paths, now);
         self.path_round(rng, now);
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn set_bidirectional_waypoint(
+        &mut self,
+        value: crate::config::BidirectionalWaypoint,
+        enabled_changed: bool,
+        now: Instant,
+    ) {
+        self.settings.bidirectional_waypoint = value;
+        if enabled_changed {
+            self.sync.refresh_own_version(now);
+        }
     }
 
     /// Replaces the route policy (`mesh_set_policy`) without a restart:

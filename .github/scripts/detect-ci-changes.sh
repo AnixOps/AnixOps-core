@@ -82,7 +82,7 @@ else
     mark_full_validation
   else
     changed_files="${RUNNER_TEMP}/networkcore-ci-changed-files.txt"
-    if ! git diff --name-only -z --diff-filter=ACMRDTUXB "${diff_args[@]}" > "${changed_files}"; then
+    if ! git diff --no-renames --name-only -z --diff-filter=ACMRDTUXB "${diff_args[@]}" > "${changed_files}"; then
       change_source=safe-default
       mark_full_validation
     else

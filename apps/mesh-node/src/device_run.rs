@@ -123,8 +123,7 @@ pub struct DeviceFile {
     pub regions: bool,
 }
 
-/// The features this device lists: the kernel's, plus
-/// `mesh_region_probe` and `mesh_region_request_state` when regions are on.
+/// 设备能力随区域开关调整。
 pub fn device_features(regions: bool) -> Vec<&'static str> {
     let mut features = FEATURES.to_vec();
     if regions {
@@ -368,9 +367,7 @@ pub fn rfc3339(seconds: u64) -> String {
     )
 }
 
-/// The managed networks of a `PUT /v1/mesh` body, checked as the kernel
-/// checks them (`node-runtime` `mesh::parse`). Errors name the item and
-/// the rule, never a value.
+/// 校验受管网络，仅报告字段和规则。
 pub fn managed_networks(body: &Value) -> Result<Vec<ManagedNetwork>, String> {
     let items = body
         .get("networks")
@@ -381,6 +378,9 @@ pub fn managed_networks(body: &Value) -> Result<Vec<ManagedNetwork>, String> {
         let Value::Object(item) = item else {
             return Err(format!("networks[{index}] must be an object"));
         };
+        if outbound_mesh::status::has_bidirectional_config(item) {
+            return Err(outbound_mesh::status::BIDIRECTIONAL_UNSUPPORTED.into());
+        }
         let mut item = item.clone();
         item.remove("type");
         let tag = match item.remove("tag") {

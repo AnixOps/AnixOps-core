@@ -260,6 +260,33 @@ async fn a_stream_survives_set_paths_and_set_policy_on_a_running_engine() {
     let still = member(&status(&registry_a), B).unwrap();
     assert_eq!(still["pathState"], "custom", "{still}");
 
+    // 切换方向后立即放弃单向路径。旧模式即使已预热也只能回落。
+    assert_eq!(status_after["paths"][0]["bidirectional"], false);
+    let replace = |flag: Value| {
+        control(
+            &registry_a,
+            json!({"cmd": "mesh_set_paths", "network": "hot-paths", "paths": [
+                {"to_peer": B, "via": [C], "bidirectional": flag}
+            ]}),
+        )
+    };
+    assert_eq!(replace(json!(true)), json!({"ok": true}));
+    probe
+        .until(Duration::from_secs(30), "双向路径回落", || {
+            let current = status(&registry_a);
+            let path = &current["paths"][0];
+            path["bidirectional"] == true
+                && path["state"] == "fallback"
+                && path["reason"] == "bidirectional_unsupported"
+                && path["unreachable"] == path["via"][0]
+                && member(&current, B).is_some_and(|peer| peer["pathState"] == "fallback")
+        })
+        .await;
+    let invalid = replace(json!("invalid-direction"));
+    assert_eq!(invalid["error"]["code"], "invalid_argument");
+    assert!(!invalid.to_string().contains("invalid-direction"));
+    assert!(instance_a.paths()[0].bidirectional);
+
     // Hot: no custom path any more.
     let set = control(
         &registry_a,
@@ -291,4 +318,80 @@ async fn a_stream_survives_set_paths_and_set_policy_on_a_running_engine() {
     assert_eq!(instance_a.state(), (true, None));
     assert!(!echo.is_finished(), "the server side of the stream ended");
     echo.abort();
+}
+
+#[test]
+fn waypoint_replacement_is_atomic_local_and_redacted() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let registry = Registry::new(runtime.handle().clone());
+    let replace = |value: Value| {
+        control(
+            &registry,
+            json!({
+                "cmd": "mesh_set_bidirectional_waypoint", "network": "hot-paths",
+                "bidirectional_waypoint": value
+            }),
+        )
+    };
+    let enabled = json!({"enabled": true});
+    assert_eq!(replace(enabled.clone())["error"]["code"], "not_found");
+    let mut network = config(A, None, &[1]);
+    let profile = serde_json::from_value::<outbound_mesh::MeshConfig>(network.clone())
+        .unwrap()
+        .validate()
+        .unwrap();
+    registry.commit(vec![profile]).unwrap();
+    assert_eq!(replace(enabled.clone())["error"]["code"], "not_allowed");
+    start(&registry, network.clone());
+    assert_eq!(
+        replace(enabled.clone())["error"]["code"],
+        "invalid_argument"
+    );
+    network["network"]["secure_mode"] = json!(true);
+    let first = start(&registry, network.clone());
+    let flag = || status(&registry)["network"]["bidirectionalWaypointEnabled"].clone();
+    assert_eq!(flag(), false);
+    let ok = json!({"ok": true});
+    assert_eq!(replace(enabled), ok);
+    assert_eq!(flag(), true);
+    assert!(first.bidirectional_waypoint().grants().is_empty());
+
+    let key = outbound_mesh::config::encode_key(&[2; 32]);
+    let grant = |peer: &str| json!({"member_key": key, "to_peer": peer});
+    let both = json!({"enabled": true, "grants": [grant(B), grant(C)]});
+    assert_eq!(replace(both), ok);
+    let before = first.bidirectional_waypoint();
+    assert_eq!(before.grants().len(), 2);
+    let snapshot = status(&registry).to_string();
+    assert!(!snapshot.contains(&key));
+    assert!(!snapshot.contains("grants"));
+    let subnet = first.settings().address.trunc().to_string();
+    let nested = format!("{B}/32");
+    for invalid in [
+        json!({"grants": [grant(B), grant(A)]}),
+        json!({"grants": [grant(B), {"member_key": key, "to_subnet": subnet}]}),
+        json!({"grants": [grant(B), {"member_key": key, "to_subnet": nested}]}),
+        json!({"grants": [grant(B), grant("192.0.2.50")]}),
+        json!({"grants": [grant(B), {"member_key": key, "to_peer": null}]}),
+        json!([false, []]),
+    ] {
+        let answer = replace(invalid);
+        assert_eq!(answer["error"]["code"], "invalid_argument");
+        assert!(!answer.to_string().contains(&key));
+        assert!(first.bidirectional_waypoint() == before);
+        assert_eq!(flag(), true);
+    }
+    assert_eq!(replace(json!({"grants": [grant(C)]})), ok);
+    assert_eq!(flag(), false);
+    assert!(first.bidirectional_waypoint().grants() == &before.grants()[1..]);
+    let mut updated = network.clone();
+    updated["node"]["bidirectional_waypoint"] = json!({"enabled": true});
+    assert!(Arc::ptr_eq(&first, &start(&registry, updated)));
+    assert!(first.bidirectional_waypoint().enabled);
+    assert!(first.bidirectional_waypoint().grants().is_empty());
+    assert!(Arc::ptr_eq(&first, &start(&registry, network)));
+    assert!(!first.bidirectional_waypoint().enabled);
 }

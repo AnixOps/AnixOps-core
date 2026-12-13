@@ -33,13 +33,18 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 use super::ping::{self, ReplyKey};
 
+use crate::config::BidirectionalWaypoint;
 use crate::dns::DnsSettings;
-use crate::driver::{self, Channels, Listeners, Snapshot};
+use crate::driver::{self, Channels, Listeners, PathQuery, Snapshot, WaypointUpdates};
 use crate::secure::noise::KeyPair;
-use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
+use crate::{CustomPath, IpNet, MeshSettings, ProbePath, RoutePolicy};
 
 /// The longest the pump sleeps without a packet or a socket change.
 const MAX_SLEEP: Duration = Duration::from_millis(250);
+/// Maximum number of path queries queued per driver.
+const PATH_QUERY_QUEUE: usize = 16;
+/// Longest a path query waits for the driver's answer.
+const PATH_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// A closed TCP socket is removed after this long even without a final ACK.
 const LINGER: Duration = Duration::from_secs(30);
 /// Packets from the driver queued for the stack between two polls.
@@ -278,6 +283,7 @@ struct Core {
     shutdown: Option<watch::Sender<bool>>,
     /// The packets out of the stack go here, to the driver.
     to_driver: Option<mpsc::Sender<Vec<u8>>>,
+    path_queries: Option<mpsc::Sender<PathQuery>>,
     /// Networks of this machine; `None` until the engine reads them, and
     /// then no advertised subnet is routed (spec §15.4).
     local_networks: watch::Sender<Option<Vec<IpNet>>>,
@@ -292,6 +298,7 @@ struct Core {
     /// The custom paths in force: the settings' list or the local override
     /// (`mesh_set_paths`), changed without a restart.
     paths: watch::Sender<Vec<CustomPath>>,
+    bidirectional_waypoint: watch::Sender<(u64, BidirectionalWaypoint)>,
     /// The route policy in force: the settings' or the local override
     /// (`mesh_set_policy`), changed without a restart.
     route_policy: watch::Sender<RoutePolicy>,
@@ -346,6 +353,8 @@ impl Instance {
         let (native_keys, _) = watch::channel(settings.native_keys.clone());
         let (dns, _) = watch::channel(settings.dns.clone());
         let (paths, _) = watch::channel(settings.paths.clone());
+        let initial = settings.bidirectional_waypoint.clone();
+        let (bidirectional_waypoint, _) = watch::channel((0, initial));
         let (route_policy, _) = watch::channel(settings.route_policy);
         let (snapshot, _) = watch::channel(Snapshot::default());
         Arc::new(Self {
@@ -358,12 +367,14 @@ impl Instance {
                 failure: None,
                 shutdown: None,
                 to_driver: None,
+                path_queries: None,
                 local_networks,
                 foreign_routes,
                 route_overrides,
                 native_keys,
                 dns,
                 paths,
+                bidirectional_waypoint,
                 route_policy,
                 next_port,
                 pings: std::collections::HashMap::new(),
@@ -409,6 +420,47 @@ impl Instance {
     /// The driver's state after its last tick.
     pub fn snapshot(&self) -> watch::Receiver<Snapshot> {
         self.snapshot.subscribe()
+    }
+
+    /// Reads the current path for an IP packet, whose length includes its IP
+    /// header. This neither starts a driver nor sends any probe traffic.
+    /// A running driver returns `None` when it cannot resolve a path.
+    /// A full query queue returns [`io::ErrorKind::WouldBlock`].
+    pub async fn probe_path(
+        &self,
+        destination: IpAddr,
+        packet_len: usize,
+    ) -> io::Result<Option<ProbePath>> {
+        let (reply, result) = oneshot::channel();
+        let run = {
+            let core = self.lock();
+            let queries = core
+                .path_queries
+                .as_ref()
+                .ok_or_else(|| core.failure.unwrap_or(Failure::Stopped).error())?;
+            queries
+                .try_send(PathQuery {
+                    destination,
+                    packet_len,
+                    reply,
+                })
+                .map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(_) => {
+                        io::Error::new(io::ErrorKind::WouldBlock, "mesh path query queue is full")
+                    }
+                    mpsc::error::TrySendError::Closed(_) => Failure::Stopped.error(),
+                })?;
+            core.run
+        };
+        let path = tokio::time::timeout(PATH_QUERY_TIMEOUT, result)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mesh path query timed out"))?
+            .map_err(|_| Failure::Stopped.error())?;
+        let core = self.lock();
+        if core.run != run || !core.running {
+            return Err(core.failure.unwrap_or(Failure::Stopped).error());
+        }
+        Ok(path)
     }
 
     /// Ticks when a driver starts or stops, or the network retires: the
@@ -507,6 +559,27 @@ impl Instance {
     /// The custom paths in force.
     pub fn paths(&self) -> Vec<CustomPath> {
         self.lock().paths.borrow().clone()
+    }
+
+    /// 热替换已校验的双向途经点配置。
+    pub(super) fn set_bidirectional_waypoint(&self, value: BidirectionalWaypoint) {
+        self.lock()
+            .bidirectional_waypoint
+            .send_if_modified(|(generation, current)| {
+                if *current == value {
+                    return false;
+                }
+                if current.enabled != value.enabled {
+                    *generation = generation.wrapping_add(1);
+                }
+                *current = value;
+                true
+            });
+    }
+
+    /// 返回本实例的双向途经点配置。
+    pub fn bidirectional_waypoint(&self) -> BidirectionalWaypoint {
+        self.lock().bidirectional_waypoint.borrow().1.clone()
     }
 
     /// The route policy in force, `mesh_set_policy` applied: a running
@@ -711,6 +784,7 @@ impl Instance {
         core.run += 1;
         core.shutdown = None;
         core.to_driver = None;
+        core.path_queries = None;
         core.stack.abort_all();
         core.pings.clear();
         drop(core);
@@ -846,6 +920,7 @@ impl Instance {
         core.failure = Some(failure);
         core.shutdown = None;
         core.to_driver = None;
+        core.path_queries = None;
         core.stack.abort_all();
         core.pings.clear();
         drop(core);
@@ -869,6 +944,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     };
     let (to_driver, from_interface) = mpsc::channel(CHANNEL_PACKETS);
     let (to_interface, from_driver) = mpsc::channel(CHANNEL_PACKETS);
+    let (path_queries_tx, path_queries) = mpsc::channel(PATH_QUERY_QUEUE);
     let (shutdown_tx, shutdown) = watch::channel(false);
     // The engine restarts the instance for a new configuration, so the
     // host groups the settings carry never change while it runs; the
@@ -885,6 +961,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
         }
         core.shutdown = Some(shutdown_tx);
         core.to_driver = Some(to_driver);
+        core.path_queries = Some(path_queries_tx);
         // The driver starts with the settings in force, read under the
         // lock `set_dns` takes: the receiver has seen that value, and any
         // later `set_dns` is a change the driver applies once it runs.
@@ -894,6 +971,9 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
         // (`mesh_set_paths`, `mesh_set_policy`).
         let paths = core.paths.subscribe();
         settings.paths = paths.borrow().clone();
+        let receiver = core.bidirectional_waypoint.subscribe();
+        let (generation, value) = receiver.borrow().clone();
+        settings.bidirectional_waypoint = value;
         let route_policy = core.route_policy.subscribe();
         settings.route_policy = *route_policy.borrow();
         Channels {
@@ -904,6 +984,10 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
             native_keys: core.native_keys.subscribe(),
             dns,
             paths,
+            waypoint_updates: Some(WaypointUpdates {
+                receiver,
+                generation,
+            }),
             route_policy,
             host_groups,
             route_overrides: core.route_overrides.subscribe(),
@@ -917,7 +1001,8 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
     let wake = instance.wake.clone();
     drop(instance);
     tokio::spawn(pump(weak.clone(), wake, run, from_driver));
-    let result = driver::run(settings, key, listeners, channels).await;
+    let result =
+        driver::run_with_path_queries(settings, key, listeners, channels, path_queries).await;
     drop(host_groups_tx);
     // The driver only ends on its own after an error: a shutdown comes from
     // dropping the instance, and then nobody is left to tell.
@@ -1202,6 +1287,43 @@ mod tests {
         config.validate().unwrap()
     }
 
+    #[tokio::test]
+    async fn path_queries_use_the_current_driver_and_refuse_a_full_queue() {
+        let mut fixture = settings();
+        fixture.address = IpNet::parse("192.0.2.2/24").unwrap();
+        fixture.peers.clear();
+        let instance = Instance::new(fixture).unwrap();
+        let destination = "192.0.2.7".parse().unwrap();
+        let stopped = instance.probe_path(destination, 84).await.unwrap_err();
+        assert_eq!(stopped.kind(), io::ErrorKind::NotConnected);
+
+        let (sender, mut queries) = mpsc::channel(1);
+        let permit = sender.try_reserve().unwrap();
+        {
+            let mut core = instance.lock();
+            core.running = true;
+            core.path_queries = Some(sender.clone());
+        }
+        let busy = instance.probe_path(destination, 84).await.unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        drop(permit);
+
+        let (path, ()) = tokio::join!(instance.probe_path(destination, 84), async {
+            let query = queries.recv().await.unwrap();
+            assert_eq!(query.destination, destination);
+            assert_eq!(query.packet_len, 84);
+            query.reply.send(None).unwrap();
+        });
+        assert!(path.unwrap().is_none());
+
+        let (path, ()) = tokio::join!(instance.probe_path(destination, 84), async {
+            let query = queries.recv().await.unwrap();
+            instance.retire();
+            query.reply.send(None).unwrap();
+        });
+        assert_eq!(path.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    }
+
     /// The values in force start as the settings' and change while the
     /// instance exists, as `mesh_set_paths` and `mesh_set_policy` need; a
     /// driver subscribes to them under the lock and so starts with the
@@ -1212,6 +1334,7 @@ mod tests {
         assert!(instance.paths().is_empty());
         assert_eq!(instance.route_policy(), RoutePolicy::Hops);
         let path = CustomPath {
+            bidirectional: false,
             target: crate::PathTarget::Peer("10.144.0.7".parse().unwrap()),
             via: vec!["10.144.0.3".parse().unwrap()],
         };
@@ -1233,6 +1356,45 @@ mod tests {
         instance.set_paths(Vec::new());
         assert!(paths.has_changed().unwrap());
         assert!(instance.paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bidirectional_waypoint_toggle_refreshes_route_info_even_if_coalesced() {
+        let mut settings = settings();
+        settings.security = crate::config::SecurityMode::ForwardSecrecy;
+        settings.role = crate::config::Role::Full;
+        settings.relay = true;
+        settings.waypoint_relay = true;
+        let instance = Instance::new(settings.clone()).unwrap();
+        let off = instance.bidirectional_waypoint();
+        assert!(!off.enabled);
+        let mut on = off.clone();
+        on.enabled = true;
+        instance.set_bidirectional_waypoint(on.clone());
+        let receiver = instance.lock().bidirectional_waypoint.subscribe();
+        let (generation, value) = receiver.borrow().clone();
+        let mut updates = WaypointUpdates {
+            receiver,
+            generation,
+        };
+        settings.bidirectional_waypoint = value;
+        let now = Instant::now();
+        let rng = SystemRandom::new();
+        let key = KeyPair::generate(&rng).unwrap();
+        let mut node = crate::node::Node::new(settings, key, &rng, now).unwrap();
+        assert!(node.settings().bidirectional_waypoint.enabled);
+        let version = node.own_info().version;
+
+        instance.set_bidirectional_waypoint(off);
+        instance.set_bidirectional_waypoint(on.clone());
+        assert!(updates.receiver.has_changed().unwrap());
+        let (value, changed) = updates.changed().await.unwrap();
+        node.set_bidirectional_waypoint(value, changed, now);
+        assert!(node.settings().bidirectional_waypoint.enabled);
+        assert_eq!(node.own_info().version, version + 1);
+
+        instance.set_bidirectional_waypoint(on);
+        assert!(!updates.receiver.has_changed().unwrap());
     }
 
     #[test]
