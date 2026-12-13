@@ -23,8 +23,8 @@ use crate::tunnel::{bump, record, tcp_flow_process, PacketWriter, TunnelStats};
 
 mod handshake;
 mod packet;
-pub(crate) use handshake::{Deferred, Flow};
 use handshake::{answer_for, failure_reply, Answer, Begin, MAX_DIALING};
+pub(crate) use handshake::{Deferred, Flow};
 #[cfg(all(test, feature = "mesh"))]
 mod saturation;
 #[cfg(all(test, feature = "mesh"))]
