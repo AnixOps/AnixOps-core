@@ -158,9 +158,9 @@ fn transport(
 /// RFC 1624 的增量校验和更新，`old` 与 `new` 等长且为偶数字节。
 fn adjust(sum: u16, old: &[u8], new: &[u8]) -> u16 {
     let mut acc = u32::from(!sum);
-    for (old, new) in old.chunks_exact(2).zip(new.chunks_exact(2)) {
-        acc += u32::from(!u16::from_be_bytes([old[0], old[1]]));
-        acc += u32::from(u16::from_be_bytes([new[0], new[1]]));
+    for (old, new) in old.as_chunks::<2>().0.iter().zip(new.as_chunks::<2>().0) {
+        acc += u32::from(!u16::from_be_bytes(*old));
+        acc += u32::from(u16::from_be_bytes(*new));
     }
     while acc >> 16 != 0 {
         acc = (acc & 0xffff) + (acc >> 16);
@@ -170,9 +170,9 @@ fn adjust(sum: u16, old: &[u8], new: &[u8]) -> u16 {
 
 fn header_checksum(header: &[u8]) -> u16 {
     let mut acc: u32 = 0;
-    for (index, pair) in header.chunks_exact(2).enumerate() {
+    for (index, pair) in header.as_chunks::<2>().0.iter().enumerate() {
         if index != 5 {
-            acc += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+            acc += u32::from(u16::from_be_bytes(*pair));
         }
     }
     while acc >> 16 != 0 {
