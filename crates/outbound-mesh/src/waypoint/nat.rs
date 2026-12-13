@@ -243,10 +243,12 @@ impl NatTable {
             return;
         };
         self.deadlines.remove(&(mapping.expires_at, id));
-        self.forward.remove(&(mapping.origin.registration, mapping.flow));
+        self.forward
+            .remove(&(mapping.origin.registration, mapping.flow));
         self.reverse.remove(&mapping.reverse);
         let v6 = mapping.flow.src.is_ipv6();
-        self.used_ports.remove(&(v6, mapping.flow.proto, mapping.port));
+        self.used_ports
+            .remove(&(v6, mapping.flow.proto, mapping.port));
         if let Some(count) = self.per_member.get_mut(&mapping.origin.member) {
             *count -= 1;
             if *count == 0 {

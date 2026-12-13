@@ -1,8 +1,6 @@
 use std::net::IpAddr;
 
-use super::testkit::{
-    check, echo, host4, host6, ip, local4, local6, remote4, remote6, tcp, udp,
-};
+use super::testkit::{check, echo, host4, host6, ip, local4, local6, remote4, remote6, tcp, udp};
 use super::*;
 
 mod leases;
@@ -27,12 +25,7 @@ fn table() -> NatTable {
     NatTable::with_budget(Budget::default())
 }
 
-fn fwd(
-    table: &mut NatTable,
-    packet: &mut [u8],
-    local: IpAddr,
-    now: Instant,
-) -> Result<(), Reject> {
+fn fwd(table: &mut NatTable, packet: &mut [u8], local: IpAddr, now: Instant) -> Result<(), Reject> {
     table.forward(packet, origin(1), local, now)
 }
 
@@ -68,7 +61,10 @@ fn tcp_is_translated_forward_and_back_with_valid_checksums() {
 #[test]
 fn udp_and_echo_round_trip_over_ipv4_and_ipv6() {
     let t0 = Instant::now();
-    for (host, remote, local) in [(host4(), remote4(), local4()), (host6(), remote6(), local6())] {
+    for (host, remote, local) in [
+        (host4(), remote4(), local4()),
+        (host6(), remote6(), local6()),
+    ] {
         let mut table = table();
         let mut request = udp(host, remote, (5000, 53));
         fwd(&mut table, &mut request, local, t0).unwrap();
@@ -87,7 +83,10 @@ fn udp_and_echo_round_trip_over_ipv4_and_ipv6() {
         assert_eq!(check(&pong), (remote, host, (77, 0)));
         // 单独的 Echo Reply 不能创建映射，也不能当作请求回程。
         let mut stray = echo(host, remote, true, 78);
-        assert_eq!(fwd(&mut table, &mut stray, local, t0), Err(Reject::NoMapping));
+        assert_eq!(
+            fwd(&mut table, &mut stray, local, t0),
+            Err(Reject::NoMapping)
+        );
     }
 }
 
@@ -166,9 +165,15 @@ fn tcp_needs_a_handshake_to_become_established() {
     assert_eq!(table.len(), 0);
     // 非 SYN 首包没有映射。
     let mut data = tcp(host4(), remote4(), (4001, 80), TCP_ACK);
-    assert_eq!(fwd(&mut table, &mut data, local4(), t0), Err(Reject::NoMapping));
+    assert_eq!(
+        fwd(&mut table, &mut data, local4(), t0),
+        Err(Reject::NoMapping)
+    );
     let mut syn_ack = tcp(host4(), remote4(), (4001, 80), TCP_SYN | TCP_ACK);
-    assert_eq!(fwd(&mut table, &mut syn_ack, local4(), t0), Err(Reject::NoMapping));
+    assert_eq!(
+        fwd(&mut table, &mut syn_ack, local4(), t0),
+        Err(Reject::NoMapping)
+    );
 }
 
 #[test]
@@ -190,7 +195,10 @@ fn member_quota_rate_limit_and_global_limit_reject_new_flows_only() {
         }
     }
     assert_eq!(table.len(), MAX_PER_MEMBER);
-    assert_eq!(send_udp(&mut table, 3000, now + secs(2)), Err(Reject::Capacity));
+    assert_eq!(
+        send_udp(&mut table, 3000, now + secs(2)),
+        Err(Reject::Capacity)
+    );
     // 已有项没有被驱逐。
     assert_eq!(send_udp(&mut table, 1000, now + secs(2)), Ok(1000));
 }
@@ -214,14 +222,19 @@ fn full_table_refuses_new_flows_across_networks_without_evicting() {
     }
     assert_eq!(first.len(), MAX_ENTRIES);
     let mut packet = udp(host4(), remote4(), (9000, 53));
-    assert_eq!(second.forward(&mut packet, origin(1), local4(), t0), Err(Reject::Capacity));
+    assert_eq!(
+        second.forward(&mut packet, origin(1), local4(), t0),
+        Err(Reject::Capacity)
+    );
     let mut again = udp(host4(), remote4(), (1000, 53));
     let first_member = Origin {
         registration: 1,
         member: [10; 32],
         peer: B,
     };
-    first.forward(&mut again, first_member, local4(), t0).unwrap();
+    first
+        .forward(&mut again, first_member, local4(), t0)
+        .unwrap();
     // 超时后份额归还，丢弃表时全部释放。
     first.expire(t0 + secs(60));
     assert_eq!(first.len(), 0);
@@ -238,13 +251,20 @@ fn retired_tuples_drop_old_replies_and_block_reuse_for_120_seconds() {
     table.remove_registration(1, t0 + secs(10));
     assert_eq!((table.len(), table.retired_len()), (0, 1));
     let mut late = udp(remote4(), local4(), (53, 5000));
-    assert_eq!(back(&mut table, &mut late, local4(), t0 + secs(11)), Err(Reject::Retired));
+    assert_eq!(
+        back(&mut table, &mut late, local4(), t0 + secs(11)),
+        Err(Reject::Retired)
+    );
     // 相同远端的新流不得复用该端口，另一远端可以。
     let mut same = udp(host4(), remote4(), (5000, 53));
-    table.forward(&mut same, origin(2), local4(), t0 + secs(20)).unwrap();
+    table
+        .forward(&mut same, origin(2), local4(), t0 + secs(20))
+        .unwrap();
     assert_ne!(check(&same).2 .0, 5000);
     let mut other = udp(host4(), ip("192.0.2.51"), (5000, 53));
-    table.forward(&mut other, origin(2), local4(), t0 + secs(20)).unwrap();
+    table
+        .forward(&mut other, origin(2), local4(), t0 + secs(20))
+        .unwrap();
     assert_eq!(check(&other).2 .0, 5000);
     let key = (Proto::Udp, local4(), 5000, remote4(), 53);
     table.expire(t0 + secs(129));
@@ -264,9 +284,15 @@ fn replies_must_come_from_the_registered_destination() {
     );
     // 另一远端或另一端口的回包不会串到该映射。
     let mut wrong_remote = udp(ip("192.0.2.51"), local4(), (53, 5000));
-    assert_eq!(back(&mut table, &mut wrong_remote, local4(), t0), Err(Reject::NoMapping));
+    assert_eq!(
+        back(&mut table, &mut wrong_remote, local4(), t0),
+        Err(Reject::NoMapping)
+    );
     let mut wrong_port = udp(remote4(), local4(), (54, 5000));
-    assert_eq!(back(&mut table, &mut wrong_port, local4(), t0), Err(Reject::NoMapping));
+    assert_eq!(
+        back(&mut table, &mut wrong_port, local4(), t0),
+        Err(Reject::NoMapping)
+    );
     // 登记失效后拒绝并清除映射。
     let mut reply = udp(remote4(), local4(), (53, 5000));
     assert_eq!(
@@ -313,11 +339,17 @@ fn unsupported_packets_and_foreign_families_create_no_state() {
         Err(Reject::Unsupported(Unsupported::Protocol))
     );
     let mut mixed = udp(host4(), remote4(), (5000, 53));
-    assert_eq!(fwd(&mut table, &mut mixed, local6(), t0), Err(Reject::Family));
+    assert_eq!(
+        fwd(&mut table, &mut mixed, local6(), t0),
+        Err(Reject::Family)
+    );
     let mut v6 = udp(host6(), remote6(), (5000, 53));
     assert_eq!(fwd(&mut table, &mut v6, local4(), t0), Err(Reject::Family));
     // 不是发往转换地址的回包没有映射可查。
     let mut stray = udp(remote4(), ip("203.0.113.9"), (53, 5000));
-    assert_eq!(back(&mut table, &mut stray, local4(), t0), Err(Reject::NoMapping));
+    assert_eq!(
+        back(&mut table, &mut stray, local4(), t0),
+        Err(Reject::NoMapping)
+    );
     assert_eq!((table.len(), table.retired_len()), (0, 0));
 }

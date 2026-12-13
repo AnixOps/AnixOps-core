@@ -66,15 +66,13 @@ fn l4_sum(src: IpAddr, dst: IpAddr, proto: u8, segment: &[u8]) -> u16 {
     fold(acc)
 }
 
-fn build(
-    src: IpAddr,
-    dst: IpAddr,
-    proto: u8,
-    mut segment: Vec<u8>,
-    at: usize,
-) -> Vec<u8> {
+fn build(src: IpAddr, dst: IpAddr, proto: u8, mut segment: Vec<u8>, at: usize) -> Vec<u8> {
     segment[at..at + 2].fill(0);
-    let proto = if src.is_ipv6() && proto == 1 { 58 } else { proto };
+    let proto = if src.is_ipv6() && proto == 1 {
+        58
+    } else {
+        proto
+    };
     let sum = !l4_sum(src, dst, proto, &segment);
     segment[at..at + 2].copy_from_slice(&sum.to_be_bytes());
     let mut packet = Vec::new();
