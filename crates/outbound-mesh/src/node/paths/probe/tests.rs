@@ -401,6 +401,7 @@ fn dedicated_sample_uses_the_effective_sequence_and_matching_one_way_echo() {
         vec![CustomPath {
             target: PathTarget::Peer(destination),
             via: vec![address(4, false), address(5, false)],
+            bidirectional: false,
         }],
         &rng,
         now,
