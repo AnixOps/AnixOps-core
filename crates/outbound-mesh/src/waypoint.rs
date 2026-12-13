@@ -1,13 +1,6 @@
-//! Custom paths (spec §17.2, requirements R7–R9, R25): which path a packet
-//! takes, how a path's state follows the waypoints' reachability,
-//! capability and probes, and the waypoint packet (type 40) that carries a
-//! packet through every waypoint in order.
+//! 自定义路径的选路、状态判定和类型 40 封装（§17.2，R7–R9、R25）。
 //!
-//! Everything here is free of I/O and of the node's state: the node passes
-//! in what it knows (topology, capability answers, path errors, probe
-//! echoes) and sends what comes out. Timers (hold-downs, the probe wait)
-//! and the decision whether a node may receive type 40 at all (its
-//! capability answer, spec §17.2.5) are the node's.
+//! 节点提供拓扑、能力、错误和探测结果，并负责 I/O、定时及类型 40 的接收资格（§17.2.5）。
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -16,6 +9,9 @@ use crate::config::{CustomPath, PathTarget};
 use crate::wire::header::{
     flags, packet_type, NodeHeader, HEADER_LEN, LATENCY_FIRST_MAX_COUNTER, MAX_FORWARD_COUNTER,
 };
+
+pub mod leases;
+pub mod registration;
 
 /// Encapsulation version this node speaks (spec §17.2.5).
 pub const VERSION: u8 = 1;
@@ -443,11 +439,12 @@ pub fn step(transit: &Transit<'_>, cx: &WaypointContext<'_>) -> Step {
 }
 
 /// The answer of `MeshPathRpc.Capabilities` (spec §17.2.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub version: u32,
     pub max_waypoints: u32,
     pub relay: bool,
+    pub bidirectional: bool,
 }
 
 impl Capabilities {
@@ -457,6 +454,7 @@ impl Capabilities {
             version: u32::from(VERSION),
             max_waypoints: MAX_REMAINING as u32,
             relay: relays,
+            bidirectional: false,
         }
     }
 
@@ -473,17 +471,15 @@ impl Capabilities {
         if self.relay {
             out.extend_from_slice(&[0x18, 1]);
         }
+        if self.bidirectional {
+            out.extend_from_slice(&[0x20, 1]);
+        }
         out
     }
 
-    /// Reads an answer; unknown fields are skipped. `None` for bytes that
-    /// are not a valid message.
+    /// 解码能力响应，跳过未知字段，无效消息返回 `None`。
     pub fn decode(mut bytes: &[u8]) -> Option<Self> {
-        let mut caps = Self {
-            version: 0,
-            max_waypoints: 0,
-            relay: false,
-        };
+        let mut caps = Self::default();
         while !bytes.is_empty() {
             let key = read_varint(&mut bytes)?;
             let (field, wire) = (key >> 3, key & 7);
@@ -494,6 +490,7 @@ impl Capabilities {
                         1 => caps.version = u32::try_from(value).ok()?,
                         2 => caps.max_waypoints = u32::try_from(value).ok()?,
                         3 => caps.relay = value != 0,
+                        4 => caps.bidirectional = value != 0,
                         _ => {}
                     }
                 }
@@ -509,10 +506,7 @@ impl Capabilities {
         Some(caps)
     }
 
-    /// What the answer means for paths (spec §17.2.4): a node that does
-    /// not relay is "not relaying" whatever its version, so the first-hop
-    /// policy never sends through it; version 0 that relays (a network
-    /// without encryption) is "not supported".
+    /// 中转关闭时判为不中转并排除首跳策略。中转开启而版本为 0 时判为不支持（§17.2.4）。
     pub fn capability(&self) -> Capability {
         match (self.version >= 1, self.relay) {
             (true, true) => Capability::Supported,
@@ -535,6 +529,9 @@ fn read_varint(bytes: &mut &[u8]) -> Option<u64> {
     for i in 0..10 {
         let byte = *bytes.first()?;
         *bytes = &bytes[1..];
+        if i == 9 && byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << (7 * i);
         if byte & 0x80 == 0 {
             return Some(value);
@@ -559,8 +556,7 @@ pub enum Capability {
 }
 
 impl Capability {
-    /// Whether the node may be sent errors and echoes (spec §17.2.5 rule
-    /// 6).
+    /// 是否可向该节点发送错误和探测回显（§17.2.5 第 6 条）。
     pub fn understands_type_40(self) -> bool {
         matches!(self, Self::Supported | Self::NotRelay)
     }
@@ -614,7 +610,9 @@ pub enum Reason {
     Unreachable,
     Unsupported,
     BidirectionalUnsupported,
+    BidirectionalDenied,
     BidirectionalUnavailable,
+    BidirectionalCapacity,
     NotRelay,
     HopLimit,
     /// 途经点可达，但未收到探测回显（§17.2.6 第 3 条）。
@@ -629,7 +627,9 @@ impl Reason {
             Self::Unreachable => "unreachable",
             Self::Unsupported => "unsupported",
             Self::BidirectionalUnsupported => "bidirectional_unsupported",
+            Self::BidirectionalDenied => "bidirectional_denied",
             Self::BidirectionalUnavailable => "bidirectional_unavailable",
+            Self::BidirectionalCapacity => "bidirectional_capacity",
             Self::NotRelay => "not_relay",
             Self::HopLimit => "hop_limit",
             Self::NoEcho => "no_echo",
@@ -642,7 +642,6 @@ impl Reason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Culprit {
     Waypoint(usize),
-    /// The destination itself.
     Destination,
 }
 
@@ -1746,6 +1745,7 @@ mod tests {
             version: 0,
             max_waypoints: 0,
             relay: true,
+            bidirectional: false,
         };
         assert_eq!(
             Capabilities::decode(&plain.encode()).unwrap().capability(),
