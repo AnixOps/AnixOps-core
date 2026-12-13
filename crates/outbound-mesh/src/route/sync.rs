@@ -36,6 +36,7 @@ use super::messages::{
 use super::topology::{Metric, NodeEntry, Topology};
 
 mod initial;
+mod settled;
 #[cfg(test)]
 mod profile_round_tests;
 
@@ -510,35 +511,6 @@ impl RouteSync {
 
     pub fn topology(&self) -> &Topology {
         &self.topology
-    }
-
-    /// Whether the view of the network is complete enough to tell a member
-    /// that does not exist from one whose information has not arrived: at
-    /// least one neighbour, each of them has sent its connection graph, and
-    /// every node reachable through the rows held has its information.
-    pub fn view_settled(&self) -> bool {
-        if self.sessions.is_empty()
-            || self
-                .sessions
-                .values()
-                .any(|session| session.graph_received.is_none())
-        {
-            return false;
-        }
-        let mut seen: BTreeSet<u32> = BTreeSet::new();
-        let mut queue: Vec<u32> = self.own_row.neighbours.iter().copied().collect();
-        while let Some(id) = queue.pop() {
-            if id == self.id() || !seen.insert(id) {
-                continue;
-            }
-            if !self.infos.contains_key(&id) {
-                return false;
-            }
-            if let Some(row) = self.rows.get(&id) {
-                queue.extend(row.neighbours.iter().copied());
-            }
-        }
-        true
     }
 
     /// Information of every other node with a non-zero version.
@@ -1302,7 +1274,7 @@ mod tests {
     use super::*;
     use ring::rand::SystemRandom;
 
-    fn info(id: u32, route_id: u64) -> RoutePeerInfo {
+    pub(super) fn info(id: u32, route_id: u64) -> RoutePeerInfo {
         RoutePeerInfo {
             peer_id: id,
             cost: 1,
@@ -1314,7 +1286,7 @@ mod tests {
         }
     }
 
-    fn node(id: u32, now: Instant) -> RouteSync {
+    pub(super) fn node(id: u32, now: Instant) -> RouteSync {
         RouteSync::new(info(id, u64::from(id) * 1000), now)
     }
 
@@ -1339,7 +1311,7 @@ mod tests {
     }
 
     /// Runs one sync round between every pair in both directions.
-    fn round(nodes: &mut [RouteSync], now: Instant) {
+    pub(super) fn round(nodes: &mut [RouteSync], now: Instant) {
         for i in 0..nodes.len() {
             let requests = nodes[i].poll(now, (0, 0));
             for batch in requests {
@@ -1356,7 +1328,7 @@ mod tests {
         }
     }
 
-    fn connect(a: &mut RouteSync, b: &mut RouteSync, now: Instant) {
+    pub(super) fn connect(a: &mut RouteSync, b: &mut RouteSync, now: Instant) {
         let rng = SystemRandom::new();
         a.neighbour_up(b.id(), &rng, now).unwrap();
         b.neighbour_up(a.id(), &rng, now).unwrap();
@@ -1374,54 +1346,6 @@ mod tests {
         assert_eq!(nodes[1].info(1).map(|i| i.version), Some(1));
         let routes = nodes[0].topology().routes(1, Metric::Hops, |_, _| None);
         assert_eq!(routes[&2].next_hop, 2);
-    }
-
-    #[test]
-    fn the_view_is_settled_only_once_every_neighbour_has_sent_its_graph() {
-        let now = Instant::now();
-        let mut nodes = [node(1, now), node(2, now)];
-        // Alone, or with a neighbour that has not sent anything: not settled.
-        assert!(!nodes[0].view_settled());
-        let (a, b) = nodes.split_at_mut(1);
-        connect(&mut a[0], &mut b[0], now);
-        assert!(!nodes[0].view_settled());
-        assert!(!nodes[1].view_settled());
-        round(&mut nodes, now);
-        round(&mut nodes, now);
-        assert!(nodes[0].view_settled());
-        assert!(nodes[1].view_settled());
-        // A neighbour that goes down leaves none to learn from.
-        nodes[0].neighbour_down(2);
-        assert!(!nodes[0].view_settled());
-    }
-
-    #[test]
-    fn a_node_named_by_a_row_without_its_information_keeps_the_view_unsettled() {
-        let now = Instant::now();
-        let mut nodes = [node(1, now), node(2, now)];
-        let (a, b) = nodes.split_at_mut(1);
-        connect(&mut a[0], &mut b[0], now);
-        round(&mut nodes, now);
-        round(&mut nodes, now);
-        assert!(nodes[0].view_settled());
-        // Node 2 now has a neighbour 3 whose information has not arrived.
-        nodes[0].rows.insert(
-            2,
-            Row {
-                version: 2,
-                neighbours: BTreeSet::from([1, 3]),
-            },
-        );
-        assert!(!nodes[0].view_settled());
-        nodes[0].infos.insert(
-            3,
-            Stored {
-                info: info(3, 3000),
-                received: now,
-                from: 2,
-            },
-        );
-        assert!(nodes[0].view_settled());
     }
 
     #[test]
