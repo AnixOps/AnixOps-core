@@ -24,6 +24,7 @@ use tokio::time::{interval, sleep, MissedTickBehavior};
 use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
+use self::report::{nat_status, refusal_warning};
 #[cfg(feature = "outbound")]
 pub(crate) use self::start::run_with_path_queries;
 pub(crate) use self::start::PathQuery;
@@ -1191,19 +1192,6 @@ impl RefusalWarnings {
     }
 }
 
-/// The warning line for a refusal; never carries the network secret.
-fn refusal_warning(network: &str, info: &RefusalInfo) -> String {
-    let remote = info.remote.map_or_else(
-        || "an unknown address".to_owned(),
-        |address| address.to_string(),
-    );
-    format!(
-        "mesh: warning: network {network}: refused {remote}: {}: {}",
-        info.kind.code(),
-        info.kind.explain()
-    )
-}
-
 fn snapshot(node: &Node, local_read: bool) -> Snapshot {
     let paths = node.path_status(Instant::now());
     Snapshot {
@@ -1256,18 +1244,6 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
         instance: node.own_info().inst_id.to_string(),
         nat: Some(nat_status(node)),
         address_acquisition: node.profile_status(),
-    }
-}
-
-/// The NAT of `node` for the status.
-fn nat_status(node: &Node) -> NatStatus {
-    let info = node.nat_info();
-    NatStatus {
-        class: crate::stun::NatClass::from_wire(info.nat_type).as_str(),
-        code: info.nat_type,
-        mapped_v4: info.mapped_v4,
-        mapped_v6: info.mapped_v6,
-        checked_at: info.checked_at.map(|(seconds, _)| seconds),
     }
 }
 
@@ -1582,6 +1558,7 @@ async fn run_tcp(
 }
 
 mod dialing;
+mod report;
 mod start;
 
 #[cfg(test)]
