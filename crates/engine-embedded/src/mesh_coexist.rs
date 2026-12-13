@@ -277,7 +277,8 @@ impl<H: AdapterHost> AdapterController<H> {
         // proxy listener is added or removed, sessions and adapter stay.
         let reuse = self.open
             && !matches!(self.state, AdapterState::Failed(_))
-            && was.owns_adapter() && mode.owns_adapter();
+            && was.owns_adapter()
+            && mode.owns_adapter();
         let kept = self.open && !reuse && !self.release();
         self.mode = mode;
         let mut outcome = SwitchOutcome {
@@ -792,7 +793,10 @@ mod tests {
             assert!(c.blocked() && c.host().blocked, "{step}");
             assert!(!c.host().adapter, "{step}: adapter closed");
             if step != "open" {
-                assert!(position(calls, "block") < position(calls, "close"), "{step}");
+                assert!(
+                    position(calls, "block") < position(calls, "close"),
+                    "{step}"
+                );
             }
             assert!(c.host().blocked_at_close.iter().all(|b| *b), "{step}");
             assert!(!calls.iter().any(|call| call == "unblock"), "{step}");
