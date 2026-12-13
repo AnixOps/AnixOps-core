@@ -43,7 +43,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::{ping, MeshConfig, MeshSettings, TYPE_NAME};
 
 use engine::EngineSlot;
-use stack::{closed, unreachable_address, UdpHandle};
+use stack::{closed, unclaimed_address, unreachable_address, UdpHandle};
 pub use stack::{Failure, Instance};
 
 /// How long a TCP connection may take to establish inside the network.
@@ -390,6 +390,9 @@ impl MeshOutbound {
     async fn tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
         self.instance.ensure_running()?;
         let remote = self.remote(target).await?;
+        if self.instance.is_unclaimed(remote.ip()) {
+            return Err(unclaimed_address());
+        }
         let handle = self.instance.open_tcp(remote)?;
         let stream = MeshTcpStream {
             instance: self.instance.clone(),

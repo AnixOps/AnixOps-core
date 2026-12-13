@@ -710,6 +710,22 @@ impl Instance {
                 .any(|subnet| subnet.contains(address))
     }
 
+    /// Whether `address` lies in the network's own virtual subnets yet no
+    /// member has it: the driver has no route for it, so a connection would
+    /// only wait for its timeout (spec §14.1, TCP SYN row).
+    pub(crate) fn is_unclaimed(&self, address: IpAddr) -> bool {
+        self.settings
+            .virtual_subnets()
+            .iter()
+            .any(|subnet| subnet.contains(address))
+            && !self
+                .snapshot
+                .borrow()
+                .members
+                .iter()
+                .any(|member| member.addresses.contains(&address))
+    }
+
     /// Runs `f` on a socket of the stack.
     pub(crate) fn with_socket<T, R>(&self, handle: SocketHandle, f: impl FnOnce(&mut T) -> R) -> R
     where
@@ -1136,6 +1152,15 @@ pub(crate) fn unreachable_address() -> io::Error {
     )
 }
 
+/// A virtual address no member has: the engine answers the SYN that dialed
+/// it with a host unreachable error instead of waiting for a timeout.
+pub(crate) fn unclaimed_address() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::HostUnreachable,
+        "no member of the mesh has this address",
+    )
+}
+
 fn udp_port_unavailable() -> io::Error {
     io::Error::new(io::ErrorKind::AddrInUse, "mesh udp port is unavailable")
 }
@@ -1295,6 +1320,25 @@ mod tests {
         }))
         .unwrap();
         config.validate().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_virtual_address_no_member_has_is_unclaimed() {
+        let instance = Instance::new(settings()).unwrap();
+        instance.pretend(Snapshot {
+            members: vec![driver::Member {
+                addresses: vec!["10.144.0.7".parse().unwrap()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let claimed: IpAddr = "10.144.0.7".parse().unwrap();
+        let nobody: IpAddr = "10.144.0.99".parse().unwrap();
+        let outside: IpAddr = "192.0.2.1".parse().unwrap();
+        assert!(!instance.is_unclaimed(claimed));
+        assert!(instance.is_unclaimed(nobody));
+        // Outside the virtual subnets is the routes' business, not this check's.
+        assert!(!instance.is_unclaimed(outside));
     }
 
     #[tokio::test]
