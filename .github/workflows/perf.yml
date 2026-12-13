@@ -228,7 +228,11 @@ jobs:
             exec sudo -u "$1" python3 .github/scripts/tunnel-window.py
           ' bash "$(id -un)" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # Runs even when the single-flow gate failed, so the scale gates below
+      # report their own result instead of failing on a missing ncb0.
       - name: Create TUN device
+        id: tun
+        if: success() || failure()
         shell: bash
         run: |
           set -euo pipefail
@@ -242,6 +246,7 @@ jobs:
           ulimit -n
 
       - name: UDP flows
+        if: (success() || failure()) && steps.tun.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -250,7 +255,7 @@ jobs:
             --max-rss-mb "${MAX_UDP_RSS_MB}" --json results/udp-sessions.json
 
       - name: Concurrent connections
-        if: success() || failure()
+        if: (success() || failure()) && steps.tun.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
