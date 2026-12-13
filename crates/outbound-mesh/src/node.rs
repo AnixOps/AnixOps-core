@@ -28,7 +28,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ring::error::Unspecified;
@@ -429,15 +429,13 @@ pub struct Node {
     sync: RouteSync,
     routes: RouteTable,
     probe_returns: data::ProbeReturns,
-    /// The system routes chosen from `routes`, and how many routable
-    /// subnets did not fit; chosen again whenever `routes` changes.
+    /// 选定的系统路由和超出限额的条数。
     system_routes: Vec<IpNet>,
     system_routes_truncated: usize,
-    /// Networks of this machine's other interfaces, as last reported.
     local_networks: Vec<IpNet>,
-    /// Routes other mesh programs carry on this machine (spec §15.4).
+    local_networks_read: bool, // 空列表也可能来自成功读取。
+    other_claims: Vec<IpNet>,  // 同进程其他组网实例的路由声明。
     foreign_routes: Vec<IpNet>,
-    /// Overlapping subnets the user routes through the mesh anyway.
     route_overrides: Vec<IpNet>,
     conns: BTreeMap<ConnId, Conn>,
     reassembler: Reassembler,
@@ -484,9 +482,9 @@ pub struct Node {
     withdrawn: bool,
     /// Custom paths and the capability cache (spec §17.2).
     paths: PathRuntime,
-    leases: waypoint::leases::Leases,
-    /// Which members are connected to on this node's own initiative, and
-    /// the state of each (spec §20.2).
+    pub(crate) authority: Arc<Mutex<registration::WaypointAuthority>>,
+    registration_limit: registration::RegistrationLimiter,
+    /// 本节点主动连接的成员及其连接状态（§20.2）。
     direct: Connector,
     /// The listeners the driver bound, with their actual ports.
     listeners: Vec<(ListenTransport, SocketAddr)>,
@@ -500,8 +498,7 @@ pub struct Node {
     punches: BTreeMap<u32, direct::PunchSession>,
     /// Limits the callers of `UdpHolePunchRpc` (spec §20.3).
     cone_limit: direct::PunchLimiter,
-    /// Members that asked this node to punch towards them lately: a direct
-    /// connection that comes up with one of them is a punched one.
+    /// 最近请求本节点打洞的成员，用于识别随后建立的打洞连接。
     punched: BTreeMap<u32, Instant>,
     /// Wall-clock time of the last tick.
     clock: (i64, i32),
@@ -830,6 +827,8 @@ impl Node {
             system_routes: Vec::new(),
             system_routes_truncated: 0,
             local_networks: Vec::new(),
+            local_networks_read: false,
+            other_claims: Vec::new(),
             foreign_routes: Vec::new(),
             route_overrides: Vec::new(),
             conns: BTreeMap::new(),
@@ -857,7 +856,8 @@ impl Node {
             neighbours_since: None,
             withdrawn: false,
             paths,
-            leases: waypoint::leases::Leases::default(),
+            authority: registration::WaypointAuthority::shared(&settings.bidirectional_waypoint),
+            registration_limit: registration::RegistrationLimiter::default(),
             direct: Connector::new(direct::always_attempts(settings.kind, settings.role))
                 .with_p2p(settings.p2p),
             listeners: Vec::new(),
@@ -1199,7 +1199,7 @@ impl Node {
         self.sync.set_admitted(admitted_keys(&self.settings));
         self.announce_nat(now);
         self.sessions = Sessions::new();
-        self.leases = waypoint::leases::Leases::default();
+        self.waypoint_authority().leases = waypoint::leases::Leases::default();
         self.reassembler = Reassembler::new();
         self.calls.clear();
         self.punches.clear();
@@ -1214,7 +1214,7 @@ impl Node {
         self.duplicate_id = false;
         self.renewed_at = Some(now);
         self.counters.id_renewals += 1;
-        self.refresh_routes();
+        self.refresh_routes(now);
         Ok(())
     }
 
@@ -1435,7 +1435,7 @@ impl Node {
                 self.calls
                     .retain(|_, call| !(call.peer == peer && call.kind == CallKind::SyncRoute));
                 self.sync.neighbour_down(peer);
-                self.refresh_routes();
+                self.refresh_routes(now);
             }
         }
     }
@@ -1530,7 +1530,7 @@ impl Node {
             return;
         }
         self.invalidate_routes();
-        self.refresh_routes();
+        self.refresh_routes(now);
     }
 
     fn crypto(&mut self) -> Crypto<'_> {
@@ -1622,7 +1622,7 @@ impl Node {
                 self.waypoint_packet(conn, neighbour, &inbound.header, &inbound.payload, rng, now)
             }
             packet_type::RPC_REQ | packet_type::RPC_RESP => {
-                self.rpc_piece(&inbound, neighbour, rng, now)
+                self.rpc_piece(&inbound, conn, neighbour, rng, now)
             }
             packet_type::RELAY_HANDSHAKE => self.relay_msg1(from, &inbound.payload, rng, now),
             packet_type::RELAY_HANDSHAKE_ACK => self.relay_msg2(from, &inbound.payload, now),
@@ -1809,14 +1809,13 @@ impl Node {
     }
 
     /// Feeds route information into the route table (spec §15.1, §15.4).
-    fn refresh_routes(&mut self) {
-        if !self.sync.take_changed() {
-            return;
+    fn refresh_routes(&mut self, now: Instant) {
+        if self.sync.take_changed() {
+            self.refresh_routes_now(now);
         }
-        self.refresh_routes_now();
     }
 
-    fn refresh_routes_now(&mut self) {
+    fn refresh_routes_now(&mut self, now: Instant) {
         self.invalidate_routes();
         let reachable = self.compute_routes(Metric::Hops);
         let mut known = Vec::new();
@@ -1847,6 +1846,7 @@ impl Node {
             self.routes.remove_peer(peer);
         }
         self.choose_system_routes();
+        self.revalidate_registrations(now);
     }
 
     /// Timers: keep-alive, handshake timeouts, route synchronisation, the
@@ -1870,13 +1870,13 @@ impl Node {
             self.id_conflict(rng, now);
         }
         self.sync.expire(now);
-        self.refresh_routes();
+        self.refresh_routes(now);
         self.refresh_names();
         self.path_round(rng, now);
         self.centre_round(now);
         self.direct_round(now);
         self.nat_round(rng, now);
-        self.reassembler.expire(now);
+        self.expire_rpc_state(now);
         self.sessions.reclaim(now);
         if self
             .not_native
@@ -2363,7 +2363,7 @@ mod advertise;
 mod data;
 mod paths;
 mod punch;
-mod registration;
+pub(crate) mod registration;
 mod rpc;
 
 #[cfg(test)]

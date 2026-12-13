@@ -5,8 +5,8 @@
 //! standalone node can attach a virtual interface and the client its own
 //! TCP/IP stack.
 //!
-//! Every connection has a reader and a writer task; the node itself lives
-//! in one task, so it needs no locks.
+//! Every connection has a reader and a writer task. The node keeps its
+//! routing and session state in one task.
 
 use std::collections::HashMap;
 use std::io;
@@ -178,13 +178,9 @@ pub struct Snapshot {
     /// This node's ID is taken and it changed ID less than ten minutes
     /// ago, so it only warns (spec §12.3).
     pub duplicate_id: bool,
-    /// Subnets to route into the interface: accepted, not overlapping this
-    /// machine's networks, within `routing.system_routes`. Empty until
-    /// those networks were read once ([`Snapshot::local_networks_read`]).
+    /// 首次成功读取接口后可安装的通告子网，受 `routing.system_routes` 限制。
     pub system_routes: Vec<IpNet>,
-    /// The networks of this machine's other interfaces were read at least
-    /// once. Until then no subnet is installed, so that a local network
-    /// is never taken into the mesh (spec §15.4).
+    /// 已至少成功读取一次本机接口网段（§15.4）。
     pub local_networks_read: bool,
     /// This node's static public key in the network; `None` in the
     /// default mode, which has none.
@@ -436,6 +432,15 @@ fn random_u64(rng: &dyn SecureRandom) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+/// 同一批更新中的本机接口网段和其他组网实例的前缀声明。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalNetworks {
+    /// 实际接口前缀，保留接口地址。
+    pub interfaces: Vec<IpNet>,
+    /// 其他组网实例的声明，仅用于地址和路由冲突检查。
+    pub claims: Vec<IpNet>,
+}
+
 /// How [`run`] talks to the virtual interface and its owner.
 pub struct Channels {
     /// IP packets for the mesh.
@@ -444,9 +449,8 @@ pub struct Channels {
     pub to_interface: mpsc::Sender<Vec<u8>>,
     /// The state after every timer tick.
     pub snapshots: watch::Sender<Snapshot>,
-    /// 本机接口网段用于排除重叠路由。为 `None` 时，
-    /// [`Snapshot::system_routes`] 为空（§15.4）。
-    pub local_networks: watch::Receiver<Option<Vec<IpNet>>>,
+    /// `Some` 应用成功读取的结果，含空列表。`None` 保留先前成功的结果。
+    pub local_networks: watch::Receiver<Option<LocalNetworks>>,
     /// 热替换受管成员公钥（§8.3.1）。
     pub native_keys: watch::Receiver<Option<Vec<[u8; 32]>>>,
     /// 热替换本地 DNS 设置（R28）。
@@ -462,15 +466,13 @@ pub struct Channels {
     pub route_overrides: watch::Receiver<Vec<IpNet>>,
     /// 其他组网接口的路由，按 `local_networks` 的规则处理（§15.4）。
     pub foreign_routes: watch::Receiver<Vec<IpNet>>,
-    /// Stops the node when it turns true. A node that advertises subnets
-    /// first withdraws them and keeps running for [`WITHDRAW_WAIT`] (spec
-    /// §15.7 rule 6); the caller should allow for that.
+    /// 为 `true` 时停机。撤回子网通告时等待 [`WITHDRAW_WAIT`]（§15.7）。
     pub shutdown: watch::Receiver<bool>,
     /// A border node's side of the backbone; `None` on other nodes.
     pub border: Option<Border>,
 }
 
-mod waypoint;
+pub(crate) mod waypoint;
 pub use waypoint::{WaypointSender, WaypointUpdates};
 
 /// What a border node exchanges with the backbone (spec §15.6, §17.3).
@@ -663,18 +665,17 @@ async fn run_inner(
         }
     };
     let mut from_backbone = from_backbone.lock_owned().await;
-    // 初始设置包含订阅时的值。启动期间的更新保留在通道中，
-    // 进入循环后应用。
     let rng = SystemRandom::new();
     let started = Instant::now();
     let peers = settings.peers.clone();
     let mut node = Node::new(settings, static_key, &rng, started)
         .map_err(|_| io::Error::other("mesh node keys could not be set up"))?;
+    waypoint::attach(&mut node, waypoint_updates.as_mut(), started);
     node.set_route_overrides(&route_overrides.borrow_and_update());
     node.set_foreign_routes(&foreign_routes.borrow_and_update());
     let mut local_read = false;
     if let Some(networks) = &*local_networks.borrow_and_update() {
-        node.set_local_networks(networks);
+        node.set_local_networks_with_claims(&networks.interfaces, &networks.claims);
         local_read = true;
     }
     let initial = border_prefixes.borrow_and_update().clone();
@@ -900,9 +901,8 @@ async fn run_inner(
                 }
             }
             Ok(()) = local_networks.changed() => {
-                // Once read, a later `None` keeps the networks known.
                 if let Some(networks) = &*local_networks.borrow_and_update() {
-                    node.set_local_networks(networks);
+                    node.set_local_networks_with_claims(&networks.interfaces, &networks.claims);
                     local_read = true;
                 }
             }

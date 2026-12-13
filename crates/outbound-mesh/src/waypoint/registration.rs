@@ -2,11 +2,12 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::wire::pb::{Reader, Writer};
+use crate::wire::pb::{PbError, Reader, Writer};
 
 pub const RPC_REGISTER: u32 = 2;
 /// 双向撤销的方法编号，成功响应为空消息。
 pub const RPC_REVOKE: u32 = 3;
+pub(super) const MAX_REMAINING_MS: u32 = 60_000;
 
 /// 双向路径的实际目标地址。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -41,39 +42,47 @@ impl Registration {
         writer.finish()
     }
 
-    /// 解码登记请求，目标必须使用对应地址族的主机前缀。
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
+    /// 线格式错误返回 `Err`，可解码但缺少目的节点或目标无效时返回 `Ok(None)`。
+    pub fn decode(bytes: &[u8]) -> Result<Option<Self>, PbError> {
         let mut reader = Reader::new(bytes);
         let mut final_peer_id = None;
         let mut kind = 0;
         let mut address: &[u8] = &[];
         let mut prefix_length = 0;
         let mut registration_id = 0;
-        while let Some((field, value)) = reader.next().ok()? {
+        while let Some((field, value)) = reader.next()? {
             match field {
-                1 => final_peer_id = Some(value.u32(field).ok()?),
-                2 => kind = value.u32(field).ok()?,
-                3 => address = value.bytes(field).ok()?,
-                4 => prefix_length = value.u32(field).ok()?,
-                5 => registration_id = value.u64(field).ok()?,
+                1 => final_peer_id = Some(value.u32(field)?),
+                2 => kind = value.u32(field)?,
+                3 => address = value.bytes(field)?,
+                4 => prefix_length = value.u32(field)?,
+                5 => registration_id = value.u64(field)?,
                 _ => {}
             }
         }
+        let Some(final_peer_id) = final_peer_id else {
+            return Ok(None);
+        };
         let address = match (address, prefix_length) {
             ([a, b, c, d], 32) => IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)),
-            (bytes, 128) => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(bytes).ok()?)),
-            _ => return None,
+            (bytes, 128) => {
+                let Ok(bytes) = <[u8; 16]>::try_from(bytes) else {
+                    return Ok(None);
+                };
+                IpAddr::V6(Ipv6Addr::from(bytes))
+            }
+            _ => return Ok(None),
         };
         let target = match kind {
             1 => Target::Peer(address),
             2 => Target::Subnet(address),
-            _ => return None,
+            _ => return Ok(None),
         };
-        Some(Self {
-            final_peer_id: final_peer_id?,
+        Ok(Some(Self {
+            final_peer_id,
             target,
             registration_id,
-        })
+        }))
     }
 }
 
@@ -81,6 +90,11 @@ impl Registration {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Reply {
     Granted(u64),
+    /// 原登记仍有效，发起端须续期成功后才可使用。
+    Duplicate {
+        id: u64,
+        remaining_ms: u32,
+    },
     Denied,
     Unavailable,
     Capacity,
@@ -88,14 +102,18 @@ pub enum Reply {
 
 impl Reply {
     pub fn encode(&self) -> Vec<u8> {
-        let (result, registration_id) = match *self {
-            Self::Granted(registration_id) => (0, registration_id),
-            Self::Denied => (1, 0),
-            Self::Unavailable => (2, 0),
-            Self::Capacity => (3, 0),
+        let (result, registration_id, remaining_ms) = match *self {
+            Self::Granted(id) => (0, id, None),
+            Self::Duplicate { id, remaining_ms } => (0, id, Some(remaining_ms)),
+            Self::Denied => (1, 0, None),
+            Self::Unavailable => (2, 0, None),
+            Self::Capacity => (3, 0, None),
         };
         let mut writer = Writer::new();
         writer.opt_u32(1, result).u64(2, registration_id);
+        if let Some(remaining_ms) = remaining_ms {
+            writer.opt_u32(3, remaining_ms);
+        }
         writer.finish()
     }
 
@@ -103,18 +121,23 @@ impl Reply {
         let mut reader = Reader::new(bytes);
         let mut result = None;
         let mut registration_id = 0;
+        let mut remaining_ms = None;
         while let Some((field, value)) = reader.next().ok()? {
             match field {
                 1 => result = Some(value.u32(field).ok()?),
                 2 => registration_id = value.u64(field).ok()?,
+                3 => remaining_ms = Some(value.u32(field).ok()?),
                 _ => {}
             }
         }
-        match (result?, registration_id) {
-            (0, id) if id != 0 => Some(Self::Granted(id)),
-            (1, 0) => Some(Self::Denied),
-            (2, 0) => Some(Self::Unavailable),
-            (3, 0) => Some(Self::Capacity),
+        match (result?, registration_id, remaining_ms) {
+            (0, id, None) if id != 0 => Some(Self::Granted(id)),
+            (0, id, Some(remaining_ms @ 1..=MAX_REMAINING_MS)) if id != 0 => {
+                Some(Self::Duplicate { id, remaining_ms })
+            }
+            (1, 0, None) => Some(Self::Denied),
+            (2, 0, None) => Some(Self::Unavailable),
+            (3, 0, None) => Some(Self::Capacity),
             _ => None,
         }
     }
@@ -151,7 +174,7 @@ mod tests {
 
     #[test]
     fn registration_contract() {
-        let peer = Registration::decode(&PEER).unwrap();
+        let peer = Registration::decode(&PEER).unwrap().unwrap();
         assert_eq!(peer.final_peer_id, 0);
         assert_eq!(
             peer.target,
@@ -164,7 +187,7 @@ mod tests {
             0x20, 1, 0x0d, 0xb8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, // 2001:db8:2::8
             0x20, 0x80, 1, 0x28, 0x96, 1, // /128 与续期编号 150
         ];
-        let subnet = Registration::decode(&bytes).unwrap();
+        let subnet = Registration::decode(&bytes).unwrap().unwrap();
         assert_eq!(subnet.final_peer_id, 7);
         assert_eq!(
             subnet.target,
@@ -176,23 +199,35 @@ mod tests {
             let mut bytes = PEER;
             bytes[3] = kind;
             bytes[11] = prefix;
-            assert_eq!(Registration::decode(&bytes), None);
+            assert_eq!(Registration::decode(&bytes), Ok(None));
         }
         for bytes in [
             &PEER[2..],
-            &PEER[..11],
             &[0x08, 0, 0x10, 2, 0x1a, 0, 0x20, 32],
             &[0x08, 0, 0x10, 2, 0x1a, 1, 198, 0x20, 32],
-            &[0x0a, 0, 0x10, 1, 0x1a, 4, 192, 0, 2, 30, 0x20, 32],
         ] {
-            assert_eq!(Registration::decode(bytes), None);
+            assert_eq!(Registration::decode(bytes), Ok(None));
         }
+        assert_eq!(Registration::decode(&PEER[..11]), Err(PbError::Truncated));
+        let mut wrong_type = PEER;
+        wrong_type[0] = 0x0a;
+        assert_eq!(
+            Registration::decode(&wrong_type),
+            Err(PbError::WrongType(1))
+        );
     }
 
     #[test]
     fn reply_and_revoke_contract() {
         for (reply, bytes) in [
             (Reply::Granted(150), &[0x08, 0, 0x10, 0x96, 1][..]),
+            (
+                Reply::Duplicate {
+                    id: 150,
+                    remaining_ms: 1,
+                },
+                &[0x08, 0, 0x10, 0x96, 1, 0x18, 1],
+            ),
             (Reply::Denied, &[0x08, 1]),
             (Reply::Unavailable, &[0x08, 2]),
             (Reply::Capacity, &[0x08, 3]),
@@ -206,6 +241,10 @@ mod tests {
             &[0x08, 0],
             &[0x08, 4],
             &[0x08, 1, 0x10, 1],
+            &[0x08, 0, 0x18, 1],
+            &[0x08, 1, 0x18, 1],
+            &[0x08, 0, 0x10, 1, 0x18, 0],
+            &[0x08, 0, 0x10, 1, 0x18, 0xe1, 0xd4, 0x03], // 60001 ms
         ];
         for bytes in invalid {
             assert_eq!(Reply::decode(bytes), None);

@@ -15,9 +15,10 @@
 
 | 路径 | 为什么存在 | 移除条件 | 状态 | 依据 |
 | --- | --- | --- | --- | --- |
-| `crates/outbound-mesh/src/driver/waypoint.rs`、`outbound/stack.rs`、`apps/mesh-node/src/managed.rs` | 登记及连接映射尚未接入业务路径，驱动只接收最新完整配置及开关版本 | T17 第 5 部分接入登记撤销时，在更新成功前同步完成撤销，替换仅通知驱动的实现 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
-| `crates/outbound-mesh/src/paths.rs`、`routes.rs` | 双向子网路径暂按所有实际选中的通告者汇总回落原因，能力未确认优先于途经点列表截短为空，避免状态随报文顺序变化 | T17 第 5 部分接入按目的维护的 `destinationStates` 和 `scoped`、`mixed` 状态后移除临时汇总 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
-| `crates/outbound-mesh/src/paths.rs`、`waypoint.rs`、`waypoint/leases.rs` | 解析并缓存支持封装的中转对端所声明的字段 4，缺少字段时按关闭处理。当前本机应答保持字段 4 为假，业务路径按能力未确认回落 | T17 第 5 部分接入登记生命周期和目的状态。登记、双向转发和探测齐备后，按实际结果判定路径并按配置通告能力，保留对旧应答的回落行为 | 过渡中 | [组网协议 §17.2.4、§17.2.9](protocols/intranet-mesh.md) |
+| `crates/outbound-mesh/src/node/registration/authority.rs`、`driver/waypoint.rs` | 每次授权替换返回前同步撤销失效登记。驱动收到的配置通知用于更新本机状态和路由信息版本。业务映射尚未接入 | 接入连接表后在同一生效点同步清除并退役相应映射 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
+| `crates/outbound-mesh/src/paths.rs`、`routes.rs` | 双向子网路径暂按所有实际选中的通告者汇总回落原因，能力未确认优先于途经点列表截短为空，避免状态随报文顺序变化 | T17 第 5d 部分接入按目的维护的 `destinationStates` 和 `scoped`、`mixed` 状态后移除临时汇总 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
+| `crates/outbound-mesh/src/routes/bidirectional.rs`、`node/registration/route.rs` | 普通子网与外部桥接共用路由通告字段，无法核实访问权限的远端子网登记一律拒绝 | 有可信的逐目的依据可区分普通子网与外部桥接，且能核实原成员对外部桥接目的的当前授权后，允许通过核实的目的登记 | 过渡中 | [组网协议 §17.2.9、§19.5](protocols/intranet-mesh.md) |
+| `crates/outbound-mesh/src/paths.rs`、`waypoint.rs`、`waypoint/leases.rs`、`waypoint/leases/initiator.rs` | 解析并缓存中转对端的字段 4，缺少字段按关闭处理。末端已限制登记容量和速率，发起端状态表管理逐目的租约、配额、续期与撤销动作，待接入运行时。本机应答保持字段 4 为假，业务路径按能力未确认回落 | 按目的登记、双向转发和探测齐备并通过协议验证后，按实际结果判定路径并按配置通告能力，保留对旧应答的回落行为 | 过渡中 | [组网协议 §17.2.4、§17.2.9](protocols/intranet-mesh.md) |
 | `crates/node-runtime/src/mesh.rs`、`apps/mesh-node/src/device_run.rs` | 受管接口同时声明 `mesh_paths` 和 `mesh_path_bidirectional` 才接受双向配置。设备接入入口未声明路径能力，继续拒绝显式双向字段 | 设备接入入口支持并声明两项能力后，改为按协商结果校验 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
 | `apps/mesh-node/openwrt/anixops-mesh/files/etc/init.d/anixops-mesh`、`apps/mesh-node/install/install-linux.sh` | 旧式活动标记尚在时阻止服务启动或安装，保留现场供运维恢复 | 发布的升级支持范围已排除所有仅写旧式标记的版本，且其余受支持的升级路径均要求先完成旧标记清理（含跨版本升级） | 迁移中 | [安装与升级](deploy/mesh-node.md)、[主机目录](deploy/openwrt.md#主机目录)、[清理步骤](manual-intervention.md#旧式主机锁与活动标记清理运维) |
 | `crates/engine-embedded/src/lib.rs`（能力应答）、`crates/engine-embedded/src/local_proxy.rs`（本地代理控制入口） | 普通 `capabilities` 查询保留三字段应答。没有暂存入口的宿主及临时代理收到扩展查询时也沿用该形状，使客户端继续按旧模式处理 | 支持范围内依赖旧应答的调用方全部退役，且已发布的接口版本承诺允许移除 | 保留 | [T23 配置与能力上报](architecture/mesh-module.md#配置与能力上报)、[对外承诺](compatibility-surface.md) |

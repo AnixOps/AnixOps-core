@@ -325,6 +325,7 @@ impl Node {
         enabled_changed: bool,
         now: Instant,
     ) {
+        // 这里只更新节点投影。控制入口已同步应用授权并撤销相应登记。
         self.settings.bidirectional_waypoint = value;
         if enabled_changed {
             self.sync.refresh_own_version(now);
