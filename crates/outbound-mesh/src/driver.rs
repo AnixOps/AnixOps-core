@@ -195,6 +195,10 @@ pub struct Snapshot {
     pub refusal: Option<RefusalInfo>,
     /// Every reachable member, by node ID (requirement R16).
     pub members: Vec<Member>,
+    /// The member list is complete: every neighbour has sent its connection
+    /// graph and every node it names has its information, so a virtual
+    /// address missing from `members` is one no member has.
+    pub view_settled: bool,
     /// Subnets refused from the members' current advertisements (R16, R17).
     pub rejected_advertisements: u64,
     /// Accepted subnets that overlap this node's own networks: kept, but
@@ -1227,6 +1231,7 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
         not_native: node.last_not_native(),
         refusal: node.last_refusal(),
         members: members(node, &paths),
+        view_settled: node.view_settled(),
         rejected_advertisements: node.route_table().refused_subnet_count(),
         overlaps: overlaps(node),
         foreign_overlaps: node.foreign_overlaps(),

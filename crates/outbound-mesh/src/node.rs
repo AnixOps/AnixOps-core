@@ -1230,6 +1230,11 @@ impl Node {
         self.conns.get(&conn).and_then(|state| state.peer)
     }
 
+    /// Whether the member list is complete (`RouteSync::view_settled`).
+    pub fn view_settled(&self) -> bool {
+        self.sync.view_settled()
+    }
+
     /// Direct neighbours that have a connection up.
     pub fn neighbours(&self) -> Vec<u32> {
         let mut peers: Vec<u32> = self.conns.values().filter_map(|conn| conn.peer).collect();
