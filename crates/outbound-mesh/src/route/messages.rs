@@ -87,12 +87,19 @@ pub(crate) fn decode_ipv6(message: &[u8]) -> Result<Ipv6Addr, PbError> {
 
 /// `Ipv6Inet`: address and prefix length.
 fn decode_ipv6_inet(message: &[u8]) -> Result<(Ipv6Addr, u32), PbError> {
-    let mut address = Ipv6Addr::UNSPECIFIED;
+    decode_inet(message, Ipv6Addr::UNSPECIFIED, decode_ipv6)
+}
+
+fn decode_inet<A>(
+    message: &[u8],
+    mut address: A,
+    decode_address: impl Fn(&[u8]) -> Result<A, PbError>,
+) -> Result<(A, u32), PbError> {
     let mut prefix = 0;
     let mut reader = Reader::new(message);
     while let Some((field, value)) = reader.next()? {
         match field {
-            1 => address = decode_ipv6(value.bytes(field)?)?,
+            1 => address = decode_address(value.bytes(field)?)?,
             2 => prefix = value.u32(field)?,
             _ => {}
         }
@@ -101,8 +108,12 @@ fn decode_ipv6_inet(message: &[u8]) -> Result<(Ipv6Addr, u32), PbError> {
 }
 
 fn encode_ipv6_inet(address: Ipv6Addr, prefix: u32) -> Vec<u8> {
+    encode_inet(&encode_ipv6(address), prefix)
+}
+
+fn encode_inet(address: &[u8], prefix: u32) -> Vec<u8> {
     let mut writer = Writer::new();
-    writer.message(1, &encode_ipv6(address)).u32(2, prefix);
+    writer.message(1, address).u32(2, prefix);
     writer.finish()
 }
 
@@ -191,6 +202,65 @@ impl FeatureFlags {
     }
 }
 
+const PROFILE_AUTO_ADDRS_FIELD: u32 = 1001;
+
+/// Profile automatic address fields as received (spec §12.3).
+/// An unspecified address with prefix zero marks an invalid, present field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfileAutoAddrs {
+    pub ipv4: Option<(Ipv4Addr, u32)>,
+    pub ipv6: Option<(Ipv6Addr, u32)>,
+}
+
+impl ProfileAutoAddrs {
+    const INVALID_IPV4: (Ipv4Addr, u32) = (Ipv4Addr::UNSPECIFIED, 0);
+    const INVALID_IPV6: (Ipv6Addr, u32) = (Ipv6Addr::UNSPECIFIED, 0);
+    const INVALID: Self = Self {
+        ipv4: Some(Self::INVALID_IPV4),
+        ipv6: Some(Self::INVALID_IPV6),
+    };
+
+    fn encode_into(&self, writer: &mut Writer) {
+        if self.ipv4.is_none() && self.ipv6.is_none() {
+            return;
+        }
+        let mut addresses = Writer::new();
+        if let Some((address, prefix)) = self.ipv4 {
+            addresses.message(1, &encode_inet(&encode_ipv4(address), prefix));
+        }
+        if let Some((address, prefix)) = self.ipv6 {
+            addresses.message(2, &encode_ipv6_inet(address, prefix));
+        }
+        writer.message(PROFILE_AUTO_ADDRS_FIELD, &addresses.finish());
+    }
+
+    fn decode_fields(&mut self, message: &[u8]) -> Result<(), PbError> {
+        let mut reader = Reader::new(message);
+        while let Some((field, value)) = reader.next()? {
+            match field {
+                1 => {
+                    let address = value.bytes(field).and_then(|message| {
+                        decode_inet(message, Ipv4Addr::UNSPECIFIED, decode_ipv4)
+                    });
+                    self.ipv4 = Some(match self.ipv4 {
+                        None => address.unwrap_or(Self::INVALID_IPV4),
+                        Some(_) => Self::INVALID_IPV4,
+                    });
+                }
+                2 => {
+                    let address = value.bytes(field).and_then(decode_ipv6_inet);
+                    self.ipv6 = Some(match self.ipv6 {
+                        None => address.unwrap_or(Self::INVALID_IPV6),
+                        Some(_) => Self::INVALID_IPV6,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One node's information (spec §12.3). `raw` holds the bytes it was
 /// received as, which are what this node forwards.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -212,6 +282,7 @@ pub struct RoutePeerInfo {
     pub ipv6: Option<(Ipv6Addr, u32)>,
     pub tcp_nat: i32,
     pub noise_pubkey: Vec<u8>,
+    pub profile_auto_addrs: ProfileAutoAddrs,
     pub raw: Vec<u8>,
 }
 
@@ -266,6 +337,7 @@ impl RoutePeerInfo {
         writer
             .i64(17, i64::from(self.tcp_nat))
             .bytes(18, &self.noise_pubkey);
+        self.profile_auto_addrs.encode_into(&mut writer);
         writer.finish()
     }
 
@@ -332,6 +404,15 @@ impl RoutePeerInfo {
                         return Err(PbError::BadValue(field));
                     }
                     info.noise_pubkey = key.to_vec();
+                }
+                PROFILE_AUTO_ADDRS_FIELD
+                    if value
+                        .bytes(field)
+                        .and_then(|message| info.profile_auto_addrs.decode_fields(message))
+                        .is_err() =>
+                {
+                    // A malformed envelope has no reliable family boundary.
+                    info.profile_auto_addrs = ProfileAutoAddrs::INVALID;
                 }
                 _ => {}
             }
@@ -674,6 +755,7 @@ mod tests {
             ipv6: Some(("fd00::7".parse().unwrap(), 64)),
             tcp_nat: 1,
             noise_pubkey: vec![9; 32],
+            profile_auto_addrs: ProfileAutoAddrs::default(),
             raw: Vec::new(),
         }
     }
@@ -701,6 +783,124 @@ mod tests {
             },
             info
         );
+    }
+
+    #[test]
+    fn profile_address_fields_are_optional_and_use_inet_messages() {
+        let ipv4 = ("192.0.2.2".parse().unwrap(), 29);
+        let ipv6 = ("2001:db8::b".parse().unwrap(), 124);
+        let mut v4 = Writer::new();
+        v4.message(1, &encode_ipv4(ipv4.0)).u32(2, 29);
+        let v4 = v4.finish();
+        let mut v6 = Writer::new();
+        v6.message(1, &encode_ipv6(ipv6.0)).u32(2, 124);
+        let v6 = v6.finish();
+        let fixed_bytes = RoutePeerInfo::default().encode();
+        let presence = [(false, false), (true, false), (false, true), (true, true)];
+        for (v4_present, v6_present) in presence {
+            let fields = ProfileAutoAddrs {
+                ipv4: v4_present.then_some(ipv4),
+                ipv6: v6_present.then_some(ipv6),
+            };
+            let encoded = RoutePeerInfo {
+                profile_auto_addrs: fields,
+                ..RoutePeerInfo::default()
+            }
+            .encode();
+            let mut extension = Writer::new();
+            if v4_present {
+                extension.message(1, &v4);
+            }
+            if v6_present {
+                extension.message(2, &v6);
+            }
+            let mut outer = Writer::new();
+            if v4_present || v6_present {
+                outer.message(1001, &extension.finish());
+            }
+            assert_eq!(&encoded[..fixed_bytes.len()], fixed_bytes);
+            assert_eq!(&encoded[fixed_bytes.len()..], outer.finish());
+            let decoded = RoutePeerInfo::decode(&encoded).unwrap();
+            assert_eq!(decoded.profile_auto_addrs, fields);
+            assert_eq!(
+                (decoded.ipv4, decoded.network_length, decoded.ipv6),
+                (None, 0, None)
+            );
+        }
+    }
+
+    #[test]
+    fn bad_profile_families_stay_present_without_discarding_other_fields() {
+        let v4 = ("192.0.2.2".parse().unwrap(), 29);
+        let v6 = ("2001:db8::b".parse().unwrap(), 124);
+        let valid = |family, inet: &[u8]| {
+            let mut fields = Writer::new();
+            fields.message(family, inet);
+            fields.finish()
+        };
+        let ipv4_fields = valid(1, &encode_inet(&encode_ipv4(v4.0), v4.1));
+        let ipv6_fields = valid(2, &encode_ipv6_inet(v6.0, v6.1));
+        let mut bad_v4 = Writer::new();
+        bad_v4.opt_u32(1, 1);
+        let cases = [
+            (bad_v4.finish(), 1, Some(v6)),
+            (valid(1, &[0xff]), 1, Some(v6)),
+            (ipv4_fields, 2, Some(v6)),
+            (vec![0xff], 1, Some(ProfileAutoAddrs::INVALID_IPV6)),
+        ];
+        for (malformed, repeats, ipv6) in cases {
+            let mut outer = Writer::new();
+            outer
+                .u32(1, 7)
+                .message(4, &encode_ipv4(v4.0))
+                .u32(13, v4.1)
+                .message(1001, &ipv6_fields);
+            for _ in 0..repeats {
+                outer.message(1001, &malformed);
+            }
+            let bytes = outer.finish();
+            let decoded = RoutePeerInfo::decode(&bytes).unwrap();
+            assert_eq!(decoded.peer_id, 7);
+            assert_eq!((decoded.ipv4, decoded.network_length), (Some(v4.0), v4.1));
+            assert_eq!(
+                decoded.profile_auto_addrs,
+                ProfileAutoAddrs {
+                    ipv4: Some(ProfileAutoAddrs::INVALID_IPV4),
+                    ipv6,
+                }
+            );
+            assert_eq!(decoded.raw, bytes);
+        }
+    }
+
+    #[test]
+    fn profile_address_extension_survives_multiple_relay_hops() {
+        let addr = "192.0.2.2".parse().unwrap();
+        let mut extension = Writer::new();
+        extension
+            .message(1, &encode_inet(&encode_ipv4(addr), 29))
+            .opt_u32(3, 7);
+        let mut writer = Writer::new();
+        writer
+            .u32(1, 7)
+            .u32(9, 1)
+            .message(1001, &extension.finish())
+            .opt_u32(1002, 9);
+        let bytes = writer.finish();
+        let mut info = RoutePeerInfo::decode(&bytes).unwrap();
+        for my_peer_id in [8, 9] {
+            let request = SyncRouteRequest {
+                my_peer_id,
+                peer_infos: vec![info],
+                ..Default::default()
+            };
+            info = SyncRouteRequest::decode(&request.encode())
+                .unwrap()
+                .peer_infos
+                .remove(0);
+            assert_eq!(info.raw, bytes);
+            assert_eq!(info.profile_auto_addrs.ipv4, Some((addr, 29)));
+        }
     }
 
     #[test]
