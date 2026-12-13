@@ -237,6 +237,9 @@ impl Node {
     /// Sends the route synchronisation batches that are due.
     pub(super) fn push_sync(&mut self, now: Instant, unix_now: (i64, i32)) {
         for batch in self.sync.poll(now, unix_now) {
+            if crate::route::sync_debug::enabled() {
+                crate::route::sync_debug::request_sent(batch.peer, batch.id, &batch.request);
+            }
             let transaction =
                 self.call(batch.peer, CallKind::SyncRoute, batch.request.encode(), now);
             if let Some(call) = self.calls.get_mut(&transaction) {

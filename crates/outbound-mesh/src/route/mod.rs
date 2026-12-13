@@ -5,6 +5,8 @@ pub mod center;
 pub mod messages;
 pub mod profile;
 pub mod sync;
+#[path = "sync/debug.rs"]
+pub(crate) mod sync_debug;
 pub mod topology;
 
 pub use messages::{
