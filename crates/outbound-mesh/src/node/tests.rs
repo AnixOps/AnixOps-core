@@ -473,7 +473,9 @@ fn three_in_a_row(secure: bool) -> Net {
     net.link(0, 1);
     net.link(1, 2);
     net.settle();
-    tick_for(&mut net, 6);
+    for _ in 0..6 {
+        net.tick(Duration::from_secs(1));
+    }
     net
 }
 
@@ -494,7 +496,9 @@ fn square(secure: bool) -> Net {
     net.link(0, 3);
     net.link(3, 2);
     net.settle();
-    tick_for(&mut net, 6);
+    for _ in 0..6 {
+        net.tick(Duration::from_secs(1));
+    }
     net
 }
 
