@@ -229,6 +229,9 @@ jobs:
           ' bash "$(id -un)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Create TUN device
+        # The window step runs in its own network namespace; when it fails,
+        # the later steps still need this device to report their own results.
+        if: success() || failure()
         shell: bash
         run: |
           set -euo pipefail

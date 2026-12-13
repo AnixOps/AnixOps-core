@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 
@@ -76,24 +77,73 @@ def check_delay():
             raise RuntimeError("outbound echo did not traverse the delayed path")
 
 
+def ss_fields(field, port, names):
+    # One `ss` pass over the sockets whose `field` is `port`; the largest
+    # value seen per counter. Never print endpoints or raw ss output.
+    info = subprocess.check_output(
+        ["ss", "-Htin", "state", "established", field, "=", f":{port}"],
+        text=True, timeout=3,
+    )
+    rows = []
+    for line in info.splitlines():
+        found = {k: int(v) for k, v in re.findall(rf"\b({names}):(\d+)", line)}
+        if found:
+            rows.append(found)
+    return rows
+
+
 def sample_sender(port, upload, stop):
-    # Only the sender on the delayed leg. Never print endpoints or raw ss output.
+    # Only the sender on the delayed leg. Returns (peak unacked, peak peer
+    # window, timeline) where the timeline holds one tuple per 0.1 s sample:
+    # (seconds, acked, snd_wnd, cwnd, retrans bytes, rto ms, receiver
+    # rcv_space), for the diagnostics printed when a transfer is slow.
     field = "dport" if upload else "sport"
+    other = "sport" if upload else "dport"
     peak = window = 0
+    timeline = []
+    began = time.monotonic()
     while not stop.wait(0.1):
-        info = subprocess.check_output(
-            ["ss", "-Htin", "state", "established", field, "=", f":{port}"],
-            text=True, timeout=3,
-        )
-        for line in info.splitlines():
-            pattern = r"(bytes_sent|bytes_retrans|bytes_acked|snd_wnd):(\d+)"
-            counters = {k: int(v) for k, v in re.findall(pattern, line)}
+        for counters in ss_fields(
+                field, port, "bytes_sent|bytes_retrans|bytes_acked|snd_wnd|cwnd|rto"):
             if "bytes_sent" in counters and "bytes_acked" in counters:
                 # Approximate unique sent bytes still awaiting cumulative ACK.
                 sent = counters["bytes_sent"] - counters.get("bytes_retrans", 0)
                 peak = max(peak, sent - counters["bytes_acked"])
-            window = max(window, counters.get("snd_wnd", 0))
-    return peak, window
+                window = max(window, counters.get("snd_wnd", 0))
+                space = max(
+                    (row.get("rcv_space", 0) for row in ss_fields(other, port, "rcv_space")),
+                    default=0,
+                )
+                timeline.append((
+                    time.monotonic() - began, counters["bytes_acked"],
+                    counters.get("snd_wnd", 0), counters.get("cwnd", 0),
+                    counters.get("bytes_retrans", 0), counters.get("rto", 0), space,
+                ))
+    return peak, window, timeline
+
+
+def explain(label, direction, timeline):
+    # Diagnostics on stderr (the step summary only carries the table): the
+    # longest stretch without ACK progress, retransmitted bytes, the largest
+    # RTO and congestion window, and the receiver's autotuned window.
+    if not timeline:
+        return
+    stall = longest = 0.0
+    last_acked = timeline[0][1]
+    for seconds, acked, *_ in timeline:
+        if acked > last_acked:
+            last_acked, stall = acked, seconds
+        longest = max(longest, seconds - stall)
+    cwnd = max(row[3] for row in timeline)
+    rto = max(row[5] for row in timeline)
+    retrans = max(row[4] for row in timeline)
+    space = max(row[6] for row in timeline)
+    print(
+        f"diag {label} {direction}: samples={len(timeline)} longest_ack_stall_s={longest:.1f} "
+        f"retrans_kib={retrans / KIB:.0f} max_cwnd={cwnd} max_rto_ms={rto} "
+        f"max_rcv_space_kib={space / KIB:.0f}",
+        file=sys.stderr, flush=True,
+    )
 
 
 def transfer(upload, blocks):
@@ -125,9 +175,10 @@ def measure(label, port, upload, blocks=128):
             rate = transfer(upload, blocks)
         finally:
             stop.set()
-        peak, window = sample.result()
+        peak, window, timeline = sample.result()
     kib = rate * RTT / KIB
     direction = "upload" if upload else "download"
+    explain(label, direction, timeline)
     samples = " | ".join(f"{n / KIB:.1f}" if n else "n/a" for n in (peak, window))
     print(f"| {label} | {direction} | {rate * 8 / 1e6:.2f} | {kib:.1f} | {samples} |", flush=True)
     return kib
