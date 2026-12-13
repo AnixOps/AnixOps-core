@@ -355,6 +355,7 @@ mod tests {
             .map(|id| CustomPath {
                 target: PathTarget::Peer(IpAddr::from([192, 0, 2, id])),
                 via: vec![IpAddr::from([192, 0, 2, 2])],
+                bidirectional: false,
             })
             .collect();
         let mut runtime = PathRuntime::new(paths, true, start);
