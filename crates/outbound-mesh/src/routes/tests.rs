@@ -4,7 +4,7 @@ use super::*;
 use crate::config::{HostGroup, MeshConfig};
 use crate::packet::tests::{ipv4, ipv6};
 
-fn settings(extra: serde_json::Value) -> MeshSettings {
+pub(super) fn settings(extra: serde_json::Value) -> MeshSettings {
     let mut config = json!({
         "config_version": 1,
         "network": {"name": "office", "secret": "s3cret"},

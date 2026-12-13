@@ -123,7 +123,7 @@ impl Node {
         self.profile_sync.links.clear();
         // The address was announced under the old identity: close the data
         // plane until the new round completes (§15.10.3 item 5).
-        self.install_profile_addresses([None; 2]);
+        self.install_profile_addresses([None; 2], now);
         self.sync = RouteSync::new(own, now);
         self.sync.set_admitted(admitted_keys(&self.settings));
         if profile {
@@ -136,7 +136,7 @@ impl Node {
             .retain(|_, call| call.peer != peer || !call.kind.route_sync());
     }
 
-    pub(super) fn sync_link_closed(&mut self, peer: u32, conn: ConnId) {
+    pub(super) fn sync_link_closed(&mut self, peer: u32, conn: ConnId, now: Instant) {
         let last = !self.is_neighbour(peer);
         if self.sync.profile_sync_enabled() {
             self.reassembler.forget_connection(conn);
@@ -150,7 +150,7 @@ impl Node {
         if last {
             self.clear_sync_calls(peer);
             self.sync.neighbour_down(peer);
-            self.refresh_routes();
+            self.refresh_routes(now);
         }
     }
 
@@ -232,6 +232,12 @@ impl Node {
                 );
             }
         }
+    }
+
+    pub(super) fn expire_rpc_state(&mut self, now: Instant) {
+        self.reassembler.expire(now);
+        self.waypoint_authority().leases.expire(now);
+        self.registration_limit.expire(now);
     }
 
     pub(super) fn next_transaction(&mut self) -> i64 {
@@ -435,13 +441,14 @@ impl Node {
                 return;
             }
         };
-        self.dispatch_rpc(call, binding, direct.is_some(), rng, now);
+        self.dispatch_rpc(call, binding, conn, direct.is_some(), rng, now);
     }
 
     fn dispatch_rpc(
         &mut self,
         call: Call,
         binding: Binding,
+        conn: ConnId,
         arrived_direct: bool,
         rng: &dyn SecureRandom,
         now: Instant,
@@ -449,7 +456,8 @@ impl Node {
         let from = call.from_peer;
         let proof = binding.direct;
         let session = binding.session;
-        let registration = self.paths_on()
+        let secure = self.settings.security == SecurityMode::ForwardSecrecy;
+        let registration = (self.paths_on() || secure)
             && matches!(
                 (
                     call.descriptor.service.as_str(),
@@ -472,21 +480,20 @@ impl Node {
                 self.counters.dropped += 1;
                 return;
             }
-            let result = if let Some(session) = session.filter(|_| registration) {
+            if let Some(session) = session.filter(|_| registration) {
                 let method = call.descriptor.method_index;
                 let result = RpcRequest::decode(&call.body)
                     .map_err(|_| RpcError::Decode)
                     .and_then(|request| {
+                        if !self.paths_on() {
+                            return Err(RpcError::InvalidService);
+                        }
                         self.serve_registration(session, method, &request.request, rng, now)
                     });
-                if (session.namespace == Namespace::Direct) != self.is_neighbour(from) {
-                    self.counters.unroutable += 1;
-                    return;
-                }
-                result
-            } else {
-                self.serve_on(from, &call.descriptor, &call.body, proof, now)
-            };
+                self.send_registration_reply(&call, conn, session, result, now);
+                return;
+            }
+            let result = self.serve_on(from, &call.descriptor, &call.body, proof, now);
             let body = RpcResponse {
                 result,
                 runtime_us: 0,
@@ -502,6 +509,62 @@ impl Node {
             );
         } else {
             self.answered(call, (arrived_direct, proof), rng, now);
+        }
+    }
+
+    /// 沿完成重组的分片来路发送，使用全部分片共有的会话。
+    pub(super) fn send_registration_reply(
+        &mut self,
+        call: &Call,
+        conn: ConnId,
+        session: RequestSession,
+        result: Result<Vec<u8>, RpcError>,
+        now: Instant,
+    ) {
+        let key = SessionKey {
+            namespace: session.namespace,
+            ..self.direct_key(session.peer)
+        };
+        let session_live = self.sessions.get(&key).is_some_and(|current| {
+            current.generation() == session.generation && current.peer_static() == session.identity
+        });
+        if !session_live || self.conns.get(&conn).and_then(|state| state.peer).is_none() {
+            self.counters.unroutable += 1;
+            return;
+        }
+        let body = RpcResponse {
+            result,
+            runtime_us: 0,
+        }
+        .encode();
+        let from = self.local.id;
+        for piece in split(
+            from,
+            session.peer,
+            call.transaction_id,
+            &call.descriptor,
+            false,
+            &body,
+        ) {
+            let mut payload = piece.encode();
+            let mut header = NodeHeader::new(
+                from,
+                session.peer,
+                packet_type::RPC_RESP,
+                payload.len() as u32,
+            );
+            if self.sessions.seal(&key, &mut payload, now).is_err() {
+                self.counters.unroutable += 1;
+                return;
+            }
+            header.flags = flags::ENCRYPTED;
+            if self.settings.route_policy == RoutePolicy::Latency {
+                header.flags |= flags::LATENCY_FIRST;
+            }
+            let mut packet = Vec::with_capacity(HEADER_LEN + payload.len());
+            packet.extend_from_slice(&header.encode());
+            packet.extend_from_slice(&payload);
+            self.actions.push_back(Action::Send { conn, packet });
         }
     }
 
@@ -550,7 +613,7 @@ impl Node {
                     }
                 }
                 let response = self.sync.on_request(from, request, now);
-                self.refresh_routes();
+                self.refresh_routes(now);
                 Ok(response.encode())
             }
             (ROUTE_SERVICE, _) => Err(RpcError::InvalidMethod),

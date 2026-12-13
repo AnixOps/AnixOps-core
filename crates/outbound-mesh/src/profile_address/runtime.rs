@@ -32,7 +32,7 @@ pub struct Runtime {
 impl Runtime {
     /// For a node whose settings ask for automatic addresses; `None` for
     /// any other node. Must run before the node opens connections.
-    pub fn start(node: &mut Node) -> Option<Self> {
+    pub fn start(node: &mut Node, now: Instant) -> Option<Self> {
         let settings = node.settings();
         let auto = settings.auto_address.as_ref()?;
         let automatic = [auto.v4.is_some(), auto.v6.is_some()];
@@ -77,7 +77,7 @@ impl Runtime {
         if !node.enable_profile_sync() {
             runtime.acquisition = None;
         }
-        node.install_profile_addresses([None; 2]);
+        node.install_profile_addresses([None; 2], now);
         node.set_profile_status(Some(runtime.status()));
         Some(runtime)
     }
@@ -98,7 +98,7 @@ impl Runtime {
 
     fn advance(&mut self, node: &mut Node, now: Instant) -> Status {
         let Some(acquisition) = self.acquisition.as_mut() else {
-            node.install_profile_addresses([None; 2]);
+            node.install_profile_addresses([None; 2], now);
             return self.status();
         };
         let claims = node.profile_claims();
@@ -133,7 +133,7 @@ impl Runtime {
         if node.profile_installed()
             && (reselect || retain || !ready || acquisition.status() != Status::Ready)
         {
-            node.install_profile_addresses([None; 2]);
+            node.install_profile_addresses([None; 2], now);
             publish(node, self.automatic, self.published, false, now);
             if acquisition.status() == Status::Ready {
                 acquisition.invalidate(reselect || retain);
@@ -170,11 +170,11 @@ impl Runtime {
             && acquisition.confirm(&offer, &routes) == Status::Ready
         {
             if let Some(chosen) = acquisition.verified_addresses() {
-                node.install_profile_addresses(chosen);
+                node.install_profile_addresses(chosen, now);
                 if publish(node, self.automatic, chosen, true, now) {
                     self.published = chosen;
                 } else {
-                    node.install_profile_addresses([None; 2]);
+                    node.install_profile_addresses([None; 2], now);
                     acquisition.invalidate(false);
                 }
             }

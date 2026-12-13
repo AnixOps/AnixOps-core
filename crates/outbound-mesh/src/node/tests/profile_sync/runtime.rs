@@ -62,7 +62,7 @@ fn pair(directory: &Path, peer: &str, extra: serde_json::Value) -> Net {
     let mut fixed = profile_settings(peer);
     fixed.instance_id = Some("device-b".into());
     let mut net = Net::with(vec![auto_settings(directory, extra), fixed]);
-    net.nodes[0].start_profile_addresses();
+    net.nodes[0].start_profile_addresses(net.now);
     assert!(net.nodes[1].enable_profile_sync());
     net
 }
@@ -114,7 +114,7 @@ fn an_empty_address_needs_the_profile_gate_and_an_eligible_node() {
 fn without_members_the_cidr_must_be_given_even_though_no_session_is_pending() {
     let directory = StateDir::new();
     let mut net = Net::with(vec![auto_settings(&directory.0, serde_json::json!({}))]);
-    net.nodes[0].start_profile_addresses();
+    net.nodes[0].start_profile_addresses(net.now);
     for _ in 0..5 {
         net.tick(Duration::from_secs(1));
     }
@@ -135,13 +135,37 @@ fn without_members_the_cidr_must_be_given_even_though_no_session_is_pending() {
 fn an_explicit_cidr_completes_without_neighbours() {
     let directory = StateDir::new();
     let mut net = Net::with(vec![auto_settings(&directory.0, cidr())]);
-    net.nodes[0].start_profile_addresses();
+    net.nodes[0].start_profile_addresses(net.now);
     assert!(run_until_open(&mut net, 10));
     let node = &net.nodes[0];
     assert_eq!(state(node), Some(Status::Ready));
     assert_eq!(node.settings().address.trunc().to_string(), "192.0.2.0/28");
     let address = chosen(&net).address().to_string();
     assert_eq!(node.own_info().ipv4.map(|ip| ip.to_string()), Some(address));
+}
+
+#[test]
+fn a_prefix_claimed_by_another_local_instance_closes_profile_data() {
+    let directory = StateDir::new();
+    let mut net = Net::with(vec![auto_settings(&directory.0, cidr())]);
+    net.nodes[0].start_profile_addresses(net.now);
+    assert!(run_until_open(&mut net, 10));
+
+    let claimed = chosen(&net).trunc();
+    net.nodes[0].set_local_networks_with_claims(&[], &[claimed]);
+    net.tick(Duration::from_secs(1));
+    assert!(net.nodes[0].data_closed());
+    assert_eq!(
+        state(&net.nodes[0]),
+        Some(Status::Acquiring {
+            reason: Reason::Exhausted
+        })
+    );
+    assert!(net.nodes[0].own_info().ipv4.is_none());
+
+    net.nodes[0].set_local_networks_with_claims(&[], &[]);
+    assert!(run_until_open(&mut net, 10));
+    assert_eq!(state(&net.nodes[0]), Some(Status::Ready));
 }
 
 #[test]
@@ -222,7 +246,7 @@ fn a_node_without_identity_or_state_directory_never_opens_data() {
     settings.auto_address.as_mut().unwrap().state_dir = None;
     settings.instance_id = None;
     let mut net = Net::with(vec![settings]);
-    net.nodes[0].start_profile_addresses();
+    net.nodes[0].start_profile_addresses(net.now);
     for _ in 0..5 {
         net.tick(Duration::from_secs(1));
     }

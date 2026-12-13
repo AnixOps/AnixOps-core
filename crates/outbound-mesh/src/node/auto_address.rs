@@ -17,6 +17,7 @@ impl Node {
     pub fn profile_excluded(&self) -> Vec<IpNet> {
         self.local_networks
             .iter()
+            .chain(&self.other_claims)
             .chain(&self.foreign_routes)
             .copied()
             .collect()
@@ -41,7 +42,7 @@ impl Node {
     /// Closes or opens the data plane by taking away or installing the
     /// automatic addresses, IPv4 first; withdrawal drops what was queued
     /// for the old addresses.
-    pub fn install_profile_addresses(&mut self, chosen: [Option<IpNet>; 2]) {
+    pub fn install_profile_addresses(&mut self, chosen: [Option<IpNet>; 2], now: Instant) {
         if self.settings.auto_address.is_none() {
             return;
         }
@@ -51,14 +52,14 @@ impl Node {
             self.actions
                 .retain(|action| !matches!(action, Action::Deliver(_)));
         }
-        self.refresh_routes_now();
+        self.refresh_routes_now(now);
         self.refresh_names();
     }
 
     /// Starts choosing the addresses the settings ask for; call once, before
     /// the first connection.
-    pub fn start_profile_addresses(&mut self) {
-        self.profile_sync.runtime = Runtime::start(self);
+    pub fn start_profile_addresses(&mut self, now: Instant) {
+        self.profile_sync.runtime = Runtime::start(self, now);
     }
 
     pub(super) fn drive_profile_addresses(&mut self, now: Instant) {

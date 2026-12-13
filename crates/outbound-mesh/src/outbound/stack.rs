@@ -35,7 +35,9 @@ use super::ping::{self, ReplyKey};
 
 use crate::config::BidirectionalWaypoint;
 use crate::dns::DnsSettings;
-use crate::driver::{self, Channels, Listeners, PathQuery, Snapshot, WaypointSender};
+use crate::driver::{
+    self, Channels, Listeners, LocalNetworks, PathQuery, Snapshot, WaypointSender,
+};
 use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, ProbePath, RoutePolicy};
 
@@ -284,9 +286,8 @@ struct Core {
     /// The packets out of the stack go here, to the driver.
     to_driver: Option<mpsc::Sender<Vec<u8>>>,
     path_queries: Option<mpsc::Sender<PathQuery>>,
-    /// Networks of this machine; `None` until the engine reads them, and
-    /// then no advertised subnet is routed (spec §15.4).
-    local_networks: watch::Sender<Option<Vec<IpNet>>>,
+    /// 本机接口网段和其他实例的声明。首次成功读取接口前为 `None`。
+    local_networks: watch::Sender<Option<LocalNetworks>>,
     /// Routes other mesh programs' interfaces carry here (spec §15.4, 与其他
     /// 组网软件共存): treated like this machine's networks.
     foreign_routes: watch::Sender<Vec<IpNet>>,
@@ -480,7 +481,7 @@ impl Instance {
 
     /// Test hook: the networks this machine's driver would see as local.
     #[cfg(test)]
-    pub(crate) fn local_networks(&self) -> Option<Vec<IpNet>> {
+    pub(crate) fn local_networks(&self) -> Option<LocalNetworks> {
         self.lock().local_networks.borrow().clone()
     }
 
@@ -495,9 +496,8 @@ impl Instance {
         (core.running, core.failure)
     }
 
-    /// The networks of this machine's interfaces, read by the engine.
-    /// The driver is told only when they changed.
-    pub fn set_local_networks(&self, networks: Option<Vec<IpNet>>) {
+    /// 将本机接口网段和其他实例的声明作为一个更新通知驱动。
+    pub fn set_local_networks(&self, networks: Option<LocalNetworks>) {
         self.lock().local_networks.send_if_modified(|current| {
             let changed = *current != networks;
             if changed {
@@ -563,7 +563,10 @@ impl Instance {
 
     /// 热替换已校验的双向途经点配置。
     pub(super) fn set_bidirectional_waypoint(&self, value: BidirectionalWaypoint) {
-        self.lock().bidirectional_waypoint.replace(value);
+        let core = self.lock();
+        if !core.retired {
+            core.bidirectional_waypoint.replace(value);
+        }
     }
 
     /// 返回本实例的双向途经点配置。
@@ -771,6 +774,8 @@ impl Instance {
         // A new run number ends the pump and makes the old driver's report
         // a no-op.
         core.run += 1;
+        core.bidirectional_waypoint
+            .replace(BidirectionalWaypoint::default());
         core.shutdown = None;
         core.to_driver = None;
         core.path_queries = None;
@@ -1407,6 +1412,31 @@ mod tests {
 
         instance.set_bidirectional_waypoint(on);
         assert!(!updates.receiver.has_changed().unwrap());
+    }
+
+    #[test]
+    fn waypoint_grant_removal_and_retirement_revoke_without_polling_the_driver() {
+        use driver::waypoint::tests::{enabled, has, seed, settings, with_isolated_leases, FIRST};
+
+        let mut settings = settings();
+        let allowed = enabled(&settings, &[FIRST]);
+        let denied = enabled(&settings, &[]);
+        settings.bidirectional_waypoint = allowed.clone();
+        let instance = Instance::new(settings).unwrap();
+        let updates = with_isolated_leases(instance.lock().bidirectional_waypoint.subscribe());
+        let now = Instant::now();
+
+        let first = seed(&updates, 11, FIRST, now);
+        assert!(has(&updates, first, now));
+        instance.set_bidirectional_waypoint(denied);
+        assert!(!has(&updates, first, now));
+        instance.set_bidirectional_waypoint(allowed.clone());
+        let current = seed(&updates, 11, FIRST, now);
+        assert!(has(&updates, current, now));
+        instance.retire();
+        assert!(!has(&updates, current, now));
+        instance.set_bidirectional_waypoint(allowed);
+        assert!(!instance.bidirectional_waypoint().enabled);
     }
 
     #[test]

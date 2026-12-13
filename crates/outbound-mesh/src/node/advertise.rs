@@ -126,7 +126,9 @@ impl Node {
         }
         // A new list is a new start for refusals (spec §8.3.1 rule 5).
         self.not_native = None;
-        self.refresh_routes();
+        self.refresh_routes(now);
+        // 即使该身份没有路由通告，更新准入名单也会使其登记失效。
+        self.revalidate_registrations(now);
     }
 
     /// Replaces the host groups while the node runs (spec §15.7): the
@@ -151,7 +153,7 @@ impl Node {
         let backups: Vec<IpNet> = self.backup_ranges();
         self.standing_in.retain(|cidr| backups.contains(cidr));
         self.update_advertising(now);
-        self.refresh_routes_now();
+        self.refresh_routes_now(now);
         self.refresh_names();
     }
 
@@ -178,7 +180,7 @@ impl Node {
             self.migration_subnets = prefixes;
             self.set_carried_routes(carried);
             self.update_advertising(now);
-            self.refresh_routes_now();
+            self.refresh_routes_now(now);
         }
         Ok(())
     }
@@ -245,6 +247,7 @@ impl Node {
     pub fn withdraw(&mut self, now: Instant, unix_now: (i64, i32)) -> bool {
         let had = !self.announced().is_empty();
         self.withdrawn = true;
+        self.revalidate_registrations(now);
         self.standing_in.clear();
         self.update_advertising(now);
         if had {
@@ -389,7 +392,7 @@ impl Node {
             self.refit_migration_subnets(self.settings.carried_subnets());
             if self.migration_subnets.is_empty() {
                 self.update_advertising(now);
-                self.refresh_routes_now();
+                self.refresh_routes_now(now);
             }
         }
         self.announce(now);
@@ -413,8 +416,17 @@ impl Node {
         }
     }
 
-    /// The networks of this machine's other interfaces (spec §15.4).
+    /// 记录本机其他接口最近一次成功读取的网段（规格 §15.4）。
     pub fn set_local_networks(&mut self, interfaces: &[IpNet]) {
+        self.set_local_networks_with_claims(interfaces, &[]);
+    }
+
+    /// 记录成功读取的接口网段及同进程其他组网实例的路由声明。
+    pub(crate) fn set_local_networks_with_claims(
+        &mut self,
+        interfaces: &[IpNet],
+        claims: &[IpNet],
+    ) {
         let addresses = |networks: &[IpNet]| -> BTreeSet<IpAddr> {
             networks.iter().map(IpNet::address).collect()
         };
@@ -423,6 +435,8 @@ impl Node {
             self.nat.mark_dirty();
         }
         self.local_networks = interfaces.to_vec();
+        self.local_networks_read = true;
+        self.other_claims = claims.to_vec();
         self.apply_local_networks();
     }
 
@@ -434,8 +448,8 @@ impl Node {
         self.apply_local_networks();
     }
 
-    /// Accepted subnets kept local because they overlap a route of another
-    /// mesh program (and no interface network of this machine).
+    /// 因与其他组网程序的路由重叠而保留在本机的子网。
+    /// 与本机接口网段或同进程其他实例的声明重叠时，按本机冲突处理。
     pub fn foreign_overlaps(&self) -> Vec<IpNet> {
         let mut found: Vec<IpNet> = self
             .routes
@@ -449,6 +463,7 @@ impl Node {
                     && !self
                         .local_networks
                         .iter()
+                        .chain(&self.other_claims)
                         .any(|network| network.overlaps(subnet))
             })
             .collect();
@@ -461,6 +476,7 @@ impl Node {
         let networks: Vec<IpNet> = self
             .local_networks
             .iter()
+            .chain(&self.other_claims)
             .chain(&self.foreign_routes)
             .copied()
             .collect();
