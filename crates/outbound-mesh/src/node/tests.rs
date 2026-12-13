@@ -4,7 +4,6 @@ use crate::direct::IpList;
 use crate::route::messages::{SyncRouteRequest, SyncRouteResponse};
 use crate::rpc::packet::{RpcError, RpcRequest, RpcResponse};
 use ring::rand::SystemRandom;
-
 mod probe_returns;
 
 /// `secure`: a managed network (secure mode); otherwise a legacy
