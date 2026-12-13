@@ -28,6 +28,8 @@ pub(crate) use handshake::{Deferred, Flow};
 #[cfg(all(test, feature = "mesh"))]
 mod saturation;
 #[cfg(all(test, feature = "mesh"))]
+mod mesh_e2e_tests;
+#[cfg(all(test, feature = "mesh"))]
 mod terminal_tests;
 
 const MAX_CLASSIFY: usize = 128;
