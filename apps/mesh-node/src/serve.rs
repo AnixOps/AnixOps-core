@@ -16,7 +16,7 @@ use outbound_mesh::config::{
     encode_key, CustomPath, HostGroupUpdate, NetworkKind, PathTarget, RoutePolicy,
 };
 use outbound_mesh::dns::DnsSettings;
-use outbound_mesh::driver::{self, Channels, Listeners, Snapshot};
+use outbound_mesh::driver::{self, Channels, Listeners, LocalNetworks, Snapshot};
 use outbound_mesh::secure::noise::{KeyPair, LEN};
 use outbound_mesh::waypoint::Reason;
 use outbound_mesh::{IpNet, MeshConfig, MeshSettings};
@@ -162,12 +162,16 @@ fn store<T: PartialEq>(sender: &watch::Sender<T>, fresh: T) {
     });
 }
 
-/// `networks` with the routes the other networks of this process hold.
-fn with_others(mut networks: Vec<IpNet>, others: Option<&(HostRoutes, String)>) -> Vec<IpNet> {
-    if let Some((routes, owner)) = others {
-        networks.extend(routes.others(owner));
-    }
-    networks
+/// 将最近一次成功读取的接口前缀与其他组网实例的当前声明一并提供给驱动。
+fn with_others(
+    interfaces: Option<&[IpNet]>,
+    others: Option<&(HostRoutes, String)>,
+) -> Option<LocalNetworks> {
+    let interfaces = interfaces?.to_vec();
+    let claims = others
+        .map(|(routes, owner)| routes.others(owner))
+        .unwrap_or_default();
+    Some(LocalNetworks { interfaces, claims })
 }
 
 /// Aborts the task when dropped.
@@ -1545,58 +1549,49 @@ pub(crate) async fn serve_with(
     // Recorded as ours, so that no other network of this process takes
     // its routes for another program's.
     let _own = host_routes::claim_own_interface(device.name());
-    // This machine's networks are its other interfaces and the routes the
-    // other networks of this process hold.
     let others = claim
         .as_ref()
         .map(|claim| (claim.routes.clone(), claim.owner.clone()));
+    let mut changed = others.as_ref().map(|(routes, _)| routes.subscribe());
     let scanner = Scanner::new(device.name());
     let (mut interfaces, foreign) = scanner.both().await;
-    // `None` until the interfaces were read once: the driver installs no
-    // subnet before (spec §15.4).
-    let (networks, local_networks) = watch::channel(
-        interfaces
-            .clone()
-            .map(|found| with_others(found, others.as_ref())),
-    );
+    // 首次成功读取接口后，才可安装子网路由并向局域网交付发往通告子网的包。
+    let (networks, local_networks) =
+        watch::channel(with_others(interfaces.as_deref(), others.as_ref()));
     let (foreign_tx, foreign_routes) = watch::channel(foreign.unwrap_or_default());
-    // Scanned again off the packet loop, one read of each kind at a time,
-    // and whenever another network takes or frees routes.
-    let _scanner = StopTask(tokio::spawn({
-        let mut changed = others.as_ref().map(|(routes, _)| routes.subscribe());
-        async move {
-            let period = |known: bool| {
-                if known {
-                    LOCAL_NETWORKS_EVERY
-                } else {
-                    LOCAL_NETWORKS_RETRY
-                }
-            };
-            let mut next = tokio::time::Instant::now() + period(interfaces.is_some());
-            loop {
-                tokio::select! {
-                    () = tokio::time::sleep_until(next) => {
-                        let (local, foreign) = scanner.both().await;
-                        if local.is_some() {
-                            interfaces = local;
-                        }
-                        if let Some(foreign) = foreign {
-                            store(&foreign_tx, foreign);
-                        }
-                        next = tokio::time::Instant::now() + period(interfaces.is_some());
-                    }
-                    Some(Ok(())) = async {
-                        match &mut changed {
-                            Some(changed) => Some(changed.changed().await),
-                            None => std::future::pending().await,
-                        }
-                    } => {}
-                }
-                // Only a change wakes the driver (spec §15.4).
-                if let Some(found) = &interfaces {
-                    store(&networks, Some(with_others(found.clone(), others.as_ref())));
-                }
+    // 定时读取接口和路由。声明变更时沿用最近一次成功读取的接口前缀。
+    let _scanner = StopTask(tokio::spawn(async move {
+        let period = |known: bool| {
+            if known {
+                LOCAL_NETWORKS_EVERY
+            } else {
+                LOCAL_NETWORKS_RETRY
             }
+        };
+        let mut next = tokio::time::Instant::now() + period(interfaces.is_some());
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(next) => {
+                    let (local, foreign) = scanner.both().await;
+                    if local.is_some() {
+                        interfaces = local;
+                    }
+                    if let Some(foreign) = foreign {
+                        store(&foreign_tx, foreign);
+                    }
+                    next = tokio::time::Instant::now() + period(interfaces.is_some());
+                }
+                Some(Ok(())) = async {
+                    match &mut changed {
+                        Some(changed) => Some(changed.changed().await),
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
+            store(
+                &networks,
+                with_others(interfaces.as_deref(), others.as_ref()),
+            );
         }
     }));
     let mut installed: Vec<IpNet> = Vec::new();
@@ -1724,6 +1719,9 @@ pub(crate) async fn serve_with(
         Err(error) => Err(Failure::Other(error.to_string())),
     }
 }
+
+#[cfg(test)]
+mod local_networks_test;
 
 #[cfg(test)]
 mod tests {
