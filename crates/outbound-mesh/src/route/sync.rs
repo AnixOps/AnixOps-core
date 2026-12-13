@@ -36,9 +36,9 @@ use super::messages::{
 use super::topology::{Metric, NodeEntry, Topology};
 
 mod initial;
-mod settled;
 #[cfg(test)]
 mod profile_round_tests;
+mod settled;
 
 #[cfg(test)]
 use initial::graph_bound;
