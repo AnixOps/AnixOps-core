@@ -49,9 +49,14 @@ pub fn is_intranet_address(address: IpAddr) -> bool {
 pub fn is_intranet_network(net: &IpNet) -> bool {
     #[cfg(test)]
     if DOCUMENTATION.with(std::cell::Cell::get)
-        && ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32"]
-            .iter()
-            .any(|range| IpNet::parse(range).is_some_and(|range| range.covers(net)))
+        && [
+            "192.0.2.0/24",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "2001:db8::/32",
+        ]
+        .iter()
+        .any(|range| IpNet::parse(range).is_some_and(|range| range.covers(net)))
     {
         return true;
     }

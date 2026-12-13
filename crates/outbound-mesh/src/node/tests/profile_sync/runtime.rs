@@ -180,9 +180,7 @@ fn a_restart_keeps_the_saved_address() {
     // After the restart the first choice is free again and still not used.
     let peer = ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
         .into_iter()
-        .find(|host| {
-            *host != saved.address().to_string() && *host != first.address().to_string()
-        })
+        .find(|host| *host != saved.address().to_string() && *host != first.address().to_string())
         .unwrap();
     let again = learn(&directory.0, &format!("{peer}/28"));
     assert_eq!(again.address(), saved.address());

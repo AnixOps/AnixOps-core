@@ -55,17 +55,18 @@ impl Runtime {
             waypoint_relay: settings.waypoint_relay,
         };
         let state = auto.state_dir.clone().zip(settings.instance_id.clone());
-        let acquisition = state.ok_or(StartError::InvalidIdentity).and_then(
-            |(directory, instance_id)| {
-                Acquisition::new(
-                    &directory,
-                    &settings.network_name,
-                    &instance_id,
-                    &eligibility,
-                    requests,
-                )
-            },
-        );
+        let acquisition =
+            state
+                .ok_or(StartError::InvalidIdentity)
+                .and_then(|(directory, instance_id)| {
+                    Acquisition::new(
+                        &directory,
+                        &settings.network_name,
+                        &instance_id,
+                        &eligibility,
+                        requests,
+                    )
+                });
         let mut runtime = Self {
             acquisition: acquisition.ok(),
             automatic,
