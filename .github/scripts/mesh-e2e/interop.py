@@ -494,8 +494,10 @@ def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listener
         y = lab.node(y_m, "Y", config, debug=True).start()
     else:
         y = ours(lab, y_m, "Y", V2, peers=[(wz, "tcp")], listen=False, role="access", debug=True)
+    started = time.monotonic()
     if not proactive:
         reach(lab, y_m, V1)
+        print(f"access_direct: reach {V1} took {time.monotonic() - started:.1f} s", flush=True)
 
     def x_member(status):
         # Members carry no virtual address in the status line. Z is Y's
@@ -511,11 +513,14 @@ def access_direct(lab, x_ours, nat=False, x_listeners=("tcp", "udp"), z_listener
         return bool(member) and member.get("connection") == "direct" and member.get("hops") == 0 \
             and (member.get("direct") or {}).get("state") == "connected"
 
-    deadline = time.monotonic() + 75
+    direct_started = time.monotonic()
+    deadline = direct_started + 75
     while time.monotonic() < deadline:
         if not proactive:
             y_m.ping(V1)  # traffic keeps X inside the on-demand window
         if is_direct_x(y.last_status()):
+            print(f"access_direct: direct link took {time.monotonic() - direct_started:.1f} s "
+                  f"(from node start {time.monotonic() - started:.1f} s)", flush=True)
             if proactive:
                 # Only now is a packet sent to X, through the direct link.
                 reach(lab, y_m, V1)
