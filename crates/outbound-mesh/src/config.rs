@@ -336,11 +336,6 @@ pub struct NodeConfig {
     /// IPv6 address with prefix, or `auto` to have it chosen.
     #[serde(default)]
     pub address_v6: Option<String>,
-    /// CIDR of the automatic addresses, by family; see [`auto_address`].
-    #[serde(default)]
-    pub auto_network: Option<String>,
-    #[serde(default)]
-    pub auto_network_v6: Option<String>,
     /// Absent: the platform's role (full on desktop and server, access on
     /// phones). Phones are always access nodes (requirement R10).
     #[serde(default)]
@@ -391,6 +386,13 @@ pub struct NodeConfig {
     pub instance_id: Option<String>,
     #[serde(default)]
     pub bidirectional_waypoint: WaypointConfig,
+    // New fields go last: node configs are also read in positional form
+    // (see the instance-ID preflight test), so order is part of the layout.
+    /// CIDR of the automatic addresses, by family; see [`auto_address`].
+    #[serde(default)]
+    pub auto_network: Option<String>,
+    #[serde(default)]
+    pub auto_network_v6: Option<String>,
 }
 
 /// Secret text, wiped from memory when dropped.
