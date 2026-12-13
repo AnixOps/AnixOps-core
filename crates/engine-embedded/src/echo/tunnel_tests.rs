@@ -360,18 +360,24 @@ fn udp_tunnel(managed: bool, answer: Answer) -> (Tunnel, std::sync::mpsc::Receiv
     (tunnel, packets)
 }
 
-fn datagram(ipv6: bool, source_host: u8, payload: &[u8]) -> Vec<u8> {
+/// A datagram of the app; with `local` false its source is not an address
+/// of this computer.
+fn datagram(ipv6: bool, local: bool, payload: &[u8]) -> Vec<u8> {
     let mut packet = Vec::new();
     if ipv6 {
         let mut source = APP6;
-        source[15] = source_host;
+        if !local {
+            source[15] = 0x63;
+        }
         PacketBuilder::ipv6(source, DESTINATION6, 64)
             .udp(40000, 5300)
             .write(&mut packet, payload)
             .unwrap();
     } else {
         let mut source = APP4;
-        source[3] = source_host;
+        if !local {
+            source[3] = 0x63;
+        }
         PacketBuilder::ipv4(source, DESTINATION4, 64)
             .udp(40000, 5300)
             .write(&mut packet, payload)
@@ -426,7 +432,7 @@ fn a_mesh_destinations_port_unreachable_reaches_the_app_for_both_routes_and_fami
         for ipv6 in [false, true] {
             let (mut tunnel, packets) = udp_tunnel(managed, Answer::Refuse);
             for payload in [&b"first"[..], &b"second probe"[..]] {
-                assert!(tunnel.input_packet(&datagram(ipv6, 0x10, payload)));
+                assert!(tunnel.input_packet(&datagram(ipv6, true, payload)));
                 let reply = packets.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert_refusal(&reply, ipv6, payload);
             }
@@ -442,7 +448,7 @@ fn a_port_unreachable_is_not_sent_to_a_source_that_is_not_local() {
     for managed in [true, false] {
         for ipv6 in [false, true] {
             let (mut tunnel, packets) = udp_tunnel(managed, Answer::Refuse);
-            assert!(tunnel.input_packet(&datagram(ipv6, 0x63, b"sample")));
+            assert!(tunnel.input_packet(&datagram(ipv6, false, b"sample")));
             assert!(packets.recv_timeout(Duration::from_millis(500)).is_err());
             tunnel.stop();
         }
@@ -454,7 +460,7 @@ fn ordinary_replies_of_a_mesh_udp_flow_are_unchanged() {
     for managed in [true, false] {
         for ipv6 in [false, true] {
             let (mut tunnel, packets) = udp_tunnel(managed, Answer::Echo);
-            assert!(tunnel.input_packet(&datagram(ipv6, 0x10, b"sample")));
+            assert!(tunnel.input_packet(&datagram(ipv6, true, b"sample")));
             let reply = packets.recv_timeout(Duration::from_secs(5)).unwrap();
             let sliced = etherparse::SlicedPacket::from_ip(&reply).unwrap();
             let Some(etherparse::TransportSlice::Udp(udp)) = sliced.transport else {
