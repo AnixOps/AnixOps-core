@@ -33,8 +33,9 @@ use outbound_mesh::legacy_forwarding::wire::{self as forwarding_wire, DecodedPai
 use outbound_mesh::region::directory::RegionSection;
 use outbound_mesh::region::request::RegionRequest;
 use outbound_mesh::status::{
-    valid_tag, ApplyError, ManagedBackbone, ManagedNetwork, ManagedStatus, MeshControl,
-    OverrideError, SubnetRoute, MAX_MANAGED_NETWORKS, TAG_PREFIX,
+    has_bidirectional_config, valid_tag, ApplyError, ManagedBackbone, ManagedNetwork,
+    ManagedStatus, MeshControl, OverrideError, SubnetRoute, BIDIRECTIONAL_FEATURE,
+    BIDIRECTIONAL_UNSUPPORTED, MAX_MANAGED_NETWORKS, TAG_PREFIX,
 };
 use outbound_mesh::{IpNet, MeshConfig};
 use serde::Deserialize;
@@ -156,7 +157,9 @@ impl Mesh {
                 }
             }
         }
-        let request = parse(body).map_err(NodeError::Mesh)?;
+        let bidirectional =
+            features.contains(&PATHS_FEATURE) && features.contains(&BIDIRECTIONAL_FEATURE);
+        let request = parse_with_bidirectional(body, bidirectional).map_err(NodeError::Mesh)?;
         if !request.legacy_forwarding.is_empty() {
             if !management_authorized {
                 return Err(NodeError::Mesh(
@@ -350,6 +353,10 @@ pub struct MeshRequest {
 /// network names, and the `backbone` section with its region network.
 /// Error messages carry no values from the body.
 pub fn parse(body: &[u8]) -> Result<MeshRequest, String> {
+    parse_with_bidirectional(body, false)
+}
+
+fn parse_with_bidirectional(body: &[u8], bidirectional: bool) -> Result<MeshRequest, String> {
     let raw = body;
     let body: PutBody<'_> = serde_json::from_slice(raw)
         .map_err(|error| format!("invalid request body: {}", describe(&error)))?;
@@ -363,6 +370,9 @@ pub fn parse(body: &[u8]) -> Result<MeshRequest, String> {
         return Err(format!(
             "at most {MAX_MANAGED_NETWORKS} mesh networks are allowed"
         ));
+    }
+    if !bidirectional && body.networks.iter().any(has_bidirectional_config) {
+        return Err(BIDIRECTIONAL_UNSUPPORTED.into());
     }
     let mut tags = BTreeSet::new();
     let mut names = BTreeSet::new();

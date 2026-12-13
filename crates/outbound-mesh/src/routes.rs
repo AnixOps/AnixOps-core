@@ -29,6 +29,10 @@ use crate::net::IpNet;
 use crate::packet::{self, Malformed};
 use crate::scope::{is_intranet_address, is_intranet_network};
 
+mod selection;
+
+pub(crate) use selection::sole_selected_peer;
+
 /// Most subnets one peer may advertise; the rest are refused.
 pub const MAX_SUBNETS_PER_PEER: usize = 256;
 /// Most virtual addresses one peer may claim.
@@ -576,6 +580,21 @@ impl RouteTable {
             .min_by_key(|(peer, prefix, hops)| (std::cmp::Reverse(*prefix), *hops, *peer))
             .map(|(peer, _, _)| peer)
             .ok_or(Denied::NoRoute)
+    }
+
+    pub(crate) fn sole_advertiser(
+        &self,
+        target: IpNet,
+        hops: impl Fn(PeerId) -> Option<u32>,
+    ) -> Option<PeerId> {
+        let rows = self.peers.iter().flat_map(|(&peer, routes)| {
+            let distance = hops(peer);
+            routes.subnets.iter().filter_map(move |&net| {
+                let cost = distance?;
+                (net.overlaps(&target) && self.routable(&net)).then_some((net, cost, peer))
+            })
+        });
+        sole_selected_peer(target, rows)
     }
 
     /// [`lookup_by`](Self::lookup_by) with every peer at the same distance.
