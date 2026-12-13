@@ -44,6 +44,7 @@ fn fixture_with_edges(edges: &[(usize, usize)]) -> (Node, Instant) {
         mtu: 1400,
         relay: true,
         waypoint_relay: false,
+        bidirectional_waypoint: Default::default(),
         listen: Vec::new(),
         stun: Vec::new(),
         p2p: false,
@@ -285,6 +286,7 @@ fn probe_reports_the_local_address_when_a_forced_first_hop_returns_to_it() {
         vec![CustomPath {
             target: PathTarget::Peer(destination.into()),
             via: vec![address(4, false)],
+            bidirectional: false,
         }],
         &rng,
         now,

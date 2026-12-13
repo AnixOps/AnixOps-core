@@ -176,3 +176,73 @@ async fn transport_leaves_virtual_directed_broadcasts_to_the_stack() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn path_queries_use_the_current_driver_and_refuse_a_full_queue() {
+    let mut fixture = settings();
+    fixture.address = IpNet::parse("192.0.2.2/24").unwrap();
+    fixture.peers.clear();
+    let instance = Instance::new(fixture).unwrap();
+    let destination = "192.0.2.7".parse().unwrap();
+    let stopped = instance.probe_path(destination, 84).await.unwrap_err();
+    assert_eq!(stopped.kind(), io::ErrorKind::NotConnected);
+    let stopped = instance.wait_for_path_driver().await.unwrap_err();
+    assert_eq!(stopped.kind(), io::ErrorKind::NotConnected);
+
+    let (sender, mut queries) = mpsc::channel(1);
+    let permit = sender.try_reserve().unwrap();
+    instance.lock().running = true;
+    let mut ready = Box::pin(instance.wait_for_path_driver());
+    tokio::select! {
+        biased;
+        _ = &mut ready => panic!("driver became ready before installing the channel"),
+        () = std::future::ready(()) => {}
+    }
+    instance.lock().path_queries = Some(sender.clone());
+    ready.await.unwrap();
+    let busy = instance.probe_path(destination, 84).await.unwrap_err();
+    assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+    drop(permit);
+
+    let (path, ()) = tokio::join!(instance.probe_path(destination, 84), async {
+        let query = queries.recv().await.unwrap();
+        assert_eq!(query.destination, destination);
+        assert_eq!(query.packet_len, 84);
+        query.reply.send(None).unwrap();
+    });
+    assert!(path.unwrap().is_none());
+
+    let (path, ()) = tokio::join!(instance.probe_path(destination, 84), async {
+        let query = queries.recv().await.unwrap();
+        instance.retire();
+        query.reply.send(None).unwrap();
+    });
+    assert_eq!(path.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    let retired = instance.wait_for_path_driver().await.unwrap_err();
+    assert_eq!(retired.kind(), io::ErrorKind::ConnectionReset);
+}
+
+#[tokio::test]
+async fn path_driver_wait_does_not_follow_a_new_generation() {
+    let mut fixture = settings();
+    fixture.address = IpNet::parse("192.0.2.2/24").unwrap();
+    fixture.peers.clear();
+    let instance = Instance::new(fixture).unwrap();
+    instance.lock().running = true;
+    let mut ready = Box::pin(instance.wait_for_path_driver());
+    tokio::select! {
+        biased;
+        _ = &mut ready => panic!("driver became ready before installing the channel"),
+        () = std::future::ready(()) => {}
+    }
+    let (sender, _queries) = mpsc::channel(1);
+    {
+        let mut core = instance.lock();
+        core.run += 1;
+        core.path_queries = Some(sender);
+    }
+    assert_eq!(
+        ready.await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+}
