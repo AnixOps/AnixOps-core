@@ -1,11 +1,15 @@
 //! Profile terminal address acquisition (spec §15.10.3).
 //!
-//! The caller provides current route evidence and owns the synchronization
-//! barrier, interface installation and Data gating. This module has no effect
-//! on running networks until those entry points are connected.
+//! [`Runtime`] drives it on a running node: evidence in, candidates and the
+//! installed address out. It only runs for settings accepted by
+//! `MeshConfig::validate_profile_auto`; the release path still uses
+//! `validate`, which refuses an empty address.
 
+mod runtime;
 mod select;
 mod store;
+
+pub use self::runtime::Runtime;
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -64,6 +68,8 @@ pub enum Reason {
     InitialSync,
     Conflict,
     SaveFailed,
+    /// No eligible identity or state directory; nothing is chosen.
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
