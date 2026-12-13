@@ -11,6 +11,8 @@ use crate::wire::header::LATENCY_FIRST_MAX_COUNTER;
 
 mod probe;
 
+const BIDIRECTIONAL_ECHO: u8 = 0x80;
+
 impl Node {
     /// 返回已建立的直连或中继安全会话所验证的对端静态公钥。
     #[cfg(any(test, feature = "runtime"))]
@@ -190,6 +192,14 @@ impl Node {
                 }
             }
             Payload::Echo(echo) => {
+                if payload[3] & BIDIRECTIONAL_ECHO != 0 {
+                    self.paths.count_dropped();
+                    return;
+                }
+                #[cfg(feature = "runtime")]
+                if self.paths.sample_echo(&echo, from, self.local.id, now) {
+                    return;
+                }
                 if self.paths.on_echo(&echo, from, self.local.id) {
                     let facts = facts!(self);
                     self.paths.evaluate(&facts, now);

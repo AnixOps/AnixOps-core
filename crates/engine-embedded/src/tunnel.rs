@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use engine_outbound::gauge::Gauge;
 use engine_outbound::reject::{rejection, RejectAction};
-use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpOutbound, UdpFlow};
+use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpOutbound, UdpEvent, UdpFlow};
 use futures::{FutureExt, SinkExt, StreamExt};
 use netstack_smoltcp::udp::UdpMsg;
 use netstack_smoltcp::StackBuilder;
@@ -49,6 +49,7 @@ use crate::connections::{Dispatcher, FlowOrigin, Mode, OrdinaryRouteGuard, Proce
 use crate::dns::{self, OutboundFailure};
 use crate::dns_cache::{CacheKey, DnsCache, DnsPools, Lookup, Waiter};
 use crate::dns_policy::{DnsPolicy, Plan};
+use crate::echo::{Deferred, Flow};
 use crate::fake_ip::FakeAnswer;
 use crate::first_payload::Wait;
 use crate::routing::FlowSource;
@@ -447,7 +448,7 @@ fn last_failure(slot: &AtomicU8) -> Option<&'static str> {
     OutboundFailure::from_code(slot.load(Ordering::Relaxed)).map(OutboundFailure::as_str)
 }
 
-fn record(slot: &AtomicU8, failure: OutboundFailure) {
+pub(crate) fn record(slot: &AtomicU8, failure: OutboundFailure) {
     slot.store(failure as u8, Ordering::Relaxed);
 }
 
@@ -457,6 +458,7 @@ pub(crate) fn bump(counter: &AtomicU64) {
 
 pub struct Tunnel {
     packet_tx: mpsc::Sender<Vec<u8>>,
+    candidates: Option<(mpsc::Sender<Vec<u8>>, Arc<Dispatcher>)>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
     stats: Arc<TunnelStats>,
@@ -505,13 +507,24 @@ impl Tunnel {
         let interceptor_background = interceptor
             .clone()
             .and_then(|interceptor| interceptor.background());
-        Self::launch(workers, move |packet_rx, stats| {
-            spawn_tasks(settings, dispatcher, interceptor, sink, packet_rx, stats)?;
+        let (candidates_tx, candidates_rx) = mpsc::channel(INPUT_QUEUE_PACKETS);
+        let candidate_dispatcher = dispatcher.clone();
+        let mut tunnel = Self::launch(workers, move |packet_rx, stats| {
+            spawn_tasks(
+                settings,
+                dispatcher,
+                interceptor,
+                sink,
+                (packet_rx, candidates_rx),
+                stats,
+            )?;
             for background in [background, interceptor_background].into_iter().flatten() {
                 tokio::spawn(background);
             }
             Ok(())
-        })
+        })?;
+        tunnel.candidates = Some((candidates_tx, candidate_dispatcher));
+        Ok(tunnel)
     }
 
     /// Starts a WireGuard tunnel to one peer. Resolving the endpoint and
@@ -565,6 +578,7 @@ impl Tunnel {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 packet_tx,
+                candidates: None,
                 shutdown_tx: Some(shutdown_tx),
                 thread: Some(thread),
                 stats,
@@ -583,16 +597,12 @@ impl Tunnel {
     /// Queues one IP packet from the TUN side. Returns `false` when the packet
     /// was dropped because the queue is full or the tunnel stopped.
     pub fn input_packet(&self, packet: &[u8]) -> bool {
-        if packet.is_empty() {
-            return false;
-        }
-        bump(&self.stats.packets_in);
-        if self.packet_tx.try_send(packet.to_vec()).is_ok() {
-            true
-        } else {
-            bump(&self.stats.packets_in_dropped);
-            false
-        }
+        crate::echo::enqueue_input_packet(
+            &self.packet_tx,
+            self.candidates.as_ref(),
+            packet,
+            &self.stats,
+        )
     }
 
     pub fn stats(&self) -> TunnelStatsSnapshot {
@@ -626,7 +636,7 @@ fn spawn_tasks(
     dispatcher: Arc<Dispatcher>,
     interceptor: Option<Arc<dyn FlowInterceptor>>,
     sink: Arc<dyn PacketWriter>,
-    mut packet_rx: mpsc::Receiver<Vec<u8>>,
+    input: (mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
     stats: Arc<TunnelStats>,
 ) -> io::Result<()> {
     let (stack, runner, udp_socket, tcp_listener) = StackBuilder::default()
@@ -646,7 +656,7 @@ fn spawn_tasks(
 
     tokio::spawn(runner);
 
-    let (mut stack_sink, mut stack_stream) = stack.split();
+    let (stack_sink, mut stack_stream) = stack.split();
 
     // Stack -> TUN. The UDP path also writes ICMP errors straight to the
     // sink (see [`crate::icmp`]); on a multi-thread tunnel the sink is
@@ -676,22 +686,13 @@ fn spawn_tasks(
         }
     });
 
-    // TUN -> stack. Invalid packets are rejected by the stack and skipped;
-    // the IP fragments of a UDP datagram are held there until it is whole.
-    // Echo requests to mesh addresses are answered from the mesh stack
-    // (see [`crate::echo`]); the stack itself drops ICMP.
-    let echo = crate::echo::EchoProxy::new();
-    let echo_dispatcher = dispatcher.clone();
-    let echo_sink = raw_sink.clone();
-    let echo_stats = stats.clone();
-    tokio::spawn(async move {
-        while let Some(packet) = packet_rx.recv().await {
-            if echo.intercept(&packet, &echo_dispatcher, &echo_sink, &echo_stats) {
-                continue;
-            }
-            let _ = stack_sink.send(packet).await;
-        }
-    });
+    let (packet_rx, candidates_rx) = input;
+    let deferred = Arc::new(Deferred::default());
+    tokio::spawn(
+        crate::echo::Ingress::new(dispatcher.clone(), raw_sink.clone(), stats.clone())
+            .deferring(deferred.clone(), settings.connect_timeout)
+            .run(packet_rx, candidates_rx, stack_sink),
+    );
 
     // UDP flows to QUIC's port ask the interceptor first.
     let udp_interceptor = interceptor.clone();
@@ -743,6 +744,7 @@ fn spawn_tasks(
             let settings = tcp_settings.clone();
             let interceptor = interceptor.clone();
             let shared = tcp_shared.clone();
+            let deferred = deferred.clone();
             tokio::spawn(async move {
                 let _permit = match permit {
                     Some(permit) => permit,
@@ -771,6 +773,7 @@ fn spawn_tasks(
                         &settings,
                         &shared,
                         &activity,
+                        &deferred,
                     ) => {}
                     // Closed to make room: dropping the flow closes both sides.
                     () = live.evicted() => {}
@@ -1510,11 +1513,11 @@ impl Drop for FlowReceiver {
 /// and comes back with the reply, so a pending read is never cancelled
 /// halfway through a datagram while the flow lives.
 type PendingReply =
-    BoxFuture<'static, (Box<dyn engine_outbound::DatagramRecv>, io::Result<Vec<u8>>)>;
+    BoxFuture<'static, (Box<dyn engine_outbound::DatagramRecv>, io::Result<UdpEvent>)>;
 
 fn next_reply(mut recv: Box<dyn engine_outbound::DatagramRecv>) -> PendingReply {
     Box::pin(async move {
-        let reply = recv.recv().await;
+        let reply = recv.recv_event().await;
         (recv, reply)
     })
 }
@@ -1610,7 +1613,6 @@ async fn run_udp_flow(
             return;
         }
     };
-    drop(raw);
     bump(&stats.udp_flows);
     for packet in held {
         if send.send(&packet).await.is_err() {
@@ -1636,7 +1638,27 @@ async fn run_udp_flow(
                 active = true;
             }
             (recv, reply) = &mut pending => {
-                let Ok(reply) = reply else { break };
+                let reply = match reply {
+                    Ok(UdpEvent::Datagram(reply)) => reply,
+                    // The destination refused a datagram: tell the app as
+                    // the destination would, and keep the flow.
+                    Ok(UdpEvent::PortUnreachable(refused)) => {
+                        if let Some(packet) = crate::icmp::udp_refusal(app, destination, &refused) {
+                            write_guarded_udp_reply(
+                                &route,
+                                UdpReplyKind::Flow,
+                                &packet,
+                                raw.as_ref(),
+                                &stats,
+                            );
+                            packets.touch();
+                            active = true;
+                        }
+                        pending = next_reply(recv);
+                        continue;
+                    }
+                    Err(_) => break,
+                };
                 stats.bytes_down.fetch_add(reply.len() as u64, Ordering::Relaxed);
                 if replies
                     .send(UdpReply::guarded((reply, destination, app), &route, UdpReplyKind::Flow))
@@ -1937,6 +1959,15 @@ async fn flow_process(
     tokio::task::spawn_blocking(lookup).await.ok().flatten()
 }
 
+/// The local process behind a TCP flow of the tunnel, if rules ask for it.
+pub(crate) async fn tcp_flow_process(
+    dispatcher: &Dispatcher,
+    app: SocketAddr,
+    server: SocketAddr,
+) -> Option<ProcessInfo> {
+    flow_process(dispatcher, move || flow_lookup::tcp(app, server)).await
+}
+
 /// Length of the TLS handshake record `bytes` starts with, header included.
 fn tls_record_len(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 5 || bytes[0] != 0x16 || bytes[1] != 0x03 {
@@ -1956,6 +1987,7 @@ async fn handle_tcp(
     settings: &TunnelSettings,
     shared: &TcpShared,
     activity: &Arc<LastActive>,
+    deferred: &Arc<Deferred>,
 ) {
     // The app (or, with the tunnel as a gateway, the device) that opened
     // the flow, for SRC-IP rules; the tunnel has no listener port.
@@ -1971,6 +2003,17 @@ async fn handle_tcp(
     // side: a FIN would tell the app the server finished, and a response
     // that ends with the connection would be taken as whole.
     let mut reset = ResetOnDrop(Some(inbound.abort_handle()));
+    // A SYN to a mesh route was held until its outbound handshake finished:
+    // the flow continues on that connection, with no first-byte wait,
+    // interception or second dial.
+    let flow = Flow {
+        app: inbound_app,
+        destination: target,
+    };
+    if let Some((remote, _claim)) = deferred.claim(flow) {
+        relay(inbound, remote, reset, stats, settings, activity).await;
+        return;
+    }
     let server_first = dispatcher.server_first();
     let wait = server_first.wait(target);
     if wait == Wait::Skip {
@@ -2066,6 +2109,18 @@ async fn handle_tcp(
     }
     drop(first);
 
+    relay(inbound, remote, reset, stats, settings, activity).await;
+}
+
+/// Copies both ways between the app and `remote` until the flow ends.
+async fn relay(
+    inbound: netstack_smoltcp::TcpStream,
+    remote: BoxStream,
+    reset: ResetOnDrop,
+    stats: &TunnelStats,
+    settings: &TunnelSettings,
+    activity: &Arc<LastActive>,
+) {
     let mut inbound = Counted::new(inbound, activity.clone(), &stats.bytes_up);
     let mut remote = Counted::new(remote, activity.clone(), &stats.bytes_down);
     // Locals drop in reverse order: moved here, the guard drops before the

@@ -5,6 +5,7 @@ use crate::route::messages::{SyncRouteRequest, SyncRouteResponse};
 use crate::rpc::packet::{RpcError, RpcRequest, RpcResponse};
 use ring::rand::SystemRandom;
 mod lan_delivery;
+mod probe_returns;
 mod registration_reply;
 
 /// `secure`: a managed network (secure mode); otherwise a legacy
@@ -700,47 +701,6 @@ fn a_node_without_paths_or_waypoint_relay_refuses_the_extension() {
 #[test]
 fn a_secure_node_without_paths_or_waypoint_relay_refuses_the_extension() {
     paths_off_by_default(true);
-}
-
-#[test]
-fn a_waypoint_that_drops_type_40_is_found_by_probes() {
-    let mut net = square(false);
-    path_through_node_3(&mut net);
-    warm_up(&mut net);
-    assert_eq!(net.nodes[0].path_status(net.now)[0].state, "active");
-    // Node 3 keeps answering that it relays but drops type 40 without
-    // a word: only probes can tell (spec §17.2.6).
-    net.drops_type_40 = Some(3);
-    let packet = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
-    let mut fell_back = None;
-    let mut states = Vec::new();
-    for second in 0..60 {
-        send(&mut net, 0, &packet);
-        net.tick(Duration::from_secs(1));
-        let state = net.nodes[0].path_status(net.now)[0].state;
-        states.push(state);
-        if state == "fallback" {
-            fell_back = Some(second);
-            break;
-        }
-    }
-    // Three probes of ten seconds each, plus their 3 s wait.
-    assert!(
-        fell_back.is_some_and(|second| second >= 20),
-        "fell back at {fell_back:?}; states {states:?}; status {:?}; counters {:?}",
-        net.nodes[0].path_status(net.now),
-        net.nodes[0].path_counters(),
-    );
-    let status = net.nodes[0].path_status(net.now);
-    assert_eq!(status[0].reason, Some(crate::waypoint::Reason::NoEcho));
-    assert_eq!(net.nodes[0].custom_route(102), None);
-    assert_eq!(status[0].unreachable, Some(IpAddr::from([10, 144, 0, 4])));
-    // Traffic takes the default route again.
-    net.delivered.clear();
-    let through_1 = net.nodes[1].counters().relayed;
-    send(&mut net, 0, &packet);
-    assert_eq!(net.delivered, vec![(2, packet)]);
-    assert_eq!(net.nodes[1].counters().relayed, through_1 + 1);
 }
 
 #[test]
