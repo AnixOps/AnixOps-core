@@ -734,7 +734,7 @@ CompressionInfo：1 enum algo；2 enum accepted_algo。枚举：0 无效，1 无
 | `UdpHolePunchRpc` | SelectPunchListener | SendPunchPacketCone | 3 HardSym，4 EasySym，5 BothEasySym | P2（只做 1、2；3–5 返回 Error 2，§20.3） |
 | `TcpHolePunchRpc` | ExchangeMappedAddr | — | | 不实现 |
 | `PublicIpv6AddrRpc` | 租约相关 | | | 不实现 |
-| `MeshPathRpc` **[扩展]** | Capabilities（§17.2.4） | — | | 我方私有，内核 0.4.0 起所有节点实现服务端 |
+| `MeshPathRpc` **[扩展]** | Capabilities（§17.2.4） | RegisterBidirectional（§17.2.9） | 3 RevokeBidirectional（§17.2.9） | 我方私有，内核 0.4.0 起所有节点实现能力查询，双向登记与撤销适用 §17.2.9 |
 | `ProfileRouteSyncRpc` **[扩展]** | InitialSnapshot（§15.10.3 第 5 条） | — | | 支持初始同步清单的 Profile 成员在同网认证直连上提供 |
 
 对未实现的服务返回 Error 3（服务无效），方法号越界返回 Error 2。
