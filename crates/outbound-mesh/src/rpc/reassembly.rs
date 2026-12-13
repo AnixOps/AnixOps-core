@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use super::packet::{Descriptor, RpcPacket};
+use crate::waypoint::leases::RequestSession;
 
 /// Most calls one peer may have in reassembly at once (spec §19.3).
 pub const MAX_PENDING_PER_PEER: usize = 16;
@@ -60,6 +61,7 @@ pub enum Dropped {
 struct Pending {
     total: u32,
     is_request: bool,
+    session: Option<RequestSession>,
     descriptor: Option<Descriptor>,
     pieces: BTreeMap<u32, Vec<u8>>,
     bytes: usize,
@@ -87,6 +89,19 @@ impl Reassembler {
         timeout: Duration,
         now: Instant,
     ) -> Result<Option<Call>, Dropped> {
+        self.push_bound(source, piece, timeout, now, None)
+            .map(|complete| complete.map(|(call, _)| call))
+    }
+
+    /// 仅当全部分片来自同一已认证会话时，返回该会话。
+    pub(crate) fn push_bound(
+        &mut self,
+        source: u32,
+        piece: RpcPacket,
+        timeout: Duration,
+        now: Instant,
+        session: Option<RequestSession>,
+    ) -> Result<Option<(Call, Option<RequestSession>)>, Dropped> {
         if piece.from_peer != source {
             return Err(Dropped::WrongSource);
         }
@@ -133,14 +148,19 @@ impl Reassembler {
                 return Err(Dropped::TooLarge);
             }
         }
+        let session = session.filter(|session| session.peer == source);
         let pending = self.pending.entry(key).or_insert_with(|| Pending {
             total: piece.total_pieces,
             is_request: piece.is_request,
+            session,
             descriptor: None,
             pieces: BTreeMap::new(),
             bytes: 0,
             deadline: now + timeout,
         });
+        if pending.session != session {
+            pending.session = None;
+        }
         if pending.descriptor.is_none() {
             pending.descriptor = piece.descriptor;
         }
@@ -154,13 +174,14 @@ impl Reassembler {
         }
         let pending = self.remove(&key).expect("present");
         let descriptor = pending.descriptor.ok_or(Dropped::NoDescriptor)?;
-        Ok(Some(Call {
+        let call = Call {
             from_peer: key.0,
             transaction_id: key.1,
             is_request: pending.is_request,
             descriptor,
             body: pending.pieces.into_values().flatten().collect(),
-        }))
+        };
+        Ok(Some((call, pending.session)))
     }
 
     /// Frees room for `len` more bytes from `source`, which holds
@@ -230,6 +251,7 @@ impl Reassembler {
 mod tests {
     use super::*;
     use crate::rpc::packet::split;
+    use crate::secure::session::Namespace;
 
     fn descriptor() -> Descriptor {
         Descriptor {
@@ -240,6 +262,36 @@ mod tests {
     }
 
     const TIMEOUT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn binds_only_pieces_from_the_same_authenticated_session() {
+        let now = Instant::now();
+        let session = RequestSession {
+            peer: 4,
+            namespace: Namespace::Direct,
+            generation: 1,
+            identity: [2; 32],
+        };
+        let rekeyed = RequestSession {
+            generation: 2,
+            ..session
+        };
+        for last in [Some(session), Some(rekeyed), None] {
+            let body = [0; 1500];
+            let mut pieces = split(4, 1, 77, &descriptor(), true, &body);
+            let mut reassembler = Reassembler::new();
+            assert!(reassembler
+                .push_bound(4, pieces.remove(0), TIMEOUT, now, Some(session))
+                .unwrap()
+                .is_none());
+            let (call, bound) = reassembler
+                .push_bound(4, pieces.remove(0), TIMEOUT, now, last)
+                .unwrap()
+                .unwrap();
+            assert_eq!(call.body, body);
+            assert!(bound == last.filter(|last| *last == session));
+        }
+    }
 
     #[test]
     fn reassembles_out_of_order_and_ignores_duplicates() {
