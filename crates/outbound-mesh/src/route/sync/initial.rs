@@ -224,8 +224,10 @@ impl RouteSync {
     /// Check the current candidate before persistence. The caller still
     /// rechecks occupancy and local routing before enabling the data plane.
     pub fn initial_sync_ready(&mut self) -> bool {
-        let auto = self.own.profile_auto_addrs;
-        if !self.profile_sync || self.conflict || (auto.ipv4.is_none() && auto.ipv6.is_none()) {
+        // The barrier concerns neighbours only. A node that has not chosen an
+        // address yet (the candidate is derived after the barrier) is ready
+        // when every neighbour, possibly none, has completed the sync.
+        if !self.profile_sync || self.conflict {
             return false;
         }
         let peers: Vec<_> = self.sessions.keys().copied().collect();

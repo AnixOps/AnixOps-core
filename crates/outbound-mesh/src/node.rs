@@ -663,9 +663,10 @@ fn own_info(
     static_key: &KeyPair,
     advertise: &[IpNet],
 ) -> RoutePeerInfo {
+    let pending = settings.auto_pending(true);
     let ipv4 = match settings.address.address() {
-        IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(_) => None,
+        IpAddr::V4(v4) if !pending => Some(v4),
+        _ => None,
     };
     let ipv6 = settings.address_v6.and_then(|net| match net.address() {
         IpAddr::V6(v6) => Some((v6, u32::from(net.prefix()))),
@@ -689,7 +690,11 @@ fn own_info(
         version_string: VERSION_STRING.into(),
         features: FeatureFlags::ours(relays, direct),
         route_id: identity.route_id,
-        network_length: u32::from(settings.address.prefix()),
+        network_length: if pending {
+            0
+        } else {
+            u32::from(settings.address.prefix())
+        },
         ipv6,
         noise_pubkey: match settings.security {
             SecurityMode::ForwardSecrecy => static_key.public().to_vec(),
@@ -1578,6 +1583,7 @@ impl Node {
                 self.actions.push_back(Action::Send { conn, packet: pong });
             }
             packet_type::PONG => self.pong(conn, &inbound.payload, now),
+            packet_type::DATA if self.data_closed() => self.counters.refused_incoming += 1,
             packet_type::DATA => match self.routes.check_incoming(PeerId(from), &inbound.payload) {
                 Ok(()) => {
                     self.direct.note_traffic(from, now);
@@ -1717,6 +1723,10 @@ impl Node {
     /// A broadcast or multicast goes to every direct neighbour, addressed
     /// to each of them, and is not relayed further (spec §15.3).
     pub fn send_ip(&mut self, packet: &[u8], now: Instant) -> Result<(), Denied> {
+        if self.data_closed() {
+            self.counters.refused_outgoing += 1;
+            return Err(Denied::NoRoute);
+        }
         // Queries to the network's resolver address are answered here and
         // never routed (spec §15.9.2 item 8).
         if let Some(replies) = self.resolver.handle(packet, &self.names, now) {
@@ -1886,6 +1896,7 @@ impl Node {
 
         self.standby_round(now);
         self.update_advertising(now);
+        self.drive_profile_addresses(now);
         self.push_sync(now, unix_now);
         self.poll_snapshots(now);
         let closed = self.sync.take_graph_timeouts();
@@ -2390,6 +2401,7 @@ fn fair_share(lists: &[Vec<IpNet>], limit: usize) -> (Vec<IpNet>, usize) {
 }
 
 mod advertise;
+mod auto_address;
 mod paths;
 mod punch;
 mod rpc;

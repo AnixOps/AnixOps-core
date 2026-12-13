@@ -47,7 +47,32 @@ pub fn is_intranet_address(address: IpAddr) -> bool {
 /// so `0.0.0.0/0`, `10.0.0.0/7` or `172.0.0.0/8` are refused even though
 /// they include private addresses.
 pub fn is_intranet_network(net: &IpNet) -> bool {
+    #[cfg(test)]
+    if DOCUMENTATION.with(std::cell::Cell::get)
+        && [
+            "192.0.2.0/24",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "2001:db8::/32",
+        ]
+        .iter()
+        .any(|range| IpNet::parse(range).is_some_and(|range| range.covers(net)))
+    {
+        return true;
+    }
     ranges().any(|range| range.covers(net))
+}
+
+#[cfg(test)]
+thread_local! {
+    static DOCUMENTATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test only, for the calling thread: lets networks from the documentation
+/// ranges pass as intranet, so tests need no real private addresses.
+#[cfg(test)]
+pub(crate) fn admit_documentation_networks() {
+    DOCUMENTATION.with(|flag| flag.set(true));
 }
 
 #[cfg(test)]

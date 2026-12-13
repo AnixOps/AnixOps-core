@@ -53,6 +53,9 @@ pub(super) struct ProfileSync {
     links: BTreeMap<u32, ConnId>,
     /// Identity renewal closes all links before the new round can begin.
     awaiting_reconnect: bool,
+    /// The address acquisition state for the status.
+    pub(super) status: Option<crate::profile_address::Status>,
+    pub(super) runtime: Option<crate::profile_address::Runtime>,
 }
 
 impl Node {
@@ -116,6 +119,9 @@ impl Node {
         self.profile_sync.awaiting_reconnect =
             had_neighbours && (auto.ipv4.is_some() || auto.ipv6.is_some());
         self.profile_sync.links.clear();
+        // The address was announced under the old identity: close the data
+        // plane until the new round completes (§15.10.3 item 5).
+        self.install_profile_addresses([None; 2]);
         self.sync = RouteSync::new(own, now);
         self.sync.set_admitted(admitted_keys(&self.settings));
         if profile {

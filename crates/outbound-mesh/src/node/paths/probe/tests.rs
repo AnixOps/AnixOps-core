@@ -39,6 +39,7 @@ fn fixture_with_edges(edges: &[(usize, usize)]) -> (Node, Instant) {
         cipher: Cipher::Aes128Gcm,
         address: IpNet::parse("192.0.2.1/24").unwrap(),
         address_v6: IpNet::parse("2001:db8::1/64"),
+        auto_address: None,
         role: Role::Full,
         hostname: Some("sample-source".to_owned()),
         mtu: 1400,

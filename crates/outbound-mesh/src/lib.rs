@@ -84,7 +84,6 @@ pub mod packet;
 pub mod paths;
 pub mod policy;
 pub mod proactive;
-#[cfg(feature = "runtime")]
 pub mod profile_address;
 pub mod punch_limit;
 pub mod region;

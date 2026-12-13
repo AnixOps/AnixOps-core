@@ -4,6 +4,7 @@ use crate::rpc::packet::split;
 use crate::rpc::snapshot::{self, Snapshot};
 
 mod identity;
+mod runtime;
 
 fn profile_settings(address: &str) -> MeshSettings {
     MeshSettings {
@@ -14,6 +15,7 @@ fn profile_settings(address: &str) -> MeshSettings {
         cipher: Default::default(),
         address: IpNet::parse(address).unwrap(),
         address_v6: None,
+        auto_address: None,
         role: Role::Full,
         hostname: None,
         mtu: 1400,
