@@ -1457,12 +1457,10 @@ fn an_rpc_body_over_four_mebibytes_is_not_sent() {
     let mut net = Net::new(&["10.144.0.1/24", "10.144.0.2/24"], true);
     net.link(0, 1);
     net.settle();
-    let now = net.now;
     let node = &mut net.nodes[0];
-    while node.poll_action().is_some() {}
     let descriptor = node.descriptor(ROUTE_SERVICE, METHOD_SYNC_ROUTE_INFO);
     let body = vec![0; MAX_RPC_BODY + 1];
-    node.send_rpc(101, 1, &descriptor, (true, None), &body, now);
+    node.send_rpc(101, 1, &descriptor, (true, None), &body, net.now);
     assert_eq!(node.counters().oversize_rpc, 1);
     assert!(node.poll_action().is_none());
 }
@@ -2142,8 +2140,7 @@ fn route_sync_answers_count_only_from_the_connection_neighbour() {
     }
     .encode();
     let dropped = net.nodes[0].counters().dropped;
-    let now = net.now;
-    net.nodes[2].send_rpc(100, transaction, &descriptor, (false, None), &body, now);
+    net.nodes[2].send_rpc(100, transaction, &descriptor, (false, None), &body, net.now);
     net.settle();
     assert_eq!(net.nodes[0].counters().dropped, dropped + 1);
     assert!(net.nodes[0].calls.contains_key(&transaction));
