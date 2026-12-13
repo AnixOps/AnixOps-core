@@ -36,14 +36,39 @@ fn only_the_registered_member_is_translated_and_only_within_its_target() {
 
     let attempts: [(Ingress, IpAddr, IpAddr, Reject); 5] = [
         // 其他成员借用登记编号。
-        (ingress(OTHER, id), host4(), remote4(), Reject::NotAuthorized),
+        (
+            ingress(OTHER, id),
+            host4(),
+            remote4(),
+            Reject::NotAuthorized,
+        ),
         // 没有登记。
-        (ingress(A, id + 1), host4(), remote4(), Reject::NotAuthorized),
+        (
+            ingress(A, id + 1),
+            host4(),
+            remote4(),
+            Reject::NotAuthorized,
+        ),
         // 目的不在登记的目标内：不是开放代理。
-        (ingress(A, id), host4(), ip("192.0.2.51"), Reject::OutOfScope),
-        (ingress(A, id), host4(), ip("203.0.113.77"), Reject::OutOfScope),
+        (
+            ingress(A, id),
+            host4(),
+            ip("192.0.2.51"),
+            Reject::OutOfScope,
+        ),
+        (
+            ingress(A, id),
+            host4(),
+            ip("203.0.113.77"),
+            Reject::OutOfScope,
+        ),
         // 伪造源地址。
-        (ingress(A, id), ip("198.51.100.99"), remote4(), Reject::OutOfScope),
+        (
+            ingress(A, id),
+            ip("198.51.100.99"),
+            remote4(),
+            Reject::OutOfScope,
+        ),
     ];
     for (ingress, src, dst, expected) in attempts {
         let mut packet = udp(src, dst, (6000, 53));
@@ -102,7 +127,13 @@ fn return_path_checks_the_lease_even_before_the_sweep() {
     translate_forward(&mut table, &leases, ingress, owns, &mut packet, t0).unwrap();
     let mut reply = udp(remote6(), local6(), (53, 5000));
     let returned = translate_return(&mut table, &leases, B, local6(), &mut reply, t0).unwrap();
-    assert_eq!(returned, Returned { registration: id, member: A });
+    assert_eq!(
+        returned,
+        Returned {
+            registration: id,
+            member: A
+        }
+    );
     assert_eq!(check(&reply), (remote6(), host6(), (53, 5000)));
     leases.revoke(A, id);
     let mut late = udp(remote6(), local6(), (53, 5000));
@@ -110,4 +141,3 @@ fn return_path_checks_the_lease_even_before_the_sweep() {
     assert_eq!(result, Err(Reject::NotAuthorized));
     assert_eq!(table.len(), 0);
 }
-

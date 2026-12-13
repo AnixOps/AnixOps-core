@@ -565,9 +565,9 @@ pub fn translate_return(
     now: Instant,
 ) -> Result<Returned, Reject> {
     let live = |registration, member, peer| {
-        leases.lookup(registration, now).is_some_and(|lease| {
-            lease.owner == member && lease.destination == Some(peer)
-        })
+        leases
+            .lookup(registration, now)
+            .is_some_and(|lease| lease.owner == member && lease.destination == Some(peer))
     };
     nat.reverse(packet, local, sender, live, now)
 }
