@@ -11,6 +11,7 @@ use crate::wire::header::{
 };
 
 pub mod leases;
+pub mod nat;
 pub mod registration;
 
 /// Encapsulation version this node speaks (spec §17.2.5).
