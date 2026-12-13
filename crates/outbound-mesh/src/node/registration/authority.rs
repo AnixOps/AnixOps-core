@@ -1,16 +1,18 @@
 //! 将途经点的授权与租约绑定到同一生效点。
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-#[cfg(feature = "runtime")]
 use std::time::Instant;
 
 use crate::config::BidirectionalWaypoint;
 use crate::node::Node;
 use crate::waypoint::leases::Leases;
+use crate::waypoint::nat::NatTable;
 
 pub(crate) struct WaypointAuthority {
     pub(crate) config: BidirectionalWaypoint,
     pub(crate) leases: Leases,
+    /// 与租约同一把锁保护，登记消失时同步清除映射。
+    pub(crate) nat: NatTable,
 }
 
 impl WaypointAuthority {
@@ -22,6 +24,7 @@ impl WaypointAuthority {
         Self {
             config,
             leases: Leases::default(),
+            nat: NatTable::default(),
         }
     }
 
@@ -35,6 +38,14 @@ impl WaypointAuthority {
                     .any(|grant| super::grant_allows(grant, identity, target))
         });
         self.config = value;
+        self.sync_nat(now);
+    }
+
+    /// 清除登记已撤销、过期或失去授权的映射。每次租约变化后在同一把锁内调用。
+    pub(crate) fn sync_nat(&mut self, now: Instant) {
+        let leases = &self.leases;
+        self.nat
+            .retain_registrations(|id| leases.lookup(id, now).is_some(), now);
     }
 }
 

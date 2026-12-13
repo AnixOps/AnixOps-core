@@ -78,9 +78,9 @@ impl Node {
         match method {
             RPC_REVOKE => {
                 let Revoke(id) = Revoke::decode(body).ok_or(RpcError::Decode)?;
-                self.waypoint_authority()
-                    .leases
-                    .revoke(session.identity, id);
+                let mut authority = self.waypoint_authority();
+                authority.leases.revoke(session.identity, id);
+                authority.sync_nat(now);
                 Ok(Vec::new())
             }
             RPC_REGISTER => {

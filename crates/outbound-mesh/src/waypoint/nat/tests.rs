@@ -3,6 +3,8 @@ use std::net::IpAddr;
 use super::testkit::{check, echo, host4, host6, ip, local4, local6, remote4, remote6, tcp, udp};
 use super::*;
 
+mod leases;
+
 const A: [u8; 32] = [1; 32];
 const B: [u8; 32] = [2; 32];
 const OTHER: [u8; 32] = [3; 32];

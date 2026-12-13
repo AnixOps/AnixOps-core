@@ -1,7 +1,8 @@
 //! 末端途经点的源地址转换与连接表，见协议 §17.2.9「地址转换与回程」「连接表与超时」。
 //!
-//! 表只在内存中。登记撤销、过期或失去授权时，调用方用 [`NatTable::retain_registrations`]
-//! 同步清除其映射并留下只丢包的退役记录；与租约的绑定在后续部分加入。
+//! 表只在内存中，与租约放在同一把锁内：[`translate_forward`] 与 [`translate_return`]
+//! 在每次转换前复核登记，登记撤销、过期或失去授权时（见 `WaypointAuthority::sync_nat`）
+//! 同步清除其映射并留下只丢包的退役记录。
 //! 本模块尚未接入数据面，双向能力位仍关闭。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +10,9 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+
+use super::leases::Leases;
+use super::registration::Target;
 
 pub mod packet;
 
@@ -76,7 +80,7 @@ impl Budget {
 
 /// 一条映射所属的登记，由已核实的租约给出。
 #[derive(Clone, Copy, Debug)]
-pub struct Origin {
+pub(crate) struct Origin {
     pub registration: u64,
     pub member: [u8; 32],
     pub peer: [u8; 32],
@@ -311,7 +315,7 @@ impl NatTable {
 
     /// 去程：把发起方的包源地址改为 `local`。调用方须已核实登记、成员、
     /// 目标范围与源地址归属，本函数只维护映射。
-    pub fn forward(
+    pub(crate) fn forward(
         &mut self,
         packet: &mut [u8],
         origin: Origin,
@@ -437,7 +441,7 @@ impl NatTable {
 
     /// 回程：按反向键查表，要求组网发送方为登记的目的节点，还原目的地址与端口。
     /// `live` 复核登记仍有效，失效时清除其映射并拒绝。
-    pub fn reverse(
+    pub(crate) fn reverse(
         &mut self,
         packet: &mut [u8],
         local: IpAddr,
@@ -501,6 +505,71 @@ fn remote_port(flow: &Flow) -> u16 {
         Proto::Echo => 0,
         _ => flow.dst_port,
     }
+}
+
+/// 一份去程包的已认证入口：握手验证的发起成员身份、包携带的登记编号，
+/// 以及 W 在本网络的同族虚拟地址。
+#[derive(Clone, Copy)]
+pub struct Ingress {
+    pub sender: [u8; 32],
+    pub registration: u64,
+    pub local: IpAddr,
+}
+
+/// 去程入口：仅转换持有有效双向登记的成员发往其登记目标的包。
+///
+/// - `ingress.sender` 须为登记所有者，登记须未过期且已绑定目的身份；
+/// - 包的目的地址须恰是登记的主机目标；
+/// - `owns_source` 核实源地址属于该成员的虚拟地址或其获准通告的网段。
+///
+/// 任何一项不满足都不产生映射，也不改写包，包不会改走其他路径。
+pub fn translate_forward(
+    nat: &mut NatTable,
+    leases: &Leases,
+    ingress: Ingress,
+    owns_source: impl Fn(IpAddr) -> bool,
+    packet: &mut [u8],
+    now: Instant,
+) -> Result<(), Reject> {
+    let Ingress {
+        sender,
+        registration,
+        local,
+    } = ingress;
+    let lease = leases
+        .lookup(registration, now)
+        .filter(|lease| lease.owner == sender)
+        .ok_or(Reject::NotAuthorized)?;
+    let peer = lease.destination.ok_or(Reject::NotAuthorized)?;
+    let (Target::Peer(target) | Target::Subnet(target)) = lease.request.target;
+    let parsed = packet::parse(packet).map_err(Reject::Unsupported)?;
+    if parsed.flow.dst != target || !owns_source(parsed.flow.src) {
+        return Err(Reject::OutOfScope);
+    }
+    let origin = Origin {
+        registration,
+        member: sender,
+        peer,
+    };
+    nat.forward(packet, origin, local, now)
+}
+
+/// 回程入口：`sender` 为本次组网发包方（须为登记的目的节点）。
+/// 命中映射后再次核对登记仍有效，失效时清除映射并拒绝。
+pub fn translate_return(
+    nat: &mut NatTable,
+    leases: &Leases,
+    sender: [u8; 32],
+    local: IpAddr,
+    packet: &mut [u8],
+    now: Instant,
+) -> Result<Returned, Reject> {
+    let live = |registration, member, peer| {
+        leases
+            .lookup(registration, now)
+            .is_some_and(|lease| lease.owner == member && lease.destination == Some(peer))
+    };
+    nat.reverse(packet, local, sender, live, now)
 }
 
 #[cfg(test)]

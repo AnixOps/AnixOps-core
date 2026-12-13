@@ -103,6 +103,7 @@ impl Node {
                     && destination.is_some()
                     && self.registration_target(request).ok() == destination
             });
+        authority.sync_nat(now);
     }
 
     pub(in crate::node) fn check_mesh_delivery(
