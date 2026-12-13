@@ -139,7 +139,7 @@ fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::
 mod tests {
     use serde_json::json;
 
-    use super::super::{encode_key, tests::base, MeshConfig, SecurityMode};
+    use super::super::{encode_key, tests::base, MeshConfig, NodeConfig, SecurityMode};
     use super::*;
 
     fn settings() -> MeshSettings {
@@ -147,6 +147,31 @@ mod tests {
             .unwrap()
             .validate()
             .unwrap()
+    }
+
+    #[test]
+    fn legacy_node_sequence_preserves_instance_id_and_defaults_waypoint() {
+        let node: NodeConfig = serde_json::from_value(json!([
+            "192.0.2.10/24",
+            null,
+            "access",
+            [],
+            [],
+            null,
+            "orchard",
+            null,
+            null,
+            null,
+            null,
+            "fixture-device-a"
+        ]))
+        .unwrap();
+
+        assert_eq!(node.hostname.as_deref(), Some("orchard"));
+        assert!(node.private_key.is_none());
+        assert_eq!(node.instance_id.as_deref(), Some("fixture-device-a"));
+        assert!(!node.bidirectional_waypoint.0.enabled);
+        assert!(node.bidirectional_waypoint.0.grants.is_empty());
     }
 
     #[test]

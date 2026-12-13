@@ -1,0 +1,259 @@
+//! The visible path of a single destination lookup (spec §14.1).
+
+use super::*;
+use crate::legacy::cipher::TAIL_LEN;
+use crate::{ProbeDestination, ProbeHop, ProbeHopKind, ProbePath};
+
+impl Node {
+    /// Resolves the path for a packet of `packet_len` bytes, including its IP
+    /// header. Call for each request. The result can change with the route
+    /// table, connections or the effective path, and authorizes no traffic.
+    pub fn probe_path(
+        &self,
+        destination: IpAddr,
+        packet_len: usize,
+        now: Instant,
+    ) -> Option<ProbePath> {
+        let destination = destination.to_canonical();
+        if self.routes.is_flood(destination) {
+            return None;
+        }
+        let distances = std::cell::OnceCell::new();
+        let peer = self
+            .routes
+            .lookup_by(destination, |peer| {
+                distances
+                    .get_or_init(|| self.sync.topology().hop_counts(self.local.id))
+                    .get(&peer.0)
+                    .copied()
+            })
+            .ok()?;
+        let owner = self.routes.peer(peer)?;
+        let member = self.is_member_address(destination);
+        let kind = if member {
+            ProbeDestination::Member
+        } else {
+            ProbeDestination::Advertised
+        };
+        let outbound = if self.paths.paths().is_empty() {
+            PathRoute::Default
+        } else {
+            self.paths.probe_route(
+                destination,
+                member,
+                peer.0,
+                owner.addresses,
+                &facts!(self),
+                now,
+            )
+        };
+        let outbound = self.probe_outbound_route(peer.0, outbound, packet_len, now);
+        let same_family = |address: &IpAddr| address.is_ipv6() == destination.is_ipv6();
+        self.probe_route(peer.0, kind, outbound, |hop| {
+            if member && hop == peer.0 {
+                return Some(destination);
+            }
+            if hop == self.local.id {
+                let local = self.settings.local_addresses();
+                return local.into_iter().find(same_family);
+            }
+            self.routes
+                .peer(PeerId(hop))?
+                .addresses
+                .iter()
+                .copied()
+                .find(same_family)
+        })
+    }
+
+    fn probe_outbound_route(
+        &self,
+        peer: u32,
+        route: PathRoute,
+        packet_len: usize,
+        now: Instant,
+    ) -> PathRoute {
+        let usable = match &route {
+            PathRoute::Encapsulate(waypoints) => {
+                self.encrypted()
+                    && self.probe_can_seal(peer, now)
+                    && packet_len
+                        .checked_add(HEADER_LEN + TAIL_LEN)
+                        .is_some_and(|inner| {
+                            inner <= waypoint::MAX_OUTER
+                                && waypoint::fits(inner, waypoints.len().saturating_sub(1))
+                        })
+            }
+            PathRoute::FirstHop(neighbour) => {
+                self.is_neighbour(*neighbour) && self.probe_can_seal(peer, now)
+            }
+            PathRoute::Default => true,
+        };
+        if usable {
+            route
+        } else {
+            PathRoute::Default
+        }
+    }
+
+    fn probe_can_seal(&self, peer: u32, now: Instant) -> bool {
+        if self.settings.security != SecurityMode::ForwardSecrecy {
+            return true;
+        }
+        let key = SessionKey {
+            namespace: if self.is_neighbour(peer) {
+                Namespace::Direct
+            } else {
+                Namespace::Relay
+            },
+            network: self.settings.network_name.clone(),
+            peer_id: peer,
+        };
+        self.sessions
+            .get(&key)
+            .is_some_and(|session| session.sender.can_seal(now))
+    }
+
+    fn probe_route(
+        &self,
+        peer: u32,
+        destination_kind: ProbeDestination,
+        outbound: PathRoute,
+        address_of: impl Fn(u32) -> Option<IpAddr>,
+    ) -> Option<ProbePath> {
+        let mut graph = ProbeGraph {
+            node: self,
+            next_hops: BTreeMap::new(),
+        };
+        let mut first_header = NodeHeader::new(self.local.id, peer, packet_type::DATA, 0);
+        if self.settings.route_policy == RoutePolicy::Latency {
+            first_header.flags |= flags::LATENCY_FIRST;
+        }
+        let mut header = first_header;
+        let mut from = self.local.id;
+        let mut ids = Vec::new();
+        let mut waypoints = Vec::new();
+        match outbound {
+            PathRoute::Default => {}
+            PathRoute::FirstHop(neighbour) => {
+                ids.push(neighbour);
+                from = neighbour;
+                if from != peer && !header.relay() {
+                    return None;
+                }
+            }
+            PathRoute::Encapsulate(sequence) => {
+                for waypoint in sequence {
+                    if from == waypoint {
+                        return None;
+                    }
+                    graph.walk(from, waypoint, &mut header, &mut ids)?;
+                    waypoints.push(ids.len() - 1);
+                    if !header.relay() {
+                        return None;
+                    }
+                    from = waypoint;
+                }
+            }
+        }
+        graph.walk(from, peer, &mut header, &mut ids)?;
+        let last = ids.len().checked_sub(1)?;
+        let hops = ids
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| {
+                let kind = if index == last {
+                    match destination_kind {
+                        ProbeDestination::Member => ProbeHopKind::Destination,
+                        ProbeDestination::Advertised => ProbeHopKind::Gateway,
+                    }
+                } else if waypoints.contains(&index) {
+                    ProbeHopKind::Waypoint
+                } else {
+                    let mut echo = Vec::new();
+                    let mut echo_header = first_header;
+                    let prefix_matches = graph
+                        .walk(self.local.id, id, &mut echo_header, &mut echo)
+                        .is_some()
+                        && echo == ids[..=index];
+                    ProbeHopKind::Relay { prefix_matches }
+                };
+                ProbeHop {
+                    address: address_of(id),
+                    measured_rtt: self.probe_link_rtt(&ids, index),
+                    kind,
+                }
+            })
+            .collect();
+        Some(ProbePath {
+            hops,
+            destination_hop: ids.len()
+                + usize::from(destination_kind == ProbeDestination::Advertised),
+            destination_kind,
+        })
+    }
+
+    fn probe_link_rtt(&self, ids: &[u32], index: usize) -> Option<Duration> {
+        let to = ids[index];
+        if index == 0 {
+            return self.latency(to);
+        }
+        let from = ids[index - 1];
+        let edge = |a, b| {
+            let ms = *self.peer_map.map.get(&a)?.get(&b)?;
+            u64::try_from(ms).ok().map(Duration::from_millis)
+        };
+        edge(from, to).or_else(|| edge(to, from))
+    }
+}
+
+struct ProbeGraph<'a> {
+    node: &'a Node,
+    next_hops: BTreeMap<(u32, u32, bool), Option<u32>>,
+}
+
+impl ProbeGraph<'_> {
+    fn walk(
+        &mut self,
+        mut from: u32,
+        to: u32,
+        header: &mut NodeHeader,
+        out: &mut Vec<u32>,
+    ) -> Option<()> {
+        while from != to {
+            from = self.next(from, to, header.has(flags::LATENCY_FIRST))?;
+            out.push(from);
+            if from != to && !header.relay() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn next(&mut self, from: u32, to: u32, latency: bool) -> Option<u32> {
+        if from == self.node.local.id {
+            let conn = self.node.next_hop_conn(to, latency)?;
+            return self.node.conns.get(&conn)?.peer;
+        }
+        let topology = self.node.sync.topology();
+        if topology.linked(from, to) {
+            return Some(to);
+        }
+        let metric = if latency {
+            Metric::Latency
+        } else {
+            Metric::Hops
+        };
+        let map = &self.node.peer_map.map;
+        let key = (from, to, latency);
+        *self.next_hops.entry(key).or_insert_with(|| {
+            topology.next_hop(from, to, metric, |a, b| {
+                let ms = *map.get(&a)?.get(&b)?;
+                u64::try_from(ms).ok()
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

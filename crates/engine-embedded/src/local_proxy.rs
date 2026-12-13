@@ -213,11 +213,11 @@ impl LocalProxy {
             .unwrap_or_default()
     }
 
-    /// Answers one [`control`] request, such as the connection list. The
-    /// local proxy runs no mesh networks: `capabilities` answers
-    /// `"mesh": false` and every `mesh_*` command `unsupported`.
+    /// Answers one [`control`] request, such as the connection list.
+    /// This entry point has no host staging support, so both capabilities
+    /// queries report `"mesh": false` and mesh commands return `unsupported`.
     pub fn control_json(&self, request: &[u8]) -> Result<Vec<u8>, RuntimeError> {
-        if let Some(answer) = crate::feature_control(request, false) {
+        if let Some(answer) = crate::local_proxy_feature_control(request) {
             return answer;
         }
         let replay = self.replay_proxy.control(request, |decrypt| {
