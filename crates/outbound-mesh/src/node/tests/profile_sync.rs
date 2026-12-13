@@ -125,7 +125,14 @@ fn receive_snapshot(
     let descriptor = local.descriptor(snapshot::SERVICE, snapshot::METHOD);
     let rng = SystemRandom::new();
     for piece in split(101, 100, transaction, &descriptor, false, &body) {
-        local.rpc_piece(101, Some(connection), &piece.encode(), &rng, now);
+        let payload = piece.encode();
+        let inbound = crate::link::Inbound {
+            header: NodeHeader::new(101, 100, packet_type::RPC_RESP, payload.len() as u32),
+            payload,
+            was_encrypted: false,
+            relay_session: false,
+        };
+        local.rpc_piece(&inbound, Some(connection), &rng, now);
     }
 }
 

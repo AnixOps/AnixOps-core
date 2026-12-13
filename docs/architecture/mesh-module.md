@@ -295,6 +295,17 @@
 
 退出最后一个网络时仅撤下组网路由与 DNS，保持代理监听；关闭代理但保留组网时转为仅组网设置。切换到全量 TUN 或切回时按所选模式重新提交完整设置，若扩展重启则按前述接手规则恢复会话，拒收旧实例回调。客户端源码见 `apps/ios/Sources/NetworkCorePacketTunnel/PacketTunnelProvider.swift` 及同级 `NetworkCoreBridge/` 下的 `TrafficTakeover.swift`、`MeshTunnel.swift` 和 `TunnelSettingsWriter.swift`。
 
+### 实施切片（C1–C4）
+
+| 切片 | 内容 |
+|---|---|
+| C1 | 扩展能力应答、授权校验与候选配置预检（`lib.rs`、`config.rs`）。 |
+| C2 | 引擎侧适配器生命周期（`mesh_coexist.rs`）：宿主操作的固定顺序（建卡、入站防火墙、路由、分域 DNS），计划校验（路由只能落在组网范围内且不含默认路由及其拆分，DNS 只解析组网后缀，DNS 服务器须在组网范围内），TUN、仅组网、本地代理、本地代理加组网之间的切换，失败回退（回到仅代理、保持阻断、不回落到默认路由或普通 DNS）。模式切换不停止组网引擎，仅组网与组合模式共用同一网卡，其余切换递增代次后交接。 |
+| C3 | Windows、Linux 的 `AdapterHost` 实现：系统服务建卡、网卡级阻止规则、链路级分域 DNS、`policy_override` 检测与真实网卡的 CI 作业。 |
+| C4 | macOS「仅系统代理」的扩展内仅组网隧道设置与入站防火墙，以及用实际宿主启用扩展能力应答。 |
+
+C2 只提供引擎内的状态机和宿主接口，不替换任何现有宿主的行为。C2 阶段没有宿主声明共存，因此既有宿主的能力应答和代理流量保持不变；C3、C4 接入宿主后才声明 `mesh_local_proxy`。
+
 ### T4b 与 T11 验收（仅在 CI 运行）
 
 1. 扩展[授权合同](../../crates/engine-embedded/tests/allow_mesh.rs)和[本地代理合同](../../crates/engine-embedded/tests/local_proxy.rs)。覆盖未编入组网、缺省授权、旧请求和旧应答、已授权但未加入。以无组网出站的运行中代理验证首次加入前仅在声明支持时注入 `region_info`，缺少必需能力时停止暂存，再验证候选快照、提交、撤销和过期凭据。同一配置重试时拒绝旧回执，跨网络或跨代次复用凭据时拒绝提交。确认监听与不受组网影响的现有连接持续运行、对外命令在 `ready` 前不可用，且临时代理无法接管组网。
