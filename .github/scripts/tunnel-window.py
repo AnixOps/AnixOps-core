@@ -76,26 +76,98 @@ def check_delay():
             raise RuntimeError("outbound echo did not traverse the delayed path")
 
 
+def ss_sockets(field, port):
+    # One dict per matching socket: Recv-Q plus the TCP_INFO counters. Never
+    # keep endpoints or raw ss output.
+    out = subprocess.check_output(
+        ["ss", "-Htin", "state", "established", field, "=", f":{port}"],
+        text=True, timeout=3,
+    )
+    sockets = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            queues = re.match(r"\s*(?:[A-Za-z-]+\s+)?(\d+)\s+(\d+)\s", line)
+            sockets.append({"recvq": int(queues.group(1)) if queues else 0})
+        elif sockets:
+            sockets[-1].update(parse_info(line))
+    return sockets
+
+
+def parse_info(line):
+    pattern = (r"\b(bytes_sent|bytes_retrans|bytes_acked|snd_wnd|snd_cwnd|cwnd|"
+               r"rcv_space|busy|rwnd_limited|sndbuf_limited):(\d+)")
+    info = {k: int(v) for k, v in re.findall(pattern, line)}
+    # rwnd_limited:5000ms(27.8%) -> percent of busy time, as ss reports it.
+    for key in ("rwnd_limited", "sndbuf_limited"):
+        found = re.search(rf"\b{key}:\d+ms\(([\d.]+)%\)", line)
+        if found:
+            info[key + "_pct"] = float(found.group(1))
+    rtt = re.search(r"\brcv_rtt:([\d.]+)", line)
+    if rtt:
+        info["rcv_rtt"] = float(rtt.group(1))
+    return info
+
+
 def sample_sender(port, upload, stop):
-    # Only the sender on the delayed leg. Never print endpoints or raw ss output.
-    field = "dport" if upload else "sport"
+    # Sender: the socket on the delayed leg. Receiver: the other end of the
+    # same connection (the opposite port field). Never print endpoints.
+    field, peer_field = ("dport", "sport") if upload else ("sport", "dport")
     peak = window = cwnd = retrans = 0
+    series, final = [], {}
+    begin = time.monotonic()
     while not stop.wait(0.1):
-        info = subprocess.check_output(
-            ["ss", "-Htin", "state", "established", field, "=", f":{port}"],
-            text=True, timeout=3,
-        )
-        for line in info.splitlines():
-            pattern = r"(bytes_sent|bytes_retrans|bytes_acked|snd_wnd|cwnd):(\d+)"
-            counters = {k: int(v) for k, v in re.findall(pattern, line)}
-            if "bytes_sent" in counters and "bytes_acked" in counters:
+        now = time.monotonic() - begin
+        row = {"t": now}
+        for sock in ss_sockets(field, port):
+            if "bytes_sent" in sock and "bytes_acked" in sock:
                 # Approximate unique sent bytes still awaiting cumulative ACK.
-                sent = counters["bytes_sent"] - counters.get("bytes_retrans", 0)
-                peak = max(peak, sent - counters["bytes_acked"])
-            window = max(window, counters.get("snd_wnd", 0))
-            cwnd = max(cwnd, counters.get("cwnd", 0))
-            retrans = max(retrans, counters.get("bytes_retrans", 0))
-    return peak, window, cwnd, retrans
+                sent = sock["bytes_sent"] - sock.get("bytes_retrans", 0)
+                unacked = sent - sock["bytes_acked"]
+                peak = max(peak, unacked)
+                row.update(acked=sock["bytes_acked"], unacked=unacked)
+            window = max(window, sock.get("snd_wnd", 0))
+            cwnd = max(cwnd, sock.get("cwnd", 0))
+            retrans = max(retrans, sock.get("bytes_retrans", 0))
+            row.update(snd_wnd=sock.get("snd_wnd"), cwnd=sock.get("snd_cwnd"))
+            final.update({k: v for k, v in sock.items() if k != "recvq"})
+        for sock in ss_sockets(peer_field, port):
+            row.update(recvq=sock["recvq"], rcv_space=sock.get("rcv_space"))
+        if "acked" in row:
+            series.append(row)
+    return peak, window, cwnd, retrans, series, final
+
+
+def pct(value):
+    return "n/a" if value is None else f"{value:.1f}"
+
+
+def limits(final, series):
+    # busy is milliseconds; express it against the time the socket was seen.
+    span = series[-1]["t"] * 1000 if series else 0
+    busy = final.get("busy")
+    return (final.get("rwnd_limited_pct"), final.get("sndbuf_limited_pct"),
+            busy * 100 / span if busy is not None and span else None)
+
+
+def classify(rwnd, sndbuf):
+    rwnd, sndbuf = rwnd or 0, sndbuf or 0
+    if max(rwnd, sndbuf) < 50:
+        return "application"
+    return "receiver-window" if rwnd >= sndbuf else "send-buffer"
+
+
+def print_series(label, direction, series, final, limit=200):
+    step = -(-len(series) // limit)
+    print(f"\n#### {label} {direction} time series (limited by "
+          f"{classify(*limits(final, series)[:2])}; rcv_rtt {final.get('rcv_rtt', 'n/a')} ms)\n")
+    print("```")
+    print("t_s bytes_acked unacked snd_wnd cwnd recv_q rcv_space")
+    for row in series[::step]:
+        print(" ".join(str(row.get(k, "n/a")) if k != "t" else f"{row[k]:.1f}"
+                       for k in ("t", "acked", "unacked", "snd_wnd", "cwnd", "recvq", "rcv_space")))
+    print("```", flush=True)
 
 
 def backlog_drops():
@@ -137,15 +209,17 @@ def measure(label, port, upload, blocks=128):
             rate = transfer(upload, blocks)
         finally:
             stop.set()
-        peak, window, cwnd, retrans = sample.result()
+        peak, window, cwnd, retrans, series, final = sample.result()
     drops = backlog_drops() - drops
     kib = rate * RTT / KIB
     direction = "upload" if upload else "download"
     samples = " | ".join(f"{n / KIB:.1f}" if n else "n/a" for n in (peak, window))
     # Diagnostics only (not gated): what the sender's TCP did in this run.
     extra = f"{cwnd} | {retrans / KIB:.1f} | {drops}"
-    print(f"| {label} | {direction} | {rate * 8 / 1e6:.2f} | {kib:.1f} | {samples} | {extra} |", flush=True)
-    return kib
+    rwnd, sndbuf, busy = limits(final, series)
+    limited = f"{pct(rwnd)} | {pct(sndbuf)} | {pct(busy)}"
+    print(f"| {label} | {direction} | {rate * 8 / 1e6:.2f} | {kib:.1f} | {samples} | {extra} | {limited} |", flush=True)
+    return kib, (label, direction, series, final)
 
 
 def capped_sink(listener):
@@ -170,16 +244,16 @@ def control():
         port = listener.getsockname()[1]
         with tunnel("redirect", "sink", port), ThreadPoolExecutor(1) as pool:
             done = pool.submit(capped_sink, listener)
-            kib = measure("64 KiB peer", port, True, blocks=16)
+            kib, _ = measure("64 KiB peer", port, True, blocks=16)
             done.result()
             return kib
 
 
 def main():
     print("### Single flow at 170 ms RTT (64 KiB local TCP windows)\n")
-    print("| Path | Direction | Mbit/s | Delivered KiB/RTT | Peak unacked KiB | Peak peer window KiB | Peak cwnd (segments) | Retransmitted KiB | Backlog drops |")
-    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-    failures = []
+    print("| Path | Direction | Mbit/s | Delivered KiB/RTT | Peak unacked KiB | Peak peer window KiB | Peak cwnd (segments) | Retransmitted KiB | Backlog drops | rwnd_limited % | sndbuf_limited % | busy % |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    failures, details = [], []
     if control() >= 96:
         failures.append("clamped control reached 96 KiB/RTT")
     with child("server") as words:
@@ -189,9 +263,13 @@ def main():
             with tunnel(outbound, key, port):
                 check_delay()
                 for upload in (True, False):
-                    if measure(outbound, port, upload) <= MIN_KIB:
+                    kib, detail = measure(outbound, port, upload)
+                    if kib <= MIN_KIB:
                         direction = "upload" if upload else "download"
                         failures.append(f"{outbound} {direction} <= {MIN_KIB} KiB/RTT")
+                        details.append(detail)
+    for detail in details:
+        print_series(*detail)
     if failures:
         raise SystemExit(", ".join(failures))
 
