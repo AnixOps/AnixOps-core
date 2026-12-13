@@ -179,8 +179,7 @@ fn the_direct_mode_is_checked_like_a_direct_rule() {
     runtime().block_on(async {
         let node = Record::new("vless");
         let direct = Record::new(direct::PROTOCOL);
-        let dispatcher =
-            with_names(Dispatcher::single(node.clone()).with_direct(direct.clone()));
+        let dispatcher = with_names(Dispatcher::single(node.clone()).with_direct(direct.clone()));
         dispatcher.set_mode(Mode::Direct);
         let error = connect(&dispatcher, &ip("127.0.0.1:6379"), phone(false))
             .await
@@ -264,4 +263,4 @@ fn a_redirect_to_a_new_host_is_the_users_choice() {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(direct.seen(), ["127.0.0.1:3000"]);
     });
-    }
+}

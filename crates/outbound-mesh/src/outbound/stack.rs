@@ -813,7 +813,12 @@ impl Instance {
 
     pub(crate) fn release_udp(&self, handle: SocketHandle) {
         let mut core = self.lock();
-        let port = core.stack.sockets.get::<udp::Socket>(handle).endpoint().port;
+        let port = core
+            .stack
+            .sockets
+            .get::<udp::Socket>(handle)
+            .endpoint()
+            .port;
         core.udp_watches.remove(&port);
         core.stack.sockets.remove(handle);
     }

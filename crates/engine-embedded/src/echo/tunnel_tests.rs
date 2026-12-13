@@ -247,7 +247,9 @@ async fn both_mesh_routes_only_report_hops_for_verified_local_sources() {
 }
 
 const APP4: [u8; 4] = [192, 0, 2, 10];
-const APP6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+const APP6: [u8; 16] = [
+    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+];
 const DESTINATION4: [u8; 4] = [192, 0, 2, 9];
 const DESTINATION6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
 
@@ -326,10 +328,7 @@ impl DatagramRecv for Answering {
     }
 }
 
-fn udp_tunnel(
-    managed: bool,
-    answer: Answer,
-) -> (Tunnel, std::sync::mpsc::Receiver<Vec<u8>>) {
+fn udp_tunnel(managed: bool, answer: Answer) -> (Tunnel, std::sync::mpsc::Receiver<Vec<u8>>) {
     let peer: Arc<dyn TcpOutbound> = Arc::new(UdpPeer(answer));
     let routed = routed(BTreeMap::from([("sample-net".to_owned(), peer.clone())]));
     routed.set_resolved_mesh_routes(Arc::new(move |address: IpAddr| {

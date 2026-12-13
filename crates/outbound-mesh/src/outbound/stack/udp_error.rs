@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use engine_outbound::PortUnreachable;
 
 use super::Core;
-use crate::MeshSettings;
 use crate::ping::{checksum, v6_checksum, IPV4_HEADER, IPV6_HEADER};
+use crate::MeshSettings;
 
 /// Datagrams of one flow that may still be answered.
 const MAX_SENT: usize = 8;
@@ -54,7 +54,9 @@ fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
 }
 
 fn v4(bytes: &[u8], at: usize) -> Option<IpAddr> {
-    Some(IpAddr::from(<[u8; 4]>::try_from(bytes.get(at..at + 4)?).ok()?))
+    Some(IpAddr::from(
+        <[u8; 4]>::try_from(bytes.get(at..at + 4)?).ok()?,
+    ))
 }
 
 fn v6(bytes: &[u8], at: usize) -> Option<IpAddr> {
@@ -175,11 +177,7 @@ impl Core {
     }
 
     /// The oldest refusal of `port`, or the waker to call when one comes.
-    pub(super) fn take_udp_notice(
-        &mut self,
-        port: u16,
-        waker: &Waker,
-    ) -> Option<PortUnreachable> {
+    pub(super) fn take_udp_notice(&mut self, port: u16, waker: &Waker) -> Option<PortUnreachable> {
         let watch = self.udp_watches.get_mut(&port)?;
         let notice = watch.notices.pop_front();
         if notice.is_none() {

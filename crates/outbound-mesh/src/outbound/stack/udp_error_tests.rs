@@ -127,7 +127,13 @@ async fn only_the_destinations_own_exact_error_counts() {
         rig.deliver(rig.refusal(&sent, router, sent.len()));
         // Other codes are not a port refusal.
         let other = if ipv6 { (1, 0) } else { (3, 1) };
-        rig.deliver(error_for(&sent, rig.remote.ip(), other.0, other.1, sent.len()));
+        rig.deliver(error_for(
+            &sent,
+            rig.remote.ip(),
+            other.0,
+            other.1,
+            sent.len(),
+        ));
         // A damaged checksum.
         let mut damaged = rig.refusal(&sent, rig.remote.ip(), sent.len());
         let last = damaged.len() - 1;
@@ -189,10 +195,7 @@ async fn an_unwatched_socket_and_a_released_one_keep_nothing() {
     for ipv6 in [false, true] {
         let mut rig = Rig::new(ipv6);
         let plain = UdpHandle::open(&rig.instance, None).unwrap();
-        plain
-            .send_to(b"sample", rig.remote)
-            .await
-            .unwrap();
+        plain.send_to(b"sample", rig.remote).await.unwrap();
         let _ = rig.instance.poll(0);
         let sent = rig.packets.try_recv().unwrap();
         // The packet belongs to the unwatched socket: not taken.
