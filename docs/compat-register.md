@@ -15,10 +15,10 @@
 
 | 路径 | 为什么存在 | 移除条件 | 状态 | 依据 |
 | --- | --- | --- | --- | --- |
-| `crates/outbound-mesh/src/node/registration/authority.rs`、`driver/waypoint.rs` | 每次授权替换返回前同步撤销失效登记。驱动收到的配置通知用于更新本机状态和路由信息版本。业务映射尚未接入 | 接入连接表后在同一生效点同步清除并退役相应映射 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
+| `crates/outbound-mesh/src/node/registration/authority.rs`、`driver/waypoint.rs` | 每次授权替换返回前同步撤销失效登记。驱动收到的配置通知用于更新本机状态和路由信息版本。连接映射尚未接入业务路径 | 接入连接表后在同一生效点同步清除并退役相应映射 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
 | `crates/outbound-mesh/src/paths.rs`、`routes.rs` | 双向子网路径暂按所有实际选中的通告者汇总回落原因，能力未确认优先于途经点列表截短为空，避免状态随报文顺序变化 | T17 第 5d 部分接入按目的维护的 `destinationStates` 和 `scoped`、`mixed` 状态后移除临时汇总 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
 | `crates/outbound-mesh/src/routes/bidirectional.rs`、`node/registration/route.rs` | 普通子网与外部桥接共用路由通告字段，无法核实访问权限的远端子网登记一律拒绝 | 有可信的逐目的依据可区分普通子网与外部桥接，且能核实原成员对外部桥接目的的当前授权后，允许通过核实的目的登记 | 过渡中 | [组网协议 §17.2.9、§19.5](protocols/intranet-mesh.md) |
-| `crates/outbound-mesh/src/paths.rs`、`waypoint.rs`、`waypoint/leases.rs` | 解析并缓存中转对端的字段 4，缺少字段按关闭处理。末端已限制登记容量和速率，发起端租约状态可识别须立即续期的重复登记。按目的发起登记尚未接入，本机应答保持字段 4 为假，业务路径按能力未确认回落 | 登记、双向转发和探测齐备后，按实际结果判定路径并按配置通告能力，保留对旧应答的回落行为 | 过渡中 | [组网协议 §17.2.4、§17.2.9](protocols/intranet-mesh.md) |
+| `crates/outbound-mesh/src/paths.rs`、`waypoint.rs`、`waypoint/leases.rs` | 解析并缓存支持封装的中转对端所声明的字段 4，缺少字段时按关闭处理。末端已限制登记容量和速率，发起端租约状态可识别须立即续期的重复登记。按目的发起登记尚未接入，本机应答保持字段 4 为假，业务路径按能力未确认回落 | 登记、双向转发和探测齐备后，按实际结果判定路径并按配置通告能力，保留对旧应答的回落行为 | 过渡中 | [组网协议 §17.2.4、§17.2.9](protocols/intranet-mesh.md) |
 | `crates/node-runtime/src/mesh.rs`、`apps/mesh-node/src/device_run.rs` | 受管接口同时声明 `mesh_paths` 和 `mesh_path_bidirectional` 才接受双向配置。设备接入入口未声明路径能力，继续拒绝显式双向字段 | 设备接入入口支持并声明两项能力后，改为按协商结果校验 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
 | `apps/mesh-node/openwrt/anixops-mesh/files/etc/init.d/anixops-mesh`、`apps/mesh-node/install/install-linux.sh` | 旧式活动标记尚在时阻止服务启动或安装，保留现场供运维恢复 | 发布的升级支持范围已排除所有仅写旧式标记的版本，且其余受支持的升级路径均要求先完成旧标记清理（含跨版本升级） | 迁移中 | [安装与升级](deploy/mesh-node.md)、[主机目录](deploy/openwrt.md#主机目录)、[清理步骤](manual-intervention.md#旧式主机锁与活动标记清理运维) |
 | `crates/engine-embedded/src/lib.rs`（能力应答）、`crates/engine-embedded/src/local_proxy.rs`（本地代理控制入口） | 普通 `capabilities` 查询保留三字段应答。没有暂存入口的宿主及临时代理收到扩展查询时也沿用该形状，使客户端继续按旧模式处理 | 支持范围内依赖旧应答的调用方全部退役，且已发布的接口版本承诺允许移除 | 保留 | [T23 配置与能力上报](architecture/mesh-module.md#配置与能力上报)、[对外承诺](compatibility-surface.md) |
@@ -27,7 +27,7 @@
 | `crates/config-core/src/routing.rs`（逻辑规则接受 `no-resolve` 选项）；`crates/config-core/src/routing_import.rs`（Clash 等外部规则导入） | 导入外部规则文本时接受其常见写法，导入后按本项目语义处理 | 无移除计划 | 长期保留 | `routing.rs` 注释 |
 | 字段别名：`crates/outbound-vmess/src/factory.rs`、`crates/outbound-trojan/src/factory.rs`、`crates/inbound-transport/src/transport.rs`（`splithttp`、`http_upgrade`）；`crates/config-core/src/raw_documents.rs`（`alter-id`） | 接受外部配置和订阅里的常见别名，避免导入后改名 | 无移除计划 | 长期保留 | 各处 `#[serde(alias = ...)]` |
 | `crates/outbound-mesh/src/node.rs`（`VERSION_STRING = "2.6.4-compat"`） | 路由信息里通告的版本字符串，带 `-compat` 后缀以便与组网规格 §12.3 的对端互通 | 兼容平面退役：内核 1.0.0 之后，自研协议全面替代、不再支持与原版实现互通时 | 保留，退役前任何版本字符串变更须先通过 `mesh-interop` 验证 | `node.rs` 注释（规格 §12.3） |
-| `crates/outbound-mesh/src/profile_address.rs`、`profile_address/**`、`route/profile.rs`、`route/arbitration.rs` | 分阶段引入 Profile 自动选址、通告和仲裁，当前运行入口继续要求固定地址 | 接入初始路由同步屏障、数据面及地址安装，并通过 I22 后移除过渡登记 | 分阶段接入 | [组网协议 §12.3](protocols/intranet-mesh.md#123-routepeerinfo)、[组网协议 §15.10.3](protocols/intranet-mesh.md#15103-自行添加网络profile的自动地址-扩展)、[互通用例 I22](mesh-interop.md#i22-自行添加网络的混合选址r29t14-实现) |
+| `crates/outbound-mesh/src/profile_address.rs`、`profile_address/**`、`route/profile.rs`、`route/arbitration.rs`、`rpc/snapshot.rs`、`route/sync/initial.rs` | 分阶段引入 Profile 自动选址、通告、仲裁与初始路由同步，当前运行入口继续要求固定地址 | 完成运行时接入、数据面及地址安装，并通过 I22 后移除过渡登记 | 分阶段接入 | [组网协议 §12.3](protocols/intranet-mesh.md#123-routepeerinfo)、[组网协议 §15.10.3](protocols/intranet-mesh.md#15103-自行添加网络profile的自动地址-扩展)、[互通用例 I22](mesh-interop.md#i22-自行添加网络的混合选址r29t14-实现) |
 | `crates/mitm-anixops-sys/src/lib.rs`（`AnixOpsCompatProfile`：Portable、Loon、Surge、QuantumultX 严格档）；`crates/mitm-policy/src/loon_plugin.rs`（M3 P0 兼容档） | 按外部脚本和插件生态的行为差异提供兼容档位 | 无移除计划 | 长期保留 | 两处模块注释 |
 
 原生证书续签与密钥轮换的过渡项是 v1 协议的常规授权规则，生命周期与 §2.6、§3.8 相同，实现在 `crates/mesh-native-graph`。
