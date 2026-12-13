@@ -1,6 +1,9 @@
 use super::*;
 use std::net::Ipv4Addr;
 
+#[path = "relay_switch.rs"]
+mod relay_switch;
+
 fn lan() -> IpNet {
     IpNet::parse("203.0.113.1/24").unwrap()
 }

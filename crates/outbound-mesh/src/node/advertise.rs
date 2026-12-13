@@ -19,6 +19,23 @@ impl Node {
         self.refresh_names();
     }
 
+    /// Turns relaying for other nodes on or off while the node runs
+    /// (`mesh_set_relay`, spec §14.2): the route information gets
+    /// `avoid_relay_data` set or cleared (spec §12.3) and a new version,
+    /// so that the members stop or start choosing this node as a relay
+    /// once they have it. Packets for others that still arrive after
+    /// switching off are counted and dropped (spec §14). The caller has
+    /// refused an access node and `node.waypoint_relay` (spec §14.2).
+    pub fn set_relay(&mut self, relay: bool, now: Instant) {
+        if self.settings.relay == relay {
+            return;
+        }
+        self.settings.relay = relay;
+        let mut info = self.sync.own().clone();
+        info.features.avoid_relay_data = !self.relays_for_others();
+        self.sync.set_own(info, now);
+    }
+
     /// Builds the name list again from the settings and the reachable
     /// members' route information; keeps the old one when nothing changed.
     pub(super) fn refresh_names(&mut self) {

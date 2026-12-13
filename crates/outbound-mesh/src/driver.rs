@@ -460,6 +460,8 @@ pub struct Channels {
     pub waypoint_updates: Option<WaypointUpdates>,
     /// 路由策略变化时重新计算路由。
     pub route_policy: watch::Receiver<RoutePolicy>,
+    /// 热替换是否为他人中转（§14.2）。
+    pub relay: watch::Receiver<bool>,
     /// 热替换主机组及其阻止范围（§15.7）。
     pub host_groups: watch::Receiver<HostGroupUpdate>,
     /// 即使与本机网段重叠也显式纳入组网路由的通告子网（§15.4）。
@@ -643,6 +645,7 @@ async fn run_inner(
         mut paths,
         mut waypoint_updates,
         mut route_policy,
+        mut relay,
         mut host_groups,
         mut route_overrides,
         mut foreign_routes,
@@ -950,6 +953,9 @@ async fn run_inner(
                 let policy = *route_policy.borrow_and_update();
                 node.set_route_policy(policy, Instant::now());
                 publish(&snapshots, snapshot(&node, local_read));
+            }
+            Ok(()) = relay.changed() => {
+                node.set_relay(*relay.borrow_and_update(), Instant::now());
             }
             event = event_rx.recv() => {
                 let Some(event) = event else { break };
