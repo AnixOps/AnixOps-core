@@ -120,11 +120,7 @@ pub const FEATURES: &[&str] = &[
     ADDRESS_ALLOCATIONS_FEATURE,
 ];
 
-/// Listed only while host groups are enabled (`mesh_host_groups`; `anixcore`
-/// enables it unless its config says false): the `host_groups` section of a network is then applied
-/// (spec §15.7: gateway and standby gateway advertisement, DNS answers and
-/// reverse zones for the group ranges). Off, an `apply` whose networks
-/// carry a non-empty `host_groups` is refused ([`HOST_GROUPS_DISABLED`]).
+/// 启用后接受宿主组并处理组内路由和名称解析（§15.7）。
 pub const HOST_GROUPS_FEATURE: &str = "mesh_host_groups";
 
 /// The refusal of `host_groups` while host groups are off.
@@ -148,12 +144,7 @@ pub use outbound_mesh::control_device::REGION_REQUEST_FEATURE;
 /// with `external_bridge.routes`) and host group ranges exceed field 5.
 pub const SUBNETS_OVER_LIMIT: &str = "subnets_over_limit";
 
-/// Listed only while custom paths are enabled (`mesh_paths`; `anixcore`
-/// enables it unless its config says false): `routing.paths` is then applied as spec §17.2 asks
-/// (waypoint encapsulation, capability queries, fallback and the `paths`
-/// status), and a changed path list reaches a running network without a
-/// restart (`mesh_set_paths`). Off, a body with `routing.paths` or
-/// `node.waypoint_relay` is refused ([`PATHS_DISABLED`]).
+/// 自定义路径运维开关，关闭时拒绝路径与途经点配置。
 pub const PATHS_FEATURE: &str = "mesh_paths";
 
 /// The refusal of `routing.paths` while custom paths are off.
@@ -1017,9 +1008,7 @@ fn bridge_failure(error: &BridgeApplyError) -> String {
 }
 
 impl ManagedMesh {
-    /// Runs on a task of its own, so that a caller that goes away midway
-    /// does not leave the networks half replaced; the task, not the
-    /// caller, holds the turn, so replacements never overlap.
+    /// 独立任务串行应用整份配置，调用方退出不影响替换。
     fn apply_managed_configuration(
         &self,
         mut networks: Vec<ManagedNetwork>,
@@ -1042,6 +1031,15 @@ impl ManagedMesh {
                 .position(|network| !network.settings.host_groups.is_empty())
             {
                 return Box::pin(async move { Err(host_groups_disabled(index)) });
+            }
+        }
+        for network in &networks {
+            let settings = &network.settings;
+            if settings.bidirectional_waypoint != Default::default()
+                || settings.paths.iter().any(|path| path.bidirectional)
+            {
+                let error = outbound_mesh::status::BIDIRECTIONAL_UNSUPPORTED;
+                return Box::pin(async move { Err(ApplyError::Invalid(error.into())) });
             }
         }
         if !self.paths_enabled() {

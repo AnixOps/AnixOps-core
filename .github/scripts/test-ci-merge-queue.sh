@@ -102,17 +102,46 @@ rm -f "${fx}"/*
 push_env=(EVENT_NAME=push REF_TYPE=branch REF_NAME=main SHA="${sha}")
 expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "API failure is not verified"
 runs() { # conclusion branch event
-  printf '{"workflow_runs":[{"id":42,"name":"CI","path":".github/workflows/ci.yml","event":"%s","head_sha":"%s","head_branch":"%s","status":"completed","conclusion":"%s","created_at":"2026-01-01T00:00:00Z","run_attempt":1}]}' "$3" "${sha}" "$2" "$1"
+  printf '{"total_count":1,"workflow_runs":[{"repository":{"full_name":"o/r"},"head_repository":{"full_name":"o/r"},"id":42,"name":"CI","path":".github/workflows/ci.yml","event":"%s","head_sha":"%s","head_branch":"%s","status":"completed","conclusion":"%s","created_at":"2026-01-01T00:00:00Z","run_attempt":1}]}' "$3" "${sha}" "$2" "$1"
 }
 runs_path="repos_o_r_actions_workflows_ci.yml_runs"
 runs success gh-readonly-queue/main/pr-7-abc merge_group > "${fx}/${runs_path}"
-echo '{"total_count":1,"jobs":[{"name":"CI summary","status":"completed","conclusion":"success"}]}' > "${fx}/repos_o_r_actions_runs_42_jobs"
-expect 'verified_run_id=42' "$(run_mode "${push_env[@]}")" "successful merge_group run verifies"
-echo '{"total_count":1,"jobs":[{"name":"CI summary","status":"completed","conclusion":"failure"}]}' > "${fx}/repos_o_r_actions_runs_42_jobs"
-expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "failed CI summary is not verified"
-echo '{"total_count":1,"jobs":[{"name":"Rust build and test","status":"completed","conclusion":"success"}]}' > "${fx}/repos_o_r_actions_runs_42_jobs"
-expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "missing CI summary is not verified"
-echo '{"total_count":1,"jobs":[{"name":"CI summary","status":"completed","conclusion":"success"}]}' > "${fx}/repos_o_r_actions_runs_42_jobs"
+jobs_path="${fx}/repos_o_r_actions_runs_42_attempts_1_jobs"
+jq -n --arg sha "${sha}" '
+  def ok($name): {name: $name, status: "completed", conclusion: "success"};
+  def job($name; $steps): ok($name) + {run_id: 42, run_attempt: 1, head_sha: $sha,
+                                      steps: [$steps[] | ok(.)]};
+  [job("CI summary"; []),
+   (["scripts", "mitm", "proxies"][] | job("Protocol feature matrix (\(.))"; ["Lint and test each protocol feature alone"])),
+   job("Mesh external bridge (nftables)"; ["Install nftables", "Build the bridge driver", "Bridge in network namespaces", "Host directory tests as root"]),
+   job("Mesh node static build"; ["Build static anixops-mesh", "Device identity switch (root, system user)",
+       "Device address conflict and reassignment (namespaces)", "Node installer (Linux, systemd)"]),
+   job("Mesh node desktop build (x86_64-pc-windows-msvc)";
+       ["Build anixops-mesh", "Fetch Wintun", "Device service smoke certificates (Windows)",
+        "Device service smoke test (Windows)", "Node installer certificates (Windows)",
+        "Node installer test (Windows)"])]
+  | {jobs: ., total_count: length}
+' > "${work}/all-jobs"
+cp "${work}/all-jobs" "${jobs_path}"
+expect $'verified_tests=true\nverified_run_id=42' "$(run_mode "${push_env[@]}")" "same attempt passed all repeated steps"
+for mutation in '.jobs[0].conclusion="failure"' '.jobs[0].name="Other"' '.jobs[0].run_id=41' \
+                '.jobs[1].run_attempt=2' '.jobs[1].head_sha="other"' '.total_count+=1'; do
+  jq "${mutation}" "${work}/all-jobs" > "${jobs_path}"
+  expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "invalid queue evidence: ${mutation}"
+done
+for mutation in '.jobs[1].conclusion="skipped"' '.jobs[2].steps=[]' '.jobs[3].steps[0].conclusion="failure"' \
+                '.jobs[4].steps[1].status="in_progress"' '.jobs[5].steps[-1].conclusion="skipped"' \
+                '.jobs[6].steps+=.jobs[6].steps' '.jobs=[.jobs[0]] | .total_count=1'; do
+  jq "${mutation}" "${work}/all-jobs" > "${jobs_path}"
+  expect 'verified_run_id=42' "$(run_mode "${push_env[@]}")" "summary alone cannot verify repeated tests: ${mutation}"
+done
+cp "${work}/all-jobs" "${jobs_path}"
+for mutation in '.workflow_runs[0].head_sha="other"' '.workflow_runs[0].head_repository.full_name="fork/r"' \
+                '.workflow_runs[0].run_attempt=2' '.total_count=2' \
+                '.workflow_runs+=[(.workflow_runs[0] | .id=43 | .conclusion="failure")] | .total_count=2'; do
+  runs success gh-readonly-queue/main/pr-7-abc merge_group | jq "${mutation}" > "${fx}/${runs_path}"
+  expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "invalid CI run: ${mutation}"
+done
 runs failure gh-readonly-queue/main/pr-7-abc merge_group > "${fx}/${runs_path}"
 expect 'verified_run_id=' "$(run_mode "${push_env[@]}")" "failed run is not verified"
 runs success feature merge_group > "${fx}/${runs_path}"
@@ -137,6 +166,13 @@ need 'github.event.merge_group.head_sha' "${ci}"
 need 'desktop_matrix: ${{ steps.changes.outputs.desktop_matrix }}' "${ci}"
 need 'matrix: ${{ fromJSON(needs.changes.outputs.desktop_matrix) }}' "${ci}"
 need 'actions: read' "${ci}"
+need 'verified_tests: ${{ steps.verified.outputs.verified_tests }}' "${ci}"
+need '["mesh","scripts","mitm","proxies"]' "${ci}"
+need 'run: python3 .github/scripts/ci-mesh-macos.py' "${ci}"
+for job in workspace-smoke rust-build-test; do
+  body="$(awk -v name="${job}:" '$1 == name {f=1;next} f&&/^  [a-z]/{exit} f' "${ci}")"
+  grep -Fq 'run: bash .github/scripts/verify-ci-workspace.sh' <<< "${body}" || fail "missing workspace smoke in ${job}"
+done
 # Every macOS-only job is gated on changes.outputs.macos (JavaScriptCore, iOS libraries).
 jsc_job="$(awk '/^  script-runtime-jsc:/{f=1;next} f&&/^  [a-z]/{exit} f' "${ci}")"
 ios_job="$(awk '/^  ios-runtime-static-libs:/{f=1;next} f&&/^  [a-z]/{exit} f' "${ci}")"
