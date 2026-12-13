@@ -20,7 +20,10 @@ use crate::waypoint::registration::{RPC_REGISTER, RPC_REVOKE};
 impl Node {
     pub(super) fn expire_rpc_state(&mut self, now: Instant) {
         self.reassembler.expire(now);
-        self.waypoint_authority().leases.expire(now);
+        let mut authority = self.waypoint_authority();
+        authority.leases.expire(now);
+        authority.sync_nat(now);
+        drop(authority);
         self.registration_limit.expire(now);
     }
 

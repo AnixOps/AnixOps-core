@@ -5,6 +5,8 @@ use super::testkit::{
 };
 use super::*;
 
+mod leases;
+
 const A: [u8; 32] = [1; 32];
 const B: [u8; 32] = [2; 32];
 const OTHER: [u8; 32] = [3; 32];

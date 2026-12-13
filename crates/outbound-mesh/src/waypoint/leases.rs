@@ -95,6 +95,14 @@ fn lock_pool(pool: &Mutex<LeasePool>) -> MutexGuard<'_, LeasePool> {
     pool.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// 一条未过期登记的只读视图。
+#[derive(Clone, Copy)]
+pub struct LeaseView {
+    pub owner: [u8; 32],
+    pub destination: Option<[u8; 32]>,
+    pub request: Registration,
+}
+
 /// 末端途经点在一个网络实例内的登记。
 pub struct Leases {
     pool: Arc<Mutex<LeasePool>>,
@@ -136,6 +144,21 @@ impl Leases {
             .is_some_and(|lease| {
                 lease.owner == owner && lease.request == request && now < lease.expires_at
             })
+    }
+
+    /// 未过期登记的所有者、目的静态身份与请求（登记编号置零）。
+    pub fn lookup(&self, id: u64, now: Instant) -> Option<LeaseView> {
+        let mut request = lock_pool(&self.pool)
+            .entries
+            .get(&(self.network, id))
+            .filter(|lease| now < lease.expires_at)
+            .map(|lease| (lease.owner, lease.destination, lease.request))?;
+        request.2.registration_id = 0;
+        Some(LeaseView {
+            owner: request.0,
+            destination: request.1,
+            request: request.2,
+        })
     }
 
     /// 调用方须先校验会话身份、授权、目的归属和路由。
