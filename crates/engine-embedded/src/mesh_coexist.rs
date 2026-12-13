@@ -1029,7 +1029,9 @@ mod tests {
         assert!(c.update(&plan(), &wider).is_err());
         // A successful one resets it to the confirmed scope.
         assert_eq!(c.update(&plan(), &scope()), Ok(()));
+        // The rollback fails too, so the controller has to block.
         c.host.fail_at = Some(("routes", FaultCode::RouteFailed));
+        c.host.fail_once = false;
         assert!(c.update(&plan(), &scope()).is_err());
         let calls = &c.host().calls;
         assert!(calls.iter().any(|call| call == "block:2"));
