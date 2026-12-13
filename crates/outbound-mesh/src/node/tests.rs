@@ -1260,16 +1260,21 @@ fn nodes_learn_the_network_and_relay_data() {
 fn unlist(net: &mut Net, i: usize, j: usize) {
     let removed = net.nodes[j].static_public();
     let node = &mut net.nodes[i];
-    let keep: Vec<[u8; LEN]> = node
-        .settings
-        .native_keys
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|key| *key != removed)
-        .collect();
-    let now = net.now;
-    node.set_native_keys(Some(keep), now);
+    let mut keep = node.settings.native_keys.clone().unwrap_or_default();
+    keep.retain(|key| *key != removed);
+    node.set_native_keys(Some(keep), net.now);
+}
+
+#[test]
+fn restoring_admission_does_not_restore_an_authenticated_member_key() {
+    let mut net = three_in_a_row(true);
+    let full = net.nodes[0].settings.native_keys.clone();
+    let key = net.nodes[1].static_public();
+    assert_eq!(net.nodes[0].authenticated_static_key(101), Some(key));
+    unlist(&mut net, 0, 1);
+    assert_eq!(net.nodes[0].authenticated_static_key(101), None);
+    net.nodes[0].set_native_keys(full, net.now);
+    assert_eq!(net.nodes[0].authenticated_static_key(101), None);
 }
 
 #[test]
@@ -1355,9 +1360,7 @@ fn a_relay_handshake_started_before_the_list_changed_is_dropped() {
         network: net.nodes[0].local.network_name.clone(),
         peer_id: 102,
     };
-    // The latency centre's calls may already have set up a relay
-    // session with node 2; start from none, so that the packet waits
-    // for a new handshake.
+    // 清除延迟上报可能已建立的中继会话，让报文等待新握手。
     net.nodes[0].sessions.invalidate(&key);
     net.nodes[0].relays.remove(&102);
     let packet = ipv4_packet([10, 144, 0, 1], [10, 144, 0, 3]);
@@ -1380,8 +1383,7 @@ fn a_relay_handshake_started_before_the_list_changed_is_dropped() {
 fn a_node_off_the_list_is_not_routed_to_or_relayed_to() {
     let mut net = three_in_a_row(true);
     assert!(net.nodes[0].paths().contains_key(&102));
-    // Node 0 learns that node 2 is not ours: its information goes, and
-    // no relay handshake starts towards it.
+    // 移除节点后清除其路由信息，不再与其发起中继握手。
     unlist(&mut net, 0, 2);
     net.tick(Duration::from_secs(1));
     assert!(net.nodes[0].route_sync().info(102).is_none());
@@ -1507,17 +1509,14 @@ fn a_taken_id_is_replaced_at_most_once_in_ten_minutes() {
     assert_eq!(net.nodes[0].counters().id_renewals, 2);
 }
 
-/// Nodes 0 and 2 already share a relay session once node 2 has
-/// reported to the latency centre, the smallest ID (node 0). Drops it
-/// on both ends so that a test sees a handshake from the start.
+/// 清除延迟上报时建立的两端中继会话。
 fn without_relay_session(net: &mut Net) {
     let ids = [net.nodes[0].id(), net.nodes[2].id()];
     for (i, peer) in [(0, ids[1]), (2, ids[0])] {
         let node = &mut net.nodes[i];
         let key = SessionKey {
             namespace: Namespace::Relay,
-            network: node.settings.network_name.clone(),
-            peer_id: peer,
+            ..node.direct_key(peer)
         };
         node.sessions.invalidate(&key);
     }
@@ -1552,9 +1551,7 @@ fn secure_nodes_behind_a_relay_set_up_a_session_and_exchange_data() {
     assert!(net.delivered.iter().all(|(i, _)| *i != 1));
 }
 
-/// Packets relayed through node 1 keep using the relay session after
-/// node 0 and node 2 connect directly (review of #376, M2): none fails
-/// under the direct session, so neither session is discarded.
+/// 节点直连后，经节点 1 转发的包仍使用中继会话，两种会话均保留（#376）。
 #[test]
 fn relayed_packets_survive_a_direct_connection_coming_up() {
     let mut net = three_in_a_row(true);
@@ -1601,11 +1598,8 @@ fn relayed_packets_survive_a_direct_connection_coming_up() {
     assert_eq!(net.nodes[2].counters().dropped, dropped);
 }
 
-/// The other direction of the case above (review of #376, I11): node 0
-/// drops its direct connection with node 2 and goes back through node
-/// 1 with the relay session, while node 2 still has node 0 as a direct
-/// neighbour. The arrival path's session opens the packets at once, so
-/// nothing fails and no session is discarded.
+/// 节点 0 断开直连后改经节点 1 转发，节点 2 仍视节点 0 为直连邻居。
+/// 接收端按到达路径选择会话，保留两种会话（#376，I11）。
 #[test]
 fn relayed_packets_survive_a_direct_connection_going_down_on_one_side() {
     let mut net = three_in_a_row(true);
@@ -1667,7 +1661,10 @@ fn an_established_relay_session_ends_when_its_peer_leaves_the_list() {
         peer_id: net.nodes[2].id(),
     };
     assert!(net.nodes[0].sessions.get(&key).is_some());
+    let peer = net.nodes[2].static_public();
+    assert_eq!(net.nodes[0].authenticated_static_key(102), Some(peer));
     unlist(&mut net, 0, 2);
+    assert_eq!(net.nodes[0].authenticated_static_key(102), None);
     assert!(net.nodes[0].sessions.get(&key).is_none());
     assert!(!net.nodes[0].relays.contains_key(&key.peer_id));
     // Nothing reaches it any more, through a new handshake or not.
@@ -1683,8 +1680,7 @@ fn a_relay_answer_clears_a_refusal_only_once_its_session_takes_effect() {
     without_relay_session(&mut net);
     let refused = net.nodes[0].id();
     net.nodes[2].not_native = Some((refused, net.now));
-    // The relay loses everything towards node 0: node 2 answers msg1,
-    // but its session stays pending, so the refusal stays.
+    // 中继丢弃应答期间，应答端的会话仍在等待确认。
     let wires = net.wires.clone();
     net.wires
         .retain(|&(from, _), &mut (to, _)| !(from == 1 && to == 0));
@@ -1692,13 +1688,15 @@ fn a_relay_answer_clears_a_refusal_only_once_its_session_takes_effect() {
     send(&mut net, 0, &packet);
     assert!(net.delivered.is_empty());
     assert_eq!(net.nodes[2].last_not_native(), Some(refused));
-    // With the answer through, the first packet makes it current.
+    assert_eq!(net.nodes[2].authenticated_static_key(refused), None);
     net.wires = wires;
     let answering = net.nodes[2].id();
     net.nodes[0].relays.remove(&answering);
     send(&mut net, 0, &packet);
     assert_eq!(net.delivered, vec![(2, packet)]);
     assert_eq!(net.nodes[2].last_not_native(), None);
+    let key = net.nodes[0].static_public();
+    assert_eq!(net.nodes[2].authenticated_static_key(refused), Some(key));
 }
 
 #[test]
@@ -1943,15 +1941,13 @@ fn managed_subnet_observation_distinguishes_relay_session_from_remembered_key() 
     assert_eq!(session.namespace, Namespace::Relay);
     assert_eq!(session.peer_static, after[0].announced_admitted_key);
     without_relay_session(&mut net);
+    assert_eq!(net.nodes[0].authenticated_static_key(102), None);
     assert!(net.nodes[0].managed_subnet_paths(&[prefix]).unwrap()[0]
         .end_session
         .is_none());
 }
 
-/// A `to_subnet` path ends at a subnet proxy (spec §17.2.5, size, rule
-/// 2): the SYN to a host behind it and the SYN-ACK that host sends back
-/// through the proxy both have their MSS lowered, at the points where
-/// they enter and leave the network.
+/// 子网路径在组网出入口分别降低请求与应答的 MSS（§17.2.5）。
 fn subnet_path_lowers_the_mss_both_ways(secure: bool) {
     let addresses = [
         "10.144.0.1/24",
@@ -2244,6 +2240,8 @@ fn neighbours_in_the_secure_mode_exchange_data() {
     let mut net = Net::new(&["10.144.0.1/24", "10.144.0.2/24"], true);
     net.link(0, 1);
     net.settle();
+    let key = net.nodes[1].static_public();
+    assert_eq!(net.nodes[0].authenticated_static_key(101), Some(key));
     for _ in 0..4 {
         net.tick(Duration::from_secs(1));
     }
@@ -2251,6 +2249,8 @@ fn neighbours_in_the_secure_mode_exchange_data() {
     net.nodes[1].send_ip(&packet, net.now).unwrap();
     net.settle();
     assert_eq!(net.delivered, vec![(0, packet)]);
+    unlink(&mut net, 0, 1);
+    assert_eq!(net.nodes[0].authenticated_static_key(101), None);
 }
 
 #[test]
