@@ -308,6 +308,9 @@ struct Core {
     /// The route policy in force: the settings' or the local override
     /// (`mesh_set_policy`), changed without a restart.
     route_policy: watch::Sender<RoutePolicy>,
+    /// Whether the node relays for others: the settings' or the local
+    /// override (`mesh_set_relay`), changed without a restart.
+    relay: watch::Sender<bool>,
     next_port: u16,
     /// Echo reservations live until their waiting futures finish or drop.
     pings: std::collections::HashMap<ReplyKey, PingWaiter>,
@@ -364,6 +367,7 @@ impl Instance {
         let initial = settings.bidirectional_waypoint.clone();
         let bidirectional_waypoint = WaypointSender::new(initial);
         let (route_policy, _) = watch::channel(settings.route_policy);
+        let (relay, _) = watch::channel(settings.relay);
         let (snapshot, _) = watch::channel(Snapshot::default());
         Arc::new(Self {
             settings,
@@ -384,6 +388,7 @@ impl Instance {
                 paths,
                 bidirectional_waypoint,
                 route_policy,
+                relay,
                 next_port,
                 pings: std::collections::HashMap::new(),
                 udp_watches: udp_error::UdpWatches::new(),
@@ -639,6 +644,22 @@ impl Instance {
     /// The route policy in force.
     pub fn route_policy(&self) -> RoutePolicy {
         *self.lock().route_policy.borrow()
+    }
+
+    /// Turns relaying for others on or off (`mesh_set_relay`): a running
+    /// driver changes its route information without a restart, a later one
+    /// starts with it.
+    pub fn set_relay(&self, enabled: bool) {
+        self.lock().relay.send_if_modified(|current| {
+            let changed = *current != enabled;
+            *current = enabled;
+            changed
+        });
+    }
+
+    /// Whether relaying for others is on, `mesh_set_relay` applied.
+    pub fn relay(&self) -> bool {
+        *self.lock().relay.borrow()
     }
 
     /// Starts the network if it does not run; needs a Tokio runtime unless
@@ -948,6 +969,8 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
         settings.bidirectional_waypoint = core.bidirectional_waypoint.current();
         let route_policy = core.route_policy.subscribe();
         settings.route_policy = *route_policy.borrow();
+        let relay = core.relay.subscribe();
+        settings.relay = *relay.borrow();
         Channels {
             from_interface,
             to_interface,
@@ -958,6 +981,7 @@ async fn start_driver(instance: Arc<Instance>, run: u64, _guard: RunGuard) {
             paths,
             waypoint_updates: Some(waypoint_updates),
             route_policy,
+            relay,
             host_groups,
             route_overrides: core.route_overrides.subscribe(),
             foreign_routes: core.foreign_routes.subscribe(),
@@ -1355,6 +1379,23 @@ mod tests {
         instance.set_paths(Vec::new());
         assert!(paths.has_changed().unwrap());
         assert!(instance.paths().is_empty());
+    }
+
+    /// `mesh_set_relay` reaches the driver the way the policy does: the value
+    /// in force starts as the settings' and a change wakes a subscriber once.
+    #[test]
+    fn relay_in_force_changes_without_a_restart() {
+        let instance = Instance::new(settings()).unwrap();
+        let start = instance.relay();
+        let mut watcher = instance.lock().relay.subscribe();
+        instance.set_relay(start);
+        assert!(!watcher.has_changed().unwrap());
+        instance.set_relay(!start);
+        assert_eq!(instance.relay(), !start);
+        assert!(watcher.has_changed().unwrap());
+        watcher.borrow_and_update();
+        instance.set_relay(!start);
+        assert!(!watcher.has_changed().unwrap());
     }
 
     #[tokio::test]

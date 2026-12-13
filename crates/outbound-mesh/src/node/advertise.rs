@@ -6,6 +6,28 @@ use crate::dns::DnsSettings;
 use crate::dns::MemberNames;
 
 impl Node {
+    /// Rebuilds the advertisement under a new identity. Automatic claims
+    /// return to candidate state and must complete synchronization again.
+    pub(super) fn renewed_info(&self, identity: &Identity) -> RoutePeerInfo {
+        let mut info = own_info(
+            &self.settings,
+            identity,
+            &self.local.static_key,
+            &self.announced(),
+        );
+        if self.sync.profile_sync_enabled() {
+            info.profile_auto_addrs = self.sync.own().profile_auto_addrs;
+            if info.profile_auto_addrs.ipv4.is_some() {
+                info.ipv4 = None;
+                info.network_length = 0;
+            }
+            if info.profile_auto_addrs.ipv6.is_some() {
+                info.ipv6 = None;
+            }
+        }
+        info
+    }
+
     /// The intranet name list as of the last [`tick`](Self::tick): what
     /// the engine's split DNS answers from, and what the status shows.
     pub fn names(&self) -> &Arc<Names> {
@@ -17,6 +39,23 @@ impl Node {
     pub fn set_dns(&mut self, dns: DnsSettings) {
         self.settings.dns = dns;
         self.refresh_names();
+    }
+
+    /// Turns relaying for other nodes on or off while the node runs
+    /// (`mesh_set_relay`, spec §14.2): the route information gets
+    /// `avoid_relay_data` set or cleared (spec §12.3) and a new version,
+    /// so that the members stop or start choosing this node as a relay
+    /// once they have it. Packets for others that still arrive after
+    /// switching off are counted and dropped (spec §14). The caller has
+    /// refused an access node and `node.waypoint_relay` (spec §14.2).
+    pub fn set_relay(&mut self, relay: bool, now: Instant) {
+        if self.settings.relay == relay {
+            return;
+        }
+        self.settings.relay = relay;
+        let mut info = self.sync.own().clone();
+        info.features.avoid_relay_data = !self.relays_for_others();
+        self.sync.set_own(info, now);
     }
 
     /// Builds the name list again from the settings and the reachable

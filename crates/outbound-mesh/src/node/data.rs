@@ -118,6 +118,10 @@ impl Node {
     /// A broadcast or multicast goes to every direct neighbour, addressed
     /// to each of them, and is not relayed further (spec §15.3).
     pub fn send_ip(&mut self, packet: &[u8], now: Instant) -> Result<(), Denied> {
+        if self.data_closed() {
+            self.counters.refused_outgoing += 1;
+            return Err(Denied::NoRoute);
+        }
         // Queries to the network's resolver address are answered here and
         // never routed (spec §15.9.2 item 8).
         if let Some(replies) = self.resolver.handle(packet, &self.names, now) {

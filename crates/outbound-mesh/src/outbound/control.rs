@@ -12,6 +12,7 @@ use super::snapshot::{self, Joined, NetworkView, Tunnel};
 use crate::config::PathConfig;
 use crate::driver::Snapshot;
 use crate::{IpNet, MeshConfig, MeshSettings, RoutePolicy};
+mod relay;
 
 /// 嵌入式引擎支持的组网命令。
 pub enum Command {
@@ -55,6 +56,10 @@ pub enum Command {
     SetPolicy {
         network: String,
         policy: RoutePolicy,
+    },
+    SetRelay {
+        network: String,
+        enabled: bool,
     },
 }
 
@@ -187,7 +192,6 @@ pub enum Request {
 
 /// The commands [`parse`] knows but leaves to [`Request::Unsupported`].
 const UNSUPPORTED: &[&str] = &[
-    "mesh_set_relay",
     "mesh_set_host_mode",
     "mesh_advertise",
     "mesh_withdraw",
@@ -210,6 +214,7 @@ pub const COMMANDS: &[&str] = &[
     "mesh_set_paths",
     "mesh_set_bidirectional_waypoint",
     "mesh_set_policy",
+    "mesh_set_relay",
     "mesh_engine_stop",
 ];
 
@@ -285,6 +290,7 @@ pub fn parse(request: &[u8]) -> Option<Request> {
                 policy: args.policy,
             })
         }
+        "mesh_set_relay" => relay::parse(request),
         _ => return Some(Request::Unsupported(name)),
     };
     Some(match command {
@@ -376,6 +382,7 @@ enum Checked {
     SetPaths(String, Vec<PathConfig>),
     SetWaypoint(WaypointArgs),
     SetPolicy(String, RoutePolicy),
+    SetRelay(String, bool),
 }
 
 fn check(command: Command) -> Result<Checked, Value> {
@@ -460,6 +467,7 @@ fn check(command: Command) -> Result<Checked, Value> {
         Command::SetPaths { network, paths } => Checked::SetPaths(network, paths),
         Command::SetWaypoint(args) => Checked::SetWaypoint(args),
         Command::SetPolicy { network, policy } => Checked::SetPolicy(network, policy),
+        Command::SetRelay { network, enabled } => Checked::SetRelay(network, enabled),
     })
 }
 
@@ -510,6 +518,7 @@ fn execute(
             registry.set_bidirectional_waypoint(&args.network, args.bidirectional_waypoint)
         }
         Checked::SetPolicy(network, policy) => registry.set_route_policy(&network, policy),
+        Checked::SetRelay(network, enabled) => registry.set_relay(&network, enabled),
     };
     match result {
         Ok(()) => json!({"ok": true}),
@@ -1129,11 +1138,7 @@ mod tests {
             "mesh_".repeat(100_000)
         );
         assert!(parse(large.as_bytes()).is_none());
-        for name in [
-            "mesh_set_relay",
-            "mesh_join_credential",
-            "mesh_something_later",
-        ] {
+        for name in ["mesh_join_credential", "mesh_something_later"] {
             let answer = run(None, json!({"cmd": name}));
             assert_eq!(code(&answer), "unsupported", "{name}");
         }

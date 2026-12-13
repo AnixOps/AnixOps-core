@@ -1157,10 +1157,11 @@ mod feature_control_tests {
                 "mesh_set_paths",
                 "mesh_set_bidirectional_waypoint",
                 "mesh_set_policy",
+                "mesh_set_relay",
             ] {
                 assert!(commands.contains(&json!(name)), "{name}");
             }
-            for name in ["mesh_set_relay", "mesh_advertise", "mesh_join_credential"] {
+            for name in ["mesh_advertise", "mesh_join_credential"] {
                 assert!(!commands.contains(&json!(name)), "{name}");
             }
         }

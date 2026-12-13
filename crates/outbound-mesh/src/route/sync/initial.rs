@@ -21,10 +21,41 @@ impl Received {
     }
 }
 
+/// Remote session numbers a neighbour has already left, oldest first.
+///
+/// Numbers are random 64-bit values, so forgetting the oldest one once the
+/// bound is reached makes a replay of it vanishingly unlikely while keeping
+/// memory fixed (spec §15.10.3 item 5). Filling up never refuses the
+/// neighbour.
+#[derive(Default)]
+struct Retired {
+    order: VecDeque<u64>,
+    set: BTreeSet<u64>,
+}
+
+impl Retired {
+    const CAP: usize = MAX_GRAPH_NODES;
+
+    fn contains(&self, remote: u64) -> bool {
+        self.set.contains(&remote)
+    }
+
+    fn insert(&mut self, remote: u64) {
+        if !self.set.insert(remote) {
+            return;
+        }
+        self.order.push_back(remote);
+        while self.order.len() > Self::CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
-    retired: BTreeSet<u64>,
-    saturated: bool,
+    retired: Retired,
     received: Received,
     pub(super) saw_request: bool,
     first_full: Option<Vec<Item>>,
@@ -37,7 +68,6 @@ impl Evidence {
     fn clear_round(&mut self) {
         *self = Self {
             retired: std::mem::take(&mut self.retired),
-            saturated: self.saturated,
             ..Self::default()
         };
     }
@@ -47,17 +77,13 @@ impl Session {
     pub(super) fn stale_initial(&self, remote: u64) -> bool {
         self.initial
             .as_ref()
-            .is_some_and(|proof| proof.saturated || proof.retired.contains(&remote))
+            .is_some_and(|proof| proof.retired.contains(remote))
     }
 
     pub(super) fn retire_initial(&mut self) {
         if let Some(old) = &mut self.initial {
             if let Some(remote) = self.theirs {
-                if old.retired.len() < MAX_GRAPH_NODES {
-                    old.retired.insert(remote);
-                } else {
-                    old.saturated = true;
-                }
+                old.retired.insert(remote);
             }
             old.clear_round();
         }
@@ -120,6 +146,14 @@ impl RouteSync {
                 ..Session::new(session.mine, session.since)
             };
         }
+    }
+
+    /// Check the remote session before binding a Profile round to a link.
+    /// Replacing a binding requires a fresh remote session.
+    pub(crate) fn can_bind_profile_link(&self, peer: u32, remote: u64, replace: bool) -> bool {
+        self.sessions.get(&peer).is_some_and(|session| {
+            !session.stale_initial(remote) && (!replace || session.theirs != Some(remote))
+        })
     }
 
     pub fn snapshot_request(&self, peer: u32) -> Option<Sessions> {
@@ -190,8 +224,10 @@ impl RouteSync {
     /// Check the current candidate before persistence. The caller still
     /// rechecks occupancy and local routing before enabling the data plane.
     pub fn initial_sync_ready(&mut self) -> bool {
-        let auto = self.own.profile_auto_addrs;
-        if !self.profile_sync || self.conflict || (auto.ipv4.is_none() && auto.ipv6.is_none()) {
+        // The barrier concerns neighbours only. A node that has not chosen an
+        // address yet (the candidate is derived after the barrier) is ready
+        // when every neighbour, possibly none, has completed the sync.
+        if !self.profile_sync || self.conflict {
             return false;
         }
         let peers: Vec<_> = self.sessions.keys().copied().collect();
@@ -539,6 +575,58 @@ mod tests {
         receive(&mut sync, 7, &[2], false, now);
         pair.requester += 1;
         assert_eq!(sync.snapshot_request(2), Some(pair));
+    }
+
+    #[test]
+    fn retired_remote_sessions_evict_oldest_instead_of_refusing_the_neighbour() {
+        let now = Instant::now();
+        let mut sync = fixture(now);
+        let first = 1_000_000_007u64;
+        let total = (MAX_GRAPH_NODES + 10) as u64;
+        for n in 0..total {
+            receive(&mut sync, first + n, &[2], false, now);
+        }
+        let current = first + total;
+        receive(&mut sync, current, &[2], false, now);
+
+        // A fresh session is accepted and ordinary sync proceeds.
+        let pair = sync.snapshot_request(2).unwrap();
+        assert_eq!(pair.responder, current);
+        assert!(sync.can_bind_profile_link(2, current + 1, true));
+        let answer = sync.on_request(
+            2,
+            SyncRouteRequest {
+                my_peer_id: 2,
+                my_session_id: current + 1,
+                peer_infos: vec![info(2)],
+                ..Default::default()
+            },
+            now,
+        );
+        assert_ne!(answer.error, Some(sync_error::STOPPED));
+
+        // A recently retired number is still refused, the evicted oldest is not.
+        assert!(sync.sessions[&2].stale_initial(current - 1));
+        assert!(!sync.sessions[&2].stale_initial(first));
+
+        // Memory stays bounded.
+        let retired = &sync.sessions[&2].initial.as_ref().unwrap().retired;
+        assert_eq!(retired.order.len(), MAX_GRAPH_NODES);
+        assert_eq!(retired.set.len(), MAX_GRAPH_NODES);
+    }
+
+    #[test]
+    fn invalidating_the_peer_keeps_retired_numbers_without_refusing_it() {
+        let now = Instant::now();
+        let mut sync = fixture(now);
+        for n in 0..(MAX_GRAPH_NODES as u64 + 3) {
+            receive(&mut sync, 100 + n, &[2], false, now);
+        }
+        let last = 100 + MAX_GRAPH_NODES as u64 + 3;
+        receive(&mut sync, last, &[2], false, now);
+        sync.invalidate_profile_peer(2);
+        assert!(sync.sessions[&2].stale_initial(last - 1));
+        assert_eq!(sync.snapshot_request(2).unwrap().responder, last);
     }
 
     #[test]

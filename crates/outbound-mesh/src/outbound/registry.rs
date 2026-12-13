@@ -31,6 +31,7 @@ use crate::driver::LocalNetworks;
 use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, RoutePolicy};
 
+mod relay;
 mod routes;
 
 /// One network the engine knows.
@@ -67,6 +68,8 @@ struct Network {
     /// The local route policy in force for this network
     /// (`mesh_set_policy`).
     policy_override: Option<RoutePolicy>,
+    /// The local relaying switch in force (`mesh_set_relay`).
+    relay_override: Option<bool>,
     /// The instance's name in the shared [`HostRoutes`]: one per instance,
     /// so that a replaced instance cannot release its successor's claim.
     owner: String,
@@ -207,6 +210,8 @@ pub enum RegistryError {
     ManagedUnroutedTunnel,
     ManagedRouteHistoryFull,
     NativeKeysRequired,
+    /// `mesh_set_relay` on an access node, or off with `waypoint_relay` on.
+    RelayRefused(&'static str),
 }
 
 /// Most `mesh_set_subnet_route` overrides kept for one network.
@@ -251,7 +256,7 @@ impl RegistryError {
                 ("resource_exhausted", "managed tunnel route history is full")
             }
             Self::ProfileReadOnly => ("not_allowed", "配置文件网络只读"),
-            Self::InvalidPaths(reason) => ("invalid_argument", reason),
+            Self::InvalidPaths(reason) | Self::RelayRefused(reason) => ("invalid_argument", reason),
             Self::TooManyOverrides => (
                 "invalid_argument",
                 "the network already has 256 subnet route overrides",
@@ -1026,6 +1031,7 @@ impl Registry {
                 settings.dns = network.dns();
                 settings.paths = network.paths();
                 settings.route_policy = network.route_policy();
+                settings.relay = network.relay();
                 NetworkState {
                     settings,
                     joined: network.joined,
@@ -1077,6 +1083,7 @@ impl Registry {
                 // replaces the local override; the same value keeps it.
                 let paths_changed = network.settings.paths != settings.paths;
                 let policy_changed = network.settings.route_policy != settings.route_policy;
+                let relay_changed = network.settings.relay != settings.relay;
                 // 实例标识冲突解除后重新启动。仅更改显示字段、路径、途经点
                 // 或策略时保留运行实例，快照直接读取更新后的配置。
                 if same_but_labels(&network.settings, &settings)
@@ -1127,6 +1134,11 @@ impl Registry {
                 if policy_changed {
                     network.policy_override = None;
                 }
+                // The local relaying switch stays while the configured value
+                // is unchanged and the new settings still allow it.
+                if relay_changed || network.settings.waypoint_relay {
+                    network.relay_override = None;
+                }
                 network.failure = None;
                 if network.joined {
                     self.start(keys, network);
@@ -1153,6 +1165,7 @@ impl Registry {
                     },
                     paths_override: None,
                     policy_override: None,
+                    relay_override: None,
                     managed_id,
                     route_overrides: Vec::new(),
                     order: *next_order,
@@ -1205,6 +1218,7 @@ impl Registry {
         instance.set_dns(dns);
         instance.set_paths(network.paths());
         instance.set_route_policy(network.route_policy());
+        instance.set_relay(network.relay());
         instance.start();
         let place = network.name_place();
         self.names.register(place, order, instance.state().0, scope);
