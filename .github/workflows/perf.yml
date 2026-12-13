@@ -60,6 +60,7 @@ on:
       - Cargo.lock
       - .github/workflows/perf.yml
       - .github/scripts/perf-summary.py
+      - .github/scripts/tunnel-window.py
       - Cargo.toml
   workflow_dispatch:
     inputs:
@@ -212,6 +213,20 @@ jobs:
 
       - name: Build
         run: cargo build --locked --release -p engine-embedded --example tunnel_bench
+
+      - name: Single-flow throughput at 170 ms RTT
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo modprobe sch_netem
+          sudo unshare --net bash -eu -c '
+            ip link set lo mtu 1500 up
+            ip tuntap add dev ncb0 mode tun user "$1"
+            ip addr add 198.18.0.1/16 dev ncb0
+            ip link set ncb0 mtu 1500 up
+            exec sudo -u "$1" python3 .github/scripts/tunnel-window.py
+          ' bash "$(id -un)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Create TUN device
         shell: bash

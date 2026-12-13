@@ -9,6 +9,8 @@ use crate::paths::Route as PathRoute;
 use crate::waypoint::Payload;
 use crate::wire::header::LATENCY_FIRST_MAX_COUNTER;
 
+mod probe;
+
 impl Node {
     /// 返回已建立的直连或中继安全会话所验证的对端静态公钥。
     #[cfg(any(test, feature = "runtime"))]

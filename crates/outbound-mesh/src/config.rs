@@ -368,8 +368,6 @@ pub struct NodeConfig {
     /// on access nodes and with `relay: false`.
     #[serde(default)]
     pub waypoint_relay: Option<bool>,
-    #[serde(default)]
-    pub bidirectional_waypoint: WaypointConfig,
     /// This node's secure-mode static private key for the network, standard
     /// Base64 of 32 bytes, injected from the system key store like the
     /// secret and never written out. Absent: the caller keeps one.
@@ -381,6 +379,8 @@ pub struct NodeConfig {
     /// with a state directory replace it with their own.
     #[serde(default)]
     pub instance_id: Option<String>,
+    #[serde(default)]
+    pub bidirectional_waypoint: WaypointConfig,
 }
 
 /// Secret text, wiped from memory when dropped.

@@ -1,0 +1,25 @@
+[package]
+name = "mesh-native-graph-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Certificate decoder fuzz target for the native mesh protocol."
+
+[package.metadata]
+cargo-fuzz = true
+
+# The nightly sanitizer target builds outside the stable workspace.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mesh-native-graph = { path = ".." }
+
+[[bin]]
+name = "certificate_decode"
+path = "fuzz_targets/certificate_decode.rs"
+test = false
+doc = false
+bench = false
