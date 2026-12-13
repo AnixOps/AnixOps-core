@@ -1,11 +1,5 @@
-//! The `mesh_*` control commands of the embedded engine
-//! (`docs/architecture/mesh-status.md`, 命令), answered from the engine's
-//! [`Registry`]. The caller owns the engine's lifetime: it hands a registry
-//! to [`execute`] for the commands that need the engine, and `None` when no
-//! engine runs.
-//!
-//! Every answer is JSON: `{"ok": true}`, the snapshot for `mesh_status`, or
-//! `{"ok": false, "error": {"code", "detail"}}`.
+//! 嵌入式组网命令（见组网状态接口）。调用方管理引擎生命周期。
+//! 成功返回确认或状态快照，失败返回错误码与说明。
 
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -19,8 +13,7 @@ use crate::config::PathConfig;
 use crate::driver::Snapshot;
 use crate::{IpNet, MeshConfig, MeshSettings, RoutePolicy};
 
-/// The commands of kernel 0.3 this module answers. Every other `mesh_*`
-/// command answers `unsupported`.
+/// 嵌入式引擎支持的组网命令。
 pub enum Command {
     Status {
         network: Option<String>,
@@ -53,9 +46,7 @@ pub enum Command {
         enabled: bool,
         suffix: Option<String>,
     },
-    /// `mesh_set_paths`: the list of custom paths of one network, in the
-    /// form of `routing.paths`; checked against that network's settings
-    /// when it is applied.
+    SetWaypoint(WaypointArgs),
     SetPaths {
         network: String,
         paths: Vec<PathConfig>,
@@ -160,6 +151,15 @@ struct PathsArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WaypointArgs {
+    #[serde(rename = "cmd")]
+    _cmd: IgnoredAny,
+    network: String,
+    bidirectional_waypoint: crate::config::WaypointConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyArgs {
     #[allow(dead_code)]
     cmd: IgnoredAny,
@@ -196,12 +196,7 @@ const UNSUPPORTED: &[&str] = &[
     "mesh_join_credential",
 ];
 
-/// Every `mesh_*` command the engine runs, that is, answers with something
-/// other than `unsupported`: the commands [`parse`] reads plus
-/// `mesh_engine_stop`, which the caller (the embedded engine) answers. The
-/// embedded engine reports this list as `capabilities.mesh_commands`
-/// (`docs/architecture/mesh-status.md`). A command in [`UNSUPPORTED`] is not
-/// listed.
+/// 能力列表只列可执行命令，包括由嵌入式引擎直接处理的停机命令。
 pub const COMMANDS: &[&str] = &[
     "mesh_status",
     "mesh_join",
@@ -213,6 +208,7 @@ pub const COMMANDS: &[&str] = &[
     "mesh_set_subnet_route",
     "mesh_set_dns",
     "mesh_set_paths",
+    "mesh_set_bidirectional_waypoint",
     "mesh_set_policy",
     "mesh_engine_stop",
 ];
@@ -227,9 +223,7 @@ pub fn command_name(request: &[u8]) -> Option<String> {
     serde_json::from_slice::<Head>(request).ok()?.cmd
 }
 
-/// Reads `request` when its `cmd` is a `mesh_*` command other than
-/// `mesh_engine_stop` (which the caller answers); `None` otherwise,
-/// including for a request that is not a JSON object.
+/// 解析组网命令，跳过非对象、其他命令及引擎自行处理的停机命令。
 pub fn parse(request: &[u8]) -> Option<Request> {
     let name = command_name(request)?;
     if !name.starts_with("mesh_") || name == "mesh_engine_stop" {
@@ -282,6 +276,9 @@ pub fn parse(request: &[u8]) -> Option<Request> {
                 paths: args.paths,
             })
         }
+        "mesh_set_bidirectional_waypoint" => {
+            serde_json::from_slice(request).map(Command::SetWaypoint)
+        }
         "mesh_set_policy" => {
             serde_json::from_slice::<PolicyArgs>(request).map(|args| Command::SetPolicy {
                 network: args.network,
@@ -316,11 +313,7 @@ pub fn answer(request: Request, registry: Option<&Registry>) -> Value {
     answer_with(request, |_| registry)
 }
 
-/// The answer to `request`, with the engine looked up only once the
-/// arguments are checked: `engine(starts)` gives the registry, `starts`
-/// telling whether the command may start the engine for it
-/// ([`Command::starts_engine`]). A malformed request therefore starts no
-/// engine.
+/// 参数检查通过后才按命令需要取得或启动引擎。
 pub fn answer_with<E>(request: Request, engine: impl FnOnce(bool) -> Option<E>) -> Value
 where
     E: std::ops::Deref<Target = Registry>,
@@ -368,10 +361,7 @@ where
     execute(command, starts, registry.as_deref(), capture)
 }
 
-/// A command whose arguments were checked: the config of
-/// `mesh_save_network` validated, the `cidr` of `mesh_set_subnet_route`
-/// read. Checked before the engine is looked at, so that a malformed
-/// request answers `invalid_argument` whether an engine runs or not.
+/// 查找引擎前完成通用参数校验，涉及网络设置的校验交由注册表。
 enum Checked {
     Join(String),
     Leave(String),
@@ -384,6 +374,7 @@ enum Checked {
     /// Checked against the network's settings by the registry, which holds
     /// them.
     SetPaths(String, Vec<PathConfig>),
+    SetWaypoint(WaypointArgs),
     SetPolicy(String, RoutePolicy),
 }
 
@@ -467,6 +458,7 @@ fn check(command: Command) -> Result<Checked, Value> {
             Checked::SetDns(network, DnsOverride { enabled, suffix })
         }
         Command::SetPaths { network, paths } => Checked::SetPaths(network, paths),
+        Command::SetWaypoint(args) => Checked::SetWaypoint(args),
         Command::SetPolicy { network, policy } => Checked::SetPolicy(network, policy),
     })
 }
@@ -514,6 +506,9 @@ fn execute(
         }
         Checked::SetDns(network, dns) => registry.set_dns(network.as_deref(), dns),
         Checked::SetPaths(network, paths) => registry.set_paths(&network, paths),
+        Checked::SetWaypoint(args) => {
+            registry.set_bidirectional_waypoint(&args.network, args.bidirectional_waypoint)
+        }
         Checked::SetPolicy(network, policy) => registry.set_route_policy(&network, policy),
     };
     match result {
@@ -549,9 +544,7 @@ fn empty_status(routes_version: u64) -> Value {
     })
 }
 
-/// One network as the snapshot sees it, collected from the registry before
-/// anything is serialized: the registry's lock is released by then, and
-/// each driver snapshot is a copy.
+/// 在注册表锁内收集网络状态副本，释放锁后序列化。
 struct Collected {
     state: NetworkState,
     /// `None` when the network is not joined.
@@ -583,10 +576,7 @@ fn collect(state: NetworkState) -> Collected {
     }
 }
 
-/// `mesh_status`: the snapshot of `network`; without it, of the first
-/// running network, else of the first joined one not stopped for its
-/// device ID, else of the first saved one. Which network that is changes
-/// as networks start and stop: a client shows a chosen network by name.
+/// 未指定网络时，依次选择运行中、实例标识未冲突且已加入、已保存的网络。
 fn status(
     registry: &Registry,
     network: Option<&str>,
@@ -804,6 +794,11 @@ mod tests {
         };
         assert!(device_managed("office").as_bool().unwrap());
         assert!(device_managed("lab").as_bool().unwrap());
+        let update = json!({
+            "cmd": "mesh_set_bidirectional_waypoint", "network": "office",
+            "bidirectional_waypoint": {}
+        });
+        assert_eq!(code(&run(registry, update)), "managed_owner_conflict");
         assert!(!device_managed("manual").as_bool().unwrap());
         assert_eq!(
             run(registry, apply(0, "stale", false, json!([])))["error"]["code"],
