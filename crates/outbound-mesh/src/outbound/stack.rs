@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::Poll as TaskPoll;
 use std::time::{Duration, Instant};
 
+use engine_outbound::UdpEvent;
 use ring::rand::SystemRandom;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -31,7 +32,8 @@ use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
-use super::ping::{self, ReplyKey};
+use self::echo::PingWaiter;
+use super::ping::ReplyKey;
 
 use crate::config::BidirectionalWaypoint;
 use crate::dns::DnsSettings;
@@ -39,12 +41,16 @@ use crate::driver::{
     self, Channels, Listeners, LocalNetworks, PathQuery, Snapshot, WaypointSender,
 };
 use crate::secure::noise::KeyPair;
-use crate::{CustomPath, IpNet, MeshSettings, ProbePath, RoutePolicy};
+use crate::{CustomPath, IpNet, MeshSettings, ProbePath, ResolvedProbe, RoutePolicy};
+
+mod echo;
+mod udp_error;
 
 /// The longest the pump sleeps without a packet or a socket change.
 const MAX_SLEEP: Duration = Duration::from_millis(250);
-/// Maximum number of path queries queued per driver.
-const PATH_QUERY_QUEUE: usize = 16;
+/// Maximum number of path queries queued per driver. This allows 128 ingress
+/// classifications and two rechecks each for 64 in-flight hop measurements.
+const PATH_QUERY_QUEUE: usize = 256;
 /// Longest a path query waits for the driver's answer.
 const PATH_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// A closed TCP socket is removed after this long even without a final ACK.
@@ -75,9 +81,6 @@ pub(crate) const MAX_SOCKETS: usize = 128;
 #[cfg(not(target_os = "ios"))]
 pub(crate) const MAX_SOCKETS: usize = 1024;
 const FIRST_LOCAL_PORT: u16 = 49152;
-
-/// Echo requests of one network waiting for their reply at once.
-const MAX_PINGS: usize = 64;
 
 /// Packet queues between the stack and the driver.
 struct QueueDevice {
@@ -304,8 +307,10 @@ struct Core {
     /// (`mesh_set_policy`), changed without a restart.
     route_policy: watch::Sender<RoutePolicy>,
     next_port: u16,
-    /// Echo requests sent and not yet answered; the reply wakes the waiter.
-    pings: std::collections::HashMap<ReplyKey, oneshot::Sender<()>>,
+    /// Echo reservations live until their waiting futures finish or drop.
+    pings: std::collections::HashMap<ReplyKey, PingWaiter>,
+    /// UDP flows that listen for the destination's refusals, by local port.
+    udp_watches: udp_error::UdpWatches,
     /// Stopped for good: newer settings replaced the network.
     retired: bool,
 }
@@ -379,6 +384,7 @@ impl Instance {
                 route_policy,
                 next_port,
                 pings: std::collections::HashMap::new(),
+                udp_watches: udp_error::UdpWatches::new(),
                 retired: false,
             }),
             wake: Arc::new(Notify::new()),
@@ -423,6 +429,35 @@ impl Instance {
         self.snapshot.subscribe()
     }
 
+    /// Waits for the current driver to install its query channel. Callers
+    /// can bound this and the first lookup with a shared deadline.
+    pub(super) async fn wait_for_path_driver(&self) -> io::Result<()> {
+        let run = self.lock().run;
+        tokio::time::timeout(PATH_QUERY_TIMEOUT, async {
+            loop {
+                {
+                    let core = self.lock();
+                    if core.run != run {
+                        return Err(Failure::Replaced.error());
+                    }
+                    if !core.running || core.retired {
+                        return Err(core.failure.unwrap_or(Failure::Stopped).error());
+                    }
+                    if let Some(queries) = &core.path_queries {
+                        return if queries.is_closed() {
+                            Err(Failure::Stopped.error())
+                        } else {
+                            Ok(())
+                        };
+                    }
+                }
+                tokio::time::sleep(DRIVER_START_POLL).await;
+            }
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mesh path driver did not start"))?
+    }
+
     /// Reads the current path for an IP packet, whose length includes its IP
     /// header. This neither starts a driver nor sends any probe traffic.
     /// A running driver returns `None` when it cannot resolve a path.
@@ -432,6 +467,17 @@ impl Instance {
         destination: IpAddr,
         packet_len: usize,
     ) -> io::Result<Option<ProbePath>> {
+        self.query_probe_path(destination, packet_len, None)
+            .await
+            .map(|resolved| resolved.map(|route| route.path))
+    }
+
+    pub(super) async fn query_probe_path(
+        &self,
+        destination: IpAddr,
+        packet_len: usize,
+        sample: Option<(ResolvedProbe, usize, Instant)>,
+    ) -> io::Result<Option<ResolvedProbe>> {
         let (reply, result) = oneshot::channel();
         let run = {
             let core = self.lock();
@@ -443,6 +489,7 @@ impl Instance {
                 .try_send(PathQuery {
                     destination,
                     packet_len,
+                    sample,
                     reply,
                 })
                 .map_err(|err| match err {
@@ -663,96 +710,6 @@ impl Instance {
                 .any(|subnet| subnet.contains(address))
     }
 
-    /// Sends one ICMP echo request to `dst` from this node's virtual
-    /// address of the same family and waits up to `timeout` for the reply,
-    /// returning the round trip. `dst` being this node's own address
-    /// answers at once. Requests outside the network's routes are refused;
-    /// `payload` must fit the MTU. At most [`MAX_PINGS`] wait at a time,
-    /// and a request already waiting under the same `(dst, ident, seq)`
-    /// is refused.
-    pub async fn ping(
-        self: &Arc<Self>,
-        dst: IpAddr,
-        ident: u16,
-        seq: u16,
-        payload: &[u8],
-        timeout: Duration,
-    ) -> io::Result<Duration> {
-        if self.settings.local_addresses().contains(&dst) {
-            return Ok(Duration::ZERO);
-        }
-        if !self.reaches(dst) {
-            return Err(unreachable_address());
-        }
-        let room = usize::from(self.settings.mtu)
-            .saturating_sub(ping::header_len(dst) + ping::ECHO_HEADER);
-        if payload.len() > room {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "echo payload does not fit the mesh MTU",
-            ));
-        }
-        let src = self
-            .settings
-            .local_addresses()
-            .into_iter()
-            .find(|address| address.is_ipv4() == dst.is_ipv4())
-            .ok_or_else(unreachable_address)?;
-        let packet =
-            ping::echo_request(src, dst, ident, seq, payload).ok_or_else(unreachable_address)?;
-        self.ensure_running()?;
-        let key = ReplyKey {
-            from: dst,
-            ident,
-            seq,
-        };
-        // The whole request, including the wait for a driver that is
-        // still starting (binding its listeners), shares one deadline: a
-        // request sent before the link is up times out like on a real
-        // network instead of failing as if the network had stopped.
-        let began = Instant::now();
-        let deadline = began + timeout;
-        let reply_rx = loop {
-            {
-                let mut core = self.lock();
-                if !core.running {
-                    let failure = core.failure.unwrap_or(Failure::Stopped);
-                    return Err(failure.error());
-                }
-                if core.pings.len() >= MAX_PINGS || core.pings.contains_key(&key) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "mesh has too many echo requests waiting",
-                    ));
-                }
-                if let Some(to_driver) = &core.to_driver {
-                    to_driver.try_send(packet.clone()).map_err(|_| {
-                        io::Error::new(io::ErrorKind::WouldBlock, "mesh link is congested")
-                    })?;
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    core.pings.insert(key, reply_tx);
-                    break reply_rx;
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(echo_timed_out());
-            }
-            tokio::time::sleep(
-                DRIVER_START_POLL.min(deadline.saturating_duration_since(Instant::now())),
-            )
-            .await;
-        };
-        let outcome =
-            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), reply_rx)
-                .await;
-        self.lock().pings.remove(&key);
-        match outcome {
-            Ok(Ok(())) => Ok(began.elapsed()),
-            Ok(Err(_)) => Err(closed()),
-            Err(_) => Err(echo_timed_out()),
-        }
-    }
-
     /// Runs `f` on a socket of the stack.
     pub(crate) fn with_socket<T, R>(&self, handle: SocketHandle, f: impl FnOnce(&mut T) -> R) -> R
     where
@@ -781,6 +738,7 @@ impl Instance {
         core.path_queries = None;
         core.stack.abort_all();
         core.pings.clear();
+        core.udp_watches.clear();
         drop(core);
         self.changes.send_replace(());
     }
@@ -848,7 +806,15 @@ impl Instance {
     }
 
     pub(crate) fn release_udp(&self, handle: SocketHandle) {
-        self.lock().stack.sockets.remove(handle);
+        let mut core = self.lock();
+        let port = core
+            .stack
+            .sockets
+            .get::<udp::Socket>(handle)
+            .endpoint()
+            .port;
+        core.udp_watches.remove(&port);
+        core.stack.sockets.remove(handle);
     }
 
     /// Polls the stack and hands its packets to the driver. Returns how
@@ -885,17 +851,19 @@ impl Instance {
     }
 
     /// Queues packets the driver delivered for this node.
-    fn deliver(&self, packets: impl IntoIterator<Item = Vec<u8>>) {
+    fn deliver(&self, run: u64, packets: impl IntoIterator<Item = Vec<u8>>) {
         let mut core = self.lock();
+        if core.run != run || !core.running {
+            return;
+        }
         for packet in packets {
-            // Echo replies belong to a waiting `ping`, not to the stack.
-            if !core.pings.is_empty() {
-                if let Some(key) = ping::parse_reply(&packet) {
-                    if let Some(waiter) = core.pings.remove(&key) {
-                        let _ = waiter.send(());
-                        continue;
-                    }
-                }
+            if !core.pings.is_empty() && core.finish_echo(&packet) {
+                continue;
+            }
+            if !core.udp_watches.is_empty()
+                && core.finish_udp_error(&packet, &self.settings, Instant::now())
+            {
+                continue;
             }
             if core.stack.device.rx.len() < STACK_QUEUE {
                 core.stack.device.rx.push_back(packet);
@@ -925,6 +893,7 @@ impl Instance {
         core.path_queries = None;
         core.stack.abort_all();
         core.pings.clear();
+        core.udp_watches.clear();
         drop(core);
         self.changes.send_replace(());
     }
@@ -1057,7 +1026,7 @@ async fn pump(
                 let Some(instance) = instance.upgrade() else {
                     return;
                 };
-                instance.deliver(packets);
+                instance.deliver(run, packets);
             }
             _ = wake.notified() => {}
             _ = tokio::time::sleep(delay) => {}
@@ -1156,10 +1125,6 @@ fn allocate_port(next: &mut u16, sockets: &SocketSet<'static>) -> io::Result<u16
 /// How often a ping checks whether a starting driver is ready.
 const DRIVER_START_POLL: Duration = Duration::from_millis(10);
 
-fn echo_timed_out() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "mesh echo request timed out")
-}
-
 pub(crate) fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionReset, "mesh connection was closed")
 }
@@ -1188,15 +1153,24 @@ fn random() -> u64 {
 pub(crate) struct UdpHandle {
     instance: Arc<Instance>,
     handle: SocketHandle,
+    port: u16,
 }
 
 impl UdpHandle {
     pub(crate) fn open(instance: &Arc<Instance>, port: Option<u16>) -> io::Result<Self> {
         let handle = instance.open_udp(port)?;
+        let port = instance.with_socket::<udp::Socket, _>(handle, |socket| socket.endpoint().port);
         Ok(Self {
             instance: instance.clone(),
             handle,
+            port,
         })
+    }
+
+    /// Listens for the destination's port unreachable for the datagrams
+    /// sent to `remote` ([`Self::recv_event`]).
+    pub(crate) fn watch(&self, remote: SocketAddr) {
+        self.instance.lock().watch_udp(self.port, remote);
     }
 
     pub(crate) async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<()> {
@@ -1224,8 +1198,41 @@ impl UdpHandle {
                 })
         })
         .await?;
+        self.instance
+            .lock()
+            .note_udp_sent(self.port, payload.len(), Instant::now());
         self.instance.wake();
         Ok(())
+    }
+
+    /// The next datagram as [`Self::recv`] reads it, or the destination's
+    /// refusal of one sent; refusals come first.
+    pub(crate) async fn recv_event(&self, from: SocketAddr) -> io::Result<UdpEvent> {
+        let from = endpoint(from);
+        std::future::poll_fn(|cx| {
+            let mut guard = self.instance.lock();
+            let core = &mut *guard;
+            if let Some(notice) = core.take_udp_notice(self.port, cx.waker()) {
+                return TaskPoll::Ready(Ok(UdpEvent::PortUnreachable(notice)));
+            }
+            let socket = core.stack.sockets.get_mut::<udp::Socket>(self.handle);
+            if !socket.is_open() {
+                return TaskPoll::Ready(Err(closed()));
+            }
+            loop {
+                match socket.recv() {
+                    Ok((payload, meta)) if meta.endpoint == from => {
+                        return TaskPoll::Ready(Ok(UdpEvent::Datagram(payload.to_vec())));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        socket.register_recv_waker(cx.waker());
+                        return TaskPoll::Pending;
+                    }
+                }
+            }
+        })
+        .await
     }
 
     /// The next datagram; with `from`, only one whose source is `from`
@@ -1264,6 +1271,11 @@ impl Drop for UdpHandle {
 }
 
 #[cfg(test)]
+mod probe_tests;
+#[cfg(test)]
+mod udp_error_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1274,7 +1286,7 @@ mod tests {
         socket
     }
 
-    fn settings() -> MeshSettings {
+    pub(super) fn settings() -> MeshSettings {
         let config: crate::MeshConfig = serde_json::from_value(serde_json::json!({
             "config_version": 1,
             "network": {"name": "office", "secret": "s3cr3t", "kind": "legacy"},
@@ -1307,43 +1319,6 @@ mod tests {
             .members
             .iter()
             .all(|member| member.authenticated_static_key.is_none()));
-    }
-
-    #[tokio::test]
-    async fn path_queries_use_the_current_driver_and_refuse_a_full_queue() {
-        let mut fixture = settings();
-        fixture.address = IpNet::parse("192.0.2.2/24").unwrap();
-        fixture.peers.clear();
-        let instance = Instance::new(fixture).unwrap();
-        let destination = "192.0.2.7".parse().unwrap();
-        let stopped = instance.probe_path(destination, 84).await.unwrap_err();
-        assert_eq!(stopped.kind(), io::ErrorKind::NotConnected);
-
-        let (sender, mut queries) = mpsc::channel(1);
-        let permit = sender.try_reserve().unwrap();
-        {
-            let mut core = instance.lock();
-            core.running = true;
-            core.path_queries = Some(sender.clone());
-        }
-        let busy = instance.probe_path(destination, 84).await.unwrap_err();
-        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
-        drop(permit);
-
-        let (path, ()) = tokio::join!(instance.probe_path(destination, 84), async {
-            let query = queries.recv().await.unwrap();
-            assert_eq!(query.destination, destination);
-            assert_eq!(query.packet_len, 84);
-            query.reply.send(None).unwrap();
-        });
-        assert!(path.unwrap().is_none());
-
-        let (path, ()) = tokio::join!(instance.probe_path(destination, 84), async {
-            let query = queries.recv().await.unwrap();
-            instance.retire();
-            query.reply.send(None).unwrap();
-        });
-        assert_eq!(path.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
     }
 
     /// The values in force start as the settings' and change while the
