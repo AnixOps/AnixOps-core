@@ -19,6 +19,7 @@ fn profile_settings(address: &str) -> MeshSettings {
         mtu: 1400,
         relay: true,
         waypoint_relay: false,
+        bidirectional_waypoint: Default::default(),
         listen: Vec::new(),
         stun: Vec::new(),
         p2p: false,
