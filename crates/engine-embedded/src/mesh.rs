@@ -1539,7 +1539,7 @@ mod tests {
         );
         assert_eq!(unknown["error"]["code"], "not_found");
         // Others of the table stay unsupported.
-        let unsupported = ask(&second, json!({"cmd": "mesh_set_relay", "network": "x"}));
+        let unsupported = ask(&second, json!({"cmd": "mesh_advertise", "network": "x"}));
         assert_eq!(unsupported["error"]["code"], "unsupported");
 
         // A profile whose networks name different device IDs is refused

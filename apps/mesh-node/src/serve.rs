@@ -1612,6 +1612,7 @@ pub(crate) async fn serve_with(
             paths,
             waypoint_updates,
             route_policy,
+            relay: watch::channel(true).1,
             host_groups,
             route_overrides,
             foreign_routes,

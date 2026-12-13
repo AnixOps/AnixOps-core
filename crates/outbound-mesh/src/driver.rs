@@ -24,6 +24,7 @@ use tokio::time::{interval, sleep, MissedTickBehavior};
 use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
+use self::report::{nat_status, refusal_warning};
 #[cfg(feature = "outbound")]
 pub(crate) use self::start::run_with_path_queries;
 pub(crate) use self::start::PathQuery;
@@ -462,6 +463,8 @@ pub struct Channels {
     pub waypoint_updates: Option<WaypointUpdates>,
     /// 路由策略变化时重新计算路由。
     pub route_policy: watch::Receiver<RoutePolicy>,
+    /// 热替换是否为他人中转（§14.2）。
+    pub relay: watch::Receiver<bool>,
     /// 热替换主机组及其阻止范围（§15.7）。
     pub host_groups: watch::Receiver<HostGroupUpdate>,
     /// 即使与本机网段重叠也显式纳入组网路由的通告子网（§15.4）。
@@ -645,6 +648,7 @@ async fn run_inner(
         mut paths,
         mut waypoint_updates,
         mut route_policy,
+        mut relay,
         mut host_groups,
         mut route_overrides,
         mut foreign_routes,
@@ -954,6 +958,9 @@ async fn run_inner(
                 node.set_route_policy(policy, Instant::now());
                 publish(&snapshots, snapshot(&node, local_read));
             }
+            Ok(()) = relay.changed() => {
+                node.set_relay(*relay.borrow_and_update(), Instant::now());
+            }
             event = event_rx.recv() => {
                 let Some(event) = event else { break };
                 let now = Instant::now();
@@ -1185,19 +1192,6 @@ impl RefusalWarnings {
     }
 }
 
-/// The warning line for a refusal; never carries the network secret.
-fn refusal_warning(network: &str, info: &RefusalInfo) -> String {
-    let remote = info.remote.map_or_else(
-        || "an unknown address".to_owned(),
-        |address| address.to_string(),
-    );
-    format!(
-        "mesh: warning: network {network}: refused {remote}: {}: {}",
-        info.kind.code(),
-        info.kind.explain()
-    )
-}
-
 fn snapshot(node: &Node, local_read: bool) -> Snapshot {
     let paths = node.path_status(Instant::now());
     Snapshot {
@@ -1250,18 +1244,6 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
         instance: node.own_info().inst_id.to_string(),
         nat: Some(nat_status(node)),
         address_acquisition: node.profile_status(),
-    }
-}
-
-/// The NAT of `node` for the status.
-fn nat_status(node: &Node) -> NatStatus {
-    let info = node.nat_info();
-    NatStatus {
-        class: crate::stun::NatClass::from_wire(info.nat_type).as_str(),
-        code: info.nat_type,
-        mapped_v4: info.mapped_v4,
-        mapped_v6: info.mapped_v6,
-        checked_at: info.checked_at.map(|(seconds, _)| seconds),
     }
 }
 
@@ -1576,6 +1558,7 @@ async fn run_tcp(
 }
 
 mod dialing;
+mod report;
 mod start;
 
 #[cfg(test)]
