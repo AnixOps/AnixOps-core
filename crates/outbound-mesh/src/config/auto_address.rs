@@ -5,7 +5,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
-use super::{check_interface_address, is_intranet_network, IpNet, MeshSettings};
+use super::{check_interface_address, is_intranet_network, IpNet, MeshConfig, MeshSettings};
 use super::{NetworkKind, NodeConfig};
 
 /// One family whose address the kernel chooses.
@@ -17,6 +17,16 @@ pub struct AutoFamily {
     /// The chosen address is in `MeshSettings` and installed. The settings
     /// the engine builds start with `false`; only the running node changes it.
     pub installed: bool,
+}
+
+impl MeshConfig {
+    /// The validation a host calls for a network it runs. It accepts the
+    /// automatic addresses of a user-added network only in a build with the
+    /// `profile-auto-address` feature: until interop case I22 passes the
+    /// release builds keep refusing them (spec §15.10.3 item 4).
+    pub fn validate_host(self) -> Result<MeshSettings, &'static str> {
+        self.validate_with(cfg!(feature = "profile-auto-address"))
+    }
 }
 
 /// Families with an automatic address; `None` is fixed or absent.
@@ -189,5 +199,30 @@ impl MeshSettings {
             family.installed = chosen[1].is_some();
             self.address_v6 = chosen[1];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(address: &str) -> MeshConfig {
+        serde_json::from_value(serde_json::json!({
+            "config_version": 1,
+            "network": { "name": "office", "secret": "s3cret", "kind": "legacy" },
+            "node": { "address": address, "instance_id": "device-1" },
+            "peers": [{ "server": "peer.example", "port": 40000 }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_host_validation_follows_the_release_gate() {
+        // Only a build with the feature accepts an empty address; every
+        // build accepts a fixed one, and plain `validate` never accepts it.
+        let accepted = config("").validate_host().is_ok();
+        assert_eq!(accepted, cfg!(feature = "profile-auto-address"));
+        assert!(config("10.144.144.5/24").validate_host().is_ok());
+        assert!(config("").validate().is_err());
     }
 }
