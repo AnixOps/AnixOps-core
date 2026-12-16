@@ -6,10 +6,8 @@ Usage:
   scenarios.py --list
   scenarios.py --check-docs docs/testing/mesh-e2e.md
 
-Every scenario is either enabled (runs, and any failure fails the run) or
-pending (its feature is not merged yet; listed in the results as pending,
-never counted as passed). A pending scenario is enabled by moving it to
-`ENABLED` together with its docs row; its assertions are not relaxed.
+Every scenario is enabled (any failure fails the run) or pending (its feature is not merged;
+listed as pending, never counted as passed). It moves to `ENABLED` with its docs row, unrelaxed.
 """
 
 import argparse
@@ -23,6 +21,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from auto_address import SCENARIOS as AUTO_ADDRESS  # noqa: E402
 from budget import e23_access_budget  # noqa: E402
 from lab import LISTEN_PORT, Lab, LabError, mesh_config, wait_listening  # noqa: E402
 from p11 import p11_openwrt  # noqa: E402
@@ -1752,6 +1751,7 @@ ENABLED = {
     "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
     "P11": (p11_openwrt, "OpenWrt 设备（官方 x86_64 rootfs 容器）安装软件包后入网并通告局域网", ["R32", "R35"]),
     "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
+    **AUTO_ADDRESS,
 }
 
 # id: (title, requirements, what it waits for)

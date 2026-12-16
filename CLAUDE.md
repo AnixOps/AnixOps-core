@@ -22,7 +22,7 @@ CI 根据本次提交的修改范围选择验证任务：纯文档不构建所�
 ## 合并队列
 
 - `main` 使用 GitHub 合并队列。pull request 和合并队列（`merge_group`）只跑 Linux、Windows 与快速检查，不跑任何 macOS 任务（workspace-smoke / go-build-test / rust-build-test 的 macOS 项、mesh-node-desktop 的 macOS 项、script-runtime-jsc、ios-runtime-static-libs）。
-- macOS 只在每天夜间 `schedule`（02:47 UTC，完整矩阵）和发版验证（tag、`release/*` 推送、`main` 或 `release/*` 上的手动触发）运行；PR、合并队列、普通 `main` push 和其他分支的手动触发一律不跑，也没有标签可以打开它。
+- macOS 只在每天夜间 `schedule`（伦敦时间 04:00，完整矩阵）和发版验证（tag、`release/*` 推送、`main` 或 `release/*` 上的手动触发）运行；PR、合并队列、普通 `main` push 和其他分支的手动触发一律不跑，也没有标签可以打开它。
 - 夜间 macOS 失败会自动开 issue（标签 `nightly-macos-failure`，列出运行和自上次全绿夜间运行以来合入的 PR），下一次夜间全绿自动关闭；当天修根因，不要重跑掩盖。
 - 发布门禁仍要求同一提交上有非 `schedule` 的完整运行且 macOS 全绿（`main` 或维护分支上的手动运行，或维护分支的 push）；合并队列、`main` push 和夜间运行都没有 macOS，不能当作发版证据。
 - 线程在 PR 其余检查全绿后用自动合并（auto-merge）把 PR 放入队列，不再直接合并；队列里的 PR 失败会被移出队列，修好后重新入队。

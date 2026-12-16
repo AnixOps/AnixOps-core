@@ -214,13 +214,17 @@ impl Tun {
         let mut request = IfReq::new(&name)?;
         request.set_ipv4(address.0);
         ioctl(&control, libc::SIOCSIFADDR as libc::c_ulong, &mut request)?;
-        let mut request = IfReq::new(&name)?;
-        request.set_ipv4(ipv4_mask(address.1));
-        ioctl(
-            &control,
-            libc::SIOCSIFNETMASK as libc::c_ulong,
-            &mut request,
-        )?;
+        // An automatic address is still to be chosen: the kernel has no
+        // address to give a mask to (see `set_ipv4`).
+        if !address.0.is_unspecified() {
+            let mut request = IfReq::new(&name)?;
+            request.set_ipv4(ipv4_mask(address.1));
+            ioctl(
+                &control,
+                libc::SIOCSIFNETMASK as libc::c_ulong,
+                &mut request,
+            )?;
+        }
         let mut request = IfReq::new(&name)?;
         request.set_int(libc::c_int::from(mtu));
         ioctl(&control, libc::SIOCSIFMTU as libc::c_ulong, &mut request)?;
@@ -267,6 +271,26 @@ impl Tun {
             return None;
         }
         std::num::NonZeroU32::new(u32::try_from(self.index).ok()?)
+    }
+
+    /// Gives the interface its automatic IPv4 address, or takes the address
+    /// away with `None` (spec §15.10.3 item 5). The kernel adds and removes
+    /// the route of the subnet together with the address.
+    pub fn set_ipv4(&self, address: Option<(Ipv4Addr, u8)>) -> io::Result<()> {
+        let control = socket(libc::AF_INET)?;
+        let mut request = IfReq::new(&self.name)?;
+        request.set_ipv4(address.map_or(Ipv4Addr::UNSPECIFIED, |address| address.0));
+        ioctl(&control, libc::SIOCSIFADDR as libc::c_ulong, &mut request)?;
+        if let Some((_, prefix)) = address {
+            let mut request = IfReq::new(&self.name)?;
+            request.set_ipv4(ipv4_mask(prefix));
+            ioctl(
+                &control,
+                libc::SIOCSIFNETMASK as libc::c_ulong,
+                &mut request,
+            )?;
+        }
+        Ok(())
     }
 
     /// Routes `network`/`prefix` into this interface. The kernel removes

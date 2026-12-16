@@ -156,11 +156,12 @@ jobs:
   proxy:
     name: Proxy soak (${{ matrix.os }})
     # GitHub-hosted macOS never runs on a pull request (AGENT.md「合并队列」); weekly and manual only.
-    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.runner == 'github-hosted') && (matrix.os != 'macos-26' || github.event_name != 'pull_request') }}
+    # (the matrix context does not exist in a job-level `if`, so the pull request leg drops macOS in the matrix itself)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.runner == 'github-hosted' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","macos-26","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 355
     env:

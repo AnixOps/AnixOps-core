@@ -1,8 +1,12 @@
 //! Status and warning text derived from the node state.
 
+use std::net::IpAddr;
+
 use super::NatStatus;
+use crate::config::PathTarget;
 use crate::net::IpNet;
 use crate::node::{Node, RefusalInfo};
+use crate::paths::PathStatus;
 use crate::stun::NatClass;
 
 /// The warning line for a refusal; never carries the network secret.
@@ -50,4 +54,29 @@ pub(super) fn overlaps(node: &Node) -> Vec<IpNet> {
     nets.sort_by_key(ToString::to_string);
     nets.dedup();
     nets
+}
+
+/// `members[].pathState` and `unreachable` of a member with these
+/// addresses: those of the `to_peer` path to it, if any. `active` is shown
+/// as `custom` and `pending` as `auto`; a member that only a `to_subnet`
+/// path covers stays `auto`.
+pub(super) fn member_path_state(
+    paths: &[PathStatus],
+    addresses: &[IpAddr],
+) -> (&'static str, Option<IpAddr>) {
+    let path = paths.iter().find(|path| match path.target {
+        PathTarget::Peer(address) => addresses.contains(&address),
+        PathTarget::Subnet(_) => false,
+    });
+    match path {
+        None => ("auto", None),
+        Some(path) => {
+            let state = match path.state {
+                "active" => "custom",
+                "pending" => "auto",
+                other => other,
+            };
+            (state, path.unreachable)
+        }
+    }
 }
