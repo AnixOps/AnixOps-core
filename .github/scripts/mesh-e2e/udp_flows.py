@@ -1,27 +1,36 @@
 #!/usr/bin/env python3
-"""UDP echo flows for the namespace testbed (scenario E30).
+"""UDP echo flows for the namespace testbed (scenarios E30, E31).
 
   udp_flows.py serve PORT READY_FILE LOG_FILE
   udp_flows.py client ADDRESS PORT COUNT RESULT_FILE
+  udp_flows.py loop ADDRESS PORT LOG_FILE STOP_FILE PAYLOAD_BYTES
 
 `serve` echoes every datagram and appends its text to LOG_FILE, one line each,
 so the caller can tell which flows reached the host at all. It creates
 READY_FILE (atomically) once its socket is bound.
 
 `client` opens COUNT flows, each from its own socket (its own source port),
-one after the other. A flow sends `flow-NNNN` and waits 0.4 s for the echo,
+one after the other. A flow sends `flow-NNNN` and waits 0.2 s for the echo,
 then tries once more. Every socket stays open. When all are done it sends a
-second datagram on flow 0 and one more flow `flow-late`, and writes RESULT_FILE
+second datagram on flow 0 (flow 0 is also refreshed every 10 s while the others are
+opened, so that its 60 s idle time never runs out) and one more flow `flow-late`, and writes RESULT_FILE
 as JSON: {"answered": [flow numbers echoed], "first_alive": bool,
 "late_answered": bool}.
+
+`loop` sends `loop-NNNNNN` (padded to PAYLOAD_BYTES) from one socket five times
+a second until STOP_FILE exists, and appends `<unix time> <seq> <1 if echoed>`
+per datagram to LOG_FILE.
 """
 
 import json
 import os
 import socket
 import sys
+import time
 
-WAIT = 0.4
+WAIT = 0.2
+KEEPALIVE = 10
+INTERVAL = 0.2
 
 
 def serve(port, ready_file, log_file):
@@ -34,7 +43,7 @@ def serve(port, ready_file, log_file):
     with open(log_file, "a", encoding="utf-8", buffering=1) as log:
         while True:
             data, peer = sock.recvfrom(2048)
-            log.write(data.decode("ascii", "replace") + "\n")
+            log.write(data[:16].decode("ascii", "replace") + "\n")
             sock.sendto(data, peer)
 
 
@@ -54,17 +63,41 @@ def exchange(sock, target, tag):
 def client(address, port, count, result_file):
     target = (address, port)
     socks, answered = [], []
+    refreshed, flow0_alive = time.monotonic(), True
     for index in range(count):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         socks.append(sock)
         if exchange(sock, target, f"flow-{index:04d}".encode()):
             answered.append(index)
-    first_alive = exchange(socks[0], target, b"flow-0000") if socks else False
+        if index and time.monotonic() - refreshed >= KEEPALIVE:
+            flow0_alive = exchange(socks[0], target, b"flow-0000") and flow0_alive
+            refreshed = time.monotonic()
+    first_alive = flow0_alive and (exchange(socks[0], target, b"flow-0000") if socks else False)
     late = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     late_answered = exchange(late, target, b"flow-late")
     with open(result_file, "w", encoding="utf-8") as handle:
         json.dump({"answered": answered, "first_alive": first_alive,
                    "late_answered": late_answered}, handle)
+
+
+def loop(address, port, log_file, stop_file, payload):
+    target = (address, port)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(INTERVAL)
+    seq = 0
+    with open(log_file, "a", encoding="utf-8", buffering=1) as log:
+        while not os.path.exists(stop_file):
+            tag = f"loop-{seq:06d}".encode()
+            sent = time.time()
+            sock.sendto(tag.ljust(payload, b"x"), target)
+            ok = False
+            try:
+                ok = sock.recv(2048).startswith(tag)
+            except socket.timeout:
+                pass
+            log.write(f"{sent:.3f} {seq} {int(ok)}\n")
+            seq += 1
+            time.sleep(max(0.0, sent + INTERVAL - time.time()))
 
 
 def main():
@@ -73,6 +106,8 @@ def main():
         serve(int(sys.argv[2]), sys.argv[3], sys.argv[4])
     elif mode == "client" and len(sys.argv) == 6:
         client(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])
+    elif mode == "loop" and len(sys.argv) == 7:
+        loop(sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], int(sys.argv[6]))
     else:
         sys.exit(__doc__)
 
