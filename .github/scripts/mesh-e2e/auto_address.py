@@ -69,6 +69,19 @@ def acquisition(node):
     return status.get("address_acquisition")
 
 
+def status_catches_up(node, timeout=3.0):
+    """The node prints its status after it acts, so a probe can see the effect
+    a moment before the line that reports it. The state counted is the one the
+    node reports once that line had time to arrive; a node that really is not
+    ready still reports so after it."""
+    deadline = time.monotonic() + timeout
+    state = acquisition(node) or {}
+    while state.get("state") != "ready" and time.monotonic() < deadline:
+        time.sleep(0.1)
+        state = acquisition(node) or {}
+    return state
+
+
 class Net:
     """The bootstrap member and the machines of one scenario."""
 
@@ -260,20 +273,33 @@ def e27_no_data_before_an_address(lab):
     while time.monotonic() < deadline:
         if not slow.alive():
             raise LabError(f"{slow.name} exited {slow.process.returncode}")
-        state = acquisition(slow) or {}
+        # Every probe is judged against a status read after it: the node may
+        # become ready while a ping waits, and an address or an answer is then
+        # legitimate. A violation is one that the later status still calls
+        # not ready, because the state never goes back.
         address = overlay_address(slow_m)
+        state = acquisition(slow) or {}
         if address and state.get("state") != "ready":
-            raise LabError(f"{slow.name} holds {address} while {state}")
+            state = status_catches_up(slow)
+            if state.get("state") != "ready":
+                raise LabError(f"{slow.name} holds {address} while {state}")
         if state.get("state") == "ready":
             break
         if state.get("reason") in ("initial_sync", "conflict"):
             held = held or dict(state)
-            if net.boot_machine.ping(candidate, wait=1):
-                raise LabError(f"{candidate} answered while {state}")
-            if slow_m.ping(BOOT, wait=1):
-                raise LabError(f"{slow.name} reached {BOOT} while {state}")
-            if overlay_address(slow_m):
-                raise LabError(f"{slow.name} holds an address while {state}")
+            answered = net.boot_machine.ping(candidate, wait=1)
+            reached = slow_m.ping(BOOT, wait=1)
+            address = overlay_address(slow_m)
+            after = acquisition(slow) or {}
+            if (answered or reached or address) and after.get("state") != "ready":
+                after = status_catches_up(slow)
+            if after.get("state") != "ready":
+                if answered:
+                    raise LabError(f"{candidate} answered while {after}")
+                if reached:
+                    raise LabError(f"{slow.name} reached {BOOT} while {after}")
+                if address:
+                    raise LabError(f"{slow.name} holds an address while {after}")
         time.sleep(0.05)
     else:
         raise LabError(f"no address for {slow.name}: {acquisition(slow)}")
