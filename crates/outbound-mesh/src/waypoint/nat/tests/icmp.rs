@@ -93,7 +93,8 @@ fn quoted_requests_are_restored_exactly_for_each_family_and_protocol() {
     ] {
         let l3 = if local.is_ipv6() { 40 } else { 20 };
         let mut table = table();
-        let (udp_original, udp_sent) = translated(&mut table, udp(host, remote, (5000, 53)), local, t0);
+        let (udp_original, udp_sent) =
+            translated(&mut table, udp(host, remote, (5000, 53)), local, t0);
         let (tcp_original, tcp_sent) = translated(
             &mut table,
             tcp(host, remote, (40000, 443), TCP_SYN),
@@ -101,7 +102,10 @@ fn quoted_requests_are_restored_exactly_for_each_family_and_protocol() {
             t0,
         );
         // 引用 IP 首部加传输层前 8 字节：UDP 的校验和在其中，TCP 的不在。
-        for (original, sent, port) in [(udp_original, udp_sent, 5000), (tcp_original, tcp_sent, 40000)] {
+        for (original, sent, port) in [
+            (udp_original, udp_sent, 5000),
+            (tcp_original, tcp_sent, 40000),
+        ] {
             let quote = &sent[..l3 + 8];
             let mut error = error_packet(router, local, quote, 1400);
             let returned = back(&mut table, &mut error, local, t0 + secs(1)).unwrap();
@@ -122,7 +126,12 @@ fn quoted_requests_are_restored_exactly_for_each_family_and_protocol() {
 #[test]
 fn errors_neither_refresh_nor_create_mappings() {
     let (mut table, t0) = (table(), Instant::now());
-    let (_, sent) = translated(&mut table, udp(host4(), remote4(), (5000, 53)), local4(), t0);
+    let (_, sent) = translated(
+        &mut table,
+        udp(host4(), remote4(), (5000, 53)),
+        local4(),
+        t0,
+    );
     let quote = sent[..28].to_vec();
     // 空闲 59 秒时收到错误，不延长寿命：60 秒后映射照常超时。
     let mut error = error_packet(router4(), local4(), &quote, 1400);
@@ -141,12 +150,24 @@ fn errors_neither_refresh_nor_create_mappings() {
 #[test]
 fn only_references_of_the_forward_direction_from_the_registered_sender_match() {
     let (mut table, t0) = (table(), Instant::now());
-    let (_, sent) = translated(&mut table, udp(host4(), remote4(), (5000, 53)), local4(), t0);
+    let (_, sent) = translated(
+        &mut table,
+        udp(host4(), remote4(), (5000, 53)),
+        local4(),
+        t0,
+    );
     let quote = sent[..28].to_vec();
     let error = error_packet(router4(), local4(), &quote, 1400);
     let mut wrong_sender = error.clone();
     assert_eq!(
-        table.reverse(&mut wrong_sender, local4(), OTHER, |_, _, _| true, usize::MAX, t0),
+        table.reverse(
+            &mut wrong_sender,
+            local4(),
+            OTHER,
+            |_, _, _| true,
+            usize::MAX,
+            t0
+        ),
         Err(Reject::WrongSender)
     );
     assert_eq!(wrong_sender, error, "拒绝时不改写");
@@ -160,7 +181,10 @@ fn only_references_of_the_forward_direction_from_the_registered_sender_match() {
     // 元组不属于任何映射。
     let stranger = udp(local4(), remote4(), (6000, 53));
     let mut unknown = error_packet(router4(), local4(), &stranger[..28], 1400);
-    assert_eq!(back(&mut table, &mut unknown, local4(), t0), Err(Reject::NoMapping));
+    assert_eq!(
+        back(&mut table, &mut unknown, local4(), t0),
+        Err(Reject::NoMapping)
+    );
     // 引用被截得太短（缺传输层前 8 字节）。
     let mut short = error_packet(router4(), local4(), &quote[..24], 1400);
     assert_eq!(

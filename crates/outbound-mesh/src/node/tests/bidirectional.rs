@@ -188,7 +188,13 @@ fn to_destination(net: &mut Net, flow: &Flow, sends: Vec<(ConnId, Vec<u8>)>) -> 
 fn forward_is_translated_and_sent_as_plain_data() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     let ip = request(&flow, 5000);
-    send_forward(&mut net, &flow, plain(&flow), &ip, aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &ip,
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     let sends = at_waypoint(&mut net, &flow);
     let received = to_destination(&mut net, &flow, sends);
     assert_eq!(received.len(), 1);
@@ -203,7 +209,13 @@ fn forward_is_translated_and_sent_as_plain_data() {
 #[test]
 fn return_data_is_restored_and_sent_to_the_initiator_as_kind_7() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
-    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5000),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     let sends = at_waypoint(&mut net, &flow);
     let received = to_destination(&mut net, &flow, sends);
     let (_, _, (port, _)) = check(&received[0]);
@@ -269,7 +281,13 @@ fn invalid_forwards_are_dropped_counted_and_never_translated() {
 fn a_waypoint_without_the_feature_drops_everything() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     net.nodes[1].waypoint_authority().config.enabled = false;
-    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5000),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     let sends = at_waypoint(&mut net, &flow);
     assert!(to_destination(&mut net, &flow, sends).is_empty());
     assert_eq!(drops(&net, &flow, Reason::Disabled), 1);
@@ -278,7 +296,13 @@ fn a_waypoint_without_the_feature_drops_everything() {
 #[test]
 fn a_replayed_inner_packet_is_dropped() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
-    let payload = seal_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    let payload = seal_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5000),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     let now = net.now;
     // 同一份内层密文装进两个外层包：外层序号各自有效，内层第二次被重放窗口拒绝。
     for _ in 0..2 {
@@ -298,13 +322,22 @@ fn a_full_table_reports_capacity_for_new_flows_only() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     // 新建映射的令牌桶容量为 32：同一时刻第 33 个新流被拒绝。
     for port in 0..33u16 {
-        send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000 + port), aad::BIDIRECTIONAL_PURPOSE);
+        send_forward(
+            &mut net,
+            &flow,
+            plain(&flow),
+            &request(&flow, 5000 + port),
+            aad::BIDIRECTIONAL_PURPOSE,
+        );
     }
     for (conn, packet) in drain(&mut net, 0) {
         feed(&mut net, 0, conn, &packet);
     }
     let sends = drain(&mut net, 1);
-    let to_a: Vec<_> = sends.iter().filter(|(_, p)| header(p).to == id(0)).collect();
+    let to_a: Vec<_> = sends
+        .iter()
+        .filter(|(_, p)| header(p).to == id(0))
+        .collect();
     assert_eq!(to_a.len(), 1, "只发一份容量错误");
     let now = net.now;
     let inbound = link::open(&mut net.nodes[0].crypto(), id(1), &to_a[0].1, now).unwrap();
@@ -312,11 +345,20 @@ fn a_full_table_reports_capacity_for_new_flows_only() {
     assert_eq!(error.code, ErrorCode::Capacity);
     assert_eq!(error.registration, flow.registration);
     let original = error.flow.unwrap();
-    assert_eq!((original.src, original.dst, original.src_port), (addr(0), addr(2), 5032));
+    assert_eq!(
+        (original.src, original.dst, original.src_port),
+        (addr(0), addr(2), 5032)
+    );
     assert_eq!(drops(&net, &flow, Reason::Capacity), 1);
     assert_eq!(to_destination(&mut net, &flow, sends).len(), 32);
     // 已有映射继续转发。
-    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5000),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     let sends = at_waypoint(&mut net, &flow);
     assert_eq!(to_destination(&mut net, &flow, sends).len(), 1);
 }
@@ -325,14 +367,28 @@ fn a_full_table_reports_capacity_for_new_flows_only() {
 #[test]
 fn revocation_stops_both_directions_at_once() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
-    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5000),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     let sends = at_waypoint(&mut net, &flow);
     let received = to_destination(&mut net, &flow, sends);
     let (_, _, (port, _)) = check(&received[0]);
     let now = net.now;
-    net.nodes[1].waypoint_authority().replace(Default::default(), now);
+    net.nodes[1]
+        .waypoint_authority()
+        .replace(Default::default(), now);
     // 去程：登记已清除。
-    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5000),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     let sends = at_waypoint(&mut net, &flow);
     assert!(to_destination(&mut net, &flow, sends).is_empty());
     assert_eq!(drops(&net, &flow, Reason::Disabled), 1);
@@ -343,7 +399,9 @@ fn revocation_stops_both_directions_at_once() {
     for (conn, packet) in drain(&mut net, 2) {
         feed(&mut net, 2, conn, &packet);
     }
-    assert!(drain(&mut net, 1).iter().all(|(_, p)| header(p).to != id(0)));
+    assert!(drain(&mut net, 1)
+        .iter()
+        .all(|(_, p)| header(p).to != id(0)));
     assert!(delivered(&mut net, 1).is_empty());
     assert_eq!(drops(&net, &flow, Reason::Retired), 1);
 }
@@ -352,7 +410,13 @@ fn revocation_stops_both_directions_at_once() {
 fn an_oversize_return_gets_packet_too_big_with_mtu_1360() {
     for (len, fits) in [(1360usize, true), (1361, false)] {
         let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
-        send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+        send_forward(
+            &mut net,
+            &flow,
+            plain(&flow),
+            &request(&flow, 5000),
+            aad::BIDIRECTIONAL_PURPOSE,
+        );
         let sends = at_waypoint(&mut net, &flow);
         let received = to_destination(&mut net, &flow, sends);
         let (_, _, (port, _)) = check(&received[0]);
@@ -386,7 +450,13 @@ fn an_oversize_return_gets_packet_too_big_with_mtu_1360() {
 fn an_intermediate_hop_forwards_the_ciphertext_untouched() {
     // A(0) 经 3 到 W(2)，再到 B(1)。
     let (mut net, flow) = setup(square(true), 0, &[3, 2], 1);
-    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5000),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     for (conn, packet) in drain(&mut net, 0) {
         feed(&mut net, 0, conn, &packet);
     }
@@ -411,7 +481,13 @@ fn an_intermediate_hop_forwards_the_ciphertext_untouched() {
 fn an_unconfirmed_previous_hop_or_a_dead_next_hop_is_only_counted() {
     // W 不认识中间途经点的双向能力：丢弃并计数，不回任何错误。
     let (mut net, flow) = setup_with(square(true), 0, &[3, 2], 1, false);
-    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5000),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     for (conn, packet) in drain(&mut net, 0) {
         feed(&mut net, 0, conn, &packet);
     }
@@ -419,7 +495,9 @@ fn an_unconfirmed_previous_hop_or_a_dead_next_hop_is_only_counted() {
         feed(&mut net, 3, conn, &packet);
     }
     assert_eq!(drops(&net, &flow, Reason::Origin), 1);
-    assert!(drain(&mut net, 2).iter().all(|(_, p)| header(p).to != id(0)));
+    assert!(drain(&mut net, 2)
+        .iter()
+        .all(|(_, p)| header(p).to != id(0)));
 }
 
 fn revoke(net: &mut Net, flow: &Flow, identity: [u8; 32]) {
@@ -451,13 +529,19 @@ fn revoking_tells_the_initiator_with_a_denied_error_before_the_lease_ends() {
     revoke(&mut net, &flow, owner);
     assert!(!lease_alive(&net, &flow));
     let sends = drain(&mut net, flow.w);
-    let to_a: Vec<_> = sends.iter().filter(|(_, p)| header(p).to == id(0)).collect();
+    let to_a: Vec<_> = sends
+        .iter()
+        .filter(|(_, p)| header(p).to == id(0))
+        .collect();
     assert_eq!(to_a.len(), 1, "只发一份撤销通知");
     let now = net.now;
     let inbound = link::open(&mut net.nodes[0].crypto(), id(1), &to_a[0].1, now).unwrap();
     let error = bidir_wire::decode_error(&inbound.payload).unwrap();
     assert_eq!(error.code, ErrorCode::Denied);
-    assert_eq!((error.origin, error.registration), (id(0), flow.registration));
+    assert_eq!(
+        (error.origin, error.registration),
+        (id(0), flow.registration)
+    );
     assert!(error.flow.is_none());
     assert_eq!(drops(&net, &flow, Reason::Revoked), 0);
 }
@@ -467,7 +551,9 @@ fn a_revocation_by_another_identity_neither_clears_nor_notifies() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     revoke(&mut net, &flow, [9; 32]);
     assert!(lease_alive(&net, &flow));
-    assert!(drain(&mut net, flow.w).iter().all(|(_, p)| header(p).to != id(0)));
+    assert!(drain(&mut net, flow.w)
+        .iter()
+        .all(|(_, p)| header(p).to != id(0)));
     assert_eq!(drops(&net, &flow, Reason::Revoked), 0);
 }
 
@@ -478,7 +564,9 @@ fn a_failed_revocation_notice_is_only_counted_and_the_lease_still_ends() {
     unlink(&mut net, 0, 1);
     revoke(&mut net, &flow, owner);
     assert!(!lease_alive(&net, &flow));
-    assert!(drain(&mut net, flow.w).iter().all(|(_, p)| header(p).to != id(0)));
+    assert!(drain(&mut net, flow.w)
+        .iter()
+        .all(|(_, p)| header(p).to != id(0)));
     assert_eq!(drops(&net, &flow, Reason::Revoked), 1);
 }
 
@@ -487,15 +575,23 @@ fn a_failed_revocation_notice_is_only_counted_and_the_lease_still_ends() {
 fn replacing_the_grants_tells_the_initiator_with_a_denied_error() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     let now = net.now;
-    net.nodes[1].waypoint_authority().replace(Default::default(), now);
+    net.nodes[1]
+        .waypoint_authority()
+        .replace(Default::default(), now);
     assert!(!lease_alive(&net, &flow));
     net.nodes[1].notify_lost_registrations(now);
     let sends = drain(&mut net, flow.w);
-    let to_a: Vec<_> = sends.iter().filter(|(_, p)| header(p).to == id(0)).collect();
+    let to_a: Vec<_> = sends
+        .iter()
+        .filter(|(_, p)| header(p).to == id(0))
+        .collect();
     assert_eq!(to_a.len(), 1);
     let inbound = link::open(&mut net.nodes[0].crypto(), id(1), &to_a[0].1, now).unwrap();
     let error = bidir_wire::decode_error(&inbound.payload).unwrap();
-    assert_eq!((error.code, error.registration), (ErrorCode::Denied, flow.registration));
+    assert_eq!(
+        (error.code, error.registration),
+        (ErrorCode::Denied, flow.registration)
+    );
     assert!(net.nodes[1].waypoint_authority().lost.is_empty());
 }
 
@@ -504,7 +600,13 @@ fn replacing_the_grants_tells_the_initiator_with_a_denied_error() {
 #[test]
 fn after_an_ownership_change_the_next_packet_is_refused() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
-    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5000),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     let sends = at_waypoint(&mut net, &flow);
     assert_eq!(to_destination(&mut net, &flow, sends).len(), 1);
 
@@ -531,7 +633,13 @@ fn after_an_ownership_change_the_next_packet_is_refused() {
     assert!(node.sync.info(b).unwrap().ipv4.is_none());
     assert!(!lease_alive(&net, &flow));
 
-    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5001), aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5001),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
     let sends = at_waypoint(&mut net, &flow);
     assert!(to_destination(&mut net, &flow, sends).is_empty());
     assert_eq!(drops(&net, &flow, Reason::Registration), 1);

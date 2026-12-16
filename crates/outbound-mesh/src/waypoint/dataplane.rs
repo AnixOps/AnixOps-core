@@ -94,6 +94,9 @@ mod tests {
         }
         let mut counters = Counters::default();
         counters.count(Reason::Mtu);
-        assert_eq!((counters.get(Reason::Mtu), counters.get(Reason::Sample)), (1, 0));
+        assert_eq!(
+            (counters.get(Reason::Mtu), counters.get(Reason::Sample)),
+            (1, 0)
+        );
     }
 }

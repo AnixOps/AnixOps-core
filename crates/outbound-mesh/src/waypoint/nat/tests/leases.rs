@@ -132,6 +132,7 @@ fn return_path_checks_the_lease_even_before_the_sweep() {
     assert_eq!(
         returned,
         Returned {
+            initiator: 100,
             registration: id,
             member: A
         }

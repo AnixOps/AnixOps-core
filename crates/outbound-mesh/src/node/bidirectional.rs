@@ -51,7 +51,12 @@ impl Node {
     }
 
     /// 类型 40 种类 5，外层已解密、`header.to` 是本节点。
-    pub(super) fn bidirectional_forward(&mut self, header: &NodeHeader, payload: &[u8], now: Instant) {
+    pub(super) fn bidirectional_forward(
+        &mut self,
+        header: &NodeHeader,
+        payload: &[u8],
+        now: Instant,
+    ) {
         let Some(forward) = bidir_wire::decode_forward(payload) else {
             return self.bidirectional_drop(Reason::Malformed);
         };
@@ -59,7 +64,9 @@ impl Node {
         if !self.bidirectional_serving() {
             return self.bidirectional_drop(Reason::Disabled);
         }
-        if forward.origin == local || forward.destination == local || forward.remaining.contains(&local)
+        if forward.origin == local
+            || forward.destination == local
+            || forward.remaining.contains(&local)
         {
             return self.bidirectional_drop(Reason::Malformed);
         }
@@ -154,7 +161,12 @@ impl Node {
     }
 
     /// 末端途经点 W：解密、核对登记、转换，再向 B 发普通 Data。
-    fn terminate_bidirectional(&mut self, header: &NodeHeader, forward: &Forward<'_>, now: Instant) {
+    fn terminate_bidirectional(
+        &mut self,
+        header: &NodeHeader,
+        forward: &Forward<'_>,
+        now: Instant,
+    ) {
         let local = self.local.id;
         let (origin, destination) = (forward.origin, forward.destination);
         let Some((body, identity)) = self.open_bidirectional(origin, forward.sealed) else {
@@ -340,7 +352,12 @@ impl Node {
 
     /// 来自 B 的 Data 在本地交付前查转换表。返回 `true` 表示已处理（含丢弃），
     /// `false` 表示不是转换回包，按普通 Data 继续。
-    pub(super) fn bidirectional_return(&mut self, from: u32, packet: &mut [u8], now: Instant) -> bool {
+    pub(super) fn bidirectional_return(
+        &mut self,
+        from: u32,
+        packet: &mut [u8],
+        now: Instant,
+    ) -> bool {
         if self.settings.security != SecurityMode::ForwardSecrecy {
             return false;
         }
@@ -402,7 +419,14 @@ impl Node {
 
     /// 回程超限：MTU 1360，错误源为 W 的同族虚拟地址，引用收到的回包，
     /// 以普通 Data 发回 B，不封装给 A。
-    fn return_too_big(&mut self, from: u32, initiator: u32, local: IpAddr, packet: &[u8], now: Instant) {
+    fn return_too_big(
+        &mut self,
+        from: u32,
+        initiator: u32,
+        local: IpAddr,
+        packet: &[u8],
+        now: Instant,
+    ) {
         let key = (initiator, MTU_KEY, self.local.id);
         if !self.paths.allow_error(key, now) {
             return;

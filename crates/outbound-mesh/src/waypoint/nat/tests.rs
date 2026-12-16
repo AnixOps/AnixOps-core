@@ -283,7 +283,7 @@ fn replies_must_come_from_the_registered_destination() {
     send_udp(&mut table, 5000, t0).unwrap();
     let mut spoofed = udp(remote4(), local4(), (53, 5000));
     assert_eq!(
-        table.reverse(&mut spoofed, local4(), OTHER, |_, _, _| true, t0),
+        table.reverse(&mut spoofed, local4(), OTHER, |_, _, _| true, usize::MAX, t0),
         Err(Reject::WrongSender)
     );
     // 另一远端或另一端口的回包不会串到该映射。
@@ -300,7 +300,7 @@ fn replies_must_come_from_the_registered_destination() {
     // 登记失效后拒绝并清除映射。
     let mut reply = udp(remote4(), local4(), (53, 5000));
     assert_eq!(
-        table.reverse(&mut reply, local4(), B, |_, _, _| false, t0),
+        table.reverse(&mut reply, local4(), B, |_, _, _| false, usize::MAX, t0),
         Err(Reject::NotAuthorized)
     );
     assert_eq!(table.len(), 0);
