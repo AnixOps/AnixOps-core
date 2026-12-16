@@ -81,7 +81,8 @@ impl Node {
                 // 清除前尽力通知 A（协议 §17.2.9）；失败只计数，租约照常结束。
                 let held = self.waypoint_authority().leases.lookup(id, now);
                 if let Some(held) = held.filter(|held| held.owner == session.identity) {
-                    self.notify_registration_lost(session.peer, held.request.final_peer_id, id, now);
+                    let destination = held.request.final_peer_id;
+                    self.notify_registration_lost(session.peer, destination, id, now);
                 }
                 let mut authority = self.waypoint_authority();
                 authority.leases.revoke(session.identity, id);

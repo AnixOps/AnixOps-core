@@ -811,7 +811,13 @@ impl Node {
         }
     }
 
-    fn snapshot_answered(&mut self, peer: u32, sessions: snapshot::Sessions, body: &[u8], now: Instant) {
+    fn snapshot_answered(
+        &mut self,
+        peer: u32,
+        sessions: snapshot::Sessions,
+        body: &[u8],
+        now: Instant,
+    ) {
         match RpcResponse::decode(body).map(|response| response.result) {
             Ok(Ok(bytes)) => {
                 if let Some(response) = snapshot::Snapshot::decode(&bytes)
