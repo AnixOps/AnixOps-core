@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""E24-E28: automatic addresses of a user-added network (spec §15.10.3).
+"""E24-E27 and E32: automatic addresses of a user-added network (spec §15.10.3).
 
 Only first-party nodes: a fixed-address bootstrap member and nodes that leave
 `node.address` empty and choose their own. E24-E27 use `anixops-mesh run`
-processes, E28 an `anixcore` driven through `PUT /v1/mesh`; both are built
+processes, E32 an `anixcore` driven through `PUT /v1/mesh`; both are built
 with the `profile-auto-address` feature (the workflow turns it on; a release
 build refuses the empty address). Every assertion is observed from outside:
 the addresses on the nodes' interfaces, pings between the machines, the status
@@ -326,7 +326,7 @@ def interface_addresses(machine):
         r"^\d+:\s+(anixmesh-\d+)\s+inet (\d+\.\d+\.\d+\.\d+/\d+)", shown, re.M))
 
 
-def e28_managed_automatic_addresses(lab):
+def e32_managed_automatic_addresses(lab):
     """`anixcore` with two automatic networks in one `PUT /v1/mesh` (each with
     its own bootstrap member and range): neither is refused for the address
     the other has not chosen, both start without an address and then hold one
@@ -425,7 +425,7 @@ def e28_managed_automatic_addresses(lab):
     again = settle("after the restart")
     if again != addresses:
         raise LabError(f"the addresses changed across the restart: {addresses} -> {again}")
-    print(f"E28 {addresses} held, refused {code}, kept across the restart", flush=True)
+    print(f"E32 {addresses} held, refused {code}, kept across the restart", flush=True)
 
 
 SCENARIOS = {
@@ -433,5 +433,5 @@ SCENARIOS = {
     "E25": (e25_conflict_repick, "固定地址的节点占用自动地址后，自动地址的节点撤回并改选，固定节点保持原地址", ["R29"]),
     "E26": (e26_address_stable_across_restart, "自动地址的节点重启后取回保存的地址，期间其他节点占用的地址不受影响", ["R29"]),
     "E27": (e27_no_data_before_an_address, "没有地址前不收发 Data：不知道网段的自动地址节点没有地址，用户给出网段后才取得；初始同步未完成的节点网卡没有地址，引导成员对其候选地址得不到应答", ["R29"]),
-    "E28": (e28_managed_automatic_addresses, "anixcore 经 PUT /v1/mesh 同时下发两个自动地址网络：互不拒绝、各得一个地址并装在网卡上，固定地址网络与所选网段重叠时被拒，重启后取回原地址", ["R29"]),
+    "E32": (e32_managed_automatic_addresses, "anixcore 经 PUT /v1/mesh 同时下发两个自动地址网络：互不拒绝、各得一个地址并装在网卡上，固定地址网络与所选网段重叠时被拒，重启后取回原地址", ["R29"]),
 }
