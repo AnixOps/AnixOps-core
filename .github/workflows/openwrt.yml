@@ -831,6 +831,7 @@ jobs:
       - name: Image Builder
         shell: bash
         env:
+          FORMAT: ${{ matrix.format }}
           RELEASE: ${{ matrix.release }}
           SHA256: ${{ matrix.sha256 }}
         run: |
@@ -874,6 +875,37 @@ jobs:
           mkdir -p "${unpack}"
           tar --zstd -xf "${work}/${name}" -C "${unpack}"
           mv "${unpack}/${name%.tar.zst}" "${unpack}/builder"
+          # The pinned 25.12.6 builder reads a package's ABI suffix from the
+          # apk index with `grep openwrt:abiversion | awk -F= '{print $2}'`,
+          # but the feeds now list several tags per package on one line, so
+          # the suffix of an ABI-versioned package (libustream-mbedtls) becomes
+          # "20201210 openwrt:section" and `openwrt:section` lands in apk's
+          # world ("no such package"). Backport the upstream fix (openwrt-25.12
+          # 2781973f34, PR openwrt/openwrt#21660, report openwrt/asu#1684),
+          # strictly: the old line must be there exactly once and the new one
+          # present afterwards. Remove this block when the pinned 25.12 Image
+          # Builder is a release that contains the fix (25.12.7 or later).
+          if [ "${FORMAT}" = apk ]; then
+            ABI_MAKEFILE="${unpack}/builder/Makefile" python3 - <<'PY'
+          import os, sys
+          path = os.environ["ABI_MAKEFILE"]
+          old = "$(shell $(APK) query --fields tags --match provides $(1) | grep openwrt:abiversion | awk -F= '{print $$2; exit}')"
+          new = "$(shell $(APK) query --fields tags --match provides $(1) | tr ' ' '\\n' | grep '^openwrt:abiversion=' | cut -d= -f2)"
+          text = open(path, encoding="utf-8").read()
+          if new in text and old not in text:
+              print("::notice::the Image Builder already has the GetABISuffix fix; the backport in the Image Builder step is no longer needed and can be removed")
+              sys.exit(0)
+          if text.count(old) != 1 or new in text:
+              print("::error::GetABISuffix in the Image Builder Makefile is neither the known broken line nor the fixed one")
+              sys.exit(1)
+          open(path, "w", encoding="utf-8").write(text.replace(old, new))
+          check = open(path, encoding="utf-8").read()
+          if check.count(new) != 1 or old in check:
+              print("::error::the GetABISuffix backport did not apply")
+              sys.exit(1)
+          print("GetABISuffix backport applied")
+          PY
+          fi
           echo "BUILDER=${unpack}/builder" >> "${GITHUB_ENV}"
 
       - name: Build the default image and the image with the packages
