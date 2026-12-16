@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{CustomPath, PathTarget};
 use crate::net::IpNet;
+use crate::waypoint::registration::Target;
 use crate::waypoint::{
     self, judge_error, Capabilities, Capability, Culprit, DestinationView, Echo, ErrorAction, Held,
     LivePath, PathError, Plan, ProbeState, Reason, Transit, Verdict, WaypointContext,
@@ -1161,11 +1162,11 @@ impl PathRuntime {
     }
 
     /// [`PathRuntime::status`] with the registration result of each tracked
-    /// bidirectional destination, by its address.
+    /// bidirectional destination, by its target.
     pub fn status_with(
         &self,
         facts: &dyn Facts,
-        registration: &dyn Fn(IpAddr) -> Registration,
+        registration: &dyn Fn(Target) -> Registration,
         now: Instant,
     ) -> Vec<PathStatus> {
         self.entries

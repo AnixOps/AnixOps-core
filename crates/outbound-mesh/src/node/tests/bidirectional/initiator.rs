@@ -271,6 +271,7 @@ fn spoofed_or_unrelated_returns_are_dropped_silently() {
     // 登记有效的编号，但来自不是末端的节点。
     let before = rejected(&net);
     to_initiator(&mut net, 2, &ret(A, B, ID, &good));
+    // 10.144.0.x 是本测试网络的虚拟网段夹具；.9 是网络内没有成员的地址。
     let wrong_remote = udp(ip("10.144.0.9"), a_addr(), (53, 40000));
     let wrong_port = reply(40001);
     let echo_request = udp(b_addr(), a_addr(), (40000, 53));
@@ -441,8 +442,9 @@ fn unusable_routes_are_rejected_before_any_state_is_created() {
     assert!(node.bidir.tracked.is_empty());
 }
 
-#[test]
-fn a_bidirectional_path_sends_through_the_initiator_once_its_waypoint_is_confirmed() {
+/// 节点 0 的双向路径 `to_peer` B，经 W（10.144.0.2，本测试网络的夹具地址），
+/// 能力确认后离开回落（需 10 秒，§17.2.3）。
+fn active_path_net() -> Net {
     let mut net = three_in_a_row(true);
     let rng = SystemRandom::new();
     let path = CustomPath {
@@ -455,7 +457,7 @@ fn a_bidirectional_path_sends_through_the_initiator_once_its_waypoint_is_confirm
     // 能力未确认：包走默认路径，不登记。
     net.nodes[0].send_data(B, &request(40000), now);
     assert!(net.nodes[0].bidir.inflight.is_empty());
-    // W 声明参与双向路径；离开回落需 10 秒（§17.2.3）。
+    // W 声明参与双向路径。
     let caps = Capabilities {
         version: 1,
         max_waypoints: 6,
@@ -469,9 +471,171 @@ fn a_bidirectional_path_sends_through_the_initiator_once_its_waypoint_is_confirm
         net.tick(Duration::from_secs(1));
     }
     assert_eq!(net.nodes[0].path_status(net.now)[0].state, "active");
-    // 登记未生效：包被丢弃而不是改走默认路径，并发出登记请求。
+    net
+}
+
+fn routed(net: &mut Net, packet: &[u8]) -> bool {
     let now = net.now;
-    assert!(!net.nodes[0].send_data(B, &request(40000), now));
+    net.nodes[0].route_bidirectional(B, &route(), packet, now)
+}
+
+fn default_routed(net: &Net) -> u64 {
+    net.nodes[0].bidirectional_counters().default_route
+}
+
+fn sent(net: &Net) -> u64 {
+    net.nodes[0].bidirectional_counters().sent
+}
+
+#[test]
+fn a_bidirectional_path_sends_through_the_initiator_once_its_waypoint_is_confirmed() {
+    let mut net = active_path_net();
+    // 登记未生效：包按默认选路发出（§17.2.9），不丢弃，并发出登记请求。
+    let now = net.now;
+    net.nodes[0].send_data(B, &request(40000), now);
     assert_eq!(net.nodes[0].bidir.inflight.len(), 1);
-    assert_eq!(net.nodes[0].bidirectional_counters().sent, 0);
+    assert_eq!(default_routed(&net), 1);
+    assert_eq!(sent(&net), 0);
+    // 登记未完成时路径状态显示回落，而不是生效。
+    let status = net.nodes[0].path_status(net.now);
+    assert_eq!(
+        (status[0].state, status[0].reason),
+        ("fallback", Some(waypoint::Reason::BidirectionalUnavailable))
+    );
+    // 登记生效后，新流经 W 转换发送，原流保持默认选路。
+    grant(&mut net, Reply::Granted(ID));
+    let status = net.nodes[0].path_status(net.now);
+    assert_eq!((status[0].state, status[0].reason), ("active", None));
+    let now = net.now;
+    net.nodes[0].send_data(B, &request(40000), now);
+    net.nodes[0].send_data(B, &request(40001), now);
+    assert_eq!((default_routed(&net), sent(&net)), (2, 1));
+}
+
+#[test]
+fn every_non_capacity_refusal_uses_the_default_route() {
+    // 登记在途。
+    let mut net = three_in_a_row(true);
+    routed(&mut net, &request(40000));
+    assert_eq!((default_routed(&net), sent(&net)), (1, 0));
+    assert_eq!(net.nodes[0].bidir.inflight.len(), 1);
+
+    // 末端拒绝、不可用的登记应答，随后的新流按默认选路。
+    for reply in [Reply::Denied, Reply::Unavailable] {
+        let mut net = three_in_a_row(true);
+        assert_eq!(send(&mut net, &request(40000)), BidirSend::Waiting);
+        grant(&mut net, reply);
+        let refused = send(&mut net, &request(40001));
+        assert!(matches!(refused, BidirSend::Refused(_)), "{refused:?}");
+        let before = default_routed(&net);
+        routed(&mut net, &request(40002));
+        assert_eq!((default_routed(&net), sent(&net)), (before + 1, 0));
+    }
+
+    // 已生效的登记被种类 8 的拒绝或不可用撤销。
+    for code in [ErrorCode::Denied, ErrorCode::Unavailable] {
+        let mut net = registered();
+        let error = bidir_wire::encode_error(A, B, ID, code, None).unwrap();
+        to_initiator(&mut net, 1, &error);
+        let before = default_routed(&net);
+        routed(&mut net, &request(40005));
+        assert_eq!((default_routed(&net), sent(&net)), (before + 1, 0));
+        assert_eq!(net.nodes[0].bidirectional_flows(), 0);
+    }
+
+    // 子网目的的登记被拒绝：同样按默认选路。
+    let mut net = three_in_a_row(true);
+    let subnet = udp(a_addr(), ip("198.51.100.8"), (40000, 53));
+    assert_eq!(send(&mut net, &subnet), BidirSend::Waiting);
+    grant(&mut net, Reply::Denied);
+    routed(&mut net, &subnet);
+    assert_eq!((default_routed(&net), sent(&net)), (1, 0));
+}
+
+#[test]
+fn a_capacity_refusal_still_rejects_new_flows_without_the_default_route() {
+    let mut net = registered();
+    send(&mut net, &request(40000));
+    drain(&mut net, 0);
+    let flow = parse(&request(40000)).unwrap().flow;
+    let error = bidir_wire::encode_error(A, B, ID, ErrorCode::Capacity, Some(&flow)).unwrap();
+    to_initiator(&mut net, 1, &error);
+    assert!(!routed(&mut net, &request(40003)));
+    assert_eq!(default_routed(&net), 0);
+    // 登记本身以容量拒绝时同样不改走默认选路。
+    let mut net = three_in_a_row(true);
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Waiting);
+    grant(&mut net, Reply::Capacity);
+    assert!(!routed(&mut net, &request(40001)));
+    assert_eq!(default_routed(&net), 0);
+}
+
+#[test]
+fn a_flow_started_on_the_default_route_stays_there_after_registration_completes() {
+    let mut net = three_in_a_row(true);
+    let tcp_syn = tcp(a_addr(), b_addr(), (41000, 443), TCP_SYN);
+    let tcp_ack = tcp(a_addr(), b_addr(), (41000, 443), 0x10);
+    routed(&mut net, &request(40000));
+    routed(&mut net, &tcp_syn);
+    assert_eq!((default_routed(&net), sent(&net)), (2, 0));
+    assert_eq!(net.nodes[0].bidir.pins.len(), 2);
+    grant(&mut net, Reply::Granted(ID));
+    // 登记完成后，两条已固定的流仍按默认选路，不使用转换，也不因不是首包而丢弃。
+    routed(&mut net, &request(40000));
+    routed(&mut net, &tcp_ack);
+    assert_eq!((default_routed(&net), sent(&net)), (4, 0));
+    assert_eq!(net.nodes[0].bidirectional_flows(), 0);
+    // 登记之后开始的流经转换发送。
+    assert!(routed(&mut net, &request(40001)));
+    assert_eq!((default_routed(&net), sent(&net)), (4, 1));
+    assert_eq!(net.nodes[0].bidirectional_flows(), 1);
+    // 固定项按流的空闲计时回收，之后同一个五元组按新流处理。
+    let idle = net.now + crate::bidir_flow::UDP_IDLE + Duration::from_secs(1);
+    net.nodes[0].bidir_round(idle);
+    assert_eq!(net.nodes[0].bidir.pins.len(), 1);
+    let long = idle + crate::bidir_flow::TCP_ESTABLISHED;
+    net.nodes[0].bidir_round(long);
+    assert_eq!(net.nodes[0].bidir.pins.len(), 0);
+}
+
+#[test]
+fn status_shows_denied_and_capacity_held_destinations_as_refused() {
+    use crate::paths::Registration;
+    use waypoint::Reason;
+    let mut net = registered();
+    let peer = Target::Peer(b_addr());
+    let now = net.now;
+    assert_eq!(
+        net.nodes[0].bidir.registration(peer, now),
+        Registration::Registered
+    );
+    // 种类 8 的拒绝撤销登记并移除跟踪：仍须显示为被拒绝，而不是未知。
+    let denied = bidir_wire::encode_error(A, B, ID, ErrorCode::Denied, None).unwrap();
+    to_initiator(&mut net, 1, &denied);
+    assert_eq!(
+        net.nodes[0].bidir.registration(peer, now),
+        Registration::Refused(Reason::BidirectionalDenied)
+    );
+    // 保持期过后不再显示被拒绝。
+    let later = now + Duration::from_secs(31);
+    assert_eq!(
+        net.nodes[0].bidir.registration(peer, later),
+        Registration::Unknown
+    );
+    // 容量保持期内，已登记的目的不得显示为已登记。
+    let mut net = registered();
+    send(&mut net, &request(40000));
+    let flow = parse(&request(40000)).unwrap().flow;
+    let error = bidir_wire::encode_error(A, B, ID, ErrorCode::Capacity, Some(&flow)).unwrap();
+    to_initiator(&mut net, 1, &error);
+    let now = net.now;
+    assert_eq!(
+        net.nodes[0].bidir.registration(peer, now),
+        Registration::Refused(Reason::BidirectionalCapacity)
+    );
+    let later = now + Duration::from_secs(31);
+    assert_eq!(
+        net.nodes[0].bidir.registration(peer, later),
+        Registration::Registered
+    );
 }

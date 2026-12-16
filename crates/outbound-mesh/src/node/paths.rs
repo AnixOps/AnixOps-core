@@ -65,10 +65,9 @@ impl Node {
             PathRoute::Default => self.originate(to, packet_type::DATA, packet, now),
             PathRoute::Encapsulate(waypoints) => self.encapsulate(to, &waypoints, packet, now),
             PathRoute::FirstHop(neighbour) => self.first_hop(to, neighbour, packet, now),
-            // 被拒绝、等待登记或无法转换的包丢弃，不改走默认路径（§17.2.9）。
-            PathRoute::Bidirectional(route) => {
-                self.send_bidirectional(&route, packet, now) == bidir::BidirSend::Sent
-            }
+            // 非容量回落与等待登记按默认选路并固定该流的模式，容量回落才拒绝新流
+            // （§17.2.9）。
+            PathRoute::Bidirectional(route) => self.route_bidirectional(to, &route, packet, now),
         }
     }
 
@@ -418,7 +417,7 @@ impl Node {
     pub fn path_status(&self, now: Instant) -> Vec<PathStatus> {
         let facts = facts!(self);
         self.paths
-            .status_with(&facts, &|address| self.bidir.registration(address), now)
+            .status_with(&facts, &|target| self.bidir.registration(target, now), now)
     }
 
     pub fn path_counters(&self) -> PathCounters {

@@ -339,6 +339,11 @@ impl FlowTable {
         }
     }
 
+    /// 这条正向流是否仍有流表项。
+    pub fn has(&self, flow: &Flow) -> bool {
+        self.flows.contains_key(flow)
+    }
+
     /// 回收超时项。
     pub fn expire(&mut self, now: Instant) {
         self.remove_where(|entry| now >= entry.deadline);
@@ -360,6 +365,96 @@ impl FlowTable {
 
     pub fn clear(&mut self) {
         self.remove_where(|_| true);
+    }
+}
+
+/// 以默认选路发出首包的流：同一条流后续的包不因登记完成而改用转换（§17.2.9
+/// 回落段「A 对每个流固定首包选定的模式」）。
+///
+/// 键为正向五元组，计时与 [`FlowTable`] 同类：UDP 空闲 60 秒、Echo 30 秒、TCP 建连
+/// 60 秒、已建立 2 小时、关闭 120 秒；表满（[`MAX_PINNED`]）时不再固定新流，已有项
+/// 不驱逐。
+#[derive(Default)]
+pub struct DefaultPins {
+    flows: HashMap<Flow, Pin>,
+}
+
+#[derive(Clone, Copy)]
+struct Pin {
+    deadline: Instant,
+    closing: bool,
+}
+
+/// 固定为默认选路的流数上限。
+pub const MAX_PINNED: usize = MAX_FLOWS;
+
+impl DefaultPins {
+    pub fn len(&self) -> usize {
+        self.flows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.flows.is_empty()
+    }
+
+    fn lifetime(parsed: &Parsed) -> (Duration, bool) {
+        match parsed.flow.proto {
+            Proto::Udp => (UDP_IDLE, false),
+            Proto::Echo => (ECHO_IDLE, false),
+            Proto::Tcp => {
+                let flags = parsed.tcp_flags;
+                if flags & (TCP_FIN | TCP_RST) != 0 {
+                    (TCP_CLOSING, true)
+                } else if flags & (TCP_SYN | TCP_ACK) == TCP_SYN {
+                    (TCP_SETUP, false)
+                } else {
+                    (TCP_ESTABLISHED, false)
+                }
+            }
+        }
+    }
+
+    /// 这条流是否已固定为默认选路；是则刷新计时。
+    pub fn touch(&mut self, parsed: &Parsed, now: Instant) -> bool {
+        let Some(pin) = self.flows.get_mut(&parsed.flow) else {
+            return false;
+        };
+        if now >= pin.deadline {
+            self.flows.remove(&parsed.flow);
+            return false;
+        }
+        let (lifetime, closing) = Self::lifetime(parsed);
+        if closing && !pin.closing {
+            pin.closing = true;
+            pin.deadline = pin.deadline.min(now + lifetime);
+        } else if !pin.closing {
+            pin.deadline = now + lifetime;
+        }
+        true
+    }
+
+    /// 固定这条流；表满时返回假，流不被固定。
+    pub fn pin(&mut self, parsed: &Parsed, now: Instant) -> bool {
+        if self.flows.len() >= MAX_PINNED && !self.flows.contains_key(&parsed.flow) {
+            return false;
+        }
+        let (lifetime, closing) = Self::lifetime(parsed);
+        self.flows.insert(
+            parsed.flow,
+            Pin {
+                deadline: now + lifetime,
+                closing,
+            },
+        );
+        true
+    }
+
+    pub fn expire(&mut self, now: Instant) {
+        self.flows.retain(|_, pin| now < pin.deadline);
+    }
+
+    pub fn clear(&mut self) {
+        self.flows.clear();
     }
 }
 

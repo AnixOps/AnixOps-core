@@ -160,7 +160,7 @@ fn registration_results_decide_the_listed_states() {
             .unwrap();
         assert!(matches!(out.route, Route::Bidirectional(_)));
     }
-    let listed = |result: &dyn Fn(IpAddr) -> Registration| {
+    let listed = |result: &dyn Fn(Target) -> Registration| {
         let status = runtime.status_with(&world, result, later);
         (status[0].state, status[0].destinations.clone().unwrap())
     };
@@ -177,8 +177,8 @@ fn registration_results_decide_the_listed_states() {
     assert_eq!(states, vec![expect("active", None, None, 2)]);
 
     let capacity = Registration::Refused(Reason::BidirectionalCapacity);
-    let (top, states) = listed(&|address: IpAddr| {
-        if address == second {
+    let (top, states) = listed(&|target: Target| {
+        if target == Target::Subnet(second) {
             capacity
         } else {
             Registration::Registered
@@ -236,4 +236,107 @@ fn path_errors_do_not_change_a_bidirectional_path() {
     };
     assert!(!runtime.on_error(&error, W, &world, later));
     assert_eq!(state(&runtime, &world, later), ("active", None));
+}
+
+#[test]
+fn a_member_path_takes_its_top_level_state_from_the_members_registration() {
+    let world = World::new();
+    let now = Instant::now();
+    let mut runtime = PathRuntime::new(vec![bidirectional_path(&[W])], true, now);
+    let later = settle(&mut runtime, &world, |_| bidirectional(), now);
+    let top = |result: &dyn Fn(Target) -> Registration| {
+        let status = runtime.status_with(&world, result, later);
+        (
+            status[0].state,
+            status[0].reason,
+            status[0].unreachable,
+            status[0].destinations.clone(),
+        )
+    };
+    let peer = Target::Peer(address(B));
+    let only_peer = |result: Registration| {
+        move |target: Target| {
+            if target == peer {
+                result
+            } else {
+                Registration::Unknown
+            }
+        }
+    };
+    // Registered, or no attempt yet: the path's own judgement stands.
+    assert_eq!(
+        top(&only_peer(Registration::Registered)),
+        ("active", None, None, Some(vec![]))
+    );
+    assert_eq!(
+        top(&only_peer(Registration::Unknown)),
+        ("active", None, None, Some(vec![]))
+    );
+    // Registration unfinished: shown as unavailable, no node is blamed.
+    assert_eq!(
+        top(&only_peer(Registration::Waiting)),
+        (
+            "fallback",
+            Some(Reason::BidirectionalUnavailable),
+            None,
+            Some(vec![])
+        )
+    );
+    // Denied, unavailable or at capacity: fallback with the waypoint named.
+    for reason in [
+        Reason::BidirectionalDenied,
+        Reason::BidirectionalUnavailable,
+        Reason::BidirectionalCapacity,
+    ] {
+        assert_eq!(
+            top(&only_peer(Registration::Refused(reason))),
+            ("fallback", Some(reason), Some(address(W)), Some(vec![]))
+        );
+    }
+}
+
+#[test]
+fn denied_and_capacity_held_destinations_are_listed_as_fallback_not_active() {
+    let world = World::new();
+    let now = Instant::now();
+    let mut runtime = PathRuntime::new(vec![subnet_path(&[W])], true, now);
+    runtime.evaluate(&world, now);
+    let owner = [address(B)];
+    let (denied, held, fine) = (host(8), host(9), host(10));
+    for destination in [denied, held, fine] {
+        runtime.outbound(destination, false, B, &owner, &world, now);
+    }
+    answer_all(&mut runtime, &world, |_| bidirectional(), now);
+    let later = now + RECOVERY;
+    runtime.evaluate(&world, later);
+    for destination in [denied, held, fine] {
+        let out = runtime
+            .outbound(destination, false, B, &owner, &world, later)
+            .unwrap();
+        assert!(matches!(out.route, Route::Bidirectional(_)));
+    }
+    let result = |target: Target| match target {
+        Target::Subnet(address) if address == denied => {
+            Registration::Refused(Reason::BidirectionalDenied)
+        }
+        Target::Subnet(address) if address == held => {
+            Registration::Refused(Reason::BidirectionalCapacity)
+        }
+        _ => Registration::Registered,
+    };
+    let status = runtime.status_with(&world, &result, later);
+    assert_eq!(status[0].state, "mixed");
+    let states = status[0].destinations.clone().unwrap();
+    let find = |state: &str, reason| {
+        states
+            .iter()
+            .find(|item| item.state == state && item.reason == reason)
+            .map(|item| item.count)
+    };
+    assert_eq!(find("active", None), Some(1));
+    assert_eq!(find("fallback", Some(Reason::BidirectionalDenied)), Some(1));
+    assert_eq!(
+        find("fallback", Some(Reason::BidirectionalCapacity)),
+        Some(1)
+    );
 }

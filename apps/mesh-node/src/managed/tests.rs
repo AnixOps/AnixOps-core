@@ -2480,6 +2480,8 @@ fn a_running_status_names_members_by_address() {
             (9, "10.150.0.5".parse().unwrap()),
             (12, "10.150.0.5".parse().unwrap()),
         ],
+        // 10.150.0.x 是本测试的虚拟网段夹具（与上面的成员地址一致，不是真实地址），
+        // 路径状态须与成员地址对应，所以沿用而不改用文档保留网段。
         paths: vec![
             PathStatus {
                 bidirectional: true,

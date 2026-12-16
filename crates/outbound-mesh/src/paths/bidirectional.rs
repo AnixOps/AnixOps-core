@@ -182,6 +182,9 @@ pub(super) fn evaluate(
 }
 
 /// 所选配置、途经点顺序和目的节点的版本，变化时旧登记被撤销。
+///
+/// `DefaultHasher` 的算法不保证跨 Rust 版本稳定，所以这个值只在本进程内比较，
+/// 不得持久化、写入日志或发送到线上。
 fn revision(path: &CustomPath, waypoints: &[u32], destination: u32) -> u64 {
     let mut hasher = DefaultHasher::new();
     waypoint::status_id(&path.target).hash(&mut hasher);
@@ -249,18 +252,24 @@ impl PathRuntime {
     }
 }
 
-/// 填入双向路径的 `destinationStates`；`to_subnet` 的顶层状态改为 `scoped` 或
-/// `mixed`，不带原因（`mesh-status.md`）。等待登记的目的暂不列出。
+/// 填入双向路径的 `destinationStates`。
+///
+/// - `to_subnet`：已跟踪的实际目的按网关汇总，顶层状态改为 `scoped` 或 `mixed`，
+///   不带原因；等待登记的目的暂不列出。
+/// - `to_peer`：只列经该成员转发的子网目的（没有则为空数组）；顶层状态取该成员本身
+///   的登记结果：已登记保持 `active`，被拒绝、不可用或容量不足为 `fallback` 并带原因，
+///   登记未完成为 `fallback`（`bidirectional_unavailable`），尚未尝试登记时保持
+///   路径判定。
 pub(super) fn describe(
     entry: &Entry,
     status: &mut PathStatus,
     facts: &dyn Facts,
-    registration: &dyn Fn(IpAddr) -> Registration,
+    registration: &dyn Fn(Target) -> Registration,
     now: Instant,
 ) {
     let mut states: Vec<DestinationState> = Vec::new();
     for (&destination, tracked) in &entry.tracked {
-        let result = registration(destination);
+        let result = registration(Target::Subnet(destination));
         let idle = now.saturating_duration_since(tracked.last) >= USED_WINDOW;
         if idle && result != Registration::Registered {
             continue;
@@ -307,6 +316,22 @@ pub(super) fn describe(
                 unreachable,
                 count: 1,
             }),
+        }
+    }
+    if let (PathTarget::Peer(address), Plan::Strict(waypoints)) =
+        (entry.path.target, &entry.plan)
+    {
+        let refused = match registration(Target::Peer(address)) {
+            Registration::Registered | Registration::Unknown => None,
+            Registration::Waiting => Some((Reason::BidirectionalUnavailable, None)),
+            Registration::Refused(reason) => {
+                Some((reason, waypoints.last().and_then(|id| facts.address(*id))))
+            }
+        };
+        if let Some((reason, unreachable)) = refused {
+            status.state = "fallback";
+            status.reason = Some(reason);
+            status.unreachable = unreachable;
         }
     }
     if matches!(entry.path.target, PathTarget::Subnet(_)) {

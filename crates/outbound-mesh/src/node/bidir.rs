@@ -2,13 +2,15 @@
 //! 错误（种类 8）的接收，见协议 §17.2.9。
 //!
 //! 路径引擎把双向路径判为生效时，选路结果为 `Route::Bidirectional`，由
-//! [`Node::send_data`] 交给 [`Node::send_bidirectional`] 发送，新流被拒绝或登记
-//! 失败时丢弃，不改走默认路径。能力位 4 仍关闭，对端不会声明支持双向。
+//! [`Node::send_data`] 交给 [`Node::route_bidirectional`]：登记生效时经
+//! [`Node::send_bidirectional`] 转换发送；登记未完成、被拒绝或不可用（非容量回落）时
+//! 新流按默认选路并固定该模式，只有容量回落拒绝新流（§17.2.9 回落段）。能力位 4
+//! 仍关闭，对端不会声明支持双向。
 
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::bidir_flow::{self, Binding, FlowTable, Forward};
+use crate::bidir_flow::{self, Binding, DefaultPins, FlowTable, Forward};
 use crate::bidir_wire::{self, ErrorCode, Plain, PLAIN_DATA, PLAIN_PURPOSE};
 use crate::paths::{ErrorBudget, Registration};
 use crate::rpc::packet::RpcResponse;
@@ -35,9 +37,10 @@ pub use crate::paths::BidirectionalRoute as BidirRoute;
 pub enum BidirSend {
     /// 已作为种类 5 发出。
     Sent,
-    /// 登记尚未生效，包被丢弃。
+    /// 登记尚未生效，包被丢弃；[`Node::route_bidirectional`] 改为默认选路。
     Waiting,
-    /// 新流被拒绝或登记失败：包被丢弃，不改走默认路径。
+    /// 新流被拒绝或登记失败：包被丢弃。原因为 `BidirectionalCapacity` 时调用方不得改走
+    /// 默认选路；其余原因（拒绝、不可用）由 [`Node::route_bidirectional`] 按默认选路发送。
     Refused(Reason),
     /// 无法封装、超限（已按规则反馈）、未知流或无会话：丢弃并计数。
     Dropped,
@@ -47,6 +50,8 @@ pub enum BidirSend {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BidirCounters {
     pub sent: u64,
+    /// 因非容量回落或固定为默认选路而按默认选路发出的包。
+    pub default_route: u64,
     /// 无法安全解析、分片或其他协议，以及不满足发送前提的包。
     pub unsupported: u64,
     /// 超出 `bidirectional_mtu` 的包。
@@ -122,6 +127,8 @@ impl MtuLimiter {
 pub(super) struct Bidir {
     destinations: Destinations,
     flows: FlowTable,
+    /// 以默认选路发出首包的流，登记完成后仍保持默认选路。
+    pub(super) pins: DefaultPins,
     pub(super) tracked: BTreeMap<Target, Tracked>,
     /// 未完成的登记请求：令牌到目标。
     pub(super) inflight: BTreeMap<u64, Target>,
@@ -134,9 +141,21 @@ pub(super) struct Bidir {
 }
 
 impl Bidir {
-    /// 目的 `address` 的登记结果，供路径状态汇总。
-    pub(super) fn registration(&self, address: IpAddr) -> Registration {
-        match self.destinations.peek(Target::Subnet(address)) {
+    /// 目标 `target` 的登记结果，供路径状态汇总。末端授权或可用性错误的保持期、
+    /// 容量保持期先于登记状态检查：被种类 8 拒绝而撤销了登记的目的、容量受限的目的
+    /// 都不得显示为已登记。
+    pub(super) fn registration(&self, target: Target, now: Instant) -> Registration {
+        if let Some(&(reason, until)) = self.holds.get(&target) {
+            if now < until {
+                return Registration::Refused(reason);
+            }
+        }
+        if let Some(&until) = self.capacity_holds.get(&target) {
+            if now < until {
+                return Registration::Refused(Reason::BidirectionalCapacity);
+            }
+        }
+        match self.destinations.peek(target) {
             Some(State::Registered { .. }) => Registration::Registered,
             Some(State::Fallback(reason)) => Registration::Refused(reason),
             Some(State::Pending) => Registration::Waiting,
@@ -321,6 +340,7 @@ impl Node {
 
     /// 每秒一次：回收超时流，续期与重试登记，清理无流的子网目的。
     pub(super) fn bidir_round(&mut self, now: Instant) {
+        self.bidir.pins.expire(now);
         if self.bidir.tracked.is_empty() && self.bidir.flows.is_empty() {
             return;
         }
@@ -372,12 +392,55 @@ impl Node {
         self.bidir.holds.clear();
         self.bidir.capacity_holds.clear();
         self.bidir.flows.clear();
+        self.bidir.pins.clear();
+    }
+
+    /// 双向路径的选路结果：返回包是否已发出或交给默认选路。
+    ///
+    /// 登记生效时转换发送。登记未完成、被拒绝或不可用等非容量回落，新流按默认选路并
+    /// 使用正常源地址，且这条流固定为默认选路，登记完成后也不改用转换；只有容量回落
+    /// （`BidirectionalCapacity`）拒绝新流而不改走默认选路，已无关联的包、超限和无会话
+    /// 同样丢弃（§17.2.9 回落段）。固定表有界，与流表同样的空闲计时。
+    pub(super) fn route_bidirectional(
+        &mut self,
+        to: u32,
+        route: &BidirRoute,
+        packet: &[u8],
+        now: Instant,
+    ) -> bool {
+        let parsed = packet::parse(packet).ok();
+        if let Some(parsed) = &parsed {
+            if self.bidir.pins.touch(parsed, now) {
+                return self.bidir_default(to, packet, now);
+            }
+        }
+        match self.send_bidirectional(route, packet, now) {
+            BidirSend::Sent => return true,
+            BidirSend::Dropped | BidirSend::Refused(Reason::BidirectionalCapacity) => return false,
+            BidirSend::Waiting | BidirSend::Refused(_) => {}
+        }
+        if let Some(parsed) = &parsed {
+            // 已转换的流在回落期间冻结：丢弃，不改为普通 Data。
+            if self.bidir.flows.has(&parsed.flow) {
+                return false;
+            }
+            // 表满时不固定：这条流可能在回切后改用转换，由末端判断其映射。
+            self.bidir.pins.pin(parsed, now);
+        }
+        self.bidir_default(to, packet, now)
+    }
+
+    fn bidir_default(&mut self, to: u32, packet: &[u8], now: Instant) -> bool {
+        self.bidir.counters.default_route += 1;
+        self.originate(to, packet_type::DATA, packet, now)
     }
 
     /// 经双向路径发送一个原包：种类 5，内层按 `mesh-bidir-v1` 加密给末端 W。
     ///
     /// 超限包按 §17.2.9 丢弃并反馈 ICMP，不改走默认路径；新流在本地额度、末端容量
-    /// 错误或保持期内同样被拒绝而不回落。登记未生效时丢弃。
+    /// 错误或保持期内同样被拒绝而不回落。登记未生效或被拒绝时丢弃并返回
+    /// [`BidirSend::Waiting`] 或 [`BidirSend::Refused`]，由 [`Node::route_bidirectional`]
+    /// 决定是否改走默认选路。
     pub fn send_bidirectional(
         &mut self,
         route: &BidirRoute,
