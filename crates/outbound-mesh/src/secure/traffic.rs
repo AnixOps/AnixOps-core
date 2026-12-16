@@ -585,15 +585,21 @@ mod tests {
         sender.seal_aad(&mut sealed, b"purpose-a", now).unwrap();
         // Another purpose, and none at all, fail without consuming the number.
         let mut wrong = sealed.clone();
-        assert!(receiver.open_uncounted_aad(&mut wrong, b"purpose-b").is_err());
+        assert!(receiver
+            .open_uncounted_aad(&mut wrong, b"purpose-b")
+            .is_err());
         let mut plain = sealed.clone();
         assert!(receiver.open_uncounted(&mut plain).is_err());
         let mut right = sealed.clone();
-        receiver.open_uncounted_aad(&mut right, b"purpose-a").unwrap();
+        receiver
+            .open_uncounted_aad(&mut right, b"purpose-a")
+            .unwrap();
         assert_eq!(right, b"inner");
         // The authenticated number is now used.
         let mut replay = sealed;
-        assert!(receiver.open_uncounted_aad(&mut replay, b"purpose-a").is_err());
+        assert!(receiver
+            .open_uncounted_aad(&mut replay, b"purpose-a")
+            .is_err());
         // Packets without associated data are unchanged.
         let mut ordinary = b"data".to_vec();
         sender.seal(&mut ordinary, now).unwrap();
