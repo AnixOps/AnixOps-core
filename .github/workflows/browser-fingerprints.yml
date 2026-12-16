@@ -139,6 +139,8 @@ jobs:
 
   apple:
     name: Safari and iOS (macOS)
+    # GitHub-hosted macOS never runs on a pull request (AGENT.md「合并队列」); weekly and manual only.
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: macos-26
     timeout-minutes: 40
     steps:
