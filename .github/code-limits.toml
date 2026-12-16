@@ -64,7 +64,7 @@ reason = "the checker itself names the marker words in its patterns and self-tes
 
 [[oversize]]
 path = ".github/scripts/mesh-e2e/scenarios.py"
-baseline = 1880
+baseline = 1867
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
