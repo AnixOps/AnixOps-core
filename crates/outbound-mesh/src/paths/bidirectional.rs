@@ -252,10 +252,28 @@ impl PathRuntime {
                 mss: None,
             },
             // 不是 `Strict`：交给节点按流固定模式，不裸走默认选路（§17.2.9 回落）。
+            // 只有明确的原因才清除已转换的流；能力查询未完成、失败或超时（`Pending`、
+            // `Unknown`）只冻结，查询恢复后流继续（§17.2.9 回落）。
             Plan::Fallback {
                 reason: Reason::BidirectionalUnsupported,
-                ..
-            } => Outbound::bidirectional_fallback(true),
+                culprit,
+            } => {
+                let explicit = !*encrypted
+                    || !facts.secure_mode()
+                    || match culprit {
+                        Culprit::Waypoint(position) => {
+                            let views = views(holder, caps, *encrypted, facts, b, true);
+                            views.get(*position).is_some_and(|view| {
+                                matches!(
+                                    view.capability,
+                                    Capability::Unsupported | Capability::NotRelay
+                                )
+                            })
+                        }
+                        Culprit::Destination => false,
+                    };
+                Outbound::bidirectional_fallback(explicit)
+            }
             _ => Outbound::bidirectional_fallback(false),
         }
     }

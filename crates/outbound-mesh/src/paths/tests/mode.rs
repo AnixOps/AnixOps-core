@@ -98,7 +98,9 @@ fn bidirectional_falls_back_without_confirmed_capabilities() {
         let out = runtime
             .outbound(address(B), true, B, &[address(B)], &world, now)
             .unwrap();
-        assert_eq!(out.route, Route::BidirectionalFallback { clear: true });
+        // A failed query is not an explicit lack of the capability: it freezes.
+        let clear = answer != Answer::Failed;
+        assert_eq!(out.route, Route::BidirectionalFallback { clear });
         assert_eq!(out.mss, None);
         assert_eq!(runtime.inbound_mss(address(B), true, &[address(B)]), None);
         assert!(runtime.kept_waypoints(B).is_none());

@@ -140,6 +140,48 @@ fn each_gateway_of_a_subnet_path_is_judged_with_its_own_effective_waypoints() {
 }
 
 #[test]
+fn a_failed_capability_query_freezes_the_translated_flows_and_they_resume() {
+    let world = World::new();
+    let now = Instant::now();
+    let mut runtime = PathRuntime::new(vec![bidirectional_path(&[W])], true, now);
+    let later = settle(&mut runtime, &world, |_| bidirectional(), now);
+    assert_eq!(state(&runtime, &world, later), ("active", None));
+    let owner = [address(B)];
+    let kept = BTreeSet::from([W]);
+    // A refresh of W's capability times out while W stays reachable: the
+    // fallback only freezes the flows (spec §17.2.9), it does not clear them.
+    runtime.caps.requery(W, later);
+    assert_eq!(
+        runtime.caps.take_due(|_| true, |_| None, &kept, later),
+        vec![W]
+    );
+    runtime.answered(W, Answer::Failed, later);
+    runtime.evaluate(&world, later);
+    let out = runtime
+        .outbound(address(B), true, B, &owner, &world, later)
+        .unwrap();
+    assert_eq!(out.route, Route::BidirectionalFallback { clear: false });
+    // The next refresh answers: the path comes back and routes through W again.
+    let retry = later + Duration::from_secs(5);
+    runtime.caps.requery(W, retry);
+    assert_eq!(
+        runtime.caps.take_due(|_| true, |_| None, &kept, retry),
+        vec![W]
+    );
+    runtime.answered(W, bidirectional(), retry);
+    let recovered = retry + RECOVERY;
+    runtime.evaluate(&world, recovered);
+    let out = runtime
+        .outbound(address(B), true, B, &owner, &world, recovered)
+        .unwrap();
+    assert!(
+        matches!(out.route, Route::Bidirectional(_)),
+        "{:?}",
+        out.route
+    );
+}
+
+#[test]
 fn registration_results_decide_the_listed_states() {
     let world = World::new();
     let now = Instant::now();
