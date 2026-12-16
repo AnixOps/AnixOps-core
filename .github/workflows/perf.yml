@@ -215,7 +215,7 @@ jobs:
         run: cargo build --locked --release -p engine-embedded --example tunnel_bench
 
       - name: Single-flow throughput at 170 ms RTT
-        timeout-minutes: 3
+        timeout-minutes: 12
         shell: bash
         run: |
           set -euo pipefail

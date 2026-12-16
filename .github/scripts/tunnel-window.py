@@ -92,6 +92,10 @@ def ss_sockets(field, port):
             sockets.append({"recvq": int(queues.group(1)) if queues else 0})
         elif sockets:
             sockets[-1].update(parse_info(line))
+            # PROBE: receiver-side fields, no endpoints on this line.
+            sockets[-1]["raw"] = " ".join(w for w in line.split() if w.split(":")[0] in (
+                "skmem", "ts", "wscale", "rtt", "rcv_rtt", "rcv_space", "rcv_ssthresh",
+                "rcv_wnd", "minrtt", "ato", "mss", "rcvmss", "advmss", "segs_in", "data_segs_in"))
     return sockets
 
 
@@ -134,6 +138,7 @@ def sample_sender(port, upload, stop):
             final.update({k: v for k, v in sock.items() if k != "recvq"})
         for sock in ss_sockets(peer_field, port):
             row.update(recvq=sock["recvq"], rcv_space=sock.get("rcv_space"))
+            row["peer"] = sock.get("raw")
         if "acked" in row:
             series.append(row)
     return peak, window, cwnd, retrans, series, final
@@ -249,6 +254,32 @@ def control():
             return kib
 
 
+def probe():
+    print("PROBE", subprocess.check_output(["uname", "-r"], text=True).strip())
+    for key in ("tcp_rmem", "tcp_wmem", "tcp_moderate_rcvbuf", "tcp_adv_win_scale",
+                "tcp_no_metrics_save", "tcp_timestamps", "tcp_window_scaling"):
+        with open(f"/proc/sys/net/ipv4/{key}") as f:
+            print("PROBE", key, f.read().strip())
+    with child("server") as words:
+        ports = dict(word.split("=", 1) for word in words)
+        for outbound, key in (("redirect", "sink"), ("vless-reality", "reality")):
+            port = int(ports[key])
+            with tunnel(outbound, key, port):
+                check_delay()
+                runs = []
+                for i in range(10):
+                    kib, detail = measure(outbound, port, True)
+                    runs.append((kib, detail))
+                runs.sort(key=lambda r: r[0])
+                print("PROBE", outbound, "upload KiB/RTT:", [round(r[0], 1) for r in runs])
+                for kib, (label, direction, series, final) in (runs[0], runs[-1]):
+                    print(f"\n#### PROBE {label} {kib:.1f} receiver series\n```")
+                    for row in series:
+                        print(f"{row['t']:.1f} acked={row.get('acked')} unacked={row.get('unacked')} "
+                              f"snd_wnd={row.get('snd_wnd')} | {row.get('peer')}")
+                    print("```", flush=True)
+
+
 def main():
     print("### Single flow at 170 ms RTT (64 KiB local TCP windows)\n")
     print("| Path | Direction | Mbit/s | Delivered KiB/RTT | Peak unacked KiB | Peak peer window KiB | Peak cwnd (segments) | Retransmitted KiB | Backlog drops | rwnd_limited % | sndbuf_limited % | busy % |")
@@ -275,4 +306,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    probe()
