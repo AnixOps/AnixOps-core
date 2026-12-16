@@ -33,7 +33,9 @@ static PROCESS_FLOWS: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// 已见正向 SYN；`synack` 表示已见 B 的 SYN-ACK。
-    Setup { synack: bool },
+    Setup {
+        synack: bool,
+    },
     Established,
     Closing,
 }

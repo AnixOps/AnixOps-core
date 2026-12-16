@@ -66,8 +66,14 @@ fn replies_need_a_matching_flow_waypoint_registration_and_scope() {
     let reply = udp(b(), a(), (53, 40001));
     assert_eq!(returned(&mut table, &reply, 1, now), Some(1));
     // 其他目的端口、其他登记范围、其他登记或其他途经点都不关联。
-    assert_eq!(returned(&mut table, &udp(b(), a(), (53, 40002)), 1, now), None);
-    assert_eq!(returned(&mut table, &udp(ip("192.0.2.51"), a(), (53, 40001)), 1, now), None);
+    assert_eq!(
+        returned(&mut table, &udp(b(), a(), (53, 40002)), 1, now),
+        None
+    );
+    assert_eq!(
+        returned(&mut table, &udp(ip("192.0.2.51"), a(), (53, 40001)), 1, now),
+        None
+    );
     assert_eq!(returned(&mut table, &reply, 2, now), None);
     let parsed = parse(&reply).unwrap();
     let mut other = binding(1);
@@ -84,10 +90,19 @@ fn replies_need_a_matching_flow_waypoint_registration_and_scope() {
 fn echo_replies_match_by_identifier_and_requests_never_return() {
     let now = Instant::now();
     let mut table = table();
-    assert_eq!(forward(&mut table, &echo(a(), b(), false, 7), 1, now), Forward::Allowed);
+    assert_eq!(
+        forward(&mut table, &echo(a(), b(), false, 7), 1, now),
+        Forward::Allowed
+    );
     assert_eq!(returned(&mut table, &echo(b(), a(), true, 8), 1, now), None);
-    assert_eq!(returned(&mut table, &echo(b(), a(), false, 7), 1, now), None);
-    assert_eq!(returned(&mut table, &echo(b(), a(), true, 7), 1, now), Some(1));
+    assert_eq!(
+        returned(&mut table, &echo(b(), a(), false, 7), 1, now),
+        None
+    );
+    assert_eq!(
+        returned(&mut table, &echo(b(), a(), true, 7), 1, now),
+        Some(1)
+    );
 }
 
 #[test]
@@ -179,7 +194,10 @@ fn per_waypoint_and_process_limits_refuse_new_flows_without_evicting() {
     let parsed = parse(&extra).unwrap();
     let mut elsewhere = binding(2);
     elsewhere.waypoint = 8;
-    assert_eq!(table.forward(&parsed, elsewhere, true, now), Forward::Allowed);
+    assert_eq!(
+        table.forward(&parsed, elsewhere, true, now),
+        Forward::Allowed
+    );
     // 超时项在新建时先回收。
     let later = now + UDP_IDLE;
     assert_eq!(forward(&mut table, &extra, 1, later), Forward::Allowed);
@@ -200,7 +218,10 @@ fn process_pool_is_released_on_drop_and_retirement() {
     assert_eq!(table.live_scopes(now), BTreeSet::from([1, 2]));
     table.retire_scope(1);
     assert_eq!(pool.load(Ordering::Relaxed), 1);
-    assert_eq!(returned(&mut table, &udp(b(), a(), (53, 40001)), 1, now), None);
+    assert_eq!(
+        returned(&mut table, &udp(b(), a(), (53, 40001)), 1, now),
+        None
+    );
     drop(table);
     assert_eq!(pool.load(Ordering::Relaxed), 0);
 }
@@ -220,7 +241,10 @@ fn capacity_refusal_marks_only_unconfirmed_flows() {
     assert!(!table.refuse(&wire(&udp(a(), b(), (40009, 53))), &binding(1), now));
     assert_eq!(forward(&mut table, &pending, 1, now), Forward::Refused);
     assert_eq!(forward(&mut table, &confirmed, 1, now), Forward::Allowed);
-    assert_eq!(returned(&mut table, &udp(b(), a(), (53, 40001)), 1, now), None);
+    assert_eq!(
+        returned(&mut table, &udp(b(), a(), (53, 40001)), 1, now),
+        None
+    );
 }
 
 #[test]
@@ -230,9 +254,15 @@ fn new_flows_can_be_held_while_existing_ones_continue() {
     let first = udp(a(), b(), (40001, 53));
     forward(&mut table, &first, 1, now);
     let parsed = parse(&udp(a(), b(), (40002, 53))).unwrap();
-    assert_eq!(table.forward(&parsed, binding(1), false, now), Forward::Capacity);
+    assert_eq!(
+        table.forward(&parsed, binding(1), false, now),
+        Forward::Capacity
+    );
     let parsed = parse(&first).unwrap();
-    assert_eq!(table.forward(&parsed, binding(1), false, now), Forward::Allowed);
+    assert_eq!(
+        table.forward(&parsed, binding(1), false, now),
+        Forward::Allowed
+    );
 }
 
 #[test]
@@ -295,7 +325,10 @@ fn icmp_errors_correlate_through_their_quote() {
 fn reverse_keeps_the_echo_identifier() {
     let flow = parse(&echo(a(), b(), false, 7)).unwrap().flow;
     let back = reverse(&flow);
-    assert_eq!((back.src, back.dst, back.src_port, back.dst_port), (b(), a(), 7, 0));
+    assert_eq!(
+        (back.src, back.dst, back.src_port, back.dst_port),
+        (b(), a(), 7, 0)
+    );
     let flow = parse(&udp(a(), b(), (1, 2))).unwrap().flow;
     let back = reverse(&flow);
     assert_eq!((back.src_port, back.dst_port), (2, 1));

@@ -395,15 +395,9 @@ impl Node {
         let local = self.local.id;
         if self.settings.security != SecurityMode::ForwardSecrecy
             || remaining > waypoint::MAX_REMAINING
-            || route
-                .waypoints
-                .iter()
-                .enumerate()
-                .any(|(at, id)| {
-                    *id == local
-                        || *id == route.destination
-                        || route.waypoints[..at].contains(id)
-                })
+            || route.waypoints.iter().enumerate().any(|(at, id)| {
+                *id == local || *id == route.destination || route.waypoints[..at].contains(id)
+            })
         {
             return self.bidir_unsupported();
         }
@@ -413,7 +407,10 @@ impl Node {
         let destination = parsed.flow.dst;
         let mut ip = packet.to_vec();
         if parsed.flow.proto == Proto::Tcp {
-            waypoint::clamp_mss(&mut ip, bidir_wire::max_mss(remaining, destination.is_ipv6()));
+            waypoint::clamp_mss(
+                &mut ip,
+                bidir_wire::max_mss(remaining, destination.is_ipv6()),
+            );
         }
         if !bidir_wire::forward_fits(ip.len(), remaining) {
             return self.bidir_too_big(packet, waypoint, remaining, now);
@@ -488,12 +485,8 @@ impl Node {
             self.bidir.counters.no_session += 1;
             return BidirSend::Dropped;
         }
-        let payload = bidir_wire::encode_forward(
-            local,
-            route.destination,
-            &route.waypoints[1..],
-            &sealed,
-        );
+        let payload =
+            bidir_wire::encode_forward(local, route.destination, &route.waypoints[1..], &sealed);
         if self.originate(first, packet_type::WAYPOINT, &payload, now) {
             self.bidir.counters.sent += 1;
             BidirSend::Sent
@@ -524,7 +517,8 @@ impl Node {
                 .into_iter()
                 .find(|address| address.is_ipv4() == v4);
             let mtu = bidir_wire::forward_mtu(remaining);
-            if let Some(error) = source.and_then(|source| bidir_wire::too_big(original, source, mtu))
+            if let Some(error) =
+                source.and_then(|source| bidir_wire::too_big(original, source, mtu))
             {
                 self.actions.push_back(Action::Deliver(error));
             }
@@ -534,10 +528,12 @@ impl Node {
 
     /// 类型 40 种类 7、8（已解密）。只接受来自活动登记的 W。
     pub(super) fn bidir_incoming(&mut self, header: &NodeHeader, payload: &[u8], now: Instant) {
-        let accepted = self.settings.security == SecurityMode::ForwardSecrecy
-            && header.has(flags::ENCRYPTED);
+        let accepted =
+            self.settings.security == SecurityMode::ForwardSecrecy && header.has(flags::ENCRYPTED);
         match payload.get(1).copied() {
-            Some(bidir_wire::KIND_RETURN) if accepted => self.bidir_return(header.from, payload, now),
+            Some(bidir_wire::KIND_RETURN) if accepted => {
+                self.bidir_return(header.from, payload, now)
+            }
             Some(bidir_wire::KIND_ERROR) if accepted => self.bidir_error(header.from, payload, now),
             _ => self.bidir.counters.rejected += 1,
         }
@@ -565,9 +561,10 @@ impl Node {
             self.bidir.counters.rejected += 1;
             return;
         };
-        let found = (returned.origin == self.local.id && bidir_wire::return_fits(returned.ip.len()))
-            .then(|| self.bidir_find(from, returned.destination, returned.registration, now))
-            .flatten();
+        let found = (returned.origin == self.local.id
+            && bidir_wire::return_fits(returned.ip.len()))
+        .then(|| self.bidir_find(from, returned.destination, returned.registration, now))
+        .flatten();
         let Some((_, scope)) = found else {
             self.bidir.counters.rejected += 1;
             return;

@@ -2,8 +2,8 @@
 //! 节点 0 是发起方 A（ID 100），节点 1 是末端 W（101），节点 2 是目的 B（102）。
 
 use super::*;
-use crate::node::bidir::{BidirRoute, BidirSend};
 use crate::bidir_wire::{self, ErrorCode, Plain};
+use crate::node::bidir::{BidirRoute, BidirSend};
 use crate::secure::aad;
 use crate::waypoint::nat::packet::{parse, Flow, TCP_SYN};
 use crate::waypoint::nat::testkit::{ip, tcp, udp};
@@ -131,7 +131,13 @@ fn forward_data_is_sealed_for_the_last_waypoint_with_the_purpose_label() {
     let (plain, inner) = open_at_waypoint(&mut net, &wire);
     assert_eq!(inner, packet);
     assert_eq!(
-        (plain.kind, plain.origin, plain.waypoint, plain.destination, plain.registration),
+        (
+            plain.kind,
+            plain.origin,
+            plain.waypoint,
+            plain.destination,
+            plain.registration
+        ),
         (bidir_wire::PLAIN_DATA, A, W, B, ID)
     );
     assert_eq!(net.nodes[0].bidirectional_flows(), 1);
@@ -263,7 +269,11 @@ fn capacity_error_refuses_new_flows_but_not_confirmed_ones() {
     send(&mut net, &request(40000));
     send(&mut net, &request(40001));
     drain(&mut net, 0);
-    to_initiator(&mut net, 1, &bidir_wire::encode_return(A, B, ID, &reply(40001)));
+    to_initiator(
+        &mut net,
+        1,
+        &bidir_wire::encode_return(A, B, ID, &reply(40001)),
+    );
     let flow = |port: u16| -> Flow { parse(&request(port)).unwrap().flow };
     let error = |port: u16| {
         bidir_wire::encode_error(A, B, ID, ErrorCode::Capacity, Some(&flow(port))).unwrap()
@@ -298,9 +308,8 @@ fn path_errors_from_other_nodes_or_for_other_registrations_are_ignored() {
     net.link(0, 2);
     net.settle();
     let flow = parse(&request(40000)).unwrap().flow;
-    let capacity = |id: u64| {
-        bidir_wire::encode_error(A, B, id, ErrorCode::Capacity, Some(&flow)).unwrap()
-    };
+    let capacity =
+        |id: u64| bidir_wire::encode_error(A, B, id, ErrorCode::Capacity, Some(&flow)).unwrap();
     let denied = bidir_wire::encode_error(A, B, ID, ErrorCode::Denied, None).unwrap();
     to_initiator(&mut net, 2, &capacity(ID));
     to_initiator(&mut net, 2, &denied);
@@ -352,7 +361,10 @@ fn targets_follow_the_actual_destination_kind() {
         .tracked
         .contains_key(&Target::Subnet(ip("198.51.100.8"))));
     send(&mut net, &request(40000));
-    assert!(net.nodes[0].bidir.tracked.contains_key(&Target::Peer(b_addr())));
+    assert!(net.nodes[0]
+        .bidir
+        .tracked
+        .contains_key(&Target::Peer(b_addr())));
 }
 
 #[test]
@@ -375,6 +387,9 @@ fn unusable_routes_are_rejected_before_any_state_is_created() {
         packet[6] = 0x20;
         packet
     };
-    assert_eq!(node.send_bidirectional(&route(), &fragment, now), BidirSend::Dropped);
+    assert_eq!(
+        node.send_bidirectional(&route(), &fragment, now),
+        BidirSend::Dropped
+    );
     assert!(node.bidir.tracked.is_empty());
 }
