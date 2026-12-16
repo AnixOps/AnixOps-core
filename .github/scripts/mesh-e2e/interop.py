@@ -21,6 +21,7 @@ a scenario is pending when the lab cannot test it, never skipped silently.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -95,7 +96,7 @@ def toml_text(config):
 
 def peer_config(name, address, *, network=NETWORK, secret=None, listeners=("tcp", "udp"),
                 dial=(), secure=False, keys=None, encryption=True, proxy=(), punch=(),
-                ):
+                dhcp=False):
     """The original node's configuration for one lab machine.
 
     `dial` is a list of (address, transport) pairs. Hole punching, UPnP and
@@ -103,13 +104,14 @@ def peer_config(name, address, *, network=NETWORK, secret=None, listeners=("tcp"
     be deterministic. `keys` is a (private, public) pair of base64 X25519
     keys, used with `secure`. `punch`: a list of `host:port` STUN servers; when
     given, UDP hole punching is on and the node asks those servers for its
-    mapping (scenario I13, the only one that needs it).
+    mapping (scenario I13, the only one that needs it). `dhcp`: the node
+    chooses its own address and `address` is not written (scenario I22).
     """
     config = {
         "instance_name": name,
         "hostname": name,
         "ipv4": address,
-        "dhcp": False,
+        "dhcp": bool(dhcp),
         "listeners": [f"{transport}://0.0.0.0:{LISTEN_PORT}" for transport in listeners],
         "stun_servers": [],
         "stun_servers_v6": [],
@@ -125,6 +127,8 @@ def peer_config(name, address, *, network=NETWORK, secret=None, listeners=("tcp"
             "disable_upnp": True,
         },
     }
+    if dhcp:
+        del config["ipv4"]
     if punch:
         config["stun_servers"] = list(punch)
         config["flags"]["disable_udp_hole_punching"] = False
@@ -783,6 +787,140 @@ def i09_secret_mismatch(lab):
                   DIALER_SECRET_CODES, SECRET_CODES)
 
 
+# -- I22: user-added network, automatic addresses --------------------------------
+
+OVERLAY = "10.126.126."
+# The usable addresses of the lab's /24 (spec section 15.10.3 item 2).
+USABLE = 254
+# Seconds for both sides to hold an address and the paths to converge.
+SETTLE = 90
+
+
+def first_choice_id(prefix):
+    """A device instance ID whose first choice (spec section 15.10.3 item 3:
+    SHA-256 of the ID, big endian, modulo the usable addresses) is the lowest
+    address after the fixed one: the same address the original takes first,
+    so that a round with both joining at once starts from a real collision."""
+    for number in range(100000):
+        name = f"{prefix}-{number}"
+        digest = hashlib.sha256(name.encode("ascii")).digest()
+        if int.from_bytes(digest, "big") % USABLE in (0, 1):
+            return name
+    raise LabError("no instance ID has the wanted first choice")
+
+
+def overlay_address(machine):
+    """The machine's IPv4 address inside the overlay range, or None."""
+    shown = machine.exec(["ip", "-4", "-o", "addr", "show"], check=False).stdout or ""
+    for found in re.findall(r"inet (\d+\.\d+\.\d+\.\d+)/", shown):
+        if found.startswith(OVERLAY):
+            return found
+    return None
+
+
+def wait_overlay_address(lab, machine, what, timeout=SETTLE):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        address = overlay_address(machine)
+        if address:
+            return address
+        for node in lab.nodes:
+            if exited(node):
+                raise LabError(f"{node.name} exited {node.process.returncode} while "
+                               f"{what} waited for an address")
+        time.sleep(0.5)
+    raise LabError(f"{what} holds no overlay address within {timeout} s")
+
+
+def wait_ready(node, what):
+    """The node reports its address as enabled; by then the interface has
+    carried it (Data opens only after the address is installed)."""
+    return node.wait_status(
+        lambda status: (status.get("address_acquisition") or {}).get("state") == "ready",
+        SETTLE, what)
+
+
+def i22_round(lab, index, role, order):
+    """One mixed network: a fixed-address bootstrap member, an original node
+    that chooses its own address, and our node with an empty address."""
+    tag = f"{index}"
+    network = f"{NETWORK}-i22-{tag}"
+    base = 10 * index
+    boot_m, ref_m, our_m = (lab.machine(f"{name}{tag}") for name in ("boot", "ref", "ours"))
+    _, boot_wan = lab.attach(boot_m, "wan1", base + 1)
+    lab.attach(ref_m, "wan1", base + 2)
+    lab.attach(our_m, "wan1", base + 3)
+    lab.node(boot_m, f"BOOT{tag}", mesh_config(
+        lab, f"BOOT{tag}", network, va(V1), kind="legacy", secure=False, cipher="aes-gcm",
+        listen=True)).start()
+    config = mesh_config(
+        lab, f"OURS{tag}", network, "", kind="legacy", secure=False, cipher="aes-gcm",
+        peers=[(boot_wan, "tcp")], listen=False, role=role,
+        node_extra={"instance_id": first_choice_id(f"i22-{tag}")})
+    ours_node = lab.node(our_m, f"OURS{tag}", config)
+
+    def reference():
+        return start_peer(lab, ref_m, f"REF{tag}", None, network=network, listeners=(),
+                          dial=[(boot_wan, "tcp")], dhcp=True)
+
+    if order == "original-first":
+        ref = reference()
+        wait_overlay_address(lab, ref_m, "the original")
+        ours_node.start()
+    elif order == "ours-first":
+        ours_node.start()
+        wait_ready(ours_node, "our address")
+        ref = reference()
+    else:
+        ours_node.start()
+        ref = reference()
+    wait_ready(ours_node, "our address")
+    ours_address = wait_overlay_address(lab, our_m, "ours")
+    ref_address = wait_overlay_address(lab, ref_m, "the original")
+    if overlay_address(our_m) is None:
+        raise LabError("our status says ready but the interface has no address")
+    for who, address in (("ours", ours_address), ("the original", ref_address)):
+        if address == V1:
+            raise LabError(f"{who} took the bootstrap member's address {address}")
+    if ours_address == ref_address:
+        raise LabError(f"both hold {ours_address}")
+    both_ways(lab, our_m, ours_address, ref_m, ref_address)
+    reach(lab, boot_m, ours_address)
+    reach(lab, our_m, V1)
+    stream(lab, our_m, ref_m, ref_address)
+    print(f"I22 {role} {order}: ours {ours_address}, original {ref_address}", flush=True)
+    return ours_node, ref, ref_m, our_m, boot_wan, network, ours_address
+
+
+def i22_mixed_selection(lab):
+    lab.segment("wan1", WAN1)
+    last = None
+    index = 0
+    for role in ("full", "access"):
+        for order in ("original-first", "ours-first", "together"):
+            index += 1
+            last = i22_round(lab, index, role, order)
+            if (role, order) != ("access", "together"):
+                for node in lab.nodes:
+                    node.stop()
+    # The original now holds our saved address as a fixed one: after the
+    # restart our node must pick another and keep the original's.
+    ours_node, ref, ref_m, our_m, boot_wan, network, saved = last
+    ours_node.stop()
+    ref.stop()
+    fixed = start_peer(lab, ref_m, "REFFIXED", va(saved), network=network, listeners=(),
+                       dial=[(boot_wan, "tcp")])
+    wait_overlay_address(lab, ref_m, "the fixed original")
+    ours_node.start()
+    wait_ready(ours_node, "an address after the restart")
+    moved = wait_overlay_address(lab, our_m, "ours after the restart")
+    if moved == saved:
+        raise LabError(f"our node kept {saved}, which the original holds as a fixed address")
+    both_ways(lab, our_m, moved, ref_m, saved)
+    if exited(fixed):
+        raise LabError("the original with the fixed address exited")
+
+
 # -- registry ---------------------------------------------------------------------
 
 # id: (function, title, requirements)
@@ -806,6 +944,7 @@ ENABLED = {
     "I19": (i19_nat_access_tcp_relay, "同 I16，Z 只监听 TCP：唯一的对端链路为 TCP 时 NAT 测量是否可行", ["R1", "R7", "R10"]),
     "I20": (i20_access_proactive_original, "我方 access 节点不向原版完整节点发任何包，也自动直连它（旧网接入端主动直连，预算内）", ["R1", "R7", "R10"]),
     "I21": (i21_access_proactive_ours, "同 I20，对方是我方监听的完整节点", ["R1", "R7", "R10"]),
+    "I22": (i22_mixed_selection, "自行添加网络的混合选址：留空地址的我方终端与自动选址的原版成员取得不同地址", ["R29"]),
     "I12": (i12_automatic_direct, "原版节点与我方节点只配同一个引导对端，仍自动直连", ["R1", "R7"]),
 }
 
