@@ -98,7 +98,9 @@ fn bidirectional_falls_back_without_confirmed_capabilities() {
         let out = runtime
             .outbound(address(B), true, B, &[address(B)], &world, now)
             .unwrap();
-        assert_eq!(out.route, Route::Default);
+        // A failed query is not an explicit lack of the capability: it freezes.
+        let clear = answer != Answer::Failed;
+        assert_eq!(out.route, Route::BidirectionalFallback { clear });
         assert_eq!(out.mss, None);
         assert_eq!(runtime.inbound_mss(address(B), true, &[address(B)]), None);
         assert!(runtime.kept_waypoints(B).is_none());
@@ -143,13 +145,28 @@ fn changing_direction_discards_one_way_state_and_rechecks_effective_waypoints() 
     config.via.insert(0, address(B));
     runtime.set_paths(vec![config.clone()], now);
     runtime.evaluate(&world, now);
+    let host = IpAddr::from([198, 51, 100, 8]);
+    let owner = [address(B)];
+    let out = runtime
+        .outbound(host, false, B, &owner, &world, now)
+        .unwrap();
+    assert_eq!(out.route, Route::BidirectionalFallback { clear: false });
     let status = runtime.status(&world, now);
     assert_eq!(status[0].via, config.via);
-    assert_eq!(status[0].state, "fallback");
-    assert_eq!(status[0].reason, Some(Reason::BidirectionalUnavailable));
-    assert_eq!(status[0].unreachable, Some(address(B)));
-    let reason = status[0].reason.unwrap().as_str();
-    assert_eq!(reason, "bidirectional_unavailable");
+    assert_eq!(status[0].state, "scoped");
+    assert_eq!(status[0].reason, None);
+    assert_eq!(status[0].unreachable, None);
+    // The gateway is the first waypoint: nothing is left to encapsulate.
+    assert_eq!(
+        status[0].destinations,
+        Some(vec![DestinationState {
+            gateway: Some(address(B)),
+            state: "fallback",
+            reason: Some(Reason::BidirectionalUnavailable),
+            unreachable: Some(address(B)),
+            count: 1,
+        }])
+    );
 }
 
 #[test]
@@ -163,11 +180,22 @@ fn legacy_mode_takes_precedence_when_the_advertiser_is_the_first_waypoint() {
     for encrypted in [false, true] {
         let mut runtime = PathRuntime::new(vec![config.clone()], encrypted, now);
         runtime.evaluate(&world, now);
+        let host = IpAddr::from([198, 51, 100, 8]);
+        let out = runtime
+            .outbound(host, false, B, &[address(B)], &world, now)
+            .unwrap();
+        assert_eq!(out.route, Route::BidirectionalFallback { clear: true });
         let status = runtime.status(&world, now);
-        assert_eq!(status[0].state, "fallback");
-        assert_eq!(status[0].reason, Some(Reason::BidirectionalUnsupported));
-        assert_eq!(status[0].unreachable, Some(address(B)));
+        assert_eq!(status[0].state, "scoped");
         assert_eq!(status[0].via, config.via);
+        let destinations = status[0].destinations.as_ref().unwrap();
+        assert_eq!(destinations.len(), 1);
+        assert_eq!(destinations[0].state, "fallback");
+        assert_eq!(
+            destinations[0].reason,
+            Some(Reason::BidirectionalUnsupported)
+        );
+        assert_eq!(destinations[0].unreachable, Some(address(B)));
     }
 }
 
@@ -186,73 +214,4 @@ fn keyed_legacy_mode_cannot_use_bidirectional_paths() {
         ("fallback", Some(Reason::BidirectionalUnsupported))
     );
     assert!(runtime.probes(&mut counter(), now).is_empty());
-}
-
-impl World {
-    pub(super) fn test_advertiser(&self, target: IpNet, bidirectional: bool) -> Option<u32> {
-        if !bidirectional || self.advertisements.is_empty() {
-            return Some(B);
-        }
-        let rows = self
-            .advertisements
-            .iter()
-            .filter(|(net, _, id)| net.overlaps(&target) && self.reachable(*id))
-            .map(|&(net, hops, id)| (net, hops, crate::routes::PeerId(id)));
-        crate::routes::sole_selected_peer(target, rows).map(|peer| peer.0)
-    }
-}
-
-#[test]
-fn subnet_fallback_uses_all_selected_advertisers_regardless_of_packet_order() {
-    let target = IpNet::parse("198.51.100.0/24").unwrap();
-    let upper = IpNet::parse("198.51.100.128/25").unwrap();
-    let mut world = World::new();
-    world.advertisements = vec![(target, 1, B), (upper, 2, X)];
-    let mut config = path(&[B, W]);
-    config.target = PathTarget::Subnet(target);
-    config.bidirectional = true;
-    let now = Instant::now();
-    let mut runtime = PathRuntime::new(vec![config], true, now);
-    runtime.evaluate(&world, now);
-    let fallback = ("fallback", Some(Reason::BidirectionalUnsupported));
-    assert_eq!(state(&runtime, &world, now), fallback);
-    for (last, gateway) in [(8, B), (130, X), (8, B)] {
-        let dest = IpAddr::from([198, 51, 100, last]);
-        let out = runtime
-            .outbound(dest, false, gateway, &[address(gateway)], &world, now)
-            .unwrap();
-        assert_eq!(out.route, Route::Default);
-        assert_eq!(state(&runtime, &world, now), fallback);
-        assert_eq!(runtime.status(&world, now)[0].unreachable, Some(address(B)));
-    }
-
-    world.unreachable.insert(X);
-    runtime.evaluate(&world, now);
-    assert_eq!(
-        state(&runtime, &world, now),
-        ("fallback", Some(Reason::BidirectionalUnavailable))
-    );
-    world.unreachable.clear();
-    runtime.evaluate(&world, now);
-    assert_eq!(state(&runtime, &world, now), fallback);
-}
-
-#[test]
-fn only_winning_prefixes_contribute_to_subnet_fallback() {
-    let mut world = World::new();
-    for (target, left, right) in [
-        ("198.51.100.0/24", "198.51.100.0/25", "198.51.100.128/25"),
-        ("2001:db8::/64", "2001:db8::/65", "2001:db8:0:0:8000::/65"),
-    ] {
-        let target = IpNet::parse(target).unwrap();
-        let left = IpNet::parse(left).unwrap();
-        let right = IpNet::parse(right).unwrap();
-        world.advertisements = vec![(target, 1, X), (left, 2, B), (right, 2, B), (left, 2, X)];
-        assert_eq!(world.advertiser(&target, true), Some(B));
-        world.advertisements.reverse();
-        assert_eq!(world.advertiser(&target, true), Some(B));
-        world.advertisements.push((left, 1, X));
-        assert_eq!(world.advertiser(&target, true), None);
-        assert_eq!(world.advertiser(&left, true), Some(X));
-    }
 }

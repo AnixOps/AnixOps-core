@@ -47,30 +47,38 @@ source = "openwrt-packages artifact of openwrt.yml run 48285117325, aarch64_cort
 [[artifact]]
 name = "anixops-mesh ARM soft-float packages (cortex-a7, cortex-a9)"
 match = ["anixops-mesh_*_arm_cortex-a7.ipk", "anixops-mesh_*_arm_cortex-a7.apk", "anixops-mesh_*_arm_cortex-a9.ipk", "anixops-mesh_*_arm_cortex-a9.apk"]
-max_bytes = 3913728
-baseline = 3557124
-source = "openwrt-packages artifact of openwrt.yml run 48285117325, arm_cortex-a9.apk (version 0.2.0-r1)"
+max_bytes = 4316160
+baseline = 3923427
+source = "openwrt-packages artifact of openwrt.yml run 49857411019 (PR #737, kernel 0.6 with bidirectional paths), arm_cortex-a9.apk (version 0.2.0-r1)"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the package stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "anixops-mesh ARM hard-float armv7 packages (cortex-a5/a7/a8/a9/a15 with vfp or neon)"
 match = ["anixops-mesh_*_arm_cortex-*_*.ipk", "anixops-mesh_*_arm_cortex-*_*.apk"]
-max_bytes = 3944448
-baseline = 3585337
-source = "openwrt-packages artifact of openwrt.yml run 48285117325, arm_cortex-a5_vfpv4.apk (version 0.2.0-r1)"
+max_bytes = 4337664
+baseline = 3942915
+source = "openwrt-packages artifact of openwrt.yml run 49844768616 (PR #737, kernel 0.6 with bidirectional paths), arm_cortex-a15_neon-vfpv4.apk (version 0.2.0-r1)"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the package stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "anixops-mesh ARM1176 package"
 match = ["anixops-mesh_*_arm_arm1176jzf-s_vfp.ipk", "anixops-mesh_*_arm_arm1176jzf-s_vfp.apk"]
-max_bytes = 4133888
-baseline = 3757563
-source = "openwrt-packages artifact of openwrt.yml run 48285117325, arm_arm1176jzf-s_vfp.apk (version 0.2.0-r1)"
+max_bytes = 4559872
+baseline = 4144608
+source = "openwrt-packages artifact of openwrt.yml run 49844768616 (PR #737, kernel 0.6 with bidirectional paths), arm_arm1176jzf-s_vfp.apk (version 0.2.0-r1)"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the package stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "anixops-mesh ARM mpcore package"
 match = ["anixops-mesh_*_arm_mpcore.ipk", "anixops-mesh_*_arm_mpcore.apk"]
-max_bytes = 4082688
-baseline = 3711390
-source = "openwrt-packages artifact of openwrt.yml run 48285117325, arm_mpcore.apk (version 0.2.0-r1)"
+max_bytes = 4501504
+baseline = 4092216
+source = "openwrt-packages artifact of openwrt.yml run 49844768616 (PR #737, kernel 0.6 with bidirectional paths), arm_mpcore.apk (version 0.2.0-r1)"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the package stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "luci-app-anixops-mesh"
@@ -118,13 +126,17 @@ source = "Size on flash step, Static program (armv7-unknown-linux-musleabi) job 
 [[artifact]]
 name = "anixops-mesh program arm-unknown-linux-musleabihf"
 match = ["anixops-mesh-ci-arm-unknown-linux-musleabihf"]
-max_bytes = 7892992
-baseline = 7174696
-source = "Size on flash step, Static program (arm-unknown-linux-musleabihf) job of openwrt.yml run 48285117325"
+max_bytes = 8685568
+baseline = 7895392
+source = "Mesh node static build job of CI run 49858621220 (PR #737, kernel 0.6 with bidirectional paths), arm-unknown-linux-musleabihf"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the program stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "anixops-mesh program arm-unknown-linux-musleabi"
 match = ["anixops-mesh-ci-arm-unknown-linux-musleabi"]
-max_bytes = 7892992
-baseline = 7175436
-source = "Size on flash step, Static program (arm-unknown-linux-musleabi) job of openwrt.yml run 48285117325"
+max_bytes = 8683520
+baseline = 7893820
+source = "Mesh node static build job of CI run 49858621220 (PR #737, kernel 0.6 with bidirectional paths), arm-unknown-linux-musleabi"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the program stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"

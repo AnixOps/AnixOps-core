@@ -21,6 +21,8 @@ use super::auto;
 use super::host::{overlap_source_value, HostSource};
 use super::Failure;
 
+mod paths;
+
 /// The snapshot format this module writes (`statusVersion`).
 pub const STATUS_VERSION: u32 = 1;
 
@@ -172,7 +174,7 @@ fn snapshot_at(
         "subnets": subnets(current, view.settings, tunnel.host_sources),
         "regions": regions(current, view.settings),
         "links": [],
-        "paths": paths(current),
+        "paths": paths::paths(current),
         "refusedAdvertisements": current.rejected_advertisements,
         "names": names,
         "refusedNames": refused_names,
@@ -376,34 +378,6 @@ fn address_id(current: &Snapshot, address: IpAddr) -> String {
     known(current)
         .find(|member| member.addresses.contains(&address))
         .map_or_else(|| address.to_string(), member_id)
-}
-
-/// `paths[]`: the custom paths in configuration order, members named by
-/// their `id` (`mesh-status.md`, `paths[]`).
-fn paths(current: &Snapshot) -> Vec<Value> {
-    current
-        .paths
-        .iter()
-        .map(|path| {
-            let target = match &path.target {
-                crate::config::PathTarget::Peer(address) => {
-                    json!({ "peer": address_id(current, *address) })
-                }
-                crate::config::PathTarget::Subnet(subnet) => {
-                    json!({ "subnet": subnet.to_string() })
-                }
-            };
-            json!({
-                "id": path.id,
-                "target": target,
-                "bidirectional": path.bidirectional,
-                "via": path.via.iter().map(|&ip| address_id(current, ip)).collect::<Vec<_>>(),
-                "state": path.state,
-                "unreachable": path.unreachable.map(|address| address_id(current, address)),
-                "reason": path.reason.map(crate::waypoint::Reason::as_str),
-            })
-        })
-        .collect()
 }
 
 fn member_value(
@@ -1166,6 +1140,7 @@ mod tests {
                     state: "fallback",
                     reason: Some(crate::waypoint::Reason::NoEcho),
                     unreachable: Some("10.144.0.3".parse().unwrap()),
+                    destinations: None,
                 },
                 PathStatus {
                     bidirectional: false,
@@ -1176,6 +1151,7 @@ mod tests {
                     state: "pending",
                     reason: None,
                     unreachable: None,
+                    destinations: None,
                 },
             ],
             ..Snapshot::default()

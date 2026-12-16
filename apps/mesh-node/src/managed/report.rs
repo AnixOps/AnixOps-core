@@ -7,6 +7,7 @@ use outbound_mesh::config::GatewayRole;
 use outbound_mesh::config::PathTarget;
 use outbound_mesh::status::ExternalBridgeStatus;
 use outbound_mesh::status::HostGroupState;
+use outbound_mesh::status::ManagedDestination;
 use outbound_mesh::status::ManagedNetworkStatus;
 use outbound_mesh::status::ManagedPath;
 use outbound_mesh::status::ManagedPathTarget;
@@ -164,6 +165,18 @@ pub(super) fn fill_running(
             state: path.state,
             unreachable: path.unreachable,
             reason: path.reason.map(Reason::as_str),
+            destination_states: path.destinations.as_ref().map(|states| {
+                states
+                    .iter()
+                    .map(|item| ManagedDestination {
+                        gateway: item.gateway,
+                        state: item.state,
+                        reason: item.reason.map(Reason::as_str),
+                        unreachable: item.unreachable,
+                        count: item.count,
+                    })
+                    .collect()
+            }),
         })
         .collect();
     // One reason, the more pressing first: a refusal (handshake that did

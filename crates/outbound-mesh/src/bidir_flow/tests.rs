@@ -335,6 +335,48 @@ fn reverse_keeps_the_echo_identifier() {
 }
 
 #[test]
+fn default_route_pins_follow_the_flow_timers_and_are_bounded() {
+    let now = Instant::now();
+    let mut pins = DefaultPins::default();
+    let datagram = |port: u16| parse(&udp(a(), b(), (port, 53))).unwrap();
+    assert!(!pins.touch(&datagram(40000), now));
+    assert!(pins.pin(&datagram(40000), now));
+    // 空闲计时随每个包刷新，超时后不再固定。
+    let second = Duration::from_secs(1);
+    let almost = now + UDP_IDLE - second;
+    assert!(pins.touch(&datagram(40000), almost));
+    let again = almost + UDP_IDLE - second;
+    assert!(pins.touch(&datagram(40000), again));
+    let idle = almost + UDP_IDLE * 2;
+    assert!(!pins.touch(&datagram(40000), idle));
+    assert!(pins.is_empty());
+    // TCP 建连 60 秒，之后的包转为已建立；FIN 后最多再保留 120 秒。
+    let syn = parse(&tcp(a(), b(), (41000, 443), TCP_SYN)).unwrap();
+    let ack = parse(&tcp(a(), b(), (41000, 443), TCP_ACK)).unwrap();
+    let fin = parse(&tcp(a(), b(), (41000, 443), TCP_FIN | TCP_ACK)).unwrap();
+    assert!(pins.pin(&syn, now));
+    assert!(pins.touch(&ack, now + Duration::from_secs(30)));
+    assert!(pins.touch(&ack, now + TCP_SETUP + Duration::from_secs(1)));
+    assert!(pins.touch(&fin, now + Duration::from_secs(100)));
+    assert!(pins.touch(&ack, now + Duration::from_secs(150)));
+    let closed = now + Duration::from_secs(100) + TCP_CLOSING;
+    assert!(!pins.touch(&ack, closed));
+    // 到期项由 expire 回收。
+    assert!(pins.pin(&datagram(40001), now));
+    pins.expire(now + UDP_IDLE);
+    assert!(pins.is_empty());
+    // 表满时不固定新流，已有项不受影响。
+    for port in 0..MAX_PINNED as u16 {
+        assert!(pins.pin(&datagram(1000 + port), now));
+    }
+    assert!(!pins.pin(&datagram(60000), now));
+    assert!(pins.pin(&datagram(1000), now));
+    assert_eq!(pins.len(), MAX_PINNED);
+    pins.clear();
+    assert!(pins.is_empty());
+}
+
+#[test]
 fn frozen_flows_drop_both_directions_and_keep_their_timers() {
     let now = Instant::now();
     let mut table = table();

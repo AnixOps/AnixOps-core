@@ -32,6 +32,7 @@ fn a_member_takes_the_state_of_its_to_peer_path() {
         state,
         reason: None,
         unreachable,
+        destinations: None,
     };
     let seven = PathTarget::Peer(ip("10.144.0.7"));
     let subnet = PathTarget::Subnet(IpNet::parse("192.168.10.0/24").unwrap());

@@ -169,6 +169,8 @@ impl Node {
             PathRoute::Default => self.originate(peer, packet_type::DATA, &packet, now),
             PathRoute::Encapsulate(waypoints) => self.encapsulate(peer, &waypoints, &packet, now),
             PathRoute::FirstHop(neighbour) => self.first_hop(peer, neighbour, &packet, now),
+            // 探测路径解析不产生双向路径。
+            PathRoute::Bidirectional(_) | PathRoute::BidirectionalFallback { .. } => false,
         };
     }
 
@@ -194,6 +196,8 @@ impl Node {
                 self.is_neighbour(*neighbour) && self.probe_can_seal(peer, now)
             }
             PathRoute::Default => true,
+            // 双向路径的跳序诊断另行实现，目前按默认路径探测。
+            PathRoute::Bidirectional(_) | PathRoute::BidirectionalFallback { .. } => false,
         };
         if usable {
             route
@@ -241,6 +245,7 @@ impl Node {
         let mut waypoints = Vec::new();
         match outbound {
             PathRoute::Default => {}
+            PathRoute::Bidirectional(_) | PathRoute::BidirectionalFallback { .. } => return None,
             PathRoute::FirstHop(neighbour) => {
                 ids.push(*neighbour);
                 from = *neighbour;

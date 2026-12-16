@@ -17,7 +17,7 @@ use mesh_bridge::HostLock;
 use outbound_mesh::config::{HostGroup, PathTarget};
 use outbound_mesh::driver::Member;
 use outbound_mesh::node::SyncOversize;
-use outbound_mesh::paths::PathStatus;
+use outbound_mesh::paths::{DestinationState, PathStatus};
 use outbound_mesh::status::{
     HostGroupState, ManagedNetworkStatus, ManagedPathTarget, NetworkFailure,
 };
@@ -2482,6 +2482,8 @@ fn a_running_status_names_members_by_address() {
             (9, "10.150.0.5".parse().unwrap()),
             (12, "10.150.0.5".parse().unwrap()),
         ],
+        // 10.150.0.x 是本测试的虚拟网段夹具（与上面的成员地址一致，不是真实地址），
+        // 路径状态须与成员地址对应，所以沿用而不改用文档保留网段。
         paths: vec![
             PathStatus {
                 bidirectional: true,
@@ -2491,6 +2493,13 @@ fn a_running_status_names_members_by_address() {
                 state: "fallback",
                 reason: Some(Reason::NoEcho),
                 unreachable: Some("10.150.0.3".parse().unwrap()),
+                destinations: Some(vec![DestinationState {
+                    gateway: Some("10.150.0.9".parse().unwrap()),
+                    state: "fallback",
+                    reason: Some(Reason::BidirectionalCapacity),
+                    unreachable: Some("10.150.0.3".parse().unwrap()),
+                    count: 2,
+                }]),
             },
             PathStatus {
                 bidirectional: false,
@@ -2500,6 +2509,7 @@ fn a_running_status_names_members_by_address() {
                 state: "active",
                 reason: None,
                 unreachable: None,
+                destinations: None,
             },
         ],
         system_routes_truncated: 3,
@@ -2555,6 +2565,12 @@ fn a_running_status_names_members_by_address() {
         ManagedPathTarget::Peer("10.150.0.9".parse().unwrap())
     );
     assert_eq!(status.paths[0].reason, Some("no_echo"));
+    let destinations = status.paths[0].destination_states.as_ref().unwrap();
+    assert_eq!(destinations.len(), 1);
+    assert_eq!(destinations[0].state, "fallback");
+    assert_eq!(destinations[0].reason, Some("bidirectional_capacity"));
+    assert_eq!(destinations[0].count, 2);
+    assert!(status.paths[1].destination_states.is_none());
     assert_eq!(
         status.paths[1].target,
         ManagedPathTarget::Subnet("192.168.20.0/24".into())

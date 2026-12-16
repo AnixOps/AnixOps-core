@@ -65,6 +65,13 @@ impl Node {
             PathRoute::Default => self.originate(to, packet_type::DATA, packet, now),
             PathRoute::Encapsulate(waypoints) => self.encapsulate(to, &waypoints, packet, now),
             PathRoute::FirstHop(neighbour) => self.first_hop(to, neighbour, packet, now),
+            // 非容量回落与等待登记按默认选路并固定该流的模式，容量回落才拒绝新流
+            // （§17.2.9）。
+            PathRoute::Bidirectional(route) => self.route_bidirectional(to, &route, packet, now),
+            // 路径层面未生效：同样按流固定，已转换的流冻结。
+            PathRoute::BidirectionalFallback { clear } => {
+                self.route_bidirectional_fallback(to, clear, packet, now)
+            }
         }
     }
 
@@ -419,7 +426,8 @@ impl Node {
     /// The custom paths and their states (`mesh-status.md`, `paths[]`).
     pub fn path_status(&self, now: Instant) -> Vec<PathStatus> {
         let facts = facts!(self);
-        self.paths.status(&facts, now)
+        self.paths
+            .status_with(&facts, &|target| self.bidir.registration(target, now), now)
     }
 
     pub fn path_counters(&self) -> PathCounters {
