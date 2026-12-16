@@ -180,7 +180,7 @@ fn snapshot_at(
             "routes": tunnel.routes.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "addresses": auto::tunnel_addresses(networks)
                 .iter()
-                .map(ToString::to_string)
+                .map(|net| format!("{}/{}", net.address(), net.prefix()))
                 .collect::<Vec<_>>(),
             "routesVersion": tunnel.routes_version,
             "dns": tunnel_dns(tunnel.dns_domains),
