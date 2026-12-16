@@ -55,6 +55,8 @@ const OUTSIDE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 20);
 /// One way, per link. A path of two links therefore takes at least four
 /// times this for a round trip; the relays never answer early.
 const LINK: Duration = Duration::from_millis(15);
+/// The short links to the relay that is not on the waypoint path.
+const FAST: Duration = Duration::from_millis(5);
 const SETTLE: Duration = Duration::from_secs(60);
 /// Samples per hop whose smallest round trip is compared (see `probe_min`).
 const SAMPLES: u16 = 5;
@@ -290,7 +292,7 @@ impl Lab {
     fn waypoint() -> Self {
         let mut lab = Self::new();
         let (port_w, port_r) = (free_port(), free_port());
-        let fast = Duration::from_millis(5);
+        let fast = FAST;
         lab.node(A, None, &[(port_w, LINK), (port_r, fast)], false);
         lab.node(B, None, &[(port_w, LINK), (port_r, fast)], false);
         lab.node(W, Some(port_w), &[], true);
@@ -593,7 +595,9 @@ fn a_dedicated_waypoint_is_the_first_hop_of_a_custom_path() {
         let (source, kind, code) = icmp(&last);
         assert_eq!((source, (kind, code)), (B, ECHO_REPLY));
         assert!(first_rtt >= floor(LINK * 2), "{first_rtt:?}");
-        assert!(last_rtt >= floor(LINK * 4), "{last_rtt:?}");
+        // The custom path binds only A's way out (A-W-B); B answers on its
+        // own route, at least the short links through R.
+        assert!(last_rtt >= floor(LINK * 2 + FAST * 2), "{last_rtt:?}");
         assert!(last_rtt > first_rtt, "{first_rtt:?} {last_rtt:?}");
         seen.extend([icmp(&first).0, source]);
         let datagram = udp(B, 1);
