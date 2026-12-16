@@ -201,12 +201,6 @@ owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
 [[oversize]]
-path = "crates/engine-embedded/examples/tunnel_bench.rs"
-baseline = 1521
-owner = "kalijerry"
-deadline = "kernel 1.0.0"
-
-[[oversize]]
 path = "crates/engine-embedded/src/capture.rs"
 baseline = 1832
 owner = "kalijerry"
