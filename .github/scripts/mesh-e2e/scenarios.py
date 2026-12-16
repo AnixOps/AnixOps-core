@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from budget import e23_access_budget  # noqa: E402
 from lab import LISTEN_PORT, Lab, LabError, mesh_config, wait_listening  # noqa: E402
 from p11 import p11_openwrt  # noqa: E402
+from pending import PENDING  # noqa: E402
 from r30 import e14_r30  # noqa: E402
 
 NETWORK = "eu"
@@ -1752,20 +1753,6 @@ ENABLED = {
     "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
     "P11": (p11_openwrt, "OpenWrt 设备（官方 x86_64 rootfs 容器）安装软件包后入网并通告局域网", ["R32", "R35"]),
     "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
-}
-
-# id: (title, requirements, what it waits for)
-PENDING = {
-    "P01": ("两地区各两台边界节点经骨干互联，跨地区互访", ["R18", "R19", "R22"],
-            "开源构建没有骨干链路实现（#342 已合并，engine-outbound 只有注册接口）；实际链路场景在闭源构建中运行"),
-    "P02": ("一台边界节点下线后跨地区流量改走同区另一台边界节点", ["R19"],
-            "同 P01"),
-    "P03": ("地区间直连劣化时经第三地区绕行，恢复后切回", ["R19"],
-            "同 P01；另需第三地区"),
-    "P05": ("旧版节点与我方节点黑盒互通（两种模式）", ["R1", "R2"],
-            "已在独立的互通工作流中运行（docs/mesh-interop.md 的 I01–I04），不进入本工作流的必过项；变量见 docs/manual-intervention.md"),
-    "P06": ("旧版节点留在旧网，经我方桥接节点访问区域网络", ["R1", "R30"],
-            "P05 与桥接迁移（规范 §15.11）"),
 }
 
 

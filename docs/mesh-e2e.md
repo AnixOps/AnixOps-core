@@ -8,7 +8,7 @@
 - 节点就是 CI 构建的 `anixops-mesh run`；需要受管模式的场景（E13、E14、P09、P12、P13、P14、P15）另用 CI 构建的 `anixcore`，经本命名空间回环上的管理接口 `PUT /v1/mesh` 下发配置（`mgmt.py`），与 Agent 的做法相同。每个命名空间一个进程，配置格式见 [组网模块设计](architecture/mesh-module.md)「配置」。实验床只搭线、启动程序，并从外部观察：ping、标准输出的状态行、退出码与 stderr 最后一行 JSON。不模拟任何组网行为。
 - 底层地址用 198.18.0.0/15（基准测试保留段，不在内网白名单内，节点不会把它当作重叠网段）；区域虚拟网段 10.144.1.0/24；局域网 192.168.10.0/24。
 - 每个场景新建一套命名空间，结束即删除，场景之间互不影响。失败时打印全部节点的标准输出与 stderr。
-- 代码：[`.github/scripts/mesh-e2e/`](../.github/scripts/mesh-e2e/)（`lab.py` 实验床，`scenarios.py` 场景与登记表）。只用 Python 标准库与 `ip`、`ping`、`tc`、`sysctl`、`nstat`、`openssl`；P11 另用 `docker`、`curl` 与 `nft`。
+- 代码：[`.github/scripts/mesh-e2e/`](../.github/scripts/mesh-e2e/)（`lab.py` 实验床，`scenarios.py` 场景与登记表，`pending.py` 待启用登记，`bidir.py` 与 `udp_flows.py` 双向路径场景及其 UDP 回显辅助）。只用 Python 标准库与 `ip`、`ping`、`tc`、`sysctl`、`nstat`、`openssl`；P11 另用 `docker`、`curl` 与 `nft`。
 
 ## 运行位置与触发
 
@@ -51,6 +51,9 @@
 | E21 | STUN 反射对同一来源限速，洪泛请求不被放大 | R7 | 启用 | A 监听 UDP；同一网段的另一台机器 3 秒内尽快发 Binding 请求。至少收到 1 个应答，请求数不少于 100，应答数不超过 `6 × 用时（秒）+ 6` |
 | E22 | 关闭 `node.p2p` 的节点与成员保持中转，说明原因，不应答 STUN，配置的对端不受影响 | R7 | 启用 | 旧网，A、B、C 在同一网段都监听 TCP 与 UDP，B、C 只配 A 为引导对端；C 配 `node.p2p = false`，A、B 为默认。B、C 互相 ping 通（经 A 中转），并在 15 秒内保持 `connection = relay`、`hops = 1`；B 看 C 为 `direct.state = disabled`、`reason = peer_disable_p2p`，C 看 B 为 `disabled`、`reason = local_disable_p2p`，`failures` 都为 0；C 与 A 的配置对端连接为 `direct`。同网段另一台机器对 C 的 UDP 监听口发 Binding 请求，3 秒内无应答，对 A 发同样的请求则有应答 |
 | E23 | 旧网接入端不发任何包就把直连补到预算（8 条含配置对端）后停止，有流量的成员仍可直连 | R7、R10 | 启用 | 旧网，A（引导）与 F0–F10 共 12 个完整节点在同一网段都监听，F 只配 A 为引导对端；D（`role = access`，不监听）只配 A。D 不向任何成员发包：120 秒内与成员自己建立的直连（`direct.method` 为 `listener` 或 `punch`）达到 7 条（预算 8 条含配置的对端 A）且从不超过 7；之后 40 秒内保持 7 条，其余 4 个成员 `connection = relay`、`direct.state = not_attempted`。再从 D ping 其中一个：60 秒内它变为 `direct`，自建直连数为 8（有流量的成员不受预算限制）。规范 §20.2.1 第 8 条 |
+| E28 | 双向路径：子网主机的回程经途经点，途经点网卡两个方向都有计数 | R8、R17 | 待启用 | A、W（途经点）、G（通告 `192.168.10.0/24` 与 `192.168.20.0/24`，各有一台局域网主机）在同一底层网段，互相直连。W 配 `node.bidirectional_waypoint`，只授权 A 到 `192.168.10.0/24`；A 配两条路径：到 `192.168.10.0/24` 经 W 且 `bidirectional = true`，到 `192.168.20.0/24` 经 W 的单向路径作对照。A 的 `destinationStates` 出现经 G、`active` 的项后，A 向 `192.168.10.10` 发 20 个 1000 字节 ping：W 上行网卡的收、发字节都不少于 36000（去程与回程都经 W）；向 `192.168.20.10` 发同样的 ping，W 网卡的收、发都低于 30000（回程不经 W）且去程确实经过 W。规范 §17.2.9。等待：T17 第 5 步打开能力字段 4 并启用路由接入 |
+| E29 | 途经点不支持双向时回落默认路由，并报告原因与涉及的途经点 | R9 | 待启用 | 同 E28 的拓扑，只有 `192.168.10.0/24` 一条双向路径，W 不配 `node.bidirectional_waypoint`（仍开 `waypoint_relay`）。A 到局域网主机照常可达；`destinationStates` 出现 `state = fallback`、`reason = bidirectional_unsupported`、`unreachable` 为 W 的项；路径顶层状态为 `scoped` 或 `mixed`；A 向局域网主机发 20 个 ping 时 W 上行网卡收、发都低于 5000 字节（新流走默认路由，不经 W）。规范 §17.2.7、§17.2.9。等待：同 E28 |
+| E30 | 连接表满载只拒新流，已有流不受影响并报告容量原因 | R8 | 待启用 | 同 E28 的 W 与授权，只有一条双向路径。局域网主机起 UDP 回显；A 用 300 个不同源端口的流依次访问，每个流发一次、等 0.4 秒再重发一次。W 的（网络、成员）上限为 256 项：应答的流不超过 256 个，编号小于 240 的流全部应答；编号大于 256 的流不到达局域网主机（主机日志里没有），也不改走默认路由；表满后再开的新流同样被拒；流 0 仍能回显；A 的 `destinationStates` 出现 `reason = bidirectional_capacity`。规范 §17.2.9「连接表与超时」。等待：同 E28 |
 | P01 | 两地区各两台边界节点经骨干互联，跨地区互访 | R18、R19、R22 | 待启用 | 骨干逻辑已合并（#342），但开源构建没有骨干链路实现（`engine-outbound` 只有注册接口），实际链路场景在闭源构建中运行；边界节点只能由 anixcore 受管模式启动 |
 | P02 | 一台边界节点下线后跨地区流量改走同区另一台边界节点 | R19 | 待启用 | 同 P01 |
 | P03 | 地区间直连劣化时经第三地区绕行，恢复后切回 | R19 | 待启用 | 同 P01，另需第三地区；netem 制造劣化 |
