@@ -185,6 +185,13 @@ fn only_references_of_the_forward_direction_from_the_registered_sender_match() {
         back(&mut table, &mut unknown, local4(), t0),
         Err(Reject::NoMapping)
     );
+    // 引用的端口在转换端口范围内却没有映射：转换流的错误，丢弃而不交给本机协议栈。
+    let expired = udp(local4(), remote4(), (50000, 53));
+    let mut gone = error_packet(router4(), local4(), &expired[..28], 1400);
+    assert_eq!(
+        back(&mut table, &mut gone, local4(), t0),
+        Err(Reject::Retired)
+    );
     // 引用被截得太短（缺传输层前 8 字节）。
     let mut short = error_packet(router4(), local4(), &quote[..24], 1400);
     assert_eq!(

@@ -21,7 +21,7 @@ pub(crate) struct WaypointAuthority {
     pub(crate) lost: Vec<Lost>,
 }
 
-/// 待通知登记的上限，超出的只计入丢弃数，登记照常清除。
+/// 待通知登记的上限，超出的计入 `Reason::Revoked` 丢弃数，登记照常清除。
 #[cfg(feature = "runtime")]
 pub(crate) const MAX_LOST: usize = 256;
 
@@ -40,6 +40,10 @@ impl WaypointAuthority {
         }
     }
 
+    /// 替换授权配置并清除失去授权的登记。
+    ///
+    /// 登记在这里同步清除（返回前完成撤销），种类 8 代码 1 由节点在下一次轮询送出：
+    /// 发起方凭自己仍有效的登记匹配该通知，先清后通知不改变效果。
     #[cfg(feature = "runtime")]
     pub(crate) fn replace(&mut self, value: BidirectionalWaypoint, now: Instant) {
         let lost = self.leases.retain_authorized(now, |identity, target| {
@@ -60,6 +64,8 @@ impl WaypointAuthority {
         for item in lost {
             if self.lost.len() < MAX_LOST {
                 self.lost.push(item);
+            } else {
+                self.counters.count(crate::waypoint::dataplane::Reason::Revoked);
             }
         }
     }
