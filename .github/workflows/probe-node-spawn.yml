@@ -70,8 +70,6 @@ jobs:
         with:
           node-version: 22
 
-      - name: Test
-
       - name: Build engine-native lib tests
         shell: bash
         run: cargo test --locked -p engine-native --lib --no-run
