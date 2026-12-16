@@ -477,6 +477,7 @@ impl Instance {
                     destination,
                     packet_len,
                     sample,
+                    echo: None,
                     reply,
                 })
                 .map_err(|err| match err {

@@ -63,6 +63,9 @@ macro_rules! punch_trace {
 
 pub mod address_allocations;
 pub mod backbone;
+pub mod bidir_flow;
+pub mod bidir_probe;
+pub mod bidir_wire;
 pub mod bridge;
 #[cfg(feature = "runtime")]
 pub mod claims;

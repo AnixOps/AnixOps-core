@@ -3,7 +3,9 @@
 //! 表只在内存中，与租约放在同一把锁内：[`translate_forward`] 与 [`translate_return`]
 //! 在每次转换前复核登记，登记撤销、过期或失去授权时（见 `WaypointAuthority::sync_nat`）
 //! 同步清除其映射并留下只丢包的退役记录。
-//! 本模块尚未接入数据面，双向能力位仍关闭。
+//! 去程与回程由 `node::bidirectional` 调用（种类 5、7、8 的线格式见 `bidir_wire`）。
+//! 双向能力位仍关闭：能力位只在发起端、探测和登记端到端实现后才会置位，在此之前
+//! 双向路径显示 `fallback`（`bidirectional_unsupported`），不会静默按单向生效。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -14,11 +16,13 @@ use std::time::{Duration, Instant};
 use super::leases::Leases;
 use super::registration::Target;
 
+pub mod icmp;
 pub mod packet;
 
 #[cfg(test)]
 pub(crate) mod testkit;
 
+use crate::bidir_wire::EchoRequest;
 use packet::{Flow, Parsed, Proto, Unsupported, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN};
 
 /// 全进程映射与退役记录合计上限。
@@ -30,6 +34,8 @@ const TCP_ESTABLISHED: Duration = Duration::from_secs(2 * 60 * 60);
 const TCP_CLOSING: Duration = Duration::from_secs(120);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const ECHO_IDLE: Duration = Duration::from_secs(30);
+/// 网关取样的诊断映射的等待期（协议 §17.2.9「网关取样」）。
+const SAMPLE_WAIT: Duration = Duration::from_secs(3);
 /// 退役记录的最短保护时间。
 const RETIRE_PROTECTION: Duration = Duration::from_secs(120);
 const PORT_MIN: u16 = 49152;
@@ -56,6 +62,11 @@ pub enum Reject {
     /// 表、单成员份额或端口空间耗尽。
     Capacity,
     RateLimited,
+    /// 网关取样的诊断映射：重复的去程，或回显的序号、载荷不符、是 ICMP 错误。
+    /// 只计数，不报告，也不交给本机。
+    Sample,
+    /// 回包超过种类 7 的长度上限；携带发起节点，供限速与超限反馈使用。
+    TooBig(u32),
 }
 
 /// 进程内共享的表项计数，使多个网络合计受 [`MAX_ENTRIES`] 约束。
@@ -81,6 +92,8 @@ impl Budget {
 /// 一条映射所属的登记，由已核实的租约给出。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Origin {
+    /// 发起方的节点编号，回程种类 7 发往它。
+    pub initiator: u32,
     pub registration: u64,
     pub member: [u8; 32],
     pub peer: [u8; 32],
@@ -89,6 +102,7 @@ pub(crate) struct Origin {
 /// 回包还原后交给发起方的关联。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Returned {
+    pub initiator: u32,
     pub registration: u64,
     pub member: [u8; 32],
 }
@@ -111,6 +125,8 @@ struct Mapping {
     reverse: ReverseKey,
     state: State,
     expires_at: Instant,
+    /// 网关取样的诊断映射：只接受序号与随机载荷都匹配的首个 Echo Reply，随后消费。
+    sample: Option<(u16, [u8; 8])>,
 }
 
 /// 转换表。表项只增减于本结构，`Drop` 时归还全部份额。
@@ -330,7 +346,10 @@ impl NatTable {
         let id = match self.forward.get(&(origin.registration, parsed.flow)) {
             Some(&id) => {
                 let mapping = &self.mappings[&id];
-                if mapping.origin.member != origin.member || mapping.origin.peer != origin.peer {
+                if mapping.origin.member != origin.member
+                    || mapping.origin.peer != origin.peer
+                    || mapping.origin.initiator != origin.initiator
+                {
                     return Err(Reject::NotAuthorized);
                 }
                 self.touch_forward(id, &parsed, now);
@@ -341,6 +360,34 @@ impl NatTable {
         let port = self.mappings[&id].port;
         let rewritten = packet::rewrite(packet, &parsed, Some((local, port)), None);
         debug_assert!(rewritten);
+        Ok(())
+    }
+
+    /// 网关取样的去程：与业务映射共用配额与建流限速，另记序号与载荷，3 秒后到期。
+    /// 同一流已有映射时拒绝，不刷新既有映射。
+    pub(crate) fn forward_sample(
+        &mut self,
+        packet: &mut [u8],
+        request: &EchoRequest,
+        origin: Origin,
+        local: IpAddr,
+        now: Instant,
+    ) -> Result<(), Reject> {
+        self.expire(now);
+        let parsed = packet::parse(packet).map_err(Reject::Unsupported)?;
+        if self
+            .forward
+            .contains_key(&(origin.registration, parsed.flow))
+        {
+            return Err(Reject::Sample);
+        }
+        self.forward(packet, origin, local, now)?;
+        if let Some(&id) = self.forward.get(&(origin.registration, parsed.flow)) {
+            if let Some(mapping) = self.mappings.get_mut(&id) {
+                mapping.sample = Some((request.seq, request.payload));
+            }
+            self.set_deadline(id, now + SAMPLE_WAIT);
+        }
         Ok(())
     }
 
@@ -389,6 +436,7 @@ impl NatTable {
                 reverse,
                 state,
                 expires_at,
+                sample: None,
             },
         );
         self.forward.insert((origin.registration, flow), id);
@@ -440,17 +488,25 @@ impl NatTable {
     }
 
     /// 回程：按反向键查表，要求组网发送方为登记的目的节点，还原目的地址与端口。
-    /// `live` 复核登记仍有效，失效时清除其映射并拒绝。
+    /// `live` 复核登记仍有效，失效时清除其映射并拒绝。命中映射而整包超过
+    /// `max_len` 时返回 [`Reject::TooBig`]，不改写包，也不刷新映射。
+    /// ICMP 错误按其引用的元组关联，不新建映射，也不刷新计时。
     pub(crate) fn reverse(
         &mut self,
         packet: &mut [u8],
         local: IpAddr,
         sender: [u8; 32],
         live: impl Fn(u64, [u8; 32], [u8; 32]) -> bool,
+        max_len: usize,
         now: Instant,
     ) -> Result<Returned, Reject> {
         self.expire(now);
-        let parsed = packet::parse(packet).map_err(Reject::Unsupported)?;
+        let parsed = match packet::parse(packet) {
+            Err(Unsupported::Protocol) => {
+                return self.reverse_error(packet, local, sender, live, max_len, now);
+            }
+            parsed => parsed.map_err(Reject::Unsupported)?,
+        };
         let flow = parsed.flow;
         if flow.dst != local {
             return Err(Reject::NoMapping);
@@ -474,9 +530,19 @@ impl NatTable {
         }
         let origin = mapping.origin;
         let original = (mapping.flow.src, mapping.flow.src_port);
+        let sample = mapping.sample;
+        if let Some((seq, payload)) = sample {
+            match packet::echo_fields(packet, &parsed) {
+                Some((got, body)) if got == seq && body == payload => {}
+                _ => return Err(Reject::Sample),
+            }
+        }
         if !live(origin.registration, origin.member, origin.peer) {
             self.remove_registration(origin.registration, now);
             return Err(Reject::NotAuthorized);
+        }
+        if packet.len() > max_len {
+            return Err(Reject::TooBig(origin.initiator));
         }
         let flags = parsed.tcp_flags;
         let next = match (flow.proto, self.mappings[&id].state) {
@@ -493,7 +559,66 @@ impl NatTable {
         self.apply(id, next, now);
         let rewritten = packet::rewrite(packet, &parsed, None, Some(original));
         debug_assert!(rewritten);
+        if sample.is_some() {
+            // 首次有效回复后消费诊断映射。
+            self.retire(id, now);
+        }
         Ok(Returned {
+            initiator: origin.initiator,
+            registration: origin.registration,
+            member: origin.member,
+        })
+    }
+
+    /// 回程的 ICMP 错误：引用须是 W 发往远端的原方向包，按引用元组查表，
+    /// 还原外层目的与引用的源，保留报错路由器的地址及通告的 MTU。
+    fn reverse_error(
+        &mut self,
+        packet: &mut [u8],
+        local: IpAddr,
+        sender: [u8; 32],
+        live: impl Fn(u64, [u8; 32], [u8; 32]) -> bool,
+        max_len: usize,
+        now: Instant,
+    ) -> Result<Returned, Reject> {
+        let quoted = icmp::parse(packet).ok_or(Reject::Unsupported(Unsupported::Protocol))?;
+        if quoted.local != local {
+            return Err(Reject::NoMapping);
+        }
+        let key = (
+            quoted.proto,
+            local,
+            quoted.port,
+            quoted.remote,
+            quoted.remote_port,
+        );
+        let Some(&id) = self.reverse.get(&key) else {
+            return Err(if self.retired.contains_key(&key) {
+                Reject::Retired
+            } else {
+                Reject::NoMapping
+            });
+        };
+        let mapping = &self.mappings[&id];
+        if mapping.origin.peer != sender {
+            return Err(Reject::WrongSender);
+        }
+        if mapping.sample.is_some() {
+            return Err(Reject::Sample);
+        }
+        let (origin, original) = (mapping.origin, (mapping.flow.src, mapping.flow.src_port));
+        if !live(origin.registration, origin.member, origin.peer) {
+            self.remove_registration(origin.registration, now);
+            return Err(Reject::NotAuthorized);
+        }
+        if packet.len() > max_len {
+            return Err(Reject::TooBig(origin.initiator));
+        }
+        if !icmp::restore(packet, &quoted, original) {
+            return Err(Reject::Family);
+        }
+        Ok(Returned {
+            initiator: origin.initiator,
             registration: origin.registration,
             member: origin.member,
         })
@@ -512,6 +637,8 @@ fn remote_port(flow: &Flow) -> u16 {
 #[derive(Clone, Copy)]
 pub struct Ingress {
     pub sender: [u8; 32],
+    /// 发起方的节点编号（外层已认证的来源）。
+    pub initiator: u32,
     pub registration: u64,
     pub local: IpAddr,
 }
@@ -533,6 +660,7 @@ pub fn translate_forward(
 ) -> Result<(), Reject> {
     let Ingress {
         sender,
+        initiator,
         registration,
         local,
     } = ingress;
@@ -547,6 +675,7 @@ pub fn translate_forward(
         return Err(Reject::OutOfScope);
     }
     let origin = Origin {
+        initiator,
         registration,
         member: sender,
         peer,
@@ -564,12 +693,25 @@ pub fn translate_return(
     packet: &mut [u8],
     now: Instant,
 ) -> Result<Returned, Reject> {
+    translate_return_within(nat, leases, sender, local, packet, usize::MAX, now)
+}
+
+/// [`translate_return`]，命中映射的整包超过 `max_len` 时返回 [`Reject::TooBig`]。
+pub fn translate_return_within(
+    nat: &mut NatTable,
+    leases: &Leases,
+    sender: [u8; 32],
+    local: IpAddr,
+    packet: &mut [u8],
+    max_len: usize,
+    now: Instant,
+) -> Result<Returned, Reject> {
     let live = |registration, member, peer| {
         leases
             .lookup(registration, now)
             .is_some_and(|lease| lease.owner == member && lease.destination == Some(peer))
     };
-    nat.reverse(packet, local, sender, live, now)
+    nat.reverse(packet, local, sender, live, max_len, now)
 }
 
 #[cfg(test)]

@@ -2,7 +2,9 @@ use std::net::IpAddr;
 
 use super::testkit::{check, echo, host4, host6, ip, local4, local6, remote4, remote6, tcp, udp};
 use super::*;
+use crate::bidir_wire::{self, EchoRequest};
 
+mod icmp;
 mod leases;
 
 const A: [u8; 32] = [1; 32];
@@ -18,6 +20,7 @@ fn origin(registration: u64) -> Origin {
         registration,
         member: A,
         peer: B,
+        initiator: 100,
     }
 }
 
@@ -35,7 +38,7 @@ fn back(
     local: IpAddr,
     now: Instant,
 ) -> Result<Returned, Reject> {
-    table.reverse(packet, local, B, |_, _, _| true, now)
+    table.reverse(packet, local, B, |_, _, _| true, usize::MAX, now)
 }
 
 /// 发往 B 的 UDP 去程，返回转换后的源端口。
@@ -216,6 +219,7 @@ fn full_table_refuses_new_flows_across_networks_without_evicting() {
                 registration: member + 1,
                 member: [member as u8 + 10; 32],
                 peer: B,
+                initiator: 100,
             };
             first.forward(&mut packet, origin, local4(), t0).unwrap();
         }
@@ -231,6 +235,7 @@ fn full_table_refuses_new_flows_across_networks_without_evicting() {
         registration: 1,
         member: [10; 32],
         peer: B,
+        initiator: 100,
     };
     first
         .forward(&mut again, first_member, local4(), t0)
@@ -279,7 +284,14 @@ fn replies_must_come_from_the_registered_destination() {
     send_udp(&mut table, 5000, t0).unwrap();
     let mut spoofed = udp(remote4(), local4(), (53, 5000));
     assert_eq!(
-        table.reverse(&mut spoofed, local4(), OTHER, |_, _, _| true, t0),
+        table.reverse(
+            &mut spoofed,
+            local4(),
+            OTHER,
+            |_, _, _| true,
+            usize::MAX,
+            t0
+        ),
         Err(Reject::WrongSender)
     );
     // 另一远端或另一端口的回包不会串到该映射。
@@ -296,7 +308,7 @@ fn replies_must_come_from_the_registered_destination() {
     // 登记失效后拒绝并清除映射。
     let mut reply = udp(remote4(), local4(), (53, 5000));
     assert_eq!(
-        table.reverse(&mut reply, local4(), B, |_, _, _| false, t0),
+        table.reverse(&mut reply, local4(), B, |_, _, _| false, usize::MAX, t0),
         Err(Reject::NotAuthorized)
     );
     assert_eq!(table.len(), 0);
@@ -352,4 +364,86 @@ fn unsupported_packets_and_foreign_families_create_no_state() {
         Err(Reject::NoMapping)
     );
     assert_eq!((table.len(), table.retired_len()), (0, 0));
+}
+
+fn sample_request() -> EchoRequest {
+    EchoRequest {
+        source: host4(),
+        destination: remote4(),
+        ident: 0x1111,
+        seq: 3,
+        payload: [7; 8],
+    }
+}
+
+/// B 的回显：目的是 W 的转换地址 `local4()`。
+fn sample_reply(request: &EchoRequest) -> Vec<u8> {
+    let on_wire = EchoRequest {
+        source: local4(),
+        ..*request
+    };
+    bidir_wire::build_echo_reply(&on_wire).unwrap()
+}
+
+#[test]
+fn a_sample_mapping_is_consumed_by_the_first_exact_reply() {
+    let (mut table, t0) = (table(), Instant::now());
+    let request = sample_request();
+    let mut packet = bidir_wire::build_echo_request(&request).unwrap();
+    table
+        .forward_sample(&mut packet, &request, origin(1), local4(), t0)
+        .unwrap();
+    assert_eq!(check(&packet).0, local4());
+    // 同一个流在映射存活期间不能再发。
+    let mut again = bidir_wire::build_echo_request(&request).unwrap();
+    assert_eq!(
+        table.forward_sample(&mut again, &request, origin(1), local4(), t0),
+        Err(Reject::Sample)
+    );
+    // 序号或载荷不符的回显被拒绝，映射仍在。
+    for wrong in [
+        EchoRequest { seq: 4, ..request },
+        EchoRequest {
+            payload: [0; 8],
+            ..request
+        },
+    ] {
+        let mut reply = sample_reply(&wrong);
+        assert_eq!(
+            back(&mut table, &mut reply, local4(), t0 + secs(1)).unwrap_err(),
+            Reject::Sample
+        );
+    }
+    assert_eq!(table.len(), 1);
+    let mut reply = sample_reply(&request);
+    let returned = back(&mut table, &mut reply, local4(), t0 + secs(1)).unwrap();
+    assert_eq!((returned.registration, returned.initiator), (1, 100));
+    assert_eq!(check(&reply), (remote4(), host4(), (0x1111, 0)));
+    // 首次有效回复后消费：映射退役，迟到的重复回显按旧应答丢弃。
+    assert_eq!((table.len(), table.retired_len()), (0, 1));
+    let mut late = sample_reply(&request);
+    assert_eq!(
+        back(&mut table, &mut late, local4(), t0 + secs(2)).unwrap_err(),
+        Reject::Retired
+    );
+}
+
+#[test]
+fn a_sample_mapping_expires_after_three_seconds_and_counts_against_the_quota() {
+    let (mut table, t0) = (table(), Instant::now());
+    let request = sample_request();
+    let mut packet = bidir_wire::build_echo_request(&request).unwrap();
+    table
+        .forward_sample(&mut packet, &request, origin(1), local4(), t0)
+        .unwrap();
+    assert_eq!(table.len(), 1);
+    table.expire(t0 + secs(2));
+    assert_eq!(table.len(), 1);
+    table.expire(t0 + secs(3));
+    assert_eq!(table.len(), 0);
+    let mut late = sample_reply(&request);
+    assert_eq!(
+        back(&mut table, &mut late, local4(), t0 + secs(4)).unwrap_err(),
+        Reject::Retired
+    );
 }
