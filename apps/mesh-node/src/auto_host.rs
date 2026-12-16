@@ -79,32 +79,53 @@ fn create_private(dir: &Path) -> io::Result<()> {
 }
 
 /// Makes the interface carry the address the node installed, or none while
-/// it has withdrawn it. `applied` is what the interface carries now.
-#[cfg(target_os = "linux")]
-pub fn follow(device: &Tun, applied: &mut Option<IpNet>, snapshot: &Snapshot) {
-    use std::net::IpAddr;
-
-    let wanted = snapshot
-        .own_networks
-        .iter()
-        .find(|net| net.is_ipv4())
-        .copied();
-    if wanted == *applied {
-        return;
-    }
-    let address = wanted.and_then(|net| match net.address() {
-        IpAddr::V4(address) => Some((address, net.prefix())),
-        IpAddr::V6(_) => None,
-    });
-    match device.set_ipv4(address) {
-        Ok(()) => *applied = wanted,
-        Err(error) => crate::serve::warn("address", &error.to_string()),
-    }
+/// it has withdrawn it. Only an automatic address moves after startup (a
+/// fixed one is set once), so a node with a fixed address never follows.
+pub struct Follower {
+    enabled: bool,
+    /// What the interface carries now.
+    applied: Option<IpNet>,
 }
 
-/// Other hosts never run an automatic address (see [`prepare`]).
-#[cfg(not(target_os = "linux"))]
-pub fn follow(_device: &Tun, _applied: &mut Option<IpNet>, _snapshot: &Snapshot) {}
+impl Follower {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            applied: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn follow(&mut self, device: &Tun, snapshot: &Snapshot) {
+        use std::net::IpAddr;
+
+        if !self.enabled {
+            return;
+        }
+        let wanted = snapshot
+            .own_networks
+            .iter()
+            .find(|net| net.is_ipv4())
+            .copied();
+        if wanted == self.applied {
+            return;
+        }
+        let address = wanted.and_then(|net| match net.address() {
+            IpAddr::V4(address) => Some((address, net.prefix())),
+            IpAddr::V6(_) => None,
+        });
+        match device.set_ipv4(address) {
+            Ok(()) => self.applied = wanted,
+            Err(error) => crate::serve::warn("address", &error.to_string()),
+        }
+    }
+
+    /// Other hosts never run an automatic address (see [`prepare`]).
+    #[cfg(not(target_os = "linux"))]
+    pub fn follow(&mut self, _device: &Tun, _snapshot: &Snapshot) {
+        let _ = (self.enabled, &self.applied);
+    }
+}
 
 #[cfg(test)]
 mod tests {

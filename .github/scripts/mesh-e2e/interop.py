@@ -256,8 +256,11 @@ def stream(lab, client, server, address, port=STREAM_PORT):
     stop = os.path.join(lab.workdir, f"stream-{port}.stop")
     result = os.path.join(lab.workdir, f"stream-{port}.json")
     ready = os.path.join(lab.workdir, f"stream-{port}.ready")
-    if os.path.exists(ready):
-        os.remove(ready)
+    # A stop file or result left by an earlier stream on this port would end
+    # this one before its first record.
+    for stale in (ready, stop, result):
+        if os.path.exists(stale):
+            os.remove(stale)
     serving = subprocess.Popen(["ip", "netns", "exec", server.ns, "python3", "-I", script,
                                 "serve", str(port), ready],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
