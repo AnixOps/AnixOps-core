@@ -159,9 +159,11 @@ sing-box 的 `naive` 出站要从二进制同目录加载 release 包里的 `lib
 
 CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 run。`main`、tag、手动触发和合并队列（`merge_group`）的 run 不会被取消，保证每个合并提交都有完整的验证结果。
 
-启用合并队列后：pull request 上 `changes` 作业输出 `macos=false`、`macos_deferred=true`，去掉 `validation_matrix` 与 `mesh-node-desktop` 里的 macOS 项并跳过 `script-runtime-jsc`、`ios-runtime-static-libs`，`CI summary` 把它们记为“deferred to merge queue”；`merge_group` 运行与 PR 相同的分类（`base_sha..head_sha`），所有选中的任务都必须通过。推迟适用于指向 `main` 的 PR 和叠放 PR（base 不是 `release/*`，且 `rules/branches/<base>` 为空、`branches/<base>` 的 `protected` 为 `false`）；检测队列（`rules/branches/main` 中存在 `merge_queue` 规则）失败、规则不存在、base 受保护或查询失败、或 PR 带 `ci:apple` 标签时不推迟。
+macOS 的运行时机（2026-12-16 决定）：GitHub 托管的 macOS 只在每天夜间 `schedule`（02:47 UTC，完整矩阵）和发版验证（tag、`release/*` 推送、`main` 或 `release/*` 上的手动触发）运行。pull request、合并队列（`merge_group`）、普通 `main` push 和其他分支的手动触发一律不跑，`ci:apple` 标签已取消。`changes` 作业据此输出 `macos`：为 `false` 时 `validation_matrix` 与 `mesh-node-desktop` 里没有 macOS 项，`script-runtime-jsc`、`ios-runtime-static-libs` 跳过，`CI summary` 把它们记为“macOS only runs in the nightly and release validation”；`CI summary` 同时检查 `macos` 与事件一致（夜间和发版验证必须开，其余必须关），不一致即失败。`merge_group` 与 PR 用同一分类（`base_sha..head_sha`），所有选中的 Linux 和 Windows 任务都必须通过。
 
-`main` 的 push 照常分类。仅在同仓库、同一 SHA、来自 `gh-readonly-queue/main/` 的最新 `merge_group` CI 及其 `CI summary` 均成功时，才复用 macOS 结果（`verified_by_merge_queue`）。CI 核对运行 ID、尝试编号、提交 SHA 和返回数量。API 失败、分页不完整或身份不匹配时照常执行。
+夜间 macOS 任务失败时，`nightly-macos-issue` 作业开（或追加评论到）标签为 `nightly-macos-failure` 的 issue，列出该次运行和自上一次全绿夜间运行以来合入的 PR；下一次夜间 macOS 全绿时自动评论并关闭。规则：当天修根因。
+
+`main` 的 push 照常分类。仅在同仓库、同一 SHA、来自 `gh-readonly-queue/main/` 的最新 `merge_group` CI 及其 `CI summary` 均成功时，才复用下文的 Linux 和 Windows 测试结果（`verified_by_merge_queue`）。CI 核对运行 ID、尝试编号、提交 SHA 和返回数量。API 失败、分页不完整或身份不匹配时照常执行。
 
 Linux 和 Windows 仍执行构建、缓存写入、工作区测试、依赖审计和互通检查。若同一次队列运行还提供下列每个作业及其关键步骤唯一且成功的记录，`main` 才复用这些测试结果（`verified_tests`）。缺失、重复、跳过或未完成的步骤都会让整组测试重跑。可在 `CI summary` 查看复用范围和运行编号。
 
@@ -169,9 +171,9 @@ Linux 和 Windows 仍执行构建、缓存写入、工作区测试、依赖审�
 - Linux 网络命名空间中的 nftables、root 目录权限检查，以及设备身份切换、地址冲突和 systemd 安装验证。
 - Windows x86_64 的设备服务与安装验证。
 
-macOS 桌面作业先构建原生 arm64 程序，再并行构建 Intel 版本和验证原生程序。两个 launchd 测试仍按顺序运行，安装测试保留 8 分钟上限。任一目标或测试失败都会阻止合并。
+macOS 桌面作业（夜间和发版验证）先构建原生 arm64 程序，再并行构建 Intel 版本和验证原生程序。两个 launchd 测试仍按顺序运行，安装测试保留 8 分钟上限。任一目标或测试失败都会使该次运行失败。
 
-tag、`release/*` 和手动触发均不复用队列结果。`schedule`（每天 02:47 UTC，仅默认分支）运行与手动触发相同的平台矩阵并允许保存缓存，用来刷新 macOS 缓存。发布门禁（`release-ci-gate`）同样接受该 `merge_group` run，但不接受 `schedule` 的 run。
+tag、`release/*` 和手动触发均不复用队列结果。`schedule`（每天 02:47 UTC，仅默认分支）运行与手动触发相同的平台矩阵（含 macOS）并允许保存缓存。发布门禁（`release-ci-gate`）只接受 `main` 或维护分支上的手动运行、或维护分支的 push，并要求该次运行里 macOS、Linux、Windows 的 Rust `Test` 步骤和 `CI summary` 全部成功；合并队列、`main` push 和 `schedule` 的 run 没有 macOS，不被接受。发版前在候选提交上手动派发完整 CI。
 
 #### 分层 CI（2026-12-06 决定）
 

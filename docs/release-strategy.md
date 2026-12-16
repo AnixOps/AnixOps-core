@@ -33,7 +33,7 @@ linux-artifact-publish-scope=tag-release-after-all-gates
 
 真实 artifact job 合入或发布前必须满足：
 
-1. **CI gate**：`release-ci-gate`（job 级 `actions: read`）自动读取同 repository、同 commit、`main` 分支、`completed`/`success` 的 CI run 并校验 `CI summary` job。见 [Release CI success source contract](architecture/release-ci-success-source-contract.md)、[Release CI gate execution validation contract](architecture/release-ci-gate-execution-validation-contract.md)、[Release CI gate API implementation plan](architecture/release-ci-gate-api-implementation-plan.md)、[Linux package release CI gate activation validation contract](architecture/linux-package-release-ci-gate-activation-validation-contract.md)。
+1. **CI gate**：`release-ci-gate`（job 级 `actions: read`）自动读取同 repository、同 commit、`completed`/`success` 的 CI run 并校验 `CI summary` job；该 run 必须是 `main` 上的手动运行或维护分支（`release/X.Y`）的 push 或手动运行，且 macOS、Linux、Windows 的 Rust `Test` 步骤都成功（macOS 只在夜间和发版验证运行，合并队列、`main` push 和 `schedule` 的 run 不被接受；发版前在候选提交上手动派发完整 CI）。见 [Release CI success source contract](architecture/release-ci-success-source-contract.md)、[Release CI gate execution validation contract](architecture/release-ci-gate-execution-validation-contract.md)、[Release CI gate API implementation plan](architecture/release-ci-gate-api-implementation-plan.md)、[Linux package release CI gate activation validation contract](architecture/linux-package-release-ci-gate-activation-validation-contract.md)。
 2. **源码与设计**：artifact 对应源码、平台设计和安装/卸载/回滚设计已存在，不发布 placeholder、空壳或本地产物。
 3. **显式 job 输入**：每个 artifact job 声明 runner、toolchain、target triple、版本、输出文件名、staging 目录、checksum/manifest 文件；Linux 细则见下方 Linux 打包合同。
 4. **受控 runner 与 bundle**：产物由 GitHub-hosted runner 生成，先上传同一 release run 的 workflow artifact bundle，再由 publish job 校验后上传 GitHub Release asset。
@@ -131,7 +131,7 @@ PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节，而是新增 `changelo
 ### 维护分支
 
 - 每个小版本冻结时，从 `main` 的冻结提交创建维护分支 `release/X.Y`（如 `release/0.3`）。该版本的 RC、正式版与补丁版都从这条分支打标签；`main` 继续合入下一个小版本的功能，不因发布而冻结。
-- CI 对 `release/X.Y` 的 push 与 `main` 一样运行；`release-policy` 只接受从 `main` 或与版本号同一 `X.Y` 的 `release/X.Y` 发起的手动验证；`release-ci-gate` 只接受同一提交在 `main` 或 `release/X.Y` 上成功的 CI，其他分支（包括 `release/` 下版本号不符的分支）一律拒绝。
+- CI 对 `release/X.Y` 的 push 与 `main` 一样运行；`release-policy` 只接受从 `main` 或与版本号同一 `X.Y` 的 `release/X.Y` 发起的手动验证；`release-ci-gate` 只接受同一提交在 `main`（手动运行）或 `release/X.Y`（push 或手动运行）上、macOS 全绿的成功 CI，其他分支（包括 `release/` 下版本号不符的分支）一律拒绝。
 - 修复先以 PR 合入 `main`（`main` 已不含该问题时除外），再以单独 PR 挑选到 `release/X.Y`（连同原 PR 的 `changelog.d/` 片段文件），PR 描述引用 `main` 上的原 PR；只存在于维护分支的问题直接对 `release/X.Y` 提 PR。维护分支不接受新功能。
 - `release/*` 的分支保护（禁止强推与删除、合并前要求 CI 通过）需要仓库管理员在 GitHub 设置中开启，见 `docs/manual-intervention.md`。
 
