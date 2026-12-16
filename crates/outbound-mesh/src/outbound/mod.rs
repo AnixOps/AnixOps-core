@@ -15,6 +15,7 @@
 //! included, and start a new one: the old one would keep the previous
 //! `native_keys` (spec §8.3.1) and dial with the same identity.
 
+mod auto;
 pub mod control;
 pub mod engine;
 pub mod host;
@@ -42,6 +43,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::{ping, MeshConfig, MeshSettings, TYPE_NAME};
 
+pub use auto::set_state_dir;
 use engine::EngineSlot;
 use stack::{closed, unclaimed_address, unreachable_address, UdpHandle};
 pub use stack::{Failure, Instance};
@@ -113,7 +115,7 @@ impl OutboundFactory for MeshFactory {
         _dialer: Arc<dyn Dialer>,
     ) -> Result<Arc<dyn TcpOutbound>, BuildError> {
         let config: MeshConfig = parse_settings(settings, "mesh settings are missing or invalid")?;
-        let settings = config.validate()?;
+        let settings = config.validate_host()?;
         let Some(binding) = &self.binding else {
             return Ok(Arc::new(DetachedOutbound));
         };

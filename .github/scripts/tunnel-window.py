@@ -97,7 +97,7 @@ def ss_sockets(field, port):
 
 def parse_info(line):
     pattern = (r"\b(bytes_sent|bytes_retrans|bytes_acked|snd_wnd|snd_cwnd|cwnd|"
-               r"rcv_space|busy|rwnd_limited|sndbuf_limited):(\d+)")
+               r"rcv_space|rcv_wnd|busy|rwnd_limited|sndbuf_limited):(\d+)")
     info = {k: int(v) for k, v in re.findall(pattern, line)}
     # rwnd_limited:5000ms(27.8%) -> percent of busy time, as ss reports it.
     for key in ("rwnd_limited", "sndbuf_limited"):
@@ -116,6 +116,7 @@ def sample_sender(port, upload, stop):
     field, peer_field = ("dport", "sport") if upload else ("sport", "dport")
     peak = window = cwnd = retrans = 0
     series, final = [], {}
+    rcv_rtt = None
     begin = time.monotonic()
     while not stop.wait(0.1):
         now = time.monotonic() - begin
@@ -133,9 +134,13 @@ def sample_sender(port, upload, stop):
             row.update(snd_wnd=sock.get("snd_wnd"), cwnd=sock.get("snd_cwnd"))
             final.update({k: v for k, v in sock.items() if k != "recvq"})
         for sock in ss_sockets(peer_field, port):
-            row.update(recvq=sock["recvq"], rcv_space=sock.get("rcv_space"))
+            row.update(recvq=sock["recvq"], rcv_space=sock.get("rcv_space"),
+                       rcv_wnd=sock.get("rcv_wnd"), rcv_rtt=sock.get("rcv_rtt"))
+            if sock.get("rcv_rtt") is not None:
+                rcv_rtt = sock["rcv_rtt"]
         if "acked" in row:
             series.append(row)
+    final["rcv_rtt"] = rcv_rtt  # the receiver's last seen value, not the sender's
     return peak, window, cwnd, retrans, series, final
 
 
@@ -161,12 +166,12 @@ def classify(rwnd, sndbuf):
 def print_series(label, direction, series, final, limit=200):
     step = -(-len(series) // limit)
     print(f"\n#### {label} {direction} time series (limited by "
-          f"{classify(*limits(final, series)[:2])}; rcv_rtt {final.get('rcv_rtt', 'n/a')} ms)\n")
+          f"{classify(*limits(final, series)[:2])}; receiver rcv_rtt {pct(final.get('rcv_rtt'))} ms)\n")
     print("```")
-    print("t_s bytes_acked unacked snd_wnd cwnd recv_q rcv_space")
+    print("t_s bytes_acked unacked snd_wnd cwnd recv_q rcv_space rcv_wnd")
     for row in series[::step]:
         print(" ".join(str(row.get(k, "n/a")) if k != "t" else f"{row[k]:.1f}"
-                       for k in ("t", "acked", "unacked", "snd_wnd", "cwnd", "recvq", "rcv_space")))
+                       for k in ("t", "acked", "unacked", "snd_wnd", "cwnd", "recvq", "rcv_space", "rcv_wnd")))
     print("```", flush=True)
 
 
@@ -256,7 +261,11 @@ def main():
     failures, details = [], []
     if control() >= 96:
         failures.append("clamped control reached 96 KiB/RTT")
-    with child("server") as words:
+    # The harness receiver must never limit the flow: on netem-on-loopback each
+    # RTT's window arrives as one burst and kernel receive autotuning stalls at
+    # 70-230 KB depending on read timing. A fixed large buffer removes that
+    # artefact; the far end is not under test.
+    with child("server", "--rcvbuf-kib", "8192") as words:
         ports = dict(word.split("=", 1) for word in words)
         for outbound, key in (("redirect", "sink"), ("vless-reality", "reality")):
             port = int(ports[key])

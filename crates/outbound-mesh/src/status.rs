@@ -25,6 +25,7 @@ use crate::legacy_forwarding::wire::DecodedPair;
 use crate::link::Refusal;
 use crate::net::IpNet;
 use crate::node::RefusalInfo;
+use crate::profile_address::Status as AddressAcquisition;
 
 /// Most networks one `PUT /v1/mesh` may carry. A border node joins one
 /// network per enabled region (requirements R18, R19).
@@ -339,6 +340,12 @@ pub struct ManagedNetworkStatus {
     /// while empty.
     #[serde(rename = "hostGroups", skip_serializing_if = "Vec::is_empty")]
     pub host_groups: Vec<HostGroupState>,
+    /// How far a network that asks for an automatic address is
+    /// (`address_acquisition` of `docs/architecture/mesh-status.md`):
+    /// `{"state": "ready"}` or `{"state": "acquiring", "reason"}`. Left out
+    /// for a network with a fixed address and while the network does not run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_acquisition: Option<AddressAcquisition>,
 }
 
 /// One host group this node serves.
@@ -386,6 +393,7 @@ impl ManagedNetworkStatus {
             paths: Vec::new(),
             external_bridge: None,
             host_groups: Vec::new(),
+            address_acquisition: None,
         }
     }
 }
@@ -736,6 +744,29 @@ mod tests {
     }
 
     #[test]
+    fn address_acquisition_is_listed_only_for_an_automatic_network() {
+        use crate::profile_address::Reason;
+
+        let mut network = ManagedNetworkStatus::stopped("mesh-cn", "");
+        let key = |network: &ManagedNetworkStatus| {
+            serde_json::to_value(network)
+                .unwrap()
+                .get("address_acquisition")
+                .cloned()
+        };
+        assert_eq!(key(&network), None);
+        network.address_acquisition = Some(AddressAcquisition::Acquiring {
+            reason: Reason::InitialSync,
+        });
+        assert_eq!(
+            key(&network),
+            Some(json!({"state": "acquiring", "reason": "initial_sync"}))
+        );
+        network.address_acquisition = Some(AddressAcquisition::Ready);
+        assert_eq!(key(&network), Some(json!({"state": "ready"})));
+    }
+
+    #[test]
     fn status_serializes_with_the_panel_field_names() {
         let status = ManagedStatus {
             instance_id: "node-1".into(),
@@ -799,6 +830,7 @@ mod tests {
                 ],
                 external_bridge: None,
                 host_groups: Vec::new(),
+                address_acquisition: None,
             }],
             static_keys: vec![NetworkStaticKey {
                 network: "office".into(),

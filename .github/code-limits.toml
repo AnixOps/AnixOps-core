@@ -136,7 +136,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "apps/mesh-node/src/managed.rs"
-baseline = 1740
+baseline = 1709
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
@@ -197,12 +197,6 @@ deadline = "kernel 1.0.0"
 [[oversize]]
 path = "crates/control-runtime/tests/runtime_contracts.rs"
 baseline = 2256
-owner = "kalijerry"
-deadline = "kernel 1.0.0"
-
-[[oversize]]
-path = "crates/engine-embedded/examples/tunnel_bench.rs"
-baseline = 1521
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
@@ -406,7 +400,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/platform-windows/src/tun.rs"
-baseline = 2294
+baseline = 2234
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 

@@ -382,6 +382,88 @@ fn denied_error_withdraws_the_registration_and_registers_again_later() {
     assert_eq!(sent, BidirSend::Waiting);
 }
 
+fn no_revoke_calls(net: &Net) -> bool {
+    net.nodes[0]
+        .calls
+        .values()
+        .all(|call| !matches!(call.kind, CallKind::BidirRevoke))
+}
+
+#[test]
+fn an_unavailable_error_freezes_flows_and_resumes_after_the_hold() {
+    let mut net = registered();
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
+    drain(&mut net, 0);
+    to_initiator(&mut net, 1, &ret(A, B, ID, &reply(40000)));
+    assert_eq!(net.delivered.len(), 1);
+    net.delivered.clear();
+    let unavailable = bidir_wire::encode_error(A, B, ID, ErrorCode::Unavailable, None).unwrap();
+    to_initiator(&mut net, 1, &unavailable);
+    // 登记与流都保留，也没有撤销请求。
+    assert_eq!(net.nodes[0].bidirectional_flows(), 1);
+    assert_eq!(net.nodes[0].bidir.tracked.len(), 1);
+    assert!(no_revoke_calls(&net));
+    drain(&mut net, 0);
+    // 冻结流的包被丢弃而不转发，回包同样丢弃；新流被拒绝并交调用方按默认选路。
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Dropped);
+    assert_eq!(net.nodes[0].bidirectional_counters().frozen, 1);
+    assert_eq!(
+        send(&mut net, &request(40001)),
+        BidirSend::Refused(waypoint::Reason::BidirectionalUnavailable)
+    );
+    assert!(drain(&mut net, 0).is_empty());
+    let before = rejected(&net);
+    to_initiator(&mut net, 1, &ret(A, B, ID, &reply(40000)));
+    assert_eq!(rejected(&net), before + 1);
+    assert!(net.delivered.is_empty());
+    // 保持期内仍冻结；至少 30 秒后登记与范围仍有效即恢复，原流继续，新流可以建立。
+    let almost = net.now + Duration::from_secs(29);
+    let sent = net.nodes[0].send_bidirectional(&route(), &request(40000), almost);
+    assert_eq!(sent, BidirSend::Dropped);
+    let later = net.now + Duration::from_secs(31);
+    let sent = net.nodes[0].send_bidirectional(&route(), &request(40000), later);
+    assert_eq!(sent, BidirSend::Sent);
+    let sent = net.nodes[0].send_bidirectional(&route(), &request(40001), later);
+    assert_eq!(sent, BidirSend::Sent);
+    assert_eq!(net.nodes[0].bidirectional_flows(), 2);
+}
+
+#[test]
+fn denied_during_a_freeze_still_withdraws_without_a_revoke_request() {
+    let mut net = registered();
+    send(&mut net, &request(40000));
+    drain(&mut net, 0);
+    let unavailable = bidir_wire::encode_error(A, B, ID, ErrorCode::Unavailable, None).unwrap();
+    to_initiator(&mut net, 1, &unavailable);
+    assert_eq!(net.nodes[0].bidir.by_registration.len(), 1);
+    // 冻结期间收到授权错误：登记与流立即清除，且不再向末端发撤销请求。
+    let denied = bidir_wire::encode_error(A, B, ID, ErrorCode::Denied, None).unwrap();
+    to_initiator(&mut net, 1, &denied);
+    assert_eq!(net.nodes[0].bidirectional_flows(), 0);
+    assert!(net.nodes[0].bidir.tracked.is_empty());
+    assert!(net.nodes[0].bidir.by_registration.is_empty());
+    assert!(net.nodes[0].bidir.frozen.is_empty());
+    assert!(no_revoke_calls(&net));
+    assert_eq!(
+        send(&mut net, &request(40000)),
+        BidirSend::Refused(waypoint::Reason::BidirectionalDenied)
+    );
+}
+
+#[test]
+fn the_registration_index_follows_the_tracked_registrations() {
+    let mut net = registered();
+    assert_eq!(net.nodes[0].bidir.by_registration.len(), 1);
+    assert!(net.nodes[0].bidir.by_registration.contains_key(&(W, ID)));
+    // 登记编号相同但来自别的节点或目的不符的错误不命中索引。
+    let wrong = bidir_wire::encode_error(A, B + 1, ID, ErrorCode::Denied, None).unwrap();
+    to_initiator(&mut net, 1, &wrong);
+    assert_eq!(rejected(&net), 1);
+    let (rng, now) = (SystemRandom::new(), net.now);
+    net.nodes[0].set_paths(Vec::new(), &rng, now);
+    assert!(net.nodes[0].bidir.by_registration.is_empty());
+}
+
 #[test]
 fn replacing_the_paths_revokes_registrations_and_clears_flows() {
     let mut net = registered();

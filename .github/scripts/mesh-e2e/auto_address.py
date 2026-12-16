@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""E24-E27: automatic addresses of a user-added network (spec §15.10.3).
+"""E24-E27 and E32: automatic addresses of a user-added network (spec §15.10.3).
 
 Only first-party nodes: a fixed-address bootstrap member and nodes that leave
-`node.address` empty and choose their own. The nodes are `anixops-mesh run`
-processes built with the `profile-auto-address` feature (the workflow turns it
-on; a release build refuses the empty address). Every assertion is observed
-from outside: the addresses on the nodes' interfaces, pings between the
-machines, the status line and the saved address file.
+`node.address` empty and choose their own. E24-E27 use `anixops-mesh run`
+processes, E32 an `anixcore` driven through `PUT /v1/mesh`; both are built
+with the `profile-auto-address` feature (the workflow turns it on; a release
+build refuses the empty address). Every assertion is observed from outside:
+the addresses on the nodes' interfaces, pings between the machines, the status
+line or `GET /v1/mesh` and the saved address file.
 """
 
 import hashlib
@@ -318,9 +319,119 @@ def e27_no_data_before_an_address(lab):
     print(f"E27 no address and no answer while {held.get('reason')}, then {got}", flush=True)
 
 
+def interface_addresses(machine):
+    """The IPv4 addresses with prefixes on the managed tunnel interfaces."""
+    shown = machine.exec(["ip", "-4", "-o", "addr", "show"], check=False).stdout or ""
+    return sorted(address for name, address in re.findall(
+        r"^\d+:\s+(anixmesh-\d+)\s+inet (\d+\.\d+\.\d+\.\d+/\d+)", shown, re.M))
+
+
+def e32_managed_automatic_addresses(lab):
+    """`anixcore` with two automatic networks in one `PUT /v1/mesh` (each with
+    its own bootstrap member and range): neither is refused for the address
+    the other has not chosen, both start without an address and then hold one
+    each, with a private saved address and the address on the tunnel. A fixed
+    network inside a chosen range is refused, the two keep their addresses,
+    and the same addresses return after the process restarts."""
+    lab.segment("wan1", WAN1)
+    boots = []
+    for index in (1, 2):
+        machine = lab.machine(f"boot{index}")
+        _, wan = lab.attach(machine, "wan1", index)
+        config = mesh_config(lab, f"BOOT{index}", f"{NETWORK}-{index}", f"10.144.{index}.1/24",
+                             kind="legacy", secure=False, cipher="aes-gcm", listen=True)
+        lab.node(machine, f"BOOT{index}", config).start()
+        boots.append((machine, wan))
+    host = lab.machine("host")
+    lab.attach(host, "wan1", 3)
+    node = lab.managed(host, "H", kernel_defaults=True).start()
+    features = node.call("GET", "/v1/status")["body"]["features"]
+    if "mesh_auto_address" not in features:
+        raise LabError(f"anixcore does not list mesh_auto_address: {features}")
+
+    def automatic(index):
+        net = mesh_config(lab, f"H{index}", f"{NETWORK}-{index}", "", kind="legacy", secure=False,
+                          cipher="aes-gcm", listen=False, peers=[(boots[index - 1][1], "tcp")])
+        net["tag"] = f"mesh-auto{index}"
+        return net
+
+    nets = [automatic(1), automatic(2)]
+    first = node.put_mesh({"networks": nets})
+    for network in first["networks"]:
+        failure = network.get("failure")
+        if failure:
+            raise LabError(f"{network['tag']} was refused: {failure}")
+        if (network.get("address") or "").startswith("0."):
+            raise LabError(f"{network['tag']} shows the placeholder {network['address']}")
+
+    def held(status):
+        found = {}
+        for network in status.get("networks") or []:
+            state = (network.get("address_acquisition") or {}).get("state")
+            if network.get("running") and state == "ready" and network.get("address"):
+                found[network["tag"]] = network["address"]
+        return found if len(found) == 2 else None
+
+    def settle(what):
+        deadline = time.monotonic() + SETTLE
+        while time.monotonic() < deadline:
+            status = node.mesh()
+            for network in status.get("networks") or []:
+                if network.get("failure"):
+                    raise LabError(f"{network['tag']} failed: {network['failure']}")
+            found = held(status)
+            if found:
+                return found
+            time.sleep(1)
+        raise LabError(f"no address for both networks {what}: {node.mesh()}")
+
+    addresses = settle("after the first PUT")
+    for index in (1, 2):
+        address = addresses[f"mesh-auto{index}"]
+        if not re.fullmatch(rf"10\.144\.{index}\.\d+/24", address) or address.startswith(f"10.144.{index}.1/"):
+            raise LabError(f"mesh-auto{index} holds {address}, not a member address of its range")
+    carried = interface_addresses(host)
+    if carried != sorted(addresses.values()):
+        raise LabError(f"the tunnels carry {carried}, the networks report {addresses}")
+    for index, (machine, _) in enumerate(boots, start=1):
+        host.reach(f"10.144.{index}.1", SETTLE)
+        machine.reach(addresses[f"mesh-auto{index}"].split("/")[0], SETTLE)
+    saved = os.path.join(node.state, "addr")
+    directories = sorted(os.listdir(saved))
+    if len(directories) != 2:
+        raise LabError(f"expected one saved-address directory per network in {saved}: {directories}")
+    for name in directories:
+        mode = os.stat(os.path.join(saved, name)).st_mode & 0o777
+        if mode != 0o700:
+            raise LabError(f"{name} has mode {oct(mode)}, not 0700")
+
+    # A fixed network that overlaps the range the first one chose is refused;
+    # the two automatic networks stay as they are.
+    fixed = mesh_config(lab, "H3", f"{NETWORK}-3", "10.144.1.77/24", kind="legacy", secure=False,
+                        cipher="aes-gcm", listen=False, peers=[(boots[0][1], "tcp")])
+    fixed["tag"] = "mesh-fixed"
+    status = node.put_mesh({"networks": nets + [fixed]})
+    refused = {network["tag"]: network for network in status["networks"]}["mesh-fixed"]
+    code = (refused.get("failure") or {}).get("code")
+    if refused.get("running") or code not in ("route_overlap", "address_in_use"):
+        raise LabError(f"the overlapping fixed network was not refused: {refused}")
+    if held(node.mesh()) != addresses:
+        raise LabError(f"the automatic networks changed: {node.mesh()}")
+
+    # The saved addresses come back after a restart.
+    node.stop()
+    node.start()
+    node.put_mesh({"networks": nets})
+    again = settle("after the restart")
+    if again != addresses:
+        raise LabError(f"the addresses changed across the restart: {addresses} -> {again}")
+    print(f"E32 {addresses} held, refused {code}, kept across the restart", flush=True)
+
+
 SCENARIOS = {
     "E24": (e24_concurrent_join, "自行添加网络中两个留空地址的节点同时加入且首选地址相同：各得不同地址，任何时刻不装同一地址", ["R29"]),
     "E25": (e25_conflict_repick, "固定地址的节点占用自动地址后，自动地址的节点撤回并改选，固定节点保持原地址", ["R29"]),
     "E26": (e26_address_stable_across_restart, "自动地址的节点重启后取回保存的地址，期间其他节点占用的地址不受影响", ["R29"]),
     "E27": (e27_no_data_before_an_address, "没有地址前不收发 Data：不知道网段的自动地址节点没有地址，用户给出网段后才取得；初始同步未完成的节点网卡没有地址，引导成员对其候选地址得不到应答", ["R29"]),
+    "E32": (e32_managed_automatic_addresses, "anixcore 经 PUT /v1/mesh 同时下发两个自动地址网络：互不拒绝、各得一个地址并装在网卡上，固定地址网络与所选网段重叠时被拒，重启后取回原地址", ["R29"]),
 }

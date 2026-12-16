@@ -35,7 +35,11 @@ PING_COUNT, PING_SIZE = 20, 1000
 BOTH = 36000
 ONCE = 30000
 IDLE = 5000
-LIMIT = 256  # per (network, member) entries of W's connection table (§17.2.9)
+# 256 entries per (network, member): the same limit applies to A's local quota
+# per waypoint and to W's connection table (§17.2.9). They are equal, so A's
+# local quota refuses new flows first; the final `bidirectional_capacity`
+# assertion therefore relies on A reporting the local exhaustion too.
+LIMIT = 256
 REFUSED = 24  # flows opened after the table is full
 FLOWS = LIMIT + REFUSED
 UDP_PORT = "9091"

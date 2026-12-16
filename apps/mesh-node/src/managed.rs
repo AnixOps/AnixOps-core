@@ -87,10 +87,11 @@ use self::host::update_groups;
 use self::host::HostAlerts;
 use self::host::HostHold;
 use self::report::network_status;
+use crate::auto_host;
 use crate::border::{BorderInstance, Hub, RegionView};
 use crate::region_probe::RegionRuntime;
 use crate::serve::{self, AbortOnDrop, Failure, HostRoutes};
-use crate::tun::{self, Tun};
+use crate::tun::Tun;
 use outbound_mesh::region::directory::RegionSection;
 
 #[cfg(target_os = "linux")]
@@ -777,14 +778,14 @@ impl Inner {
             .iter()
             .flatten()
             .filter(|instance| matches!(instance.state, State::Running(_)))
-            .flat_map(|instance| virtual_subnets(&instance.settings))
+            .flat_map(subnets::in_use)
             .collect();
         for (index, network) in starts {
             let instance = self
                 .start(network, &mut taken, &occupied, &apply.cancelled)
                 .await;
             if let State::Running(_) = instance.state {
-                occupied.extend(virtual_subnets(&instance.settings));
+                occupied.extend(subnets::in_use(&instance));
             }
             next[index] = Some(instance);
         }
@@ -826,7 +827,7 @@ impl Inner {
             let detail = waiting_detail(&settings);
             return instance(settings, State::Waiting(detail));
         }
-        if let Some((code, detail)) = clash(&settings, occupied) {
+        if let Some((code, detail)) = subnets::clash(&settings, occupied) {
             return instance(settings, State::Refused(code, detail));
         }
         let overrides = self.route_overrides(&settings.network_name);
@@ -1349,30 +1350,6 @@ fn waiting_detail(settings: &MeshSettings) -> &'static str {
     }
 }
 
-/// The virtual subnets of a network.
-fn virtual_subnets(settings: &MeshSettings) -> Vec<IpNet> {
-    std::iter::once(settings.address)
-        .chain(settings.address_v6)
-        .collect()
-}
-
-/// Why a network cannot start next to the running ones whose virtual
-/// subnets are `occupied`: the same virtual address (`address_in_use`), or
-/// overlapping subnets (`route_overlap`, the subnet as detail).
-fn clash(settings: &MeshSettings, occupied: &[IpNet]) -> Option<(FailureCode, String)> {
-    for own in virtual_subnets(settings) {
-        for other in occupied {
-            if other.address() == own.address() {
-                return Some((FailureCode::AddressInUse, own.address().to_string()));
-            }
-            if other.trunc().overlaps(&own.trunc()) {
-                return Some((FailureCode::RouteOverlap, own.trunc().to_string()));
-            }
-        }
-    }
-    None
-}
-
 async fn stop(instance: Instance) {
     if let State::Running(running) = instance.state {
         stop_running(*running).await;
@@ -1421,19 +1398,10 @@ async fn launch(
     hub: Option<Arc<Hub>>,
     overrides: Vec<IpNet>,
 ) -> Result<Running, (FailureCode, String)> {
-    let (address, address_v6) = tun::addresses(
-        settings.address.address(),
-        settings.address.prefix(),
-        settings
-            .address_v6
-            .map(|address| (address.address(), address.prefix())),
-    )
-    .ok_or_else(|| {
-        (
-            FailureCode::StartRefused,
-            "virtual address families are wrong".to_owned(),
-        )
-    })?;
+    let stem = file_stem(&settings.network_name);
+    let prepared = auto_host::for_managed(settings, &inner.dir.join("addr").join(stem))?;
+    let settings = &*prepared;
+    let (address, address_v6) = auto_host::interface_addresses(settings)?;
     let interface = (0..)
         .map(|n| format!("{INTERFACE_PREFIX}{n}"))
         .find(|name| !taken.contains(name))
@@ -1735,6 +1703,7 @@ fn instance_id(path: &Path) -> io::Result<String> {
 mod bridging;
 mod host;
 mod report;
+mod subnets;
 
 #[cfg(test)]
 mod tests;
