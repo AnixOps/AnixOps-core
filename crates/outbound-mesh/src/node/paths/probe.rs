@@ -170,7 +170,7 @@ impl Node {
             PathRoute::Encapsulate(waypoints) => self.encapsulate(peer, &waypoints, &packet, now),
             PathRoute::FirstHop(neighbour) => self.first_hop(peer, neighbour, &packet, now),
             // 探测路径解析不产生双向路径。
-            PathRoute::Bidirectional(_) => {}
+            PathRoute::Bidirectional(_) => false,
         };
     }
 
