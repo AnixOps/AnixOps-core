@@ -52,9 +52,9 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Cipher;
     use crate::secure::messages::Action;
     use crate::secure::session::{Agreement, Ciphers, Namespace, Side};
-    use crate::config::Cipher;
     use crate::secure::traffic::{Sender, MAX_FAILURES, ROOT_KEY_LEN};
 
     const AES: Cipher = Cipher::Aes128Gcm;
@@ -106,7 +106,8 @@ mod tests {
         assert_eq!(drops, u64::from(MAX_FAILURES) * 3 + 1);
         // The session still works for both layers.
         let mut inner = b"inner".to_vec();
-        peer.seal_aad(&mut inner, BIDIRECTIONAL_PURPOSE, now).unwrap();
+        peer.seal_aad(&mut inner, BIDIRECTIONAL_PURPOSE, now)
+            .unwrap();
         open(&mut sessions, &key, &mut inner, BIDIRECTIONAL_PURPOSE).unwrap();
         assert_eq!(inner, b"inner");
         let mut outer = b"outer".to_vec();
@@ -120,7 +121,8 @@ mod tests {
             assert!(sessions.open(&key, &mut forged, now).is_err());
         }
         let mut late = b"inner".to_vec();
-        peer.seal_aad(&mut late, BIDIRECTIONAL_PURPOSE, now).unwrap();
+        peer.seal_aad(&mut late, BIDIRECTIONAL_PURPOSE, now)
+            .unwrap();
         assert!(open(&mut sessions, &key, &mut late, BIDIRECTIONAL_PURPOSE).is_err());
     }
 }

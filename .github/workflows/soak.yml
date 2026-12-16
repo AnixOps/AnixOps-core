@@ -17,7 +17,8 @@ name: Tunnel soak
 # busy and .github/scripts/proxy_soak.py fails when its memory or handle
 # count trends upward after warm-up, connections fail, or connections or
 # handles are left over. Weekly 2 h per platform; pull requests that change
-# it run 20 min with the loose smoke slope.
+# it run 20 min with the loose smoke slope, on Linux and Windows only (no GitHub-hosted
+# macOS on pull requests).
 
 on:
   pull_request:
@@ -154,7 +155,8 @@ jobs:
 
   proxy:
     name: Proxy soak (${{ matrix.os }})
-    if: github.event_name != 'workflow_dispatch' || inputs.runner == 'github-hosted'
+    # GitHub-hosted macOS never runs on a pull request (AGENT.md「合并队列」); weekly and manual only.
+    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.runner == 'github-hosted') && (matrix.os != 'macos-26' || github.event_name != 'pull_request') }}
     strategy:
       fail-fast: false
       matrix:

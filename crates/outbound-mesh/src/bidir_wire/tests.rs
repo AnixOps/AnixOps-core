@@ -458,7 +458,11 @@ fn ipv6_extension_headers_are_walked_before_reporting() {
     // A UDP datagram behind extension headers is reported.
     for chain in [
         vec![hop_by_hop.clone()],
-        vec![hop_by_hop.clone(), destination_options.clone(), routing.clone()],
+        vec![
+            hop_by_hop.clone(),
+            destination_options.clone(),
+            routing.clone(),
+        ],
         vec![fragment(0)],
     ] {
         let ip = v6_with_extensions(&chain, 17, &[], 1500);
@@ -476,7 +480,11 @@ fn ipv6_extension_headers_are_walked_before_reporting() {
     // An ICMPv6 error behind extension headers is not answered; an Echo Request is.
     for (chain, kind, reported) in [
         (vec![hop_by_hop.clone()], 1u8, false),
-        (vec![hop_by_hop.clone(), destination_options.clone()], 2, false),
+        (
+            vec![hop_by_hop.clone(), destination_options.clone()],
+            2,
+            false,
+        ),
         (vec![fragment(0)], 3, false),
         (vec![hop_by_hop.clone()], 128, true),
     ] {
@@ -484,7 +492,7 @@ fn ipv6_extension_headers_are_walked_before_reporting() {
         assert_eq!(too_big(&ip, v6, 1360).is_some(), reported, "type {kind}");
     }
     // A chain that runs off the end of the packet cannot be judged: no report.
-    let mut cut = v6_with_extensions(&[hop_by_hop.clone()], 17, &[], 44);
+    let mut cut = v6_with_extensions(std::slice::from_ref(&hop_by_hop), 17, &[], 44);
     assert!(too_big(&cut, v6, 1360).is_none());
     cut.truncate(40);
     cut[6] = 0;

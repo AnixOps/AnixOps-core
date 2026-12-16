@@ -9,8 +9,8 @@ on:
     tags:
       - "v*"
   pull_request:
-  # The GitHub merge queue runs the full set (every macOS job included) on the
-  # candidate commit before it reaches main (AGENT.md「合并队列」).
+  # The GitHub merge queue runs Linux and Windows on the candidate commit before it
+  # reaches main; macOS never runs there (AGENT.md「合并队列」).
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -23,8 +23,9 @@ on:
         description: Rehearse the Core 0.5 mesh upgrade/rollback gate on this branch (not release evidence; ignored on release/0.5)
         type: boolean
         default: false
-  # Daily full run on main (never deferred or verified by the merge queue) so the macOS
-  # caches, which a verified push no longer refreshes, stay warm for the merge queue.
+  # Nightly full run on main, the only scheduled macOS run: it covers everything merged
+  # during the day, keeps the macOS caches warm, and a failure opens an issue
+  # (nightly-macos-issue job).
   schedule:
     - cron: "47 2 * * *"
 
@@ -45,12 +46,10 @@ jobs:
     name: Detect changed paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # actions: read finds the merge queue run of a pushed commit; pull-requests: read
-    # reads the PR labels (ci:apple). Neither is used for anything else.
+    # actions: read finds the merge queue run of a pushed commit.
     permissions:
       contents: read
       actions: read
-      pull-requests: read
     outputs:
       docs: ${{ steps.changes.outputs.docs }}
       governance: ${{ steps.changes.outputs.governance }}
@@ -70,7 +69,6 @@ jobs:
       validation_matrix: ${{ steps.changes.outputs.validation_matrix }}
       desktop_matrix: ${{ steps.changes.outputs.desktop_matrix }}
       macos: ${{ steps.changes.outputs.macos }}
-      macos_deferred: ${{ steps.changes.outputs.macos_deferred }}
       verified_by_merge_queue: ${{ steps.changes.outputs.verified_by_merge_queue }}
       verified_tests: ${{ steps.verified.outputs.verified_tests }}
       mesh_upgrade_harness: ${{ steps.upgrade-scope.outputs.changed }}
@@ -79,23 +77,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-
-      # Pull requests into main, and stacked ones whose base is an unprotected
-      # non-release working branch, defer macOS to the merge queue, but only when the
-      # main ruleset really has a merge_queue rule and the PR has no ci:apple label.
-      # Fails closed: any doubt means macOS runs on the pull request as before.
-      - name: Merge queue active (pull request)
-        id: defer
-        if: github.event_name == 'pull_request'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: bash .github/scripts/ci-merge-queue.sh defer
 
       # Reuse only the queue's exact commit on main. Cache writers still build.
       # Extra Linux/Windows test reuse requires matching job and step evidence.
@@ -122,7 +103,7 @@ jobs:
           # classification as a pull request, but a plain two-commit diff).
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before) }}
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha) }}
-          MACOS_DEFER: ${{ steps.defer.outputs.macos_defer }}
+          REF_NAME: ${{ github.ref_name }}
           VERIFIED_RUN_ID: ${{ steps.verified.outputs.verified_run_id }}
         run: bash .github/scripts/detect-ci-changes.sh
 
@@ -156,8 +137,7 @@ jobs:
             echo "| Files | ${{ steps.changes.outputs.changed_file_count }} |"
             echo "| Groups | ${{ steps.changes.outputs.groups }} |"
             echo "| Full matrix | ${{ steps.changes.outputs.full_matrix }} |"
-            echo "| macOS jobs | ${{ steps.changes.outputs.macos }} |"
-            echo "| macOS deferred to merge queue | ${{ steps.changes.outputs.macos_deferred }} |"
+            echo "| macOS jobs (nightly and release validation only) | ${{ steps.changes.outputs.macos }} |"
             if [[ -n "${pr_number}" ]]; then
               echo "| Merge queue pull request | #${pr_number} |"
             fi
@@ -324,6 +304,7 @@ jobs:
               cd "${fixture}"
               EVENT_NAME=push \
                 REF_TYPE=branch \
+                REF_NAME=release/0.5 \
                 BASE_SHA="${base_sha}" \
                 HEAD_SHA="${head_sha}" \
                 GITHUB_OUTPUT="${output_file}" \
@@ -454,8 +435,8 @@ jobs:
           grep -qx 'full_matrix=false' "${apple_output}"
           grep -Fqx 'validation_matrix={"include":[{"os":"macos-26","timeout":40}]}' "${apple_output}"
 
-          # Merge queue: a pull request defers macOS only when ci-merge-queue.sh said so,
-          # the merge_group run never defers and always keeps the macOS entries.
+          # macOS only in the nightly schedule and release validation. An Apple-only change
+          # classifies as apple=true everywhere, but selects a macOS runner only there.
           pr_apple_head="${head_sha}"
           pr_apple_base="${base_sha}"
           classify_event() {
@@ -464,51 +445,57 @@ jobs:
             shift 2
             (
               cd "${fixture}"
-              env EVENT_NAME="${event}" REF_TYPE=branch \
+              env EVENT_NAME="${event}" REF_TYPE=branch REF_NAME=feature \
                 BASE_SHA="${pr_apple_base}" HEAD_SHA="${pr_apple_head}" \
                 GITHUB_OUTPUT="${output_file}" RUNNER_TEMP="${fixture}" "$@" \
                 bash "${classifier}"
             )
           }
-          pr_plain_output="${fixture}/pr-plain.output"
-          classify_event pull_request "${pr_plain_output}"
-          grep -qx 'macos=true' "${pr_plain_output}"
-          grep -qx 'macos_deferred=false' "${pr_plain_output}"
-          grep -Fqx 'validation_matrix={"include":[{"os":"macos-26","timeout":40}]}' "${pr_plain_output}"
-          grep -Fq '"label":"macos","targets":"aarch64-apple-darwin x86_64-apple-darwin"' "${pr_plain_output}"
-          pr_deferred_output="${fixture}/pr-deferred.output"
-          classify_event pull_request "${pr_deferred_output}" MACOS_DEFER=true
-          grep -qx 'apple=true' "${pr_deferred_output}"
-          grep -qx 'macos=false' "${pr_deferred_output}"
-          grep -qx 'macos_deferred=true' "${pr_deferred_output}"
-          grep -Fqx 'validation_matrix={"include":[{"os":"ubuntu-latest","timeout":30}]}' "${pr_deferred_output}"
-          grep -Fq '"label":"x86_64-pc-windows-msvc"' "${pr_deferred_output}"
-          if grep -q 'macos-26' "${pr_deferred_output}"; then
-            echo "deferred pull request output still selects macOS" >&2
-            exit 1
-          fi
-          group_deferred_output="${fixture}/group-deferred.output"
-          classify_event merge_group "${group_deferred_output}" MACOS_DEFER=true
-          grep -qx 'macos=true' "${group_deferred_output}"
-          grep -qx 'macos_deferred=false' "${group_deferred_output}"
-          grep -Fqx 'validation_matrix={"include":[{"os":"macos-26","timeout":40}]}' "${group_deferred_output}"
-          push_deferred_output="${fixture}/push-deferred.output"
-          classify_event push "${push_deferred_output}" MACOS_DEFER=true
-          grep -qx 'macos=true' "${push_deferred_output}"
-          grep -qx 'macos_deferred=false' "${push_deferred_output}"
+          expect_no_macos() {
+            grep -qx 'apple=true' "$1"
+            grep -qx 'macos=false' "$1"
+            grep -Fqx 'validation_matrix={"include":[{"os":"ubuntu-latest","timeout":30}]}' "$1"
+            grep -Fq '"label":"x86_64-pc-windows-msvc"' "$1"
+            if grep -q 'macos-26' "$1"; then
+              echo "$2 output selects macOS" >&2
+              exit 1
+            fi
+          }
+          expect_macos() {
+            grep -qx 'macos=true' "$1"
+            grep -Fqx 'validation_matrix={"include":[{"os":"macos-26","timeout":40}]}' "$1"
+            grep -Fq '"label":"macos","targets":"aarch64-apple-darwin x86_64-apple-darwin"' "$1"
+          }
+          pr_output="${fixture}/pr.output"
+          classify_event pull_request "${pr_output}"
+          expect_no_macos "${pr_output}" "pull request"
+          group_output="${fixture}/group.output"
+          classify_event merge_group "${group_output}"
+          expect_no_macos "${group_output}" "merge group"
+          main_push_output="${fixture}/main-push.output"
+          classify_event push "${main_push_output}" REF_NAME=main
+          expect_no_macos "${main_push_output}" "push to main"
+          other_dispatch_output="${fixture}/other-dispatch.output"
+          classify_event workflow_dispatch "${other_dispatch_output}"
+          grep -qx 'macos=false' "${other_dispatch_output}"
+          grep -qx 'full_matrix=true' "${other_dispatch_output}"
+          grep -Fqx 'validation_matrix={"include":[{"os":"ubuntu-latest","timeout":30},{"os":"windows-latest","timeout":45}]}' "${other_dispatch_output}"
+          main_dispatch_output="${fixture}/main-dispatch.output"
+          classify_event workflow_dispatch "${main_dispatch_output}" REF_NAME=main
+          grep -qx 'macos=true' "${main_dispatch_output}"
+          grep -Fq '{"os":"macos-26","timeout":40}' "${main_dispatch_output}"
+          release_dispatch_output="${fixture}/release-dispatch.output"
+          classify_event workflow_dispatch "${release_dispatch_output}" REF_NAME=release/0.5
+          grep -qx 'macos=true' "${release_dispatch_output}"
+          release_push_output="${fixture}/release-push.output"
+          classify_event push "${release_push_output}" REF_NAME=release/0.5
+          expect_macos "${release_push_output}"
           push_verified_output="${fixture}/push-verified.output"
-          classify_event push "${push_verified_output}" VERIFIED_RUN_ID=123456
+          classify_event push "${push_verified_output}" REF_NAME=main VERIFIED_RUN_ID=123456
           # Classify as usual. A summary alone still requires all Linux/Windows jobs.
           grep -qx 'change_source=diff' "${push_verified_output}"
           grep -qx 'verified_by_merge_queue=123456' "${push_verified_output}"
-          grep -qx 'apple=true' "${push_verified_output}"
-          grep -qx 'macos=false' "${push_verified_output}"
-          grep -qx 'macos_deferred=false' "${push_verified_output}"
-          grep -Fqx 'validation_matrix={"include":[{"os":"ubuntu-latest","timeout":30}]}' "${push_verified_output}"
-          if grep -q 'macos-26' "${push_verified_output}"; then
-            echo "verified push output still selects macOS" >&2
-            exit 1
-          fi
+          expect_no_macos "${push_verified_output}" "verified push"
           # A shared Rust change verified by the queue still builds Linux and Windows on main.
           shared_verified_output="${fixture}/shared-verified.output"
           (
@@ -533,19 +520,18 @@ jobs:
           grep -qx 'unknown=false' "${contracts_output}"
           grep -qx 'full_matrix=true' "${contracts_output}"
 
-          # Scheduled cache refresh: the full matrix, never deferred or verified.
+          # Nightly run: the full matrix with macOS, never verified by the queue.
           schedule_output="${fixture}/schedule.output"
-          classify_event schedule "${schedule_output}" MACOS_DEFER=true VERIFIED_RUN_ID=123456
+          classify_event schedule "${schedule_output}" REF_NAME=main VERIFIED_RUN_ID=123456
           grep -qx 'change_source=schedule' "${schedule_output}"
           grep -qx 'full_matrix=true' "${schedule_output}"
           grep -qx 'macos=true' "${schedule_output}"
-          grep -qx 'macos_deferred=false' "${schedule_output}"
           grep -qx 'verified_by_merge_queue=' "${schedule_output}"
           # A verified run id is ignored outside a push to a branch.
           pr_verified_output="${fixture}/pr-verified.output"
           classify_event pull_request "${pr_verified_output}" VERIFIED_RUN_ID=123456
           grep -qx 'verified_by_merge_queue=' "${pr_verified_output}"
-          grep -qx 'macos=true' "${pr_verified_output}"
+          grep -qx 'macos=false' "${pr_verified_output}"
 
           base_sha="${head_sha}"
           echo unknown > "${fixture}/unknown.file"
@@ -573,6 +559,7 @@ jobs:
             cd "${fixture}"
             EVENT_NAME=workflow_dispatch \
               REF_TYPE=branch \
+              REF_NAME=main \
               GITHUB_OUTPUT="${dispatch_output}" \
               RUNNER_TEMP="${fixture}" \
               bash "${classifier}"
@@ -598,7 +585,6 @@ jobs:
             EVENT_NAME=push \
               REF_TYPE=tag \
               VERIFIED_RUN_ID=123456 \
-              MACOS_DEFER=true \
               GITHUB_OUTPUT="${tag_verified_output}" \
               RUNNER_TEMP="${fixture}" \
               bash "${classifier}"
@@ -1286,8 +1272,8 @@ jobs:
       - detect-projects
     # The release form of anixops-mesh for macOS and Windows, built with the
     # script the release workflow uses. One Mac builds both Apple targets and
-    # runs the launchd checks; a pull request defers it to the merge queue (the
-    # matrix then holds only the Windows entries, see detect-ci-changes.sh).
+    # runs the launchd checks; outside the nightly and release validation the
+    # matrix holds only the Windows entries (see detect-ci-changes.sh).
     if: >-
       ${{
         needs.detect-projects.outputs.rust == 'true' &&
@@ -1489,8 +1475,8 @@ jobs:
       - policy-fast
       - detect-projects
     # Same condition as the other Rust jobs: a documentation-only change does
-    # not build the feature matrix or take a macOS runner. A pull request defers
-    # it to the merge queue (changes.outputs.macos); ci-summary reports that.
+    # not build the feature matrix or take a macOS runner. macOS runs only in the
+    # nightly and release validation (changes.outputs.macos); ci-summary reports that.
     if: >-
       ${{
         needs.changes.outputs.macos == 'true' &&
@@ -1851,7 +1837,6 @@ jobs:
           CHANGE_FULL_MATRIX: ${{ needs.changes.outputs.full_matrix }}
           CHANGE_UNKNOWN: ${{ needs.changes.outputs.unknown }}
           CHANGE_MACOS: ${{ needs.changes.outputs.macos }}
-          CHANGE_MACOS_DEFERRED: ${{ needs.changes.outputs.macos_deferred }}
           VERIFIED_BY_MERGE_QUEUE: ${{ needs.changes.outputs.verified_by_merge_queue }}
           VERIFIED_TESTS: ${{ needs.changes.outputs.verified_tests }}
           EVENT_NAME: ${{ github.event_name }}
@@ -1922,17 +1907,19 @@ jobs:
           failed_jobs=()
           gate_failures=()
 
-          # macOS runners are deferred to the merge queue only on a pull request;
-          # on merge_group, push, tags and manual runs every selected job is required.
-          macos_deferred=false
-          if [[ "${CHANGE_MACOS_DEFERRED}" == true ]]; then
-            if [[ "${EVENT_NAME}" == pull_request && "${CHANGE_MACOS}" != true ]]; then
-              macos_deferred=true
-            else
-              gate_failures+=("macOS jobs were deferred outside a pull request")
-            fi
-          elif [[ "${CHANGE_MACOS}" != true && -z "${VERIFIED_BY_MERGE_QUEUE}" ]]; then
-            gate_failures+=("macOS jobs were disabled without a merge queue deferral")
+          # GitHub-hosted macOS runs only in the nightly schedule and release validation (tags,
+          # release/* pushes, manual runs on main or release/*). In those runs it must be on;
+          # everywhere else it must be off. Either mismatch fails the gate.
+          macos_expected=false
+          if [[ "${EVENT_NAME}" == schedule || "${GITHUB_REF}" == refs/tags/* ||
+                ("${GITHUB_REF}" == refs/heads/release/* && ("${EVENT_NAME}" == push || "${EVENT_NAME}" == workflow_dispatch)) ||
+                ("${GITHUB_REF}" == refs/heads/main && "${EVENT_NAME}" == workflow_dispatch) ]]; then
+            macos_expected=true
+          fi
+          if [[ "${macos_expected}" == true && "${CHANGE_MACOS}" != true ]]; then
+            gate_failures+=("macOS jobs were disabled in a nightly or release validation run")
+          elif [[ "${macos_expected}" != true && "${CHANGE_MACOS}" == true ]]; then
+            gate_failures+=("macOS jobs were enabled outside the nightly and release validation")
           fi
           if [[ -n "${VERIFIED_BY_MERGE_QUEUE}" && ( "${EVENT_NAME}" != push || "${GITHUB_REF}" != refs/heads/main ) ]]; then
             gate_failures+=("merge queue verification applies only to a push to main")
@@ -1952,15 +1939,8 @@ jobs:
           # JavaScriptCore conformance and the iOS static libraries run only on macOS runners.
           jsc_required="${rust_required}"
           ios_runtime_job_required="${ios_runtime_required}"
-          macos_note="deferred to merge queue"
-          macos_skipped=false
-          if [[ "${macos_deferred}" == true ]]; then
-            macos_skipped=true
-          elif [[ -n "${VERIFIED_BY_MERGE_QUEUE}" && "${EVENT_NAME}" == push && "${CHANGE_MACOS}" != true ]]; then
-            macos_skipped=true
-            macos_note="verified in merge queue run ${VERIFIED_BY_MERGE_QUEUE}"
-          fi
-          if [[ "${macos_skipped}" == true ]]; then
+          macos_note="macOS only runs in the nightly and release validation"
+          if [[ "${CHANGE_MACOS}" != true ]]; then
             if [[ "${jsc_required}" == true ]]; then deferred_jobs+=("JavaScriptCore script conformance (${macos_note})"); fi
             if [[ "${ios_runtime_job_required}" == true ]]; then deferred_jobs+=("iOS runtime static libraries (${macos_note})"); fi
             if [[ "${workspace_required}" == true || "${go_required}" == true || "${rust_required}" == true ]]; then
@@ -2051,7 +2031,7 @@ jobs:
             echo "| Changed groups | ${CHANGE_GROUPS} |"
             echo "| Ran jobs | $(join_list "${ran_jobs[@]}") |"
             echo "| Skipped jobs | $(join_list "${skipped_jobs[@]}") |"
-            echo "| macOS jobs not run here (deferred or verified in merge queue) | $(join_list "${deferred_jobs[@]}") |"
+            echo "| macOS jobs not run here (nightly and release validation only) | $(join_list "${deferred_jobs[@]}") |"
             echo "| Verified by merge queue run | ${VERIFIED_BY_MERGE_QUEUE:-none} |"
             echo "| Linux/Windows tests verified in queue | ${reused_tests} |"
             echo "| Failed jobs | $(join_list "${failed_jobs[@]}") |"
@@ -2107,3 +2087,37 @@ jobs:
             printf '::error::%s\n' "$(join_list "${gate_failures[@]}")"
             exit 1
           fi
+
+  # Nightly macOS failures (the only scheduled macOS run): one issue (label nightly-macos-failure) naming
+  # this run and the pull requests merged since the last green nightly, rule "当天修根因"; the next green
+  # nightly comments and closes it (nightly-macos-issue.sh).
+  nightly-macos-issue:
+    name: Nightly macOS failure issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs:
+      - workspace-smoke
+      - go-build-test
+      - rust-build-test
+      - mesh-node-desktop
+      - script-runtime-jsc
+      - ios-runtime-static-libs
+    if: ${{ always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Open, update or close the issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash .github/scripts/nightly-macos-issue.sh
