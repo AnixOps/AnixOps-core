@@ -15,7 +15,7 @@
 
 | 路径 | 为什么存在 | 移除条件 | 状态 | 依据 |
 | --- | --- | --- | --- | --- |
-| `crates/outbound-mesh/src/node/registration/authority.rs`、`driver/waypoint.rs`、`waypoint/nat.rs`、`waypoint/nat/packet.rs` | 每次授权替换、撤销、过期和路由复核后，在同一把锁内同步清除失效登记的映射并留下退役记录。转换表、连接表、入口复核、种类 5、7、8 的线格式（`bidir_wire`）及末端途经点的去程转换、回程种类 7、容量错误、ICMP 错误引用还原和按原因计数已接入收发；发起端的种类 7、8 接收、种类 6 探测与网关取样（明文种类 9）、撤销前尽力送出种类 8 尚未实现，端口轮转从 49152 顺序开始，不核验入向校验和。能力位 `bidirectional` 仍关闭 | 发起端、探测、网关取样与撤销通知接入，诊断暴露原因计数，并通过协议验证后开启能力位 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
+| `crates/outbound-mesh/src/node/registration/authority.rs`、`driver/waypoint.rs`、`waypoint/nat.rs`、`waypoint/nat/packet.rs` | 每次授权替换、撤销、过期和路由复核后，在同一把锁内同步清除失效登记的映射并留下退役记录。转换表、连接表、入口复核、种类 5、7、8 的线格式（`bidir_wire`）及末端途经点的去程转换、回程种类 7、容量错误、ICMP 错误引用还原和按原因计数已接入收发；发起端的种类 7、8 接收、种类 6 探测与网关取样（明文种类 9）尚未实现，撤销前尽力送出种类 8 代码 1 已实现，端口轮转从 49152 顺序开始，不核验入向校验和。能力位 `bidirectional` 仍关闭 | 发起端、探测与网关取样接入，诊断暴露原因计数，并通过协议验证后开启能力位 | 过渡中 | [组网协议 §17.2.9](protocols/intranet-mesh.md) |
 | `crates/outbound-mesh/src/paths.rs`、`routes.rs` | 双向子网路径暂按所有实际选中的通告者汇总回落原因，能力未确认优先于途经点列表截短为空，避免状态随报文顺序变化 | T17 第 5d 部分接入按目的维护的 `destinationStates` 和 `scoped`、`mixed` 状态后移除临时汇总 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
 | `crates/outbound-mesh/src/routes/bidirectional.rs`、`node/registration/route.rs` | 普通子网与外部桥接共用路由通告字段，无法核实访问权限的远端子网登记一律拒绝 | 有可信的逐目的依据可区分普通子网与外部桥接，且能核实原成员对外部桥接目的的当前授权后，允许通过核实的目的登记 | 过渡中 | [组网协议 §17.2.9、§19.5](protocols/intranet-mesh.md) |
 | `crates/outbound-mesh/src/paths.rs`、`waypoint.rs`、`waypoint/leases.rs`、`waypoint/leases/initiator.rs` | 解析并缓存中转对端的字段 4，缺少字段按关闭处理。末端已限制登记容量和速率，发起端状态表管理逐目的租约、配额、续期与撤销动作，待接入运行时。本机应答保持字段 4 为假，业务路径按能力未确认回落 | 按目的登记、双向转发和探测齐备并通过协议验证后，按实际结果判定路径并按配置通告能力，保留对旧应答的回落行为 | 过渡中 | [组网协议 §17.2.4、§17.2.9](protocols/intranet-mesh.md) |
