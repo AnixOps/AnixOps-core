@@ -55,6 +55,8 @@
 //! `--max-failure-ratio` of the connections fail, or when connections or file
 //! descriptors are left over at the end.
 //!
+//! `server [--rcvbuf-kib N]`: see `tunnel_bench/server_sockets.rs`.
+//!
 //! `.github/workflows/perf.yml` runs `run` for a pull request's base and head,
 //! and both scale tests on the head; `.github/workflows/soak.yml` runs `soak`.
 
@@ -72,11 +74,15 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "tunnel_bench/server_sockets.rs"]
+mod server_sockets;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashMap;
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-    use std::os::fd::RawFd;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -102,11 +108,10 @@ mod linux {
     use inbound_vless::VlessInboundFactory;
     use inbound_vmess::VmessInboundFactory;
     use serde_json::{json, Value};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Where the client connects: any address routed into the TUN device.
     const TARGET: &str = "198.18.0.2:5201";
-    const CHUNK: usize = 64 * 1024;
+    use super::server_sockets::{data_connection, set_rcvbuf, CHUNK};
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
     /// Every outbound `--outbound` accepts, in the order the scale job runs
@@ -153,11 +158,12 @@ mod linux {
             "scale" => scale(&args),
             "udp-sessions" => udp_sessions(&args),
             "soak" => soak(&args),
-            "server" => server_child(),
+            "server" => server_child(&args),
             "tunnel" => tunnel_child(&args),
             _ => Err(io::Error::other(
                 "usage: tunnel_bench run|scale --tun NAME [--outbound NAME] [--json PATH] \
-                 | tunnel_bench udp-sessions --flows N [--json PATH]",
+                 | tunnel_bench udp-sessions --flows N [--json PATH] \
+                 | tunnel_bench server [--rcvbuf-kib N]",
             )),
         }
     }
@@ -216,10 +222,12 @@ mod linux {
 
     // ---- server process -------------------------------------------------
 
-    fn server_child() -> io::Result<()> {
+    fn server_child(args: &Args) -> io::Result<()> {
+        let rcvbuf_kib = num(args, "rcvbuf-kib", 0)?;
         // Bound before the runtime: the WireGuard peer's tunnel needs the
         // sink's port and starts its own runtime.
         let sink = TcpListener::bind("127.0.0.1:0")?;
+        set_rcvbuf(sink.as_raw_fd(), rcvbuf_kib)?;
         sink.set_nonblocking(true)?;
         let sink_addr = sink.local_addr()?;
         let wireguard_port = wireguard_peer(sink_addr)?;
@@ -298,6 +306,7 @@ mod linux {
             let mut ports = vec![format!("sink={}", sink_addr.port())];
             for (name, inbound) in inbounds {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                set_rcvbuf(listener.as_raw_fd(), rcvbuf_kib)?;
                 ports.push(format!("{name}={}", listener.local_addr()?.port()));
                 tokio::spawn(serve(
                     listener,
@@ -313,6 +322,7 @@ mod linux {
             }
             // SOCKS5 and HTTP CONNECT share one listener, as in the product.
             let mixed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            set_rcvbuf(mixed.as_raw_fd(), rcvbuf_kib)?;
             ports.push(format!("mixed={}", mixed.local_addr()?.port()));
             tokio::spawn(inbound_mixed::serve(
                 mixed,
@@ -448,41 +458,6 @@ mod linux {
                 }
             })?;
         Ok(port)
-    }
-
-    /// One command byte, then: `D` streams data until the peer leaves, `U`
-    /// counts what arrives and answers the total, `E` echoes, anything else
-    /// holds the connection open.
-    async fn data_connection(mut stream: tokio::net::TcpStream) -> io::Result<()> {
-        stream.set_nodelay(true)?;
-        let mut command = [0u8; 1];
-        stream.read_exact(&mut command).await?;
-        let mut buf = vec![0x5a; CHUNK];
-        match command[0] {
-            b'D' => loop {
-                stream.write_all(&buf).await?;
-            },
-            b'U' => {
-                let mut total = 0u64;
-                loop {
-                    let n = stream.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    total += n as u64;
-                }
-                stream.write_all(&total.to_be_bytes()).await?;
-            }
-            b'E' => loop {
-                let n = stream.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                stream.write_all(&buf[..n]).await?;
-            },
-            _ => while stream.read(&mut buf).await? > 0 {},
-        }
-        Ok(())
     }
 
     // ---- tunnel process -------------------------------------------------

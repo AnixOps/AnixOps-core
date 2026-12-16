@@ -686,47 +686,6 @@ mod unsupported {
     }
 }
 
-/// Whether netsh output means the interface is not usable yet (and a retry may
-/// help), as opposed to a permanent failure such as a bad parameter or missing
-/// elevation. netsh prints English text only on English systems; on other
-/// locales a failure is conservatively treated as permanent.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn netsh_failure_is_transient(output: &str) -> bool {
-    let output = output.to_ascii_lowercase();
-    [
-        "interface is unknown",
-        "element not found",
-        "cannot find the file",
-        "no such interface",
-        "not ready",
-        "is not currently available",
-    ]
-    .iter()
-    .any(|marker| output.contains(marker))
-}
-
-/// A netsh failure message with the exit code and the trimmed, bounded output.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn format_netsh_failure(context: &str, code: Option<i32>, stdout: &str, stderr: &str) -> String {
-    const LIMIT: usize = 400;
-    let detail = |text: &str| -> String {
-        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if flat.chars().count() > LIMIT {
-            let mut cut: String = flat.chars().take(LIMIT).collect();
-            cut.push_str("...");
-            cut
-        } else {
-            flat
-        }
-    };
-    let code = code.map_or_else(|| "none".to_owned(), |code| code.to_string());
-    format!(
-        "{context}: netsh exit code {code}, stdout \"{}\", stderr \"{}\"",
-        detail(stdout),
-        detail(stderr)
-    )
-}
-
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -742,6 +701,7 @@ mod native {
     use std::thread;
 
     use crate::dns_guard::DnsGuard;
+    use crate::netsh::{classify_netsh_failure, format_netsh_failure, NetshFailure};
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, HANDLE, HMODULE, WAIT_OBJECT_0,
@@ -995,7 +955,8 @@ mod native {
             // Any failure from here drops `session`, which deletes the adapter
             // and everything configured on it.
             configure_interface(&luid, AF_INET, settings.mtu)?;
-            add_address(&luid, ipv4_sockaddr(settings.ipv4.0), settings.ipv4.1)?;
+            // The IPv4 address is created by netsh below, as a static one; creating it here
+            // first raced with netsh ("The object already exists.").
             // A new Wintun adapter has IPv4 DHCP on; with no lease Windows gives it a
             // 169.254.x.x address a few seconds later, which can win source-address
             // selection for the capture routes and make traffic leave from it.
@@ -1626,15 +1587,19 @@ mod native {
             }
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let transient =
-                netsh_failure_is_transient(&stdout) || netsh_failure_is_transient(&stderr);
-            if !transient || Instant::now() >= deadline {
+            let action = classify_netsh_failure(&stdout, &stderr);
+            if action == NetshFailure::Permanent || Instant::now() >= deadline {
                 return Err(io::Error::other(format_netsh_failure(
                     "the TUN adapter address could not be made static",
                     output.status.code(),
                     &stdout,
                     &stderr,
                 )));
+            }
+            if action == NetshFailure::AddressExists {
+                // The address is already on the adapter (left by an earlier start or added
+                // meanwhile); remove it so the next netsh run creates it as a static one.
+                delete_address(luid, IpAddr::V4(address))?;
             }
             thread::sleep(NETSH_STATIC_RETRY_DELAY);
         }
@@ -1842,31 +1807,6 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_an_unready_interface_is_a_transient_netsh_failure() {
-        assert!(netsh_failure_is_transient("The interface is unknown.\r\n"));
-        assert!(netsh_failure_is_transient("Element not found."));
-        assert!(!netsh_failure_is_transient("The parameter is incorrect."));
-        assert!(!netsh_failure_is_transient(
-            "The requested operation requires elevation (Run as administrator)."
-        ));
-        assert!(!netsh_failure_is_transient(""));
-    }
-
-    #[test]
-    fn netsh_failures_keep_exit_code_and_bounded_output() {
-        let message =
-            format_netsh_failure("failed", Some(1), "  The interface\r\n is unknown. ", "");
-        assert_eq!(
-            message,
-            "failed: netsh exit code 1, stdout \"The interface is unknown.\", stderr \"\""
-        );
-        let long = "x".repeat(1000);
-        let message = format_netsh_failure("failed", None, "", &long);
-        assert!(message.contains("exit code none"));
-        assert!(message.len() < 500);
-    }
 
     #[test]
     fn autoconfigured_addresses_are_recognised() {

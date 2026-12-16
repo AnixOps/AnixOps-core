@@ -593,7 +593,21 @@ impl NatTable {
             quoted.remote_port,
         );
         let Some(&id) = self.reverse.get(&key) else {
-            return Err(if self.retired.contains_key(&key) {
+            // 已回收的映射：转换流的错误，丢弃并计数。引用的源端口落在转换端口范围
+            // 内且远端与该发送方某个现存映射的远端相同时，同样视为转换流的错误；
+            // 远端不同的是 W 自己的连接（其临时端口可与转换端口范围重叠），交给本机
+            // 协议栈，否则会丢掉它的 PTB、端口不可达等错误。
+            let same_remote = |reverse: &ReverseKey| {
+                reverse.0 == quoted.proto
+                    && reverse.3 == quoted.remote
+                    && reverse.4 == quoted.remote_port
+            };
+            let translated = quoted.port >= PORT_MIN
+                && self
+                    .mappings
+                    .values()
+                    .any(|m| m.origin.peer == sender && same_remote(&m.reverse));
+            return Err(if self.retired.contains_key(&key) || translated {
                 Reject::Retired
             } else {
                 Reject::NoMapping

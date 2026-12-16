@@ -147,6 +147,34 @@ fn errors_neither_refresh_nor_create_mappings() {
     assert_eq!(table.len(), 0);
 }
 
+/// W 自己的连接：临时端口 ≥ 49152 与转换端口范围重叠，且 W 同时持有双向映射。
+/// 这些连接的 ICMP 错误（PTB、端口不可达）仍须交给本机协议栈。
+#[test]
+fn errors_for_the_waypoints_own_flows_on_ephemeral_ports_are_not_swallowed() {
+    let (mut table, t0) = (table(), Instant::now());
+    // W 持有一个到 192.0.2.x 的双向映射。
+    let _ = translated(
+        &mut table,
+        udp(host4(), remote4(), (5000, 53)),
+        local4(),
+        t0,
+    );
+    // W 自己到另一个远端（203.0.113.77）的 UDP 与 TCP 连接，源端口 50000、60000。
+    let other = ip("203.0.113.77");
+    let own_udp = udp(local4(), other, (50000, 443));
+    let own_tcp = tcp(local4(), other, (60000, 443), TCP_SYN);
+    for (own, l4) in [(own_udp, 28), (own_tcp, 28)] {
+        let mut error = error_packet(router4(), local4(), &own[..l4], 1400);
+        let before = error.clone();
+        assert_eq!(
+            back(&mut table, &mut error, local4(), t0),
+            Err(Reject::NoMapping),
+            "交给本机协议栈"
+        );
+        assert_eq!(error, before, "不改写");
+    }
+}
+
 #[test]
 fn only_references_of_the_forward_direction_from_the_registered_sender_match() {
     let (mut table, t0) = (table(), Instant::now());
@@ -184,6 +212,13 @@ fn only_references_of_the_forward_direction_from_the_registered_sender_match() {
     assert_eq!(
         back(&mut table, &mut unknown, local4(), t0),
         Err(Reject::NoMapping)
+    );
+    // 引用的端口在转换端口范围内却没有映射：转换流的错误，丢弃而不交给本机协议栈。
+    let expired = udp(local4(), remote4(), (50000, 53));
+    let mut gone = error_packet(router4(), local4(), &expired[..28], 1400);
+    assert_eq!(
+        back(&mut table, &mut gone, local4(), t0),
+        Err(Reject::Retired)
     );
     // 引用被截得太短（缺传输层前 8 字节）。
     let mut short = error_packet(router4(), local4(), &quote[..24], 1400);

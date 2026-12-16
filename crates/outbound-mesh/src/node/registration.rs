@@ -12,6 +12,8 @@ mod authority;
 mod route;
 
 pub(crate) use authority::WaypointAuthority;
+#[cfg(all(test, feature = "runtime"))]
+pub(crate) use authority::MAX_LOST;
 use route::RegistrationRouteError;
 
 const MEMBER_BUCKETS: usize = crate::secure::session::MAX_SESSIONS;

@@ -602,6 +602,24 @@ fn a_failed_revocation_notice_is_only_counted_and_the_lease_still_ends() {
 
 #[cfg(feature = "runtime")]
 #[test]
+fn notices_beyond_the_pending_cap_are_counted_as_revoked() {
+    use crate::node::registration::MAX_LOST;
+    use crate::waypoint::leases::Lost;
+    let (net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
+    let item = |id| Lost {
+        owner: [9; 32],
+        destination: 2,
+        id,
+    };
+    let mut authority = net.nodes[1].waypoint_authority();
+    authority.record_lost((0..MAX_LOST as u64 + 3).map(item));
+    assert_eq!(authority.lost.len(), MAX_LOST);
+    drop(authority);
+    assert_eq!(drops(&net, &flow, Reason::Revoked), 3);
+}
+
+#[cfg(feature = "runtime")]
+#[test]
 fn replacing_the_grants_tells_the_initiator_with_a_denied_error() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     let now = net.now;
