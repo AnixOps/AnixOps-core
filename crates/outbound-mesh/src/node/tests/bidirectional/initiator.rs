@@ -1,0 +1,442 @@
+//! 双向路径发起端：登记客户端、去程封装、回程与路径错误的接收（协议 §17.2.9）。
+//! 节点 0 是发起方 A（ID 100），节点 1 是末端 W（101），节点 2 是目的 B（102）。
+
+use super::*;
+use crate::bidir_wire::{self, ErrorCode, Plain};
+use crate::node::bidir::{BidirRoute, BidirSend};
+use crate::secure::aad;
+use crate::waypoint::nat::packet::{parse, Flow, TCP_SYN};
+use crate::waypoint::nat::testkit::{ip, tcp, udp};
+use crate::waypoint::registration::{Reply, Target};
+
+const A: u32 = 100;
+const W: u32 = 101;
+const B: u32 = 102;
+const ID: u64 = 77;
+
+fn route() -> BidirRoute {
+    BidirRoute {
+        waypoints: vec![W],
+        destination: B,
+        revision: 1,
+    }
+}
+
+fn a_addr() -> IpAddr {
+    ip("10.144.0.1")
+}
+
+fn b_addr() -> IpAddr {
+    ip("10.144.0.3")
+}
+
+fn request(port: u16) -> Vec<u8> {
+    udp(a_addr(), b_addr(), (port, 53))
+}
+
+fn reply(port: u16) -> Vec<u8> {
+    udp(b_addr(), a_addr(), (53, port))
+}
+
+fn drain(net: &mut Net, node: usize) -> Vec<Action> {
+    std::iter::from_fn(|| net.nodes[node].poll_action()).collect()
+}
+
+fn send(net: &mut Net, packet: &[u8]) -> BidirSend {
+    let now = net.now;
+    net.nodes[0].send_bidirectional(&route(), packet, now)
+}
+
+/// 发出首包并以 W 的名义授予登记 `ID`，之后 A 视登记为生效。
+fn registered() -> Net {
+    let mut net = three_in_a_row(true);
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Waiting);
+    drain(&mut net, 0);
+    grant(&mut net, Reply::Granted(ID));
+    net
+}
+
+fn grant(net: &mut Net, reply: Reply) {
+    let now = net.now;
+    let node = &mut net.nodes[0];
+    let token = *node.bidir.inflight.keys().next().expect("登记请求在途");
+    let (_, session) = node.bidir_session(W).expect("与 W 有会话");
+    node.bidir_finish(token, Some(session), Some(reply), now);
+}
+
+/// W 解开 A 发来的种类 5：返回明文头与原始 IP 包。
+fn open_at_waypoint(net: &mut Net, packet: &[u8]) -> (Plain, Vec<u8>) {
+    let now = net.now;
+    let inbound = link::open(&mut net.nodes[1].crypto(), A, packet, now).unwrap();
+    assert_eq!(inbound.header.packet_type, packet_type::WAYPOINT);
+    let forward = bidir_wire::decode_forward(&inbound.payload).unwrap();
+    assert_eq!((forward.origin, forward.destination), (A, B));
+    let mut sealed = forward.sealed.to_vec();
+    let key = net.nodes[1].direct_key(A);
+    aad::open(
+        &mut net.nodes[1].sessions,
+        &key,
+        &mut sealed,
+        bidir_wire::PLAIN_PURPOSE,
+    )
+    .unwrap();
+    let (plain, ip) = Plain::decode(&sealed).unwrap();
+    (plain, ip.to_vec())
+}
+
+fn only_send(actions: Vec<Action>) -> Vec<u8> {
+    let mut sends = actions.into_iter().filter_map(|action| match action {
+        Action::Send { packet, .. } => Some(packet),
+        _ => None,
+    });
+    let packet = sends.next().expect("一个发出的包");
+    assert!(sends.next().is_none());
+    packet
+}
+
+/// 节点 `from` 把一个类型 40 载荷发给 A。
+fn to_initiator(net: &mut Net, from: usize, payload: &[u8]) {
+    let now = net.now;
+    net.nodes[from].originate(A, packet_type::WAYPOINT, payload, now);
+    net.settle();
+}
+
+fn rejected(net: &Net) -> u64 {
+    net.nodes[0].bidirectional_counters().rejected
+}
+
+/// 种类 7 载荷，不经编码端校验：用来构造登记或包长非法的回程。
+fn ret(origin: u32, destination: u32, registration: u64, ip: &[u8]) -> Vec<u8> {
+    let mut out = vec![1, bidir_wire::KIND_RETURN, 0, 0];
+    out.extend_from_slice(&origin.to_le_bytes());
+    out.extend_from_slice(&destination.to_le_bytes());
+    out.extend_from_slice(&registration.to_le_bytes());
+    out.extend_from_slice(ip);
+    out
+}
+
+#[test]
+fn registration_runs_over_the_authenticated_session_and_failure_refuses_without_fallback() {
+    let mut net = three_in_a_row(true);
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Waiting);
+    net.settle();
+    // 末端未开启双向能力：登记响应为不可用，原包不改走默认路径。
+    assert!(net.nodes[0].bidir.inflight.is_empty());
+    assert_eq!(
+        send(&mut net, &request(40000)),
+        BidirSend::Refused(waypoint::Reason::BidirectionalUnavailable)
+    );
+    assert!(drain(&mut net, 0).is_empty());
+    assert_eq!(net.nodes[0].bidirectional_flows(), 0);
+}
+
+#[test]
+fn forward_data_is_sealed_for_the_last_waypoint_with_the_purpose_label() {
+    let mut net = registered();
+    let packet = request(40000);
+    assert_eq!(send(&mut net, &packet), BidirSend::Sent);
+    let wire = only_send(drain(&mut net, 0));
+    // 第一段总长：IP 包长 + 108 + 4n，n = 0。
+    assert_eq!(wire.len(), packet.len() + 108);
+    let (plain, inner) = open_at_waypoint(&mut net, &wire);
+    assert_eq!(inner, packet);
+    assert_eq!(
+        (
+            plain.kind,
+            plain.origin,
+            plain.waypoint,
+            plain.destination,
+            plain.registration
+        ),
+        (bidir_wire::PLAIN_DATA, A, W, B, ID)
+    );
+    assert_eq!(net.nodes[0].bidirectional_flows(), 1);
+}
+
+#[test]
+fn syn_mss_is_clamped_to_the_bidirectional_limit() {
+    let mut net = registered();
+    let mut syn = tcp(a_addr(), b_addr(), (41000, 443), TCP_SYN);
+    syn[32] = 0x60;
+    syn[40..44].copy_from_slice(&[2, 4, 0x05, 0xb4]);
+    assert_eq!(send(&mut net, &syn), BidirSend::Sent);
+    let wire = only_send(drain(&mut net, 0));
+    let (_, inner) = open_at_waypoint(&mut net, &wire);
+    assert_eq!(&inner[40..42], &[2, 4]);
+    assert_eq!(
+        u16::from_be_bytes([inner[42], inner[43]]),
+        bidir_wire::max_mss(0, false).unwrap()
+    );
+}
+
+#[test]
+fn oversize_packets_are_dropped_with_a_rate_limited_icmp_and_no_default_route() {
+    let mut net = registered();
+    let sized = |len: usize| {
+        let mut packet = request(40000);
+        packet.resize(len, 0);
+        packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        packet[24..26].copy_from_slice(&((len - 20) as u16).to_be_bytes());
+        packet
+    };
+    let max = bidir_wire::max_forward_ip(0).unwrap();
+    assert_eq!(max, 1316);
+    assert_eq!(send(&mut net, &sized(max)), BidirSend::Sent);
+    drain(&mut net, 0);
+    assert_eq!(send(&mut net, &sized(max + 1)), BidirSend::Dropped);
+    let actions = drain(&mut net, 0);
+    assert_eq!(actions.len(), 1, "只有一个本地 ICMP 反馈，没有发往网络的包");
+    let Some(Action::Deliver(icmp)) = actions.into_iter().next() else {
+        panic!("须本地交付需要分片的错误");
+    };
+    assert_eq!((icmp[20], icmp[21]), (3, 4));
+    assert_eq!(u16::from_be_bytes([icmp[26], icmp[27]]), 1316);
+    assert_eq!(&icmp[12..16], &[10, 144, 0, 1]);
+    // 同一 W 每秒最多一个反馈，超额只计数。
+    assert_eq!(send(&mut net, &sized(max + 1)), BidirSend::Dropped);
+    assert!(drain(&mut net, 0).is_empty());
+    assert_eq!(net.nodes[0].bidirectional_counters().mtu, 2);
+    let now = net.now + Duration::from_secs(1);
+    let sent = net.nodes[0].send_bidirectional(&route(), &sized(max + 1), now);
+    assert_eq!(sent, BidirSend::Dropped);
+    assert_eq!(drain(&mut net, 0).len(), 1);
+}
+
+#[test]
+fn icmp_feedback_draws_on_the_process_wide_error_budget() {
+    let mut net = registered();
+    let sized = |len: usize| {
+        let mut packet = request(40000);
+        packet.resize(len, 0);
+        packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        packet[24..26].copy_from_slice(&((len - 20) as u16).to_be_bytes());
+        packet
+    };
+    let oversize = sized(bidir_wire::max_forward_ip(0).unwrap() + 1);
+    // 路径错误已用完本秒的 64 个额度，ICMP 反馈不再有额度，只计数。
+    let budget = net.nodes[0].paths.error_budget();
+    let now = net.now;
+    assert!((0..64).all(|_| budget.take(now)));
+    assert_eq!(send(&mut net, &oversize), BidirSend::Dropped);
+    assert!(drain(&mut net, 0).is_empty());
+    assert_eq!(net.nodes[0].bidirectional_counters().mtu, 1);
+    // 另一个节点共用同一预算时同样受限；预算一秒后回满。
+    assert!(net.nodes[1].paths.error_budget().take(now));
+    net.nodes[1].paths.share_error_budget(budget);
+    assert!(!net.nodes[1].paths.error_budget().take(now));
+    let later = now + Duration::from_secs(1);
+    let sent = net.nodes[0].send_bidirectional(&route(), &oversize, later);
+    assert_eq!(sent, BidirSend::Dropped);
+    assert_eq!(drain(&mut net, 0).len(), 1);
+}
+
+#[test]
+fn only_flow_starts_are_sent_and_the_table_is_bounded_per_waypoint() {
+    let mut net = registered();
+    let orphan = tcp(a_addr(), b_addr(), (42000, 443), 0x10);
+    assert_eq!(send(&mut net, &orphan), BidirSend::Dropped);
+    assert!(drain(&mut net, 0).is_empty());
+    for port in 0..crate::bidir_flow::MAX_PER_WAYPOINT as u16 {
+        assert_eq!(send(&mut net, &request(1000 + port)), BidirSend::Sent);
+        drain(&mut net, 0);
+    }
+    // 表满：新流被拒绝且不改走默认路径，已有流照常。
+    assert_eq!(
+        send(&mut net, &request(9000)),
+        BidirSend::Refused(waypoint::Reason::BidirectionalCapacity)
+    );
+    assert!(drain(&mut net, 0).is_empty());
+    assert_eq!(send(&mut net, &request(1000)), BidirSend::Sent);
+}
+
+#[test]
+fn a_return_from_the_registered_waypoint_is_delivered_after_validation() {
+    let mut net = registered();
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
+    drain(&mut net, 0);
+    let answer = reply(40000);
+    to_initiator(&mut net, 1, &ret(A, B, ID, &answer));
+    assert_eq!(net.delivered.last(), Some(&(0, answer)));
+    assert_eq!(net.nodes[0].bidirectional_counters().returned, 1);
+}
+
+#[test]
+fn spoofed_or_unrelated_returns_are_dropped_silently() {
+    let mut net = registered();
+    send(&mut net, &request(40000));
+    drain(&mut net, 0);
+    net.link(0, 2);
+    net.settle();
+    let good = reply(40000);
+    // 登记有效的编号，但来自不是末端的节点。
+    let before = rejected(&net);
+    to_initiator(&mut net, 2, &ret(A, B, ID, &good));
+    let wrong_remote = udp(ip("10.144.0.9"), a_addr(), (53, 40000));
+    let wrong_port = reply(40001);
+    let echo_request = udp(b_addr(), a_addr(), (40000, 53));
+    let cases = [
+        ret(A, B, ID + 1, &good),
+        ret(A, B + 1, ID, &good),
+        ret(W, B, ID, &good),
+        ret(A, B, ID, &wrong_remote),
+        ret(A, B, ID, &wrong_port),
+        ret(A, B, ID, &echo_request),
+        ret(A, B, ID, &good[..10]),
+    ];
+    for payload in &cases {
+        to_initiator(&mut net, 1, payload);
+    }
+    assert_eq!(rejected(&net), before + 1 + cases.len() as u64);
+    assert!(net.delivered.is_empty());
+    assert!(net.nodes[0].poll_action().is_none(), "不回错误");
+    // 回程超出 1360 字节上限。
+    let mut big = good.clone();
+    big.resize(1361, 0);
+    big[2..4].copy_from_slice(&1361u16.to_be_bytes());
+    big[24..26].copy_from_slice(&1341u16.to_be_bytes());
+    to_initiator(&mut net, 1, &ret(A, B, ID, &big));
+    assert!(net.delivered.is_empty());
+    // 同一个合法回包仍可交付。
+    to_initiator(&mut net, 1, &ret(A, B, ID, &good));
+    assert_eq!(net.delivered.len(), 1);
+}
+
+#[test]
+fn capacity_error_refuses_new_flows_but_not_confirmed_ones() {
+    let mut net = registered();
+    send(&mut net, &request(40000));
+    send(&mut net, &request(40001));
+    drain(&mut net, 0);
+    to_initiator(&mut net, 1, &ret(A, B, ID, &reply(40001)));
+    let flow = |port: u16| -> Flow { parse(&request(port)).unwrap().flow };
+    let error = |port: u16| {
+        bidir_wire::encode_error(A, B, ID, ErrorCode::Capacity, Some(&flow(port))).unwrap()
+    };
+    // 已确认的流不受影响，也不触发保持。
+    let before = rejected(&net);
+    to_initiator(&mut net, 1, &error(40001));
+    assert_eq!(rejected(&net), before + 1);
+    assert_eq!(send(&mut net, &request(40002)), BidirSend::Sent);
+    drain(&mut net, 0);
+    // 尚未确认的流被标记失败，之后拒绝新的双向建流，不回落默认路径。
+    to_initiator(&mut net, 1, &error(40000));
+    assert_eq!(rejected(&net), before + 1);
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Dropped);
+    assert_eq!(
+        send(&mut net, &request(40003)),
+        BidirSend::Refused(waypoint::Reason::BidirectionalCapacity)
+    );
+    assert!(drain(&mut net, 0).is_empty());
+    assert_eq!(send(&mut net, &request(40001)), BidirSend::Sent);
+    // 回落至少 30 秒：临近 30 秒仍拒绝新流，过后可以重新建流。
+    let almost = net.now + Duration::from_secs(29);
+    let sent = net.nodes[0].send_bidirectional(&route(), &request(40003), almost);
+    assert_eq!(
+        sent,
+        BidirSend::Refused(waypoint::Reason::BidirectionalCapacity)
+    );
+    let later = net.now + Duration::from_secs(31);
+    let sent = net.nodes[0].send_bidirectional(&route(), &request(40003), later);
+    assert_eq!(sent, BidirSend::Sent);
+}
+
+#[test]
+fn path_errors_from_other_nodes_or_for_other_registrations_are_ignored() {
+    let mut net = registered();
+    send(&mut net, &request(40000));
+    drain(&mut net, 0);
+    net.link(0, 2);
+    net.settle();
+    let flow = parse(&request(40000)).unwrap().flow;
+    let capacity =
+        |id: u64| bidir_wire::encode_error(A, B, id, ErrorCode::Capacity, Some(&flow)).unwrap();
+    let denied = bidir_wire::encode_error(A, B, ID, ErrorCode::Denied, None).unwrap();
+    to_initiator(&mut net, 2, &capacity(ID));
+    to_initiator(&mut net, 2, &denied);
+    to_initiator(&mut net, 1, &capacity(ID + 1));
+    assert_eq!(rejected(&net), 3);
+    assert_eq!(send(&mut net, &request(40003)), BidirSend::Sent);
+}
+
+#[test]
+fn denied_error_withdraws_the_registration_and_registers_again_later() {
+    let mut net = registered();
+    send(&mut net, &request(40000));
+    drain(&mut net, 0);
+    let denied = bidir_wire::encode_error(A, B, ID, ErrorCode::Denied, None).unwrap();
+    to_initiator(&mut net, 1, &denied);
+    assert_eq!(net.nodes[0].bidirectional_flows(), 0);
+    assert_eq!(
+        send(&mut net, &request(40000)),
+        BidirSend::Refused(waypoint::Reason::BidirectionalDenied)
+    );
+    // 拒绝后至少 30 秒才重新登记：临近 30 秒仍被拒绝，过后重新登记。
+    let almost = net.now + Duration::from_secs(29);
+    let sent = net.nodes[0].send_bidirectional(&route(), &request(40000), almost);
+    assert_eq!(
+        sent,
+        BidirSend::Refused(waypoint::Reason::BidirectionalDenied)
+    );
+    let later = net.now + Duration::from_secs(31);
+    let sent = net.nodes[0].send_bidirectional(&route(), &request(40000), later);
+    assert_eq!(sent, BidirSend::Waiting);
+}
+
+#[test]
+fn replacing_the_paths_revokes_registrations_and_clears_flows() {
+    let mut net = registered();
+    send(&mut net, &request(40000));
+    drain(&mut net, 0);
+    let (rng, now) = (SystemRandom::new(), net.now);
+    net.nodes[0].set_paths(Vec::new(), &rng, now);
+    assert_eq!(net.nodes[0].bidirectional_flows(), 0);
+    net.settle();
+    assert!(net.nodes[0]
+        .calls
+        .values()
+        .all(|call| !matches!(call.kind, CallKind::BidirRevoke)));
+    assert!(net.nodes[0].bidir.tracked.is_empty());
+}
+
+#[test]
+fn targets_follow_the_actual_destination_kind() {
+    let mut net = three_in_a_row(true);
+    let subnet = udp(a_addr(), ip("198.51.100.8"), (40000, 53));
+    assert_eq!(send(&mut net, &subnet), BidirSend::Waiting);
+    assert!(net.nodes[0]
+        .bidir
+        .tracked
+        .contains_key(&Target::Subnet(ip("198.51.100.8"))));
+    send(&mut net, &request(40000));
+    assert!(net.nodes[0]
+        .bidir
+        .tracked
+        .contains_key(&Target::Peer(b_addr())));
+}
+
+#[test]
+fn unusable_routes_are_rejected_before_any_state_is_created() {
+    let mut net = three_in_a_row(true);
+    let now = net.now;
+    let node = &mut net.nodes[0];
+    for waypoints in [vec![], vec![A], vec![W, B], vec![W, W]] {
+        let route = BidirRoute {
+            waypoints,
+            ..route()
+        };
+        assert_eq!(
+            node.send_bidirectional(&route, &request(40000), now),
+            BidirSend::Dropped
+        );
+    }
+    let fragment = {
+        let mut packet = request(40000);
+        packet[6] = 0x20;
+        packet
+    };
+    assert_eq!(
+        node.send_bidirectional(&route(), &fragment, now),
+        BidirSend::Dropped
+    );
+    assert!(node.bidir.tracked.is_empty());
+}

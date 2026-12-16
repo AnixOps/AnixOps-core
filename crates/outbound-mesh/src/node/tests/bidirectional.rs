@@ -10,6 +10,8 @@ use crate::waypoint::nat::testkit::{check, udp};
 use crate::waypoint::registration::{Registration, Reply, Revoke, Target, RPC_REVOKE};
 use crate::waypoint::Capabilities;
 
+mod initiator;
+
 fn id(index: usize) -> u32 {
     100 + index as u32
 }

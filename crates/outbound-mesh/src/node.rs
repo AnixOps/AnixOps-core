@@ -457,6 +457,8 @@ pub struct Node {
     paths: PathRuntime,
     pub(crate) authority: Arc<Mutex<registration::WaypointAuthority>>,
     registration_limit: registration::RegistrationLimiter,
+    /// 双向路径的发起端状态（§17.2.9）。
+    bidir: bidir::Bidir,
     /// 本节点主动连接的成员及其连接状态（§20.2）。
     direct: Connector,
     /// The listeners the driver bound, with their actual ports.
@@ -837,6 +839,7 @@ impl Node {
             paths,
             authority: registration::WaypointAuthority::shared(&settings.bidirectional_waypoint),
             registration_limit: registration::RegistrationLimiter::default(),
+            bidir: bidir::Bidir::default(),
             direct: Connector::new(direct::always_attempts(settings.kind, settings.role))
                 .with_p2p(settings.p2p),
             listeners: Vec::new(),
@@ -1592,9 +1595,7 @@ impl Node {
             packet_type::PONG => self.pong(conn, &inbound.payload, now),
             packet_type::DATA if self.data_closed() => self.counters.refused_incoming += 1,
             packet_type::DATA => self.receive_data(from, inbound.payload, now),
-            packet_type::WAYPOINT => {
-                self.waypoint_packet(conn, neighbour, &inbound.header, &inbound.payload, rng, now)
-            }
+            packet_type::WAYPOINT => self.waypoint_packet(conn, neighbour, &inbound, rng, now),
             packet_type::RPC_REQ | packet_type::RPC_RESP => {
                 self.rpc_piece(&inbound, conn, neighbour, rng, now)
             }
@@ -1854,6 +1855,7 @@ impl Node {
         self.refresh_routes(now);
         self.refresh_names();
         self.path_round(rng, now);
+        self.bidir_round(now);
         self.centre_round(now);
         self.direct_round(now);
         self.nat_round(rng, now);
@@ -2210,7 +2212,9 @@ impl Node {
                         rng,
                         now,
                     ),
-                    CallKind::PunchAssist
+                    CallKind::BidirRegister => self.bidir_finish(call.batch, None, None, now),
+                    CallKind::BidirRevoke
+                    | CallKind::PunchAssist
                     | CallKind::ReportPeers
                     | CallKind::GetPeerMap
                     | CallKind::InitialSnapshot(_) => {}
@@ -2347,6 +2351,7 @@ fn fair_share(lists: &[Vec<IpNet>], limit: usize) -> (Vec<IpNet>, usize) {
 mod advertise;
 mod auto_address;
 mod bidirectional;
+pub mod bidir;
 mod data;
 mod paths;
 mod punch;

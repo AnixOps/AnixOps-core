@@ -10,7 +10,7 @@ pub const RPC_REVOKE: u32 = 3;
 pub(super) const MAX_REMAINING_MS: u32 = 60_000;
 
 /// 双向路径的实际目标地址。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum Target {
     Peer(IpAddr),
     Subnet(IpAddr),

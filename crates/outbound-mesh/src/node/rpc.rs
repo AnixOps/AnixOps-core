@@ -31,6 +31,11 @@ pub(super) enum CallKind {
     /// `DirectConnectorRpc.SendUdpHolePunchPacket` (spec §20.2 step 3);
     /// the answer is of no use.
     PunchAssist,
+    /// `MeshPathRpc.RegisterBidirectional` to the last waypoint (spec
+    /// §17.2.9); `batch` holds the request token.
+    BidirRegister,
+    /// `MeshPathRpc.RevokeBidirectional`; the empty answer is of no use.
+    BidirRevoke,
 }
 
 impl CallKind {
@@ -334,6 +339,8 @@ impl Node {
                 direct::METHOD_SEND_UDP_HOLE_PUNCH_PACKET,
                 DEFAULT_TIMEOUT_MS,
             ),
+            CallKind::BidirRegister => (waypoint::RPC_SERVICE, RPC_REGISTER, DEFAULT_TIMEOUT_MS),
+            CallKind::BidirRevoke => (waypoint::RPC_SERVICE, RPC_REVOKE, DEFAULT_TIMEOUT_MS),
         };
         let transaction = self.next_transaction();
         let body = RpcRequest {
@@ -367,7 +374,10 @@ impl Node {
     fn rpc_session(&self, inbound: &link::Inbound, piece: &RpcPacket) -> Option<RequestSession> {
         if self.settings.security != SecurityMode::ForwardSecrecy
             || !inbound.was_encrypted
-            || inbound.header.packet_type != packet_type::RPC_REQ
+            || !matches!(
+                inbound.header.packet_type,
+                packet_type::RPC_REQ | packet_type::RPC_RESP
+            )
             || piece.to_peer != self.local.id
             || piece
                 .descriptor
@@ -468,7 +478,11 @@ impl Node {
                 ),
                 (waypoint::RPC_SERVICE, RPC_REGISTER | RPC_REVOKE)
             );
-        if registration && (!call.is_request || session.is_none()) {
+        if registration && !call.is_request {
+            self.bidir_answered(&call, session, now);
+            return;
+        }
+        if registration && session.is_none() {
             self.counters.dropped += 1;
             return;
         }
@@ -795,7 +809,7 @@ impl Node {
             CallKind::PunchCone => {
                 self.punch_cone_answered(from, outgoing.batch, result.is_some(), rng, now);
             }
-            CallKind::PunchAssist => {}
+            CallKind::PunchAssist | CallKind::BidirRegister | CallKind::BidirRevoke => {}
             CallKind::PathCaps => {
                 let answer = match RpcResponse::decode(body).map(|response| response.result) {
                     Ok(Ok(bytes)) => {

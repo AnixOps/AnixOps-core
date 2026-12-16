@@ -1,0 +1,650 @@
+//! 双向路径的发起端：登记客户端、流表、去程（种类 5）发送、回程（种类 7）与路径
+//! 错误（种类 8）的接收，见协议 §17.2.9。
+//!
+//! 路径引擎尚未把任何路径判为双向生效（`judge()` 仍按 `bidirectional_unsupported`
+//! 回落，能力位 4 仍关闭）：本模块经 [`Node::send_bidirectional`] 接受外部给定的
+//! 有效途经点序列，由后续切片接入选路。
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::bidir_flow::{self, Binding, FlowTable, Forward};
+use crate::bidir_wire::{self, ErrorCode, Plain, PLAIN_DATA, PLAIN_PURPOSE};
+use crate::paths::ErrorBudget;
+use crate::rpc::packet::RpcResponse;
+use crate::rpc::reassembly::Call;
+use crate::secure::aad;
+use crate::waypoint::leases::initiator::{
+    Destinations, Request, Retired, Route as LeaseRoute, State, Update,
+};
+use crate::waypoint::leases::RequestSession;
+use crate::waypoint::nat::packet::{self, Proto};
+use crate::waypoint::registration::{Reply, Target};
+use crate::waypoint::Reason;
+
+/// 失败登记的重试间隔，也是末端授权或可用性错误、容量错误后的保持时间：回落至少
+/// 30 秒后才允许重新登记或分配新流（§17.2.9 回落段）。
+const RETRY: Duration = Duration::from_secs(30);
+
+/// 一个双向目的当前生效的路径：有效途经点序列（最后一个是执行转换的 W）与实际目的节点。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BidirRoute {
+    /// 按配置顺序、已在目的处截短的有效途经点序列，非空。
+    pub waypoints: Vec<u32>,
+    /// 实际目的节点 B。
+    pub destination: u32,
+    /// 所选配置及途经点顺序的版本；变化时旧登记被撤销，按新路径重新登记。
+    pub revision: u64,
+}
+
+/// [`Node::send_bidirectional`] 的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BidirSend {
+    /// 已作为种类 5 发出。
+    Sent,
+    /// 登记尚未生效，包被丢弃。
+    Waiting,
+    /// 新流被拒绝或登记失败：包被丢弃，不改走默认路径。
+    Refused(Reason),
+    /// 无法封装、超限（已按规则反馈）、未知流或无会话：丢弃并计数。
+    Dropped,
+}
+
+/// 发起端的计数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BidirCounters {
+    pub sent: u64,
+    /// 无法安全解析、分片或其他协议，以及不满足发送前提的包。
+    pub unsupported: u64,
+    /// 超出 `bidirectional_mtu` 的包。
+    pub mtu: u64,
+    /// 因本地额度、末端容量错误或保持期拒绝的新流。
+    pub capacity: u64,
+    /// 没有关联、已被拒绝的流的包。
+    pub unknown_flow: u64,
+    pub no_session: u64,
+    /// 已交付的回程包。
+    pub returned: u64,
+    /// 校验失败的种类 7、8。
+    pub rejected: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// 目的状态不存在。
+    Gone,
+    Waiting,
+    Registered {
+        id: u64,
+        scope: u64,
+    },
+    Failed(Reason),
+}
+
+fn phase(state: &State) -> Phase {
+    match state {
+        State::Untracked => Phase::Gone,
+        State::Pending => Phase::Waiting,
+        State::Registered { id, scope } => Phase::Registered {
+            id: *id,
+            scope: *scope,
+        },
+        State::Fallback(reason) => Phase::Failed(*reason),
+    }
+}
+
+pub(super) struct Tracked {
+    waypoint: u32,
+    destination: u32,
+    revision: u64,
+    registered: Option<(u64, u64)>,
+    retry_at: Option<Instant>,
+}
+
+/// 同一（发起方，`bidirectional_mtu`，W）每秒最多一个 ICMP 反馈；全进程每秒
+/// 最多 64 个，与路径错误共用同一个预算（§17.2.5 第 6 条、§17.2.9）。
+#[derive(Default)]
+struct MtuLimiter {
+    last: BTreeMap<u32, Instant>,
+}
+
+impl MtuLimiter {
+    fn allow(&mut self, waypoint: u32, budget: &ErrorBudget, now: Instant) -> bool {
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < Duration::from_secs(1);
+        if self.last.get(&waypoint).is_some_and(recent) || !budget.take(now) {
+            return false;
+        }
+        self.last.insert(waypoint, now);
+        true
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.last
+            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(1));
+    }
+}
+
+/// 一个网络实例的发起端状态。
+#[derive(Default)]
+pub(super) struct Bidir {
+    destinations: Destinations,
+    flows: FlowTable,
+    pub(super) tracked: BTreeMap<Target, Tracked>,
+    /// 未完成的登记请求：令牌到目标。
+    pub(super) inflight: BTreeMap<u64, Target>,
+    /// 末端授权或可用性错误后暂不重新登记的目标。
+    holds: BTreeMap<Target, (Reason, Instant)>,
+    /// 容量错误后只拒绝新流的目标。
+    capacity_holds: BTreeMap<Target, Instant>,
+    mtu: MtuLimiter,
+    counters: BidirCounters,
+}
+
+impl Node {
+    pub fn bidirectional_counters(&self) -> BidirCounters {
+        self.bidir.counters
+    }
+
+    /// 当前跟踪的双向流数。
+    pub fn bidirectional_flows(&self) -> usize {
+        self.bidir.flows.len()
+    }
+
+    /// 与 `waypoint` 的已认证会话：直连会话须有连接，否则用中继会话。
+    pub(super) fn bidir_session(&self, waypoint: u32) -> Option<(SessionKey, RequestSession)> {
+        [Namespace::Direct, Namespace::Relay]
+            .into_iter()
+            .find_map(|namespace| {
+                let key = SessionKey {
+                    namespace,
+                    network: self.settings.network_name.clone(),
+                    peer_id: waypoint,
+                };
+                let session = self.sessions.get(&key)?;
+                if namespace == Namespace::Direct && session.connections() == 0 {
+                    return None;
+                }
+                let request = RequestSession {
+                    peer: waypoint,
+                    namespace,
+                    generation: session.generation(),
+                    identity: session.peer_static(),
+                };
+                Some((key, request))
+            })
+    }
+
+    /// 没有已认证会话时按「无已认证会话」处理（`bidirectional_unavailable`）。
+    fn bidir_route(&self, waypoint: u32, destination: u32, revision: u64) -> LeaseRoute {
+        match self.bidir_session(waypoint) {
+            Some((_, session)) if self.settings.security == SecurityMode::ForwardSecrecy => {
+                LeaseRoute::Verified {
+                    gateway: destination,
+                    path_revision: revision,
+                    session,
+                }
+            }
+            _ => LeaseRoute::Fallback {
+                waypoint: None,
+                reason: Reason::BidirectionalUnavailable,
+            },
+        }
+    }
+
+    fn bidir_retire(&mut self, retired: Retired, now: Instant) {
+        self.bidir.flows.retire_scope(retired.scope);
+        if let Some((session, revoke)) = retired.revoke {
+            self.call(session.peer, CallKind::BidirRevoke, revoke.encode(), now);
+        }
+    }
+
+    fn bidir_issue(&mut self, request: Request, now: Instant) {
+        if !self.bidir.destinations.dispatch(&request, now) {
+            return;
+        }
+        let body = request.registration.encode();
+        let transaction = self.call(request.session.peer, CallKind::BidirRegister, body, now);
+        if let Some(call) = self.calls.get_mut(&transaction) {
+            call.batch = request.token;
+        }
+        self.bidir
+            .inflight
+            .insert(request.token, request.registration.target);
+    }
+
+    fn bidir_apply(&mut self, target: Target, update: Update, now: Instant) -> Phase {
+        let Update {
+            state,
+            retired,
+            request,
+        } = update;
+        if let Some(retired) = retired {
+            self.bidir_retire(retired, now);
+        }
+        if let Some(request) = request {
+            self.bidir_issue(request, now);
+        }
+        let current = phase(&state);
+        if let Some(tracked) = self.bidir.tracked.get_mut(&target) {
+            tracked.registered = match current {
+                Phase::Registered { id, scope } => Some((id, scope)),
+                _ => None,
+            };
+            tracked.retry_at = match current {
+                Phase::Failed(_) => tracked.retry_at.or(Some(now + RETRY)),
+                _ => None,
+            };
+        }
+        current
+    }
+
+    /// 复查目的当前的登记；仍有效时返回登记编号与范围。
+    fn bidir_active(&mut self, target: Target, now: Instant) -> Option<(u64, u64)> {
+        let tracked = self.bidir.tracked.get(&target)?;
+        let route = self.bidir_route(tracked.waypoint, tracked.destination, tracked.revision);
+        let update = self.bidir.destinations.refresh(target, route, now);
+        match self.bidir_apply(target, update, now) {
+            Phase::Registered { id, scope } => Some((id, scope)),
+            _ => None,
+        }
+    }
+
+    /// 收到登记响应或超时（`session` 与 `reply` 皆空）。
+    pub(super) fn bidir_finish(
+        &mut self,
+        token: u64,
+        session: Option<RequestSession>,
+        reply: Option<Reply>,
+        now: Instant,
+    ) {
+        let Some(target) = self.bidir.inflight.remove(&token) else {
+            return;
+        };
+        let route = match self.bidir.tracked.get(&target) {
+            Some(tracked) => {
+                self.bidir_route(tracked.waypoint, tracked.destination, tracked.revision)
+            }
+            None => LeaseRoute::Fallback {
+                waypoint: None,
+                reason: Reason::BidirectionalUnavailable,
+            },
+        };
+        let update = self
+            .bidir
+            .destinations
+            .finish(target, route, token, session, reply, now);
+        self.bidir_apply(target, update, now);
+    }
+
+    /// 方法 2、3 的 RPC 响应。只接受发出对应请求的会话上的响应。
+    pub(super) fn bidir_answered(
+        &mut self,
+        call: &Call,
+        session: Option<RequestSession>,
+        now: Instant,
+    ) {
+        let Some(outgoing) = self.calls.get(&call.transaction_id) else {
+            return;
+        };
+        let expected = match outgoing.kind {
+            CallKind::BidirRegister => crate::waypoint::registration::RPC_REGISTER,
+            CallKind::BidirRevoke => crate::waypoint::registration::RPC_REVOKE,
+            _ => return,
+        };
+        let (kind, token) = (outgoing.kind, outgoing.batch);
+        if outgoing.peer != call.from_peer
+            || call.descriptor.service != waypoint::RPC_SERVICE
+            || call.descriptor.method_index != expected
+        {
+            self.counters.dropped += 1;
+            return;
+        }
+        let Some(session) = session else {
+            self.counters.dropped += 1;
+            return;
+        };
+        self.calls.remove(&call.transaction_id);
+        if kind == CallKind::BidirRevoke {
+            return;
+        }
+        let reply = RpcResponse::decode(&call.body)
+            .ok()
+            .and_then(|response| response.result.ok())
+            .and_then(|bytes| Reply::decode(&bytes));
+        self.bidir_finish(token, Some(session), reply, now);
+    }
+
+    /// 每秒一次：回收超时流，续期与重试登记，清理无流的子网目的。
+    pub(super) fn bidir_round(&mut self, now: Instant) {
+        if self.bidir.tracked.is_empty() && self.bidir.flows.is_empty() {
+            return;
+        }
+        self.bidir.flows.expire(now);
+        self.bidir.holds.retain(|_, (_, until)| now < *until);
+        self.bidir.capacity_holds.retain(|_, until| now < *until);
+        self.bidir.mtu.prune(now);
+        let live = self.bidir.flows.live_scopes(now);
+        let targets: Vec<Target> = self.bidir.tracked.keys().copied().collect();
+        for target in targets {
+            let Some(tracked) = self.bidir.tracked.get_mut(&target) else {
+                continue;
+            };
+            let retry = tracked.retry_at.is_some_and(|at| now >= at);
+            if retry {
+                tracked.retry_at = None;
+            }
+            let (waypoint, destination, revision) =
+                (tracked.waypoint, tracked.destination, tracked.revision);
+            if let Some((_, scope)) = tracked.registered {
+                let flows = live.contains(&scope);
+                self.bidir.destinations.set_has_flows(target, scope, flows);
+            }
+            let route = self.bidir_route(waypoint, destination, revision);
+            let update = if retry {
+                self.bidir.destinations.retry(target, route, now)
+            } else {
+                self.bidir.destinations.refresh(target, route, now)
+            };
+            if self.bidir_apply(target, update, now) == Phase::Gone {
+                self.bidir.tracked.remove(&target);
+            }
+        }
+        for retired in self.bidir.destinations.prune_idle(now) {
+            self.bidir.tracked.remove(&retired.target);
+            self.bidir_retire(retired, now);
+        }
+    }
+
+    /// 路径配置整体替换：撤销全部登记并清空流，之后按新路径重新登记。
+    pub(super) fn bidir_clear(&mut self, now: Instant) {
+        let targets: Vec<Target> = self.bidir.tracked.keys().copied().collect();
+        for target in targets {
+            if let Some(retired) = self.bidir.destinations.remove(target) {
+                self.bidir_retire(retired, now);
+            }
+        }
+        self.bidir.tracked.clear();
+        self.bidir.holds.clear();
+        self.bidir.capacity_holds.clear();
+        self.bidir.flows.clear();
+    }
+
+    /// 经双向路径发送一个原包：种类 5，内层按 `mesh-bidir-v1` 加密给末端 W。
+    ///
+    /// 超限包按 §17.2.9 丢弃并反馈 ICMP，不改走默认路径；新流在本地额度、末端容量
+    /// 错误或保持期内同样被拒绝而不回落。登记未生效时丢弃。
+    pub fn send_bidirectional(
+        &mut self,
+        route: &BidirRoute,
+        packet: &[u8],
+        now: Instant,
+    ) -> BidirSend {
+        let (Some(&first), Some(&waypoint)) = (route.waypoints.first(), route.waypoints.last())
+        else {
+            return self.bidir_unsupported();
+        };
+        let remaining = route.waypoints.len() - 1;
+        let local = self.local.id;
+        if self.settings.security != SecurityMode::ForwardSecrecy
+            || remaining > waypoint::MAX_REMAINING
+            || route.waypoints.iter().enumerate().any(|(at, id)| {
+                *id == local || *id == route.destination || route.waypoints[..at].contains(id)
+            })
+        {
+            return self.bidir_unsupported();
+        }
+        let Ok(parsed) = packet::parse(packet) else {
+            return self.bidir_unsupported();
+        };
+        let destination = parsed.flow.dst;
+        let mut ip = packet.to_vec();
+        if parsed.flow.proto == Proto::Tcp {
+            let Some(mss) = bidir_wire::max_mss(remaining, destination.is_ipv6()) else {
+                return self.bidir_unsupported();
+            };
+            waypoint::clamp_mss(&mut ip, mss);
+        }
+        if !bidir_wire::forward_fits(ip.len(), remaining) {
+            return self.bidir_too_big(packet, waypoint, remaining, now);
+        }
+        let target = if self.is_member_address(destination) {
+            Target::Peer(destination)
+        } else {
+            Target::Subnet(destination)
+        };
+        if let Some(&(reason, until)) = self.bidir.holds.get(&target) {
+            if now < until {
+                return BidirSend::Refused(reason);
+            }
+        }
+        let lease = self.bidir_route(waypoint, route.destination, route.revision);
+        let update = self.bidir.destinations.observe(target, lease, now);
+        let retry_at = self
+            .bidir
+            .tracked
+            .get(&target)
+            .and_then(|tracked| tracked.retry_at);
+        self.bidir.tracked.insert(
+            target,
+            Tracked {
+                waypoint,
+                destination: route.destination,
+                revision: route.revision,
+                registered: None,
+                retry_at,
+            },
+        );
+        let (id, scope) = match self.bidir_apply(target, update, now) {
+            Phase::Registered { id, scope } => (id, scope),
+            Phase::Failed(reason) => return BidirSend::Refused(reason),
+            Phase::Waiting | Phase::Gone => return BidirSend::Waiting,
+        };
+        let binding = Binding {
+            waypoint,
+            scope,
+            registration: id,
+            remaining,
+        };
+        let allow_new = !self
+            .bidir
+            .capacity_holds
+            .get(&target)
+            .is_some_and(|until| now < *until);
+        match self.bidir.flows.forward(&parsed, binding, allow_new, now) {
+            Forward::Allowed => {}
+            Forward::Capacity => {
+                self.bidir.counters.capacity += 1;
+                return BidirSend::Refused(Reason::BidirectionalCapacity);
+            }
+            Forward::Unknown | Forward::Refused => {
+                self.bidir.counters.unknown_flow += 1;
+                return BidirSend::Dropped;
+            }
+        }
+        let Some((key, _)) = self.bidir_session(waypoint) else {
+            self.bidir.counters.no_session += 1;
+            return BidirSend::Dropped;
+        };
+        let plain = Plain {
+            kind: PLAIN_DATA,
+            origin: local,
+            waypoint,
+            destination: route.destination,
+            registration: id,
+        };
+        let mut sealed = plain.encode(&ip);
+        if aad::seal(&mut self.sessions, &key, &mut sealed, PLAIN_PURPOSE, now).is_err() {
+            self.bidir.counters.no_session += 1;
+            return BidirSend::Dropped;
+        }
+        let payload =
+            bidir_wire::encode_forward(local, route.destination, &route.waypoints[1..], &sealed);
+        if self.originate(first, packet_type::WAYPOINT, &payload, now) {
+            self.bidir.counters.sent += 1;
+            BidirSend::Sent
+        } else {
+            BidirSend::Dropped
+        }
+    }
+
+    fn bidir_unsupported(&mut self) -> BidirSend {
+        self.bidir.counters.unsupported += 1;
+        BidirSend::Dropped
+    }
+
+    /// 超限：丢弃原包，不向 W 发送；对合格来源在限额内本地交付 ICMP 错误。
+    fn bidir_too_big(
+        &mut self,
+        original: &[u8],
+        waypoint: u32,
+        remaining: usize,
+        now: Instant,
+    ) -> BidirSend {
+        self.bidir.counters.mtu += 1;
+        let budget = self.paths.error_budget();
+        if self.bidir.mtu.allow(waypoint, &budget, now) {
+            let v4 = original[0] >> 4 == 4;
+            let source = self
+                .settings
+                .local_addresses()
+                .into_iter()
+                .find(|address| address.is_ipv4() == v4);
+            let mtu = bidir_wire::forward_mtu(remaining);
+            if let Some(error) = source
+                .zip(mtu)
+                .and_then(|(source, mtu)| bidir_wire::too_big(original, source, mtu))
+            {
+                self.actions.push_back(Action::Deliver(error));
+            }
+        }
+        BidirSend::Dropped
+    }
+
+    /// 类型 40 种类 7、8（已解密）。只接受来自活动登记的 W。
+    ///
+    /// `encrypted`: the packet arrived sealed. Opening clears the header's
+    /// own flag, so the caller passes what the link layer recorded.
+    pub(super) fn bidir_incoming(
+        &mut self,
+        header: &NodeHeader,
+        encrypted: bool,
+        payload: &[u8],
+        now: Instant,
+    ) {
+        let accepted = self.settings.security == SecurityMode::ForwardSecrecy && encrypted;
+        match payload.get(1).copied() {
+            Some(bidir_wire::KIND_RETURN) if accepted => {
+                self.bidir_return(header.from, payload, now)
+            }
+            Some(bidir_wire::KIND_ERROR) if accepted => self.bidir_error(header.from, payload, now),
+            _ => self.bidir.counters.rejected += 1,
+        }
+    }
+
+    /// 登记编号、末端 W 与目的节点 B 都一致的活动目标。
+    fn bidir_find(
+        &mut self,
+        from: u32,
+        destination: u32,
+        registration: u64,
+        now: Instant,
+    ) -> Option<(Target, u64)> {
+        let target = self.bidir.tracked.iter().find_map(|(target, tracked)| {
+            let (id, _) = tracked.registered?;
+            (id == registration && tracked.waypoint == from && tracked.destination == destination)
+                .then_some(*target)
+        })?;
+        let (id, scope) = self.bidir_active(target, now)?;
+        (id == registration).then_some((target, scope))
+    }
+
+    fn bidir_return(&mut self, from: u32, payload: &[u8], now: Instant) {
+        let Some(returned) = bidir_wire::decode_return(payload) else {
+            self.bidir.counters.rejected += 1;
+            return;
+        };
+        let found = (returned.origin == self.local.id
+            && bidir_wire::return_fits(returned.ip.len()))
+        .then(|| self.bidir_find(from, returned.destination, returned.registration, now))
+        .flatten();
+        let Some((_, scope)) = found else {
+            self.bidir.counters.rejected += 1;
+            return;
+        };
+        let binding = Binding {
+            waypoint: from,
+            scope,
+            registration: returned.registration,
+            remaining: 0,
+        };
+        let mut ip = returned.ip.to_vec();
+        let matched = match packet::parse(&ip) {
+            Ok(parsed) => self
+                .bidir
+                .flows
+                .returned(&parsed, &binding, now)
+                .inspect(|remaining| {
+                    if parsed.flow.proto == Proto::Tcp {
+                        if let Some(max) =
+                            bidir_wire::max_mss(*remaining, parsed.flow.src.is_ipv6())
+                        {
+                            waypoint::clamp_mss(&mut ip, max);
+                        }
+                    }
+                }),
+            Err(_) => bidir_flow::quoted_flow(&ip).and_then(|(to, flow)| {
+                let related = self.bidir.flows.quoted(&flow, &binding, now);
+                related.filter(|_| to == flow.src)
+            }),
+        };
+        if matched.is_none() {
+            self.bidir.counters.rejected += 1;
+            return;
+        }
+        self.bidir.counters.returned += 1;
+        self.actions.push_back(Action::Deliver(ip));
+    }
+
+    fn bidir_error(&mut self, from: u32, payload: &[u8], now: Instant) {
+        let Some(error) = bidir_wire::decode_error(payload) else {
+            self.bidir.counters.rejected += 1;
+            return;
+        };
+        let found = (error.origin == self.local.id)
+            .then(|| self.bidir_find(from, error.destination, error.registration, now))
+            .flatten();
+        let Some((target, scope)) = found else {
+            self.bidir.counters.rejected += 1;
+            return;
+        };
+        match (error.code, error.flow) {
+            (ErrorCode::Capacity, Some(flow)) => {
+                let binding = Binding {
+                    waypoint: from,
+                    scope,
+                    registration: error.registration,
+                    remaining: 0,
+                };
+                if self.bidir.flows.refuse(&flow, &binding, now) {
+                    self.bidir.capacity_holds.insert(target, now + RETRY);
+                } else {
+                    self.bidir.counters.rejected += 1;
+                }
+            }
+            (ErrorCode::Denied, _) => self.bidir_withdraw(target, Reason::BidirectionalDenied, now),
+            (ErrorCode::Unavailable, _) => {
+                self.bidir_withdraw(target, Reason::BidirectionalUnavailable, now);
+            }
+            (ErrorCode::Capacity, None) => self.bidir.counters.rejected += 1,
+        }
+    }
+
+    /// 末端撤销或拒绝：立即废止这一目的的登记与流，保持一段时间后再登记。
+    fn bidir_withdraw(&mut self, target: Target, reason: Reason, now: Instant) {
+        if let Some(retired) = self.bidir.destinations.remove(target) {
+            self.bidir_retire(retired, now);
+        }
+        self.bidir.tracked.remove(&target);
+        self.bidir.holds.insert(target, (reason, now + RETRY));
+    }
+}

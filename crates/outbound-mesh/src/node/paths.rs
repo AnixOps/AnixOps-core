@@ -141,17 +141,24 @@ impl Node {
         &mut self,
         conn: ConnId,
         neighbour: u32,
-        header: &NodeHeader,
-        payload: &[u8],
+        inbound: &link::Inbound,
         rng: &dyn SecureRandom,
         now: Instant,
     ) {
+        let (header, payload) = (&inbound.header, &inbound.payload[..]);
         if !self.paths_on() {
             self.paths.count_dropped();
             return;
         }
         if payload.get(1) == Some(&crate::bidir_wire::KIND_DATA) {
             self.bidirectional_forward(header, payload, now);
+            return;
+        }
+        if matches!(
+            payload.get(1),
+            Some(&(crate::bidir_wire::KIND_RETURN | crate::bidir_wire::KIND_ERROR))
+        ) {
+            self.bidir_incoming(header, inbound.was_encrypted, payload, now);
             return;
         }
         let Some(decoded) = waypoint::decode(payload) else {
@@ -318,6 +325,7 @@ impl Node {
     pub fn set_paths(&mut self, paths: Vec<CustomPath>, rng: &dyn SecureRandom, now: Instant) {
         self.settings.paths = paths.clone();
         self.paths.set_paths(paths, now);
+        self.bidir_clear(now);
         self.path_round(rng, now);
     }
 
