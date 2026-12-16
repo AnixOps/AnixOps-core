@@ -127,8 +127,7 @@ impl Bucket {
 pub(crate) struct ErrorBudget(Arc<Mutex<Bucket>>);
 
 #[cfg(not(test))]
-static PROCESS_BUDGET: LazyLock<ErrorBudget> =
-    LazyLock::new(|| ErrorBudget::new(Instant::now()));
+static PROCESS_BUDGET: LazyLock<ErrorBudget> = LazyLock::new(|| ErrorBudget::new(Instant::now()));
 
 impl ErrorBudget {
     fn new(now: Instant) -> Self {

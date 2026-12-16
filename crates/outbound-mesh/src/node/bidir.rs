@@ -93,7 +93,7 @@ fn phase(state: &State) -> Phase {
     }
 }
 
-struct Tracked {
+pub(super) struct Tracked {
     waypoint: u32,
     destination: u32,
     revision: u64,
@@ -129,9 +129,9 @@ impl MtuLimiter {
 pub(super) struct Bidir {
     destinations: Destinations,
     flows: FlowTable,
-    tracked: BTreeMap<Target, Tracked>,
+    pub(super) tracked: BTreeMap<Target, Tracked>,
     /// 未完成的登记请求：令牌到目标。
-    inflight: BTreeMap<u64, Target>,
+    pub(super) inflight: BTreeMap<u64, Target>,
     /// 末端授权或可用性错误后暂不重新登记的目标。
     holds: BTreeMap<Target, (Reason, Instant)>,
     /// 容量错误后只拒绝新流的目标。
@@ -151,7 +151,7 @@ impl Node {
     }
 
     /// 与 `waypoint` 的已认证会话：直连会话须有连接，否则用中继会话。
-    fn bidir_session(&self, waypoint: u32) -> Option<(SessionKey, RequestSession)> {
+    pub(super) fn bidir_session(&self, waypoint: u32) -> Option<(SessionKey, RequestSession)> {
         [Namespace::Direct, Namespace::Relay]
             .into_iter()
             .find_map(|namespace| {
