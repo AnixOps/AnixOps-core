@@ -780,6 +780,105 @@ fn status_shows_denied_and_capacity_held_destinations_as_refused() {
 }
 
 #[test]
+fn a_flow_started_while_the_path_was_pending_stays_on_the_default_route_after_recovery() {
+    // 夹具在路径等待与回落期间发出了 40000 的首包，该流已固定为默认选路。
+    let mut net = active_path_net();
+    assert_eq!(net.nodes[0].bidir.pins.len(), 1);
+    let now = net.now;
+    net.nodes[0].send_data(B, &request(40001), now);
+    grant(&mut net, Reply::Granted(ID));
+    let before = default_routed(&net);
+    // 路径回切且登记生效后，两条流仍按默认选路：不改用转换，也没有流表项。
+    net.nodes[0].send_data(B, &request(40000), now);
+    net.nodes[0].send_data(B, &request(40001), now);
+    assert_eq!((default_routed(&net), sent(&net)), (before + 2, 0));
+    assert_eq!(net.nodes[0].bidirectional_flows(), 0);
+    // 回切之后开始的流经转换发送。
+    net.nodes[0].send_data(B, &request(40002), now);
+    assert_eq!((default_routed(&net), sent(&net)), (before + 2, 1));
+}
+
+#[test]
+fn a_translated_flow_is_frozen_not_sent_as_data_while_the_path_is_down() {
+    let mut net = registered();
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
+    drain(&mut net, 0);
+    assert_eq!(net.nodes[0].bidirectional_flows(), 1);
+    let now = net.now;
+    // 路径层面回落（W 不可达、无回显等）：已转换的流冻结，包被丢弃。
+    let before = default_routed(&net);
+    assert!(!net.nodes[0].route_bidirectional_fallback(B, false, &request(40000), now));
+    assert!(drain(&mut net, 0).is_empty());
+    assert_eq!(net.nodes[0].bidirectional_counters().frozen, 1);
+    assert_eq!(default_routed(&net), before);
+    assert_eq!(net.nodes[0].bidirectional_flows(), 1);
+    assert_eq!(net.nodes[0].bidir.pins.len(), 0);
+    // 另一条新流按默认选路并固定。
+    net.nodes[0].route_bidirectional_fallback(B, false, &request(40001), now);
+    assert_eq!(default_routed(&net), before + 1);
+    assert_eq!(net.nodes[0].bidir.pins.len(), 1);
+    // 路径恢复后，冻结的流继续经转换发送。
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
+}
+
+#[test]
+fn a_lost_capability_retires_the_translated_flows_before_the_default_route() {
+    let mut net = registered();
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
+    drain(&mut net, 0);
+    let now = net.now;
+    let before = default_routed(&net);
+    // 授权撤销或缺少能力：先清除该目的的登记与流，再按默认选路并固定。
+    net.nodes[0].route_bidirectional_fallback(B, true, &request(40000), now);
+    assert_eq!(net.nodes[0].bidirectional_counters().frozen, 0);
+    assert_eq!(default_routed(&net), before + 1);
+    assert_eq!(net.nodes[0].bidirectional_flows(), 0);
+    assert_eq!(net.nodes[0].bidir.pins.len(), 1);
+    assert!(net.nodes[0].bidir.tracked.is_empty());
+}
+
+#[test]
+fn an_expired_flow_entry_no_longer_counts_as_present() {
+    let mut net = registered();
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
+    let flow = parse(&request(40000)).unwrap().flow;
+    let now = net.now;
+    assert!(net.nodes[0].bidir.flows.has(&flow, now));
+    let later = now + crate::bidir_flow::UDP_IDLE;
+    assert!(!net.nodes[0].bidir.flows.has(&flow, later));
+}
+
+#[test]
+fn local_quota_exhaustion_is_reported_as_capacity_and_held() {
+    use crate::paths::Registration;
+    use waypoint::Reason;
+    let mut net = registered();
+    for port in 0..crate::bidir_flow::MAX_PER_WAYPOINT as u16 {
+        assert_eq!(send(&mut net, &request(1000 + port)), BidirSend::Sent);
+    }
+    let peer = Target::Peer(b_addr());
+    let now = net.now;
+    assert_eq!(
+        net.nodes[0].bidir.registration(peer, now),
+        Registration::Registered
+    );
+    assert_eq!(
+        send(&mut net, &request(9000)),
+        BidirSend::Refused(Reason::BidirectionalCapacity)
+    );
+    // 本地额度耗尽也报告容量回落，并保持 30 秒。
+    assert_eq!(
+        net.nodes[0].bidir.registration(peer, now),
+        Registration::Refused(Reason::BidirectionalCapacity)
+    );
+    let later = now + Duration::from_secs(31);
+    assert_eq!(
+        net.nodes[0].bidir.registration(peer, later),
+        Registration::Registered
+    );
+}
+
+#[test]
 fn a_refused_send_during_the_capacity_hold_does_not_extend_the_hold() {
     use crate::paths::Registration;
     use waypoint::Reason;
