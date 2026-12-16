@@ -325,3 +325,17 @@ fn unsupported_snapshot_keeps_profile_waiting_without_i22() {
     assert!(!net.nodes[0].profile_initial_sync_ready());
     assert!(!net.nodes[1].enable_profile_sync());
 }
+
+#[test]
+fn attested_legacy_snapshots_let_profile_finish_the_initial_sync() {
+    let mut net = profile_pair();
+    enable_profile(&mut net.nodes[0], net.now);
+    net.nodes[0].attest_legacy_snapshots(true);
+    net.link(0, 1);
+    net.settle();
+    net.tick(Duration::from_secs(1));
+    exchange(&mut net);
+
+    assert!(net.nodes[0].sync.snapshot_request(101).is_none());
+    assert!(net.nodes[0].profile_initial_sync_ready());
+}

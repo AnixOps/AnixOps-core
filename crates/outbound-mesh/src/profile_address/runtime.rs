@@ -74,6 +74,8 @@ impl Runtime {
             offer: None,
             published: [None; 2],
         };
+        // The feature marks a build whose legacy-neighbour rule passed I22.
+        node.attest_legacy_snapshots(cfg!(feature = "profile-auto-address"));
         if !node.enable_profile_sync() {
             runtime.acquisition = None;
         }
