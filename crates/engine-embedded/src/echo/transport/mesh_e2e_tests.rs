@@ -55,6 +55,8 @@ const OUTSIDE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 20);
 /// One way, per link. A path of two links therefore takes at least four
 /// times this for a round trip; the relays never answer early.
 const LINK: Duration = Duration::from_millis(15);
+/// Samples behind a measured hop time that two hops are ordered on.
+const FASTEST_OF: usize = 5;
 const SETTLE: Duration = Duration::from_secs(60);
 const WAIT: Duration = Duration::from_secs(5);
 /// Slack for a bound that the delays make a floor (a reply cannot come
@@ -387,6 +389,18 @@ impl Rig {
         unreachable!()
     }
 
+    /// Like `probe`, but the time is the smallest of several answers. One
+    /// sample on a loaded runner can be late by more than the gap between
+    /// two hops; the smallest of a few cannot be sooner than the path
+    /// allows, so it is what an ordering of hops is compared on.
+    fn probe_fastest(&mut self, lab: &Lab, make: impl Fn(u16) -> Vec<u8>) -> (Vec<u8>, Duration) {
+        let (reply, mut fastest) = self.probe(lab, &make);
+        for _ in 1..FASTEST_OF {
+            fastest = fastest.min(self.probe(lab, &make).1);
+        }
+        (reply, fastest)
+    }
+
     fn assert_quiet(&mut self, lab: &Lab) {
         assert!(self.reply(lab, Duration::from_millis(300)).is_none());
         assert!(self.forwarded.try_recv().is_err(), "nothing is released");
@@ -494,9 +508,9 @@ fn a_relayed_path_lists_the_relay_then_the_destination_in_every_mode() {
     for managed in [true, false] {
         let mut rig = Rig::new(&lab, managed);
 
-        let (first, first_rtt) = rig.probe(&lab, |seq| echo(B, 1, seq));
+        let (first, first_rtt) = rig.probe_fastest(&lab, |seq| echo(B, 1, seq));
         assert_hop(&first, R, &echo(B, 1, 1)[..20]);
-        let (last, last_rtt) = rig.probe(&lab, |seq| echo(B, 2, seq));
+        let (last, last_rtt) = rig.probe_fastest(&lab, |seq| echo(B, 2, seq));
         let (source, kind, code) = icmp(&last);
         assert_eq!((source, (kind, code)), (B, ECHO_REPLY));
         // Measured, not made up: no sooner than the delays allow, and the
@@ -563,9 +577,9 @@ fn a_dedicated_waypoint_is_the_first_hop_of_a_custom_path() {
     let mut seen = BTreeSet::new();
     for managed in [true, false] {
         let mut rig = Rig::new(&lab, managed);
-        let (first, first_rtt) = rig.probe(&lab, |seq| echo(B, 1, seq));
+        let (first, first_rtt) = rig.probe_fastest(&lab, |seq| echo(B, 1, seq));
         assert_hop(&first, W, &echo(B, 1, 1)[..20]);
-        let (last, last_rtt) = rig.probe(&lab, |seq| echo(B, 2, seq));
+        let (last, last_rtt) = rig.probe_fastest(&lab, |seq| echo(B, 2, seq));
         let (source, kind, code) = icmp(&last);
         assert_eq!((source, (kind, code)), (B, ECHO_REPLY));
         assert!(first_rtt >= floor(LINK * 2), "{first_rtt:?}");
