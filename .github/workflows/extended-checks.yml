@@ -27,7 +27,7 @@ on:
     branches:
       - main
   schedule:
-    # Daily; offset from the CI cache refresh at 02:47 UTC.
+    # Daily; offset from the nightly CI run at 04:00 London time (03:00 or 04:00 UTC).
     - cron: "30 3 * * *"
   workflow_dispatch:
   workflow_call:

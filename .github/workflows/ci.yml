@@ -27,7 +27,8 @@ on:
   # during the day, keeps the macOS caches warm, and a failure opens an issue
   # (nightly-macos-issue job).
   schedule:
-    - cron: "47 2 * * *"
+    - cron: "0 4 * * *"
+      timezone: "Europe/London"
 
 permissions:
   contents: read
