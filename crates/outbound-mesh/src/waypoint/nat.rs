@@ -547,11 +547,13 @@ impl NatTable {
         let Some(&id) = self.reverse.get(&key) else {
             // 引用的源端口落在转换端口范围内却没有映射（已回收或从未存在）：这是
             // 转换流的错误，丢弃并计数，不交给本机协议栈。
-            return Err(if self.retired.contains_key(&key) || quoted.port >= PORT_MIN {
-                Reject::Retired
-            } else {
-                Reject::NoMapping
-            });
+            return Err(
+                if self.retired.contains_key(&key) || quoted.port >= PORT_MIN {
+                    Reject::Retired
+                } else {
+                    Reject::NoMapping
+                },
+            );
         };
         let mapping = &self.mappings[&id];
         if mapping.origin.peer != sender {

@@ -65,7 +65,8 @@ impl WaypointAuthority {
             if self.lost.len() < MAX_LOST {
                 self.lost.push(item);
             } else {
-                self.counters.count(crate::waypoint::dataplane::Reason::Revoked);
+                self.counters
+                    .count(crate::waypoint::dataplane::Reason::Revoked);
             }
         }
     }

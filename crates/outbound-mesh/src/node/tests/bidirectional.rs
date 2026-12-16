@@ -605,7 +605,7 @@ fn notices_beyond_the_pending_cap_are_counted_as_revoked() {
     use crate::waypoint::leases::Lost;
     // 与 `MAX_LOST` 相同的上限。
     const MAX_LOST: usize = 256;
-    let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
+    let (net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     let item = |id| Lost {
         owner: [9; 32],
         destination: 2,
