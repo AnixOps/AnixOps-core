@@ -1595,9 +1595,7 @@ impl Node {
             packet_type::PONG => self.pong(conn, &inbound.payload, now),
             packet_type::DATA if self.data_closed() => self.counters.refused_incoming += 1,
             packet_type::DATA => self.receive_data(from, inbound.payload, now),
-            packet_type::WAYPOINT => {
-                self.waypoint_packet(conn, neighbour, &inbound.header, &inbound.payload, rng, now)
-            }
+            packet_type::WAYPOINT => self.waypoint_packet(conn, neighbour, &inbound, rng, now),
             packet_type::RPC_REQ | packet_type::RPC_RESP => {
                 self.rpc_piece(&inbound, conn, neighbour, rng, now)
             }

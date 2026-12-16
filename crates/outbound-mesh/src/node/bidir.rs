@@ -521,9 +521,17 @@ impl Node {
     }
 
     /// 类型 40 种类 7、8（已解密）。只接受来自活动登记的 W。
-    pub(super) fn bidir_incoming(&mut self, header: &NodeHeader, payload: &[u8], now: Instant) {
-        let accepted =
-            self.settings.security == SecurityMode::ForwardSecrecy && header.has(flags::ENCRYPTED);
+    ///
+    /// `encrypted`: the packet arrived sealed. Opening clears the header's
+    /// own flag, so the caller passes what the link layer recorded.
+    pub(super) fn bidir_incoming(
+        &mut self,
+        header: &NodeHeader,
+        encrypted: bool,
+        payload: &[u8],
+        now: Instant,
+    ) {
+        let accepted = self.settings.security == SecurityMode::ForwardSecrecy && encrypted;
         match payload.get(1).copied() {
             Some(bidir_wire::KIND_RETURN) if accepted => {
                 self.bidir_return(header.from, payload, now)

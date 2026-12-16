@@ -142,11 +142,11 @@ impl Node {
         &mut self,
         conn: ConnId,
         neighbour: u32,
-        header: &NodeHeader,
-        payload: &[u8],
+        inbound: &link::Inbound,
         rng: &dyn SecureRandom,
         now: Instant,
     ) {
+        let (header, payload) = (&inbound.header, &inbound.payload[..]);
         if !self.paths_on() {
             self.paths.count_dropped();
             return;
@@ -155,7 +155,7 @@ impl Node {
             payload.get(1),
             Some(&(crate::bidir_wire::KIND_RETURN | crate::bidir_wire::KIND_ERROR))
         ) {
-            self.bidir_incoming(header, payload, now);
+            self.bidir_incoming(header, inbound.was_encrypted, payload, now);
             return;
         }
         let Some(decoded) = waypoint::decode(payload) else {
