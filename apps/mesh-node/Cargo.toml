@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 description = "Standalone intranet mesh node: the node itself (run) and the deployment subcommands (detect, import, takeover, rollback) shared by the Agent and the installers."
 
+[features]
+# `anixops-mesh run` accepts an empty address for a user-added network and
+# the kernel chooses it (spec section 15.10.3). Off in release builds until
+# interop case I22 passes; the mesh-e2e and mesh-interop builds turn it on.
+profile-auto-address = ["outbound-mesh/profile-auto-address"]
+
 [dependencies]
 # The node: configuration, protocol and socket driver.
 outbound-mesh = { path = "../../crates/outbound-mesh" }

@@ -136,7 +136,8 @@ fi
 release_ci_gate="${root}/.github/scripts/release-ci-gate.sh"
 need 'run: bash .github/scripts/release-ci-gate.sh' "${release}"
 # Scheduled runs only refresh caches; the release gate never accepts them.
-need 'cron: "47 2 * * *"' "${ci}"
+need 'cron: "0 4 * * *"' "${ci}"
+need 'timezone: "Europe/London"' "${ci}"
 if grep -n 'schedule' "${release_ci_gate}" | grep -v '^\s*[0-9]*:\s*#'; then
   fail "release CI gate must not accept scheduled CI runs"
 fi
