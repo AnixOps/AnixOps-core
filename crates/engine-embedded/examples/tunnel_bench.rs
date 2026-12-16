@@ -55,6 +55,14 @@
 //! `--max-failure-ratio` of the connections fail, or when connections or file
 //! descriptors are left over at the end.
 //!
+//! `server [--rcvbuf-kib N]`: with N > 0 every listener of the server process
+//! gets SO_RCVBUF = N KiB before any connection arrives (accepted sockets
+//! inherit it), and the process fails to start if the kernel grants less. The
+//! 170 ms gate sets it because receiver autotuning on a bursty loopback/netem
+//! path is a harness artefact (the window stalls at 70-230 KB depending on
+//! read timing); a real far-end server is not under test. 0 or absent leaves
+//! the kernel defaults, as the scale and bench jobs run.
+//!
 //! `.github/workflows/perf.yml` runs `run` for a pull request's base and head,
 //! and both scale tests on the head; `.github/workflows/soak.yml` runs `soak`.
 
@@ -76,7 +84,7 @@ mod linux {
     use std::collections::HashMap;
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-    use std::os::fd::RawFd;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -153,11 +161,12 @@ mod linux {
             "scale" => scale(&args),
             "udp-sessions" => udp_sessions(&args),
             "soak" => soak(&args),
-            "server" => server_child(),
+            "server" => server_child(&args),
             "tunnel" => tunnel_child(&args),
             _ => Err(io::Error::other(
                 "usage: tunnel_bench run|scale --tun NAME [--outbound NAME] [--json PATH] \
-                 | tunnel_bench udp-sessions --flows N [--json PATH]",
+                 | tunnel_bench udp-sessions --flows N [--json PATH] \
+                 | tunnel_bench server [--rcvbuf-kib N]",
             )),
         }
     }
@@ -216,10 +225,54 @@ mod linux {
 
     // ---- server process -------------------------------------------------
 
-    fn server_child() -> io::Result<()> {
+    /// Sets SO_RCVBUF on a listening socket (accepted sockets inherit it) and
+    /// fails if the kernel granted less than asked, so a gate never runs with
+    /// a silently capped buffer (`net.core.rmem_max`). Linux reports double.
+    fn set_rcvbuf(fd: RawFd, kib: u64) -> io::Result<()> {
+        let want = (kib * 1024).min(i32::MAX as u64 / 2) as libc::c_int;
+        let size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let set = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&want as *const libc::c_int).cast(),
+                size,
+            )
+        };
+        if set < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut got: libc::c_int = 0;
+        let mut len = size;
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&mut got as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if got < want {
+            return Err(io::Error::other(format!(
+                "SO_RCVBUF capped at {got} bytes, wanted {want} (raise net.core.rmem_max)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn server_child(args: &Args) -> io::Result<()> {
+        let rcvbuf_kib = num(args, "rcvbuf-kib", 0)?;
         // Bound before the runtime: the WireGuard peer's tunnel needs the
         // sink's port and starts its own runtime.
         let sink = TcpListener::bind("127.0.0.1:0")?;
+        if rcvbuf_kib > 0 {
+            set_rcvbuf(sink.as_raw_fd(), rcvbuf_kib)?;
+        }
         sink.set_nonblocking(true)?;
         let sink_addr = sink.local_addr()?;
         let wireguard_port = wireguard_peer(sink_addr)?;
@@ -298,6 +351,9 @@ mod linux {
             let mut ports = vec![format!("sink={}", sink_addr.port())];
             for (name, inbound) in inbounds {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                if rcvbuf_kib > 0 {
+                    set_rcvbuf(listener.as_raw_fd(), rcvbuf_kib)?;
+                }
                 ports.push(format!("{name}={}", listener.local_addr()?.port()));
                 tokio::spawn(serve(
                     listener,
@@ -313,6 +369,9 @@ mod linux {
             }
             // SOCKS5 and HTTP CONNECT share one listener, as in the product.
             let mixed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            if rcvbuf_kib > 0 {
+                set_rcvbuf(mixed.as_raw_fd(), rcvbuf_kib)?;
+            }
             ports.push(format!("mixed={}", mixed.local_addr()?.port()));
             tokio::spawn(inbound_mixed::serve(
                 mixed,

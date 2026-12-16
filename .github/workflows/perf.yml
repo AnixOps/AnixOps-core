@@ -225,6 +225,8 @@ jobs:
             ip tuntap add dev ncb0 mode tun user "$1"
             ip addr add 198.18.0.1/16 dev ncb0
             ip link set ncb0 mtu 1500 up
+            # SO_RCVBUF is capped by rmem_max (default 208 KiB); the harness receivers ask for 8 MiB.
+            sysctl -qw net.core.rmem_max=16777216
             exec sudo -u "$1" python3 .github/scripts/tunnel-window.py
           ' bash "$(id -un)" | tee -a "$GITHUB_STEP_SUMMARY"
 
