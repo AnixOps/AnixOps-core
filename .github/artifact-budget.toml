@@ -47,9 +47,11 @@ source = "openwrt-packages artifact of openwrt.yml run 48285117325, aarch64_cort
 [[artifact]]
 name = "anixops-mesh ARM soft-float packages (cortex-a7, cortex-a9)"
 match = ["anixops-mesh_*_arm_cortex-a7.ipk", "anixops-mesh_*_arm_cortex-a7.apk", "anixops-mesh_*_arm_cortex-a9.ipk", "anixops-mesh_*_arm_cortex-a9.apk"]
-max_bytes = 3913728
-baseline = 3557124
-source = "openwrt-packages artifact of openwrt.yml run 48285117325, arm_cortex-a9.apk (version 0.2.0-r1)"
+max_bytes = 4317184
+baseline = 3923427
+source = "openwrt-packages artifact of openwrt.yml run 49857411019 (PR #737, kernel 0.6 with bidirectional paths), arm_cortex-a9.apk (version 0.2.0-r1)"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the package stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "anixops-mesh ARM hard-float armv7 packages (cortex-a5/a7/a8/a9/a15 with vfp or neon)"
