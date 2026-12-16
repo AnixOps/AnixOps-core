@@ -55,6 +55,10 @@ pub(super) struct ProfileSync {
     links: BTreeMap<u32, ConnId>,
     /// Identity renewal closes all links before the new round can begin.
     awaiting_reconnect: bool,
+    /// An unsupported snapshot answer counts as the interop-verified legacy
+    /// neighbour (spec section 15.10.3 item 4); set by the build, never by a
+    /// remote value.
+    attest_legacy: bool,
     /// The address acquisition state for the status.
     pub(super) status: Option<crate::profile_address::Status>,
     pub(super) runtime: Option<crate::profile_address::Runtime>,
@@ -71,6 +75,13 @@ impl Node {
             self.sync.enable_profile_sync();
         }
         true
+    }
+
+    /// Treat a neighbour that reports the snapshot method unsupported as an
+    /// interop-verified legacy member. The caller sets this from its own
+    /// build, never from anything a peer sent.
+    pub fn attest_legacy_snapshots(&mut self, attested: bool) {
+        self.profile_sync.attest_legacy = attested;
     }
 
     /// Updates automatic address announcements after Profile sync is enabled.
@@ -821,6 +832,9 @@ impl Node {
             }
             Ok(Err(RpcError::InvalidMethod | RpcError::InvalidService)) => {
                 self.sync.snapshot_unsupported(peer, sessions);
+                if self.profile_sync.attest_legacy {
+                    self.sync.attest_i22(peer, sessions);
+                }
             }
             _ => {}
         }
