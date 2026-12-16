@@ -398,7 +398,7 @@ impl Rig {
     /// holds scheduler stalls, which only add time: the minimum does not.
     fn probe_min(&mut self, lab: &Lab, make: impl Fn(u16) -> Vec<u8>) -> (Vec<u8>, Duration) {
         // Path discovery first (the engines may not know the path yet).
-        let (mut last, mut best) = self.probe(lab, |seq| make(seq));
+        let (mut last, mut best) = self.probe(lab, &make);
         for seq in 1000..1000 + SAMPLES {
             while self.reply(lab, Duration::from_millis(20)).is_some() {}
             let began = Instant::now();
