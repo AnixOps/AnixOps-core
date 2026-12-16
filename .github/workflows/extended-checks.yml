@@ -27,7 +27,8 @@ on:
     branches:
       - main
   schedule:
-    # Daily; offset from the nightly CI run at 04:00 London time (03:00 or 04:00 UTC).
+    # Daily; offset from the nightly CI run (ci.yml, workflow_dispatch with nightly=true, dispatched at 04:00
+    # London time by an external task; ci.yml has no schedule because GitHub fires it hours late).
     - cron: "30 3 * * *"
   workflow_dispatch:
   workflow_call:

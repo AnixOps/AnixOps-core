@@ -98,7 +98,8 @@ check_workflow_runs() {
           and (.head_branch == $branch or .head_branch == "main"))) ]
     | group_by([.workflow_id, .event, .head_branch, .head_sha,
         (.path == ".github/workflows/mesh-e2e.yml"
-          and .display_title == "Mesh end-to-end (10 rounds, all scenarios)")])
+          and .display_title == "Mesh end-to-end (10 rounds, all scenarios)"),
+        (.path == ".github/workflows/ci.yml" and .display_title == "CI nightly")])
     | map(max_by([.created_at, .id, .run_attempt]))' <<< "${runs}")"
   # Mesh interop runs on a pull request only with the opt-in `ci:interop` label
   # (docs/mesh-interop.md); unlabelled, its pull_request run is `skipped`. That

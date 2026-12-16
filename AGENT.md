@@ -24,9 +24,9 @@
 ## 合并队列
 
 - `main` 使用 GitHub 合并队列。pull request 和合并队列（`merge_group`）只跑 Linux、Windows 与快速检查，不跑任何 macOS 任务（workspace-smoke / go-build-test / rust-build-test 的 macOS 项、mesh-node-desktop 的 macOS 项、script-runtime-jsc、ios-runtime-static-libs）。
-- macOS 只在每天夜间 `schedule`（伦敦时间 04:00，完整矩阵）和发版验证（tag、`release/*` 推送、`main` 或 `release/*` 上的手动触发）运行；PR、合并队列、普通 `main` push 和其他分支的手动触发一律不跑，也没有标签可以打开它。
+- macOS 只在夜间运行（`ci.yml` 的 `workflow_dispatch`，输入 `nightly=true`，在 `main` 上由外部定时任务每天伦敦时间 04:00 触发；`ci.yml` 不使用 GitHub `schedule`，因为它会晚点 11–19 小时导致 macOS 在白天运行；完整矩阵；手动触发命令：`gh api repos/AnixOps/AnixOps-core/actions/workflows/ci.yml/dispatches -X POST -f ref=main -f 'inputs[nightly]=true'`）和发版验证（tag、`release/*` 推送、`main` 或 `release/*` 上的手动触发）运行；PR、合并队列、普通 `main` push 和其他分支的手动触发一律不跑，也没有标签可以打开它。
 - 夜间 macOS 失败会自动开 issue（标签 `nightly-macos-failure`，列出运行和自上次全绿夜间运行以来合入的 PR），下一次夜间全绿自动关闭；当天修根因，不要重跑掩盖。
-- 发布门禁仍要求同一提交上有非 `schedule` 的完整运行且 macOS 全绿（`main` 或维护分支上的手动运行，或维护分支的 push）；合并队列、`main` push 和夜间运行都没有 macOS，不能当作发版证据。
+- 发布门禁仍要求同一提交上有完整的手动运行（不是夜间运行：夜间运行跳过 Extended checks，门禁按运行名 `CI nightly` 拒绝它）且 macOS 全绿（`main` 或维护分支上的手动运行，或维护分支的 push）；合并队列、`main` push 和夜间运行都没有 macOS，不能当作发版证据。
 - 线程在 PR 其余检查全绿后用自动合并（auto-merge）把 PR 放入队列，不再直接合并；队列里的 PR 失败会被移出队列，修好后重新入队。
 - 队列已验证的同一提交推送到 `main` 后，Linux 和 Windows 照常构建、写入缓存；仅当同一次队列运行有逐项成功记录时，才复用三个不写缓存的协议分片、nftables、Linux 和 Windows 设备与安装测试。证据缺失时重跑。tag、`release/*` 分支和手动触发不复用队列结果。
 

@@ -622,7 +622,7 @@ CI 已支持合并队列（`merge_group` 事件；见 `AGENT.md`「合并队列�
 1. Settings → General → Pull Requests：开启 Allow auto-merge。
 2. Settings → Rules → Rulesets：给 `main` 的规则集开启 Require status checks to pass，只需列入 `CI summary`；并开启 Require merge queue，参数：合并方式 Squash，build concurrency 3，min group size 1，max group size 5，wait time 5 分钟，timeout 120 分钟，只合并不失败的 PR（Only merge non-failing pull requests）。
 
-macOS 与合并队列无关：只在夜间 `schedule` 和发版验证运行，PR 与合并队列不跑；夜间失败由 CI 自动开 `nightly-macos-failure` issue，当天修。
+macOS 与合并队列无关：只在夜间运行（main 上 `ci.yml` 的 `workflow_dispatch`，`nightly=true`，外部定时任务每天伦敦时间 04:00 触发；定时任务停了就手动触发：`gh api repos/AnixOps/AnixOps-core/actions/workflows/ci.yml/dispatches -X POST -f ref=main -f 'inputs[nightly]=true'`）和发版验证运行，PR 与合并队列不跑；夜间失败由 CI 自动开 `nightly-macos-failure` issue，当天修。
 
 ## OpenWrt 签名软件源的一次性设置（机主）
 
