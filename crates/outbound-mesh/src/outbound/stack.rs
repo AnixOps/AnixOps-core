@@ -672,6 +672,9 @@ impl Instance {
             core.failure = None;
             core.run
         };
+        // A restart does not show the address of the run before it.
+        self.snapshot
+            .send_if_modified(|snapshot| self.withdraw_address(snapshot));
         self.changes.send_replace(());
         // The guard is made here and moved into the task, so that it also
         // records the run as stopped when the runtime drops the task before
@@ -887,7 +890,7 @@ impl Instance {
             for member in &mut snapshot.members {
                 changed |= member.authenticated_static_key.take().is_some();
             }
-            changed
+            changed | self.withdraw_address(snapshot)
         });
         core.shutdown = None;
         core.to_driver = None;

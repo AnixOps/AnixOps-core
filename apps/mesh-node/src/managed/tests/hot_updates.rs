@@ -5,13 +5,22 @@ pub(super) fn running_instance(
     tag: &str,
     settings: MeshSettings,
 ) -> (Instance, watch::Receiver<Vec<IpNet>>) {
+    running_instance_with(tag, settings, Snapshot::default())
+}
+
+/// A running network whose node reported `snapshot` last.
+pub(super) fn running_instance_with(
+    tag: &str,
+    settings: MeshSettings,
+    snapshot: Snapshot,
+) -> (Instance, watch::Receiver<Vec<IpNet>>) {
     let (stop, stopped) = oneshot::channel();
     let (native_keys, _keys) = watch::channel(settings.native_keys.clone());
     let (dns, _dns) = watch::channel(settings.dns.clone());
     let (paths, _paths) = watch::channel(settings.paths.clone());
     let (host_groups, _groups) = watch::channel(HostGroupUpdate::default());
     let (route_overrides, overrides) = watch::channel(Vec::new());
-    let (_snapshots, snapshot) = watch::channel(Snapshot::default());
+    let (_snapshots, snapshot) = watch::channel(snapshot);
     let waypoint = WaypointSender::new(settings.bidirectional_waypoint.clone());
     let instance = Instance {
         tag: tag.into(),

@@ -12,7 +12,7 @@ use outbound_mesh::profile_address::{Reason, Status};
 use outbound_mesh::status::{FailureCode, ManagedNetworkStatus};
 use outbound_mesh::{IpNet, MeshSettings};
 
-use crate::serve::Failure;
+use crate::serve::{Failure, HostRoutes};
 use crate::tun::Tun;
 
 /// The private directory of the saved address: next to the configuration,
@@ -44,6 +44,15 @@ fn prepare_in(settings: &mut MeshSettings, dir: PathBuf) -> Result<(), Failure> 
     Ok(())
 }
 
+/// The reason a state directory cannot be used, without its path: what a
+/// managed network's start failure shows reaches the panel.
+fn without_path(failure: &Failure, dir: &Path) -> String {
+    let text = failure.detail();
+    let shown = dir.display().to_string();
+    let reason = text.strip_prefix(&format!("{shown}: ")).unwrap_or(text);
+    reason.replace(&shown, "the state directory")
+}
+
 /// The settings a managed network (`PUT /v1/mesh`) starts with: a network
 /// with an automatic address gets its private state directory `dir`, made
 /// here, in a copy; the instance keeps the requested settings, so that a
@@ -58,7 +67,7 @@ pub fn for_managed<'a>(
     }
     let mut prepared = settings.clone();
     prepare_in(&mut prepared, dir.to_path_buf())
-        .map_err(|failure| (FailureCode::StartRefused, failure.detail().to_owned()))?;
+        .map_err(|failure| (FailureCode::StartRefused, without_path(&failure, dir)))?;
     Ok(Cow::Owned(prepared))
 }
 
@@ -108,20 +117,39 @@ pub struct Follower {
     enabled: bool,
     /// What the interface carries now.
     applied: Option<IpNet>,
+    /// The process's shared host routes and this network's owner name in
+    /// them, when it shares them with other networks.
+    claims: Option<(HostRoutes, String)>,
 }
 
 impl Follower {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new(settings: &MeshSettings, claims: Option<(HostRoutes, String)>) -> Self {
         Self {
-            enabled,
+            enabled: settings.auto_address.is_some(),
             applied: None,
+            claims,
         }
+    }
+
+    /// Tells the other networks of the process which ranges this one holds
+    /// now: the ones its node installed, none once it withdraws them. A
+    /// network that joined without its range (the node had not chosen one)
+    /// would otherwise let another network claim subnets inside it, and the
+    /// reclaim of spec section 15.4 would never happen. Says whether the
+    /// ranges changed.
+    pub fn rejoin(&self, snapshot: &Snapshot) -> bool {
+        let (true, Some((routes, owner))) = (self.enabled, &self.claims) else {
+            return false;
+        };
+        let ranges: Vec<IpNet> = snapshot.own_networks.iter().map(IpNet::trunc).collect();
+        routes.rejoin(owner, &ranges)
     }
 
     #[cfg(target_os = "linux")]
     pub fn follow(&mut self, device: &Tun, snapshot: &Snapshot) {
         use std::net::IpAddr;
 
+        self.rejoin(snapshot);
         if !self.enabled {
             return;
         }
@@ -145,8 +173,9 @@ impl Follower {
 
     /// Other hosts never run an automatic address (see [`prepare`]).
     #[cfg(not(target_os = "linux"))]
-    pub fn follow(&mut self, _device: &Tun, _snapshot: &Snapshot) {
-        let _ = (self.enabled, &self.applied);
+    pub fn follow(&mut self, _device: &Tun, snapshot: &Snapshot) {
+        self.rejoin(snapshot);
+        let _ = &self.applied;
     }
 }
 
@@ -251,6 +280,9 @@ mod tests {
         let refused = for_managed(&settings, &dir).err().unwrap();
         assert_eq!(refused.0, FailureCode::StartRefused);
         assert!(!refused.1.is_empty());
+        // The text reaches the panel: it names no local path.
+        let shown = dir.display().to_string();
+        assert!(!refused.1.contains(&shown), "{}", refused.1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -277,5 +309,45 @@ mod tests {
             Ok(mut settings) => assert!(prepare(&mut settings, &config).is_err()),
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An automatic network joins the shared routes without a range; once
+    /// its node installs one, the other networks of the process learn it.
+    #[test]
+    fn the_range_the_node_chose_reaches_the_other_networks_claims() {
+        let routes = HostRoutes::default();
+        let net = |text: &str| IpNet::parse(text).unwrap();
+        // The address of an overlay network, not a test range.
+        let chosen = net("10.144.0.9/24");
+        let advertised = net("10.144.0.0/25");
+        routes.join("mesh-auto", false, &[]);
+        routes.join("mesh-fixed", false, &[net("10.150.0.0/16")]);
+        let settings = crate::serve::settings_from_json(&text("10.144.9.1/24")).unwrap();
+        // A fixed address never rejoins: nothing to learn.
+        let fixed = Follower::new(&settings, Some((routes.clone(), "mesh-auto".into())));
+        let installed = Snapshot {
+            own_networks: vec![chosen],
+            ..Snapshot::default()
+        };
+        assert!(!fixed.rejoin(&installed));
+        let mut auto = Follower::new(&settings, Some((routes.clone(), "mesh-auto".into())));
+        auto.enabled = true;
+        // Until then another network may hold a subnet inside the range.
+        assert_eq!(routes.claim("mesh-fixed", &[advertised]), [advertised]);
+        assert!(auto.rejoin(&installed));
+        assert!(!auto.rejoin(&installed));
+        assert_eq!(
+            routes.claim_snapshot().owners["mesh-auto"].virtual_ranges,
+            [chosen.trunc()]
+        );
+        // Now it is inside another network's range: no claim, and the one
+        // held is given up.
+        assert!(routes.claim("mesh-fixed", &[advertised]).is_empty());
+        // The node withdrew its address: the range is free again.
+        assert!(auto.rejoin(&Snapshot::default()));
+        assert_eq!(routes.claim("mesh-fixed", &[advertised]), [advertised]);
+        // A network that does not share routes has nothing to tell.
+        auto.claims = None;
+        assert!(!auto.rejoin(&installed));
     }
 }

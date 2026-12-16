@@ -1533,8 +1533,8 @@ pub(crate) async fn serve_with(
     let (snapshots, mut status) = watch::channel(Snapshot::default());
     let (stop, shutdown) = watch::channel(false);
     let claim = host.map(|(routes, owner)| {
-        let mut ranges = vec![settings.address.trunc()];
-        ranges.extend(settings.address_v6.map(|net| net.trunc()));
+        // An automatic family joins when the node installs its address.
+        let ranges = settings.virtual_subnets();
         routes.join(&owner, settings.kind == NetworkKind::Managed, &ranges);
         Claim { routes, owner }
     });
@@ -1594,7 +1594,7 @@ pub(crate) async fn serve_with(
         }
     }));
     let mut installed: Vec<IpNet> = Vec::new();
-    let mut follower = crate::auto_host::Follower::new(settings.auto_address.is_some());
+    let mut follower = crate::auto_host::Follower::new(&settings, others.clone());
     let mut stopping = false;
     let mut wanted: Vec<IpNet> = Vec::new();
     tokio::pin!(until);
