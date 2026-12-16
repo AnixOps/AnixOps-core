@@ -282,7 +282,13 @@ fn forged_inner_ciphertext_never_ends_the_session() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     // 内层失败只计入丢弃，远超 10 次也不拆除 A–W 会话（裁定 W4）。
     for port in 5000..5012 {
-        send_forward(&mut net, &flow, plain(&flow), &request(&flow, port), b"other");
+        send_forward(
+            &mut net,
+            &flow,
+            plain(&flow),
+            &request(&flow, port),
+            b"other",
+        );
         let sends = at_waypoint(&mut net, &flow);
         assert!(to_destination(&mut net, &flow, sends).is_empty());
     }
@@ -638,6 +644,8 @@ fn after_an_ownership_change_the_next_packet_is_refused() {
     let mut info = node.sync.info(b).unwrap().clone();
     info.version += 1;
     info.ipv4 = None;
+    // 编码沿用接收时的原始字节；清空后才会按修改后的字段编码。
+    info.raw.clear();
     let sync = SyncRouteRequest {
         my_peer_id: b,
         my_session_id: 1,

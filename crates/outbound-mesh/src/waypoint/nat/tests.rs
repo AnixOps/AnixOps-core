@@ -283,7 +283,14 @@ fn replies_must_come_from_the_registered_destination() {
     send_udp(&mut table, 5000, t0).unwrap();
     let mut spoofed = udp(remote4(), local4(), (53, 5000));
     assert_eq!(
-        table.reverse(&mut spoofed, local4(), OTHER, |_, _, _| true, usize::MAX, t0),
+        table.reverse(
+            &mut spoofed,
+            local4(),
+            OTHER,
+            |_, _, _| true,
+            usize::MAX,
+            t0
+        ),
         Err(Reject::WrongSender)
     );
     // 另一远端或另一端口的回包不会串到该映射。
