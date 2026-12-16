@@ -367,8 +367,9 @@ async fn measure(
                 .ping_along(target, along, payload, time_left)
                 .await?;
             let current = path(instance, dst, packet_len).await?;
+            // A peer can change even if the visible path stays the same.
             if changes.has_changed().unwrap_or(true)
-                || !original.path.same_route(&current.path)
+                || !original.same_route(&current)
                 || remaining().is_zero()
             {
                 return Err(unavailable());
