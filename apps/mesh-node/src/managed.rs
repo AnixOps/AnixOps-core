@@ -87,10 +87,11 @@ use self::host::update_groups;
 use self::host::HostAlerts;
 use self::host::HostHold;
 use self::report::network_status;
+use crate::auto_host;
 use crate::border::{BorderInstance, Hub, RegionView};
 use crate::region_probe::RegionRuntime;
 use crate::serve::{self, AbortOnDrop, Failure, HostRoutes};
-use crate::tun::{self, Tun};
+use crate::tun::Tun;
 use outbound_mesh::region::directory::RegionSection;
 
 #[cfg(target_os = "linux")]
@@ -1421,19 +1422,10 @@ async fn launch(
     hub: Option<Arc<Hub>>,
     overrides: Vec<IpNet>,
 ) -> Result<Running, (FailureCode, String)> {
-    let (address, address_v6) = tun::addresses(
-        settings.address.address(),
-        settings.address.prefix(),
-        settings
-            .address_v6
-            .map(|address| (address.address(), address.prefix())),
-    )
-    .ok_or_else(|| {
-        (
-            FailureCode::StartRefused,
-            "virtual address families are wrong".to_owned(),
-        )
-    })?;
+    let state = inner.dir.join("addr").join(file_stem(&settings.network_name));
+    let prepared = auto_host::for_managed(settings, &state)?;
+    let settings = &*prepared;
+    let (address, address_v6) = auto_host::interface_addresses(settings)?;
     let interface = (0..)
         .map(|n| format!("{INTERFACE_PREFIX}{n}"))
         .find(|name| !taken.contains(name))

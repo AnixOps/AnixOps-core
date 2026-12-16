@@ -1024,6 +1024,11 @@ jobs:
           cargo clippy --locked -p mesh-node --features profile-auto-address --all-targets -- -D warnings
           cargo test --locked -p mesh-node --features profile-auto-address --lib auto_host
           echo "::endgroup::"
+          echo "::group::node-runtime, anixcore features=[profile-auto-address]"
+          cargo clippy --locked -p node-runtime -p anixcore --features node-runtime/profile-auto-address,anixcore/profile-auto-address --all-targets -- -D warnings
+          cargo test --locked -p node-runtime --features profile-auto-address --lib mesh
+          cargo test --locked -p anixcore --features profile-auto-address
+          echo "::endgroup::"
 
   mesh-node-static:
     name: Mesh node static build

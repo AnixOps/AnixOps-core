@@ -21,6 +21,11 @@ anytls = ["dep:inbound-anytls"]
 naive = ["dep:inbound-naive"]
 reverse_proxy = ["dep:inbound-reverse-proxy"]
 socks = ["dep:inbound-socks"]
+# `PUT /v1/mesh` accepts the empty `node.address` of a user-added network
+# (automatic address) and `GET /v1/status` lists `mesh_auto_address`. Off in
+# release builds (docs/compat-register.md); the mesh node program needs its
+# own `profile-auto-address` to run such a network.
+profile-auto-address = ["outbound-mesh/profile-auto-address"]
 
 [dependencies]
 engine-inbound = { path = "../engine-inbound" }
