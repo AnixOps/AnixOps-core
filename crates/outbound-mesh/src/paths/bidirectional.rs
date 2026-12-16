@@ -318,9 +318,7 @@ pub(super) fn describe(
             }),
         }
     }
-    if let (PathTarget::Peer(address), Plan::Strict(waypoints)) =
-        (entry.path.target, &entry.plan)
-    {
+    if let (PathTarget::Peer(address), Plan::Strict(waypoints)) = (entry.path.target, &entry.plan) {
         let refused = match registration(Target::Peer(address)) {
             Registration::Registered | Registration::Unknown => None,
             Registration::Waiting => Some((Reason::BidirectionalUnavailable, None)),

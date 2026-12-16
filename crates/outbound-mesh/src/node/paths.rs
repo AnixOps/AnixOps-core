@@ -157,6 +157,10 @@ impl Node {
             self.bidirectional_forward(header, payload, now);
             return;
         }
+        if payload.get(1) == Some(&crate::bidir_wire::KIND_PROBE) {
+            self.bidirectional_probe(header, payload, now);
+            return;
+        }
         if matches!(
             payload.get(1),
             Some(&(crate::bidir_wire::KIND_RETURN | crate::bidir_wire::KIND_ERROR))
@@ -206,7 +210,7 @@ impl Node {
             }
             Payload::Echo(echo) => {
                 if payload[3] & BIDIRECTIONAL_ECHO != 0 {
-                    self.paths.count_dropped();
+                    self.bidirectional_echo(from, payload, now);
                     return;
                 }
                 #[cfg(feature = "runtime")]
@@ -320,6 +324,7 @@ impl Node {
             );
             self.originate(probe.waypoints[0], packet_type::WAYPOINT, &payload, now);
         }
+        self.bidirectional_round(rng, now);
     }
 
     /// Replaces the custom paths of this network (spec §17.2.8; already
@@ -329,6 +334,7 @@ impl Node {
         self.settings.paths = paths.clone();
         self.paths.set_paths(paths, now);
         self.bidir_clear(now);
+        self.bidir_diag.samples.clear();
         self.path_round(rng, now);
     }
 

@@ -36,7 +36,7 @@ pub enum Reason {
     Capacity,
     /// 回包超过种类 7 的长度上限。
     Mtu,
-    /// 网关取样（明文种类 9）尚未支持。
+    /// 网关取样（明文种类 9）的校验或诊断映射失败，只计数。
     Sample,
     /// 登记被撤销或替换，但种类 8 代码 1 未能送出（无路由、限速或无会话）。
     Revoked,
@@ -66,6 +66,7 @@ pub fn classify(reject: Reject) -> (Reason, Option<ErrorCode>) {
         Reject::Retired => (Reason::Retired, None),
         Reject::WrongSender => (Reason::Sender, None),
         Reject::Capacity | Reject::RateLimited => (Reason::Capacity, Some(ErrorCode::Capacity)),
+        Reject::Sample => (Reason::Sample, None),
         Reject::TooBig(_) => (Reason::Mtu, None),
     }
 }
@@ -88,6 +89,7 @@ mod tests {
             Reject::NoMapping,
             Reject::Retired,
             Reject::WrongSender,
+            Reject::Sample,
             Reject::TooBig(1),
         ] {
             assert_eq!(classify(reject).1, None);

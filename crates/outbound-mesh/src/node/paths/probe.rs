@@ -144,6 +144,36 @@ impl Node {
         }
     }
 
+    /// Sends a gateway Echo on the route selected for the original
+    /// destination, so a custom path's waypoints are kept (spec §14.1).
+    /// The packet is dropped when the route no longer matches the
+    /// measured one.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn send_route_echo(&mut self, query: PathQuery, now: Instant) {
+        let Some((packet, expected)) = query.echo else {
+            return;
+        };
+        if query.reply.is_closed() {
+            return;
+        }
+        let Some((current, route)) =
+            self.resolve_probe_route(query.destination, query.packet_len, now)
+        else {
+            return;
+        };
+        if !expected.same_route(&current) {
+            return;
+        }
+        let peer = current.peer;
+        match route {
+            PathRoute::Default => self.originate(peer, packet_type::DATA, &packet, now),
+            PathRoute::Encapsulate(waypoints) => self.encapsulate(peer, &waypoints, &packet, now),
+            PathRoute::FirstHop(neighbour) => self.first_hop(peer, neighbour, &packet, now),
+            // 探测路径解析不产生双向路径。
+            PathRoute::Bidirectional(_) => {}
+        };
+    }
+
     fn probe_outbound_route(
         &self,
         peer: u32,

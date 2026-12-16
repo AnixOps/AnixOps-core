@@ -17,6 +17,7 @@ use crate::driver::{Member, Snapshot};
 use crate::net::IpNet;
 use crate::node::RefusalInfo;
 
+use super::auto;
 use super::host::{overlap_source_value, HostSource};
 use super::Failure;
 
@@ -179,6 +180,10 @@ fn snapshot_at(
         "refusedNames": refused_names,
         "tunnel": {
             "routes": tunnel.routes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "addresses": auto::tunnel_addresses(networks)
+                .iter()
+                .map(|net| format!("{}/{}", net.address(), net.prefix()))
+                .collect::<Vec<_>>(),
             "routesVersion": tunnel.routes_version,
             "dns": tunnel_dns(tunnel.dns_domains),
         },
@@ -309,21 +314,7 @@ fn own(view: &NetworkView<'_>, now: SystemTime) -> Value {
             Role::Access => "client",
         }),
     );
-    own.insert(
-        "address".into(),
-        json!(settings.address.address().to_string()),
-    );
-    if let Some(allocated) = settings
-        .address_allocations
-        .as_ref()
-        .and_then(|evidence| evidence.allocated(settings.address.address(), now))
-    {
-        own.insert("addressManaged".into(), json!(allocated));
-    }
-    own.insert(
-        "addressV6".into(),
-        json!(settings.address_v6.map(|net| net.address().to_string())),
-    );
+    auto::own_addresses(view, &mut own, now);
     own.insert("relay".into(), json!(settings.relay));
     if let Some(info) = &settings.region_info {
         own.insert("region".into(), json!(info.code));

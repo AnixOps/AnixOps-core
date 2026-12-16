@@ -5,10 +5,12 @@
 //! `MeshConfig::validate_profile_auto`; the release path still uses
 //! `validate`, which refuses an empty address.
 
+mod private_dir;
 mod runtime;
 mod select;
 mod store;
 
+pub use self::private_dir::ensure_private;
 pub use self::runtime::Runtime;
 
 use std::net::IpAddr;

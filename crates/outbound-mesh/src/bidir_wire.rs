@@ -1,9 +1,11 @@
 //! 双向路径的类型 40 种类 5（去程 Data）、7（回程 Data）、8（双向路径错误）
 //! 的线格式、大小上限与超限反馈，见协议 §17.2.9「线格式」「封装与探测」「超限反馈」。
+//! 种类 6 Probe、带双向标志的 Echo 与网关取样载荷见 [`probe`]。
 //!
 //! 只做编码、解码和无状态检查：不持有会话、登记或映射。去程内层密文用
-//! [`crate::secure::aad`] 以 [`PLAIN_PURPOSE`] 加密。本模块尚未接入数据面，
-//! 双向能力位仍关闭。
+//! [`crate::secure::aad`] 以 [`PLAIN_PURPOSE`] 加密。明文种类 9 的原探测目的地址
+//! 前缀不属于 IP 包：[`Plain::decode`] 之后须用 [`decode_sample_body`] 拆开，
+//! 长度上限用 [`max_sample_echo`]。双向能力位仍关闭。
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -528,6 +530,9 @@ fn too_big_v6(original: &[u8], source: Ipv6Addr, mtu: u16) -> Option<Vec<u8>> {
     out[42..44].copy_from_slice(&checksum.to_be_bytes());
     Some(out)
 }
+
+mod probe;
+pub use probe::*;
 
 #[cfg(test)]
 mod tests;

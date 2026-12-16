@@ -4,7 +4,6 @@
 //! a configuration, and so does a build without the
 //! `outbound-mesh/profile-auto-address` feature (`MeshConfig::validate_host`).
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 use outbound_mesh::driver::Snapshot;
@@ -33,51 +32,10 @@ pub fn prepare(settings: &mut MeshSettings, config: &Path) -> Result<(), Failure
         ));
     }
     let dir = state_dir(config);
-    create_private(&dir)
-        .and_then(|()| check_private(&dir))
+    outbound_mesh::profile_address::ensure_private(&dir)
         .map_err(|error| Failure::Other(format!("{}: {error}", dir.display())))?;
     auto.state_dir = Some(dir);
     Ok(())
-}
-
-#[cfg(unix)]
-fn create_private(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-/// The directory must be a real one (no symbolic link), owned by this user
-/// and closed to everyone else.
-#[cfg(unix)]
-fn check_private(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let meta = std::fs::symlink_metadata(dir)?;
-    if !meta.is_dir() {
-        return Err(io::Error::other("not a plain directory"));
-    }
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    if meta.uid() != unsafe { libc::geteuid() } {
-        return Err(io::Error::other("not owned by the node's user"));
-    }
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::other(
-            "must not be accessible to others (mode 0700)",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_private(_dir: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn create_private(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)
 }
 
 /// Makes the interface carry the address the node installed, or none while
@@ -180,24 +138,6 @@ mod tests {
             }
             Ok(mut settings) => assert!(prepare(&mut settings, &config).is_err()),
         }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_state_directory_must_be_private_and_not_a_link() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("auto-host-dir-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let open = dir.join("open");
-        std::fs::create_dir(&open).unwrap();
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(check_private(&open).is_err());
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(check_private(&open).is_ok());
-        let link = dir.join("link");
-        symlink(&open, &link).unwrap();
-        assert!(check_private(&link).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -417,6 +417,10 @@ impl EmbeddedRuntime {
                 // The profile is adopted now: its mesh networks are
                 // committed only after the tunnel runs.
                 #[cfg(feature = "mesh")]
+                outbound_mesh::outbound::set_state_dir(
+                    self.config.mesh_state_dir.as_deref().map(Into::into),
+                );
+                #[cfg(feature = "mesh")]
                 if let Err(error) = self.mesh.commit() {
                     self.stop();
                     return Err(self.fail(error));
@@ -722,11 +726,25 @@ impl Drop for EmbeddedRuntime {
 /// Mesh config sections this engine accepts that a client must not inject
 /// unless they are listed (spec §15.6 rule 8 for `region_info`). The names
 /// match the `GET /v1/status` features.
+#[cfg(not(feature = "profile-auto-address"))]
 pub const MESH_CONFIG_FEATURES: &[&str] = &[
     "mesh_region_info",
     "mesh_native_keys",
     "mesh_address_allocations",
     "mesh_path_bidirectional",
+];
+
+/// [`MESH_CONFIG_FEATURES`] of a build with the `profile-auto-address`
+/// feature: `mesh_auto_address` says that a user-added network may leave
+/// its virtual address empty, so that the engine chooses it (spec §15.10.3),
+/// and then reports it in `self.addressAcquisition` and `tunnel.addresses`.
+#[cfg(feature = "profile-auto-address")]
+pub const MESH_CONFIG_FEATURES: &[&str] = &[
+    "mesh_region_info",
+    "mesh_native_keys",
+    "mesh_address_allocations",
+    "mesh_path_bidirectional",
+    "mesh_auto_address",
 ];
 
 /// Config sections a local proxy host may accept while staging a network.
@@ -1106,12 +1124,17 @@ mod feature_control_tests {
     fn the_capabilities_say_whether_mesh_networks_are_answered() {
         for mesh in [true, false] {
             let features: Vec<&str> = if mesh {
-                vec![
+                let mut features = vec![
                     "mesh_region_info",
                     "mesh_native_keys",
                     "mesh_address_allocations",
                     "mesh_path_bidirectional",
-                ]
+                ];
+                // Only a build with the feature accepts an empty address.
+                if cfg!(feature = "profile-auto-address") {
+                    features.push("mesh_auto_address");
+                }
+                features
             } else {
                 vec![]
             };
@@ -1132,15 +1155,16 @@ mod feature_control_tests {
             assert_eq!(ask(r#"{"cmd":"traffic"}"#, mesh), None);
         }
         let on = ask(r#"{"cmd":"capabilities"}"#, true).unwrap();
-        assert_eq!(
-            on["capabilities"]["mesh_features"],
-            json!([
-                "mesh_region_info",
-                "mesh_native_keys",
-                "mesh_address_allocations",
-                "mesh_path_bidirectional"
-            ])
-        );
+        let mut listed = vec![
+            "mesh_region_info",
+            "mesh_native_keys",
+            "mesh_address_allocations",
+            "mesh_path_bidirectional",
+        ];
+        if cfg!(feature = "profile-auto-address") {
+            listed.push("mesh_auto_address");
+        }
+        assert_eq!(on["capabilities"]["mesh_features"], json!(listed));
         assert_eq!(
             on["capabilities"]["mesh_features"]
                 .as_array()

@@ -626,6 +626,21 @@ impl Node {
         (id == registration).then_some((target, scope))
     }
 
+    /// 目标当前生效的登记编号，且其末端 W 与目的节点 B 与给定的一致。
+    pub(super) fn bidir_registration(
+        &mut self,
+        target: Target,
+        waypoint: u32,
+        destination: u32,
+        now: Instant,
+    ) -> Option<u64> {
+        let tracked = self.bidir.tracked.get(&target)?;
+        if (tracked.waypoint, tracked.destination) != (waypoint, destination) {
+            return None;
+        }
+        self.bidir_active(target, now).map(|(id, _)| id)
+    }
+
     fn bidir_return(&mut self, from: u32, payload: &[u8], now: Instant) {
         let Some(returned) = bidir_wire::decode_return(payload) else {
             self.bidir.counters.rejected += 1;
@@ -639,6 +654,15 @@ impl Node {
             self.bidir.counters.rejected += 1;
             return;
         };
+        // 网关取样的回显只交给取样表，不进入业务流表。
+        let (destination, registration) = (returned.destination, returned.registration);
+        if self
+            .bidir_diag
+            .samples
+            .reply(from, destination, registration, returned.ip, now)
+        {
+            return;
+        }
         let binding = Binding {
             waypoint: from,
             scope,
