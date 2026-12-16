@@ -9,13 +9,18 @@ use std::time::{Duration, Instant};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::oneshot;
 
-use super::{closed, unreachable_address, Core, Failure, Instance, DRIVER_START_POLL};
+use super::{closed, unreachable_address, Core, Failure, Instance, PathQuery, DRIVER_START_POLL};
 use crate::outbound::ping::{self, ReplyKey};
+use crate::ResolvedProbe;
 
 /// Echo requests of one network waiting for their reply at once.
 const MAX_PINGS: usize = 64;
 type DeliveryError = (IpAddr, u8, u8, u32);
 type EchoResult = Option<DeliveryError>;
+/// The original destination, its packet length and the measured path an
+/// Echo must keep (spec §14.1).
+type Along<'a> = (IpAddr, usize, &'a ResolvedProbe);
+type RouteReply = oneshot::Receiver<Option<ResolvedProbe>>;
 
 pub(super) struct PingWaiter {
     payload: Box<[u8]>,
@@ -98,7 +103,7 @@ impl Instance {
         if self.settings.local_addresses().contains(&dst) {
             return Ok(Duration::ZERO);
         }
-        self.ping_request(dst, (ident, seq), payload, timeout, None)
+        self.ping_request(dst, (ident, seq), payload, timeout, (None, None))
             .await
             .map(|(elapsed, _)| elapsed)
     }
@@ -141,9 +146,32 @@ impl Instance {
             .map_err(|_| io::Error::other("mesh echo identity could not be made"))?;
         let ident = u16::from_be_bytes([identity[0], identity[1]]);
         let seq = u16::from_be_bytes([identity[2], identity[3]]);
-        self.ping_request(dst, (ident, seq), &payload, timeout, Some(limit))
+        self.ping_request(dst, (ident, seq), &payload, timeout, (Some(limit), None))
             .await
             .map(|(_, error)| error)
+    }
+
+    /// Sends an Echo to the subnet gateway `dst` on the route selected for
+    /// `along.0`, keeping a custom path's waypoints, and waits for the
+    /// reply (spec §14.1). `along` is the original destination, its packet
+    /// length and the measured path; the request is dropped if the route
+    /// has changed.
+    pub(in crate::outbound) async fn ping_along(
+        self: &Arc<Self>,
+        dst: IpAddr,
+        along: (IpAddr, usize, &ResolvedProbe),
+        payload: &[u8],
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let mut identity = [0; 4];
+        SystemRandom::new()
+            .fill(&mut identity)
+            .map_err(|_| io::Error::other("mesh echo identity could not be made"))?;
+        let ident = u16::from_be_bytes([identity[0], identity[1]]);
+        let seq = u16::from_be_bytes([identity[2], identity[3]]);
+        self.ping_request(dst, (ident, seq), payload, timeout, (None, Some(along)))
+            .await
+            .map(|_| ())
     }
 
     async fn ping_request(
@@ -152,7 +180,7 @@ impl Instance {
         (ident, seq): (u16, u16),
         payload: &[u8],
         timeout: Duration,
-        limit: Option<u8>,
+        (limit, along): (Option<u8>, Option<Along<'_>>),
     ) -> io::Result<(Duration, EchoResult)> {
         if !self.reaches(dst) {
             return Err(unreachable_address());
@@ -189,8 +217,10 @@ impl Instance {
         };
         let began = Instant::now();
         let deadline = began + timeout;
-        let (run, reply_rx) = self
-            .send_ping(key, packet, payload, request_checksum, deadline)
+        // The route query's reply is unused, but the driver skips a query
+        // whose receiver is gone, so it lives as long as this request.
+        let (run, reply_rx, _route_reply) = self
+            .send_ping(key, packet, payload, request_checksum, (deadline, along))
             .await?;
         let _pending = PendingPing {
             instance: self,
@@ -210,8 +240,8 @@ impl Instance {
         packet: Vec<u8>,
         payload: &[u8],
         request_checksum: Option<u16>,
-        deadline: Instant,
-    ) -> io::Result<(u64, oneshot::Receiver<EchoResult>)> {
+        (deadline, along): (Instant, Option<Along<'_>>),
+    ) -> io::Result<(u64, oneshot::Receiver<EchoResult>, Option<RouteReply>)> {
         // Send and register under the same lock so the first reply can
         // never reach delivery before the waiter is present.
         loop {
@@ -226,10 +256,39 @@ impl Instance {
                         "mesh has too many echo requests waiting",
                     ));
                 }
-                if let Some(to_driver) = &core.to_driver {
-                    to_driver.try_send(packet).map_err(|_| {
-                        io::Error::new(io::ErrorKind::WouldBlock, "mesh link is congested")
-                    })?;
+                let route_reply = match along {
+                    None => match &core.to_driver {
+                        Some(to_driver) => {
+                            to_driver.try_send(packet.clone()).map_err(|_| {
+                                io::Error::new(io::ErrorKind::WouldBlock, "mesh link is congested")
+                            })?;
+                            Some(None)
+                        }
+                        None => None,
+                    },
+                    Some((destination, packet_len, expected)) => match &core.path_queries {
+                        Some(queries) => {
+                            let (reply, keep) = oneshot::channel();
+                            queries
+                                .try_send(PathQuery {
+                                    destination,
+                                    packet_len,
+                                    sample: None,
+                                    echo: Some((packet.clone(), expected.clone())),
+                                    reply,
+                                })
+                                .map_err(|_| {
+                                    io::Error::new(
+                                        io::ErrorKind::WouldBlock,
+                                        "mesh path query queue is full",
+                                    )
+                                })?;
+                            Some(Some(keep))
+                        }
+                        None => None,
+                    },
+                };
+                if let Some(route_reply) = route_reply {
                     let (reply_tx, reply_rx) = oneshot::channel();
                     core.pings.insert(
                         key,
@@ -240,7 +299,7 @@ impl Instance {
                             reply: Some(reply_tx),
                         },
                     );
-                    return Ok((core.run, reply_rx));
+                    return Ok((core.run, reply_rx, route_reply));
                 }
             }
             if Instant::now() >= deadline {
