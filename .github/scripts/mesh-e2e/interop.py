@@ -212,8 +212,20 @@ def start_peer(lab, machine, name, address, **options):
 
 
 def exited(node):
+    """Whether a node ended without being retired: a node a scenario stopped
+    on purpose and left behind is not an unexpected exit."""
+    if getattr(node, "retired", False):
+        return False
     process = getattr(node, "process", None)
     return process is not None and process.poll() is not None
+
+
+def retire_all(lab):
+    """Stops every node of a finished round and marks it as retired, so the
+    exit checks of the next round only watch its own nodes."""
+    for node in lab.nodes:
+        node.stop()
+        node.retired = True
 
 
 def reach(lab, machine, address, timeout=REACH):
@@ -901,8 +913,7 @@ def i22_mixed_selection(lab):
             index += 1
             last = i22_round(lab, index, role, order)
             if (role, order) != ("access", "together"):
-                for node in lab.nodes:
-                    node.stop()
+                retire_all(lab)
     # The original now holds our saved address as a fixed one: after the
     # restart our node must pick another and keep the original's.
     ours_node, ref, ref_m, our_m, boot_wan, network, saved = last
