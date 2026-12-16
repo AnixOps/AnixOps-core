@@ -55,11 +55,12 @@ const OUTSIDE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 20);
 /// One way, per link. A path of two links therefore takes at least four
 /// times this for a round trip; the relays never answer early.
 const LINK: Duration = Duration::from_millis(15);
-/// The short links to the relay that is not on the waypoint path.
-const FAST: Duration = Duration::from_millis(5);
-const SETTLE: Duration = Duration::from_secs(60);
-/// Samples per hop whose smallest round trip is compared (see `probe_min`).
+/// One way, per link, of the faster hub links of the waypoint lab.
+const FAST_LINK: Duration = Duration::from_millis(5);
+/// Probes per hop whose minimum round trip is compared: a scheduler stall
+/// only ever adds time, so the minimum is the least disturbed sample.
 const SAMPLES: u16 = 5;
+const SETTLE: Duration = Duration::from_secs(60);
 const WAIT: Duration = Duration::from_secs(5);
 /// Slack for a bound that the delays make a floor (a reply cannot come
 /// sooner than the injected delay; timers may fire a little early).
@@ -292,9 +293,8 @@ impl Lab {
     fn waypoint() -> Self {
         let mut lab = Self::new();
         let (port_w, port_r) = (free_port(), free_port());
-        let fast = FAST;
-        lab.node(A, None, &[(port_w, LINK), (port_r, fast)], false);
-        lab.node(B, None, &[(port_w, LINK), (port_r, fast)], false);
+        lab.node(A, None, &[(port_w, LINK), (port_r, FAST_LINK)], false);
+        lab.node(B, None, &[(port_w, LINK), (port_r, FAST_LINK)], false);
         lab.node(W, Some(port_w), &[], true);
         lab.node(R, Some(port_r), &[], false);
         lab
@@ -391,26 +391,27 @@ impl Rig {
         unreachable!()
     }
 
-    /// `probe` repeated `samples` times with distinct sequence numbers: the
-    /// first reply and the smallest round trip. Scheduling delay on a busy
-    /// machine only ever adds time, so the minimum converges on the path's
-    /// own round trip where a single sample can be off by tens of
-    /// milliseconds. Every sample's reply must come from the same hop with
-    /// the same ICMP type and code as the first.
-    fn probe_min(
-        &mut self,
-        lab: &Lab,
-        samples: u16,
-        make: impl Fn(u16) -> Vec<u8>,
-    ) -> (Vec<u8>, Duration) {
-        let (first, mut best) = self.probe(lab, &make);
-        for sample in 1..samples {
-            // `probe` counts its attempts from 1 (a few at most); leave room.
-            let (reply, rtt) = self.probe(lab, |attempt| make(sample * 100 + attempt));
-            assert_eq!(icmp(&reply), icmp(&first), "every sample sees the same hop");
-            best = best.min(rtt);
+    /// The smallest round trip of `SAMPLES` probes with fresh sequence
+    /// numbers, and the last reply. Every reply must answer the probe just
+    /// sent (same sequence number), so a late reply of an earlier sample is
+    /// never taken for a later one. Wall-clock time of a single probe also
+    /// holds scheduler stalls, which only add time: the minimum does not.
+    fn probe_min(&mut self, lab: &Lab, make: impl Fn(u16) -> Vec<u8>) -> (Vec<u8>, Duration) {
+        // Path discovery first (the engines may not know the path yet).
+        let (mut last, mut best) = self.probe(lab, &make);
+        for seq in 1000..1000 + SAMPLES {
+            while self.reply(lab, Duration::from_millis(20)).is_some() {}
+            let began = Instant::now();
+            self.send(&make(seq));
+            let reply = self.reply(lab, WAIT).expect("a reply to every sample");
+            let took = began.elapsed();
+            if let Some(answered) = reply_seq(&reply) {
+                assert_eq!(answered, seq, "the reply answers another probe");
+            }
+            best = best.min(took);
+            last = reply;
         }
-        (first, best)
+        (last, best)
     }
 
     fn assert_quiet(&mut self, lab: &Lab) {
@@ -457,6 +458,17 @@ fn icmp(reply: &[u8]) -> (Ipv4Addr, u8, u8) {
         reply[20],
         reply[21],
     )
+}
+
+/// Sequence number of the echo request an ICMP reply answers: its own for an
+/// echo reply, the quoted request's for an error (when enough is quoted).
+fn reply_seq(reply: &[u8]) -> Option<u16> {
+    let at = match reply[20] {
+        0 => 26,
+        _ if reply.len() >= 28 + 28 => 28 + 26,
+        _ => return None,
+    };
+    Some(u16::from_be_bytes([reply[at], reply[at + 1]]))
 }
 
 const TIME_EXCEEDED: (u8, u8) = (11, 0);
@@ -520,9 +532,9 @@ fn a_relayed_path_lists_the_relay_then_the_destination_in_every_mode() {
     for managed in [true, false] {
         let mut rig = Rig::new(&lab, managed);
 
-        let (first, first_rtt) = rig.probe_min(&lab, SAMPLES, |seq| echo(B, 1, seq));
+        let (first, first_rtt) = rig.probe_min(&lab, |seq| echo(B, 1, seq));
         assert_hop(&first, R, &echo(B, 1, 1)[..20]);
-        let (last, last_rtt) = rig.probe_min(&lab, SAMPLES, |seq| echo(B, 2, seq));
+        let (last, last_rtt) = rig.probe_min(&lab, |seq| echo(B, 2, seq));
         let (source, kind, code) = icmp(&last);
         assert_eq!((source, (kind, code)), (B, ECHO_REPLY));
         // Measured, not made up: no sooner than the delays allow, and the
@@ -589,15 +601,14 @@ fn a_dedicated_waypoint_is_the_first_hop_of_a_custom_path() {
     let mut seen = BTreeSet::new();
     for managed in [true, false] {
         let mut rig = Rig::new(&lab, managed);
-        let (first, first_rtt) = rig.probe_min(&lab, SAMPLES, |seq| echo(B, 1, seq));
+        let (first, first_rtt) = rig.probe_min(&lab, |seq| echo(B, 1, seq));
         assert_hop(&first, W, &echo(B, 1, 1)[..20]);
-        let (last, last_rtt) = rig.probe_min(&lab, SAMPLES, |seq| echo(B, 2, seq));
+        let (last, last_rtt) = rig.probe_min(&lab, |seq| echo(B, 2, seq));
         let (source, kind, code) = icmp(&last);
         assert_eq!((source, (kind, code)), (B, ECHO_REPLY));
         assert!(first_rtt >= floor(LINK * 2), "{first_rtt:?}");
-        // The custom path binds only A's way out (A-W-B); B answers on its
-        // own route, at least the short links through R.
-        assert!(last_rtt >= floor(LINK * 2 + FAST * 2), "{last_rtt:?}");
+        // A, W, B out; B, R, A back (paths are outbound only).
+        assert!(last_rtt >= floor(LINK * 2 + FAST_LINK * 2), "{last_rtt:?}");
         assert!(last_rtt > first_rtt, "{first_rtt:?} {last_rtt:?}");
         seen.extend([icmp(&first).0, source]);
         let datagram = udp(B, 1);
