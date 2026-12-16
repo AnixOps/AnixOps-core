@@ -1528,8 +1528,6 @@ pub(crate) async fn serve_with(
         legacy_witness,
     } = updates;
     let mtu = usize::from(settings.mtu);
-    // Only an automatic address moves after startup (a fixed one is set once).
-    let follows_address = settings.auto_address.is_some();
     let (to_node, from_interface) = mpsc::channel::<Vec<u8>>(QUEUE);
     let (to_interface, mut from_node) = mpsc::channel::<Vec<u8>>(QUEUE);
     let (snapshots, mut status) = watch::channel(Snapshot::default());
@@ -1596,7 +1594,7 @@ pub(crate) async fn serve_with(
         }
     }));
     let mut installed: Vec<IpNet> = Vec::new();
-    let mut applied: Option<IpNet> = None;
+    let mut follower = crate::auto_host::Follower::new(settings.auto_address.is_some());
     let mut stopping = false;
     let mut wanted: Vec<IpNet> = Vec::new();
     tokio::pin!(until);
@@ -1675,9 +1673,7 @@ pub(crate) async fn serve_with(
                 }
                 let snapshot = status.borrow_and_update().clone();
                 wanted.clone_from(&snapshot.system_routes);
-                if follows_address {
-                    crate::auto_host::follow(&device, &mut applied, &snapshot);
-                }
+                follower.follow(&device, &snapshot);
                 reconcile(&mut installed, &wanted);
                 if let Some(claim) = &claim {
                     seen = claim.routes.view(&claim.owner);
