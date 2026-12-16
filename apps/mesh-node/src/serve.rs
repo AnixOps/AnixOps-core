@@ -286,7 +286,7 @@ pub fn settings_from_json(text: &str) -> Result<MeshSettings, Failure> {
     let config: MeshConfig =
         serde_json::from_str(text).map_err(|error| Failure::Config(error.to_string()))?;
     config
-        .validate()
+        .validate_host()
         .map_err(|error| Failure::Config(error.into()))
 }
 
@@ -304,7 +304,7 @@ fn busy(conflict: &'static str, what: &str, error: &io::Error) -> Failure {
     }
 }
 
-fn warn(kind: &str, detail: &str) {
+pub(crate) fn warn(kind: &str, detail: &str) {
     eprintln!(
         "{}",
         serde_json::json!({ "warning": kind, "detail": detail })
@@ -321,9 +321,9 @@ fn status_line(snapshot: &Snapshot, interface: &str) -> String {
         "duplicate_id": snapshot.duplicate_id,
         "static_key": snapshot.static_key.as_ref().map(encode_key),
         "not_native": snapshot.not_native,
-        // The last handshake that did not complete, or unencrypted traffic
-        // refused: `null` or `{"code", "address"}` (mesh-status.md,
-        // "握手阶段被拒的记录"). Never carries the network secret.
+        "address_acquisition": snapshot.address_acquisition,
+        // The last refused handshake or unencrypted traffic, `null` or
+        // `{"code", "address"}` (mesh-status.md); never the network secret.
         "refused": snapshot.refusal.map(|info| serde_json::json!({
             "code": info.kind.code(),
             "address": info.remote.map(|address| address.to_string()),
@@ -486,7 +486,8 @@ pub fn static_key(path: &Path) -> Result<KeyPair, Failure> {
 pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| Failure::Config(format!("{}: {error}", path.display())))?;
-    let settings = settings_from_json(&text)?;
+    let mut settings = settings_from_json(&text)?;
+    crate::auto_host::prepare(&mut settings, path)?;
     let (address, address_v6) = tun::addresses(
         settings.address.address(),
         settings.address.prefix(),
@@ -502,8 +503,7 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
         .enable_time()
         .build()
         .map_err(|error| Failure::Other(format!("runtime: {error}")))?;
-    // The key the configuration carries (from the system key store), or
-    // the one kept next to the configuration.
+    // The configuration's key (system key store), or the one next to it.
     let static_key = match &settings.private_key {
         Some(private) => KeyPair::from_private_ref(private),
         None => static_key(&key_path(path))?,
@@ -567,8 +567,7 @@ pub fn run(path: &Path, interface: Option<&str>) -> Result<(), Failure> {
         // Kept until the node stops, then undone before it reports so.
         let mut forwarding = host.forwarder;
         let virtual_subnets = settings.virtual_subnets();
-        // Nothing updates the native key list of a standalone node: the
-        // Agent writes a new configuration and starts it again.
+        // A standalone node's native key list changes only when the Agent restarts it.
         let (_keep, native_keys) = watch::channel(None);
         let (_keep_dns, dns) = watch::channel(settings.dns.clone());
         let (_keep_paths, paths) = watch::channel(Vec::new());
@@ -1595,6 +1594,7 @@ pub(crate) async fn serve_with(
         }
     }));
     let mut installed: Vec<IpNet> = Vec::new();
+    let mut applied: Option<IpNet> = None;
     let mut stopping = false;
     let mut wanted: Vec<IpNet> = Vec::new();
     tokio::pin!(until);
@@ -1673,6 +1673,7 @@ pub(crate) async fn serve_with(
                 }
                 let snapshot = status.borrow_and_update().clone();
                 wanted.clone_from(&snapshot.system_routes);
+                crate::auto_host::follow(&device, &mut applied, &snapshot);
                 reconcile(&mut installed, &wanted);
                 if let Some(claim) = &claim {
                     seen = claim.routes.view(&claim.owner);

@@ -24,14 +24,13 @@ use tokio::time::{interval, sleep, MissedTickBehavior};
 use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
-use self::report::{nat_status, overlaps, refusal_warning};
+use self::report::{member_path_state, nat_status, overlaps, refusal_warning};
 #[cfg(feature = "outbound")]
 pub(crate) use self::start::run_with_path_queries;
 pub(crate) use self::start::PathQuery;
 pub use self::start::{run, run_with_migration, run_with_migration_and_witness};
 use crate::config::{
-    CustomPath, HostGroupUpdate, MeshSettings, PathTarget, Role, RoutePolicy, SecurityMode,
-    Transport,
+    CustomPath, HostGroupUpdate, MeshSettings, Role, RoutePolicy, SecurityMode, Transport,
 };
 use crate::direct;
 use crate::dns::{DnsSettings, Names};
@@ -246,6 +245,9 @@ pub struct Snapshot {
     pub nat: Option<NatStatus>,
     /// Why this node has no virtual address yet; `None` for fixed ones.
     pub address_acquisition: Option<crate::profile_address::Status>,
+    /// This node's virtual addresses with prefixes, IPv4 first; an
+    /// automatic address appears once installed (spec §15.10.3 item 5).
+    pub own_networks: Vec<IpNet>,
     /// The route policy in force (`routing.policy`, `mesh_set_policy`
     /// applied).
     pub route_policy: RoutePolicy,
@@ -1249,28 +1251,7 @@ fn snapshot(node: &Node, local_read: bool) -> Snapshot {
         instance: node.own_info().inst_id.to_string(),
         nat: Some(nat_status(node)),
         address_acquisition: node.profile_status(),
-    }
-}
-
-/// `members[].pathState` and `unreachable` of a member with these
-/// addresses: those of the `to_peer` path to it, if any. `active` is shown
-/// as `custom` and `pending` as `auto`; a member that only a `to_subnet`
-/// path covers stays `auto`.
-fn member_path_state(paths: &[PathStatus], addresses: &[IpAddr]) -> (&'static str, Option<IpAddr>) {
-    let path = paths.iter().find(|path| match path.target {
-        PathTarget::Peer(address) => addresses.contains(&address),
-        PathTarget::Subnet(_) => false,
-    });
-    match path {
-        None => ("auto", None),
-        Some(path) => {
-            let state = match path.state {
-                "active" => "custom",
-                "pending" => "auto",
-                other => other,
-            };
-            (state, path.unreachable)
-        }
+        own_networks: node.own_networks(),
     }
 }
 

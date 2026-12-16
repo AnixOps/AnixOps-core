@@ -23,6 +23,17 @@ impl Node {
             .collect()
     }
 
+    /// This node's virtual addresses with prefixes, IPv4 first. A family
+    /// that still waits for its automatic address has none.
+    pub fn own_networks(&self) -> Vec<IpNet> {
+        let mut own = Vec::new();
+        if !self.settings.auto_pending(true) {
+            own.push(self.settings.address);
+        }
+        own.extend(self.settings.address_v6);
+        own
+    }
+
     /// Whether any direct connection is up.
     pub fn has_neighbours(&self) -> bool {
         !self.neighbours().is_empty()

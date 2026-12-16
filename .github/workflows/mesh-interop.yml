@@ -161,7 +161,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build anixops-mesh and anixcore
-        run: cargo build --locked --release -p mesh-node -p anixcore --bin anixops-mesh --bin anixcore
+        run: cargo build --locked --release -p mesh-node -p anixcore --features mesh-node/profile-auto-address --bin anixops-mesh --bin anixcore
 
       - name: Run interop scenarios
         env:
