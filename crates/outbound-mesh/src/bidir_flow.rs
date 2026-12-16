@@ -339,9 +339,9 @@ impl FlowTable {
         }
     }
 
-    /// 这条正向流是否仍有流表项。
-    pub fn has(&self, flow: &Flow) -> bool {
-        self.flows.contains_key(flow)
+    /// 这条正向流是否仍有未超时的流表项；已超时但尚未回收的项不算。
+    pub fn has(&self, flow: &Flow, now: Instant) -> bool {
+        self.flows.get(flow).is_some_and(|entry| now < entry.deadline)
     }
 
     /// 回收超时项。

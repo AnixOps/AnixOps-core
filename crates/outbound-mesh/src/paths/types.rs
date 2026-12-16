@@ -18,6 +18,10 @@ pub enum Route {
     /// 双向路径：经末端途经点转换（§17.2.9），由 `Node::send_bidirectional` 发送，
     /// 不改走默认路径。
     Bidirectional(BidirectionalRoute),
+    /// 双向路径未生效（等待、回落）：新流按默认选路并固定该流，已转换的流冻结丢弃，
+    /// 由 `Node::route_bidirectional_fallback` 处理（§17.2.9 回落）。`clear` 为真表示
+    /// 原因是授权撤销或缺少能力，须先清除该目的的登记与流。
+    BidirectionalFallback { clear: bool },
 }
 
 /// 一个双向目的当前生效的路径。
@@ -45,6 +49,14 @@ impl Outbound {
         route: Route::Default,
         mss: None,
     };
+
+    /// 双向路径未生效时的选路，见 [`Route::BidirectionalFallback`]。
+    pub(super) const fn bidirectional_fallback(clear: bool) -> Self {
+        Self {
+            route: Route::BidirectionalFallback { clear },
+            mss: None,
+        }
+    }
 }
 
 /// A probe to send: to `waypoints[0]`, carrying the rest.

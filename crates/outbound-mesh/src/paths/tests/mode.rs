@@ -98,7 +98,7 @@ fn bidirectional_falls_back_without_confirmed_capabilities() {
         let out = runtime
             .outbound(address(B), true, B, &[address(B)], &world, now)
             .unwrap();
-        assert_eq!(out.route, Route::Default);
+        assert_eq!(out.route, Route::BidirectionalFallback { clear: true });
         assert_eq!(out.mss, None);
         assert_eq!(runtime.inbound_mss(address(B), true, &[address(B)]), None);
         assert!(runtime.kept_waypoints(B).is_none());
@@ -148,7 +148,7 @@ fn changing_direction_discards_one_way_state_and_rechecks_effective_waypoints() 
     let out = runtime
         .outbound(host, false, B, &owner, &world, now)
         .unwrap();
-    assert_eq!(out.route, Route::Default);
+    assert_eq!(out.route, Route::BidirectionalFallback { clear: false });
     let status = runtime.status(&world, now);
     assert_eq!(status[0].via, config.via);
     assert_eq!(status[0].state, "scoped");
@@ -182,7 +182,7 @@ fn legacy_mode_takes_precedence_when_the_advertiser_is_the_first_waypoint() {
         let out = runtime
             .outbound(host, false, B, &[address(B)], &world, now)
             .unwrap();
-        assert_eq!(out.route, Route::Default);
+        assert_eq!(out.route, Route::BidirectionalFallback { clear: true });
         let status = runtime.status(&world, now);
         assert_eq!(status[0].state, "scoped");
         assert_eq!(status[0].via, config.via);

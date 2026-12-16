@@ -232,6 +232,10 @@ impl PathRuntime {
         let entry: &Entry = entry;
         let holder = match entry.path.target {
             PathTarget::Peer(_) if entry.destination == Some(b) => entry,
+            // 成员的所有者尚未判定或不可达：路径未生效，按流固定默认选路。
+            PathTarget::Peer(_) if entry.destination.is_none() => {
+                return Outbound::bidirectional_fallback(false);
+            }
             PathTarget::Peer(_) => return Outbound::DEFAULT,
             PathTarget::Subnet(_) => match entry.gateways.get(&b) {
                 Some(gateway) => gateway,
@@ -247,7 +251,12 @@ impl PathRuntime {
                 }),
                 mss: None,
             },
-            _ => Outbound::DEFAULT,
+            // 不是 `Strict`：交给节点按流固定模式，不裸走默认选路（§17.2.9 回落）。
+            Plan::Fallback {
+                reason: Reason::BidirectionalUnsupported,
+                ..
+            } => Outbound::bidirectional_fallback(true),
+            _ => Outbound::bidirectional_fallback(false),
         }
     }
 }

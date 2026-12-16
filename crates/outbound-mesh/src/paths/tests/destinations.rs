@@ -72,7 +72,7 @@ fn a_confirmed_member_path_routes_to_the_bidirectional_data_plane() {
     let out = runtime
         .outbound(address(B), true, B, &owner, &world, later)
         .unwrap();
-    assert_eq!(out.route, Route::Default);
+    assert_eq!(out.route, Route::BidirectionalFallback { clear: false });
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn each_gateway_of_a_subnet_path_is_judged_with_its_own_effective_waypoints() {
     let out = runtime
         .outbound(to_b, false, B, &[address(B)], &world, later)
         .unwrap();
-    assert_eq!(out.route, Route::Default);
+    assert_eq!(out.route, Route::BidirectionalFallback { clear: true });
     let out = runtime
         .outbound(to_x, false, X, &[address(X)], &world, later)
         .unwrap();

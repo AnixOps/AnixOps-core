@@ -68,6 +68,10 @@ impl Node {
             // 非容量回落与等待登记按默认选路并固定该流的模式，容量回落才拒绝新流
             // （§17.2.9）。
             PathRoute::Bidirectional(route) => self.route_bidirectional(to, &route, packet, now),
+            // 路径层面未生效：同样按流固定，已转换的流冻结。
+            PathRoute::BidirectionalFallback { clear } => {
+                self.route_bidirectional_fallback(to, clear, packet, now)
+            }
         }
     }
 

@@ -58,6 +58,8 @@ pub struct BidirCounters {
     pub mtu: u64,
     /// 因本地额度、末端容量错误或保持期拒绝的新流。
     pub capacity: u64,
+    /// 已转换的流在回落期间冻结而丢弃的包。
+    pub frozen: u64,
     /// 没有关联、已被拒绝的流的包。
     pub unknown_flow: u64,
     pub no_session: u64,
@@ -126,7 +128,7 @@ impl MtuLimiter {
 #[derive(Default)]
 pub(super) struct Bidir {
     destinations: Destinations,
-    flows: FlowTable,
+    pub(super) flows: FlowTable,
     /// 以默认选路发出首包的流，登记完成后仍保持默认选路。
     pub(super) pins: DefaultPins,
     pub(super) tracked: BTreeMap<Target, Tracked>,
@@ -419,14 +421,58 @@ impl Node {
             BidirSend::Dropped | BidirSend::Refused(Reason::BidirectionalCapacity) => return false,
             BidirSend::Waiting | BidirSend::Refused(_) => {}
         }
-        if let Some(parsed) = &parsed {
-            // 已转换的流在回落期间冻结：丢弃，不改为普通 Data。
-            if self.bidir.flows.has(&parsed.flow) {
-                return false;
-            }
-            // 表满时不固定：这条流可能在回切后改用转换，由末端判断其映射。
-            self.bidir.pins.pin(parsed, now);
+        match &parsed {
+            Some(parsed) => self.bidir_fallback_flow(to, parsed, packet, now),
+            None => self.bidir_default(to, packet, now),
         }
+    }
+
+    /// 路径层面未生效（等待、回落）时的选路（§17.2.9 回落）：已固定的流按默认选路；
+    /// 已转换的流冻结，丢弃而不改为普通 Data；其余新流固定并按默认选路，回切后也
+    /// 不改用转换。`clear` 为真（授权撤销、缺少能力）时先清除该目的的登记与流。
+    pub(super) fn route_bidirectional_fallback(
+        &mut self,
+        to: u32,
+        clear: bool,
+        packet: &[u8],
+        now: Instant,
+    ) -> bool {
+        let Ok(parsed) = packet::parse(packet) else {
+            return self.bidir_default(to, packet, now);
+        };
+        if self.bidir.pins.touch(&parsed, now) {
+            return self.bidir_default(to, packet, now);
+        }
+        if clear {
+            let destination = parsed.flow.dst;
+            let target = if self.is_member_address(destination) {
+                Target::Peer(destination)
+            } else {
+                Target::Subnet(destination)
+            };
+            if let Some(retired) = self.bidir.destinations.remove(target) {
+                self.bidir_retire(retired, now);
+            }
+            self.bidir.tracked.remove(&target);
+        }
+        self.bidir_fallback_flow(to, &parsed, packet, now)
+    }
+
+    /// 冻结已转换的流，其余新流固定并按默认选路。
+    fn bidir_fallback_flow(
+        &mut self,
+        to: u32,
+        parsed: &packet::Parsed,
+        packet: &[u8],
+        now: Instant,
+    ) -> bool {
+        if self.bidir.flows.has(&parsed.flow, now) {
+            self.bidir.counters.frozen += 1;
+            return false;
+        }
+        // 固定表满时这条流不被固定：回切后其非首包在本地没有流表项，会被丢弃，
+        // 不会到达末端。
+        self.bidir.pins.pin(parsed, now);
         self.bidir_default(to, packet, now)
     }
 
@@ -522,6 +568,8 @@ impl Node {
             Forward::Allowed => {}
             Forward::Capacity => {
                 self.bidir.counters.capacity += 1;
+                // 本地额度耗尽与末端容量错误同样报告容量回落并保持 RETRY（§17.2.9）。
+                self.bidir.capacity_holds.insert(target, now + RETRY);
                 return BidirSend::Refused(Reason::BidirectionalCapacity);
             }
             Forward::Unknown | Forward::Refused => {
