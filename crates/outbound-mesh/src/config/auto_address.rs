@@ -211,6 +211,7 @@ mod tests {
             "config_version": 1,
             "network": { "name": "office", "secret": "s3cret", "kind": "legacy" },
             "node": { "address": address, "instance_id": "device-1" },
+            "peers": [{ "server": "peer.example", "port": 40000 }],
         }))
         .unwrap()
     }

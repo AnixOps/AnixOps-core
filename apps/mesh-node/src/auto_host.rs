@@ -58,7 +58,11 @@ fn create_private(dir: &Path) -> io::Result<()> {
 pub fn follow(device: &Tun, applied: &mut Option<IpNet>, snapshot: &Snapshot) {
     use std::net::IpAddr;
 
-    let wanted = snapshot.own_networks.iter().find(|net| net.is_ipv4()).copied();
+    let wanted = snapshot
+        .own_networks
+        .iter()
+        .find(|net| net.is_ipv4())
+        .copied();
     if wanted == *applied {
         return;
     }
@@ -85,6 +89,7 @@ mod tests {
             "config_version": 1,
             "network": { "name": "office", "secret": "s3cret", "kind": "legacy" },
             "node": { "address": address, "role": "full", "instance_id": "device-1" },
+            "peers": [{ "server": "peer.example", "port": 40000 }],
         })
         .to_string()
     }
@@ -115,7 +120,10 @@ mod tests {
             Ok(mut settings) if cfg!(target_os = "linux") => {
                 prepare(&mut settings, &config).unwrap();
                 let auto = settings.auto_address.unwrap();
-                assert_eq!(auto.state_dir.as_deref(), Some(state_dir(&config).as_path()));
+                assert_eq!(
+                    auto.state_dir.as_deref(),
+                    Some(state_dir(&config).as_path())
+                );
                 assert!(state_dir(&config).is_dir());
             }
             Ok(mut settings) => assert!(prepare(&mut settings, &config).is_err()),

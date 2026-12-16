@@ -15,10 +15,10 @@
 //! deployment layer (see [`profile`] and `docs/deploy/mesh-node.md`).
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod auto_host;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod border;
 pub mod cmdline;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub mod auto_host;
 pub mod convert;
 pub mod detect;
 pub mod device;
