@@ -633,8 +633,11 @@ impl Node {
             }
             Forward::Capacity => {
                 self.bidir.counters.capacity += 1;
-                // 本地额度耗尽与末端容量错误同样报告容量回落并保持 RETRY（§17.2.9）。
-                self.bidir.capacity_holds.insert(target, now + RETRY);
+                // 本地额度耗尽与末端容量错误同样报告容量回落并保持 RETRY（§17.2.9）；
+                // 保持期内被拒的新流不延长保持。
+                if allow_new {
+                    self.bidir.capacity_holds.insert(target, now + RETRY);
+                }
                 return BidirSend::Refused(Reason::BidirectionalCapacity);
             }
             Forward::Unknown | Forward::Refused => {
