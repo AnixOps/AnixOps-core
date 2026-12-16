@@ -197,8 +197,21 @@ impl NativeNodeScriptExecutor {
             .arg("--requestHeaders")
             .arg(request_headers)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stdout(Stdio::piped());
+        // PROBE: keep node's stderr per spawn.
+        let probe_seq = SCRIPT_RUNTIME_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let probe_err = std::env::temp_dir().join(format!(
+            "probe-node-stderr-{}-{probe_seq}.txt",
+            std::process::id()
+        ));
+        match std::fs::File::create(&probe_err) {
+            Ok(file) => {
+                command.stderr(Stdio::from(file));
+            }
+            Err(_) => {
+                command.stderr(Stdio::null());
+            }
+        }
         if let HttpMitmPhase::Response = message.phase {
             let response_headers =
                 match serde_json::to_string(&script_headers_to_map(&message.headers)) {
@@ -228,10 +241,37 @@ impl NativeNodeScriptExecutor {
             }
         };
         let started_at = Instant::now();
+        let probe_pid = child.id();
+        let mut probe_snapped = false;
         let output = loop {
+            if !probe_snapped && started_at.elapsed() >= Duration::from_secs(3) {
+                probe_snapped = true;
+                eprintln!(
+                    "PROBE node pid={probe_pid} phase={} still running after 3 s",
+                    script_phase_name(message.phase)
+                );
+                let ps = format!("Get-Process -Id {probe_pid} | Format-List Id,CPU,StartTime,HandleCount,Responding,@{{n='Threads';e={{$_.Threads.Count}}}},@{{n='WaitReasons';e={{($_.Threads | ForEach-Object {{ \"$($_.ThreadState)/$($_.WaitReason)\" }}) -join ' '}}}}; Get-CimInstance Win32_Process -Filter 'ProcessId={probe_pid}' | Format-List ParentProcessId,CommandLine; Get-Process node -ErrorAction SilentlyContinue | Format-Table Id,CPU,StartTime -AutoSize; Get-CimInstance Win32_PerfFormattedData_PerfOS_System | Format-List ProcessorQueueLength");
+                match Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &ps])
+                    .output()
+                {
+                    Ok(out) => eprintln!(
+                        "PROBE snapshot:\n{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                    Err(err) => eprintln!("PROBE snapshot failed: {err}"),
+                }
+            }
             match child.try_wait() {
                 Ok(Some(_)) => match child.wait_with_output() {
-                    Ok(output) => break output,
+                    Ok(output) => {
+                        eprintln!(
+                            "PROBE node pid={probe_pid} ms={}",
+                            started_at.elapsed().as_millis()
+                        );
+                        break output;
+                    }
                     Err(_) => {
                         return script_execution_failed(
                             "native HTTP script runtime could not collect runner output",
@@ -241,6 +281,11 @@ impl NativeNodeScriptExecutor {
                 Ok(None) if started_at.elapsed() >= execution_timeout => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    eprintln!(
+                        "PROBE node pid={probe_pid} TIMED OUT after {:?}; stderr: {}",
+                        started_at.elapsed(),
+                        std::fs::read_to_string(&probe_err).unwrap_or_default()
+                    );
                     return script_execution_failed("native HTTP script runtime timed out");
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(5)),

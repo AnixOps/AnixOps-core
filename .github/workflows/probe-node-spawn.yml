@@ -7,28 +7,86 @@ permissions:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+
+      - name: Verify workspace
+        timeout-minutes: 10
+        shell: bash
+        run: bash .github/scripts/verify-ci-workspace.sh
+
+      - name: Setup Windows C toolchain
+        if: true
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        id: msys2
         with:
-          node-version: 22
-      - name: Environment
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-libsystre
+
+      - name: Configure Windows Rust GNU target
+        if: true
         shell: pwsh
         run: |
-          node --version
-          (Get-Command node).Source
-          try { Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled,AntivirusEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled | Format-List } catch { "no Defender cmdlet: $_" }
-          try { (Get-MpPreference).ExclusionPath } catch {}
-          Get-CimInstance Win32_Processor | Select-Object NumberOfLogicalProcessors
-      - name: Spawn runner sequentially, idle (400)
-        shell: pwsh
-        run: ./.github/probe/spawn.ps1 -Count 400 -Parallel 1
-      - name: Spawn runner, 4 parallel loops (4 x 200)
-        shell: pwsh
-        run: ./.github/probe/spawn.ps1 -Count 200 -Parallel 4
-      - name: Spawn runner sequentially under CPU load (400)
-        shell: pwsh
-        run: ./.github/probe/spawn.ps1 -Count 400 -Parallel 1 -Load 4
+          $MsysRoot = "${{ steps.msys2.outputs.msys2-location }}"
+          $MingwPrefix = Join-Path $MsysRoot "mingw64"
+          "$MingwPrefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "MSYS2_LOCATION=$MsysRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MINGW_PREFIX=$MingwPrefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_BUILD_TARGET=x86_64-pc-windows-gnu" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC_x86_64_pc_windows_gnu=$MingwPrefix\bin\gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AR_x86_64_pc_windows_gnu=$MingwPrefix\bin\ar.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$MingwPrefix\bin\gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            rustup target add x86_64-pc-windows-gnu
+          fi
+
+      # Only main writes Rust caches; pull requests restore them. Per-branch saves
+      # evicted each other under the repository cache quota and left Windows cold.
+      # The Windows entry keeps its own shared key so the GNU target cache stays separate.
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ runner.os == 'Windows' && 'windows-gnu' || '' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+
+      - name: Setup Node script runtime
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Test
+
+      - name: Build engine-native lib tests
+        shell: bash
+        run: cargo test --locked -p engine-native --lib --no-run
+
+      - name: Loop controlled_tls tests (60 rounds)
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 1 60); do
+            out=$(cargo test --locked -p engine-native --lib controlled_tls -- --nocapture 2>&1) || fails=$((fails+1))
+            echo "$out" | grep -E "PROBE.*(still running|TIMED OUT)|^test result" | sed "s/^/round $i: /"
+            if echo "$out" | grep -q "still running"; then echo "$out" | sed -n '/PROBE snapshot/,/ProcessorQueueLength/p'; fi
+            echo "$out" | grep -oE "PROBE node pid=[0-9]+ ms=[0-9]+" | awk -F'ms=' '{print $2}' >> ms.txt
+          done
+          echo "failed rounds: $fails"
+          sort -n ms.txt | awk '{a[NR]=$1} END {print "spawns="NR, "p50="a[int(NR*0.5)], "p99="a[int(NR*0.99)], "max="a[NR]}'
