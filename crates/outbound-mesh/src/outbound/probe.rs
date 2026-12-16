@@ -206,7 +206,7 @@ pub(super) async fn transport_hop(
         return Err(unavailable());
     }
     let settings = instance.settings();
-    if settings.address.is_directed_broadcast(dst) || settings.local_addresses().contains(&dst) {
+    if settings.address.is_directed_broadcast(dst) || instance.local_addresses().contains(&dst) {
         return Ok(None);
     }
     let route = ProbeRoute::read(instance, dst, packet_len, deadline).await?;
@@ -236,7 +236,7 @@ pub(super) async fn ping_hop(
     if hop_limit == 0 || timeout.is_zero() || instance.is_retired() {
         return Err(unavailable());
     }
-    if instance.settings().local_addresses().contains(&dst) {
+    if instance.local_addresses().contains(&dst) {
         return Ok(PingHopReply::Echo);
     }
     let began = Instant::now();

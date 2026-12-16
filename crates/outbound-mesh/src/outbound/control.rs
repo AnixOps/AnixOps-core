@@ -391,7 +391,7 @@ fn check(command: Command) -> Result<Checked, Value> {
         Command::Join { network } => Checked::Join(network),
         Command::Leave { network } => Checked::Leave(network),
         Command::Remove { network } => Checked::Remove(network),
-        Command::Save { config } => match (*config).validate() {
+        Command::Save { config } => match (*config).validate_host() {
             Ok(settings) => Checked::Save(Box::new(settings)),
             Err(detail) => return Err(error("invalid_argument", detail)),
         },
@@ -549,7 +549,7 @@ fn empty_status(routes_version: u64) -> Value {
         "refusedAdvertisements": 0,
         "names": [],
         "refusedNames": [],
-        "tunnel": {"routes": [], "routesVersion": routes_version, "dns": Value::Null},
+        "tunnel": {"routes": [], "addresses": [], "routesVersion": routes_version, "dns": Value::Null},
     })
 }
 
@@ -596,7 +596,7 @@ fn status(
     if collected.is_empty() {
         return match network {
             Some(_) => refused(RegistryError::NotFound),
-            None => empty_status(registry.routes_version(&[], &[])),
+            None => empty_status(registry.routes_version(&[], &[], &[])),
         };
     }
     let views: Vec<NetworkView<'_>> = collected
@@ -651,7 +651,7 @@ fn status(
     }
     let domains = registry.dns_domains_locked();
     let host_sources = registry.host_sources();
-    let routes_version = registry.routes_version(&routes, &domains);
+    let routes_version = registry.tunnel_version(&routes, &domains, &views);
     drop(_read);
     snapshot::snapshot(
         &views[chosen],

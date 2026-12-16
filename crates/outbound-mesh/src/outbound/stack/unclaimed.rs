@@ -11,16 +11,13 @@ impl Instance {
     /// route sync converges) the member may simply not be known yet, and
     /// this node's own addresses are never unclaimed.
     pub(crate) fn is_unclaimed(&self, address: IpAddr) -> bool {
-        if self.settings.local_addresses().contains(&address) {
+        if self.local_addresses().contains(&address) {
             return false;
         }
+        let subnets = self.virtual_subnets();
         let snapshot = self.snapshot.borrow();
         snapshot.view_settled
-            && self
-                .settings
-                .virtual_subnets()
-                .iter()
-                .any(|subnet| subnet.contains(address))
+            && subnets.iter().any(|subnet| subnet.contains(address))
             && !snapshot
                 .members
                 .iter()

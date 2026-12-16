@@ -100,7 +100,7 @@ impl Instance {
         payload: &[u8],
         timeout: Duration,
     ) -> io::Result<Duration> {
-        if self.settings.local_addresses().contains(&dst) {
+        if self.local_addresses().contains(&dst) {
             return Ok(Duration::ZERO);
         }
         self.ping_request(dst, (ident, seq), payload, timeout, (None, None))
@@ -193,12 +193,9 @@ impl Instance {
                 "echo payload does not fit the mesh MTU",
             ));
         }
-        let src = self
-            .settings
-            .local_addresses()
-            .into_iter()
-            .find(|address| address.is_ipv4() == dst.is_ipv4())
-            .ok_or_else(unreachable_address)?;
+        let own = self.local_addresses();
+        let src = own.into_iter().find(|a| a.is_ipv4() == dst.is_ipv4());
+        let src = src.ok_or_else(unreachable_address)?;
         let packet = match limit {
             Some(limit) => ping::echo_request_with_hop_limit(src, dst, ident, seq, payload, limit),
             None => ping::echo_request(src, dst, ident, seq, payload),
