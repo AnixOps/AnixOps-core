@@ -193,6 +193,34 @@ fn oversize_packets_are_dropped_with_a_rate_limited_icmp_and_no_default_route() 
 }
 
 #[test]
+fn icmp_feedback_draws_on_the_process_wide_error_budget() {
+    let mut net = registered();
+    let sized = |len: usize| {
+        let mut packet = request(40000);
+        packet.resize(len, 0);
+        packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        packet[24..26].copy_from_slice(&((len - 20) as u16).to_be_bytes());
+        packet
+    };
+    let oversize = sized(bidir_wire::max_forward_ip(0) + 1);
+    // 路径错误已用完本秒的 64 个额度，ICMP 反馈不再有额度，只计数。
+    let budget = net.nodes[0].paths.error_budget();
+    let now = net.now;
+    assert!((0..64).all(|_| budget.take(now)));
+    assert_eq!(send(&mut net, &oversize), BidirSend::Dropped);
+    assert!(drain(&mut net, 0).is_empty());
+    assert_eq!(net.nodes[0].bidirectional_counters().mtu, 1);
+    // 另一个节点共用同一预算时同样受限；预算一秒后回满。
+    assert!(net.nodes[1].paths.error_budget().take(now));
+    net.nodes[1].paths.share_error_budget(budget);
+    assert!(!net.nodes[1].paths.error_budget().take(now));
+    let later = now + Duration::from_secs(1);
+    let sent = net.nodes[0].send_bidirectional(&route(), &oversize, later);
+    assert_eq!(sent, BidirSend::Dropped);
+    assert_eq!(drain(&mut net, 0).len(), 1);
+}
+
+#[test]
 fn only_flow_starts_are_sent_and_the_table_is_bounded_per_waypoint() {
     let mut net = registered();
     let orphan = tcp(a_addr(), b_addr(), (42000, 443), 0x10);
@@ -294,8 +322,14 @@ fn capacity_error_refuses_new_flows_but_not_confirmed_ones() {
     );
     assert!(drain(&mut net, 0).is_empty());
     assert_eq!(send(&mut net, &request(40001)), BidirSend::Sent);
-    // 保持期过后可以重新建流。
-    let later = net.now + Duration::from_secs(11);
+    // 回落至少 30 秒：临近 30 秒仍拒绝新流，过后可以重新建流。
+    let almost = net.now + Duration::from_secs(29);
+    let sent = net.nodes[0].send_bidirectional(&route(), &request(40003), almost);
+    assert_eq!(
+        sent,
+        BidirSend::Refused(waypoint::Reason::BidirectionalCapacity)
+    );
+    let later = net.now + Duration::from_secs(31);
     let sent = net.nodes[0].send_bidirectional(&route(), &request(40003), later);
     assert_eq!(sent, BidirSend::Sent);
 }
@@ -330,7 +364,14 @@ fn denied_error_withdraws_the_registration_and_registers_again_later() {
         send(&mut net, &request(40000)),
         BidirSend::Refused(waypoint::Reason::BidirectionalDenied)
     );
-    let later = net.now + Duration::from_secs(11);
+    // 拒绝后至少 30 秒才重新登记：临近 30 秒仍被拒绝，过后重新登记。
+    let almost = net.now + Duration::from_secs(29);
+    let sent = net.nodes[0].send_bidirectional(&route(), &request(40000), almost);
+    assert_eq!(
+        sent,
+        BidirSend::Refused(waypoint::Reason::BidirectionalDenied)
+    );
+    let later = net.now + Duration::from_secs(31);
     let sent = net.nodes[0].send_bidirectional(&route(), &request(40000), later);
     assert_eq!(sent, BidirSend::Waiting);
 }

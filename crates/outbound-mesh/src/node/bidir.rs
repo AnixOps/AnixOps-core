@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::bidir_flow::{self, Binding, FlowTable, Forward};
 use crate::bidir_wire::{self, ErrorCode, Plain, PLAIN_DATA, PLAIN_PURPOSE};
+use crate::paths::ErrorBudget;
 use crate::rpc::packet::RpcResponse;
 use crate::rpc::reassembly::Call;
 use crate::secure::aad;
@@ -21,8 +22,9 @@ use crate::waypoint::nat::packet::{self, Proto};
 use crate::waypoint::registration::{Reply, Target};
 use crate::waypoint::Reason;
 
-/// 失败登记的重试间隔，也是末端授权或可用性错误、容量错误后的保持时间。
-const RETRY: Duration = Duration::from_secs(10);
+/// 失败登记的重试间隔，也是末端授权或可用性错误、容量错误后的保持时间：回落至少
+/// 30 秒后才允许重新登记或分配新流（§17.2.9 回落段）。
+const RETRY: Duration = Duration::from_secs(30);
 
 /// 一个双向目的当前生效的路径：有效途经点序列（最后一个是执行转换的 W）与实际目的节点。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,29 +101,19 @@ struct Tracked {
     retry_at: Option<Instant>,
 }
 
-/// 同一（发起方，`bidirectional_mtu`，W）每秒最多一个 ICMP 反馈，全局每秒最多 64 个。
+/// 同一（发起方，`bidirectional_mtu`，W）每秒最多一个 ICMP 反馈；全进程每秒
+/// 最多 64 个，与路径错误共用同一个预算（§17.2.5 第 6 条、§17.2.9）。
 #[derive(Default)]
 struct MtuLimiter {
     last: BTreeMap<u32, Instant>,
-    window: Option<(Instant, u32)>,
 }
 
 impl MtuLimiter {
-    fn allow(&mut self, waypoint: u32, now: Instant) -> bool {
-        let second = Duration::from_secs(1);
-        let recent = |at: &Instant| now.saturating_duration_since(*at) < second;
-        if self.last.get(&waypoint).is_some_and(recent) {
+    fn allow(&mut self, waypoint: u32, budget: &ErrorBudget, now: Instant) -> bool {
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < Duration::from_secs(1);
+        if self.last.get(&waypoint).is_some_and(recent) || !budget.take(now) {
             return false;
         }
-        let (start, used) = match self.window {
-            Some((start, used)) if recent(&start) => (start, used),
-            _ => (now, 0),
-        };
-        if used >= 64 {
-            self.window = Some((start, used));
-            return false;
-        }
-        self.window = Some((start, used + 1));
         self.last.insert(waypoint, now);
         true
     }
@@ -509,7 +501,8 @@ impl Node {
         now: Instant,
     ) -> BidirSend {
         self.bidir.counters.mtu += 1;
-        if self.bidir.mtu.allow(waypoint, now) {
+        let budget = self.paths.error_budget();
+        if self.bidir.mtu.allow(waypoint, &budget, now) {
             let v4 = original[0] >> 4 == 4;
             let source = self
                 .settings

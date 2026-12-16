@@ -10,6 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::ops::Bound;
+#[cfg(not(test))]
+use std::sync::LazyLock;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::config::{CustomPath, PathTarget};
@@ -114,6 +117,42 @@ impl Bucket {
 
     fn is_full(&mut self, now: Instant) -> bool {
         self.level(now) >= self.capacity
+    }
+}
+
+/// The per-second budget of path errors and ICMP feedback of the whole
+/// process (spec §17.2.5 rule 6, §17.2.9): every node of the process
+/// draws on the same bucket, however many network instances run.
+#[derive(Clone)]
+pub(crate) struct ErrorBudget(Arc<Mutex<Bucket>>);
+
+#[cfg(not(test))]
+static PROCESS_BUDGET: LazyLock<ErrorBudget> =
+    LazyLock::new(|| ErrorBudget::new(Instant::now()));
+
+impl ErrorBudget {
+    fn new(now: Instant) -> Self {
+        Self(Arc::new(Mutex::new(Bucket::full(ERROR_RATE, now))))
+    }
+
+    /// The process-wide budget. Test builds hand out a fresh one each time,
+    /// so that concurrent test cases and their simulated clocks do not
+    /// draw on each other.
+    pub(crate) fn process(now: Instant) -> Self {
+        #[cfg(not(test))]
+        {
+            let _ = now;
+            PROCESS_BUDGET.clone()
+        }
+        #[cfg(test)]
+        Self::new(now)
+    }
+
+    pub(crate) fn take(&self, now: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(now)
     }
 }
 
@@ -451,7 +490,7 @@ impl CapCache {
 /// The rate limits of a waypoint on path errors and echoes.
 struct Limits {
     errors_sent: BTreeMap<(u32, u8, u32), Instant>,
-    errors: Bucket,
+    errors: ErrorBudget,
     echo_pairs: BTreeMap<(u32, u32), Bucket>,
     echo_sources: BTreeMap<u32, Bucket>,
     echoes: Bucket,
@@ -461,7 +500,7 @@ impl Limits {
     fn new(now: Instant) -> Self {
         Self {
             errors_sent: BTreeMap::new(),
-            errors: Bucket::full(ERROR_RATE, now),
+            errors: ErrorBudget::process(now),
             echo_pairs: BTreeMap::new(),
             echo_sources: BTreeMap::new(),
             echoes: Bucket::full(ECHO_RATE, now),
@@ -469,7 +508,7 @@ impl Limits {
     }
 
     /// One error a second per (source, code, failed node), 64 a second in
-    /// all (spec §17.2.5 rule 6).
+    /// all for the whole process (spec §17.2.5 rule 6).
     fn error(&mut self, error: &PathError, now: Instant) -> bool {
         let key = (error.origin, error.code as u8, error.failed);
         let second = Duration::from_secs(1);
@@ -819,6 +858,17 @@ impl PathRuntime {
 
     pub fn count_dropped(&mut self) {
         self.counters.dropped += 1;
+    }
+
+    /// The process-wide budget this runtime's path errors draw on; the
+    /// initiator's ICMP feedback shares it (spec §17.2.9).
+    pub(crate) fn error_budget(&self) -> ErrorBudget {
+        self.limits.errors.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn share_error_budget(&mut self, budget: ErrorBudget) {
+        self.limits.errors = budget;
     }
 
     pub fn count_oversize(&mut self) {
@@ -2065,6 +2115,29 @@ mod tests {
             })
             .count();
         assert_eq!(sent, ERROR_RATE as usize);
+    }
+
+    #[test]
+    fn the_error_budget_is_shared_by_every_node_of_the_process() {
+        let t0 = Instant::now();
+        let mut first = Limits::new(t0);
+        let mut second = Limits::new(t0);
+        second.errors = first.errors.clone();
+        let mut sent = 0;
+        for failed in 0..100u32 {
+            for limits in [&mut first, &mut second] {
+                let error = PathError {
+                    code: ErrorCode::NextUnreachable,
+                    origin: A,
+                    destination: B,
+                    failed,
+                };
+                sent += usize::from(limits.error(&error, t0));
+            }
+        }
+        // 两个节点合计不超过每秒 64 个；一秒后预算回满。
+        assert_eq!(sent, ERROR_RATE as usize);
+        assert!(first.errors.take(t0 + Duration::from_secs(1)));
     }
 
     #[test]
