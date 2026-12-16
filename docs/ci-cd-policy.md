@@ -159,7 +159,7 @@ sing-box 的 `naive` 出站要从二进制同目录加载 release 包里的 `lib
 
 CI 的 `concurrency` 只取消同一 pull request 上被新提交取代的旧 run。`main`、tag、手动触发和合并队列（`merge_group`）的 run 不会被取消，保证每个合并提交都有完整的验证结果。
 
-macOS 的运行时机（2026-12-16 决定）：GitHub 托管的 macOS 只在每天夜间 `schedule`（伦敦时间 04:00，完整矩阵）和发版验证（tag、`release/*` 推送、`main` 或 `release/*` 上的手动触发）运行。pull request、合并队列（`merge_group`）、普通 `main` push 和其他分支的手动触发一律不跑，`ci:apple` 标签已取消。`changes` 作业据此输出 `macos`：为 `false` 时 `validation_matrix` 与 `mesh-node-desktop` 里没有 macOS 项，`script-runtime-jsc`、`ios-runtime-static-libs` 跳过，`CI summary` 把它们记为“macOS only runs in the nightly and release validation”；`CI summary` 同时检查 `macos` 与事件一致（夜间和发版验证必须开，其余必须关），不一致即失败。`merge_group` 与 PR 用同一分类（`base_sha..head_sha`），所有选中的 Linux 和 Windows 任务都必须通过。
+macOS 的运行时机（2026-12-16 决定）：GitHub 托管的 macOS 只在夜间运行（`ci.yml` 的 `workflow_dispatch`，输入 `nightly=true`，在 `main` 上由外部定时任务每天伦敦时间 04:00 触发；`ci.yml` 不使用 GitHub `schedule`，因为它会晚点 11–19 小时导致 macOS 在白天运行；完整矩阵；手动触发命令：`gh api repos/AnixOps/AnixOps-core/actions/workflows/ci.yml/dispatches -X POST -f ref=main -f 'inputs[nightly]=true'`）和发版验证（tag、`release/*` 推送、`main` 或 `release/*` 上的手动触发）运行。pull request、合并队列（`merge_group`）、普通 `main` push 和其他分支的手动触发一律不跑，`ci:apple` 标签已取消。`changes` 作业据此输出 `macos`：为 `false` 时 `validation_matrix` 与 `mesh-node-desktop` 里没有 macOS 项，`script-runtime-jsc`、`ios-runtime-static-libs` 跳过，`CI summary` 把它们记为“macOS only runs in the nightly and release validation”；`CI summary` 同时检查 `macos` 与事件一致（夜间和发版验证必须开，其余必须关），不一致即失败。`merge_group` 与 PR 用同一分类（`base_sha..head_sha`），所有选中的 Linux 和 Windows 任务都必须通过。
 
 夜间 macOS 任务失败时，`nightly-macos-issue` 作业开（或追加评论到）标签为 `nightly-macos-failure` 的 issue，列出该次运行和自上一次全绿夜间运行以来合入的 PR；下一次夜间 macOS 全绿时自动评论并关闭。规则：当天修根因。
 
@@ -173,7 +173,7 @@ Linux 和 Windows 仍执行构建、缓存写入、工作区测试、依赖审�
 
 macOS 桌面作业（夜间和发版验证）先构建原生 arm64 程序，再并行构建 Intel 版本和验证原生程序。两个 launchd 测试仍按顺序运行，安装测试保留 8 分钟上限。任一目标或测试失败都会使该次运行失败。
 
-tag、`release/*` 和手动触发均不复用队列结果。`schedule`（每天伦敦时间 04:00，仅默认分支）运行与手动触发相同的平台矩阵（含 macOS）并允许保存缓存。发布门禁（`release-ci-gate`）只接受 `main` 或维护分支上的手动运行、或维护分支的 push，并要求该次运行里 macOS、Linux、Windows 的 Rust `Test` 步骤和 `CI summary` 全部成功；合并队列、`main` push 和 `schedule` 的 run 没有 macOS，不被接受。发版前在候选提交上手动派发完整 CI。
+tag、`release/*` 和手动触发均不复用队列结果。夜间运行（`workflow_dispatch` + `nightly=true`，仅 `main`，外部定时任务每天伦敦时间 04:00 触发，运行名 `CI nightly`）与手动触发相同的平台矩阵（含 macOS）并允许保存缓存和开夜间 issue，但与以前的 `schedule` 运行一样不跑 Extended checks。发布门禁（`release-ci-gate`）只接受 `main` 或维护分支上的手动运行、或维护分支的 push，并要求该次运行里 macOS、Linux、Windows 的 Rust `Test` 步骤和 `CI summary` 全部成功；合并队列和 `main` push 的 run 没有 macOS，夜间运行（运行名 `CI nightly`，跳过 Extended checks，不是手动发布验证）也被门禁拒绝，均不被接受。发版前在候选提交上手动派发完整 CI。
 
 #### 分层 CI（2026-12-06 决定）
 
@@ -211,7 +211,7 @@ tag、`release/*` 和手动触发均不复用队列结果。`schedule`（每天�
   - Rust：`Swatinem/rust-cache` 缓存 cargo registry、git 依赖和 `target/`。key 由 job、runner OS 与架构、rustc
     版本、相关 `CARGO_*` 环境变量、`Cargo.lock`、`Cargo.toml`、`.cargo/config.toml` 与 `rust-toolchain` 决定。
     只有成功的 run 保存缓存。Rust 验证 job 设置 `CARGO_INCREMENTAL=0`。
-  - Rust 缓存只由 `main` 的 push 和 schedule run 写入（`save-if`），pull request 只恢复不保存，避免各 PR 分支在仓库缓存配额内
+  - Rust 缓存只由 `main` 的 push 和夜间运行（`nightly=true` 的手动运行）写入（`save-if`），pull request 只恢复不保存，避免各 PR 分支在仓库缓存配额内
     互相驱逐。Windows 的 `rust-build-test` 使用 `shared-key: windows-gnu`；格式与 clippy 在并行的 `rust-lint` 作业里运行，使用独立的缓存键（`windows-gnu-lint` / `lint`），不再串在 `rust-build-test` 之前。`rust-build-test`、`script-runtime-jsc`、`protocol-features` 和 `reality-interop` 设置 `CARGO_PROFILE_DEV_DEBUG=0`，去掉调试符号以减少编译和链接开销。测试集、debug assertions、溢出检查和发布配置保持不变。
   - CI 工具：`cargo-audit` 通过 `taiki-e/install-action` 安装预编译二进制。
   - Go：`setup-go` 的模块缓存。

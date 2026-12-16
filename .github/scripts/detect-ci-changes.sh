@@ -56,11 +56,9 @@ if [[ "${event_name}" == push && "${ref_type_branch}" == true && "${verified_run
   verified_by_merge_queue="${verified_run_id}"
 fi
 
-if [[ "${event_name}" == "schedule" ]]; then
-  # Nightly run on main: the full matrix like a manual run, macOS included.
-  change_source=schedule
-  mark_full_validation
-elif [[ "${event_name}" == "workflow_dispatch" ]]; then
+if [[ "${event_name}" == "workflow_dispatch" ]]; then
+  # Manual runs, including the nightly run (workflow_dispatch with nightly=true on main, which ci.yml
+  # triggers from an external task at 04:00 London): the full matrix, macOS included on main.
   change_source=workflow_dispatch
   mark_full_validation
 elif [[ "${ref_type}" == "tag" ]]; then
@@ -234,11 +232,11 @@ else
   if [[ "${windows}" == true ]]; then run_windows=true; fi
 fi
 
-# GitHub-hosted macOS runs only in the nightly schedule and in release validation: tags,
-# pushes to release/*, and manual runs on main or release/*. Never on pull_request,
+# GitHub-hosted macOS runs only in the nightly run and in release validation: tags,
+# pushes to release/*, and manual runs on main or release/* (the nightly run is a manual run on main). Never on pull_request,
 # merge_group, ordinary pushes to main or manual runs on other branches.
 macos=false
-if [[ "${event_name}" == schedule || "${ref_type}" == tag ]]; then
+if [[ "${ref_type}" == tag ]]; then
   macos=true
 elif [[ "${ref_type_branch}" == true && "${ref_name}" == release/* &&
         ( "${event_name}" == push || "${event_name}" == workflow_dispatch ) ]]; then

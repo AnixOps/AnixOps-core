@@ -23,12 +23,21 @@ on:
         description: Rehearse the Core 0.5 mesh upgrade/rollback gate on this branch (not release evidence; ignored on release/0.5)
         type: boolean
         default: false
-  # Nightly full run on main, the only scheduled macOS run: it covers everything merged
-  # during the day, keeps the macOS caches warm, and a failure opens an issue
-  # (nightly-macos-issue job).
-  schedule:
-    - cron: "0 4 * * *"
-      timezone: "Europe/London"
+      # Nightly full run on main, the only non-release macOS run: it covers everything merged
+      # during the day, keeps the macOS caches warm, and a failure opens an issue
+      # (nightly-macos-issue job). An external scheduled task dispatches it every day at 04:00
+      # London time; there is deliberately no `schedule:` trigger because GitHub fired it
+      # 11-19 hours late, so macOS ran in the daytime (AGENT.md「合并队列」).
+      nightly:
+        description: "Run as the nightly validation (04:00 London, triggered externally): same jobs, caches and failure issues as the former schedule run"
+        type: boolean
+        default: false
+
+# A nightly dispatch on main is named "CI nightly"; every other run keeps its default name. The runs
+# API does not expose dispatch inputs, so nightly-macos-issue.sh finds earlier nightlies by this name.
+# release-ci-gate.sh rejects this name: the nightly skips Extended checks (as the former schedule run did), so it is
+# not a manual release validation.
+run-name: ${{ inputs.nightly && github.ref == 'refs/heads/main' && 'CI nightly' || '' }}
 
 permissions:
   contents: read
@@ -436,7 +445,7 @@ jobs:
           grep -qx 'full_matrix=false' "${apple_output}"
           grep -Fqx 'validation_matrix={"include":[{"os":"macos-26","timeout":40}]}' "${apple_output}"
 
-          # macOS only in the nightly schedule and release validation. An Apple-only change
+          # macOS only in the nightly run and release validation. An Apple-only change
           # classifies as apple=true everywhere, but selects a macOS runner only there.
           pr_apple_head="${head_sha}"
           pr_apple_base="${base_sha}"
@@ -522,12 +531,13 @@ jobs:
           grep -qx 'full_matrix=true' "${contracts_output}"
 
           # Nightly run: the full matrix with macOS, never verified by the queue.
-          schedule_output="${fixture}/schedule.output"
-          classify_event schedule "${schedule_output}" REF_NAME=main VERIFIED_RUN_ID=123456
-          grep -qx 'change_source=schedule' "${schedule_output}"
-          grep -qx 'full_matrix=true' "${schedule_output}"
-          grep -qx 'macos=true' "${schedule_output}"
-          grep -qx 'verified_by_merge_queue=' "${schedule_output}"
+          # It is a workflow_dispatch with nightly=true on main, classified like any manual run on main.
+          nightly_output="${fixture}/nightly.output"
+          classify_event workflow_dispatch "${nightly_output}" REF_NAME=main VERIFIED_RUN_ID=123456
+          grep -qx 'change_source=workflow_dispatch' "${nightly_output}"
+          grep -qx 'full_matrix=true' "${nightly_output}"
+          grep -qx 'macos=true' "${nightly_output}"
+          grep -qx 'verified_by_merge_queue=' "${nightly_output}"
           # A verified run id is ignored outside a push to a branch.
           pr_verified_output="${fixture}/pr-verified.output"
           classify_event pull_request "${pr_verified_output}" VERIFIED_RUN_ID=123456
@@ -810,7 +820,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ runner.os == 'Windows' && 'windows-gnu-lint' || 'lint' }}
-          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) && github.ref == 'refs/heads/main' }}
 
       - name: Setup Node script runtime
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -911,7 +921,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ runner.os == 'Windows' && 'windows-gnu' || '' }}
-          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) && github.ref == 'refs/heads/main' }}
 
       - name: Setup Node script runtime
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -972,7 +982,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Share the existing cache across shards and keep a single writer.
-          save-if: ${{ matrix.shard == 'mesh' && (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+          save-if: ${{ matrix.shard == 'mesh' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) && github.ref == 'refs/heads/main' }}
 
       - name: Lint and test each protocol feature alone
         shell: bash
@@ -1090,7 +1100,7 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) && github.ref == 'refs/heads/main' }}
 
       - name: Check installer scripts
         shell: bash
@@ -1330,7 +1340,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: mesh-node-${{ matrix.label }}
-          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) && github.ref == 'refs/heads/main' }}
 
       - name: Build both macOS targets and test device service and node installer (launchd)
         if: runner.os == 'macOS'
@@ -1533,7 +1543,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: script-runtime-jsc
-          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) && github.ref == 'refs/heads/main' }}
 
       # The iOS script binding must pass the same $-API conformance fixtures as
       # QuickJS (only the heap-limit fixture may be skipped), and its watchdog
@@ -1653,7 +1663,7 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) && github.ref == 'refs/heads/main' }}
 
       - name: Build interop tests
         shell: bash
@@ -1765,7 +1775,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ios-runtime
-          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) && github.ref == 'refs/heads/main' }}
 
       # The AnixOps/anixops-net iOS and macOS apps link these static libraries through
       # the C headers below; the kernel only guarantees that they build for the iPhone.
@@ -1800,14 +1810,14 @@ jobs:
   # HTTP/2 MITM fuzz and the third-party client interop (node-runtime client_interop)
   # live in extended-checks.yml, which runs nightly and before every tag
   # (docs/ci-cd-policy.md「分层 CI」). Pull requests and the merge queue do not wait
-  # for them; tags, release/* branches and manual runs run them here, in full.
+  # for them; tags, release/* branches and manual runs (not the nightly dispatch) run them here, in full.
   extended-checks:
     name: Extended checks
     needs:
       - policy-fast
     if: >-
       ${{
-        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'workflow_dispatch' && !(inputs.nightly && github.ref == 'refs/heads/main')) ||
         (
           github.event_name == 'push' &&
           (startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/release/'))
@@ -1867,6 +1877,9 @@ jobs:
           VERIFIED_BY_MERGE_QUEUE: ${{ needs.changes.outputs.verified_by_merge_queue }}
           VERIFIED_TESTS: ${{ needs.changes.outputs.verified_tests }}
           EVENT_NAME: ${{ github.event_name }}
+          # A dispatch with nightly=true on main (the nightly run) skips Extended checks, as the former schedule run
+          # did (extended-checks.yml has its own nightly schedule), and is therefore no release evidence.
+          NIGHTLY: ${{ github.event_name == 'workflow_dispatch' && inputs.nightly && github.ref == 'refs/heads/main' }}
           DETECTED_GO: ${{ needs.detect-projects.outputs.go }}
           DETECTED_RUST: ${{ needs.detect-projects.outputs.rust }}
           RESULT_CHANGES: ${{ needs.changes.result }}
@@ -1918,8 +1931,8 @@ jobs:
             reality_interop_required=true
           fi
           # Fuzz and client interop run in extended-checks.yml; this workflow runs them only
-          # for manual runs, tags and release/* branches (every other event: nightly + tag gate).
-          if [[ "${EVENT_NAME}" == workflow_dispatch ||
+          # for manual runs (not the nightly), tags and release/* branches (every other event: nightly + tag gate).
+          if [[ ("${EVENT_NAME}" == workflow_dispatch && "${NIGHTLY}" != true) ||
                 ("${EVENT_NAME}" == push && ("${GITHUB_REF}" == refs/tags/* || "${GITHUB_REF}" == refs/heads/release/*)) ]]; then
             extended_required=true
           fi
@@ -1934,11 +1947,11 @@ jobs:
           failed_jobs=()
           gate_failures=()
 
-          # GitHub-hosted macOS runs only in the nightly schedule and release validation (tags,
+          # GitHub-hosted macOS runs only in the nightly run and release validation (tags,
           # release/* pushes, manual runs on main or release/*). In those runs it must be on;
           # everywhere else it must be off. Either mismatch fails the gate.
           macos_expected=false
-          if [[ "${EVENT_NAME}" == schedule || "${GITHUB_REF}" == refs/tags/* ||
+          if [[ "${GITHUB_REF}" == refs/tags/* ||
                 ("${GITHUB_REF}" == refs/heads/release/* && ("${EVENT_NAME}" == push || "${EVENT_NAME}" == workflow_dispatch)) ||
                 ("${GITHUB_REF}" == refs/heads/main && "${EVENT_NAME}" == workflow_dispatch) ]]; then
             macos_expected=true
@@ -2115,7 +2128,7 @@ jobs:
             exit 1
           fi
 
-  # Nightly macOS failures (the only scheduled macOS run): one issue (label nightly-macos-failure) naming
+  # Nightly macOS failures (the nightly dispatch is the only non-release macOS run): one issue (label nightly-macos-failure) naming
   # this run and the pull requests merged since the last green nightly, rule "当天修根因"; the next green
   # nightly comments and closes it (nightly-macos-issue.sh).
   nightly-macos-issue:
@@ -2129,7 +2142,7 @@ jobs:
       - mesh-node-desktop
       - script-runtime-jsc
       - ios-runtime-static-libs
-    if: ${{ always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.nightly && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       actions: read

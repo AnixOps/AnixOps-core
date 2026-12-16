@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Nightly macOS report for ci.yml (AGENT.md「合并队列」: macOS 只在夜间 schedule 和发版验证运行).
-# Run in the schedule run of ci.yml, after the macOS jobs finished:
+# Nightly macOS report for ci.yml (AGENT.md「合并队列」: macOS 只在夜间运行（main 上的 workflow_dispatch，nightly=true）和发版验证运行).
+# Run in the nightly run of ci.yml (workflow_dispatch with nightly=true on main, run name "CI nightly"), after the macOS jobs finished:
 #   - a macOS job of this run failed: open (or comment on) the issue labelled `nightly-macos-failure`; it names this
 #     run and the pull requests merged since the last green nightly. Rule: 当天修根因.
 #   - all macOS jobs passed: comment on and close the open issue.
@@ -35,8 +35,8 @@ fi
 
 # Pull requests merged since the last green nightly (older runs and this one excluded).
 last_green="$(gh api --method GET "repos/${REPO}/actions/workflows/ci.yml/runs" \
-  -f branch=main -f event=schedule -f status=success -f per_page=20 \
-  --jq "[.workflow_runs[] | select(.id != ${RUN_ID})] | first | .head_sha // empty" 2> /dev/null || true)"
+  -f branch=main -f status=success -f per_page=50 \
+  --jq "[.workflow_runs[] | select(.id != ${RUN_ID} and (.event == \"schedule\" or (.event == \"workflow_dispatch\" and .display_title == \"CI nightly\")))] | first | .head_sha // empty" 2> /dev/null || true)"
 if [[ -n "${last_green}" ]]; then
   commits="$(gh api --method GET "repos/${REPO}/compare/${last_green}...${SHA}" --jq '.commits[].sha' 2> /dev/null || true)"
   scope="自上一次全绿的夜间运行（${last_green:0:7}）之后"
@@ -66,7 +66,7 @@ body="夜间 macOS 任务失败：${failed}
 - 运行：${RUN_URL}
 - 嫌疑 PR（${scope}合入的）：
 ${suspects:-- 未能确定}
-规则：**当天修根因**。macOS 不在 PR 和合并队列里运行，所以这里是唯一的发现点；不要重跑掩盖，也不要放宽断言、容差或超时。下一次夜间 macOS 全绿时会自动在此评论并关闭这条 issue。发版需要完整的非 schedule 运行里 macOS 全绿。"
+规则：**当天修根因**。macOS 不在 PR 和合并队列里运行，所以这里是唯一的发现点；不要重跑掩盖，也不要放宽断言、容差或超时。下一次夜间 macOS 全绿时会自动在此评论并关闭这条 issue。发版需要一个完整的手动运行（不是夜间运行）里 macOS 全绿。"
 
 gh api --method POST "repos/${REPO}/labels" -f name="${label}" -f color=B60205 \
   -f description="夜间 macOS 任务失败；当天修根因" > /dev/null 2>&1 || true

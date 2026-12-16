@@ -135,14 +135,24 @@ if awk '/^  [a-z-]+:/{job=$1} /runs-on: macos/{print job}' "${ci}" | grep -vxE '
 fi
 release_ci_gate="${root}/.github/scripts/release-ci-gate.sh"
 need 'run: bash .github/scripts/release-ci-gate.sh' "${release}"
-# Scheduled runs only refresh caches; the release gate never accepts them.
-need 'cron: "0 4 * * *"' "${ci}"
-need 'timezone: "Europe/London"' "${ci}"
+# The nightly run is a workflow_dispatch with nightly=true on main, triggered every day at 04:00
+# London time by an external task. ci.yml has no `schedule:` trigger: GitHub fired it 11-19 hours
+# late, so macOS ran in the daytime.
+if grep -nE '^[[:space:]]*schedule:' "${ci}"; then
+  fail "ci.yml must not have a schedule trigger (the nightly is a dispatch with nightly=true)"
+fi
+need 'nightly:' "${ci}"
+need 'Run as the nightly validation (04:00 London, triggered externally)' "${ci}"
+need "run-name: \${{ inputs.nightly && github.ref == 'refs/heads/main' && 'CI nightly' || '' }}" "${ci}"
+# The release gate never accepts the nightly run (it skips Extended checks) or a schedule run.
 if grep -n 'schedule' "${release_ci_gate}" | grep -v '^\s*[0-9]*:\s*#'; then
   fail "release CI gate must not accept scheduled CI runs"
 fi
-# Every cache save that main's push run does must also be done by the scheduled run.
-if grep -n 'save-if:' "${ci}" | grep "refs/heads/main" | grep -v "github.event_name == 'schedule'"; then
-  fail "a cache save-if in ci.yml does not allow the scheduled run"
+need '"CI nightly"' "${release_ci_gate}"
+# Every cache save that main's push run does must also be done by the nightly run.
+if grep -n 'save-if:' "${ci}" | grep "refs/heads/main" | grep -v "github.event_name == 'workflow_dispatch' && inputs.nightly"; then
+  fail "a cache save-if in ci.yml does not allow the nightly run"
 fi
+# The nightly failure issue runs only in the nightly run.
+need "if: \${{ always() && github.event_name == 'workflow_dispatch' && inputs.nightly && github.ref == 'refs/heads/main' }}" "${ci}"
 echo "Merge queue contracts passed."

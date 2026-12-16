@@ -10,8 +10,11 @@ test -f docs/architecture/release-ci-gate-execution-validation-contract.md
 # main nor a merge queue run has it. The accepted run is therefore a manual run on main
 # or the maintenance branch, or a push to the maintenance branch, in which macOS is green:
 # the Rust Test step on macOS, Linux and Windows must all have succeeded in the same
-# attempt as "CI summary". Merge queue, main push and schedule runs never count; a
-# release needs a full run with macOS green (dispatch full CI on the candidate commit).
+# attempt as "CI summary". Merge queue and main push runs never count, and neither does the
+# nightly run (a dispatch with nightly=true on main, run name "CI nightly"): it has the
+# manual-run matrix but skips Extended checks, as the former schedule run did, so it is not
+# a manual release validation. A release needs a full run with macOS green (dispatch full CI
+# on the candidate commit, without nightly).
 [[ "${RELEASE_VERSION}" =~ ^v([0-9]+)\.([0-9]+)\. ]]
 maintenance_branch="release/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
 
@@ -53,6 +56,7 @@ matching_runs="$(jq -c --arg sha "${RELEASE_SHA}" --arg repo "${RELEASE_REPOSITO
         (.head_branch == "main" and .event == "workflow_dispatch")
         or (.head_branch == $maintenance and (.event == "push" or .event == "workflow_dispatch"))
       )
+    | select((.display_title // "") != "CI nightly")
     | select(.head_sha == $sha)
     | select(.status == "completed")
     | select(.conclusion == "success")

@@ -111,13 +111,15 @@ expect_rejection 'docs-only CI summary'
 expect_gate_rejection 'docs-only CI summary without macOS'
 
 # Only a manual run on main or a run on the maintenance branch with macOS green counts;
-# merge queue, push to main and nightly runs never have macOS and are never accepted.
+# merge queue and push to main never have macOS, and the nightly run (a dispatch named "CI nightly")
+# skips Extended checks, so none of them is accepted.
 write_jobs 4 1 "${mesh04[@]}"
-for kind in "main push" "main merge_group" "main schedule"; do
+for kind in "main push" "main merge_group" "main schedule" "main nightly"; do
   case "${kind}" in
     "main push") write_runs "$(run_metadata 4 main push 1)" ;;
     "main merge_group") write_runs "$(run_metadata 4 gh-readonly-queue/main/pr-7-abc merge_group 1)" ;;
     "main schedule") write_runs "$(run_metadata 4 main schedule 1)" ;;
+    "main nightly") write_runs "$(run_metadata 4 main workflow_dispatch 1 | jq -c '. + {display_title: "CI nightly"}')" ;;
   esac
   expect_gate_rejection "${kind} run"
 done
