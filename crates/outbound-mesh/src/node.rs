@@ -459,6 +459,7 @@ pub struct Node {
     registration_limit: registration::RegistrationLimiter,
     /// 双向路径的发起端状态（§17.2.9）。
     bidir: bidir::Bidir,
+    bidir_diag: crate::bidir_probe::Diagnostics,
     /// 本节点主动连接的成员及其连接状态（§20.2）。
     direct: Connector,
     /// The listeners the driver bound, with their actual ports.
@@ -840,6 +841,7 @@ impl Node {
             authority: registration::WaypointAuthority::shared(&settings.bidirectional_waypoint),
             registration_limit: registration::RegistrationLimiter::default(),
             bidir: bidir::Bidir::default(),
+            bidir_diag: crate::bidir_probe::Diagnostics::default(),
             direct: Connector::new(direct::always_attempts(settings.kind, settings.role))
                 .with_p2p(settings.p2p),
             listeners: Vec::new(),

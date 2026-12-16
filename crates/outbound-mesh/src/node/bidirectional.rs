@@ -3,7 +3,10 @@
 //! 种类 5：中间途经点只转发 A–W 密文；末端 W 用与 A 的会话以 `mesh-bidir-v1`
 //! 解密，核对登记与授权后转换，再以自身为发送节点发出普通 Data，不经自定义
 //! 路径匹配。回程：来自 B 的 Data 在本地交付前查转换表，命中则还原后以种类 7
-//! 送回 A。种类 7、8 由发起端处理，种类 6 与网关取样尚未接入。
+//! 送回 A。种类 7、8 由发起端处理；种类 6 见 `probe`，网关取样（明文种类 9）见 `sample`。
+
+mod probe;
+mod sample;
 
 use super::*;
 use crate::bidir_wire::{self, ErrorCode, Forward, Plain};
@@ -177,9 +180,6 @@ impl Node {
         if (plain.origin, plain.waypoint, plain.destination) != (origin, local, destination) {
             return self.bidirectional_drop(Reason::Malformed);
         }
-        if plain.kind != bidir_wire::PLAIN_DATA {
-            return self.bidirectional_drop(Reason::Sample);
-        }
         let lease = self
             .waypoint_authority()
             .leases
@@ -193,6 +193,10 @@ impl Node {
         });
         if !valid {
             return self.bidirectional_drop(Reason::Registration);
+        }
+        if plain.kind == bidir_wire::PLAIN_SAMPLE {
+            // 诊断取样失败只计数，不发种类 8、不触发业务回落。
+            return self.terminate_sample(header, &plain, ip, identity, now);
         }
         if self.next_hop_conn(destination, false).is_none() {
             self.bidirectional_drop(Reason::Route);
