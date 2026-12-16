@@ -56,6 +56,8 @@ const OUTSIDE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 20);
 /// times this for a round trip; the relays never answer early.
 const LINK: Duration = Duration::from_millis(15);
 const SETTLE: Duration = Duration::from_secs(60);
+/// Samples per hop whose smallest round trip is compared (see `probe_min`).
+const SAMPLES: u16 = 5;
 const WAIT: Duration = Duration::from_secs(5);
 /// Slack for a bound that the delays make a floor (a reply cannot come
 /// sooner than the injected delay; timers may fire a little early).
@@ -387,6 +389,28 @@ impl Rig {
         unreachable!()
     }
 
+    /// `probe` repeated `samples` times with distinct sequence numbers: the
+    /// first reply and the smallest round trip. Scheduling delay on a busy
+    /// machine only ever adds time, so the minimum converges on the path's
+    /// own round trip where a single sample can be off by tens of
+    /// milliseconds. Every sample's reply must come from the same hop with
+    /// the same ICMP type and code as the first.
+    fn probe_min(
+        &mut self,
+        lab: &Lab,
+        samples: u16,
+        make: impl Fn(u16) -> Vec<u8>,
+    ) -> (Vec<u8>, Duration) {
+        let (first, mut best) = self.probe(lab, &make);
+        for sample in 1..samples {
+            // `probe` counts its attempts from 1 (a few at most); leave room.
+            let (reply, rtt) = self.probe(lab, |attempt| make(sample * 100 + attempt));
+            assert_eq!(icmp(&reply), icmp(&first), "every sample sees the same hop");
+            best = best.min(rtt);
+        }
+        (first, best)
+    }
+
     fn assert_quiet(&mut self, lab: &Lab) {
         assert!(self.reply(lab, Duration::from_millis(300)).is_none());
         assert!(self.forwarded.try_recv().is_err(), "nothing is released");
@@ -494,9 +518,9 @@ fn a_relayed_path_lists_the_relay_then_the_destination_in_every_mode() {
     for managed in [true, false] {
         let mut rig = Rig::new(&lab, managed);
 
-        let (first, first_rtt) = rig.probe(&lab, |seq| echo(B, 1, seq));
+        let (first, first_rtt) = rig.probe_min(&lab, SAMPLES, |seq| echo(B, 1, seq));
         assert_hop(&first, R, &echo(B, 1, 1)[..20]);
-        let (last, last_rtt) = rig.probe(&lab, |seq| echo(B, 2, seq));
+        let (last, last_rtt) = rig.probe_min(&lab, SAMPLES, |seq| echo(B, 2, seq));
         let (source, kind, code) = icmp(&last);
         assert_eq!((source, (kind, code)), (B, ECHO_REPLY));
         // Measured, not made up: no sooner than the delays allow, and the
@@ -563,12 +587,13 @@ fn a_dedicated_waypoint_is_the_first_hop_of_a_custom_path() {
     let mut seen = BTreeSet::new();
     for managed in [true, false] {
         let mut rig = Rig::new(&lab, managed);
-        let (first, first_rtt) = rig.probe(&lab, |seq| echo(B, 1, seq));
+        let (first, first_rtt) = rig.probe_min(&lab, SAMPLES, |seq| echo(B, 1, seq));
         assert_hop(&first, W, &echo(B, 1, 1)[..20]);
-        let (last, last_rtt) = rig.probe(&lab, |seq| echo(B, 2, seq));
+        let (last, last_rtt) = rig.probe_min(&lab, SAMPLES, |seq| echo(B, 2, seq));
         let (source, kind, code) = icmp(&last);
         assert_eq!((source, (kind, code)), (B, ECHO_REPLY));
         assert!(first_rtt >= floor(LINK * 2), "{first_rtt:?}");
+        assert!(last_rtt >= floor(LINK * 4), "{last_rtt:?}");
         assert!(last_rtt > first_rtt, "{first_rtt:?} {last_rtt:?}");
         seen.extend([icmp(&first).0, source]);
         let datagram = udp(B, 1);
