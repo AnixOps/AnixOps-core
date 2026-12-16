@@ -93,7 +93,9 @@ class Net:
         machine = self.machine(name)
         node_extra = dict(extra or {})
         config = mesh_config(self.lab, name, NETWORK, address, kind="legacy", secure=False,
-                             cipher="aes-gcm", listen=False,
+                             cipher="aes-gcm",
+                             # A node with no peer must listen (a hub).
+                             listen=not peers,
                              peers=[(self.boot_wan, "tcp")] if peers else (),
                              node_extra=node_extra)
         return machine, self.lab.node(machine, name, config)
