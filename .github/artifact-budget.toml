@@ -126,13 +126,17 @@ source = "Size on flash step, Static program (armv7-unknown-linux-musleabi) job 
 [[artifact]]
 name = "anixops-mesh program arm-unknown-linux-musleabihf"
 match = ["anixops-mesh-ci-arm-unknown-linux-musleabihf"]
-max_bytes = 7892992
-baseline = 7174696
-source = "Size on flash step, Static program (arm-unknown-linux-musleabihf) job of openwrt.yml run 48285117325"
+max_bytes = 8687616
+baseline = 7895392
+source = "Mesh node static build job of CI run 49858621220 (PR #737, kernel 0.6 with bidirectional paths), arm-unknown-linux-musleabihf"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the program stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "anixops-mesh program arm-unknown-linux-musleabi"
 match = ["anixops-mesh-ci-arm-unknown-linux-musleabi"]
-max_bytes = 7892992
-baseline = 7175436
-source = "Size on flash step, Static program (arm-unknown-linux-musleabi) job of openwrt.yml run 48285117325"
+max_bytes = 8683520
+baseline = 7893820
+source = "Mesh node static build job of CI run 49858621220 (PR #737, kernel 0.6 with bidirectional paths), arm-unknown-linux-musleabi"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the program stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
