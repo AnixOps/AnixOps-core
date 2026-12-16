@@ -429,6 +429,23 @@ pub struct ManagedPath {
     pub unreachable: Option<IpAddr>,
     /// Why the path fell back or is only partly kept; `null` otherwise.
     pub reason: Option<&'static str>,
+    /// Bidirectional paths: the tracked destinations by gateway, state and
+    /// reason; left out for other paths.
+    #[serde(rename = "destinationStates", skip_serializing_if = "Option::is_none")]
+    pub destination_states: Option<Vec<ManagedDestination>>,
+}
+
+/// Tracked destinations of a bidirectional path with the same gateway,
+/// state and reason (`mesh-status.md`, `paths[].destinationStates`). Members
+/// are named by their virtual address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ManagedDestination {
+    pub gateway: Option<IpAddr>,
+    /// `active` or `fallback`.
+    pub state: &'static str,
+    pub reason: Option<&'static str>,
+    pub unreachable: Option<IpAddr>,
+    pub count: u32,
 }
 
 /// The target of a [`ManagedPath`]: `{"peer": address}` or
@@ -786,6 +803,7 @@ mod tests {
                         state: "active",
                         unreachable: None,
                         reason: None,
+                        destination_states: None,
                     },
                     ManagedPath {
                         bidirectional: false,
@@ -795,6 +813,7 @@ mod tests {
                         state: "fallback",
                         unreachable: Some("10.150.0.2".parse().unwrap()),
                         reason: Some("no_echo"),
+                        destination_states: None,
                     },
                 ],
                 external_bridge: None,

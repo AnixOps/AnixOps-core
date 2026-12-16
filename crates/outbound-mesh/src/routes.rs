@@ -30,9 +30,6 @@ use crate::packet::{self, Malformed};
 use crate::scope::{is_intranet_address, is_intranet_network};
 
 mod bidirectional;
-mod selection;
-
-pub(crate) use selection::sole_selected_peer;
 
 /// Most subnets one peer may advertise; the rest are refused.
 pub const MAX_SUBNETS_PER_PEER: usize = 256;
@@ -589,21 +586,6 @@ impl RouteTable {
         }
         self.lookup_subnet_by(destination, hops)
             .map(|(peer, subnet)| (peer, Some(subnet)))
-    }
-
-    pub(crate) fn sole_advertiser(
-        &self,
-        target: IpNet,
-        hops: impl Fn(PeerId) -> Option<u32>,
-    ) -> Option<PeerId> {
-        let rows = self.peers.iter().flat_map(|(&peer, routes)| {
-            let distance = hops(peer);
-            routes.subnets.iter().filter_map(move |&net| {
-                let cost = distance?;
-                (net.overlaps(&target) && self.routable(&net)).then_some((net, cost, peer))
-            })
-        });
-        sole_selected_peer(target, rows)
     }
 
     /// [`lookup_by`](Self::lookup_by) with every peer at the same distance.

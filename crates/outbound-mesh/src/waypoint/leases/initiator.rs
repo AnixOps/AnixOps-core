@@ -544,6 +544,11 @@ impl Destinations {
         })
     }
 
+    /// 只读查看目的当前的状态，不创建、不推进也不刷新活动时间。
+    pub fn peek(&self, target: Target) -> Option<State> {
+        self.slots.get(&target).map(Destination::state)
+    }
+
     /// 调用方仅为仍关联到同一登记范围的流更新存活标记。
     pub fn set_has_flows(&mut self, target: Target, scope: u64, has_flows: bool) -> bool {
         let Some(slot) = self.slots.get_mut(&target) else {

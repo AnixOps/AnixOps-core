@@ -65,6 +65,10 @@ impl Node {
             PathRoute::Default => self.originate(to, packet_type::DATA, packet, now),
             PathRoute::Encapsulate(waypoints) => self.encapsulate(to, &waypoints, packet, now),
             PathRoute::FirstHop(neighbour) => self.first_hop(to, neighbour, packet, now),
+            // 被拒绝、等待登记或无法转换的包丢弃，不改走默认路径（§17.2.9）。
+            PathRoute::Bidirectional(route) => {
+                self.send_bidirectional(&route, packet, now) == bidir::BidirSend::Sent
+            }
         }
     }
 
@@ -413,7 +417,8 @@ impl Node {
     /// The custom paths and their states (`mesh-status.md`, `paths[]`).
     pub fn path_status(&self, now: Instant) -> Vec<PathStatus> {
         let facts = facts!(self);
-        self.paths.status(&facts, now)
+        self.paths
+            .status_with(&facts, &|address| self.bidir.registration(address), now)
     }
 
     pub fn path_counters(&self) -> PathCounters {

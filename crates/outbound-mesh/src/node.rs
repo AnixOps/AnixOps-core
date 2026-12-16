@@ -591,13 +591,9 @@ impl Facts for NodeFacts<'_> {
         routes.get(&to).map(|route| route.hops)
     }
 
-    fn advertiser(&self, subnet: &IpNet, bidirectional: bool) -> Option<u32> {
+    fn advertiser(&self, subnet: &IpNet) -> Option<u32> {
         let hops = |peer: PeerId| self.own.get(&peer.0).map(|route| route.hops);
-        let peer = if bidirectional {
-            self.routes.sole_advertiser(*subnet, hops)?
-        } else {
-            self.routes.lookup_by(subnet.network(), hops).ok()?
-        };
+        let peer = self.routes.lookup_by(subnet.network(), hops).ok()?;
         Some(peer.0)
     }
 

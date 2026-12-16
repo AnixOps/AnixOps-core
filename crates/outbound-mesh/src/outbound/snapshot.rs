@@ -402,7 +402,7 @@ fn paths(current: &Snapshot) -> Vec<Value> {
                     json!({ "subnet": subnet.to_string() })
                 }
             };
-            json!({
+            let mut value = json!({
                 "id": path.id,
                 "target": target,
                 "bidirectional": path.bidirectional,
@@ -410,7 +410,22 @@ fn paths(current: &Snapshot) -> Vec<Value> {
                 "state": path.state,
                 "unreachable": path.unreachable.map(|address| address_id(current, address)),
                 "reason": path.reason.map(crate::waypoint::Reason::as_str),
-            })
+            });
+            if let Some(destinations) = &path.destinations {
+                value["destinationStates"] = destinations
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "gateway": item.gateway.map(|address| address_id(current, address)),
+                            "state": item.state,
+                            "reason": item.reason.map(crate::waypoint::Reason::as_str),
+                            "unreachable": item.unreachable.map(|address| address_id(current, address)),
+                            "count": item.count,
+                        })
+                    })
+                    .collect();
+            }
+            value
         })
         .collect()
 }
@@ -1175,6 +1190,7 @@ mod tests {
                     state: "fallback",
                     reason: Some(crate::waypoint::Reason::NoEcho),
                     unreachable: Some("10.144.0.3".parse().unwrap()),
+                    destinations: None,
                 },
                 PathStatus {
                     bidirectional: false,
@@ -1185,6 +1201,7 @@ mod tests {
                     state: "pending",
                     reason: None,
                     unreachable: None,
+                    destinations: None,
                 },
             ],
             ..Snapshot::default()

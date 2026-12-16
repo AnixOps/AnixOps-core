@@ -7,7 +7,8 @@ impl PathRuntime {
     /// node `b`, whose virtual addresses are `owner` (spec §17.2.2). `member`
     /// tells whether `destination` is a member's virtual address. `None`
     /// when no path matches. One-way subnet paths are judged again when
-    /// their advertiser changes. Bidirectional paths use the whole subnet's plan.
+    /// their advertiser changes. Bidirectional paths are judged per actual
+    /// gateway and route to `Node::send_bidirectional`, or fall back.
     pub fn outbound(
         &mut self,
         destination: IpAddr,
@@ -18,6 +19,9 @@ impl PathRuntime {
         now: Instant,
     ) -> Option<Outbound> {
         let index = self.find(destination, member, owner)?;
+        if self.entries[index].path.bidirectional {
+            return Some(self.bidirectional_outbound(index, destination, member, b, facts, now));
+        }
         let entry = &mut self.entries[index];
         if needs_destination_update(entry, b) {
             entry.destination = Some(b);
@@ -44,6 +48,10 @@ impl PathRuntime {
             return Route::Default;
         };
         let entry = &self.entries[index];
+        // 双向路径的跳序诊断另行实现；此处按默认路径处理。
+        if entry.path.bidirectional {
+            return Route::Default;
+        }
         if !needs_destination_update(entry, advertiser) {
             return outbound_for(entry, destination).route;
         }
@@ -83,6 +91,10 @@ impl PathRuntime {
     pub fn inbound_mss(&self, source: IpAddr, member: bool, sender: &[IpAddr]) -> Option<u16> {
         let index = self.find(source, member, sender)?;
         let entry = &self.entries[index];
+        // 双向回程由末端途经点还原，不按单向路径限制 MSS。
+        if entry.path.bidirectional {
+            return None;
+        }
         let ipv6 = source.is_ipv6();
         match &entry.plan {
             Plan::Strict(waypoints) | Plan::Prefix { waypoints, .. } => {
@@ -107,8 +119,7 @@ impl PathRuntime {
 }
 
 fn needs_destination_update(entry: &Entry, advertiser: u32) -> bool {
-    let aggregate = entry.path.bidirectional && matches!(entry.path.target, PathTarget::Subnet(_));
-    !aggregate && entry.destination != Some(advertiser)
+    entry.destination != Some(advertiser)
 }
 
 fn outbound_for(entry: &Entry, destination: IpAddr) -> Outbound {

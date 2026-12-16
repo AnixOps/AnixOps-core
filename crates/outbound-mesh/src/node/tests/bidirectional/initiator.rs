@@ -440,3 +440,38 @@ fn unusable_routes_are_rejected_before_any_state_is_created() {
     );
     assert!(node.bidir.tracked.is_empty());
 }
+
+#[test]
+fn a_bidirectional_path_sends_through_the_initiator_once_its_waypoint_is_confirmed() {
+    let mut net = three_in_a_row(true);
+    let rng = SystemRandom::new();
+    let path = CustomPath {
+        bidirectional: true,
+        target: crate::config::PathTarget::Peer(b_addr()),
+        via: vec![ip("10.144.0.2")],
+    };
+    let now = net.now;
+    net.nodes[0].set_paths(vec![path], &rng, now);
+    // 能力未确认：包走默认路径，不登记。
+    net.nodes[0].send_data(B, &request(40000), now);
+    assert!(net.nodes[0].bidir.inflight.is_empty());
+    // W 声明参与双向路径；离开回落需 10 秒（§17.2.3）。
+    let caps = Capabilities {
+        version: 1,
+        max_waypoints: 6,
+        relay: true,
+        bidirectional: true,
+    };
+    net.nodes[0]
+        .paths
+        .answered(W, Answer::Capabilities(caps), now);
+    for _ in 0..12 {
+        net.tick(Duration::from_secs(1));
+    }
+    assert_eq!(net.nodes[0].path_status(net.now)[0].state, "active");
+    // 登记未生效：包被丢弃而不是改走默认路径，并发出登记请求。
+    let now = net.now;
+    assert!(!net.nodes[0].send_data(B, &request(40000), now));
+    assert_eq!(net.nodes[0].bidir.inflight.len(), 1);
+    assert_eq!(net.nodes[0].bidirectional_counters().sent, 0);
+}

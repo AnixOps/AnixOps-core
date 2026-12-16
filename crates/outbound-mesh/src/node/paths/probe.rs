@@ -166,6 +166,8 @@ impl Node {
                 self.is_neighbour(*neighbour) && self.probe_can_seal(peer, now)
             }
             PathRoute::Default => true,
+            // 双向路径的跳序诊断另行实现，目前按默认路径探测。
+            PathRoute::Bidirectional(_) => false,
         };
         if usable {
             route
@@ -213,6 +215,7 @@ impl Node {
         let mut waypoints = Vec::new();
         match outbound {
             PathRoute::Default => {}
+            PathRoute::Bidirectional(_) => return None,
             PathRoute::FirstHop(neighbour) => {
                 ids.push(*neighbour);
                 from = *neighbour;

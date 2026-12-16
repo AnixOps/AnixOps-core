@@ -369,12 +369,6 @@ owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
 [[oversize]]
-path = "crates/outbound-mesh/src/paths.rs"
-baseline = 2187
-owner = "kalijerry"
-deadline = "kernel 1.0.0"
-
-[[oversize]]
 path = "crates/outbound-mesh/src/route/sync.rs"
 baseline = 2498
 owner = "kalijerry"

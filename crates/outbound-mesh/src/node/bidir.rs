@@ -1,16 +1,16 @@
 //! 双向路径的发起端：登记客户端、流表、去程（种类 5）发送、回程（种类 7）与路径
 //! 错误（种类 8）的接收，见协议 §17.2.9。
 //!
-//! 路径引擎尚未把任何路径判为双向生效（`judge()` 仍按 `bidirectional_unsupported`
-//! 回落，能力位 4 仍关闭）：本模块经 [`Node::send_bidirectional`] 接受外部给定的
-//! 有效途经点序列，由后续切片接入选路。
+//! 路径引擎把双向路径判为生效时，选路结果为 `Route::Bidirectional`，由
+//! [`Node::send_data`] 交给 [`Node::send_bidirectional`] 发送，新流被拒绝或登记
+//! 失败时丢弃，不改走默认路径。能力位 4 仍关闭，对端不会声明支持双向。
 
 use std::collections::BTreeMap;
 
 use super::*;
 use crate::bidir_flow::{self, Binding, FlowTable, Forward};
 use crate::bidir_wire::{self, ErrorCode, Plain, PLAIN_DATA, PLAIN_PURPOSE};
-use crate::paths::ErrorBudget;
+use crate::paths::{ErrorBudget, Registration};
 use crate::rpc::packet::RpcResponse;
 use crate::rpc::reassembly::Call;
 use crate::secure::aad;
@@ -26,16 +26,9 @@ use crate::waypoint::Reason;
 /// 30 秒后才允许重新登记或分配新流（§17.2.9 回落段）。
 const RETRY: Duration = Duration::from_secs(30);
 
-/// 一个双向目的当前生效的路径：有效途经点序列（最后一个是执行转换的 W）与实际目的节点。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BidirRoute {
-    /// 按配置顺序、已在目的处截短的有效途经点序列，非空。
-    pub waypoints: Vec<u32>,
-    /// 实际目的节点 B。
-    pub destination: u32,
-    /// 所选配置及途经点顺序的版本；变化时旧登记被撤销，按新路径重新登记。
-    pub revision: u64,
-}
+/// 一个双向目的当前生效的路径：有效途经点序列（最后一个是执行转换的 W）、实际
+/// 目的节点与所选配置的版本，由路径引擎给出。
+pub use crate::paths::BidirectionalRoute as BidirRoute;
 
 /// [`Node::send_bidirectional`] 的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +131,18 @@ pub(super) struct Bidir {
     capacity_holds: BTreeMap<Target, Instant>,
     mtu: MtuLimiter,
     counters: BidirCounters,
+}
+
+impl Bidir {
+    /// 目的 `address` 的登记结果，供路径状态汇总。
+    pub(super) fn registration(&self, address: IpAddr) -> Registration {
+        match self.destinations.peek(Target::Subnet(address)) {
+            Some(State::Registered { .. }) => Registration::Registered,
+            Some(State::Fallback(reason)) => Registration::Refused(reason),
+            Some(State::Pending) => Registration::Waiting,
+            Some(State::Untracked) | None => Registration::Unknown,
+        }
+    }
 }
 
 impl Node {
