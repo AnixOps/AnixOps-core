@@ -115,6 +115,32 @@ impl PathRuntime {
     }
 }
 
+impl PathRuntime {
+    /// 双向探测向途经点序列申请发送额度，与单向探测共用每途经点每秒 16 个的预算
+    /// （协议 §17.2.9「封装与探测」）。
+    pub(crate) fn take_probe_budget(&mut self, waypoints: &[u32], now: Instant) -> bool {
+        self.budget.reap(now);
+        self.budget.take(waypoints, now)
+    }
+
+    /// 途经点回显的三层限速（协议 §17.2.6 第 4 条），双向 Probe 与单向共用；
+    /// 超限时计数，调用方不再转发该 Probe。
+    pub(crate) fn allow_echo(&mut self, origin: u32, outer: u32, now: Instant) -> bool {
+        let allowed = self.limits.echo(origin, outer, now);
+        if !allowed {
+            self.counters.limited += 1;
+        }
+        allowed
+    }
+
+    /// 转发了一个 Probe：涉及的节点计入转发保护。
+    pub(crate) fn note_forwarded(&mut self, ids: &[u32], now: Instant) {
+        for id in ids {
+            self.caps.forwarded(*id, now);
+        }
+    }
+}
+
 /// A source's 96-request burst plus three seconds of replenishment.
 #[cfg(feature = "runtime")]
 const MAX_SAMPLES: usize = 384;

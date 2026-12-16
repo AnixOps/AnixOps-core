@@ -22,6 +22,7 @@ pub mod packet;
 #[cfg(test)]
 pub(crate) mod testkit;
 
+use crate::bidir_wire::EchoRequest;
 use packet::{Flow, Parsed, Proto, Unsupported, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN};
 
 /// 全进程映射与退役记录合计上限。
@@ -33,6 +34,8 @@ const TCP_ESTABLISHED: Duration = Duration::from_secs(2 * 60 * 60);
 const TCP_CLOSING: Duration = Duration::from_secs(120);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const ECHO_IDLE: Duration = Duration::from_secs(30);
+/// 网关取样的诊断映射的等待期（协议 §17.2.9「网关取样」）。
+const SAMPLE_WAIT: Duration = Duration::from_secs(3);
 /// 退役记录的最短保护时间。
 const RETIRE_PROTECTION: Duration = Duration::from_secs(120);
 const PORT_MIN: u16 = 49152;
@@ -59,6 +62,9 @@ pub enum Reject {
     /// 表、单成员份额或端口空间耗尽。
     Capacity,
     RateLimited,
+    /// 网关取样的诊断映射：重复的去程，或回显的序号、载荷不符、是 ICMP 错误。
+    /// 只计数，不报告，也不交给本机。
+    Sample,
     /// 回包超过种类 7 的长度上限；携带发起节点，供限速与超限反馈使用。
     TooBig(u32),
 }
@@ -119,6 +125,8 @@ struct Mapping {
     reverse: ReverseKey,
     state: State,
     expires_at: Instant,
+    /// 网关取样的诊断映射：只接受序号与随机载荷都匹配的首个 Echo Reply，随后消费。
+    sample: Option<(u16, [u8; 8])>,
 }
 
 /// 转换表。表项只增减于本结构，`Drop` 时归还全部份额。
@@ -355,6 +363,31 @@ impl NatTable {
         Ok(())
     }
 
+    /// 网关取样的去程：与业务映射共用配额与建流限速，另记序号与载荷，3 秒后到期。
+    /// 同一流已有映射时拒绝，不刷新既有映射。
+    pub(crate) fn forward_sample(
+        &mut self,
+        packet: &mut [u8],
+        request: &EchoRequest,
+        origin: Origin,
+        local: IpAddr,
+        now: Instant,
+    ) -> Result<(), Reject> {
+        self.expire(now);
+        let parsed = packet::parse(packet).map_err(Reject::Unsupported)?;
+        if self.forward.contains_key(&(origin.registration, parsed.flow)) {
+            return Err(Reject::Sample);
+        }
+        self.forward(packet, origin, local, now)?;
+        if let Some(&id) = self.forward.get(&(origin.registration, parsed.flow)) {
+            if let Some(mapping) = self.mappings.get_mut(&id) {
+                mapping.sample = Some((request.seq, request.payload));
+            }
+            self.set_deadline(id, now + SAMPLE_WAIT);
+        }
+        Ok(())
+    }
+
     fn create(
         &mut self,
         parsed: &Parsed,
@@ -400,6 +433,7 @@ impl NatTable {
                 reverse,
                 state,
                 expires_at,
+                sample: None,
             },
         );
         self.forward.insert((origin.registration, flow), id);
@@ -493,6 +527,13 @@ impl NatTable {
         }
         let origin = mapping.origin;
         let original = (mapping.flow.src, mapping.flow.src_port);
+        let sample = mapping.sample;
+        if let Some((seq, payload)) = sample {
+            match packet::echo_fields(packet, &parsed) {
+                Some((got, body)) if got == seq && body == payload => {}
+                _ => return Err(Reject::Sample),
+            }
+        }
         if !live(origin.registration, origin.member, origin.peer) {
             self.remove_registration(origin.registration, now);
             return Err(Reject::NotAuthorized);
@@ -515,6 +556,10 @@ impl NatTable {
         self.apply(id, next, now);
         let rewritten = packet::rewrite(packet, &parsed, None, Some(original));
         debug_assert!(rewritten);
+        if sample.is_some() {
+            // 首次有效回复后消费诊断映射。
+            self.retire(id, now);
+        }
         Ok(Returned {
             initiator: origin.initiator,
             registration: origin.registration,
@@ -554,6 +599,9 @@ impl NatTable {
         let mapping = &self.mappings[&id];
         if mapping.origin.peer != sender {
             return Err(Reject::WrongSender);
+        }
+        if mapping.sample.is_some() {
+            return Err(Reject::Sample);
         }
         let (origin, original) = (mapping.origin, (mapping.flow.src, mapping.flow.src_port));
         if !live(origin.registration, origin.member, origin.peer) {
