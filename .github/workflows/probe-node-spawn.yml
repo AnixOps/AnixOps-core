@@ -23,7 +23,6 @@ jobs:
         run: bash .github/scripts/verify-ci-workspace.sh
 
       - name: Setup Windows C toolchain
-        if: true
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         id: msys2
         with:
@@ -35,7 +34,6 @@ jobs:
             mingw-w64-x86_64-libsystre
 
       - name: Configure Windows Rust GNU target
-        if: true
         shell: pwsh
         run: |
           $MsysRoot = "${{ steps.msys2.outputs.msys2-location }}"
