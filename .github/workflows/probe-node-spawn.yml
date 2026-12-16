@@ -1,0 +1,34 @@
+name: Probe node spawn (Windows, do not merge)
+on:
+  push:
+    branches: [claude/project-thread-b5ml2v-nodeprobe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Environment
+        shell: pwsh
+        run: |
+          node --version
+          (Get-Command node).Source
+          try { Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled,AntivirusEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled | Format-List } catch { "no Defender cmdlet: $_" }
+          try { (Get-MpPreference).ExclusionPath } catch {}
+          Get-CimInstance Win32_Processor | Select-Object NumberOfLogicalProcessors
+      - name: Spawn runner sequentially, idle (400)
+        shell: pwsh
+        run: ./.github/probe/spawn.ps1 -Count 400 -Parallel 1
+      - name: Spawn runner, 4 parallel loops (4 x 200)
+        shell: pwsh
+        run: ./.github/probe/spawn.ps1 -Count 200 -Parallel 4
+      - name: Spawn runner sequentially under CPU load (400)
+        shell: pwsh
+        run: ./.github/probe/spawn.ps1 -Count 400 -Parallel 1 -Load 4
