@@ -133,7 +133,11 @@ impl Runtime {
         self.offer = Some(offer.clone());
 
         // Data closes before anything else changes (item 5, "提交与失效").
-        let ready = node.profile_initial_sync_ready();
+        let ready = if node.profile_installed() {
+            node.profile_initial_sync_holds()
+        } else {
+            node.profile_initial_sync_ready()
+        };
         if node.profile_installed()
             && (reselect || retain || !ready || acquisition.status() != Status::Ready)
         {

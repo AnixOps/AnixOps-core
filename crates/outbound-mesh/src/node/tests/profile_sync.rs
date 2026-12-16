@@ -174,6 +174,23 @@ fn profiles_exchange_snapshots_on_the_requesting_connection_and_session() {
 }
 
 #[test]
+fn a_newer_own_version_does_not_reopen_a_committed_barrier() {
+    let (mut net, _) = parallel_profiles();
+    net.settle();
+    exchange(&mut net);
+    assert!(net.nodes[0].profile_initial_sync_ready());
+    assert!(net.nodes[0].profile_initial_sync_holds());
+
+    // Publishing our own information again (the active claim) outpaces the
+    // neighbour's answer: a new commit waits for it, an installed address does
+    // not lose its barrier.
+    let now = net.now;
+    net.nodes[0].sync.refresh_own_version(now);
+    assert!(!net.nodes[0].profile_initial_sync_ready());
+    assert!(net.nodes[0].profile_initial_sync_holds());
+}
+
+#[test]
 fn a_parallel_link_cannot_supply_a_missing_route_batch() {
     let (mut net, [(left, right), (other_left, other_right)]) = parallel_profiles();
     let now = net.now;

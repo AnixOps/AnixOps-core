@@ -224,6 +224,21 @@ impl RouteSync {
     /// Check the current candidate before persistence. The caller still
     /// rechecks occupancy and local routing before enabling the data plane.
     pub fn initial_sync_ready(&mut self) -> bool {
+        self.barrier_complete(true)
+    }
+
+    /// Whether the barrier a node passed before installing its address still
+    /// holds: the same check, except that a neighbour need not yet have
+    /// answered the newest own information. Publishing the active claim
+    /// raises the own version, and the answer to it takes a round trip; a slow
+    /// link must not withdraw an address that is installed (spec 15.10.3
+    /// item 5: only a new neighbour or session, a conflict or an invalid range
+    /// asks for revalidation).
+    pub fn initial_sync_holds(&mut self) -> bool {
+        self.barrier_complete(false)
+    }
+
+    fn barrier_complete(&mut self, answered: bool) -> bool {
         // The barrier concerns neighbours only. A node that has not chosen an
         // address yet (the candidate is derived after the barrier) is ready
         // when every neighbour, possibly none, has completed the sync.
@@ -231,10 +246,12 @@ impl RouteSync {
             return false;
         }
         let peers: Vec<_> = self.sessions.keys().copied().collect();
-        peers.into_iter().all(|peer| self.initial_peer_ready(peer))
+        peers
+            .into_iter()
+            .all(|peer| self.initial_peer_ready(peer, answered))
     }
 
-    fn initial_peer_ready(&mut self, peer: u32) -> bool {
+    fn initial_peer_ready(&mut self, peer: u32, answered: bool) -> bool {
         let Some(current) = self.view(peer, self.id()) else {
             return false;
         };
@@ -277,7 +294,7 @@ impl RouteSync {
         let Some(manifest) = proof.pinned.as_ref().or(legacy) else {
             return false;
         };
-        version.is_some_and(|version| version >= self.own.version)
+        (!answered || version.is_some_and(|version| version >= self.own.version))
             && manifest.iter().all(|item| {
                 proof.received.covers(item)
                     && find(item.peer_id).is_some_and(|now| {

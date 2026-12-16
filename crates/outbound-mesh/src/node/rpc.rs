@@ -129,6 +129,14 @@ impl Node {
         true
     }
 
+    /// Whether the barrier an installed automatic address was committed under
+    /// still holds (see `Sync::initial_sync_holds`).
+    pub fn profile_initial_sync_holds(&mut self) -> bool {
+        !self.duplicate_id
+            && !(self.profile_sync.awaiting_reconnect && self.profile_sync.links.is_empty())
+            && self.sync.initial_sync_holds()
+    }
+
     pub(super) fn renew_route_sync(
         &mut self,
         identity: &Identity,
