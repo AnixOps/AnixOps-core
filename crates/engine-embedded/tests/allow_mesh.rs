@@ -437,7 +437,10 @@ fn an_empty_mesh_address_is_accepted_only_with_the_feature() {
         let bytes = routing(json!({"a": outbound}), Some(true));
         RuntimeConfig::validate_local_proxy_mesh_candidate(&bytes, "office", &[])
     };
-    assert_eq!(candidate("").is_ok(), cfg!(feature = "profile-auto-address"));
+    assert_eq!(
+        candidate("").is_ok(),
+        cfg!(feature = "profile-auto-address")
+    );
     // A virtual network of the private ranges (an overlay, not a test range).
     assert!(candidate("10.144.0.5/24").is_ok());
 }

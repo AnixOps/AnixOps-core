@@ -43,9 +43,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::{ping, MeshConfig, MeshSettings, TYPE_NAME};
 
+pub use auto::set_state_dir;
 use engine::EngineSlot;
 use stack::{closed, unclaimed_address, unreachable_address, UdpHandle};
-pub use auto::set_state_dir;
 pub use stack::{Failure, Instance};
 
 /// How long a TCP connection may take to establish inside the network.

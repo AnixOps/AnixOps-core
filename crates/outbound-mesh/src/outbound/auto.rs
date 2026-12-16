@@ -97,7 +97,10 @@ pub(super) fn own_addresses(view: &NetworkView<'_>, own: &mut Map<String, Value>
     if let Some(allocated) = managed {
         own.insert("addressManaged".into(), json!(allocated));
     }
-    own.insert("addressV6".into(), json!(v6.map(|net| net.address().to_string())));
+    own.insert(
+        "addressV6".into(),
+        json!(v6.map(|net| net.address().to_string())),
+    );
     if settings.auto_address.is_some() {
         let status = view
             .joined
@@ -173,10 +176,13 @@ pub(super) fn name_scope(instance: &Instance, subnets: &[IpNet]) -> Option<Query
     dns.enabled.then(|| {
         QueryScope::new(
             &dns.suffix,
-            subnets
-                .iter()
-                .copied()
-                .chain(instance.settings().host_groups.iter().map(|group| group.cidr)),
+            subnets.iter().copied().chain(
+                instance
+                    .settings()
+                    .host_groups
+                    .iter()
+                    .map(|group| group.cidr),
+            ),
         )
     })
 }
@@ -262,7 +268,10 @@ mod tests {
         let current = holding(&["10.144.0.9/24"], Some(Status::Ready));
         let value = status_of(&view(&asked, &current, true));
         assert_eq!(value["self"]["address"], "10.144.0.9");
-        assert_eq!(value["self"]["addressAcquisition"], json!({"state": "ready", "reason": null}));
+        assert_eq!(
+            value["self"]["addressAcquisition"],
+            json!({"state": "ready", "reason": null})
+        );
         assert_eq!(value["tunnel"]["addresses"], json!(["10.144.0.9/24"]));
     }
 
@@ -280,7 +289,10 @@ mod tests {
         let value = status_of(&none);
         assert_eq!(value["self"]["address"], "");
         assert_eq!(value["self"]["addressAcquisition"]["state"], "acquiring");
-        assert_eq!(value["self"]["addressAcquisition"]["reason"], "initial_sync");
+        assert_eq!(
+            value["self"]["addressAcquisition"]["reason"],
+            "initial_sync"
+        );
         assert!(tunnel_addresses(&[none]).is_empty());
     }
 

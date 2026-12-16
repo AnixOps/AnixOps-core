@@ -1212,8 +1212,11 @@ impl Registry {
                 },
             },
         };
-        let instance =
-            Instance::with_key(self.host_settings(settings), key, Some(self.runtime.clone()));
+        let instance = Instance::with_key(
+            self.host_settings(settings),
+            key,
+            Some(self.runtime.clone()),
+        );
         // Its virtual subnets are routed to it at once, and no other
         // network may claim them.
         let order = self.owners.fetch_add(1, Ordering::Relaxed);
