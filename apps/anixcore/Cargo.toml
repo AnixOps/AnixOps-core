@@ -6,6 +6,14 @@ license.workspace = true
 repository.workspace = true
 description = "AnixOps node kernel: protocol server inbounds driven by a local management API."
 
+[features]
+# Automatic virtual addresses of user-added mesh networks (spec section
+# 15.10.3): `PUT /v1/mesh` accepts an empty `node.address`, `GET /v1/mesh`
+# reports the address and `address_acquisition`, `GET /v1/status` lists
+# `mesh_auto_address`. Off by default and in release builds
+# (docs/compat-register.md). Only Linux runs managed networks.
+profile-auto-address = ["node-runtime/profile-auto-address", "mesh-node/profile-auto-address"]
+
 [dependencies]
 node-runtime = { path = "../../crates/node-runtime" }
 serde_json = "1"

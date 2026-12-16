@@ -199,6 +199,7 @@ fn network_status(network: &ManagedNetwork) -> ManagedNetworkStatus {
         paths: Vec::new(),
         external_bridge: None,
         host_groups: Vec::new(),
+        address_acquisition: None,
     }
 }
 

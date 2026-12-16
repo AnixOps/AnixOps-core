@@ -117,6 +117,7 @@ pub(super) fn fill_running(
 ) {
     status.running = true;
     status.address = Some(settings.address);
+    crate::auto_host::report(status, settings, snapshot);
     // Names only while they are on (spec §15.9.2 item 8).
     if let Some(names) = snapshot.names.as_ref().filter(|names| names.enabled()) {
         status.names = names.entries().to_vec();

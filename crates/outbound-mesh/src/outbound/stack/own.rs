@@ -65,6 +65,21 @@ impl Instance {
         snapshot.own_networks.iter().map(IpNet::trunc).collect()
     }
 
+    /// Takes the installed addresses out of `snapshot` of a network that
+    /// asks for automatic ones, as the driver that held them has ended (spec
+    /// §15.10.3 item 5: the interface carries no address before the next run
+    /// installs one). Says whether anything changed; a network with fixed
+    /// addresses keeps the snapshot as it is.
+    pub(super) fn withdraw_address(&self, snapshot: &mut Snapshot) -> bool {
+        if self.settings.auto_address.is_none() {
+            return false;
+        }
+        let held = !snapshot.own_networks.is_empty() || snapshot.address_acquisition.is_some();
+        snapshot.own_networks.clear();
+        snapshot.address_acquisition = None;
+        held
+    }
+
     /// Starts the task that keeps the stack's addresses those of the
     /// driver run `run`; nothing for a network with fixed addresses.
     pub(super) fn spawn_follower(self: &Arc<Self>, run: u64) {
@@ -231,5 +246,36 @@ mod tests {
             .expect("the follower ends")
             .unwrap();
         assert!(carried(&asked).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_network_and_its_restart_show_no_address() {
+        let asked = instance("");
+        let ready = Snapshot {
+            address_acquisition: Some(crate::profile_address::Status::Ready),
+            ..holding(&["10.144.0.9/24"])
+        };
+        asked.pretend(ready.clone());
+        assert_eq!(asked.local_addresses().len(), 1);
+        let run = asked.lock().run;
+        asked.stopped(run, super::super::Failure::Stopped);
+        assert!(asked.local_addresses().is_empty());
+        assert!(asked.snapshot.borrow().own_networks.is_empty());
+        assert!(asked.snapshot.borrow().address_acquisition.is_none());
+        // The restart starts from nothing, even if the old run's snapshot
+        // reached the watch again in between.
+        asked.snapshot.send_replace(ready);
+        asked.ensure_running().unwrap();
+        assert!(asked.local_addresses().is_empty());
+        assert!(asked.snapshot.borrow().address_acquisition.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_fixed_network_keeps_its_snapshot_when_it_stops() {
+        let fixed = instance("10.144.0.5/24");
+        fixed.pretend(holding(&["10.144.0.5/24"]));
+        let run = fixed.lock().run;
+        fixed.stopped(run, super::super::Failure::Stopped);
+        assert_eq!(fixed.snapshot.borrow().own_networks.len(), 1);
     }
 }

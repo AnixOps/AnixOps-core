@@ -1533,8 +1533,8 @@ pub(crate) async fn serve_with(
     let (snapshots, mut status) = watch::channel(Snapshot::default());
     let (stop, shutdown) = watch::channel(false);
     let claim = host.map(|(routes, owner)| {
-        let mut ranges = vec![settings.address.trunc()];
-        ranges.extend(settings.address_v6.map(|net| net.trunc()));
+        // An automatic family joins when the node installs its address.
+        let ranges = settings.virtual_subnets();
         routes.join(&owner, settings.kind == NetworkKind::Managed, &ranges);
         Claim { routes, owner }
     });
@@ -1559,6 +1559,7 @@ pub(crate) async fn serve_with(
         watch::channel(with_others(interfaces.as_deref(), others.as_ref()));
     let (foreign_tx, foreign_routes) = watch::channel(foreign.unwrap_or_default());
     // 定时读取接口和路由。声明变更时沿用最近一次成功读取的接口前缀。
+    let mut follower = crate::auto_host::Follower::new(&settings, others.clone());
     let _scanner = StopTask(tokio::spawn(async move {
         let period = |known: bool| {
             if known {
@@ -1594,7 +1595,6 @@ pub(crate) async fn serve_with(
         }
     }));
     let mut installed: Vec<IpNet> = Vec::new();
-    let mut follower = crate::auto_host::Follower::new(settings.auto_address.is_some());
     let mut stopping = false;
     let mut wanted: Vec<IpNet> = Vec::new();
     tokio::pin!(until);

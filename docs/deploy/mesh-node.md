@@ -153,6 +153,8 @@ macOS 没有 `/proc`，进程从系统进程表读取：程序路径用 `proc_pi
 - **回滚**：`takeover` 的 `rollback` 只放回被接管的程序，不读写该目录；回到不带开关的构建后，该目录不再使用，也不会被删除，需要时手工删除。
 - **手工删除**：停止节点后删除目录即可，下次启动重新选址，期间其他成员的地址不受影响。
 
+由 `anixcore` 的 `PUT /v1/mesh` 下发的自动地址网络（`anixcore` 带 `profile-auto-address` 构建，仅 Linux、IPv4）不用配置旁的目录：每个网络的保存目录是 `mesh_state_dir`（缺省 `/var/lib/anixcore/mesh`）下的 `addr/<网络名摘要>/`，由内核创建，权限 0700，属于运行 `anixcore` 的用户，规则同上（符号链接或对其他用户开放时该网络启动被拒，状态 `failure.code` 为 `start_refused`）。它随 `mesh_state_dir` 一起备份、迁移与清除；`anixcore` 的卸载、回滚不单独处理它，删除 `mesh_state_dir` 才会丢失已选地址。
+
 ## 接管与回滚（R12）
 
 顺序：备份将要修改的文件 → 关闭全部开机自启（`systemctl disable`，仍可被拉起的单元再 `mask`；`rc-update del`；`update-rc.d`、`chkconfig` 或 procd 脚本的 `disable`；自启行改为以 `#[anixops-mesh takeover] ` 开头的注释）→ 停止服务 → 对仍在运行的进程先 TERM、10 秒后 KILL → 确认没有残留进程。程序文件和原配置不删除，容器不碰。

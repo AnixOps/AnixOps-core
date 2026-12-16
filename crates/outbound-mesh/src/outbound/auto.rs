@@ -64,7 +64,8 @@ impl Registry {
 pub(super) fn own_addresses(view: &NetworkView<'_>, own: &mut Map<String, Value>, now: SystemTime) {
     let settings = view.settings;
     let installed = |v4: bool| {
-        let joined = view.joined.as_ref()?;
+        // A network that is not running holds no address (spec §15.10.3).
+        let joined = view.joined.as_ref().filter(|joined| joined.running)?;
         joined
             .snapshot
             .own_networks
@@ -105,6 +106,7 @@ pub(super) fn own_addresses(view: &NetworkView<'_>, own: &mut Map<String, Value>
         let status = view
             .joined
             .as_ref()
+            .filter(|joined| joined.running)
             .and_then(|joined| joined.snapshot.address_acquisition)
             .unwrap_or(Status::Acquiring {
                 reason: Reason::InitialSync,
@@ -280,7 +282,14 @@ mod tests {
         let asked = settings("");
         let current = holding(&["10.144.0.9/24"], Some(Status::Ready));
         let stopped = view(&asked, &current, false);
-        assert!(tunnel_addresses(&[stopped]).is_empty());
+        assert!(tunnel_addresses(std::slice::from_ref(&stopped)).is_empty());
+        // Nor does its status show the address of the run that ended.
+        let value = status_of(&stopped);
+        assert_eq!(value["self"]["address"], "");
+        assert_eq!(
+            value["self"]["addressAcquisition"],
+            json!({"state": "acquiring", "reason": "initial_sync"})
+        );
         // A network that never published a status is still being acquired.
         let none = NetworkView {
             joined: None,

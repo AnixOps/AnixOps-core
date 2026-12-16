@@ -1,4 +1,5 @@
 mod hot_updates;
+mod subnets;
 
 #[cfg(target_os = "linux")]
 use super::bridging::RouterRefusal;
@@ -6,6 +7,7 @@ use super::bridging::RouterRefusal;
 use super::host::route_side;
 use super::host::{undoing_side, withdrawn_alert, withheld_why, UNDOING};
 use super::report::{bridge_status, fill_running};
+use super::subnets::clash;
 use super::*;
 #[cfg(target_os = "linux")]
 use mesh_bridge::lock::LOCK_RETRY;

@@ -80,6 +80,26 @@ pub const PATHS_FEATURE: &str = "mesh_paths";
 /// The refusal of a body with `routing.paths` while custom paths are off.
 pub const PATHS_DISABLED: &str = "paths_disabled";
 
+/// Listed by a build with the `profile-auto-address` feature: a user-added
+/// network may leave `node.address` empty (spec section 15.10.3).
+#[cfg(feature = "profile-auto-address")]
+pub const AUTO_ADDRESS_FEATURE: &str = "mesh_auto_address";
+
+/// `features` and, in a build with the `profile-auto-address` feature,
+/// [`AUTO_ADDRESS_FEATURE`].
+#[cfg(feature = "profile-auto-address")]
+fn with_auto_address(mut features: Vec<&'static str>) -> Vec<&'static str> {
+    if !features.contains(&AUTO_ADDRESS_FEATURE) {
+        features.push(AUTO_ADDRESS_FEATURE);
+    }
+    features
+}
+
+#[cfg(not(feature = "profile-auto-address"))]
+fn with_auto_address(features: Vec<&'static str>) -> Vec<&'static str> {
+    features
+}
+
 /// The installed mesh, with the lock that keeps `PUT`s one at a time.
 pub(crate) struct Mesh {
     control: Arc<dyn MeshControl>,
@@ -96,7 +116,7 @@ impl Mesh {
     }
 
     pub(crate) fn features(&self) -> Vec<&'static str> {
-        self.control.features()
+        with_auto_address(self.control.features())
     }
 
     /// Without [`REGION_FEATURE`] listed (`mesh_regions` off) the answer
@@ -418,8 +438,10 @@ fn parse_with_bidirectional(body: &[u8], bidirectional: bool) -> Result<MeshRequ
         }
         let config: MeshConfig = serde_json::from_value(Value::Object(item))
             .map_err(|error| format!("networks[{index}] ({tag}): {}", describe(&error)))?;
+        // Takes the empty address of an automatic network only in a build
+        // with the `profile-auto-address` feature.
         let settings = config
-            .validate()
+            .validate_host()
             .map_err(|reason| format!("networks[{index}] ({tag}): {reason}"))?;
         if !names.insert(settings.network_name.clone()) {
             return Err(format!(
@@ -542,6 +564,27 @@ mod tests {
             "node": {"address": "10.150.0.5/16", "role": "full", "listen": [{"transport": "tcp", "port": 11010}]},
             "peers": [{"server": "203.0.113.10", "port": 11010, "transport": "tcp"}]
         })
+    }
+
+    /// The empty `node.address` of a user-added network (automatic address)
+    /// is taken only by a build with the `profile-auto-address` feature; a
+    /// fixed address is taken by every build.
+    #[test]
+    fn an_empty_address_follows_the_release_gate() {
+        let item = json!({
+            "tag": "mesh-aa",
+            "config_version": 1,
+            "network": {"name": "willow", "secret": SECRET, "kind": "legacy"},
+            "node": {"address": "", "role": "access", "instance_id": "device-1"},
+            "peers": [{"server": "203.0.113.10", "port": 11010, "transport": "tcp"}]
+        });
+        let body = json!({"networks": [item]}).to_string();
+        assert_eq!(
+            parse(body.as_bytes()).is_ok(),
+            cfg!(feature = "profile-auto-address")
+        );
+        let fixed = json!({"networks": [network("mesh-aa", "willow")]}).to_string();
+        assert!(parse(fixed.as_bytes()).is_ok());
     }
 
     #[test]
