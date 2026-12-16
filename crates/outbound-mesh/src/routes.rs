@@ -764,17 +764,30 @@ impl RouteTable {
         {
             return Err(Denied::NotForUs);
         }
-        let routes = self.peers.get(&peer).ok_or(Denied::Spoofed)?;
-        let source = unmap(addresses.source);
+        if self.owns_source(peer, addresses.source) {
+            Ok(())
+        } else {
+            Err(Denied::Spoofed)
+        }
+    }
+
+    /// Whether `source` belongs to `peer`: one of its virtual addresses, or
+    /// in the longest routable advertised subnet containing it, which `peer`
+    /// advertises.
+    pub(crate) fn owns_source(&self, peer: PeerId, source: IpAddr) -> bool {
+        let Some(routes) = self.peers.get(&peer) else {
+            return false;
+        };
+        let source = unmap(source);
         if routes.addresses.contains(&source) {
-            return Ok(());
+            return true;
         }
         if self
             .virtual_subnets
             .iter()
             .any(|subnet| subnet.contains(source))
         {
-            return Err(Denied::Spoofed);
+            return false;
         }
         let longest = self
             .peers
@@ -783,16 +796,11 @@ impl RouteTable {
             .filter(|subnet| subnet.contains(source) && self.routable(subnet))
             .map(IpNet::prefix)
             .max();
-        let owned = longest.is_some_and(|longest| {
+        longest.is_some_and(|longest| {
             routes.subnets.iter().any(|subnet| {
                 subnet.prefix() == longest && subnet.contains(source) && self.routable(subnet)
             })
-        });
-        if owned {
-            Ok(())
-        } else {
-            Err(Denied::Spoofed)
-        }
+        })
     }
 }
 

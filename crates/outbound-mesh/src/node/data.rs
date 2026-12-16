@@ -92,7 +92,10 @@ impl ProbeReturns {
 }
 
 impl Node {
-    pub(super) fn receive_data(&mut self, from: u32, packet: Vec<u8>, now: Instant) {
+    pub(super) fn receive_data(&mut self, from: u32, mut packet: Vec<u8>, now: Instant) {
+        if self.bidirectional_return(from, &mut packet, now) {
+            return;
+        }
         match self.check_mesh_delivery(PeerId(from), &packet) {
             Ok(()) => {
                 self.direct.note_traffic(from, now);

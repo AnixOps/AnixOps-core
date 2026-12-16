@@ -15,7 +15,6 @@ const BIDIRECTIONAL_ECHO: u8 = 0x80;
 
 impl Node {
     /// 返回已建立的直连或中继安全会话所验证的对端静态公钥。
-    #[cfg(any(test, feature = "runtime"))]
     pub(crate) fn authenticated_static_key(&self, peer: u32) -> Option<[u8; LEN]> {
         // 握手校验准入，set_native_keys 同步撤销失去准入资格的会话。
         // 即使名单含 4096 项，每名成员也最多查询两次会话表。
@@ -142,13 +141,24 @@ impl Node {
         &mut self,
         conn: ConnId,
         neighbour: u32,
-        header: &NodeHeader,
-        payload: &[u8],
+        inbound: &link::Inbound,
         rng: &dyn SecureRandom,
         now: Instant,
     ) {
+        let (header, payload) = (&inbound.header, &inbound.payload[..]);
         if !self.paths_on() {
             self.paths.count_dropped();
+            return;
+        }
+        if payload.get(1) == Some(&crate::bidir_wire::KIND_DATA) {
+            self.bidirectional_forward(header, payload, now);
+            return;
+        }
+        if matches!(
+            payload.get(1),
+            Some(&(crate::bidir_wire::KIND_RETURN | crate::bidir_wire::KIND_ERROR))
+        ) {
+            self.bidir_incoming(header, inbound.was_encrypted, payload, now);
             return;
         }
         let Some(decoded) = waypoint::decode(payload) else {
@@ -212,7 +222,7 @@ impl Node {
     /// counter and LATENCY_FIRST (spec §17.2.5 rule 5). The waypoint was
     /// confirmed by a query, which set up the relay session too; without
     /// one the packet is dropped and counted.
-    fn send_waypoint(&mut self, next: waypoint::Next, now: Instant) {
+    pub(super) fn send_waypoint(&mut self, next: waypoint::Next, now: Instant) {
         let Some(conn) = self.next_hop_conn(next.to, next.latency_first) else {
             self.counters.unroutable += 1;
             return;
@@ -315,6 +325,7 @@ impl Node {
     pub fn set_paths(&mut self, paths: Vec<CustomPath>, rng: &dyn SecureRandom, now: Instant) {
         self.settings.paths = paths.clone();
         self.paths.set_paths(paths, now);
+        self.bidir_clear(now);
         self.path_round(rng, now);
     }
 

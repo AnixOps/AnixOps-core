@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use super::testkit::{check, echo, host4, host6, ip, local4, local6, remote4, remote6, tcp, udp};
 use super::*;
 
+mod icmp;
 mod leases;
 
 const A: [u8; 32] = [1; 32];
@@ -18,6 +19,7 @@ fn origin(registration: u64) -> Origin {
         registration,
         member: A,
         peer: B,
+        initiator: 100,
     }
 }
 
@@ -35,7 +37,7 @@ fn back(
     local: IpAddr,
     now: Instant,
 ) -> Result<Returned, Reject> {
-    table.reverse(packet, local, B, |_, _, _| true, now)
+    table.reverse(packet, local, B, |_, _, _| true, usize::MAX, now)
 }
 
 /// 发往 B 的 UDP 去程，返回转换后的源端口。
@@ -216,6 +218,7 @@ fn full_table_refuses_new_flows_across_networks_without_evicting() {
                 registration: member + 1,
                 member: [member as u8 + 10; 32],
                 peer: B,
+                initiator: 100,
             };
             first.forward(&mut packet, origin, local4(), t0).unwrap();
         }
@@ -231,6 +234,7 @@ fn full_table_refuses_new_flows_across_networks_without_evicting() {
         registration: 1,
         member: [10; 32],
         peer: B,
+        initiator: 100,
     };
     first
         .forward(&mut again, first_member, local4(), t0)
@@ -279,7 +283,14 @@ fn replies_must_come_from_the_registered_destination() {
     send_udp(&mut table, 5000, t0).unwrap();
     let mut spoofed = udp(remote4(), local4(), (53, 5000));
     assert_eq!(
-        table.reverse(&mut spoofed, local4(), OTHER, |_, _, _| true, t0),
+        table.reverse(
+            &mut spoofed,
+            local4(),
+            OTHER,
+            |_, _, _| true,
+            usize::MAX,
+            t0
+        ),
         Err(Reject::WrongSender)
     );
     // 另一远端或另一端口的回包不会串到该映射。
@@ -296,7 +307,7 @@ fn replies_must_come_from_the_registered_destination() {
     // 登记失效后拒绝并清除映射。
     let mut reply = udp(remote4(), local4(), (53, 5000));
     assert_eq!(
-        table.reverse(&mut reply, local4(), B, |_, _, _| false, t0),
+        table.reverse(&mut reply, local4(), B, |_, _, _| false, usize::MAX, t0),
         Err(Reject::NotAuthorized)
     );
     assert_eq!(table.len(), 0);

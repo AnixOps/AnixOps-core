@@ -451,7 +451,7 @@ impl CapCache {
 /// The rate limits of a waypoint on path errors and echoes.
 struct Limits {
     errors_sent: BTreeMap<(u32, u8, u32), Instant>,
-    errors: Bucket,
+    errors: ErrorBudget,
     echo_pairs: BTreeMap<(u32, u32), Bucket>,
     echo_sources: BTreeMap<u32, Bucket>,
     echoes: Bucket,
@@ -461,7 +461,7 @@ impl Limits {
     fn new(now: Instant) -> Self {
         Self {
             errors_sent: BTreeMap::new(),
-            errors: Bucket::full(ERROR_RATE, now),
+            errors: ErrorBudget::process(now),
             echo_pairs: BTreeMap::new(),
             echo_sources: BTreeMap::new(),
             echoes: Bucket::full(ECHO_RATE, now),
@@ -469,9 +469,12 @@ impl Limits {
     }
 
     /// One error a second per (source, code, failed node), 64 a second in
-    /// all (spec §17.2.5 rule 6).
+    /// all for the whole process (spec §17.2.5 rule 6).
     fn error(&mut self, error: &PathError, now: Instant) -> bool {
-        let key = (error.origin, error.code as u8, error.failed);
+        self.allow((error.origin, error.code as u8, error.failed), now)
+    }
+
+    fn allow(&mut self, key: (u32, u8, u32), now: Instant) -> bool {
         let second = Duration::from_secs(1);
         if self
             .errors_sent
@@ -819,6 +822,27 @@ impl PathRuntime {
 
     pub fn count_dropped(&mut self) {
         self.counters.dropped += 1;
+    }
+
+    /// 双向路径错误与超限反馈共用路径错误的限速（协议 §17.2.9）。
+    pub fn allow_error(&mut self, key: (u32, u8, u32), now: Instant) -> bool {
+        self.limits.allow(key, now)
+    }
+
+    /// 来源或下一途经点缺少能力缓存时按 §17.2.4 发起查询。
+    pub fn want_capability(&mut self, id: u32, from: u32, facts: &dyn Facts) {
+        self.caps.trigger(id, from, facts.in_topology(id));
+    }
+
+    /// The process-wide budget this runtime's path errors draw on; the
+    /// initiator's ICMP feedback shares it (spec §17.2.9).
+    pub(crate) fn error_budget(&self) -> ErrorBudget {
+        self.limits.errors.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn share_error_budget(&mut self, budget: ErrorBudget) {
+        self.limits.errors = budget;
     }
 
     pub fn count_oversize(&mut self) {
@@ -1493,8 +1517,11 @@ fn commit(entry: &mut Entry, candidate: Plan, by_error: bool, now: Instant) {
     }
 }
 
+mod budget;
 mod diagnostic;
 mod selection;
+
+pub(crate) use budget::ErrorBudget;
 
 #[cfg(test)]
 mod tests {
@@ -2065,6 +2092,29 @@ mod tests {
             })
             .count();
         assert_eq!(sent, ERROR_RATE as usize);
+    }
+
+    #[test]
+    fn the_error_budget_is_shared_by_every_node_of_the_process() {
+        let t0 = Instant::now();
+        let mut first = Limits::new(t0);
+        let mut second = Limits::new(t0);
+        second.errors = first.errors.clone();
+        let mut sent = 0;
+        for failed in 0..100u32 {
+            for limits in [&mut first, &mut second] {
+                let error = PathError {
+                    code: ErrorCode::NextUnreachable,
+                    origin: A,
+                    destination: B,
+                    failed,
+                };
+                sent += usize::from(limits.error(&error, t0));
+            }
+        }
+        // 两个节点合计不超过每秒 64 个；一秒后预算回满。
+        assert_eq!(sent, ERROR_RATE as usize);
+        assert!(first.errors.take(t0 + Duration::from_secs(1)));
     }
 
     #[test]
