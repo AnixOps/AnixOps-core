@@ -169,6 +169,8 @@ fn a_failed_capability_query_freezes_the_translated_flows_and_they_resume() {
         vec![W]
     );
     runtime.answered(W, bidirectional(), retry);
+    // Recovery waits RECOVERY from the first healthy evaluation.
+    runtime.evaluate(&world, retry);
     let recovered = retry + RECOVERY;
     runtime.evaluate(&world, recovered);
     let out = runtime
