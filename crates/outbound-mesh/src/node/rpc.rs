@@ -55,9 +55,9 @@ pub(super) struct ProfileSync {
     links: BTreeMap<u32, ConnId>,
     /// Identity renewal closes all links before the new round can begin.
     awaiting_reconnect: bool,
-    /// An unsupported snapshot answer counts as the interop-verified legacy
-    /// neighbour (spec section 15.10.3 item 4); set by the build, never by a
-    /// remote value.
+    /// Whether the neighbours were established, out of band, as within I22
+    /// scope (spec section 15.10.3 item 5). No build sets it today; an
+    /// unsupported snapshot answer alone proves nothing.
     attest_legacy: bool,
     /// The address acquisition state for the status.
     pub(super) status: Option<crate::profile_address::Status>,
@@ -77,11 +77,21 @@ impl Node {
         true
     }
 
-    /// Treat a neighbour that reports the snapshot method unsupported as an
-    /// interop-verified legacy member. The caller sets this from its own
-    /// build, never from anything a peer sent.
+    /// Set only for neighbours established as within I22 scope per spec
+    /// §15.10.3 item 5: then a neighbour that reports the snapshot method
+    /// unsupported is a verified legacy member that sends its full state in
+    /// one batch. Never derive it from an RPC error, a build feature or
+    /// anything a peer sent; with it unset an error proves nothing.
     pub fn attest_legacy_snapshots(&mut self, attested: bool) {
         self.profile_sync.attest_legacy = attested;
+    }
+
+    /// Lets a fixed-address member of a Profile network answer snapshot
+    /// calls, so neighbours that choose automatic addresses can finish the
+    /// initial sync (spec section 15.10.3 item 5). Returns false for a
+    /// network that is not a Profile network or once connections exist.
+    pub fn serve_profile_snapshots(&mut self) -> bool {
+        self.settings.kind == crate::config::NetworkKind::Legacy && self.enable_profile_sync()
     }
 
     /// Updates automatic address announcements after Profile sync is enabled.

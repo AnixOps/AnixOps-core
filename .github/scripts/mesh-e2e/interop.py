@@ -212,8 +212,20 @@ def start_peer(lab, machine, name, address, **options):
 
 
 def exited(node):
+    """Whether a node ended without being retired: a node a scenario stopped
+    on purpose and left behind is not an unexpected exit."""
+    if getattr(node, "retired", False):
+        return False
     process = getattr(node, "process", None)
     return process is not None and process.poll() is not None
+
+
+def retire_all(lab):
+    """Stops every node of a finished round and marks it as retired, so the
+    exit checks of the next round only watch its own nodes."""
+    for node in lab.nodes:
+        node.stop()
+        node.retired = True
 
 
 def reach(lab, machine, address, timeout=REACH):
@@ -840,6 +852,38 @@ def wait_ready(node, what):
         SETTLE, what)
 
 
+def wait_settled_addresses(lab, node, our_m, ref_m, what, hold=3.0, timeout=SETTLE):
+    """Waits until our node reports its address as enabled, both machines hold
+    different overlay addresses, and that has stayed so for `hold` seconds.
+    A later joiner may still pick an address a member already holds; the
+    conflict is settled by one side giving its address up and choosing again,
+    so a single early look can see the same address on both or none on ours.
+    Only a state that outlasts `timeout` is a failure."""
+    deadline = time.monotonic() + timeout
+    stable_since = None
+    seen = None
+    while time.monotonic() < deadline:
+        status = node.last_status() or {}
+        ready = (status.get("address_acquisition") or {}).get("state") == "ready"
+        ours, ref = overlay_address(our_m), overlay_address(ref_m)
+        now = (ours, ref)
+        if ready and ours and ref and ours != ref:
+            if seen != now:
+                seen, stable_since = now, time.monotonic()
+            elif time.monotonic() - stable_since >= hold:
+                return now
+        else:
+            seen, stable_since = None, None
+        for each in lab.nodes:
+            if exited(each):
+                raise LabError(f"{each.name} exited {each.process.returncode} while "
+                               f"{what} settled")
+        time.sleep(0.5)
+    raise LabError(f"{what} did not settle within {timeout} s: ours {overlay_address(our_m)}, "
+                   f"original {overlay_address(ref_m)}, our status "
+                   f"{(node.last_status() or {}).get('address_acquisition')}")
+
+
 def i22_round(lab, index, role, order):
     """One mixed network: a fixed-address bootstrap member, an original node
     that chooses its own address, and our node with an empty address."""
@@ -875,10 +919,8 @@ def i22_round(lab, index, role, order):
         ours_node.start()
         ref = reference()
     wait_ready(ours_node, "our address")
-    ours_address = wait_overlay_address(lab, our_m, "ours")
-    ref_address = wait_overlay_address(lab, ref_m, "the original")
-    if overlay_address(our_m) is None:
-        raise LabError("our status says ready but the interface has no address")
+    ours_address, ref_address = wait_settled_addresses(
+        lab, ours_node, our_m, ref_m, "both addresses")
     for who, address in (("ours", ours_address), ("the original", ref_address)):
         if address == V1:
             raise LabError(f"{who} took the bootstrap member's address {address}")
@@ -901,8 +943,7 @@ def i22_mixed_selection(lab):
             index += 1
             last = i22_round(lab, index, role, order)
             if (role, order) != ("access", "together"):
-                for node in lab.nodes:
-                    node.stop()
+                retire_all(lab)
     # The original now holds our saved address as a fixed one: after the
     # restart our node must pick another and keep the original's.
     ours_node, ref, ref_m, our_m, boot_wan, network, saved = last
