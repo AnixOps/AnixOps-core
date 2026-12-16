@@ -38,10 +38,7 @@ pub(super) fn in_use(instance: &Instance) -> Vec<IpNet> {
 /// subnets are `occupied`: the same virtual address (`address_in_use`), or
 /// overlapping subnets (`route_overlap`, the subnet as detail). A family
 /// whose address is still to be chosen has no subnet to clash yet.
-pub(super) fn clash(
-    settings: &MeshSettings,
-    occupied: &[IpNet],
-) -> Option<(FailureCode, String)> {
+pub(super) fn clash(settings: &MeshSettings, occupied: &[IpNet]) -> Option<(FailureCode, String)> {
     for own in fixed(settings) {
         for other in occupied {
             if other.address() == own.address() {
