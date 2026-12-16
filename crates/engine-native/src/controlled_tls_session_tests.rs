@@ -14,9 +14,10 @@ use rustls::{
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Each exchange runs a request and a response script in a fresh node
 // process. Shared Windows runners have taken over 5 s to start node while
@@ -213,6 +214,8 @@ fn controlled_tls_connect_session_bounds_persistent_exchanges_over_live_sockets(
     let connect_request = read_explicit_http_proxy_request(&mut connect_request)
         .request
         .expect("test CONNECT request should parse");
+    let exchanges_done = Arc::new(AtomicBool::new(false));
+    let stall_watch = spawn_script_stall_watch(exchanges_done.clone());
     let (exchange_completed, diagnostics) = run_controlled_tls_connect_http_exchange(
         &proxy_stream,
         outbound_stream,
@@ -221,9 +224,14 @@ fn controlled_tls_connect_session_bounds_persistent_exchanges_over_live_sockets(
         upstream_client_config,
         Some(&http_mitm_hook),
     );
+    exchanges_done.store(true, Ordering::SeqCst);
+    let _ = stall_watch.join();
 
-    // Failed once on Windows (CI run 43629103710) with the request body
-    // not rewritten by the node script; print what the session reported.
+    // Failed twice on Windows (CI runs 43629103710, 49831124155): the node
+    // runner of the first request script did not exit within the script
+    // budget (5 s, later 20 s), while passing runs finish every exchange in
+    // under 1 s and 2 000 isolated spawns never took over 1 s. The stall
+    // watch above prints the runner's process state when it happens again.
     assert!(exchange_completed, "diagnostics: {diagnostics:#?}");
     assert!(diagnostics.iter().any(|diagnostic| {
         diagnostic.code == ENGINE_NATIVE_RUNTIME_HTTP_PROXY_TLS_SESSION_DECRYPTION_READY_CODE
@@ -607,6 +615,58 @@ impl MitmPluginService for ControlledTlsScriptDispatchingMitmPluginService {
 
     fn audit(&self, plugin_result: &PluginResult) -> Vec<AuditEvent> {
         plugin_result.audits.clone()
+    }
+}
+
+/// Prints the state of every running node process once if the scripted
+/// exchanges are still running after 3 s (a passing run needs under 1 s), so
+/// a stalled script runner leaves evidence: CPU time, I/O counters and thread
+/// wait reasons tell a process that never ran apart from one blocked on I/O.
+fn spawn_script_stall_watch(done: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let started = Instant::now();
+        while !done.load(Ordering::SeqCst) {
+            if started.elapsed() >= Duration::from_secs(3) {
+                eprintln!(
+                    "script stall watch: exchanges still running after {:?}\n{}",
+                    started.elapsed(),
+                    node_process_snapshot()
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    })
+}
+
+fn node_process_snapshot() -> String {
+    #[cfg(windows)]
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | \
+             Format-List ProcessId,ParentProcessId,CreationDate,KernelModeTime,UserModeTime,\
+             ReadTransferCount,WriteTransferCount,ThreadCount,CommandLine; \
+             Get-Process node -ErrorAction SilentlyContinue | ForEach-Object { \
+             \"$($_.Id) threads: \" + (($_.Threads | ForEach-Object { \
+             \"$($_.ThreadState)/$($_.WaitReason)\" }) -join ' ') }; \
+             Get-CimInstance Win32_PerfFormattedData_PerfOS_System | \
+             Format-List ProcessorQueueLength; \
+             Get-CimInstance Win32_OperatingSystem | Format-List FreePhysicalMemory",
+        ])
+        .output();
+    #[cfg(not(windows))]
+    let output = std::process::Command::new("ps")
+        .args(["-C", "node", "-o", "pid,ppid,stat,wchan:32,time,etime,args"])
+        .output();
+    match output {
+        Ok(output) => format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(error) => format!("process snapshot failed: {error}"),
     }
 }
 
