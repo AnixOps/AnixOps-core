@@ -950,11 +950,13 @@ def i22_mixed_selection(lab):
     # The original now holds our saved address as a fixed one: after the
     # restart our node must pick another and keep the original's.
     ours_node, ref, ref_m, our_m, boot_wan, network, saved = last
-    ours_node.stop()
-    ref.stop()
+    for stopped in (ours_node, ref):
+        stopped.stop()
+        stopped.retired = True
     fixed = start_peer(lab, ref_m, "REFFIXED", va(saved), network=network, listeners=(),
                        dial=[(boot_wan, "tcp")])
     wait_overlay_address(lab, ref_m, "the fixed original")
+    ours_node.retired = False
     ours_node.start()
     wait_ready(ours_node, "an address after the restart")
     moved = wait_overlay_address(lab, our_m, "ours after the restart")

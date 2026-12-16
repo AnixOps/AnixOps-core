@@ -63,7 +63,9 @@ fn check_private(dir: &Path) -> io::Result<()> {
         return Err(io::Error::other("not owned by the node's user"));
     }
     if meta.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::other("must not be accessible to others (mode 0700)"));
+        return Err(io::Error::other(
+            "must not be accessible to others (mode 0700)",
+        ));
     }
     Ok(())
 }

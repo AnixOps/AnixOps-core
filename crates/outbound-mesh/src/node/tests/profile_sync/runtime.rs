@@ -264,7 +264,10 @@ fn a_fixed_member_that_serves_snapshots_lets_the_terminal_start() {
     let directory = StateDir::new();
     let mut fixed = profile_settings("192.0.2.1/28");
     fixed.instance_id = Some("device-b".into());
-    let mut net = Net::with(vec![auto_settings(&directory.0, serde_json::json!({})), fixed]);
+    let mut net = Net::with(vec![
+        auto_settings(&directory.0, serde_json::json!({})),
+        fixed,
+    ]);
     net.nodes[0].start_profile_addresses(net.now);
     assert!(net.nodes[1].serve_profile_snapshots());
     net.link(0, 1);
@@ -278,7 +281,10 @@ fn a_fixed_member_without_snapshots_is_not_taken_for_a_verified_legacy_one() {
     let directory = StateDir::new();
     let mut fixed = profile_settings("192.0.2.1/28");
     fixed.instance_id = Some("device-b".into());
-    let mut net = Net::with(vec![auto_settings(&directory.0, serde_json::json!({})), fixed]);
+    let mut net = Net::with(vec![
+        auto_settings(&directory.0, serde_json::json!({})),
+        fixed,
+    ]);
     net.nodes[0].start_profile_addresses(net.now);
     net.link(0, 1);
     net.settle();
