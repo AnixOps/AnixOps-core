@@ -603,8 +603,8 @@ fn a_failed_revocation_notice_is_only_counted_and_the_lease_still_ends() {
 #[cfg(feature = "runtime")]
 #[test]
 fn notices_beyond_the_pending_cap_are_counted_as_revoked() {
+    use crate::node::registration::MAX_LOST;
     use crate::waypoint::leases::Lost;
-    use crate::node::registration::authority::MAX_LOST;
     let (net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     let item = |id| Lost {
         owner: [9; 32],
