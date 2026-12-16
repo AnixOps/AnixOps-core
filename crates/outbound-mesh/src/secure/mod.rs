@@ -9,9 +9,12 @@
 //!   and the Create, Join and Sync choice (§8.4).
 //! - [`handshake`]: the direct and relay handshakes end to end, with
 //!   authentication (§8.3).
+//! - [`aad`]: payloads sealed with a purpose label inside other packets
+//!   (§17.2.9).
 //! - [`traffic`]: traffic keys, packet sealing with epoch and sequence
 //!   nonces, rotation and the replay window (§8.5, §8.6).
 
+pub mod aad;
 pub mod handshake;
 pub mod messages;
 pub mod noise;

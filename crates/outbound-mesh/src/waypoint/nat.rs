@@ -3,7 +3,9 @@
 //! 表只在内存中，与租约放在同一把锁内：[`translate_forward`] 与 [`translate_return`]
 //! 在每次转换前复核登记，登记撤销、过期或失去授权时（见 `WaypointAuthority::sync_nat`）
 //! 同步清除其映射并留下只丢包的退役记录。
-//! 本模块尚未接入数据面，双向能力位仍关闭。
+//! 本模块尚未接入数据面（种类 5、7、8 的线格式见 `bidir_wire`），双向能力位仍关闭：
+//! 能力位只在去程、回程和登记端到端实现后才会置位，在此之前双向路径显示
+//! `fallback`（`bidirectional_unsupported`），不会静默按单向生效。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;

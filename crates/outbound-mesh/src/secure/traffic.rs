@@ -204,11 +204,26 @@ impl Sender {
 
     /// Encrypts `payload` in place and appends the tail.
     pub fn seal(&mut self, payload: &mut Vec<u8>, now: Instant) -> Result<(), TrafficError> {
+        self.seal_aad(payload, b"", now)
+    }
+
+    /// [`Sender::seal`] with associated data: the receiver must give the
+    /// same bytes to open it (spec §17.2.9, wire format: purpose label).
+    pub fn seal_aad(
+        &mut self,
+        payload: &mut Vec<u8>,
+        aad: &[u8],
+        now: Instant,
+    ) -> Result<(), TrafficError> {
         self.rotate_if_due(now)?;
         let nonce = nonce(self.epoch, self.seq);
         let tag = self
             .key
-            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), payload)
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad),
+                payload,
+            )
             .map_err(|_| TrafficError::Truncated)?;
         payload.extend_from_slice(tag.as_ref());
         payload.extend_from_slice(&nonce);
@@ -431,6 +446,16 @@ impl Receiver {
     /// Like [`Receiver::open`], but a failure is returned with whether it
     /// counts towards [`MAX_FAILURES`] instead of being counted.
     pub fn open_uncounted(&mut self, payload: &mut Vec<u8>) -> Result<(), (TrafficError, bool)> {
+        self.open_uncounted_aad(payload, b"")
+    }
+
+    /// [`Receiver::open_uncounted`] with associated data. The sequence
+    /// number is consumed only once the packet authenticates with `aad`.
+    pub fn open_uncounted_aad(
+        &mut self,
+        payload: &mut Vec<u8>,
+        aad: &[u8],
+    ) -> Result<(), (TrafficError, bool)> {
         if self.ended() {
             return Err((TrafficError::SessionEnded, false));
         }
@@ -475,7 +500,11 @@ impl Receiver {
         };
         let mut body = payload[..nonce_at].to_vec();
         let opened = key
-            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut body)
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad),
+                &mut body,
+            )
             .map(|plain| plain.len());
         let plain_len = match opened {
             Ok(len) => len,
@@ -546,6 +575,30 @@ mod tests {
             Sender::new(cipher, root(), 3, 9, 0, now).unwrap(),
             Receiver::new(cipher, root(), 9, 3, 0).unwrap(),
         )
+    }
+
+    #[test]
+    fn associated_data_binds_the_purpose_and_spares_the_window_on_failure() {
+        let now = Instant::now();
+        let (mut sender, mut receiver) = pair(Cipher::ChaCha20Poly1305, now);
+        let mut sealed = b"inner".to_vec();
+        sender.seal_aad(&mut sealed, b"purpose-a", now).unwrap();
+        // Another purpose, and none at all, fail without consuming the number.
+        let mut wrong = sealed.clone();
+        assert!(receiver.open_uncounted_aad(&mut wrong, b"purpose-b").is_err());
+        let mut plain = sealed.clone();
+        assert!(receiver.open_uncounted(&mut plain).is_err());
+        let mut right = sealed.clone();
+        receiver.open_uncounted_aad(&mut right, b"purpose-a").unwrap();
+        assert_eq!(right, b"inner");
+        // The authenticated number is now used.
+        let mut replay = sealed;
+        assert!(receiver.open_uncounted_aad(&mut replay, b"purpose-a").is_err());
+        // Packets without associated data are unchanged.
+        let mut ordinary = b"data".to_vec();
+        sender.seal(&mut ordinary, now).unwrap();
+        receiver.open(&mut ordinary).unwrap();
+        assert_eq!(ordinary, b"data");
     }
 
     #[test]
