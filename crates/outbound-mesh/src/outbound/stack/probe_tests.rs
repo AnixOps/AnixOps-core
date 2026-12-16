@@ -384,3 +384,254 @@ async fn path_driver_wait_does_not_follow_a_new_generation() {
         io::ErrorKind::ConnectionReset
     );
 }
+
+fn hop(address: &str, kind: ProbeHopKind) -> ProbeHop {
+    ProbeHop {
+        address: Some(address.parse().unwrap()),
+        kind,
+        measured_rtt: None,
+    }
+}
+
+fn dual_stack_instance() -> (
+    std::sync::Arc<Instance>,
+    mpsc::Receiver<Vec<u8>>,
+    mpsc::Receiver<crate::driver::PathQuery>,
+) {
+    let mut fixture = settings();
+    fixture.address = IpNet::parse("192.0.2.2/24").unwrap();
+    fixture.address_v6 = IpNet::parse("2001:db8::2/64");
+    fixture.peers.clear();
+    let instance = Instance::new(fixture).unwrap();
+    let (to_driver, packets) = mpsc::channel(1);
+    let (path_queries, queries) = mpsc::channel(4);
+    {
+        let mut core = instance.lock();
+        core.running = true;
+        core.to_driver = Some(to_driver);
+        core.path_queries = Some(path_queries);
+    }
+    instance.snapshot.send_modify(|snapshot| {
+        snapshot.system_routes = ["198.51.100.0/24", "2001:db8:1::/64"]
+            .map(|net| IpNet::parse(net).unwrap())
+            .into();
+    });
+    (instance, packets, queries)
+}
+
+#[tokio::test]
+async fn gateway_hop_echo_keeps_the_waypoint_chosen_for_the_subnet_host() {
+    let (instance, mut packets, mut queries) = dual_stack_instance();
+    let timeout = Duration::from_secs(3);
+    let relay = ProbeHopKind::Relay {
+        prefix_matches: true,
+    };
+    let cases = [
+        ("198.51.100.7", "192.0.2.3", "192.0.2.4", "192.0.2.5"),
+        ("2001:db8:1::7", "2001:db8::3", "2001:db8::4", "2001:db8::5"),
+    ];
+    tokio::time::timeout(timeout, async {
+        for (dst, gateway, waypoint, relay_address) in cases {
+            let dst: std::net::IpAddr = dst.parse().unwrap();
+            let gateway_address: std::net::IpAddr = gateway.parse().unwrap();
+            let packet_len = crate::outbound::ping::header_len(dst)
+                + crate::outbound::ping::ECHO_HEADER
+                + b"sample".len();
+            // The waypoint is followed by a relay, then the gateway: the
+            // default path to the gateway cannot be this sequence.
+            let route = ResolvedProbe {
+                path: ProbePath {
+                    hops: vec![
+                        hop(waypoint, ProbeHopKind::Waypoint),
+                        hop(relay_address, relay),
+                        hop(gateway, ProbeHopKind::Gateway),
+                    ],
+                    destination_hop: 4,
+                    destination_kind: ProbeDestination::Advertised,
+                },
+                peer: 3,
+                forwarding: vec![4, 5, 3],
+            };
+            for moved in [false, true] {
+                let probe = (3, packet_len, true);
+                let (result, ()) = tokio::join!(
+                    ping_hop(&instance, dst, 1, 2, b"sample", timeout, probe),
+                    async {
+                        let query = queries.recv().await.unwrap();
+                        assert!(query.sample.is_none() && query.echo.is_none());
+                        query.reply.send(Some(route.clone())).unwrap();
+
+                        let mut query = queries.recv().await.unwrap();
+                        // The Echo is routed as the subnet host's packet.
+                        assert_eq!((query.destination, query.packet_len), (dst, packet_len));
+                        let (packet, expected) = query.echo.take().unwrap();
+                        assert_eq!(expected, route);
+                        let reply = reply_to(&packet);
+                        let (key, _) = crate::outbound::ping::parse_reply(&reply).unwrap();
+                        assert_eq!(key.from, gateway_address);
+                        instance.deliver(0, [reply]);
+
+                        let query = queries.recv().await.unwrap();
+                        assert_eq!((query.destination, query.packet_len), (dst, packet_len));
+                        assert!(query.echo.is_none());
+                        let mut current = route.clone();
+                        if moved {
+                            current.peer = 8;
+                            current.forwarding[2] = 8;
+                        }
+                        query.reply.send(Some(current)).unwrap();
+                    }
+                );
+                // Nothing leaves as a plain packet to the gateway address.
+                assert!(packets.try_recv().is_err());
+                if moved {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                    continue;
+                }
+                let PingHopReply::Error {
+                    source,
+                    kind,
+                    code: 0,
+                    mtu: 0,
+                } = result.unwrap()
+                else {
+                    panic!("expected a Time Exceeded from the gateway");
+                };
+                assert_eq!(source, gateway_address);
+                assert_eq!(kind, if dst.is_ipv6() { 3 } else { 11 });
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn border_hop_is_measured_and_the_real_destination_answers_beyond_it() {
+    let (instance, mut packets, mut queries) = dual_stack_instance();
+    let timeout = Duration::from_secs(3);
+    let relay = ProbeHopKind::Relay {
+        prefix_matches: true,
+    };
+    // The entry border is the last local hop L; a remote host follows it.
+    let cases = [
+        ("198.51.100.20", "192.0.2.3", "192.0.2.4"),
+        ("2001:db8:1::20", "2001:db8::3", "2001:db8::4"),
+    ];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for (dst, border, local_relay) in cases {
+            let dst: std::net::IpAddr = dst.parse().unwrap();
+            let border_address: std::net::IpAddr = border.parse().unwrap();
+            let packet_len = crate::outbound::ping::header_len(dst)
+                + crate::outbound::ping::ECHO_HEADER
+                + b"sample".len();
+            // Without a local relay L = 1, with one L = 2: the real
+            // destination moves to the next hop number.
+            for relays in [0, 1] {
+                let mut hops = vec![hop(border, ProbeHopKind::Gateway)];
+                let mut echo_hops = vec![hop(border, ProbeHopKind::Destination)];
+                let mut forwarding = vec![3];
+                if relays == 1 {
+                    hops.insert(0, hop(local_relay, relay));
+                    echo_hops.insert(0, hop(local_relay, relay));
+                    forwarding.insert(0, 4);
+                }
+                let last_local = hops.len();
+                let route = ResolvedProbe {
+                    path: ProbePath {
+                        hops,
+                        destination_hop: last_local + 1,
+                        destination_kind: ProbeDestination::Advertised,
+                    },
+                    peer: 3,
+                    forwarding: forwarding.clone(),
+                };
+                let echo = ResolvedProbe {
+                    path: ProbePath {
+                        hops: echo_hops,
+                        destination_hop: last_local,
+                        destination_kind: ProbeDestination::Member,
+                    },
+                    peer: 3,
+                    forwarding,
+                };
+
+                // N = L: the border reports itself.
+                let probe = (u8::try_from(last_local).unwrap(), packet_len, true);
+                let (result, ()) = tokio::join!(
+                    ping_hop(&instance, dst, 1, 2, b"sample", timeout, probe),
+                    async {
+                        let query = queries.recv().await.unwrap();
+                        assert_eq!(query.destination, dst);
+                        query.reply.send(Some(route.clone())).unwrap();
+                        let query = queries.recv().await.unwrap();
+                        assert_eq!(query.destination, border_address);
+                        query.reply.send(Some(echo.clone())).unwrap();
+                        let packet = packets.recv().await.unwrap();
+                        let reply = reply_to(&packet);
+                        let (key, _) = crate::outbound::ping::parse_reply(&reply).unwrap();
+                        assert_eq!(key.from, border_address);
+                        instance.deliver(0, [reply]);
+                        for _ in 0..2 {
+                            let query = queries.recv().await.unwrap();
+                            let path = if query.destination == dst { &route } else { &echo };
+                            query.reply.send(Some(path.clone())).unwrap();
+                        }
+                    }
+                );
+                let PingHopReply::Error { source, .. } = result.unwrap() else {
+                    panic!("expected the border to report the hop");
+                };
+                assert_eq!(source, border_address);
+
+                // N = L + 1: the request goes to the real destination, never
+                // to the border, and the destination's answer is the result.
+                let probe = (u8::try_from(last_local + 1).unwrap(), packet_len, true);
+                let (result, ()) = tokio::join!(
+                    ping_hop(&instance, dst, 1, 2, b"sample", timeout, probe),
+                    async {
+                        let query = queries.recv().await.unwrap();
+                        assert_eq!(query.destination, dst);
+                        query.reply.send(Some(route.clone())).unwrap();
+                        let packet = packets.recv().await.unwrap();
+                        let reply = reply_to(&packet);
+                        let (key, _) = crate::outbound::ping::parse_reply(&reply).unwrap();
+                        assert_eq!(key.from, dst);
+                        instance.deliver(0, [reply]);
+                        let query = queries.recv().await.unwrap();
+                        assert_eq!(query.destination, dst);
+                        query.reply.send(Some(route.clone())).unwrap();
+                    }
+                );
+                assert!(matches!(result.unwrap(), PingHopReply::Echo));
+
+                // The destination stays silent: the border does not answer
+                // for it, so the hop is a timeout.
+                let (result, ()) = tokio::join!(
+                    ping_hop(
+                        &instance,
+                        dst,
+                        1,
+                        2,
+                        b"sample",
+                        Duration::from_millis(300),
+                        probe
+                    ),
+                    async {
+                        let query = queries.recv().await.unwrap();
+                        query.reply.send(Some(route.clone())).unwrap();
+                        let packet = packets.recv().await.unwrap();
+                        let (key, _) = crate::outbound::ping::parse_reply(&reply_to(&packet))
+                            .unwrap();
+                        assert_eq!(key.from, dst);
+                    }
+                );
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert!(packets.try_recv().is_err());
+                assert!(instance.lock().pings.is_empty());
+            }
+        }
+    })
+    .await
+    .unwrap();
+}

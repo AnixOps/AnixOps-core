@@ -353,6 +353,28 @@ async fn measure(
             .fill(&mut challenge)
             .map_err(|_| unavailable())?;
         let payload = &challenge[4..];
+        // The gateway keeps the waypoints chosen for the original
+        // destination, which the default path to the gateway would not.
+        if entry.kind == ProbeHopKind::Gateway
+            && prefix.iter().any(|hop| hop.kind == ProbeHopKind::Waypoint)
+        {
+            let time_left = remaining();
+            if time_left.is_zero() {
+                return Err(unavailable());
+            }
+            let along = (dst, packet_len, &original);
+            instance
+                .ping_along(target, along, payload, time_left)
+                .await?;
+            let current = path(instance, dst, packet_len).await?;
+            if changes.has_changed().unwrap_or(true)
+                || !original.path.same_route(&current.path)
+                || remaining().is_zero()
+            {
+                return Err(unavailable());
+            }
+            return Ok(target);
+        }
         let echo_len = ping::header_len(target) + ping::ECHO_HEADER + payload.len();
         let echo = path(instance, target, echo_len).await?;
         if changes.has_changed().unwrap_or(true) || !compatible(prefix, &echo.path) {
@@ -434,6 +456,41 @@ mod tests {
         assert!(!compatible(&prefix, &later));
         prefix[0].kind = ProbeHopKind::Waypoint;
         assert!(!compatible(&prefix, &echo));
+    }
+
+    #[test]
+    fn gateway_prefix_compatibility_is_the_same_in_both_families() {
+        let relay = ProbeHopKind::Relay {
+            prefix_matches: true,
+        };
+        let hop = |address: &str, kind| ProbeHop {
+            address: Some(address.parse().unwrap()),
+            measured_rtt: None,
+            kind,
+        };
+        for (relay_address, gateway) in [
+            ("192.0.2.3", "192.0.2.5"),
+            ("2001:db8::3", "2001:db8::5"),
+        ] {
+            let echo = ProbePath {
+                hops: vec![
+                    hop(relay_address, relay),
+                    hop(gateway, ProbeHopKind::Destination),
+                ],
+                destination_hop: 2,
+                destination_kind: ProbeDestination::Member,
+            };
+            let mut prefix = echo.hops.clone();
+            prefix[1].kind = ProbeHopKind::Gateway;
+            assert!(compatible(&prefix, &echo), "{gateway}");
+            // A waypoint before the gateway is not the default path to it;
+            // that case is sampled along the selected route instead.
+            prefix[0].kind = ProbeHopKind::Waypoint;
+            assert!(!compatible(&prefix, &echo), "{gateway}");
+            prefix[0].kind = relay;
+            prefix[1].address = None;
+            assert!(!compatible(&prefix, &echo), "{gateway}");
+        }
     }
 
     #[test]
