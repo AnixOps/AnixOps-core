@@ -105,6 +105,16 @@ fn rejected(net: &Net) -> u64 {
     net.nodes[0].bidirectional_counters().rejected
 }
 
+/// 种类 7 载荷，不经编码端校验：用来构造登记或包长非法的回程。
+fn ret(origin: u32, destination: u32, registration: u64, ip: &[u8]) -> Vec<u8> {
+    let mut out = vec![1, bidir_wire::KIND_RETURN, 0, 0];
+    out.extend_from_slice(&origin.to_le_bytes());
+    out.extend_from_slice(&destination.to_le_bytes());
+    out.extend_from_slice(&registration.to_le_bytes());
+    out.extend_from_slice(ip);
+    out
+}
+
 #[test]
 fn registration_runs_over_the_authenticated_session_and_failure_refuses_without_fallback() {
     let mut net = three_in_a_row(true);
@@ -155,7 +165,7 @@ fn syn_mss_is_clamped_to_the_bidirectional_limit() {
     assert_eq!(&inner[40..42], &[2, 4]);
     assert_eq!(
         u16::from_be_bytes([inner[42], inner[43]]),
-        bidir_wire::max_mss(0, false)
+        bidir_wire::max_mss(0, false).unwrap()
     );
 }
 
@@ -169,7 +179,7 @@ fn oversize_packets_are_dropped_with_a_rate_limited_icmp_and_no_default_route() 
         packet[24..26].copy_from_slice(&((len - 20) as u16).to_be_bytes());
         packet
     };
-    let max = bidir_wire::max_forward_ip(0);
+    let max = bidir_wire::max_forward_ip(0).unwrap();
     assert_eq!(max, 1316);
     assert_eq!(send(&mut net, &sized(max)), BidirSend::Sent);
     drain(&mut net, 0);
@@ -202,7 +212,7 @@ fn icmp_feedback_draws_on_the_process_wide_error_budget() {
         packet[24..26].copy_from_slice(&((len - 20) as u16).to_be_bytes());
         packet
     };
-    let oversize = sized(bidir_wire::max_forward_ip(0) + 1);
+    let oversize = sized(bidir_wire::max_forward_ip(0).unwrap() + 1);
     // 路径错误已用完本秒的 64 个额度，ICMP 反馈不再有额度，只计数。
     let budget = net.nodes[0].paths.error_budget();
     let now = net.now;
@@ -245,7 +255,7 @@ fn a_return_from_the_registered_waypoint_is_delivered_after_validation() {
     assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
     drain(&mut net, 0);
     let answer = reply(40000);
-    to_initiator(&mut net, 1, &bidir_wire::encode_return(A, B, ID, &answer));
+    to_initiator(&mut net, 1, &ret(A, B, ID, &answer));
     assert_eq!(net.delivered.last(), Some(&(0, answer)));
     assert_eq!(net.nodes[0].bidirectional_counters().returned, 1);
 }
@@ -260,18 +270,18 @@ fn spoofed_or_unrelated_returns_are_dropped_silently() {
     let good = reply(40000);
     // 登记有效的编号，但来自不是末端的节点。
     let before = rejected(&net);
-    to_initiator(&mut net, 2, &bidir_wire::encode_return(A, B, ID, &good));
+    to_initiator(&mut net, 2, &ret(A, B, ID, &good));
     let wrong_remote = udp(ip("10.144.0.9"), a_addr(), (53, 40000));
     let wrong_port = reply(40001);
     let echo_request = udp(b_addr(), a_addr(), (40000, 53));
     let cases = [
-        bidir_wire::encode_return(A, B, ID + 1, &good),
-        bidir_wire::encode_return(A, B + 1, ID, &good),
-        bidir_wire::encode_return(W, B, ID, &good),
-        bidir_wire::encode_return(A, B, ID, &wrong_remote),
-        bidir_wire::encode_return(A, B, ID, &wrong_port),
-        bidir_wire::encode_return(A, B, ID, &echo_request),
-        bidir_wire::encode_return(A, B, ID, &good[..10]),
+        ret(A, B, ID + 1, &good),
+        ret(A, B + 1, ID, &good),
+        ret(W, B, ID, &good),
+        ret(A, B, ID, &wrong_remote),
+        ret(A, B, ID, &wrong_port),
+        ret(A, B, ID, &echo_request),
+        ret(A, B, ID, &good[..10]),
     ];
     for payload in &cases {
         to_initiator(&mut net, 1, payload);
@@ -284,10 +294,10 @@ fn spoofed_or_unrelated_returns_are_dropped_silently() {
     big.resize(1361, 0);
     big[2..4].copy_from_slice(&1361u16.to_be_bytes());
     big[24..26].copy_from_slice(&1341u16.to_be_bytes());
-    to_initiator(&mut net, 1, &bidir_wire::encode_return(A, B, ID, &big));
+    to_initiator(&mut net, 1, &ret(A, B, ID, &big));
     assert!(net.delivered.is_empty());
     // 同一个合法回包仍可交付。
-    to_initiator(&mut net, 1, &bidir_wire::encode_return(A, B, ID, &good));
+    to_initiator(&mut net, 1, &ret(A, B, ID, &good));
     assert_eq!(net.delivered.len(), 1);
 }
 
@@ -297,11 +307,7 @@ fn capacity_error_refuses_new_flows_but_not_confirmed_ones() {
     send(&mut net, &request(40000));
     send(&mut net, &request(40001));
     drain(&mut net, 0);
-    to_initiator(
-        &mut net,
-        1,
-        &bidir_wire::encode_return(A, B, ID, &reply(40001)),
-    );
+    to_initiator(&mut net, 1, &ret(A, B, ID, &reply(40001)));
     let flow = |port: u16| -> Flow { parse(&request(port)).unwrap().flow };
     let error = |port: u16| {
         bidir_wire::encode_error(A, B, ID, ErrorCode::Capacity, Some(&flow(port))).unwrap()

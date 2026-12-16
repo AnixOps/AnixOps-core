@@ -399,10 +399,10 @@ impl Node {
         let destination = parsed.flow.dst;
         let mut ip = packet.to_vec();
         if parsed.flow.proto == Proto::Tcp {
-            waypoint::clamp_mss(
-                &mut ip,
-                bidir_wire::max_mss(remaining, destination.is_ipv6()),
-            );
+            let Some(mss) = bidir_wire::max_mss(remaining, destination.is_ipv6()) else {
+                return self.bidir_unsupported();
+            };
+            waypoint::clamp_mss(&mut ip, mss);
         }
         if !bidir_wire::forward_fits(ip.len(), remaining) {
             return self.bidir_too_big(packet, waypoint, remaining, now);
@@ -510,8 +510,9 @@ impl Node {
                 .into_iter()
                 .find(|address| address.is_ipv4() == v4);
             let mtu = bidir_wire::forward_mtu(remaining);
-            if let Some(error) =
-                source.and_then(|source| bidir_wire::too_big(original, source, mtu))
+            if let Some(error) = source
+                .zip(mtu)
+                .and_then(|(source, mtu)| bidir_wire::too_big(original, source, mtu))
             {
                 self.actions.push_back(Action::Deliver(error));
             }
@@ -576,8 +577,11 @@ impl Node {
                 .returned(&parsed, &binding, now)
                 .inspect(|remaining| {
                     if parsed.flow.proto == Proto::Tcp {
-                        let max = bidir_wire::max_mss(*remaining, parsed.flow.src.is_ipv6());
-                        waypoint::clamp_mss(&mut ip, max);
+                        if let Some(max) =
+                            bidir_wire::max_mss(*remaining, parsed.flow.src.is_ipv6())
+                        {
+                            waypoint::clamp_mss(&mut ip, max);
+                        }
                     }
                 }),
             Err(_) => bidir_flow::quoted_flow(&ip).and_then(|(to, flow)| {

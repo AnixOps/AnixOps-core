@@ -31,31 +31,41 @@ const TAIL: usize = 28;
 /// 登记编号的字节数。
 const REGISTRATION_LEN: usize = 8;
 
+/// 完整 IP 包的最小长度：不带选项的 IPv4 首部。
+const MIN_IP: usize = 20;
+
 /// 去程第一段允许的最大 IP 包长：1316 − 4n，n 为第一段剩余途经点数。
-pub const fn max_forward_ip(remaining: usize) -> usize {
-    MAX_OUTER - HEADER_LEN - PREFIX_LEN - 4 * remaining - PLAIN_LEN - TAIL - TAIL
+/// n 超过协议上限 [`MAX_REMAINING`] 时返回 `None`。
+pub const fn max_forward_ip(remaining: usize) -> Option<usize> {
+    if remaining > MAX_REMAINING {
+        return None;
+    }
+    Some(MAX_OUTER - HEADER_LEN - PREFIX_LEN - 4 * remaining - PLAIN_LEN - TAIL - TAIL)
 }
 
 /// 回程允许的最大 IP 包长：1360。
 pub const MAX_RETURN_IP: usize = MAX_OUTER - HEADER_LEN - PREFIX_LEN - REGISTRATION_LEN - TAIL;
 
 /// 去程超限时 ICMP 通告的 MTU：1316 − 4n。
-pub fn forward_mtu(remaining: usize) -> u16 {
-    max_forward_ip(remaining) as u16
+pub fn forward_mtu(remaining: usize) -> Option<u16> {
+    max_forward_ip(remaining).and_then(|limit| u16::try_from(limit).ok())
 }
 
 /// 回程超限时 ICMP 通告的 MTU。
 pub const RETURN_MTU: u16 = MAX_RETURN_IP as u16;
 
 /// 双向路径上 TCP SYN / SYN-ACK 的最大 MSS：IPv4 为 1276 − 4n，IPv6 为 1256 − 4n。
-pub fn max_mss(remaining: usize, ipv6: bool) -> u16 {
+pub fn max_mss(remaining: usize, ipv6: bool) -> Option<u16> {
     let headers = if ipv6 { 60 } else { 40 };
-    (max_forward_ip(remaining) - headers) as u16
+    max_forward_ip(remaining)?
+        .checked_sub(headers)
+        .and_then(|mss| u16::try_from(mss).ok())
 }
 
 /// 完整 IP 包长不超过上限（恰好等于上限时可封装）。
+/// n 超过上限时一律不可封装。
 pub fn forward_fits(ip_len: usize, remaining: usize) -> bool {
-    ip_len <= max_forward_ip(remaining)
+    max_forward_ip(remaining).is_some_and(|limit| ip_len <= limit)
 }
 
 pub fn return_fits(ip_len: usize) -> bool {
@@ -111,14 +121,14 @@ pub fn encode_forward(origin: u32, destination: u32, remaining: &[u32], sealed: 
 }
 
 /// 解码种类 5。检查与普通 Forward 相同的列表规则（协议 §17.2.5 第 2 条），
-/// 密文至少容纳明文头与尾部；不解密。`None` 表示丢弃并计数。
+/// 密文至少容纳明文头、最短的 IP 包（20 字节）与尾部；不解密。`None` 表示丢弃并计数。
 pub fn decode_forward(payload: &[u8]) -> Option<Forward<'_>> {
     let (count, code, origin, destination) = head(payload, KIND_DATA)?;
     if code != 0 || count > MAX_REMAINING {
         return None;
     }
     let list_end = PREFIX_LEN + 4 * count;
-    if payload.len() < list_end + PLAIN_LEN + TAIL {
+    if payload.len() < list_end + PLAIN_LEN + MIN_IP + TAIL {
         return None;
     }
     let remaining: Vec<u32> = (0..count)
@@ -192,20 +202,29 @@ pub struct Returned<'a> {
     pub ip: &'a [u8],
 }
 
-/// 构造种类 7：A 为发起方，B 为登记的目的节点。
-pub fn encode_return(origin: u32, destination: u32, registration: u64, ip: &[u8]) -> Vec<u8> {
+/// 构造种类 7：A 为发起方，B 为登记的目的节点。登记编号为 0 或 IP 包短于
+/// 20 字节时返回 `None`（解码端同样拒绝）。
+pub fn encode_return(
+    origin: u32,
+    destination: u32,
+    registration: u64,
+    ip: &[u8],
+) -> Option<Vec<u8>> {
+    if registration == 0 || ip.len() < MIN_IP {
+        return None;
+    }
     let mut out = Vec::with_capacity(PREFIX_LEN + REGISTRATION_LEN + ip.len());
     prefix(&mut out, KIND_RETURN, 0, 0, origin, destination);
     out.extend_from_slice(&registration.to_le_bytes());
     out.extend_from_slice(ip);
-    out
+    Some(out)
 }
 
-/// 解码种类 7：`count` 与偏移 3 须为 0，登记编号非零且其后有 IP 包。
+/// 解码种类 7：`count` 与偏移 3 须为 0，登记编号非零且其后至少有 20 字节的 IP 包。
 pub fn decode_return(payload: &[u8]) -> Option<Returned<'_>> {
     let (count, code, origin, destination) = head(payload, KIND_RETURN)?;
     let at = PREFIX_LEN + REGISTRATION_LEN;
-    if count != 0 || code != 0 || payload.len() <= at {
+    if count != 0 || code != 0 || payload.len() < at + MIN_IP {
         return None;
     }
     let registration = u64_at(payload, PREFIX_LEN);
@@ -255,7 +274,8 @@ fn push_address(out: &mut Vec<u8>, address: IpAddr) {
     }
 }
 
-/// 构造种类 8。容量错误须给出原始流，其余代码不得携带。
+/// 构造种类 8。容量错误须给出原始流，其余代码不得携带。登记编号为 0、
+/// 流的地址族不一致或 Echo 流的目的端口非 0 时返回 `None`（解码端同样拒绝）。
 pub fn encode_error(
     origin: u32,
     destination: u32,
@@ -263,14 +283,16 @@ pub fn encode_error(
     code: ErrorCode,
     flow: Option<&Flow>,
 ) -> Option<Vec<u8>> {
-    if flow.is_some() != (code == ErrorCode::Capacity) {
+    if registration == 0 || flow.is_some() != (code == ErrorCode::Capacity) {
         return None;
     }
     let mut out = Vec::with_capacity(PREFIX_LEN + REGISTRATION_LEN + 40);
     prefix(&mut out, KIND_ERROR, 0, code as u8, origin, destination);
     out.extend_from_slice(&registration.to_le_bytes());
     if let Some(flow) = flow {
-        if flow.src.is_ipv4() != flow.dst.is_ipv4() {
+        if flow.src.is_ipv4() != flow.dst.is_ipv4()
+            || (flow.proto == Proto::Echo && flow.dst_port != 0)
+        {
             return None;
         }
         out.push(if flow.src.is_ipv4() { 4 } else { 6 });
@@ -382,21 +404,63 @@ fn fold(mut total: u32) -> u16 {
     total as u16
 }
 
-/// 原包是否允许回送 ICMP 错误：单播、不是 ICMP 错误、不是非首片。
+/// IPv6 上层协议的位置：沿扩展头（逐跳 0、路由 43、分片 44、认证 51、目的选项 60）
+/// 走到上层首部，返回（上层协议号，偏移）。非首片或在缓冲区内走不完时返回 `None`。
+fn v6_upper(original: &[u8]) -> Option<(u8, usize)> {
+    let mut next = *original.get(6)?;
+    let mut at = 40usize;
+    loop {
+        match next {
+            0 | 43 | 60 => {
+                let length = usize::from(*original.get(at + 1)?);
+                next = *original.get(at)?;
+                at += (length + 1) * 8;
+            }
+            44 => {
+                let fragment = original.get(at..at + 8)?;
+                if u16::from_be_bytes([fragment[2], fragment[3]]) >> 3 != 0 {
+                    return None;
+                }
+                next = fragment[0];
+                at += 8;
+            }
+            51 => {
+                let length = usize::from(*original.get(at + 1)?);
+                next = *original.get(at)?;
+                at += (length + 2) * 4;
+            }
+            _ => return (at <= original.len()).then_some((next, at)),
+        }
+    }
+}
+
+/// 原包是否允许回送 ICMP 错误：单播（不含回环）、不是 ICMP 错误、不是非首片。
+/// IPv6 沿扩展头判断；走不完的原包一律不报告。
 fn may_report(original: &[u8], v6: bool) -> bool {
     if v6 {
-        let multicast = |at: usize| original[at] == 0xff;
-        return original.len() >= 40
-            && !multicast(8)
-            && !multicast(24)
-            && original[8..24].iter().any(|byte| *byte != 0)
-            && !(original[6] == ICMP_V6 && original.get(40).is_some_and(|ty| *ty < 128));
+        if original.len() < 40 {
+            return false;
+        }
+        let src = &original[8..24];
+        let dst = &original[24..40];
+        let loopback = Ipv6Addr::LOCALHOST.octets();
+        let Some((upper, at)) = v6_upper(original) else {
+            return false;
+        };
+        let icmp_error = upper == ICMP_V6 && original.get(at).is_none_or(|ty| *ty < 128);
+        return src[0] != 0xff
+            && dst[0] != 0xff
+            && src.iter().any(|byte| *byte != 0)
+            && src != loopback
+            && dst != loopback
+            && !icmp_error;
     }
     let header = usize::from(original[0] & 0x0f) * 4;
     let src = &original[12..16];
     let dst = &original[16..20];
-    let unicast =
-        |address: &[u8]| address[0] < 224 && address[0] != 0 && address != [255, 255, 255, 255];
+    let unicast = |address: &[u8]| {
+        address[0] < 224 && address[0] != 0 && address[0] != 127 && address != [255, 255, 255, 255]
+    };
     let fragment = u16::from_be_bytes([original[6], original[7]]) & 0x1fff;
     let icmp_error = original[9] == ICMP_V4
         && original

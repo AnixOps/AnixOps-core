@@ -323,6 +323,11 @@ pub struct Receiver {
     /// packets in flight across a rotation still arrive.
     epochs: BTreeMap<u32, (LessSafeKey, ReplayWindow)>,
     failures: u32,
+    /// Inner-layer packets (opened with associated data inside another
+    /// packet) that were dropped. They never count towards
+    /// [`MAX_FAILURES`]: an intermediate waypoint can forge inner
+    /// ciphertext, so letting it count would let it end the session.
+    inner_drops: u64,
 }
 
 impl Receiver {
@@ -348,6 +353,7 @@ impl Receiver {
             relaxed: false,
             epochs,
             failures: 0,
+            inner_drops: 0,
         })
     }
 
@@ -373,6 +379,7 @@ impl Receiver {
             relaxed: false,
             epochs: BTreeMap::new(),
             failures: 0,
+            inner_drops: 0,
         })
     }
 
@@ -426,6 +433,17 @@ impl Receiver {
         } else {
             error
         }
+    }
+
+    /// Counts an inner-layer packet that was dropped. Separate from the
+    /// failure counter: it never ends the session.
+    pub fn count_inner_drop(&mut self) {
+        self.inner_drops = self.inner_drops.saturating_add(1);
+    }
+
+    /// Inner-layer packets dropped so far, see [`Receiver::count_inner_drop`].
+    pub fn inner_drops(&self) -> u64 {
+        self.inner_drops
     }
 
     /// Counts a failure [`Receiver::open_uncounted`] left uncounted.
