@@ -116,7 +116,10 @@ mod tests {
         let config = dir.join("office.json");
         match crate::serve::settings_from_json(&text("")) {
             // A release build refuses the empty address.
-            Err(_) => assert!(!cfg!(feature = "profile-auto-address")),
+            Err(_) => {
+                #[cfg(feature = "profile-auto-address")]
+                panic!("a build with the auto-address profile must accept the empty address");
+            }
             Ok(mut settings) if cfg!(target_os = "linux") => {
                 prepare(&mut settings, &config).unwrap();
                 let auto = settings.auto_address.unwrap();
