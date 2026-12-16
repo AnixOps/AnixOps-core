@@ -8,9 +8,15 @@ const W2: u32 = 4;
 
 fn request(v6: bool) -> EchoRequest {
     let (source, destination): (IpAddr, IpAddr) = if v6 {
-        ("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap())
+        (
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8::2".parse().unwrap(),
+        )
     } else {
-        ("198.51.100.1".parse().unwrap(), "198.51.100.2".parse().unwrap())
+        (
+            "198.51.100.1".parse().unwrap(),
+            "198.51.100.2".parse().unwrap(),
+        )
     };
     EchoRequest {
         source,
@@ -129,7 +135,10 @@ fn the_sample_body_is_the_probe_destination_then_the_echo() {
         };
         let body = encode_sample_body(destination, &echo);
         assert_eq!(body.len(), sample_prefix_len(v6) + echo.len());
-        assert_eq!(decode_sample_body(&body, v6), Some((destination, &echo[..])));
+        assert_eq!(
+            decode_sample_body(&body, v6),
+            Some((destination, &echo[..]))
+        );
         assert!(decode_sample_body(&body[..sample_prefix_len(v6)], v6).is_none());
     }
     assert!(decode_sample_body(&[], false).is_none());
@@ -157,9 +166,7 @@ fn a_known_ipv4_echo_request_matches_the_expected_bytes() {
     let bytes = build_echo_request(&request(false)).unwrap();
     assert_eq!(
         bytes[..20],
-        [
-            0x45, 0, 0, 36, 0, 0, 0, 0, 64, 1, 0xe6, 0x6e, 198, 51, 100, 1, 198, 51, 100, 2
-        ]
+        [0x45, 0, 0, 36, 0, 0, 0, 0, 64, 1, 0xe6, 0x6e, 198, 51, 100, 1, 198, 51, 100, 2]
     );
     // 类型 8、代码 0，标识符与序号为大端，载荷原样。
     assert_eq!(bytes[20..22], [8, 0]);

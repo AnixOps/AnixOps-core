@@ -1,8 +1,8 @@
 use std::net::IpAddr;
 
-use crate::bidir_wire::{self, EchoRequest};
 use super::testkit::{check, echo, host4, host6, ip, local4, local6, remote4, remote6, tcp, udp};
 use super::*;
+use crate::bidir_wire::{self, EchoRequest};
 
 mod icmp;
 mod leases;

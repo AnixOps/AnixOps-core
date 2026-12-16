@@ -30,12 +30,7 @@ fn pair(net: &mut Net) {
 }
 
 /// A 向节点 `first` 发一个种类 6，返回该节点随后发出的包。
-fn probe(
-    net: &mut Net,
-    first: usize,
-    remaining: &[u32],
-    token: u64,
-) -> Vec<(ConnId, Vec<u8>)> {
+fn probe(net: &mut Net, first: usize, remaining: &[u32], token: u64) -> Vec<(ConnId, Vec<u8>)> {
     let now = net.now;
     let payload = bidir_wire::encode_probe(id(0), id(3), remaining, token);
     assert_eq!(payload[1], KIND_PROBE);
@@ -89,7 +84,13 @@ fn the_echo_status_tells_why_a_probe_was_not_forwarded() {
         // 下一途经点的查询没有结果：状态 1。
         ("pending", id(2), None, EchoStatus::Pending, 0),
         // 已知不支持双向：状态 2。
-        ("unsupported", id(2), Some(false), EchoStatus::NotEncapsulable, 0),
+        (
+            "unsupported",
+            id(2),
+            Some(false),
+            EchoStatus::NotEncapsulable,
+            0,
+        ),
         // 不在拓扑中：状态 3。
         ("unreachable", 999, None, EchoStatus::Unreachable, 0),
         // 已确认：状态 0，Probe 转给它。
@@ -268,7 +269,13 @@ fn sample_head(flow: &Flow) -> Plain {
 /// A 手工封装一份取样：`probe_destination` 后接 Echo 请求字节。
 fn send_sample(net: &mut Net, flow: &Flow, probe_destination: IpAddr, echo: &[u8]) {
     let body = bidir_wire::encode_sample_body(probe_destination, echo);
-    send_forward(net, flow, sample_head(flow), &body, aad::BIDIRECTIONAL_PURPOSE);
+    send_forward(
+        net,
+        flow,
+        sample_head(flow),
+        &body,
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
 }
 
 #[test]
@@ -285,7 +292,10 @@ fn a_valid_sample_reaches_only_the_gateway_as_one_translated_echo() {
     assert_eq!((seen.seq, seen.payload), (5, [1, 2, 3, 4, 5, 6, 7, 8]));
     // 诊断映射与业务映射共用配额，3 秒内等回显。
     assert_eq!(net.nodes[1].waypoint_authority().nat.len(), 1);
-    net.nodes[1].waypoint_authority().nat.expire(net.now + Duration::from_secs(3));
+    net.nodes[1]
+        .waypoint_authority()
+        .nat
+        .expire(net.now + Duration::from_secs(3));
     assert_eq!(net.nodes[1].waypoint_authority().nat.len(), 0);
 }
 
@@ -313,7 +323,10 @@ fn samples_failing_any_check_are_dropped_without_a_path_error() {
         let echo = bidir_wire::build_echo_request(&request).unwrap();
         send_sample(&mut net, &flow, probe_destination, &echo);
         let sends = at_waypoint(&mut net, &flow);
-        assert!(sends.iter().all(|(_, p)| header(p).to != id(flow.a)), "{name}");
+        assert!(
+            sends.iter().all(|(_, p)| header(p).to != id(flow.a)),
+            "{name}"
+        );
         assert!(to_destination(&mut net, &flow, sends).is_empty(), "{name}");
         assert_eq!(drops(&net, &flow, reason), 1, "{name}");
         assert!(net.nodes[1].waypoint_authority().nat.is_empty(), "{name}");
@@ -358,7 +371,10 @@ fn the_initiator_samples_the_gateway_and_matches_only_the_exact_echo_reply() {
     let sample = net.nodes[0]
         .start_gateway_sample(&route(), addr(2), now)
         .expect("取样已发出");
-    assert_eq!(net.nodes[0].gateway_sample_state(sample, now), SampleState::Waiting);
+    assert_eq!(
+        net.nodes[0].gateway_sample_state(sample, now),
+        SampleState::Waiting
+    );
     net.settle();
     let request = net
         .delivered
@@ -379,14 +395,20 @@ fn the_initiator_samples_the_gateway_and_matches_only_the_exact_echo_reply() {
         .unwrap();
     net.settle();
     assert_eq!(drops(&net, &flow, Reason::Sample), 1);
-    assert_eq!(net.nodes[0].gateway_sample_state(sample, now), SampleState::Waiting);
+    assert_eq!(
+        net.nodes[0].gateway_sample_state(sample, now),
+        SampleState::Waiting
+    );
 
     // 精确的回显：经种类 7 返还，A 匹配，不交给本机，诊断映射被消费。
     net.nodes[2]
         .send_ip(&bidir_wire::build_echo_reply(&request).unwrap(), now)
         .unwrap();
     net.settle();
-    assert_eq!(net.nodes[0].gateway_sample_state(sample, now), SampleState::Matched);
+    assert_eq!(
+        net.nodes[0].gateway_sample_state(sample, now),
+        SampleState::Matched
+    );
     assert!(net.delivered.iter().all(|(index, _)| *index != 0));
     assert_eq!(net.nodes[1].waypoint_authority().nat.len(), 0);
 
@@ -408,8 +430,14 @@ fn an_unanswered_sample_is_missed_after_three_seconds_and_sends_no_path_error() 
         .expect("取样已发出");
     net.settle();
     let later = now + Duration::from_secs(3);
-    assert_eq!(net.nodes[0].gateway_sample_state(sample, later), SampleState::Missed);
+    assert_eq!(
+        net.nodes[0].gateway_sample_state(sample, later),
+        SampleState::Missed
+    );
     assert_eq!(net.nodes[0].bidirectional_counters().rejected, 0);
     net.nodes[0].cancel_gateway_sample(sample);
-    assert_eq!(net.nodes[0].gateway_sample_state(sample, now), SampleState::Missed);
+    assert_eq!(
+        net.nodes[0].gateway_sample_state(sample, now),
+        SampleState::Missed
+    );
 }

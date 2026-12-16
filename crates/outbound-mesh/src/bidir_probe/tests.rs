@@ -226,7 +226,11 @@ fn different_destinations_do_not_share_results() {
     probes.want(B + 1, &[W1], vec![true], now);
     let sent = send(&mut probes, &mut random, now);
     assert_eq!(sent.len(), 2);
-    let token = sent.iter().find(|probe| probe.destination == B).unwrap().token;
+    let token = sent
+        .iter()
+        .find(|probe| probe.destination == B)
+        .unwrap()
+        .token;
     assert_eq!(
         probes.echo(&echo(W1, token, EchoStatus::Forwarded), W1, A),
         EchoOutcome::Closed
@@ -261,11 +265,32 @@ fn a_sample_is_matched_once_by_every_field() {
         ("途经点", good.clone(), W2, B, 77),
         ("目的节点", good.clone(), W1, B + 1, 77),
         ("登记", good.clone(), W1, B, 78),
-        ("标识符", reply_for(&EchoRequest { ident: 1, ..request() }), W1, B, 77),
-        ("序号", reply_for(&EchoRequest { seq: 4, ..request() }), W1, B, 77),
+        (
+            "标识符",
+            reply_for(&EchoRequest {
+                ident: 1,
+                ..request()
+            }),
+            W1,
+            B,
+            77,
+        ),
+        (
+            "序号",
+            reply_for(&EchoRequest {
+                seq: 4,
+                ..request()
+            }),
+            W1,
+            B,
+            77,
+        ),
         (
             "载荷",
-            reply_for(&EchoRequest { payload: [0; 8], ..request() }),
+            reply_for(&EchoRequest {
+                payload: [0; 8],
+                ..request()
+            }),
             W1,
             B,
             77,
@@ -322,8 +347,12 @@ fn the_sample_table_is_bounded() {
     let now = Instant::now();
     let mut samples = BidirSamples::default();
     for index in 0..MAX_SAMPLES {
-        assert!(samples.start(W1, B, 1 + index as u64, request(), now).is_some());
+        assert!(samples
+            .start(W1, B, 1 + index as u64, request(), now)
+            .is_some());
     }
     assert!(samples.start(W1, B, 9999, request(), now).is_none());
-    assert!(samples.start(W1, B, 9999, request(), now + secs(7)).is_some());
+    assert!(samples
+        .start(W1, B, 9999, request(), now + secs(7))
+        .is_some());
 }

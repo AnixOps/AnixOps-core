@@ -67,10 +67,13 @@ impl Node {
             peer,
         };
         let mut packet = echo.to_vec();
-        let result = self
-            .waypoint_authority()
-            .nat
-            .forward_sample(&mut packet, &request, entry, address, now);
+        let result = self.waypoint_authority().nat.forward_sample(
+            &mut packet,
+            &request,
+            entry,
+            address,
+            now,
+        );
         match result {
             Ok(()) => {
                 self.originate_data(destination, &packet, header.forward_counter + 1, now);

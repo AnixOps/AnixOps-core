@@ -375,7 +375,10 @@ impl NatTable {
     ) -> Result<(), Reject> {
         self.expire(now);
         let parsed = packet::parse(packet).map_err(Reject::Unsupported)?;
-        if self.forward.contains_key(&(origin.registration, parsed.flow)) {
+        if self
+            .forward
+            .contains_key(&(origin.registration, parsed.flow))
+        {
             return Err(Reject::Sample);
         }
         self.forward(packet, origin, local, now)?;

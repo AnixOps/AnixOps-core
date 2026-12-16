@@ -47,8 +47,7 @@ impl Node {
         if !self.bidirectional_serving() {
             return self.bidirectional_drop(Reason::Disabled);
         }
-        if probe.origin == local || probe.destination == local || probe.remaining.contains(&local)
-        {
+        if probe.origin == local || probe.destination == local || probe.remaining.contains(&local) {
             return self.bidirectional_drop(Reason::Malformed);
         }
         let from = header.from;
@@ -102,8 +101,7 @@ impl Node {
         let (Some(next), true) = (next, forward) else {
             return;
         };
-        self.paths
-            .note_forwarded(&[probe.origin, from, next], now);
+        self.paths.note_forwarded(&[probe.origin, from, next], now);
         let (_, rest) = probe.remaining.split_first().expect("next 非空");
         let counter = header.forward_counter + 1;
         self.send_waypoint(
