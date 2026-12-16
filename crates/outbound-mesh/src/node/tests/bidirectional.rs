@@ -11,6 +11,7 @@ use crate::waypoint::registration::{Registration, Reply, Revoke, Target, RPC_REV
 use crate::waypoint::Capabilities;
 
 mod initiator;
+mod probe;
 
 fn id(index: usize) -> u32 {
     100 + index as u32

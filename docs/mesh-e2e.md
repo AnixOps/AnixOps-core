@@ -21,6 +21,8 @@
 - 手动以 `repeat=10` 且留空 `only` 验收候选版时，本次运行先构建一次，再由五台托管 runner 各执行两轮。本次尝试的每个启用场景在十轮中均有且仅有一份通过结果后，工作流才上传汇总产物 `mesh-e2e`。重试时请选择重跑全部作业或重新手动触发，确保十轮证据来自同一次尝试。
 - P11 的输入由同一工作流产生：用 `build-mesh-node.sh`（musl 静态程序）与 `package-openwrt.sh`（apk，Alpine 镜像按摘要固定）打出 `dist/openwrt`；用 `openwrt-prepare.sh` 把官方 OpenWrt rootfs 镜像（摘要与 `openwrt.yml` 相同，工作流核对两处一致）装上发布源的依赖，提交为本地镜像 `anixops-p11-router:ci`（`openwrt-deps.sh`，apk 签名校验开启）。每轮 P11 从该镜像起一个新容器，所以软件包安装在每轮都实际执行。十轮验收的各台 runner 随构建产物取得同一份 `dist/openwrt`，并各自准备镜像。准备镜像要从 OpenWrt 发布源下载依赖；发布源长时间不可用时 P11 会失败，并因此挡住要求 mesh-e2e 成功的 tag 发布，此时按失败处理、等发布源恢复后重跑，不跳过 P11。
 - 骨干链路的实现由闭源构建登记，不进公开仓库的 CI。需要实际骨干链路的场景（P01–P03）在闭源构建中运行，复用本目录的实验床。本仓库的 P01–P03 只在开源构建有骨干链路实现（规范 §17.3 的可选开源回落）时验证选路与绕行；没有时这三项按闭源构建的结果在 RC 清单中判定。
+- 本工作流的 `anixops-mesh` 与 `anixcore` 带 `profile-auto-address` 开关构建（E24–E27 需要它），发布构建没有这个开关。开关打开后，**所有**固定地址的 `legacy` 节点（E01–E23、P 系列里的旧网成员也一样）都会运行 Profile 路由同步：与原版邻居建会话、发证据，并在认证直连上提供初始快照。所以本工作流的结果证明的是带开关构建的行为，不带开关的发布构建没有在这里单独运行；开关打开进入发布构建的时机见 `docs/compat-register.md` 第 34 行。
+- 嵌入式引擎的同一开关（`engine-embedded` 的 `profile-auto-address`）由 `ci.yml` 的 `protocol-features` 作业带开关再跑 clippy 与单元测试，另有一条进程内的两节点用例（`crates/outbound-mesh/tests/outbound.rs`：留空地址的节点取得地址后，栈上装上地址并连通固定地址的节点）；实验床本身仍只运行独立节点。
 
 ## 场景
 

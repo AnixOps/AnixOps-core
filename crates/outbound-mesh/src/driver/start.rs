@@ -16,12 +16,17 @@ pub(crate) struct PathQuery {
     pub packet_len: usize,
     /// For an active sample, the expected path, one-based hop and deadline.
     pub sample: Option<(ResolvedProbe, usize, Instant)>,
+    /// A gateway Echo to send on the route selected for `destination`, with
+    /// the path the caller measured (spec §14.1, advertised subnets).
+    pub echo: Option<(Vec<u8>, ResolvedProbe)>,
     pub reply: oneshot::Sender<Option<ResolvedProbe>>,
 }
 
 impl PathQuery {
     pub(super) fn handle(self, node: &mut Node, now: Instant) {
-        if self.sample.is_some() {
+        if self.echo.is_some() {
+            node.send_route_echo(self, now);
+        } else if self.sample.is_some() {
             node.sample_waypoint(self, now);
         } else {
             let path = node.resolved_probe_path(self.destination, self.packet_len, now);

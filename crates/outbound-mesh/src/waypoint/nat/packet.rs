@@ -155,6 +155,15 @@ fn transport(
     Ok(parsed)
 }
 
+/// Echo 的序号与载荷（ICMP 头之后的全部字节）。
+pub fn echo_fields<'a>(packet: &'a [u8], parsed: &Parsed) -> Option<(u16, &'a [u8])> {
+    if parsed.flow.proto != Proto::Echo {
+        return None;
+    }
+    let body = packet.get(parsed.l4..)?;
+    Some((be16(body, 6), body.get(8..)?))
+}
+
 /// RFC 1624 的增量校验和更新，`old` 与 `new` 等长且为偶数字节。
 pub(super) fn adjust(sum: u16, old: &[u8], new: &[u8]) -> u16 {
     let mut acc = u32::from(!sum);

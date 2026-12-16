@@ -29,7 +29,7 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp, AnySocket};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpEndpoint};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 use self::echo::PingWaiter;
@@ -45,6 +45,7 @@ use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, ProbePath, ResolvedProbe, RoutePolicy};
 
 mod echo;
+mod own;
 mod udp_error;
 mod unclaimed;
 
@@ -155,36 +156,15 @@ impl Stack {
         };
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = seed;
-        let mut iface = Interface::new(config, &mut device, now);
-        let addresses = settings.local_addresses();
-        iface.update_ip_addrs(|addrs| {
-            for address in &addresses {
-                let cidr = match address {
-                    IpAddr::V4(v4) => IpCidr::new(IpAddress::Ipv4(*v4), 32),
-                    IpAddr::V6(v6) => IpCidr::new(IpAddress::Ipv6(*v6), 128),
-                };
-                let _ = addrs.push(cidr);
-            }
-        });
-        // Every destination is behind the driver, which checks it against
-        // the mesh routes again; an IP medium needs no neighbour, so the
-        // gateway is only a placeholder.
-        for address in &addresses {
-            match address {
-                IpAddr::V4(v4) => {
-                    let _ = iface.routes_mut().add_default_ipv4_route(*v4);
-                }
-                IpAddr::V6(v6) => {
-                    let _ = iface.routes_mut().add_default_ipv6_route(*v6);
-                }
-            }
-        }
-        Self {
+        let iface = Interface::new(config, &mut device, now);
+        let mut stack = Self {
             iface,
             sockets: SocketSet::new(Vec::new()),
             device,
             closing: Vec::new(),
-        }
+        };
+        stack.set_addresses(&settings.local_addresses());
+        stack
     }
 
     /// Ends every connection, waking their tasks.
@@ -497,6 +477,7 @@ impl Instance {
                     destination,
                     packet_len,
                     sample,
+                    echo: None,
                     reply,
                 })
                 .map_err(|err| match err {
@@ -592,7 +573,6 @@ impl Instance {
     }
 
     /// The `dns` settings in force.
-    #[cfg(test)]
     pub(crate) fn dns(&self) -> DnsSettings {
         self.lock().dns.borrow().clone()
     }
@@ -701,6 +681,7 @@ impl Instance {
             instance: Arc::downgrade(self),
             run,
         };
+        self.spawn_follower(run);
         let task = start_driver(self.clone(), run, guard);
         match &self.runtime {
             Some(runtime) => drop(runtime.spawn(task)),
@@ -718,13 +699,11 @@ impl Instance {
     /// network other than this node's own, or an address in a subnet the
     /// driver routes now. Anything else is refused before a packet is sent.
     pub fn reaches(&self, address: IpAddr) -> bool {
-        if self.settings.local_addresses().contains(&address) {
+        if self.local_addresses().contains(&address) {
             return false;
         }
-        self.settings
-            .virtual_subnets()
-            .iter()
-            .any(|subnet| subnet.contains(address))
+        let subnets = self.virtual_subnets();
+        subnets.iter().any(|subnet| subnet.contains(address))
             || self
                 .snapshot
                 .borrow()

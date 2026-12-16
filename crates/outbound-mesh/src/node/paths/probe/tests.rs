@@ -20,6 +20,7 @@ use {
     crate::node::Action,
     crate::waypoint::{self, Body, Capabilities, Echo, EchoStatus, Payload},
     crate::wire::{flags, packet_type, NodeHeader, HEADER_LEN},
+    crate::ResolvedProbe,
     tokio::sync::oneshot,
 };
 
@@ -337,6 +338,52 @@ fn probe_reports_the_local_address_when_a_forced_first_hop_returns_to_it() {
 }
 
 #[test]
+fn a_remote_region_ends_the_visible_path_at_its_entry_border() {
+    let relay = |prefix_matches| ProbeHopKind::Relay { prefix_matches };
+    // Peer 6 carries the other region's summary prefixes; the real hosts
+    // behind it never appear. Local relays before it shift the hop number.
+    let region = [
+        IpNet::parse("198.51.100.0/24").unwrap(),
+        IpNet::parse("2001:db8:1::/64").unwrap(),
+    ];
+    let (mut node, now) = fixture();
+    admit_probe_routes(&mut node, &[(2, &[]), (5, &[]), (6, &region)]);
+    for (destination, ipv6) in [("198.51.100.20", false), ("2001:db8:1::20", true)] {
+        let destination: IpAddr = destination.parse().unwrap();
+        let path = node.probe_path(destination, 60, now).unwrap();
+        assert_eq!(path.destination_kind, ProbeDestination::Advertised);
+        let hops: Vec<_> = path
+            .hops
+            .iter()
+            .map(|hop| (hop.address, hop.kind))
+            .collect();
+        assert_eq!(
+            hops,
+            [
+                (Some(address(2, ipv6)), relay(true)),
+                (Some(address(5, ipv6)), relay(true)),
+                (Some(address(6, ipv6)), ProbeHopKind::Gateway),
+            ]
+        );
+        // L = 3 local hops; N = L is the border and N = L + 1 the host.
+        assert_eq!(path.destination_hop, hops.len() + 1);
+    }
+
+    let (mut node, now) = fixture();
+    admit_probe_routes(&mut node, &[(2, &[]), (5, &region)]);
+    for (destination, ipv6) in [("198.51.100.20", false), ("2001:db8:1::20", true)] {
+        let path = node
+            .probe_path(destination.parse().unwrap(), 60, now)
+            .unwrap();
+        assert_eq!(path.hops.len(), 2);
+        assert_eq!(path.hops[1].address, Some(address(5, ipv6)));
+        assert_eq!(path.hops[1].kind, ProbeHopKind::Gateway);
+        // Without the extra local relay the remote host is one hop sooner.
+        assert_eq!(path.destination_hop, 3);
+    }
+}
+
+#[test]
 fn out_of_scope_destinations_have_no_probe_path() {
     let (node, now) = fixture();
     for ipv6 in [false, true] {
@@ -391,13 +438,12 @@ fn inject_echo(node: &mut Node, echo: &Echo, bidirectional: bool, now: Instant) 
     node.receive_up(4, 4, &packet, &SystemRandom::new(), now);
 }
 
+/// Activates a strict custom path 1 -> 4 -> 5 -> `destination` (peer 6).
+/// Returns the Echo template of the destination for later injections.
 #[cfg(feature = "runtime")]
-#[test]
-fn dedicated_sample_uses_the_effective_sequence_and_matching_one_way_echo() {
-    let (mut node, now) = fixture();
+fn activate_two_waypoint_path(node: &mut Node, destination: IpAddr, now: Instant) -> Echo {
     let rng = SystemRandom::new();
-    let destination = address(6, false);
-    admit_probe_routes(&mut node, &[(4, &[]), (5, &[]), (6, &[])]);
+    admit_probe_routes(node, &[(4, &[]), (5, &[]), (6, &[])]);
     node.set_paths(
         vec![CustomPath {
             target: PathTarget::Peer(destination),
@@ -416,12 +462,21 @@ fn dedicated_sample_uses_the_effective_sequence_and_matching_one_way_echo() {
         origin: 1,
         destination: 6,
         waypoint: 4,
-        token: outgoing_probe(&mut node),
+        token: outgoing_probe(node),
         status: EchoStatus::Forwarded,
     };
-    inject_echo(&mut node, &echo, false, now);
+    inject_echo(node, &echo, false, now);
     echo.waypoint = 5;
-    inject_echo(&mut node, &echo, false, now);
+    inject_echo(node, &echo, false, now);
+    echo
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn dedicated_sample_uses_the_effective_sequence_and_matching_one_way_echo() {
+    let (mut node, now) = fixture();
+    let destination = address(6, false);
+    let mut echo = activate_two_waypoint_path(&mut node, destination, now);
 
     let packet_len = 1320; // Complete encapsulation is 1424 bytes for two waypoints.
     let expected = node
@@ -440,6 +495,7 @@ fn dedicated_sample_uses_the_effective_sequence_and_matching_one_way_echo() {
                 packet_len: len,
                 reply,
                 sample: Some((route, 3, now + Duration::from_secs(3))),
+                echo: None,
             },
             now,
         );
@@ -476,4 +532,81 @@ fn dedicated_sample_uses_the_effective_sequence_and_matching_one_way_echo() {
     echo.status = EchoStatus::Unreachable;
     inject_echo(&mut node, &echo, false, now);
     assert_eq!(result.try_recv(), Ok(Some(sent)));
+}
+
+#[cfg(feature = "runtime")]
+fn route_echo(
+    node: &mut Node,
+    destination: IpAddr,
+    packet_len: usize,
+    expected: ResolvedProbe,
+    now: Instant,
+) -> oneshot::Receiver<Option<ResolvedProbe>> {
+    let (reply, result) = oneshot::channel();
+    node.send_route_echo(
+        PathQuery {
+            destination,
+            packet_len,
+            sample: None,
+            echo: Some((b"gateway-echo".to_vec(), expected)),
+            reply,
+        },
+        now,
+    );
+    result
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn gateway_echo_keeps_the_waypoints_of_the_selected_route() {
+    let (mut node, now) = fixture();
+    let destination = address(6, false);
+    activate_two_waypoint_path(&mut node, destination, now);
+    let packet_len = 1320;
+    let expected = node
+        .resolved_probe_path(destination, packet_len, now)
+        .unwrap();
+    assert_eq!(expected.path.hops[0].kind, ProbeHopKind::Waypoint);
+
+    // A route that moved since the measurement sends nothing.
+    let mut stale = expected.clone();
+    stale.forwarding[1] = 3;
+    let _kept = route_echo(&mut node, destination, packet_len, stale, now);
+    assert!(node.poll_action().is_none());
+
+    // The Echo is encapsulated through the waypoints, not sent as Data.
+    let _kept = route_echo(&mut node, destination, packet_len, expected, now);
+    let Some(Action::Send { conn, packet }) = node.poll_action() else {
+        panic!("expected the Echo to leave through the first waypoint");
+    };
+    assert_eq!(conn, 4);
+    let header = NodeHeader::decode(&packet).unwrap();
+    assert_eq!(header.packet_type, packet_type::WAYPOINT);
+    assert_eq!(header.to, 4);
+    let mut payload = packet[HEADER_LEN..].to_vec();
+    node.legacy.as_ref().unwrap().open(&mut payload).unwrap();
+    let Some(Payload::Transit(transit)) = waypoint::decode(&payload) else {
+        panic!("expected a transit payload");
+    };
+    assert_eq!((transit.origin, transit.destination), (1, 6));
+    assert_eq!(transit.remaining, [5]);
+    assert!(matches!(transit.body, Body::Data(_)));
+    assert!(node.poll_action().is_none());
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn gateway_echo_without_a_custom_path_takes_the_default_route() {
+    let (mut node, now) = fixture();
+    let destination = address(3, false);
+    admit_probe_routes(&mut node, &[(2, &[]), (3, &[])]);
+    let expected = node.resolved_probe_path(destination, 60, now).unwrap();
+    let _kept = route_echo(&mut node, destination, 60, expected, now);
+    let Some(Action::Send { packet, .. }) = node.poll_action() else {
+        panic!("expected the Echo on the default route");
+    };
+    assert_eq!(
+        NodeHeader::decode(&packet).unwrap().packet_type,
+        packet_type::DATA
+    );
 }

@@ -1005,6 +1005,27 @@ jobs:
           cargo test --locked -p outbound-mesh --features outbound --lib --test outbound
           echo "::endgroup::"
 
+      # The `profile-auto-address` switch is off in release builds, so nothing
+      # above compiles its branches. Lint and test the crates that carry it
+      # with the switch on (docs/compat-register.md, row of profile_address).
+      - name: Lint and test the automatic virtual address build
+        if: matrix.shard == 'mesh'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::group::outbound-mesh features=[outbound,profile-auto-address]"
+          cargo clippy --locked -p outbound-mesh --features outbound,profile-auto-address --all-targets -- -D warnings
+          cargo test --locked -p outbound-mesh --features outbound,profile-auto-address --lib --test outbound
+          echo "::endgroup::"
+          echo "::group::engine-embedded features=[profile-auto-address]"
+          cargo clippy --locked -p engine-embedded --no-default-features --features profile-auto-address --all-targets -- -D warnings
+          cargo test --locked -p engine-embedded --no-default-features --features profile-auto-address --tests
+          echo "::endgroup::"
+          echo "::group::mesh-node features=[profile-auto-address]"
+          cargo clippy --locked -p mesh-node --features profile-auto-address --all-targets -- -D warnings
+          cargo test --locked -p mesh-node --features profile-auto-address --lib auto_host
+          echo "::endgroup::"
+
   mesh-node-static:
     name: Mesh node static build
     runs-on: ubuntu-latest
