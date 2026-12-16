@@ -201,7 +201,10 @@ mod tests {
         let state = dir.join("addr").join("office");
         let prepared = for_managed(&settings, &state);
         if !cfg!(target_os = "linux") {
-            assert_eq!(prepared.err().map(|error| error.0), Some(FailureCode::StartRefused));
+            assert_eq!(
+                prepared.err().map(|error| error.0),
+                Some(FailureCode::StartRefused)
+            );
             return;
         }
         let prepared = prepared.unwrap();
