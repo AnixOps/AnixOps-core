@@ -574,7 +574,11 @@ async fn border_hop_is_measured_and_the_real_destination_answers_beyond_it() {
                         instance.deliver(0, [reply]);
                         for _ in 0..2 {
                             let query = queries.recv().await.unwrap();
-                            let path = if query.destination == dst { &route } else { &echo };
+                            let path = if query.destination == dst {
+                                &route
+                            } else {
+                                &echo
+                            };
                             query.reply.send(Some(path.clone())).unwrap();
                         }
                     }
@@ -621,8 +625,8 @@ async fn border_hop_is_measured_and_the_real_destination_answers_beyond_it() {
                         let query = queries.recv().await.unwrap();
                         query.reply.send(Some(route.clone())).unwrap();
                         let packet = packets.recv().await.unwrap();
-                        let (key, _) = crate::outbound::ping::parse_reply(&reply_to(&packet))
-                            .unwrap();
+                        let (key, _) =
+                            crate::outbound::ping::parse_reply(&reply_to(&packet)).unwrap();
                         assert_eq!(key.from, dst);
                     }
                 );

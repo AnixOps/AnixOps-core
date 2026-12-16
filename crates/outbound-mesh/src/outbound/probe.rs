@@ -468,10 +468,8 @@ mod tests {
             measured_rtt: None,
             kind,
         };
-        for (relay_address, gateway) in [
-            ("192.0.2.3", "192.0.2.5"),
-            ("2001:db8::3", "2001:db8::5"),
-        ] {
+        for (relay_address, gateway) in [("192.0.2.3", "192.0.2.5"), ("2001:db8::3", "2001:db8::5")]
+        {
             let echo = ProbePath {
                 hops: vec![
                     hop(relay_address, relay),

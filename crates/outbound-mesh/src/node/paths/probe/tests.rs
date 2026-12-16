@@ -18,9 +18,9 @@ use crate::secure::noise::KeyPair;
 use {
     crate::driver::PathQuery,
     crate::node::Action,
-    crate::ResolvedProbe,
     crate::waypoint::{self, Body, Capabilities, Echo, EchoStatus, Payload},
     crate::wire::{flags, packet_type, NodeHeader, HEADER_LEN},
+    crate::ResolvedProbe,
     tokio::sync::oneshot,
 };
 
