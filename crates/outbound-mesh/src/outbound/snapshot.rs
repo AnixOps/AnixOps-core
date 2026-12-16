@@ -20,6 +20,8 @@ use crate::node::RefusalInfo;
 use super::host::{overlap_source_value, HostSource};
 use super::Failure;
 
+mod paths;
+
 /// The snapshot format this module writes (`statusVersion`).
 pub const STATUS_VERSION: u32 = 1;
 
@@ -171,7 +173,7 @@ fn snapshot_at(
         "subnets": subnets(current, view.settings, tunnel.host_sources),
         "regions": regions(current, view.settings),
         "links": [],
-        "paths": paths(current),
+        "paths": paths::paths(current),
         "refusedAdvertisements": current.rejected_advertisements,
         "names": names,
         "refusedNames": refused_names,
@@ -385,49 +387,6 @@ fn address_id(current: &Snapshot, address: IpAddr) -> String {
     known(current)
         .find(|member| member.addresses.contains(&address))
         .map_or_else(|| address.to_string(), member_id)
-}
-
-/// `paths[]`: the custom paths in configuration order, members named by
-/// their `id` (`mesh-status.md`, `paths[]`).
-fn paths(current: &Snapshot) -> Vec<Value> {
-    current
-        .paths
-        .iter()
-        .map(|path| {
-            let target = match &path.target {
-                crate::config::PathTarget::Peer(address) => {
-                    json!({ "peer": address_id(current, *address) })
-                }
-                crate::config::PathTarget::Subnet(subnet) => {
-                    json!({ "subnet": subnet.to_string() })
-                }
-            };
-            let mut value = json!({
-                "id": path.id,
-                "target": target,
-                "bidirectional": path.bidirectional,
-                "via": path.via.iter().map(|&ip| address_id(current, ip)).collect::<Vec<_>>(),
-                "state": path.state,
-                "unreachable": path.unreachable.map(|address| address_id(current, address)),
-                "reason": path.reason.map(crate::waypoint::Reason::as_str),
-            });
-            if let Some(destinations) = &path.destinations {
-                value["destinationStates"] = destinations
-                    .iter()
-                    .map(|item| {
-                        json!({
-                            "gateway": item.gateway.map(|address| address_id(current, address)),
-                            "state": item.state,
-                            "reason": item.reason.map(crate::waypoint::Reason::as_str),
-                            "unreachable": item.unreachable.map(|address| address_id(current, address)),
-                            "count": item.count,
-                        })
-                    })
-                    .collect();
-            }
-            value
-        })
-        .collect()
 }
 
 fn member_value(
