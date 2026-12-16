@@ -6,6 +6,7 @@ use std::time::Instant;
 use crate::config::BidirectionalWaypoint;
 use crate::node::Node;
 use crate::waypoint::leases::Leases;
+use crate::waypoint::leases::Lost;
 use crate::waypoint::nat::NatTable;
 
 pub(crate) struct WaypointAuthority {
@@ -15,7 +16,14 @@ pub(crate) struct WaypointAuthority {
     pub(crate) nat: NatTable,
     /// 数据面丢弃原因计数。
     pub(crate) counters: crate::waypoint::dataplane::Counters,
+    /// 已撤销或被配置替换清除、尚未通知发起方的登记，由节点在下一次轮询送出
+    /// 种类 8 代码 1（协议 §17.2.9）。
+    pub(crate) lost: Vec<Lost>,
 }
+
+/// 待通知登记的上限，超出的只计入丢弃数，登记照常清除。
+#[cfg(feature = "runtime")]
+pub(crate) const MAX_LOST: usize = 256;
 
 impl WaypointAuthority {
     pub(crate) fn shared(config: &BidirectionalWaypoint) -> Arc<Mutex<Self>> {
@@ -28,12 +36,13 @@ impl WaypointAuthority {
             leases: Leases::default(),
             nat: NatTable::default(),
             counters: Default::default(),
+            lost: Vec::new(),
         }
     }
 
     #[cfg(feature = "runtime")]
     pub(crate) fn replace(&mut self, value: BidirectionalWaypoint, now: Instant) {
-        self.leases.retain_authorized(now, |identity, target| {
+        let lost = self.leases.retain_authorized(now, |identity, target| {
             value.enabled
                 && value
                     .grants()
@@ -41,7 +50,18 @@ impl WaypointAuthority {
                     .any(|grant| super::grant_allows(grant, identity, target))
         });
         self.config = value;
+        self.record_lost(lost);
         self.sync_nat(now);
+    }
+
+    /// 记录待通知的登记。
+    #[cfg(feature = "runtime")]
+    pub(crate) fn record_lost(&mut self, lost: impl IntoIterator<Item = Lost>) {
+        for item in lost {
+            if self.lost.len() < MAX_LOST {
+                self.lost.push(item);
+            }
+        }
     }
 
     /// 清除登记已撤销、过期或失去授权的映射。每次租约变化后在同一把锁内调用。

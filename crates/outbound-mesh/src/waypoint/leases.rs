@@ -95,6 +95,14 @@ fn lock_pool(pool: &Mutex<LeasePool>) -> MutexGuard<'_, LeasePool> {
     pool.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// 一条被撤销或失去授权的登记，供通知发起方（§17.2.9）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lost {
+    pub owner: [u8; 32],
+    pub destination: u32,
+    pub id: u64,
+}
+
 /// 一条未过期登记的只读视图。
 #[derive(Clone, Copy)]
 pub struct LeaseView {
@@ -278,15 +286,15 @@ impl Leases {
         &mut self,
         now: Instant,
         allows: impl Fn([u8; 32], Target) -> bool,
-    ) {
-        self.retain_registrations(now, |owner, request, _| allows(owner, request.target));
+    ) -> Vec<Lost> {
+        self.retain_registrations(now, |owner, request, _| allows(owner, request.target))
     }
 
     pub(crate) fn retain_registrations(
         &mut self,
         now: Instant,
         allows: impl Fn([u8; 32], Registration, Option<[u8; 32]>) -> bool,
-    ) {
+    ) -> Vec<Lost> {
         let registrations: Vec<_> = {
             let mut pool = lock_pool(&self.pool);
             pool.expire(now);
@@ -297,16 +305,21 @@ impl Leases {
         let removed: Vec<_> = registrations
             .into_iter()
             .filter_map(|(key, owner, request, destination)| {
-                (!allows(owner, request, destination)).then_some(key)
+                (!allows(owner, request, destination)).then_some(Lost {
+                    owner,
+                    destination: request.final_peer_id,
+                    id: key.1,
+                })
             })
             .collect();
         if removed.is_empty() {
-            return;
+            return removed;
         }
         let mut pool = lock_pool(&self.pool);
-        for key in removed {
-            pool.remove(key);
+        for lost in &removed {
+            pool.remove((self.network, lost.id));
         }
+        removed
     }
 }
 

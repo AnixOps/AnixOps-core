@@ -1858,6 +1858,7 @@ impl Node {
         self.direct_round(now);
         self.nat_round(rng, now);
         self.expire_rpc_state(now);
+        self.notify_lost_registrations(now);
         self.sessions.reclaim(now);
         if self
             .not_native

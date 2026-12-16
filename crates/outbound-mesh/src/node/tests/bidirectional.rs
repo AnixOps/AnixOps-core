@@ -5,9 +5,9 @@ use crate::bidir_wire::{self, ErrorCode, Plain};
 use crate::paths::Answer;
 use crate::secure::aad;
 use crate::waypoint::dataplane::Reason;
-use crate::waypoint::leases::Leases;
+use crate::waypoint::leases::{Leases, RequestSession};
 use crate::waypoint::nat::testkit::{check, udp};
-use crate::waypoint::registration::{Registration, Reply, Target};
+use crate::waypoint::registration::{Registration, Reply, Revoke, Target, RPC_REVOKE};
 use crate::waypoint::Capabilities;
 
 fn id(index: usize) -> u32 {
@@ -420,4 +420,119 @@ fn an_unconfirmed_previous_hop_or_a_dead_next_hop_is_only_counted() {
     }
     assert_eq!(drops(&net, &flow, Reason::Origin), 1);
     assert!(drain(&mut net, 2).iter().all(|(_, p)| header(p).to != id(0)));
+}
+
+fn revoke(net: &mut Net, flow: &Flow, identity: [u8; 32]) {
+    let session = RequestSession {
+        peer: id(flow.a),
+        namespace: Namespace::Direct,
+        generation: 1,
+        identity,
+    };
+    let body = Revoke(flow.registration).encode();
+    let now = net.now;
+    let reply =
+        net.nodes[flow.w].serve_registration(session, RPC_REVOKE, &body, &SystemRandom::new(), now);
+    assert_eq!(reply, Ok(Vec::new()));
+}
+
+fn lease_alive(net: &Net, flow: &Flow) -> bool {
+    net.nodes[flow.w]
+        .waypoint_authority()
+        .leases
+        .lookup(flow.registration, net.now)
+        .is_some()
+}
+
+#[test]
+fn revoking_tells_the_initiator_with_a_denied_error_before_the_lease_ends() {
+    let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
+    let owner = net.nodes[0].static_public();
+    revoke(&mut net, &flow, owner);
+    assert!(!lease_alive(&net, &flow));
+    let sends = drain(&mut net, flow.w);
+    let to_a: Vec<_> = sends.iter().filter(|(_, p)| header(p).to == id(0)).collect();
+    assert_eq!(to_a.len(), 1, "只发一份撤销通知");
+    let now = net.now;
+    let inbound = link::open(&mut net.nodes[0].crypto(), id(1), &to_a[0].1, now).unwrap();
+    let error = bidir_wire::decode_error(&inbound.payload).unwrap();
+    assert_eq!(error.code, ErrorCode::Denied);
+    assert_eq!((error.origin, error.registration), (id(0), flow.registration));
+    assert!(error.flow.is_none());
+    assert_eq!(drops(&net, &flow, Reason::Revoked), 0);
+}
+
+#[test]
+fn a_revocation_by_another_identity_neither_clears_nor_notifies() {
+    let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
+    revoke(&mut net, &flow, [9; 32]);
+    assert!(lease_alive(&net, &flow));
+    assert!(drain(&mut net, flow.w).iter().all(|(_, p)| header(p).to != id(0)));
+    assert_eq!(drops(&net, &flow, Reason::Revoked), 0);
+}
+
+#[test]
+fn a_failed_revocation_notice_is_only_counted_and_the_lease_still_ends() {
+    let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
+    let owner = net.nodes[0].static_public();
+    unlink(&mut net, 0, 1);
+    revoke(&mut net, &flow, owner);
+    assert!(!lease_alive(&net, &flow));
+    assert!(drain(&mut net, flow.w).iter().all(|(_, p)| header(p).to != id(0)));
+    assert_eq!(drops(&net, &flow, Reason::Revoked), 1);
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn replacing_the_grants_tells_the_initiator_with_a_denied_error() {
+    let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
+    let now = net.now;
+    net.nodes[1].waypoint_authority().replace(Default::default(), now);
+    assert!(!lease_alive(&net, &flow));
+    net.nodes[1].notify_lost_registrations(now);
+    let sends = drain(&mut net, flow.w);
+    let to_a: Vec<_> = sends.iter().filter(|(_, p)| header(p).to == id(0)).collect();
+    assert_eq!(to_a.len(), 1);
+    let inbound = link::open(&mut net.nodes[0].crypto(), id(1), &to_a[0].1, now).unwrap();
+    let error = bidir_wire::decode_error(&inbound.payload).unwrap();
+    assert_eq!((error.code, error.registration), (ErrorCode::Denied, flow.registration));
+    assert!(net.nodes[1].waypoint_authority().lost.is_empty());
+}
+
+/// 变更时重验加每包核对等价于发包时重新检查：每次路由、准入、归属变化都在
+/// 处理下一包之前同步重验，所以变更之后的第一个包就被拒绝。
+#[test]
+fn after_an_ownership_change_the_next_packet_is_refused() {
+    let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
+    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5000), aad::BIDIRECTIONAL_PURPOSE);
+    let sends = at_waypoint(&mut net, &flow);
+    assert_eq!(to_destination(&mut net, &flow, sends).len(), 1);
+
+    // B 撤下目标地址的通告，W 在处理该同步请求时即重验登记，不等定时器。
+    let b = id(flow.b);
+    let now = net.now;
+    let node = &mut net.nodes[flow.w];
+    let mut info = node.sync.info(b).unwrap().clone();
+    info.version += 1;
+    info.ipv4 = None;
+    let sync = SyncRouteRequest {
+        my_peer_id: b,
+        my_session_id: 1,
+        peer_infos: vec![info],
+        ..SyncRouteRequest::default()
+    };
+    let descriptor = node.descriptor(ROUTE_SERVICE, METHOD_SYNC_ROUTE_INFO);
+    let body = RpcRequest {
+        request: sync.encode(),
+        timeout_ms: 5000,
+    }
+    .encode();
+    node.serve(b, &descriptor, &body, now).unwrap();
+    assert!(node.sync.info(b).unwrap().ipv4.is_none());
+    assert!(!lease_alive(&net, &flow));
+
+    send_forward(&mut net, &flow, plain(&flow), &request(&flow, 5001), aad::BIDIRECTIONAL_PURPOSE);
+    let sends = at_waypoint(&mut net, &flow);
+    assert!(to_destination(&mut net, &flow, sends).is_empty());
+    assert_eq!(drops(&net, &flow, Reason::Registration), 1);
 }

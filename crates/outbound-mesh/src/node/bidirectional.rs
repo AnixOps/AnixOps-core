@@ -236,19 +236,70 @@ impl Node {
         flow: Option<&nat_packet::Flow>,
         now: Instant,
     ) {
-        let key = (plain.origin, REPORT_KEY | code as u8, plain.destination);
-        if !self.paths.allow_error(key, now) {
-            return;
-        }
-        let payload = bidir_wire::encode_error(
+        self.send_path_error(
             plain.origin,
             plain.destination,
             plain.registration,
             code,
             flow,
+            now,
         );
-        if let Some(payload) = payload {
-            self.originate(plain.origin, packet_type::WAYPOINT, &payload, now);
+    }
+
+    fn send_path_error(
+        &mut self,
+        origin: u32,
+        destination: u32,
+        registration: u64,
+        code: ErrorCode,
+        flow: Option<&nat_packet::Flow>,
+        now: Instant,
+    ) -> bool {
+        let key = (origin, REPORT_KEY | code as u8, destination);
+        if !self.paths.allow_error(key, now) {
+            return false;
+        }
+        let payload = bidir_wire::encode_error(origin, destination, registration, code, flow);
+        payload.is_some_and(|payload| self.originate(origin, packet_type::WAYPOINT, &payload, now))
+    }
+
+    /// 登记被已认证的撤销或配置替换清除时，向仍有有效会话的 A 尽力送出种类 8
+    /// 代码 1（协议 §17.2.9）。按路径错误限速，失败只计数，租约照常结束。
+    pub(super) fn notify_registration_lost(
+        &mut self,
+        origin: u32,
+        destination: u32,
+        registration: u64,
+        now: Instant,
+    ) {
+        let sent = self.send_path_error(
+            origin,
+            destination,
+            registration,
+            ErrorCode::Denied,
+            None,
+            now,
+        );
+        if !sent {
+            self.bidirectional_drop(Reason::Revoked);
+        }
+    }
+
+    /// 配置替换清除的登记：找到仍持有该身份会话的成员并通知。
+    pub(super) fn notify_lost_registrations(&mut self, now: Instant) {
+        let lost = std::mem::take(&mut self.waypoint_authority().lost);
+        for item in lost {
+            let origin = self
+                .sync
+                .infos()
+                .map(|info| info.peer_id)
+                .find(|&peer| self.authenticated_static_key(peer) == Some(item.owner));
+            match origin {
+                Some(origin) => {
+                    self.notify_registration_lost(origin, item.destination, item.id, now)
+                }
+                None => self.bidirectional_drop(Reason::Revoked),
+            }
         }
     }
 

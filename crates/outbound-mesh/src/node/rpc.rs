@@ -728,7 +728,7 @@ impl Node {
             return;
         };
         if let CallKind::InitialSnapshot(sessions) = outgoing.kind {
-            self.snapshot_answered(from, sessions, body);
+            self.snapshot_answered(from, sessions, body, now);
             return;
         }
         let result = RpcResponse::decode(body).ok().and_then(|r| r.result.ok());
@@ -776,6 +776,8 @@ impl Node {
                     self.id_conflict(rng, now);
                 }
                 self.invalidate_routes();
+                // 路由与地址归属变化须在处理下一包之前重新核对登记（协议 §17.2.9）。
+                self.refresh_routes(now);
             }
             CallKind::ReportPeers => {}
             CallKind::GetPeerMap => {
@@ -809,7 +811,7 @@ impl Node {
         }
     }
 
-    fn snapshot_answered(&mut self, peer: u32, sessions: snapshot::Sessions, body: &[u8]) {
+    fn snapshot_answered(&mut self, peer: u32, sessions: snapshot::Sessions, body: &[u8], now: Instant) {
         match RpcResponse::decode(body).map(|response| response.result) {
             Ok(Ok(bytes)) => {
                 if let Some(response) = snapshot::Snapshot::decode(&bytes)
@@ -817,6 +819,8 @@ impl Node {
                     .filter(|response| response.sessions == sessions)
                 {
                     self.sync.accept_snapshot(peer, response);
+                    // 地址归属变化须在处理下一包之前重新核对登记（协议 §17.2.9）。
+                    self.refresh_routes(now);
                 }
             }
             Ok(Err(RpcError::InvalidMethod | RpcError::InvalidService)) => {
