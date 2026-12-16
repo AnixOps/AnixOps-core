@@ -407,7 +407,9 @@ mod tests {
         assert!(!changes.has_changed().unwrap());
         // The node withdrew its address.
         assert!(routes.rejoin("mesh-a", &[]));
-        assert!(routes.claim_snapshot().owners["mesh-a"].virtual_ranges.is_empty());
+        assert!(routes.claim_snapshot().owners["mesh-a"]
+            .virtual_ranges
+            .is_empty());
     }
 
     #[test]

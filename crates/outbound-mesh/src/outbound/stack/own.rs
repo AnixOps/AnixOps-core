@@ -169,7 +169,10 @@ mod tests {
         assert!(asked.virtual_subnets().is_empty());
         assert!(!asked.reaches("10.144.0.1".parse().unwrap()));
         asked.snapshot.send_replace(holding(&["10.144.0.9/24"]));
-        assert_eq!(asked.local_addresses(), ["10.144.0.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            asked.local_addresses(),
+            ["10.144.0.9".parse::<IpAddr>().unwrap()]
+        );
         assert_eq!(asked.virtual_subnets(), [net("10.144.0.0/24")]);
         assert!(asked.reaches("10.144.0.1".parse().unwrap()));
         // Its own address is not a destination.
@@ -201,14 +204,22 @@ mod tests {
             core.running = true;
             core.run
         };
-        let task = tokio::spawn(follow(Arc::downgrade(&asked), run, asked.snapshot.subscribe()));
+        let task = tokio::spawn(follow(
+            Arc::downgrade(&asked),
+            run,
+            asked.snapshot.subscribe(),
+        ));
         let ten = IpAddress::v4(10, 144, 0, 9);
         for (own, expected) in [(&["10.144.0.9/24"][..], &[ten][..]), (&[][..], &[][..])] {
             asked.snapshot.send_replace(holding(own));
             let mut waited = 0;
             while carried(&asked) != expected {
                 waited += 1;
-                assert!(waited < 200, "the stack still carries {:?}", carried(&asked));
+                assert!(
+                    waited < 200,
+                    "the stack still carries {:?}",
+                    carried(&asked)
+                );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
