@@ -1422,11 +1422,8 @@ async fn launch(
     hub: Option<Arc<Hub>>,
     overrides: Vec<IpNet>,
 ) -> Result<Running, (FailureCode, String)> {
-    let state = inner
-        .dir
-        .join("addr")
-        .join(file_stem(&settings.network_name));
-    let prepared = auto_host::for_managed(settings, &state)?;
+    let stem = file_stem(&settings.network_name);
+    let prepared = auto_host::for_managed(settings, &inner.dir.join("addr").join(stem))?;
     let settings = &*prepared;
     let (address, address_v6) = auto_host::interface_addresses(settings)?;
     let interface = (0..)
