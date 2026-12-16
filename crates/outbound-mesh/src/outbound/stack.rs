@@ -572,7 +572,6 @@ impl Instance {
     }
 
     /// The `dns` settings in force.
-    #[cfg(test)]
     pub(crate) fn dns(&self) -> DnsSettings {
         self.lock().dns.borrow().clone()
     }
