@@ -47,10 +47,10 @@ def overlay_address(machine):
     return found.group(1) if found else None
 
 
-def reach(machine, address, timeout=SETTLE):
+def reach(machine, address, timeout=SETTLE, wait=1):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if machine.ping(address):
+        if machine.ping(address, wait=wait):
             return
         time.sleep(0.5)
     raise LabError(f"{machine.name} cannot reach {address} within {timeout} s")
@@ -82,15 +82,15 @@ class Net:
                              cipher="aes-gcm", listen=True)
         self.boot = lab.node(self.boot_machine, "BOOT", config).start()
 
-    def machine(self, name):
+    def machine(self, name, delay_ms=None):
         machine = self.lab.machine(name.lower())
-        self.lab.attach(machine, "wan1", self.next_host)
+        self.lab.attach(machine, "wan1", self.next_host, delay_ms=delay_ms)
         self.next_host += 1
         return machine
 
-    def member(self, name, address, *, extra=None, peers=True):
+    def member(self, name, address, *, extra=None, peers=True, delay_ms=None):
         """A node with `address` ("" for an automatic one); started by the caller."""
-        machine = self.machine(name)
+        machine = self.machine(name, delay_ms)
         node_extra = dict(extra or {})
         config = mesh_config(self.lab, name, NETWORK, address, kind="legacy", secure=False,
                              cipher="aes-gcm",
@@ -218,8 +218,12 @@ def e26_address_stable_across_restart(lab):
 
 
 def e27_no_data_before_an_address(lab):
-    """A node that does not know its range holds no address and answers
-    nothing; with the range given by the user it takes an address on its own."""
+    """No Data before an address (spec §15.10.3 item 5). First a node that
+    does not know its range holds no address; with the range given by the
+    user it takes one. Then a node whose neighbour link is slow, so that its
+    initial sync stays open for seconds: the node has no interface address,
+    the bootstrap member gets no answer from the address the node would take,
+    and only after the sync does the node take it."""
     net = Net(lab)
     machine, node = net.member("A", "", extra={
         "instance_id": instance_with_first_choice("e27-a", 3)}, peers=False)
@@ -241,12 +245,52 @@ def e27_no_data_before_an_address(lab):
     address = wait_address(machine, node)
     if not address.startswith(PREFIX):
         raise LabError(f"{address} is not in {RANGE}")
-    print(f"E27 acquiring/need_range without a range, {address} with it", flush=True)
+    node.stop()
+
+    # A neighbour is connected but the initial sync is still open: every
+    # packet of the node waits a second, so the handshake and the snapshot
+    # exchange take several seconds.
+    offset = 40
+    candidate = f"{PREFIX}{offset + 1}"
+    slow_m, slow = net.member("C", "", extra={
+        "instance_id": instance_with_first_choice("e27-c", offset)}, delay_ms=1000)
+    slow.start()
+    held = None
+    deadline = time.monotonic() + SETTLE
+    while time.monotonic() < deadline:
+        if not slow.alive():
+            raise LabError(f"{slow.name} exited {slow.process.returncode}")
+        state = acquisition(slow) or {}
+        address = overlay_address(slow_m)
+        if address and state.get("state") != "ready":
+            raise LabError(f"{slow.name} holds {address} while {state}")
+        if state.get("state") == "ready":
+            break
+        if state.get("reason") in ("initial_sync", "conflict"):
+            held = held or dict(state)
+            if net.boot_machine.ping(candidate, wait=1):
+                raise LabError(f"{candidate} answered while {state}")
+            if slow_m.ping(BOOT, wait=1):
+                raise LabError(f"{slow.name} reached {BOOT} while {state}")
+            if overlay_address(slow_m):
+                raise LabError(f"{slow.name} holds an address while {state}")
+        time.sleep(0.05)
+    else:
+        raise LabError(f"no address for {slow.name}: {acquisition(slow)}")
+    if not held:
+        raise LabError("the initial sync was never observed open; the check proves nothing")
+    got = wait_address(slow_m, slow)
+    if not got.startswith(PREFIX) or got == BOOT:
+        raise LabError(f"{got} is not a member address of {RANGE}")
+    # The slow link answers after a second.
+    reach(slow_m, BOOT, wait=4)
+    reach(net.boot_machine, got, wait=4)
+    print(f"E27 no address and no answer while {held.get('reason')}, then {got}", flush=True)
 
 
 SCENARIOS = {
     "E24": (e24_concurrent_join, "自行添加网络中两个留空地址的节点同时加入且首选地址相同：各得不同地址，任何时刻不装同一地址", ["R29"]),
     "E25": (e25_conflict_repick, "固定地址的节点占用自动地址后，自动地址的节点撤回并改选，固定节点保持原地址", ["R29"]),
     "E26": (e26_address_stable_across_restart, "自动地址的节点重启后取回保存的地址，期间其他节点占用的地址不受影响", ["R29"]),
-    "E27": (e27_no_data_before_an_address, "不知道网段的自动地址节点没有地址、没有响应；用户给出网段后才取得地址", ["R29"]),
+    "E27": (e27_no_data_before_an_address, "没有地址前不收发 Data：不知道网段的自动地址节点没有地址，用户给出网段后才取得；初始同步未完成的节点网卡没有地址，引导成员对其候选地址得不到应答", ["R29"]),
 }
