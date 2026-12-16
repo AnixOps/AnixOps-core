@@ -48,6 +48,11 @@ default = ["runtime"]
 runtime = ["dep:tokio", "dep:engine-outbound"]
 # `"type": "mesh"` as a routable outbound of the embedded engine (`outbound`).
 outbound = ["runtime", "dep:engine-outbound", "dep:smoltcp"]
+# Lets `MeshConfig::validate_host` accept the empty address of a user-added
+# network, which the kernel then chooses (spec section 15.10.3). Release
+# builds leave it off until interop case I22 passes; the mesh-e2e and
+# mesh-interop builds turn it on.
+profile-auto-address = []
 # Test helpers for dependent crates' tests; never enable in a release build.
 test-support = ["runtime"]
 
