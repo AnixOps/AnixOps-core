@@ -74,8 +74,10 @@ impl Runtime {
             offer: None,
             published: [None; 2],
         };
-        // The feature marks a build whose legacy-neighbour rule passed I22.
-        node.attest_legacy_snapshots(cfg!(feature = "profile-auto-address"));
+        // No build vouches for legacy neighbours: an unsupported snapshot
+        // answer proves nothing (spec §15.10.3 item 5), so only a caller
+        // that established I22 scope out of band may call
+        // `Node::attest_legacy_snapshots`.
         if !node.enable_profile_sync() {
             runtime.acquisition = None;
         }
