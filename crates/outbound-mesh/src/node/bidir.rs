@@ -162,7 +162,10 @@ impl Bidir {
         };
         let waypoint = tracked.waypoint;
         if let Some((id, _)) = tracked.registered.take() {
-            self.by_registration.remove(&(waypoint, id));
+            // 仅当索引项指向本目标时才删除，避免误删他人的登记。
+            if self.by_registration.get(&(waypoint, id)) == Some(&target) {
+                self.by_registration.remove(&(waypoint, id));
+            }
         }
         if let Some((id, _)) = registered {
             tracked.registered = registered;
