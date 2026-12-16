@@ -2179,6 +2179,8 @@ impl Node {
                             rng,
                             now,
                         );
+                        // 超时也可能改变同步状态：同步重验登记，不等本轮后续的刷新。
+                        self.refresh_routes(now);
                     }
                     CallKind::PathCaps => self.paths.answered(call.peer, Answer::Failed, now),
                     CallKind::GetIpList if call.batch == 0 => {

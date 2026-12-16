@@ -28,6 +28,7 @@ pub const UDP_IDLE: Duration = Duration::from_secs(60);
 /// ICMP Echo：空闲 30 秒。
 pub const ECHO_IDLE: Duration = Duration::from_secs(30);
 
+#[cfg_attr(test, allow(dead_code))]
 static PROCESS_FLOWS: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +52,8 @@ struct Entry {
     confirmed: bool,
     /// 末端以容量错误拒绝了这条尚未确认的流。
     refused: bool,
+    /// 目的暂不可用而冻结：包与回包一律丢弃，计时照常走，映射按原定超时回收。
+    frozen: bool,
 }
 
 /// 一条流所属的途经点与登记范围。`remaining` 是第一段剩余途经点数。
@@ -72,6 +75,8 @@ pub enum Forward {
     Unknown,
     /// 这条流已被末端以容量错误拒绝。
     Refused,
+    /// 这条流因目的暂不可用而冻结：丢弃，不改走默认路径（§17.2.9 回落段）。
+    Frozen,
 }
 
 fn lifetime(proto: Proto) -> Duration {
@@ -179,8 +184,13 @@ pub struct FlowTable {
 }
 
 impl Default for FlowTable {
+    /// 生产构建共享全进程份额；测试构建每个表独立，避免并行测试互相占满份额。
     fn default() -> Self {
-        Self::with_pool(Arc::clone(&PROCESS_FLOWS))
+        if cfg!(test) {
+            Self::with_pool(Arc::default())
+        } else {
+            Self::with_pool(Arc::clone(&PROCESS_FLOWS))
+        }
     }
 }
 
@@ -281,6 +291,9 @@ impl FlowTable {
             if entry.refused {
                 return Forward::Refused;
             }
+            if entry.frozen {
+                return Forward::Frozen;
+            }
             entry.forward(parsed, now);
             return Forward::Allowed;
         }
@@ -302,6 +315,7 @@ impl FlowTable {
                 deadline: now + lifetime(flow.proto),
                 confirmed: false,
                 refused: false,
+                frozen: false,
             },
         );
         Forward::Allowed
@@ -315,7 +329,11 @@ impl FlowTable {
             return None;
         }
         let entry = self.flows.get_mut(&reverse(&parsed.flow))?;
-        if entry.refused || !entry.matches(binding, now) || !entry.returned(parsed, now) {
+        if entry.refused
+            || entry.frozen
+            || !entry.matches(binding, now)
+            || !entry.returned(parsed, now)
+        {
             return None;
         }
         entry.confirmed = true;
@@ -325,7 +343,7 @@ impl FlowTable {
     /// 回程 ICMP 错误引用的原始流是否有关联。不改变状态、不刷新计时，也不创建流。
     pub fn quoted(&self, flow: &Flow, binding: &Binding, now: Instant) -> Option<usize> {
         let entry = self.flows.get(flow)?;
-        (!entry.refused && entry.matches(binding, now)).then_some(entry.remaining)
+        (!entry.refused && !entry.frozen && entry.matches(binding, now)).then_some(entry.remaining)
     }
 
     /// 末端以容量错误拒绝一条流：只标记尚未确认的流，已确认的流不受影响。
@@ -347,6 +365,23 @@ impl FlowTable {
     /// 登记范围被撤销、过期或目的变化：旧流随之失效，不移交新登记。
     pub fn retire_scope(&mut self, scope: u64) {
         self.remove_where(|entry| entry.scope == scope);
+    }
+
+    /// 目的暂不可用：冻结这一登记范围的全部流。冻结流不再转发也不接收回包，计时
+    /// 不刷新，映射按原定超时回收；登记与流表项保留。
+    pub fn freeze_scope(&mut self, scope: u64) {
+        for entry in self.flows.values_mut().filter(|entry| entry.scope == scope) {
+            entry.frozen = true;
+        }
+    }
+
+    /// 回切后恢复冻结的流：先回收超时项，其余恢复；登记已变化的项早在
+    /// [`Self::retire_scope`] 中清除，不会被恢复。
+    pub fn thaw_scope(&mut self, scope: u64, now: Instant) {
+        self.expire(now);
+        for entry in self.flows.values_mut().filter(|entry| entry.scope == scope) {
+            entry.frozen = false;
+        }
     }
 
     /// 仍有未超时流的登记范围。

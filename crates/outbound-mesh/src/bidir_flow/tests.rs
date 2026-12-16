@@ -333,3 +333,68 @@ fn reverse_keeps_the_echo_identifier() {
     let back = reverse(&flow);
     assert_eq!((back.src_port, back.dst_port), (2, 1));
 }
+
+#[test]
+fn frozen_flows_drop_both_directions_and_keep_their_timers() {
+    let now = Instant::now();
+    let mut table = table();
+    let request = udp(a(), b(), (40000, 53));
+    let answer = udp(b(), a(), (53, 40000));
+    assert_eq!(forward(&mut table, &request, 1, now), Forward::Allowed);
+    assert_eq!(returned(&mut table, &answer, 1, now), Some(1));
+    table.freeze_scope(1);
+    let later = now + Duration::from_secs(30);
+    assert_eq!(forward(&mut table, &request, 1, later), Forward::Frozen);
+    assert_eq!(returned(&mut table, &answer, 1, later), None);
+    let original = parse(&request).unwrap().flow;
+    assert!(table.quoted(&original, &binding(1), later).is_none());
+    table.thaw_scope(1, later);
+    assert!(table.quoted(&original, &binding(1), later).is_some());
+    table.freeze_scope(1);
+    // 冻结不刷新计时：从最后一个有效包起 60 秒后回收。
+    assert_eq!(table.len(), 1);
+    table.expire(now + UDP_IDLE);
+    assert!(table.is_empty());
+}
+
+#[test]
+fn thawing_resumes_live_flows_and_leaves_other_scopes_alone() {
+    let now = Instant::now();
+    let mut table = table();
+    let first = udp(a(), b(), (40000, 53));
+    let other = udp(a(), b(), (40002, 53));
+    assert_eq!(forward(&mut table, &first, 1, now), Forward::Allowed);
+    assert_eq!(forward(&mut table, &other, 2, now), Forward::Allowed);
+    table.freeze_scope(1);
+    let later = now + Duration::from_secs(30);
+    assert_eq!(forward(&mut table, &other, 2, later), Forward::Allowed);
+    table.thaw_scope(1, later);
+    assert_eq!(forward(&mut table, &first, 1, later), Forward::Allowed);
+    assert_eq!(table.len(), 2, "恢复的是原来的流，不是新建");
+}
+
+#[test]
+fn flows_that_time_out_while_frozen_are_not_resumed() {
+    let now = Instant::now();
+    let mut table = table();
+    let request = udp(a(), b(), (40000, 53));
+    assert_eq!(forward(&mut table, &request, 1, now), Forward::Allowed);
+    table.freeze_scope(1);
+    table.thaw_scope(1, now + UDP_IDLE + Duration::from_secs(1));
+    assert!(table.is_empty());
+}
+
+#[test]
+fn a_changed_registration_scope_clears_frozen_flows_instead_of_resuming_them() {
+    let now = Instant::now();
+    let mut table = table();
+    let request = udp(a(), b(), (40000, 53));
+    assert_eq!(forward(&mut table, &request, 1, now), Forward::Allowed);
+    table.freeze_scope(1);
+    table.retire_scope(1);
+    assert!(table.is_empty());
+    table.thaw_scope(1, now);
+    // 同一五元组在新范围上只能作为新流建立。
+    assert_eq!(forward(&mut table, &request, 2, now), Forward::Allowed);
+    assert_eq!(table.len(), 1);
+}
