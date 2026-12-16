@@ -151,6 +151,13 @@ impl Node {
             self.paths.count_dropped();
             return;
         }
+        if matches!(
+            payload.get(1),
+            Some(&(crate::bidir_wire::KIND_RETURN | crate::bidir_wire::KIND_ERROR))
+        ) {
+            self.bidir_incoming(header, payload, now);
+            return;
+        }
         let Some(decoded) = waypoint::decode(payload) else {
             self.paths.count_dropped();
             return;
@@ -315,6 +322,7 @@ impl Node {
     pub fn set_paths(&mut self, paths: Vec<CustomPath>, rng: &dyn SecureRandom, now: Instant) {
         self.settings.paths = paths.clone();
         self.paths.set_paths(paths, now);
+        self.bidir_clear(now);
         self.path_round(rng, now);
     }
 
