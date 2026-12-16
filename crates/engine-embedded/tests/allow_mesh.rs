@@ -171,9 +171,22 @@ fn a_runtime_without_mesh_answers_no_mesh_command() {
 #[test]
 fn a_runtime_allowed_mesh_says_whether_it_runs_them() {
     let runtime = runtime(&routing(json!({"a": {"type": "direct"}}), Some(true)));
+    let mut features = vec![];
+    if cfg!(feature = "mesh") {
+        features = vec![
+            "mesh_region_info",
+            "mesh_native_keys",
+            "mesh_address_allocations",
+            "mesh_path_bidirectional",
+        ];
+        // Listed only by a build that accepts an empty address.
+        if cfg!(feature = "profile-auto-address") {
+            features.push("mesh_auto_address");
+        }
+    }
     assert_eq!(
         ask(&runtime, json!({"cmd": "capabilities"})),
-        json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": if cfg!(feature = "mesh") { vec!["mesh_region_info", "mesh_native_keys", "mesh_address_allocations", "mesh_path_bidirectional"] } else { vec![] }, "mesh_commands": if cfg!(feature = "mesh") { vec!["mesh_status", "mesh_join", "mesh_leave", "mesh_remove_network", "mesh_save_network", "mesh_managed_generation", "mesh_apply_managed_generation", "mesh_set_subnet_route", "mesh_set_dns", "mesh_set_paths", "mesh_set_bidirectional_waypoint", "mesh_set_policy", "mesh_set_relay", "mesh_engine_stop"] } else { vec![] }}})
+        json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": features, "mesh_commands": if cfg!(feature = "mesh") { vec!["mesh_status", "mesh_join", "mesh_leave", "mesh_remove_network", "mesh_save_network", "mesh_managed_generation", "mesh_apply_managed_generation", "mesh_set_subnet_route", "mesh_set_dns", "mesh_set_paths", "mesh_set_bidirectional_waypoint", "mesh_set_policy", "mesh_set_relay", "mesh_engine_stop"] } else { vec![] }}})
     );
 }
 
@@ -410,4 +423,21 @@ fn local_proxy_preflight_requires_consistent_instance_ids() {
             assert_eq!(error.message, "mesh settings are missing or invalid");
         }
     }
+}
+
+/// An empty virtual address asks the engine to choose it (spec §15.10.3): only
+/// a build with `profile-auto-address` takes it, and that build says so in
+/// `mesh_features`. A fixed address is taken either way.
+#[cfg(feature = "mesh")]
+#[test]
+fn an_empty_mesh_address_is_accepted_only_with_the_feature() {
+    let candidate = |address: &str| {
+        let mut outbound = mesh();
+        outbound["node"] = json!({"address": address, "role": "access", "instance_id": "device-1"});
+        let bytes = routing(json!({"a": outbound}), Some(true));
+        RuntimeConfig::validate_local_proxy_mesh_candidate(&bytes, "office", &[])
+    };
+    assert_eq!(candidate("").is_ok(), cfg!(feature = "profile-auto-address"));
+    // A virtual network of the private ranges (an overlay, not a test range).
+    assert!(candidate("10.144.0.5/24").is_ok());
 }

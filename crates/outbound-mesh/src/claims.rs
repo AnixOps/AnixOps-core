@@ -217,6 +217,19 @@ impl HostRoutes {
         self.changed(&state);
     }
 
+    /// [`Self::join`] again for an owner that joined, with other virtual
+    /// ranges: a network whose address the node chose joined without it.
+    /// Does nothing, and says so, when the ranges are the same.
+    pub fn rejoin(&self, owner: &str, interface: &[IpNet]) -> bool {
+        let wanted = sorted(interface.iter().map(IpNet::trunc).collect());
+        let managed = match self.state().holders.get(owner) {
+            Some(holder) if holder.interface != wanted => holder.managed,
+            _ => return false,
+        };
+        self.join(owner, managed, interface);
+        true
+    }
+
     /// Claims for `owner` the subnets of `wanted` that overlap neither
     /// another network's virtual range nor a subnet another network holds
     /// with the same or a higher precedence; a `managed` owner takes
@@ -374,6 +387,27 @@ mod tests {
 
     fn address(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_network_rejoins_with_the_range_its_node_chose() {
+        let routes = HostRoutes::default();
+        // Nothing joined: nothing to change.
+        assert!(!routes.rejoin("mesh-a", &[net("10.144.0.0/24")]));
+        routes.join("mesh-a", false, &[]);
+        let mut changes = routes.subscribe();
+        changes.mark_unchanged();
+        assert!(routes.rejoin("mesh-a", &[net("10.144.0.9/24")]));
+        assert!(changes.has_changed().unwrap());
+        let owners = routes.claim_snapshot().owners;
+        assert_eq!(owners["mesh-a"].virtual_ranges, [net("10.144.0.0/24")]);
+        // The same range again changes nothing and tells nobody.
+        changes.mark_unchanged();
+        assert!(!routes.rejoin("mesh-a", &[net("10.144.0.0/24")]));
+        assert!(!changes.has_changed().unwrap());
+        // The node withdrew its address.
+        assert!(routes.rejoin("mesh-a", &[]));
+        assert!(routes.claim_snapshot().owners["mesh-a"].virtual_ranges.is_empty());
     }
 
     #[test]

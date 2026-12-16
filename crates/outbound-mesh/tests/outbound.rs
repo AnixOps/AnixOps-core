@@ -396,3 +396,91 @@ fn a_driver_whose_runtime_is_gone_counts_as_stopped() {
     drop(runtime);
     assert_eq!(outbound.instance().state(), (false, Some(Failure::Stopped)));
 }
+
+/// A node that leaves its address empty holds none until its initial sync is
+/// done; then it holds one in the other node's network, its stack carries it,
+/// and it reaches the other node with it (spec §15.10.3 item 5). The other
+/// node keeps a fixed address and serves the snapshot, as a Profile member
+/// does in a build with the feature.
+#[cfg(feature = "profile-auto-address")]
+#[tokio::test]
+async fn a_node_with_an_automatic_address_reaches_the_other_node_once_it_holds_one() {
+    use outbound_mesh::profile_address::{ensure_private, Status};
+
+    let port = free_port();
+    let server = settings(
+        json!({
+            "address": "10.144.0.1/24",
+            "role": "full",
+            "listen": [{"transport": "tcp", "port": port, "address": "127.0.0.1"}],
+        }),
+        json!([]),
+    );
+    let config: MeshConfig = serde_json::from_value(json!({
+        "config_version": 1,
+        "network": {"name": "outbound-test", "secret": "s3cr3t", "kind": "legacy"},
+        "node": {"address": "", "role": "access", "instance_id": "device-auto"},
+        "peers": [{"server": "127.0.0.1", "port": port, "transport": "tcp"}],
+    }))
+    .unwrap();
+    let mut client = config.validate_profile_auto().unwrap();
+    let state = std::env::temp_dir().join(format!("auto-outbound-{}", std::process::id()));
+    ensure_private(&state).unwrap();
+    client.auto_address.as_mut().unwrap().state_dir = Some(state.clone());
+    let server = MeshOutbound::unshared(server).unwrap();
+    let client = MeshOutbound::unshared(client).unwrap();
+    server.instance().start();
+    client.instance().start();
+    assert!(!client.instance().reaches("10.144.0.1".parse().unwrap()));
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let held = loop {
+        let snapshot = client.instance().snapshot().borrow().clone();
+        if let Some(held) = snapshot.own_networks.first() {
+            assert_eq!(snapshot.address_acquisition, Some(Status::Ready));
+            break *held;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no address: {:?}",
+            snapshot.address_acquisition
+        );
+        sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(held.trunc().to_string(), "10.144.0.0/24");
+    assert_ne!(held.address().to_string(), "10.144.0.1");
+    assert!(client.instance().reaches("10.144.0.1".parse().unwrap()));
+
+    let accepting = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let mut stream = server.accept_tcp(7000).await.unwrap();
+            let mut buffer = [0u8; 5];
+            stream.read_exact(&mut buffer).await.unwrap();
+            stream.write_all(&buffer).await.unwrap();
+            stream.flush().await.unwrap();
+        })
+    };
+    let mut stream = loop {
+        match client.connect(&target("10.144.0.1:7000")).await {
+            Ok(stream) => break stream,
+            Err(error) if Instant::now() < deadline => {
+                assert_ne!(error.kind(), ErrorKind::InvalidInput, "{error}");
+                sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => panic!("no connection: {error}"),
+        }
+    };
+    stream.write_all(b"hello").await.unwrap();
+    let mut echo = [0u8; 5];
+    timeout(Duration::from_secs(10), stream.read_exact(&mut echo))
+        .await
+        .expect("echo in time")
+        .unwrap();
+    assert_eq!(&echo, b"hello");
+    timeout(Duration::from_secs(10), accepting)
+        .await
+        .expect("server done")
+        .unwrap();
+    std::fs::remove_dir_all(&state).unwrap();
+}

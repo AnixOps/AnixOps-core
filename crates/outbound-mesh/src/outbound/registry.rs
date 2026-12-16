@@ -142,9 +142,9 @@ struct Inner {
     dns_all: Option<DnsOverride>,
     /// The order the next network added gets.
     next_order: u64,
-    /// The `tunnel.routes` and `tunnel.dns.matchDomains` last reported,
-    /// and their `routesVersion`.
-    routes: (Vec<IpNet>, Vec<String>, u64),
+    /// The `tunnel.routes`, `tunnel.dns.matchDomains` and `tunnel.addresses`
+    /// last reported, and their `routesVersion`.
+    routes: (Vec<IpNet>, Vec<String>, Vec<IpNet>, u64),
 }
 
 /// A local override of a network's `dns` section (`mesh_set_dns`): kept
@@ -679,16 +679,20 @@ impl Registry {
         Ok(revision)
     }
 
-    /// The `routesVersion` of `routes` and the split DNS `domains`
-    /// (snapshot `tunnel`): 1 for the first reported, one more whenever
-    /// either changes, so that the client applies its tunnel settings
-    /// (routes and DNS match domains) again.
-    pub fn routes_version(&self, routes: &[IpNet], domains: &[String]) -> u64 {
+    /// The `routesVersion` of `routes`, the split DNS `domains` and the
+    /// automatic `addresses` (snapshot `tunnel`): 1 for the first reported,
+    /// one more whenever one changes, so that the client applies its tunnel
+    /// settings (addresses, routes and DNS match domains) again.
+    pub fn routes_version(&self, routes: &[IpNet], domains: &[String], addresses: &[IpNet]) -> u64 {
         let mut inner = self.lock();
-        let (last, last_domains, version) = &mut inner.routes;
-        if *version == 0 || last.as_slice() != routes || last_domains.as_slice() != domains {
+        let (last, last_domains, last_addresses, version) = &mut inner.routes;
+        let same = last.as_slice() == routes
+            && last_domains.as_slice() == domains
+            && last_addresses.as_slice() == addresses;
+        if *version == 0 || !same {
             *last = routes.to_vec();
             *last_domains = domains.to_vec();
+            *last_addresses = addresses.to_vec();
             *version += 1;
         }
         *version
@@ -928,7 +932,10 @@ impl Registry {
             if !live {
                 continue;
             }
-            let subnets = network.settings.virtual_subnets();
+            let subnets = match &network.instance {
+                Some(instance) => instance.virtual_subnets(),
+                None => network.settings.virtual_subnets(),
+            };
             for net in subnets.into_iter().chain(self.claims.held(&network.owner)) {
                 if network.managed_id.is_some() {
                     managed.push(net);
@@ -947,7 +954,10 @@ impl Registry {
         self.lock()
             .networks
             .values()
-            .flat_map(|network| network.settings.local_addresses())
+            .flat_map(|network| match &network.instance {
+                Some(instance) => instance.local_addresses(),
+                None => network.settings.local_addresses(),
+            })
             .collect()
     }
 
@@ -1202,7 +1212,8 @@ impl Registry {
                 },
             },
         };
-        let instance = Instance::with_key(settings.clone(), key, Some(self.runtime.clone()));
+        let instance =
+            Instance::with_key(self.host_settings(settings), key, Some(self.runtime.clone()));
         // Its virtual subnets are routed to it at once, and no other
         // network may claim them.
         let order = self.owners.fetch_add(1, Ordering::Relaxed);
@@ -1312,6 +1323,8 @@ async fn follow_claims(
             if instance.is_retired() {
                 return;
             }
+            let published = (&names.book, names.place, names.instance);
+            look |= super::auto::follow(&instance, &claims, &owner, published);
             // Nothing is claimed before this machine's networks were read,
             // nor while no driver runs.
             let running = instance.state().0;
@@ -2079,15 +2092,19 @@ mod tests {
             IpNet::parse("192.168.10.0/24").unwrap(),
         ];
         let domains = ["office.internal".to_string()];
-        assert_eq!(registry.routes_version(&[], &[]), 1);
-        assert_eq!(registry.routes_version(&[], &[]), 1);
-        assert_eq!(registry.routes_version(&a, &[]), 2);
-        assert_eq!(registry.routes_version(&a, &[]), 2);
-        assert_eq!(registry.routes_version(&b, &[]), 3);
-        assert_eq!(registry.routes_version(&a, &[]), 4);
-        assert_eq!(registry.routes_version(&a, &domains), 5);
-        assert_eq!(registry.routes_version(&a, &domains), 5);
-        assert_eq!(registry.routes_version(&a, &[]), 6);
+        assert_eq!(registry.routes_version(&[], &[], &[]), 1);
+        assert_eq!(registry.routes_version(&[], &[], &[]), 1);
+        assert_eq!(registry.routes_version(&a, &[], &[]), 2);
+        assert_eq!(registry.routes_version(&a, &[], &[]), 2);
+        assert_eq!(registry.routes_version(&b, &[], &[]), 3);
+        assert_eq!(registry.routes_version(&a, &[], &[]), 4);
+        assert_eq!(registry.routes_version(&a, &domains, &[]), 5);
+        assert_eq!(registry.routes_version(&a, &domains, &[]), 5);
+        assert_eq!(registry.routes_version(&a, &[], &[]), 6);
+        let chosen = [IpNet::parse("10.146.0.9/24").unwrap()];
+        assert_eq!(registry.routes_version(&a, &[], &chosen), 7);
+        assert_eq!(registry.routes_version(&a, &[], &chosen), 7);
+        assert_eq!(registry.routes_version(&a, &[], &[]), 8);
     }
 
     #[test]
