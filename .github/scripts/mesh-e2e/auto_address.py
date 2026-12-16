@@ -69,11 +69,12 @@ def acquisition(node):
     return status.get("address_acquisition")
 
 
-def status_catches_up(node, timeout=3.0):
-    """The node prints its status after it acts, so a probe can see the effect
-    a moment before the line that reports it. The state counted is the one the
-    node reports once that line had time to arrive; a node that really is not
-    ready still reports so after it."""
+def status_catches_up(node, timeout=0.5):
+    """The node prints its status right after it acts, so a probe can see the
+    effect a moment before the line that reports it. The state counted is the
+    one the node reports once that line had time to arrive (milliseconds). The
+    state can also go back from ready (a conflict, say), so the wait is short:
+    an address installed seconds before the status flips must still fail."""
     deadline = time.monotonic() + timeout
     state = acquisition(node) or {}
     while state.get("state") != "ready" and time.monotonic() < deadline:
@@ -287,8 +288,11 @@ def e27_no_data_before_an_address(lab):
             break
         if state.get("reason") in ("initial_sync", "conflict"):
             held = held or dict(state)
-            answered = net.boot_machine.ping(candidate, wait=1)
-            reached = slow_m.ping(BOOT, wait=1)
+            answered = net.boot_machine.ping(candidate, wait=4)
+            # C's link delays by a second each way: a reply needs well over
+            # the one second a default probe waits, so a probe that can fail
+            # waits longer.
+            reached = slow_m.ping(BOOT, wait=4)
             address = overlay_address(slow_m)
             after = acquisition(slow) or {}
             if (answered or reached or address) and after.get("state") != "ready":

@@ -270,11 +270,15 @@ fn profile_session_rebuild_accepts_the_unchanged_remote_session() {
     let snapshot = net.nodes[1].sync.snapshot_response(100, old).unwrap();
     exchange(&mut net);
     assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_ready));
+    assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_holds));
 
     let now = net.now;
     let local = &mut net.nodes[0];
     let conn = local.next_hop_conn(101, false).unwrap();
     local.sync.invalidate_profile_peer(101);
+    // A rebuilt session starts without evidence: an installed address loses
+    // its barrier at once, not only a new commit.
+    assert!(!local.profile_initial_sync_holds());
     let current = local.sync.snapshot_request(101).unwrap();
     assert_ne!(current.requester, old.requester);
     assert_eq!(current.responder, old.responder);
@@ -288,10 +292,12 @@ fn profile_session_rebuild_accepts_the_unchanged_remote_session() {
     let local = &mut net.nodes[0];
     assert_eq!(local.sync.snapshot_request(101), Some(current));
     assert!(!local.profile_initial_sync_ready());
+    assert!(!local.profile_initial_sync_holds());
 
     net.settle();
     exchange(&mut net);
     assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_ready));
+    assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_holds));
 }
 
 #[test]
@@ -306,9 +312,11 @@ fn adding_a_parallel_link_and_then_closing_the_original_restarts_sync() {
     assert!(net.nodes.iter().all(|node| node.conns.len() == 2));
     for node in &mut net.nodes {
         assert!(!node.profile_initial_sync_ready());
+        assert!(!node.profile_initial_sync_holds());
     }
     exchange(&mut net);
     assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_ready));
+    assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_holds));
 
     let (remote, remote_conn) = net.wires.remove(&(0, original)).unwrap();
     assert_eq!(
@@ -320,9 +328,37 @@ fn adding_a_parallel_link_and_then_closing_the_original_restarts_sync() {
     for node in &mut net.nodes {
         assert_eq!(node.conns.len(), 1);
         assert!(!node.profile_initial_sync_ready());
+        assert!(!node.profile_initial_sync_holds());
     }
     exchange(&mut net);
     assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_ready));
+    assert!(net.nodes.iter_mut().all(Node::profile_initial_sync_holds));
+}
+
+#[test]
+fn a_new_neighbour_ends_a_committed_barrier() {
+    let mut net = Net::with(vec![
+        profile_settings("192.0.2.1/24"),
+        profile_settings("192.0.2.2/24"),
+        profile_settings("192.0.2.3/24"),
+    ]);
+    for node in &mut net.nodes {
+        enable_profile(node, net.now);
+    }
+    net.link(0, 1);
+    net.settle();
+    exchange(&mut net);
+    assert!(net.nodes[0].profile_initial_sync_ready());
+    assert!(net.nodes[0].profile_initial_sync_holds());
+
+    // The third member joins node 0 directly: its sync has not started, so the
+    // barrier the installed address was committed under is gone.
+    net.link(0, 2);
+    net.settle();
+    assert!(!net.nodes[0].profile_initial_sync_holds());
+    assert!(!net.nodes[0].profile_initial_sync_ready());
+    exchange(&mut net);
+    assert!(net.nodes[0].profile_initial_sync_holds());
 }
 
 #[test]

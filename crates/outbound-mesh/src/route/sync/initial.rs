@@ -294,7 +294,7 @@ impl RouteSync {
         let Some(manifest) = proof.pinned.as_ref().or(legacy) else {
             return false;
         };
-        (!answered || version.is_some_and(|version| version >= self.own.version))
+        version.is_some_and(|version| !answered || version >= self.own.version)
             && manifest.iter().all(|item| {
                 proof.received.covers(item)
                     && find(item.peer_id).is_some_and(|now| {

@@ -308,3 +308,48 @@ fn only_a_profile_network_serves_snapshots_and_only_before_connections() {
     net.link(0, 1);
     assert!(!net.nodes[1].serve_profile_snapshots());
 }
+
+/// Ticks until Data closes on node 0, at most `limit` times.
+fn run_until_closed(net: &mut Net, limit: u32) -> bool {
+    for _ in 0..limit {
+        net.tick(Duration::from_secs(1));
+        if net.nodes[0].data_closed() {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn a_rebuilt_session_closes_data_of_an_installed_address() {
+    let directory = StateDir::new();
+    let mut net = pair(&directory.0, "192.0.2.1/28", serde_json::json!({}));
+    net.link(0, 1);
+    net.settle();
+    assert!(run_until_open(&mut net, 30));
+    assert!(net.nodes[0].profile_initial_sync_holds());
+
+    net.nodes[0].sync.invalidate_profile_peer(101);
+    assert!(!net.nodes[0].profile_initial_sync_holds());
+    assert!(run_until_closed(&mut net, 3), "Data must close at once");
+    // Reopening goes through the full barrier again.
+    assert!(run_until_open(&mut net, 60));
+    assert_eq!(state(&net.nodes[0]), Some(Status::Ready));
+}
+
+#[test]
+fn a_parallel_link_closes_data_of_an_installed_address() {
+    let directory = StateDir::new();
+    let mut net = pair(&directory.0, "192.0.2.1/28", serde_json::json!({}));
+    net.link(0, 1);
+    net.settle();
+    assert!(run_until_open(&mut net, 30));
+    assert!(net.nodes[0].profile_initial_sync_holds());
+
+    net.link(0, 1);
+    net.settle();
+    assert!(!net.nodes[0].profile_initial_sync_holds());
+    assert!(run_until_closed(&mut net, 3), "Data must close at once");
+    assert!(run_until_open(&mut net, 60));
+    assert_eq!(state(&net.nodes[0]), Some(Status::Ready));
+}
