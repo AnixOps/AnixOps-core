@@ -12,7 +12,7 @@ $worker = {
   param($id, $count, $node, $runner, $script)
   $dir = Join-Path $env:RUNNER_TEMP "probe-$id"
   New-Item -ItemType Directory -Force $dir | Out-Null
-  $body = Join-Path $dir "body.txt"; Set-Content -NoNewline $body '{"a":1}'
+  $body = Join-Path $dir "body.txt"; [System.IO.File]::WriteAllText($body, '{"a":1}')
   $store = Join-Path $dir "store.json"
   $times = New-Object System.Collections.Generic.List[double]
   $slow = @()
