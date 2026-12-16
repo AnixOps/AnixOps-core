@@ -7,9 +7,8 @@ use ring::rand::SystemRandom;
 mod bidirectional;
 mod lan_delivery;
 mod probe_returns;
-mod registration_reply;
-
 mod profile_sync;
+mod registration_reply;
 
 /// `secure`: a managed network (secure mode); otherwise a legacy
 /// network in the default mode.
