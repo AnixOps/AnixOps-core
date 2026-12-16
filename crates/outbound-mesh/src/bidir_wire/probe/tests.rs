@@ -166,7 +166,7 @@ fn a_known_ipv4_echo_request_matches_the_expected_bytes() {
     let bytes = build_echo_request(&request(false)).unwrap();
     assert_eq!(
         bytes[..20],
-        [0x45, 0, 0, 36, 0, 0, 0, 0, 64, 1, 0xe6, 0x6e, 198, 51, 100, 1, 198, 51, 100, 2]
+        [0x45, 0, 0, 36, 0, 0, 0, 0, 64, 1, 0x26, 0x6f, 198, 51, 100, 1, 198, 51, 100, 2]
     );
     // 类型 8、代码 0，标识符与序号为大端，载荷原样。
     assert_eq!(bytes[20..22], [8, 0]);
