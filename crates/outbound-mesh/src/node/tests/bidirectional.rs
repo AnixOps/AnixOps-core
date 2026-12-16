@@ -278,6 +278,27 @@ fn invalid_forwards_are_dropped_counted_and_never_translated() {
 }
 
 #[test]
+fn forged_inner_ciphertext_never_ends_the_session() {
+    let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
+    // 内层失败只计入丢弃，远超 10 次也不拆除 A–W 会话（裁定 W4）。
+    for port in 5000..5012 {
+        send_forward(&mut net, &flow, plain(&flow), &request(&flow, port), b"other");
+        let sends = at_waypoint(&mut net, &flow);
+        assert!(to_destination(&mut net, &flow, sends).is_empty());
+    }
+    assert_eq!(drops(&net, &flow, Reason::Session), 12);
+    send_forward(
+        &mut net,
+        &flow,
+        plain(&flow),
+        &request(&flow, 5100),
+        aad::BIDIRECTIONAL_PURPOSE,
+    );
+    let sends = at_waypoint(&mut net, &flow);
+    assert_eq!(to_destination(&mut net, &flow, sends).len(), 1);
+}
+
+#[test]
 fn a_waypoint_without_the_feature_drops_everything() {
     let (mut net, flow) = setup(three_in_a_row(true), 0, &[1], 2);
     net.nodes[1].waypoint_authority().config.enabled = false;

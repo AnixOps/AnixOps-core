@@ -121,14 +121,14 @@ impl Node {
         );
     }
 
-    /// 按 A 的会话解开内层；偏好直连会话，另一会话兜底，两者都失败才计入会话。
+    /// 按 A 的会话解开内层；偏好直连会话，另一会话兜底。失败只计入内层丢弃，不计入会话拆除计数。
     fn open_bidirectional(&mut self, origin: u32, sealed: &[u8]) -> Option<(Vec<u8>, [u8; LEN])> {
         let order = if self.is_neighbour(origin) {
             [Namespace::Direct, Namespace::Relay]
         } else {
             [Namespace::Relay, Namespace::Direct]
         };
-        let mut failed = None;
+        let mut dropped = false;
         for namespace in order {
             let key = SessionKey {
                 namespace,
@@ -147,14 +147,13 @@ impl Node {
                 .open_uncounted_aad(&mut body, aad::BIDIRECTIONAL_PURPOSE)
             {
                 Ok(()) => return Some((body, session.peer_static())),
-                Err((error, counted)) => {
-                    failed = failed.or(counted.then_some((key, error)));
+                // 内层失败不计入会话的失败拆除计数：中间途经点能伪造内层密文，
+                // 计入会让它拆除 A–W 会话（裁定 W4）。每个包只记一次内层丢弃。
+                Err(_) if dropped => {}
+                Err(_) => {
+                    session.receiver.count_inner_drop();
+                    dropped = true;
                 }
-            }
-        }
-        if let Some((key, error)) = failed {
-            if let Some(session) = self.sessions.get_mut(&key) {
-                session.receiver.count_failure(error);
             }
         }
         None
@@ -410,8 +409,11 @@ impl Node {
         if self.authenticated_static_key(returned.initiator) != Some(returned.member) {
             return self.bidirectional_drop(Reason::Registration);
         }
-        let payload =
-            bidir_wire::encode_return(returned.initiator, destination, returned.registration, ip);
+        let Some(payload) =
+            bidir_wire::encode_return(returned.initiator, destination, returned.registration, ip)
+        else {
+            return self.bidirectional_drop(Reason::Malformed);
+        };
         if !self.originate(returned.initiator, packet_type::WAYPOINT, &payload, now) {
             self.bidirectional_drop(Reason::Route);
         }
