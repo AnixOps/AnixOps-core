@@ -118,6 +118,7 @@ impl IpNet {
     }
 
     /// Whether `address` is the directed broadcast of this IPv4 subnet.
+    #[cfg(any(feature = "outbound", test))]
     pub(crate) fn is_directed_broadcast(&self, address: IpAddr) -> bool {
         let IpAddr::V4(v4) = address.to_canonical() else {
             return false;
