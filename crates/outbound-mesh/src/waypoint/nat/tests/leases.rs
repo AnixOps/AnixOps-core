@@ -21,6 +21,7 @@ fn ingress(sender: [u8; 32], registration: u64) -> Ingress {
     Ingress {
         sender,
         registration,
+        initiator: 100,
         local: local4(),
     }
 }
@@ -120,6 +121,7 @@ fn return_path_checks_the_lease_even_before_the_sweep() {
     let ingress = Ingress {
         sender: A,
         registration: id,
+        initiator: 100,
         local: local6(),
     };
     let mut packet = udp(host6(), remote6(), (5000, 53));

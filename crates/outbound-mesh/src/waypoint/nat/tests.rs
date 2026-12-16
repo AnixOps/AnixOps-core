@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use super::testkit::{check, echo, host4, host6, ip, local4, local6, remote4, remote6, tcp, udp};
 use super::*;
 
+mod icmp;
 mod leases;
 
 const A: [u8; 32] = [1; 32];
@@ -18,6 +19,7 @@ fn origin(registration: u64) -> Origin {
         registration,
         member: A,
         peer: B,
+        initiator: 100,
     }
 }
 
@@ -35,7 +37,7 @@ fn back(
     local: IpAddr,
     now: Instant,
 ) -> Result<Returned, Reject> {
-    table.reverse(packet, local, B, |_, _, _| true, now)
+    table.reverse(packet, local, B, |_, _, _| true, usize::MAX, now)
 }
 
 /// 发往 B 的 UDP 去程，返回转换后的源端口。
@@ -216,6 +218,7 @@ fn full_table_refuses_new_flows_across_networks_without_evicting() {
                 registration: member + 1,
                 member: [member as u8 + 10; 32],
                 peer: B,
+                initiator: 100,
             };
             first.forward(&mut packet, origin, local4(), t0).unwrap();
         }
@@ -231,6 +234,7 @@ fn full_table_refuses_new_flows_across_networks_without_evicting() {
         registration: 1,
         member: [10; 32],
         peer: B,
+        initiator: 100,
     };
     first
         .forward(&mut again, first_member, local4(), t0)

@@ -1,6 +1,4 @@
-//! 自定义路径的选路、状态判定和类型 40 封装（§17.2，R7–R9、R25）。
-//!
-//! 节点提供拓扑、能力、错误和探测结果，并负责 I/O、定时及类型 40 的接收资格（§17.2.5）。
+//! 自定义路径的选路、状态判定和类型 40 封装（§17.2，R7–R9、R25）。节点提供拓扑、能力、错误和探测结果，并负责 I/O、定时及类型 40 的接收资格（§17.2.5）。
 
 use std::{collections::BTreeSet, net::IpAddr};
 
@@ -9,6 +7,7 @@ use crate::wire::header::{
     flags, packet_type, NodeHeader, HEADER_LEN, LATENCY_FIRST_MAX_COUNTER, MAX_FORWARD_COUNTER,
 };
 
+pub mod dataplane;
 pub mod leases;
 pub mod nat;
 pub mod registration;

@@ -2345,6 +2345,7 @@ fn fair_share(lists: &[Vec<IpNet>], limit: usize) -> (Vec<IpNet>, usize) {
 
 mod advertise;
 mod auto_address;
+mod bidirectional;
 mod data;
 mod paths;
 mod punch;

@@ -471,7 +471,10 @@ impl Limits {
     /// One error a second per (source, code, failed node), 64 a second in
     /// all (spec §17.2.5 rule 6).
     fn error(&mut self, error: &PathError, now: Instant) -> bool {
-        let key = (error.origin, error.code as u8, error.failed);
+        self.allow((error.origin, error.code as u8, error.failed), now)
+    }
+
+    fn allow(&mut self, key: (u32, u8, u32), now: Instant) -> bool {
         let second = Duration::from_secs(1);
         if self
             .errors_sent
@@ -819,6 +822,16 @@ impl PathRuntime {
 
     pub fn count_dropped(&mut self) {
         self.counters.dropped += 1;
+    }
+
+    /// 双向路径错误与超限反馈共用路径错误的限速（协议 §17.2.9）。
+    pub fn allow_error(&mut self, key: (u32, u8, u32), now: Instant) -> bool {
+        self.limits.allow(key, now)
+    }
+
+    /// 来源或下一途经点缺少能力缓存时按 §17.2.4 发起查询。
+    pub fn want_capability(&mut self, id: u32, from: u32, facts: &dyn Facts) {
+        self.caps.trigger(id, from, facts.in_topology(id));
     }
 
     pub fn count_oversize(&mut self) {

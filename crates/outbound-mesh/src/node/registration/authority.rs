@@ -13,6 +13,8 @@ pub(crate) struct WaypointAuthority {
     pub(crate) leases: Leases,
     /// 与租约同一把锁保护，登记消失时同步清除映射。
     pub(crate) nat: NatTable,
+    /// 数据面丢弃原因计数。
+    pub(crate) counters: crate::waypoint::dataplane::Counters,
 }
 
 impl WaypointAuthority {
@@ -25,6 +27,7 @@ impl WaypointAuthority {
             config,
             leases: Leases::default(),
             nat: NatTable::default(),
+            counters: Default::default(),
         }
     }
 

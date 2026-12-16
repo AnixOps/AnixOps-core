@@ -327,6 +327,7 @@ fn translated_registration(node: &Node, owner: [u8; 32], now: Instant) -> u64 {
     let ingress = Ingress {
         sender: owner,
         registration: id,
+        initiator: 100,
         local: local4(),
     };
     let mut packet = udp(host4(), remote4(), (5000, 53));

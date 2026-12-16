@@ -48,7 +48,7 @@ const TCP_PROTO: u8 = 6;
 const ICMP_V4: u8 = 1;
 const ICMP_V6: u8 = 58;
 
-fn be16(bytes: &[u8], at: usize) -> u16 {
+pub(super) fn be16(bytes: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([bytes[at], bytes[at + 1]])
 }
 
@@ -156,7 +156,7 @@ fn transport(
 }
 
 /// RFC 1624 的增量校验和更新，`old` 与 `new` 等长且为偶数字节。
-fn adjust(sum: u16, old: &[u8], new: &[u8]) -> u16 {
+pub(super) fn adjust(sum: u16, old: &[u8], new: &[u8]) -> u16 {
     let mut acc = u32::from(!sum);
     for (old, new) in old.as_chunks::<2>().0.iter().zip(new.as_chunks::<2>().0) {
         acc += u32::from(!u16::from_be_bytes(*old));
@@ -168,7 +168,7 @@ fn adjust(sum: u16, old: &[u8], new: &[u8]) -> u16 {
     !(acc as u16)
 }
 
-fn header_checksum(header: &[u8]) -> u16 {
+pub(super) fn header_checksum(header: &[u8]) -> u16 {
     let mut acc: u32 = 0;
     for (index, pair) in header.as_chunks::<2>().0.iter().enumerate() {
         if index != 5 {
@@ -181,7 +181,7 @@ fn header_checksum(header: &[u8]) -> u16 {
     !(acc as u16)
 }
 
-fn octets(address: IpAddr) -> Vec<u8> {
+pub(super) fn octets(address: IpAddr) -> Vec<u8> {
     match address {
         IpAddr::V4(address) => address.octets().to_vec(),
         IpAddr::V6(address) => address.octets().to_vec(),

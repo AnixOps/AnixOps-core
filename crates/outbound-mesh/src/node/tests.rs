@@ -4,6 +4,7 @@ use crate::direct::IpList;
 use crate::route::messages::{SyncRouteRequest, SyncRouteResponse};
 use crate::rpc::packet::{RpcError, RpcRequest, RpcResponse};
 use ring::rand::SystemRandom;
+mod bidirectional;
 mod lan_delivery;
 mod probe_returns;
 mod registration_reply;
