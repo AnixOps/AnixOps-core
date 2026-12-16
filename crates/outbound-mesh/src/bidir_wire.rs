@@ -365,11 +365,11 @@ const V4_ERROR_MAX: usize = 576;
 const V6_ERROR_MAX: usize = 1280;
 
 fn sum(bytes: &[u8], mut total: u32) -> u32 {
-    let mut chunks = bytes.chunks_exact(2);
-    for pair in &mut chunks {
-        total += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    for pair in pairs {
+        total += u32::from(u16::from_be_bytes(*pair));
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = rest {
         total += u32::from(*last) << 8;
     }
     total
@@ -395,9 +395,8 @@ fn may_report(original: &[u8], v6: bool) -> bool {
     let header = usize::from(original[0] & 0x0f) * 4;
     let src = &original[12..16];
     let dst = &original[16..20];
-    let unicast = |address: &[u8]| {
-        address[0] < 224 && address[0] != 0 && address != [255, 255, 255, 255]
-    };
+    let unicast =
+        |address: &[u8]| address[0] < 224 && address[0] != 0 && address != [255, 255, 255, 255];
     let fragment = u16::from_be_bytes([original[6], original[7]]) & 0x1fff;
     let icmp_error = original[9] == ICMP_V4
         && original

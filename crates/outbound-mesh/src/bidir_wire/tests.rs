@@ -7,9 +7,15 @@ const W2: u32 = 4;
 
 fn flow(v6: bool, proto: Proto) -> Flow {
     let (src, dst): (IpAddr, IpAddr) = if v6 {
-        ("2001:db8::10".parse().unwrap(), "2001:db8:1::20".parse().unwrap())
+        (
+            "2001:db8::10".parse().unwrap(),
+            "2001:db8:1::20".parse().unwrap(),
+        )
     } else {
-        ("198.51.100.10".parse().unwrap(), "203.0.113.20".parse().unwrap())
+        (
+            "198.51.100.10".parse().unwrap(),
+            "203.0.113.20".parse().unwrap(),
+        )
     };
     let (src_port, dst_port) = match proto {
         Proto::Echo => (0x1234, 0),
@@ -113,12 +119,12 @@ fn malformed_forwards_are_refused() {
     let with = |at: usize, value: u8| {
         let mut bad = good.clone();
         bad[at] = value;
-        decode_forward(&bad)
+        decode_forward(&bad).is_some()
     };
-    assert!(with(0, 2).is_none(), "version");
-    assert!(with(1, 1).is_none(), "kind");
-    assert!(with(3, 1).is_none(), "offset 3");
-    assert!(with(2, 7).is_none(), "more than six");
+    assert!(!with(0, 2), "version");
+    assert!(!with(1, 1), "kind");
+    assert!(!with(3, 1), "offset 3");
+    assert!(!with(2, 7), "more than six");
     // A repeat, the source and the destination in the list.
     assert!(decode_forward(&encode_forward(A, B, &[W1, W1], &sealed)).is_none());
     assert!(decode_forward(&encode_forward(A, B, &[A], &sealed)).is_none());
@@ -146,7 +152,10 @@ fn the_plain_header_round_trips_and_refuses_other_kinds() {
         kind: PLAIN_SAMPLE,
         ..plain
     };
-    assert_eq!(Plain::decode(&sample.encode(&ip)).unwrap().0.kind, PLAIN_SAMPLE);
+    assert_eq!(
+        Plain::decode(&sample.encode(&ip)).unwrap().0.kind,
+        PLAIN_SAMPLE
+    );
     for kind in [0u32, 1, 6, 7, 8, 10] {
         assert!(Plain::decode(&Plain { kind, ..plain }.encode(&ip)).is_none());
     }
@@ -184,7 +193,10 @@ fn path_errors_carry_a_flow_only_for_capacity() {
         assert_eq!(payload[3], wire);
         assert_eq!(payload.len(), PREFIX_LEN + 8);
         let decoded = decode_error(&payload).unwrap();
-        assert_eq!((decoded.code, decoded.flow, decoded.registration), (code, None, 5));
+        assert_eq!(
+            (decoded.code, decoded.flow, decoded.registration),
+            (code, None, 5)
+        );
         assert_eq!((decoded.origin, decoded.destination), (A, B));
         // A trailing byte makes it invalid.
         let mut long = payload.clone();
@@ -237,7 +249,14 @@ fn malformed_path_errors_are_refused() {
     let mut bad = good.clone();
     bad[at + 1] = 58;
     assert!(decode_error(&bad).is_none());
-    let echo = encode_error(A, B, 5, ErrorCode::Capacity, Some(&flow(false, Proto::Echo))).unwrap();
+    let echo = encode_error(
+        A,
+        B,
+        5,
+        ErrorCode::Capacity,
+        Some(&flow(false, Proto::Echo)),
+    )
+    .unwrap();
     let mut bad = echo.clone();
     let end = bad.len();
     bad[end - 2] = 1;
@@ -281,9 +300,15 @@ fn an_oversize_ipv6_packet_gets_packet_too_big() {
     let error = too_big(&original, source, 1360).unwrap();
     assert_eq!(error.len(), 1280);
     assert_eq!(&error[..4], &[0x60, 0, 0, 0]);
-    assert_eq!(usize::from(u16::from_be_bytes([error[4], error[5]])), 1280 - 40);
+    assert_eq!(
+        usize::from(u16::from_be_bytes([error[4], error[5]])),
+        1280 - 40
+    );
     assert_eq!((error[6], error[40], error[41]), (58, 2, 0));
-    assert_eq!(&error[8..24], &"fd00:db8::2".parse::<Ipv6Addr>().unwrap().octets());
+    assert_eq!(
+        &error[8..24],
+        &"fd00:db8::2".parse::<Ipv6Addr>().unwrap().octets()
+    );
     assert_eq!(&error[24..40], &original[8..24], "to the sender");
     assert_eq!(u32::from_be_bytes(error[44..48].try_into().unwrap()), 1360);
     assert_eq!(&error[48..], &original[..1232]);
@@ -306,7 +331,10 @@ fn nothing_is_reported_for_unsuitable_originals() {
     assert!(too_big(&icmp, v4, 1312).is_none());
     let mut echo = v4_packet(1400, 1);
     echo[20] = 8;
-    assert!(too_big(&echo, v4, 1312).is_some(), "an Echo Request is reported");
+    assert!(
+        too_big(&echo, v4, 1312).is_some(),
+        "an Echo Request is reported"
+    );
     let mut icmp6 = v6_packet(1500, 58);
     icmp6[40] = 2;
     assert!(too_big(&icmp6, v6, 1360).is_none());
