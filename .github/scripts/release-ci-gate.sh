@@ -6,9 +6,12 @@ test -f docs/architecture/release-ci-gate-execution-validation-contract.md
 
 # The CI run may come from main or from this version's maintenance branch
 # release/MAJOR.MINOR (docs/release-strategy.md「维护分支」); no other branch counts.
-# A commit that reached main through the merge queue also counts by its merge_group
-# run (branch gh-readonly-queue/main/...), which ran every job before the merge; the
-# push run of main may then have skipped the jobs the queue already ran.
+# GitHub-hosted macOS runs only in nightly and release validation, so neither a push to
+# main nor a merge queue run has it. The accepted run is therefore a manual run on main
+# or the maintenance branch, or a push to the maintenance branch, in which macOS is green:
+# the Rust Test step on macOS, Linux and Windows must all have succeeded in the same
+# attempt as "CI summary". Merge queue, main push and schedule runs never count; a
+# release needs a full run with macOS green (dispatch full CI on the candidate commit).
 [[ "${RELEASE_VERSION}" =~ ^v([0-9]+)\.([0-9]+)\. ]]
 maintenance_branch="release/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
 
@@ -47,8 +50,8 @@ matching_runs="$(jq -c --arg sha "${RELEASE_SHA}" --arg repo "${RELEASE_REPOSITO
     | select(.name == "CI")
     | select(.path == ".github/workflows/ci.yml")
     | select(
-        ((.head_branch == "main" or .head_branch == $maintenance) and (.event == "push" or .event == "workflow_dispatch"))
-        or (.event == "merge_group" and (.head_branch | startswith("gh-readonly-queue/main/")))
+        (.head_branch == "main" and .event == "workflow_dispatch")
+        or (.head_branch == $maintenance and (.event == "push" or .event == "workflow_dispatch"))
       )
     | select(.head_sha == $sha)
     | select(.status == "completed")
@@ -58,12 +61,12 @@ matching_runs="$(jq -c --arg sha "${RELEASE_SHA}" --arg repo "${RELEASE_REPOSITO
         or (.head_branch == $maintenance and .head_repository.full_name == $repo
           and (.event == "push" or .event == "workflow_dispatch")))
   ]
-  | if $exact then sort_by(.created_at, .id, .run_attempt)
-    else sort_by(.created_at, .run_attempt) end
+  | sort_by(.created_at, .id, .run_attempt)
 ' <<< "${runs_json}")"
 
-select_exact_mesh_ci() {
-  local run id attempt mesh_steps
+select_ci() {
+  local run id attempt mesh_steps=null
+  if [[ "${exact_mesh}" == true ]]; then
   case "${maintenance_branch}" in
     release/0.4)
       mesh_steps='["Build static anixops-mesh", "Rehearse Core 0.4 mesh upgrade and rollback", "Upload upgrade and rollback evidence"]'
@@ -76,6 +79,7 @@ select_exact_mesh_ci() {
       return 1
       ;;
   esac
+  fi
   while IFS= read -r run; do
     id="$(jq -er '.id | select(type == "number" and . > 0 and floor == .)' <<< "${run}")" || return 1
     attempt="$(jq -er '.run_attempt | select(type == "number" and . > 0 and floor == .)' <<< "${run}")" || return 1
@@ -103,25 +107,20 @@ select_exact_mesh_ci() {
       and job_passed("Rust build and test (ubuntu-latest, 30)"; ["Test"])
       and job_passed("Rust build and test (macos-26, 40)"; ["Test"])
       and job_passed("Rust build and test (windows-latest, 45)"; ["Test"])
-      and job_passed("Mesh node static build"; $mesh_steps)
+      and ($mesh_steps == null or job_passed("Mesh node static build"; $mesh_steps))
     ' <<< "${jobs_json}" >/dev/null; then
       ci_run_json="${run}"
       return 0
     fi
   done < <(jq -c 'reverse[]' <<< "${matching_runs}")
-  echo "::error::No completed CI attempt on ${maintenance_branch} for ${RELEASE_SHA} passed Linux, macOS and Windows Rust tests, static mesh build, and the required upgrade/rollback evidence steps. Dispatch full CI on the candidate branch."
+  echo "::error::No completed CI attempt on ${maintenance_branch} (or a manual run on main) for ${RELEASE_SHA} passed Linux, macOS and Windows Rust tests and CI summary${mesh_note:-}. Dispatch full CI on the candidate commit."
   return 1
 }
 
 if [[ "${exact_mesh}" == true ]]; then
-  select_exact_mesh_ci
-else
-  ci_run_json="$(jq -c 'last // empty' <<< "${matching_runs}")"
+  mesh_note=", static mesh build, and the required upgrade/rollback evidence steps"
 fi
-if [ -z "${ci_run_json}" ]; then
-  echo "::error::No successful completed CI run on main, its merge queue or ${maintenance_branch} was found for ${RELEASE_REPOSITORY}@${RELEASE_SHA}."
-  exit 1
-fi
+select_ci
 
 ci_run_id="$(jq -r '.id' <<< "${ci_run_json}")"
 ci_run_attempt="$(jq -r '.run_attempt' <<< "${ci_run_json}")"
@@ -133,11 +132,6 @@ ci_head_branch="$(jq -r '.head_branch' <<< "${ci_run_json}")"
 ci_event="$(jq -r '.event' <<< "${ci_run_json}")"
 ci_repository="$(jq -r '.repository.full_name' <<< "${ci_run_json}")"
 
-if [[ "${exact_mesh}" == false ]]; then
-  jobs_json="$(gh api --method GET "repos/${RELEASE_REPOSITORY}/actions/runs/${ci_run_id}/jobs" \
-    -f filter=latest \
-    -f per_page=100)"
-fi
 job_total="$(jq -r '.total_count // 0' <<< "${jobs_json}")"
 job_count="$(jq -r '.jobs | length' <<< "${jobs_json}")"
 if [ "${job_total}" -gt "${job_count}" ]; then

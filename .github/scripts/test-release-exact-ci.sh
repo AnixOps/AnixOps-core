@@ -91,6 +91,14 @@ expect_rejection() {
   [[ "${output}" == *"No completed CI attempt"* ]] || fail "unexpected rejection for ${reason}: ${output}"
 }
 
+expect_gate_rejection() {
+  local reason="$1" output
+  if output="$(bash .github/scripts/release-ci-gate.sh 2>&1)"; then
+    fail "accepted ${reason}"
+  fi
+  [[ "${output}" == *"No completed CI attempt"* ]] || fail "unexpected rejection for ${reason}: ${output}"
+}
+
 mesh04=("Build static anixops-mesh" "Rehearse Core 0.4 mesh upgrade and rollback" "Upload upgrade and rollback evidence")
 mesh05=("Build static anixops-mesh" "Verify the published Core 0.4.0 mesh baseline"
         "Verify Core 0.5 mesh upgrade and rollback" "Upload Core 0.5 upgrade and rollback evidence")
@@ -99,7 +107,31 @@ docs="$(run_metadata 3 release/0.4 push 1)"
 write_jobs 3 1
 write_runs "${docs}"
 expect_rejection 'docs-only CI summary'
-expect_pass 3
+# A summary without macOS Rust tests is no release evidence, exact mesh or not.
+expect_gate_rejection 'docs-only CI summary without macOS'
+
+# Only a manual run on main or a run on the maintenance branch with macOS green counts;
+# merge queue, push to main and nightly runs never have macOS and are never accepted.
+write_jobs 4 1 "${mesh04[@]}"
+for kind in "main push" "main merge_group" "main schedule"; do
+  case "${kind}" in
+    "main push") write_runs "$(run_metadata 4 main push 1)" ;;
+    "main merge_group") write_runs "$(run_metadata 4 gh-readonly-queue/main/pr-7-abc merge_group 1)" ;;
+    "main schedule") write_runs "$(run_metadata 4 main schedule 1)" ;;
+  esac
+  expect_gate_rejection "${kind} run"
+done
+write_runs "$(run_metadata 4 release/0.4 push 1)"
+expect_pass 4
+write_runs "$(run_metadata 4 main workflow_dispatch 1)"
+expect_pass 4
+write_runs "$(run_metadata 4 release/0.4 workflow_dispatch 1)"
+expect_pass 4
+jq '.[0].jobs[] |= (if .name | contains("macos") then .steps[0].conclusion = "skipped" else . end)' \
+  "${fixture}/jobs-4-1.json" > "${fixture}/changed"
+mv "${fixture}/changed" "${fixture}/jobs-4-1.json"
+expect_gate_rejection 'skipped macOS Test step'
+write_runs "${docs}"
 
 manual="$(run_metadata 2 release/0.4 workflow_dispatch 2)"
 write_runs "${manual}" "${docs}"

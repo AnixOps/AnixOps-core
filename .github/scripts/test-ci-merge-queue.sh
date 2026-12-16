@@ -43,59 +43,6 @@ expect() {
   [[ "${got}" == "${want}" ]] || fail "${what}: wanted '${want}', got '${got}'"
 }
 
-# defer
-MODE=defer
-pr_env=(EVENT_NAME=pull_request BASE_REF=main PR_NUMBER=7 PR_LABELS='[]')
-rm -f "${fx}"/*
-expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "no rules API answer must not defer"
-echo '[{"type":"pull_request"}]' > "${fx}/repos_o_r_rules_branches_main"
-echo '{"labels":[]}' > "${fx}/repos_o_r_pulls_7"
-expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "no merge_queue rule must not defer"
-echo '[{"type":"pull_request"},{"type":"merge_queue"}]' > "${fx}/repos_o_r_rules_branches_main"
-expect 'macos_defer=true' "$(run_mode "${pr_env[@]}")" "merge_queue rule defers"
-echo '{"labels":[{"name":"ci:apple"}]}' > "${fx}/repos_o_r_pulls_7"
-expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "live ci:apple label must not defer"
-echo '{"labels":[]}' > "${fx}/repos_o_r_pulls_7"
-expect 'macos_defer=false' "$(run_mode EVENT_NAME=pull_request BASE_REF=main PR_NUMBER=7 PR_LABELS='["ci:apple"]')" "payload ci:apple label must not defer"
-expect 'macos_defer=false' "$(run_mode EVENT_NAME=pull_request BASE_REF=release/1.2 PR_NUMBER=7 PR_LABELS='[]')" "release base is never deferred"
-# Stacked pull request: base is another PR's unprotected working branch.
-stack_env=(EVENT_NAME=pull_request BASE_REF=feat/a PR_NUMBER=7 PR_LABELS='[]')
-expect 'macos_defer=false' "$(run_mode "${stack_env[@]}")" "base rules API failure must not defer"
-echo '[]' > "${fx}/repos_o_r_rules_branches_feat_a"
-expect 'macos_defer=false' "$(run_mode "${stack_env[@]}")" "base branch API failure must not defer"
-echo '{"name":"feat/a","protected":false}' > "${fx}/repos_o_r_branches_feat_a"
-expect 'macos_defer=true' "$(run_mode "${stack_env[@]}")" "unprotected stacked base defers"
-echo '{"labels":[{"name":"ci:apple"}]}' > "${fx}/repos_o_r_pulls_7"
-expect 'macos_defer=false' "$(run_mode "${stack_env[@]}")" "ci:apple on a stacked PR must not defer"
-echo '{"labels":[]}' > "${fx}/repos_o_r_pulls_7"
-echo '{"name":"feat/a","protected":true}' > "${fx}/repos_o_r_branches_feat_a"
-expect 'macos_defer=false' "$(run_mode "${stack_env[@]}")" "protected base must not defer"
-echo '{"name":"feat/a"}' > "${fx}/repos_o_r_branches_feat_a"
-expect 'macos_defer=false' "$(run_mode "${stack_env[@]}")" "base without protection field must not defer"
-echo '{"name":"feat/b","protected":false}' > "${fx}/repos_o_r_branches_feat_a"
-expect 'macos_defer=false' "$(run_mode "${stack_env[@]}")" "branch API answering for another branch must not defer"
-echo '{"name":"feat/a","protected":false}' > "${fx}/repos_o_r_branches_feat_a"
-echo '{"message":"Not Found"}' > "${fx}/repos_o_r_rules_branches_feat_a"
-expect 'macos_defer=false' "$(run_mode "${stack_env[@]}")" "non-array base rules must not defer"
-expect 'macos_defer=false' "$(run_mode EVENT_NAME=pull_request BASE_REF= PR_NUMBER=7 PR_LABELS='[]')" "empty base must not defer"
-echo '[]' > "${fx}/repos_o_r_rules_branches_feat_a"
-expect 'macos_defer=false' "$(run_mode EVENT_NAME=pull_request BASE_REF=feat/a PR_NUMBER=7 PR_LABELS='["ci:apple"]')" "payload ci:apple on a stacked PR must not defer"
-echo '[{"type":"pull_request"}]' > "${fx}/repos_o_r_rules_branches_feat_a"
-expect 'macos_defer=false' "$(run_mode "${stack_env[@]}")" "base with ruleset rules must not defer"
-echo '[]' > "${fx}/repos_o_r_rules_branches_release_1.2"
-echo '{"name":"release/1.2","protected":false}' > "${fx}/repos_o_r_branches_release_1.2"
-expect 'macos_defer=false' "$(run_mode EVENT_NAME=pull_request BASE_REF=release/1.2 PR_NUMBER=7 PR_LABELS='[]')" "unprotected release base is still never deferred"
-echo '[]' > "${fx}/repos_o_r_rules_branches_feat_a"
-echo '[{"type":"pull_request"}]' > "${fx}/repos_o_r_rules_branches_main"
-expect 'macos_defer=false' "$(run_mode "${stack_env[@]}")" "stacked PR without a main merge queue must not defer"
-echo '[{"type":"pull_request"},{"type":"merge_queue"}]' > "${fx}/repos_o_r_rules_branches_main"
-expect 'macos_defer=false' "$(run_mode EVENT_NAME=push BASE_REF=main PR_NUMBER=7 PR_LABELS='[]')" "only pull requests are deferred"
-echo 'not json' > "${fx}/repos_o_r_rules_branches_main"
-expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "malformed rules must not defer"
-echo '[{"type":"merge_queue"}]' > "${fx}/repos_o_r_rules_branches_main"
-rm "${fx}/repos_o_r_pulls_7"
-expect 'macos_defer=false' "$(run_mode "${pr_env[@]}")" "label API failure must not defer"
-
 # verified
 MODE=verified
 rm -f "${fx}"/*
@@ -159,7 +106,6 @@ release="${root}/.github/workflows/release.yml"
 need() { grep -Fq -- "$1" "$2" || fail "missing '$1' in $2"; }
 need 'merge_group:' "${ci}"
 need 'checks_requested' "${ci}"
-need 'ci-merge-queue.sh defer' "${ci}"
 need 'ci-merge-queue.sh verified' "${ci}"
 need 'github.event.merge_group.base_sha' "${ci}"
 need 'github.event.merge_group.head_sha' "${ci}"
@@ -173,6 +119,11 @@ for job in workspace-smoke rust-build-test; do
   body="$(awk -v name="${job}:" '$1 == name {f=1;next} f&&/^  [a-z]/{exit} f' "${ci}")"
   grep -Fq 'run: bash .github/scripts/verify-ci-workspace.sh' <<< "${body}" || fail "missing workspace smoke in ${job}"
 done
+# macOS never runs in a pull request or the merge queue (only nightly and release validation).
+if grep -n 'ci:apple\|macos_defer\|macos_deferred' "${ci}"; then
+  fail "ci.yml still handles ci:apple or macOS deferral"
+fi
+need 'bash .github/scripts/nightly-macos-issue.sh' "${ci}"
 # Every macOS-only job is gated on changes.outputs.macos (JavaScriptCore, iOS libraries).
 jsc_job="$(awk '/^  script-runtime-jsc:/{f=1;next} f&&/^  [a-z]/{exit} f' "${ci}")"
 ios_job="$(awk '/^  ios-runtime-static-libs:/{f=1;next} f&&/^  [a-z]/{exit} f' "${ci}")"
@@ -180,11 +131,10 @@ grep -Fq "needs.changes.outputs.macos == 'true'" <<< "${jsc_job}" || fail "scrip
 grep -Fq "needs.changes.outputs.macos == 'true'" <<< "${ios_job}" || fail "ios-runtime-static-libs is not gated on changes.outputs.macos"
 # No runner label other than a matrix value may name macOS outside these jobs.
 if awk '/^  [a-z-]+:/{job=$1} /runs-on: macos/{print job}' "${ci}" | grep -vxE 'script-runtime-jsc:|ios-runtime-static-libs:'; then
-  fail "a macOS job in ci.yml is not covered by the merge queue deferral"
+  fail "a macOS job in ci.yml is not gated on changes.outputs.macos"
 fi
 release_ci_gate="${root}/.github/scripts/release-ci-gate.sh"
 need 'run: bash .github/scripts/release-ci-gate.sh' "${release}"
-need 'merge_group' "${release_ci_gate}"
 # Scheduled runs only refresh caches; the release gate never accepts them.
 need 'cron: "47 2 * * *"' "${ci}"
 if grep -n 'schedule' "${release_ci_gate}" | grep -v '^\s*[0-9]*:\s*#'; then
