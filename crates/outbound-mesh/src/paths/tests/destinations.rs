@@ -49,7 +49,10 @@ fn a_confirmed_member_path_routes_to_the_bidirectional_data_plane() {
     let Route::Bidirectional(route) = out.route.clone() else {
         panic!("not bidirectional: {:?}", out.route);
     };
-    assert_eq!((route.waypoints.as_slice(), route.destination), (&[W][..], B));
+    assert_eq!(
+        (route.waypoints.as_slice(), route.destination),
+        (&[W][..], B)
+    );
     assert_eq!(out.mss, None);
     assert_eq!(runtime.inbound_mss(address(B), true, &owner), None);
     assert_eq!(runtime.kept_waypoints(B), Some(vec![W]));
@@ -80,10 +83,23 @@ fn each_gateway_of_a_subnet_path_is_judged_with_its_own_effective_waypoints() {
     let (to_b, to_x) = (host(8), host(130));
     runtime.evaluate(&world, now);
     for (destination, gateway) in [(to_b, B), (to_x, X)] {
-        runtime.outbound(destination, false, gateway, &[address(gateway)], &world, now);
+        runtime.outbound(
+            destination,
+            false,
+            gateway,
+            &[address(gateway)],
+            &world,
+            now,
+        );
     }
     // Only W declares support for bidirectional paths.
-    let answer = |id| if id == W { bidirectional() } else { supported() };
+    let answer = |id| {
+        if id == W {
+            bidirectional()
+        } else {
+            supported()
+        }
+    };
     answer_all(&mut runtime, &world, answer, now);
     let later = now + RECOVERY;
     runtime.evaluate(&world, later);

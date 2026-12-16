@@ -60,7 +60,11 @@ pub(super) fn views(
         // Hop counts only estimate; one the topology cannot tell
         // counts as 0 and path errors cover the rest.
         let hops = |from: u32, to: u32| facts.hops(from, to).unwrap_or(0);
-        let declares = |id: u32| caps.entries.get(&id).is_some_and(|entry| entry.bidirectional);
+        let declares = |id: u32| {
+            caps.entries
+                .get(&id)
+                .is_some_and(|entry| entry.bidirectional)
+        };
         views.push(WaypointView {
             id,
             reachable: id.is_some_and(|id| facts.reachable(id)),

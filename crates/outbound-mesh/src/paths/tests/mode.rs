@@ -189,7 +189,10 @@ fn legacy_mode_takes_precedence_when_the_advertiser_is_the_first_waypoint() {
         let destinations = status[0].destinations.as_ref().unwrap();
         assert_eq!(destinations.len(), 1);
         assert_eq!(destinations[0].state, "fallback");
-        assert_eq!(destinations[0].reason, Some(Reason::BidirectionalUnsupported));
+        assert_eq!(
+            destinations[0].reason,
+            Some(Reason::BidirectionalUnsupported)
+        );
         assert_eq!(destinations[0].unreachable, Some(address(B)));
     }
 }
