@@ -76,6 +76,27 @@ fn a_confirmed_member_path_routes_to_the_bidirectional_data_plane() {
 }
 
 #[test]
+fn a_member_path_whose_owner_differs_from_the_packets_node_does_not_bypass_the_pins() {
+    let world = World::new();
+    let now = Instant::now();
+    let mut runtime = PathRuntime::new(vec![bidirectional_path(&[W])], true, now);
+    let later = settle(&mut runtime, &world, |_| bidirectional(), now);
+    assert_eq!(state(&runtime, &world, later), ("active", None));
+    let owner = [address(B)];
+    // 两次判定之间成员的所有者变了：旧登记作废并交给节点按流固定模式，
+    // 不返回裸默认选路（§17.2.9）。
+    let out = runtime
+        .outbound(address(B), true, X, &owner, &world, later)
+        .unwrap();
+    assert_eq!(out.route, Route::BidirectionalFallback { clear: true });
+    // 所有者一致时仍走双向。
+    let out = runtime
+        .outbound(address(B), true, B, &owner, &world, later)
+        .unwrap();
+    assert!(matches!(out.route, Route::Bidirectional(_)), "{:?}", out.route);
+}
+
+#[test]
 fn each_gateway_of_a_subnet_path_is_judged_with_its_own_effective_waypoints() {
     let world = World::new();
     let now = Instant::now();

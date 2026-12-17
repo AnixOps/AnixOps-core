@@ -5,7 +5,7 @@
 //! 只做编码、解码和无状态检查：不持有会话、登记或映射。去程内层密文用
 //! [`crate::secure::aad`] 以 [`PLAIN_PURPOSE`] 加密。明文种类 9 的原探测目的地址
 //! 前缀不属于 IP 包：[`Plain::decode`] 之后须用 [`decode_sample_body`] 拆开，
-//! 长度上限用 [`max_sample_echo`]。双向能力位仍关闭。
+//! 长度上限用 [`max_sample_echo`]。
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

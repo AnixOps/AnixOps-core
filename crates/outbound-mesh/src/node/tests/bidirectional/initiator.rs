@@ -822,6 +822,46 @@ fn a_translated_flow_is_frozen_not_sent_as_data_while_the_path_is_down() {
 }
 
 #[test]
+fn returns_are_not_delivered_while_the_path_is_frozen_and_resume_with_the_path() {
+    let mut net = registered();
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
+    drain(&mut net, 0);
+    let now = net.now;
+    // 路径层面回落：去程丢弃，W 仍在线送来的回包同样不交付（§17.2.9 回落段）。
+    assert!(!net.nodes[0].route_bidirectional_fallback(B, false, &request(40000), now));
+    let rejected_before = rejected(&net);
+    to_initiator(&mut net, 1, &ret(A, B, ID, &reply(40000)));
+    assert_eq!(net.nodes[0].bidirectional_counters().returned, 0);
+    assert_eq!(rejected(&net), rejected_before + 1);
+    assert_eq!(net.nodes[0].bidirectional_flows(), 1);
+    // 路径恢复生效：同一登记范围的流解冻，去程与回包都恢复。
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
+    drain(&mut net, 0);
+    let answer = reply(40000);
+    to_initiator(&mut net, 1, &ret(A, B, ID, &answer));
+    assert_eq!(net.delivered.last(), Some(&(0, answer)));
+    assert_eq!(net.nodes[0].bidirectional_counters().returned, 1);
+}
+
+#[test]
+fn a_path_freeze_does_not_thaw_flows_held_by_an_unavailable_error() {
+    let mut net = registered();
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
+    drain(&mut net, 0);
+    let now = net.now;
+    to_initiator(
+        &mut net,
+        1,
+        &bidir_wire::encode_error(A, B, ID, ErrorCode::Unavailable, None).unwrap(),
+    );
+    assert!(!net.nodes[0].route_bidirectional_fallback(B, false, &request(40000), now));
+    // 路径恢复，但末端的保持期未过：流仍冻结，去程丢弃。
+    assert_eq!(send(&mut net, &request(40000)), BidirSend::Dropped);
+    to_initiator(&mut net, 1, &ret(A, B, ID, &reply(40000)));
+    assert_eq!(net.nodes[0].bidirectional_counters().returned, 0);
+}
+
+#[test]
 fn a_lost_capability_retires_the_translated_flows_before_the_default_route() {
     let mut net = registered();
     assert_eq!(send(&mut net, &request(40000)), BidirSend::Sent);
