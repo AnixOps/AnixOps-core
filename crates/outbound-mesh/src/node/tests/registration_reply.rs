@@ -287,6 +287,7 @@ fn the_bidirectional_capability_follows_security_relaying_and_the_switch() {
     node.settings.bidirectional_waypoint = enabled.clone();
     assert!(node.relays_waypoints());
     assert!(advertised(node).bidirectional);
+    assert_eq!(node.capabilities().encode().last_chunk::<2>(), Some(&[0x20, 1]));
     node.settings.bidirectional_waypoint = Default::default();
     assert!(!advertised(node).bidirectional);
     // 不转发途经点（字段 3 为假）：开关打开也不声明。

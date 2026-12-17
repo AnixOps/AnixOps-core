@@ -447,8 +447,7 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// What this node answers, without the bidirectional extension (field 4
-    /// stays false; see [`Capabilities::with_bidirectional`]).
+    /// What this node answers.
     pub fn local(relays: bool) -> Self {
         Self {
             version: u32::from(VERSION),
@@ -456,14 +455,6 @@ impl Capabilities {
             relay: relays,
             bidirectional: false,
         }
-    }
-
-    /// Advertises (or withholds) field 4. The caller decides from the spec
-    /// §17.2.4 conditions: secure mode, field 3 true and the bidirectional
-    /// waypoint switch on; a node that does not relay never advertises it.
-    pub fn with_bidirectional(mut self, on: bool) -> Self {
-        self.bidirectional = on && self.relay;
-        self
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1742,11 +1733,6 @@ mod tests {
         assert_eq!(local.encode(), vec![0x08, 1, 0x10, 6, 0x18, 1]);
         assert_eq!(Capabilities::decode(&local.encode()), Some(local));
         assert_eq!(local.capability(), Capability::Supported);
-        // Field 4 only rides on a relaying node, and round-trips.
-        let extended = local.with_bidirectional(true);
-        assert_eq!(extended.encode(), vec![0x08, 1, 0x10, 6, 0x18, 1, 0x20, 1]);
-        assert_eq!(Capabilities::decode(&extended.encode()), Some(extended));
-        assert!(!Capabilities::local(false).with_bidirectional(true).bidirectional);
         let access = Capabilities::decode(&Capabilities::local(false).encode()).unwrap();
         assert_eq!(access.capability(), Capability::NotRelay);
         assert!(access.capability().understands_type_40());

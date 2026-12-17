@@ -1750,8 +1750,8 @@ impl Node {
     /// switch is read live, so a change shows at the next query.
     fn capabilities(&self) -> Capabilities {
         let secure = self.settings.security == SecurityMode::ForwardSecrecy;
-        let mut caps = Capabilities::local(self.relays_waypoints())
-            .with_bidirectional(secure && self.settings.bidirectional_waypoint.enabled);
+        let mut caps = Capabilities::local(self.relays_waypoints());
+        caps.bidirectional = caps.relay && secure && self.settings.bidirectional_waypoint.enabled;
         if !self.encrypted() {
             caps.version = 0;
             caps.max_waypoints = 0;
