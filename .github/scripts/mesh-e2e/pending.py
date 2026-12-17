@@ -5,8 +5,6 @@ passed. It is enabled by moving it to `ENABLED` in scenarios.py together with
 its docs row; its assertions are not relaxed.
 """
 
-from bidir import BIDIRECTIONAL
-
 # id: (title, requirements, what it waits for)
 PENDING = {
     "P01": ("两地区各两台边界节点经骨干互联，跨地区互访", ["R18", "R19", "R22"],
@@ -19,6 +17,4 @@ PENDING = {
             "已在独立的互通工作流中运行（docs/mesh-interop.md 的 I01–I04），不进入本工作流的必过项；变量见 docs/manual-intervention.md"),
     "P06": ("旧版节点留在旧网，经我方桥接节点访问区域网络", ["R1", "R30"],
             "P05 与桥接迁移（规范 §15.11）"),
-    # E28-E31 (bidirectional paths); the functions live in bidir.py.
-    **{sid: (title, reqs, waits) for sid, (_, title, reqs, waits) in BIDIRECTIONAL.items()},
 }

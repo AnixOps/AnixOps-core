@@ -22,6 +22,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from auto_address import SCENARIOS as AUTO_ADDRESS  # noqa: E402
+from bidir import BIDIRECTIONAL  # noqa: E402
 from budget import e23_access_budget  # noqa: E402
 from lab import LISTEN_PORT, Lab, LabError, mesh_config, wait_listening  # noqa: E402
 from p11 import p11_openwrt  # noqa: E402
@@ -1753,6 +1754,8 @@ ENABLED = {
     "P11": (p11_openwrt, "OpenWrt 设备（官方 x86_64 rootfs 容器）安装软件包后入网并通告局域网", ["R32", "R35"]),
     "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
     **AUTO_ADDRESS,
+    # E28-E31 (bidirectional paths): (function, title, requirements); the functions live in bidir.py.
+    **{sid: (function, title, reqs) for sid, (function, title, reqs, _) in BIDIRECTIONAL.items()},
 }
 
 

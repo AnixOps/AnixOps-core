@@ -12,9 +12,8 @@ A is an `anixcore` node driven through `PUT /v1/mesh`: the per-destination
 states (`destinationStates`) are part of its `GET /v1/mesh` snapshot, not of
 the status line a plain `anixops-mesh run` prints. W and G are plain nodes.
 
-The scenarios are registered as pending (`pending.py`) until the capability
-bit of field 4 opens (see docs/compat-register.md); they are enabled by moving them to
-`ENABLED` in scenarios.py unchanged.
+The scenarios are enabled in scenarios.py (the capability bit of field 4 opens
+when W sets `node.bidirectional_waypoint.enabled` in secure mode).
 """
 
 import json
