@@ -130,7 +130,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "apps/mesh-node/src/host.rs"
-baseline = 2707
+baseline = 2684
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
