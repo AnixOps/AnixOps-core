@@ -143,6 +143,20 @@ impl Ss2022Outbound {
     pub fn method(&self) -> Method {
         self.method
     }
+
+    /// Dials the server and returns the concrete stream; `connect` boxes it.
+    /// Interop tests use it to print the stream state when an echo stalls.
+    pub async fn connect_stream(&self, target: &TargetAddr) -> io::Result<Ss2022Stream> {
+        let address = encode_address(target)?;
+        let inner = self.dialer.dial(&self.server, self.port).await?;
+        Ss2022Stream::new(
+            inner,
+            self.method,
+            self.psk.clone(),
+            self.identity_keys.clone(),
+            address,
+        )
+    }
 }
 
 impl TcpOutbound for Ss2022Outbound {
@@ -151,18 +165,7 @@ impl TcpOutbound for Ss2022Outbound {
     }
 
     fn connect<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
-        Box::pin(async move {
-            let address = encode_address(target)?;
-            let inner = self.dialer.dial(&self.server, self.port).await?;
-            let stream = Ss2022Stream::new(
-                inner,
-                self.method,
-                self.psk.clone(),
-                self.identity_keys.clone(),
-                address,
-            )?;
-            Ok(Box::new(stream) as BoxStream)
-        })
+        Box::pin(async move { Ok(Box::new(self.connect_stream(target).await?) as BoxStream) })
     }
 
     fn open_udp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<UdpFlow>> {
@@ -355,6 +358,24 @@ pub struct Ss2022Stream {
     rfilled: usize,
     plain: Vec<u8>,
     plain_pos: usize,
+}
+
+/// Shows where the session stands without any key material, so a stalled
+/// connection can be diagnosed from a test log.
+impl std::fmt::Debug for Ss2022Stream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ss2022Stream")
+            .field("method", &self.method.name())
+            .field("header_pending", &self.pending_address.is_some())
+            .field("header_unsent", &self.header_unsent)
+            .field("out_pos", &self.out_pos)
+            .field("out_len", &self.out.len())
+            .field("read_state", &self.read_state)
+            .field("rfilled", &self.rfilled)
+            .field("plain_pos", &self.plain_pos)
+            .field("plain_len", &self.plain.len())
+            .finish()
+    }
 }
 
 impl Ss2022Stream {
@@ -819,5 +840,137 @@ mod tests {
             .expect("the read waited for queued writes")
             .unwrap();
         assert_eq!(answer, [2u8; 64]);
+    }
+
+    /// The read state machine keeps its partial progress across any
+    /// delivery pattern: the response arrives one byte at a time (with an
+    /// empty chunk in the middle) and is read with a small buffer.
+    #[tokio::test]
+    async fn reads_survive_byte_by_byte_delivery() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let method = Method::Aes128Gcm;
+        let psk: Arc<[u8]> = Arc::from(vec![5u8; 16]);
+        let (client_io, mut server_io) = tokio::io::duplex(65536);
+        let target = TargetAddr::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 80)));
+        let mut stream = Ss2022Stream::new(
+            Box::new(client_io),
+            method,
+            psk.clone(),
+            Arc::from(Vec::<Box<[u8]>>::new()),
+            encode_address(&target).unwrap(),
+        )
+        .unwrap();
+        stream.write_all(&[1u8; 64]).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut request_salt = vec![0u8; method.key_len()];
+        server_io.read_exact(&mut request_salt).await.unwrap();
+        let chunks: Vec<Vec<u8>> = vec![
+            vec![7u8],
+            vec![8u8; 3000],
+            Vec::new(),
+            vec![9u8; 20000],
+        ];
+        let response_salt = [6u8; 16];
+        let mut encryptor = Cipher::new(method, &psk, &response_salt).unwrap();
+        let mut fixed = vec![SERVER_STREAM];
+        fixed.extend_from_slice(&unix_time_secs().to_be_bytes());
+        fixed.extend_from_slice(&request_salt);
+        fixed.extend_from_slice(&(chunks[0].len() as u16).to_be_bytes());
+        let mut response = response_salt.to_vec();
+        encryptor.seal_into(&mut response, &fixed).unwrap();
+        encryptor.seal_into(&mut response, &chunks[0]).unwrap();
+        for chunk in &chunks[1..] {
+            encryptor
+                .seal_into(&mut response, &(chunk.len() as u16).to_be_bytes())
+                .unwrap();
+            encryptor.seal_into(&mut response, chunk).unwrap();
+        }
+        let expected: Vec<u8> = chunks.concat();
+
+        tokio::spawn(async move {
+            for byte in response {
+                server_io.write_all(&[byte]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            server_io
+        });
+
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut received = Vec::new();
+            let mut buf = [0u8; 7];
+            while received.len() < expected.len() {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0, "the stream ended early");
+                received.extend_from_slice(&buf[..n]);
+            }
+            received
+        })
+        .await
+        .expect("the read stalled on a fragmented response");
+        assert_eq!(received, expected);
+    }
+
+    /// The write side keeps going when the transport takes a few bytes at a
+    /// time: every write ends up on the wire, in order, and decrypts back.
+    #[tokio::test]
+    async fn writes_resume_across_a_tiny_send_buffer() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let method = Method::Aes128Gcm;
+        let psk: Arc<[u8]> = Arc::from(vec![5u8; 16]);
+        let (client_io, mut server_io) = tokio::io::duplex(7);
+        let target = TargetAddr::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 80)));
+        let address = encode_address(&target).unwrap();
+        let mut stream = Ss2022Stream::new(
+            Box::new(client_io),
+            method,
+            psk.clone(),
+            Arc::from(Vec::<Box<[u8]>>::new()),
+            address.clone(),
+        )
+        .unwrap();
+        let payload: Vec<u8> = (0..3 * MAX_CHUNK + 123).map(|i| (i % 251) as u8).collect();
+
+        let collector = tokio::spawn(async move {
+            let mut wire = Vec::new();
+            server_io.read_to_end(&mut wire).await.unwrap();
+            wire
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            stream.write_all(&payload).await.unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+        })
+        .await
+        .expect("the writes stalled on a tiny send buffer");
+        let wire = collector.await.unwrap();
+
+        let (salt, mut rest) = wire.split_at(method.key_len());
+        let mut decryptor = Cipher::new(method, &psk, salt).unwrap();
+        let mut fixed = rest[..11 + TAG_LEN].to_vec();
+        decryptor.open_in_place(&mut fixed).unwrap();
+        let variable_len = usize::from(u16::from_be_bytes([fixed[9], fixed[10]]));
+        rest = &rest[11 + TAG_LEN..];
+        let mut variable = rest[..variable_len + TAG_LEN].to_vec();
+        decryptor.open_in_place(&mut variable).unwrap();
+        rest = &rest[variable_len + TAG_LEN..];
+        assert_eq!(&variable[..address.len()], &address[..]);
+        assert_eq!(&variable[address.len()..address.len() + 2], &[0, 0]);
+        let mut received = variable[address.len() + 2..variable_len].to_vec();
+        while !rest.is_empty() {
+            let mut length = rest[..2 + TAG_LEN].to_vec();
+            decryptor.open_in_place(&mut length).unwrap();
+            let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
+            rest = &rest[2 + TAG_LEN..];
+            let mut chunk = rest[..length + TAG_LEN].to_vec();
+            decryptor.open_in_place(&mut chunk).unwrap();
+            received.extend_from_slice(&chunk[..length]);
+            rest = &rest[length + TAG_LEN..];
+        }
+        assert_eq!(received, payload);
     }
 }
