@@ -83,6 +83,13 @@ async fn relay(listener: std::net::TcpListener, target: u16, delay: Duration) {
             else {
                 return;
             };
+            // The nodes set TCP_NODELAY on their links (outbound-mesh
+            // driver `run_tcp`); the delaying hop must too. With Nagle on,
+            // a small write waits for the ACK of the one before it, and
+            // the peer's delayed ACK (about 100 ms on macOS) then adds
+            // whole timer periods to a single packet's time on the path.
+            let _ = client.set_nodelay(true);
+            let _ = server.set_nodelay(true);
             let (client_read, client_write) = client.into_split();
             let (server_read, server_write) = server.into_split();
             tokio::join!(
