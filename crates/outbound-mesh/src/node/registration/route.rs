@@ -1,13 +1,15 @@
 use super::*;
 use crate::packet;
+use crate::routes::SubnetRefusal;
 
-pub(super) enum RegistrationRouteError {
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::node) enum RegistrationRouteError {
     Denied,
     Unavailable,
 }
 
 impl Node {
-    pub(super) fn registration_route(
+    pub(in crate::node) fn registration_route(
         &self,
         source: u32,
         request: Registration,
@@ -78,7 +80,14 @@ impl Node {
                 }
             }
             (Target::Subnet(_), Some(prefix)) => {
-                RouteTable::check_advertised_subnet(&prefix, address).map_err(|_| Refused)
+                // 桥接节点按成员名单做访问控制：W 凭 B 的能力应答（字段 5）判定（§17.2.9）。
+                let bridge = self.peer_external_bridge(final_peer.0);
+                RouteTable::check_advertised_subnet(&prefix, address, bridge).map_err(
+                    |refusal| match refusal {
+                        SubnetRefusal::Denied => Refused,
+                        SubnetRefusal::Unavailable => Unavailable,
+                    },
+                )
             }
             _ => Err(Refused),
         }?;
@@ -89,6 +98,24 @@ impl Node {
             Ok(key)
         } else {
             Err(Refused)
+        }
+    }
+
+    /// 节点 `peer` 是否声明装有外部桥接（§17.2.4 字段 5）：本节点按自身配置，
+    /// 其他节点按能力缓存；`None` 为尚无可用应答。
+    fn peer_external_bridge(&self, peer: u32) -> Option<bool> {
+        if peer == self.local.id {
+            return Some(self.capabilities().external_bridge);
+        }
+        self.paths.external_bridge(peer)
+    }
+
+    /// 子网登记缺少最终节点的能力应答时，按 §17.2.4 向它发起能力查询；应答前
+    /// 登记答「不可用」，发起端重试。查询由路径轮询发出并受既有限速约束。
+    pub(super) fn want_bridge_capability(&mut self, from: u32, request: Registration) {
+        if matches!(request.target, Target::Subnet(_)) {
+            let facts = facts!(self);
+            self.paths.want_capability(request.final_peer_id, from, &facts);
         }
     }
 

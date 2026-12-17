@@ -51,6 +51,8 @@
 
 组网 UDP 流收到真实目的端的端口不可达后，由 `engine-embedded/src/icmp.rs` 向本机来源回同族错误并重建引用（`tunnel.rs` 的流循环调用），该路径遵循 §14.1 UDP 行，无迁移期或移除条件。
 
+`outbound-mesh/src/node/registration/route.rs` 与 `routes/bidirectional.rs` 按 §17.2.9 和 §19.5 处理通告子网登记：B 声明 `external_bridge` 时 W 一律拒绝，名单核实留到后续版本。B 回 Error 3（没有 `MeshPathRpc`）按非桥接节点放行是依据原版节点没有桥接功能（§15.12），不是兼容分支；桥接名单下发 W 之后收紧该拒绝，届时在本文件登记。
+
 ## 版本承诺中的例外（不是代码，供移除时对照）
 
 - `anixcore` 配置文件的 `mesh_regions`、`mesh_host_groups`、`mesh_backbone`、`mesh_external_bridge`、`mesh_paths` 在 0.4.0 把省略时的默认值从 `false` 改为 `true`，登记于 [compatibility-surface.md](compatibility-surface.md)；回退到 0.3.x 的处理见 0.4.0 发布说明。

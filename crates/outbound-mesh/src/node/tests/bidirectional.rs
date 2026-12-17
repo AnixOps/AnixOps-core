@@ -40,6 +40,7 @@ fn confirm(node: &mut Node, peer: u32, now: Instant) {
         max_waypoints: 6,
         relay: true,
         bidirectional: true,
+        external_bridge: false,
     };
     node.paths.answered(peer, Answer::Capabilities(caps), now);
 }

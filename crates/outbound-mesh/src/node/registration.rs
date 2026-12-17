@@ -14,7 +14,7 @@ mod route;
 pub(crate) use authority::WaypointAuthority;
 #[cfg(all(test, feature = "runtime"))]
 pub(crate) use authority::MAX_LOST;
-use route::RegistrationRouteError;
+pub(in crate::node) use route::RegistrationRouteError;
 
 const MEMBER_BUCKETS: usize = crate::secure::session::MAX_SESSIONS;
 const TOKEN_INTERVAL: Duration = Duration::from_millis(250);
@@ -66,6 +66,17 @@ fn grant_allows(grant: &WaypointGrant, identity: [u8; 32], target: Target) -> bo
 }
 
 impl Node {
+    /// 登记开关已开且成员持有覆盖该目标的授权；只有这样的请求才触发能力查询。
+    fn registration_granted(&self, identity: [u8; 32], request: Registration) -> bool {
+        let authority = self.waypoint_authority();
+        authority.config.enabled
+            && authority
+                .config
+                .grants()
+                .iter()
+                .any(|grant| grant_allows(grant, identity, request.target))
+    }
+
     pub(super) fn serve_registration(
         &mut self,
         session: RequestSession,
@@ -96,6 +107,9 @@ impl Node {
                 else {
                     return Ok(Reply::Denied.encode());
                 };
+                if self.registration_granted(session.identity, request) {
+                    self.want_bridge_capability(session.peer, request);
+                }
                 let mut authority = self.waypoint_authority();
                 let config = &authority.config;
                 if !config.enabled {

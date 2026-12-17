@@ -17,6 +17,7 @@ fn answer(node: &mut Node, peer: u32, bidirectional: bool, now: Instant) {
         max_waypoints: 6,
         relay: true,
         bidirectional,
+        external_bridge: false,
     };
     node.paths.answered(peer, Answer::Capabilities(caps), now);
 }

@@ -601,6 +601,7 @@ fn active_path_net() -> Net {
         max_waypoints: 6,
         relay: true,
         bidirectional: true,
+        external_bridge: false,
     };
     net.nodes[0]
         .paths
