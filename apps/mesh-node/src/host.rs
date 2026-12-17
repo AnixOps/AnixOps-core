@@ -1008,7 +1008,7 @@ pub(crate) mod windows {
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, LocalFree, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE,
-        UNICODE_STRING,
+        STILL_ACTIVE, UNICODE_STRING,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -1023,9 +1023,9 @@ pub(crate) mod windows {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_TERMINATE, PROCESS_VM_READ,
+        GetExitCodeProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
     };
 
     /// Closes the handle when dropped.
@@ -1491,14 +1491,23 @@ pub(crate) mod windows {
     }
 
     pub(super) fn terminate(pid: u32) -> io::Result<bool> {
-        let process = match open(pid, PROCESS_TERMINATE) {
+        let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let process = match open(pid, access) {
             Ok(process) => process,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
         // SAFETY: the handle has PROCESS_TERMINATE.
         if unsafe { TerminateProcess(process.0, 1) } == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // An exited process lives on while any handle to it is open (antivirus, a
+            // parent), and OpenProcess still succeeds; TerminateProcess then fails
+            // with "access denied". Such a process is gone, not refused.
+            let mut code = 0;
+            // SAFETY: the handle has PROCESS_QUERY_LIMITED_INFORMATION.
+            let exited = unsafe { GetExitCodeProcess(process.0, &mut code) } != 0
+                && code != STILL_ACTIVE as u32;
+            return if exited { Ok(false) } else { Err(error) };
         }
         Ok(true)
     }
@@ -2467,39 +2476,7 @@ pub(crate) mod fake {
 }
 
 #[cfg(test)]
-mod procargs_tests {
-    use super::parse_procargs2;
-
-    fn buffer(count: i32, rest: &[u8]) -> Vec<u8> {
-        let mut out = count.to_ne_bytes().to_vec();
-        out.extend_from_slice(rest);
-        out
-    }
-
-    #[test]
-    fn arguments_and_environment_are_split_exactly() {
-        let bytes = buffer(
-            3,
-            b"/usr/local/bin/demo\0\0\0\0demo\0-c\0/etc/a b.toml\0HOME=/var/root\0A=1=2\0\0junk\0",
-        );
-        let (argv, environ) = parse_procargs2(&bytes).unwrap();
-        assert_eq!(argv, ["demo", "-c", "/etc/a b.toml"]);
-        assert_eq!(
-            environ,
-            [
-                ("HOME".to_string(), "/var/root".to_string()),
-                ("A".to_string(), "1=2".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_short_buffer_is_not_guessed() {
-        assert_eq!(parse_procargs2(&buffer(3, b"/bin/x\0\0x\0")), None);
-        assert_eq!(parse_procargs2(b"\x01\x00"), None);
-        assert_eq!(parse_procargs2(&buffer(-1, b"/bin/x\0\0x\0")), None);
-    }
-}
+mod procargs_tests;
 
 /// The real Windows process table, read for a child we start.
 #[cfg(all(test, windows))]
