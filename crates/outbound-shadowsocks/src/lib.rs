@@ -867,12 +867,7 @@ mod tests {
 
         let mut request_salt = vec![0u8; method.key_len()];
         server_io.read_exact(&mut request_salt).await.unwrap();
-        let chunks: Vec<Vec<u8>> = vec![
-            vec![7u8],
-            vec![8u8; 3000],
-            Vec::new(),
-            vec![9u8; 20000],
-        ];
+        let chunks: Vec<Vec<u8>> = vec![vec![7u8], vec![8u8; 3000], Vec::new(), vec![9u8; 20000]];
         let response_salt = [6u8; 16];
         let mut encryptor = Cipher::new(method, &psk, &response_salt).unwrap();
         let mut fixed = vec![SERVER_STREAM];
