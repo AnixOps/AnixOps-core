@@ -98,9 +98,11 @@ raise_reason = "4 KiB floor: the keyring holds only the public keys of the feed,
 [[artifact]]
 name = "anixops-mesh program x86_64-unknown-linux-musl"
 match = ["anixops-mesh-ci-x86_64-unknown-linux-musl"]
-max_bytes = 9075712
-baseline = 8250600
-source = "Size on flash step, Static program (x86_64-unknown-linux-musl) job of openwrt.yml run 48285117325"
+max_bytes = 9995264
+baseline = 9086280
+source = "Mesh node static build job of CI run 49939594675 (PR #748, kernel 0.6 with bidirectional paths enabled), x86_64-unknown-linux-musl"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback, capability bit) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the program stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "anixops-mesh program aarch64-unknown-linux-musl"
@@ -112,16 +114,20 @@ source = "Size on flash step, Static program (aarch64-unknown-linux-musl) job of
 [[artifact]]
 name = "anixops-mesh program armv7-unknown-linux-musleabihf"
 match = ["anixops-mesh-ci-armv7-unknown-linux-musleabihf"]
-max_bytes = 7513088
-baseline = 6829620
-source = "Size on flash step, Static program (armv7-unknown-linux-musleabihf) job of openwrt.yml run 48285117325"
+max_bytes = 8278016
+baseline = 7524740
+source = "Mesh node static build job of CI run 49939594675 (PR #748, kernel 0.6 with bidirectional paths enabled), armv7-unknown-linux-musleabihf"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback, capability bit) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the program stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "anixops-mesh program armv7-unknown-linux-musleabi"
 match = ["anixops-mesh-ci-armv7-unknown-linux-musleabi"]
-max_bytes = 7549952
-baseline = 6863452
-source = "Size on flash step, Static program (armv7-unknown-linux-musleabi) job of openwrt.yml run 48285117325"
+max_bytes = 8314880
+baseline = 7558316
+source = "Mesh node static build job of CI run 49939594675 (PR #748, kernel 0.6 with bidirectional paths enabled), armv7-unknown-linux-musleabi"
+raise_reason = "kernel 0.6 adds bidirectional custom paths (waypoint NAT, probes, default-route fallback, capability bit) and automatic virtual addresses; growth since v0.5.3 is just over 10% and the program stays far below the 32 MiB flash minimum"
+release_growth_ok = "v0.5.3"
 
 [[artifact]]
 name = "anixops-mesh program arm-unknown-linux-musleabihf"
