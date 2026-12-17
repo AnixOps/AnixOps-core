@@ -131,6 +131,9 @@ pub enum Answer {
 struct CapEntry {
     capability: Capability,
     bidirectional: bool,
+    /// 能力应答的字段 5（§17.2.4）：应答携带的值；没有该服务（错误码 3）按 `false`；
+    /// 尚无应答或查询失败为 `None`。与 `capability` 无关，版本 0 的应答也携带它。
+    external_bridge: Option<bool>,
     /// 上一次发起查询时的路由信息版本（§12.3 字段 9）。
     version: Option<u32>,
     /// When to query next; `None` while a query is out.
@@ -236,6 +239,7 @@ impl CapCache {
             CapEntry {
                 capability: Capability::Pending,
                 bidirectional: false,
+                external_bridge: None,
                 version: None,
                 due: Some(now),
                 asking: false,
@@ -419,6 +423,11 @@ impl CapCache {
         };
         let bidirectional = capability == Capability::Supported
             && matches!(answer, Answer::Capabilities(caps) if caps.bidirectional);
+        let external_bridge = match answer {
+            Answer::Capabilities(caps) => Some(caps.external_bridge),
+            Answer::InvalidService => Some(false),
+            Answer::Failed => None,
+        };
         let wait = match capability {
             Capability::Supported | Capability::NotRelay => {
                 entry.failures = 0;
@@ -444,6 +453,7 @@ impl CapCache {
         let changed = (entry.capability, entry.bidirectional) != (capability, bidirectional);
         entry.capability = capability;
         entry.bidirectional = bidirectional;
+        entry.external_bridge = external_bridge;
         changed
     }
 }
@@ -769,6 +779,12 @@ impl PathRuntime {
 
     pub fn capability(&self, id: u32) -> Capability {
         self.caps.capability(id)
+    }
+
+    /// 节点 `id` 是否声明装有外部桥接（§17.2.4 字段 5）；没有该服务的节点为
+    /// `Some(false)`，尚无应答或查询失败为 `None`。
+    pub fn external_bridge(&self, id: u32) -> Option<bool> {
+        self.caps.entries.get(&id)?.external_bridge
     }
 
     pub fn supports_bidirectional(&self, id: u32) -> bool {

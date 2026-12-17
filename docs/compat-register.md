@@ -20,7 +20,6 @@
 | `crates/outbound-mesh/src/routes/bidirectional.rs`、`node/registration/route.rs` | 普通子网与外部桥接共用路由通告字段，无法核实访问权限的远端子网登记一律拒绝 | 有可信的逐目的依据可区分普通子网与外部桥接，且能核实原成员对外部桥接目的的当前授权后，允许通过核实的目的登记 | 过渡中 | [组网协议 §17.2.9、§19.5](protocols/intranet-mesh.md) |
 | `crates/outbound-mesh/src/paths.rs`、`waypoint.rs`、`waypoint/leases.rs`、`waypoint/leases/initiator.rs` | 解析并缓存中转对端的字段 4，缺少字段按关闭处理。末端已限制登记容量和速率，发起端状态表管理逐目的租约、配额、续期与撤销动作，待接入运行时。本机应答按配置声明字段 4，对端缺少字段 4 或应答缺失时业务路径按能力未确认回落 | 按目的登记、双向转发和探测齐备并通过协议验证后，按实际结果判定路径，保留对旧应答的回落行为 | 过渡中 | [组网协议 §17.2.4、§17.2.9](protocols/intranet-mesh.md) |
 | `crates/node-runtime/src/mesh.rs`、`apps/mesh-node/src/device_run.rs` | 受管接口同时声明 `mesh_paths` 和 `mesh_path_bidirectional` 才接受双向配置。设备接入入口未声明路径能力，继续拒绝显式双向字段 | 设备接入入口支持并声明两项能力后，改为按协商结果校验 | 过渡中 | [组网状态接口](architecture/mesh-status.md) |
-| `.github/scripts/mesh-e2e/pending.py`、`bidir.py`（E28–E31） | 双向路径端到端场景已写好但登记为「待启用」：能力字段 4 已按配置声明、路由已接入，场景待实验床确认后启用；结果文件列为 pending，不计为通过 | E28–E31 在 `--repeat 10` 下全部通过：把它们从 `pending.py` 移到 `scenarios.py` 的 `ENABLED`，同时把 `docs/mesh-e2e.md` 对应行改为「启用」，断言不放宽，并删除本行；E30 的容量原因断言依赖 A 在本地额度耗尽时也报告 `bidirectional_capacity`（#737），启用时须先确认；节点状态行 `paths[]` 须输出 `destinationStates`（见 #740 审计） | 过渡中 | [组网端到端实验床](mesh-e2e.md) |
 | `apps/mesh-node/openwrt/anixops-mesh/files/etc/init.d/anixops-mesh`、`apps/mesh-node/install/install-linux.sh` | 旧式活动标记尚在时阻止服务启动或安装，保留现场供运维恢复 | 发布的升级支持范围已排除所有仅写旧式标记的版本，且其余受支持的升级路径均要求先完成旧标记清理（含跨版本升级） | 迁移中 | [安装与升级](deploy/mesh-node.md)、[主机目录](deploy/openwrt.md#主机目录)、[清理步骤](manual-intervention.md#旧式主机锁与活动标记清理运维) |
 | `crates/engine-embedded/src/lib.rs`（能力应答）、`crates/engine-embedded/src/local_proxy.rs`（本地代理控制入口） | 普通 `capabilities` 查询保留三字段应答。没有暂存入口的宿主及临时代理收到扩展查询时也沿用该形状，使客户端继续按旧模式处理 | 支持范围内依赖旧应答的调用方全部退役，且已发布的接口版本承诺允许移除 | 保留 | [T23 配置与能力上报](architecture/mesh-module.md#配置与能力上报)、[对外承诺](compatibility-surface.md) |
 | `crates/outbound-mesh/src/legacy_forwarding.rs`；`crates/outbound-mesh/src/config.rs` 与 `docs/architecture/mesh-module.md` 中的 `network.kind = "legacy"` | 迁移期间加入旧网（通常是桥接节点上的旧网实例）：旧网可用默认握手或不加密，并由 Linux 迁移网桥在旧网与托管网络之间转发 | 面板确认没有 legacy 网络、迁移网桥全部退役（以面板迁移记录为准） | 迁移中 | `docs/architecture/mesh-module.md`；`legacy_forwarding.rs` 模块注释 |
@@ -51,6 +50,8 @@
 `engine-embedded/src/echo/transport/` 的 UDP 与 TCP 探测分类遵循 §14.1。跳数预算足以覆盖协议终点跳数上界的 UDP 报文直接交给本地栈，组网子网定向广播沿用普通转发；到达终点的初始 TCP SYN 先完成出站握手再交本地栈（`echo/transport/handshake.rs`）。这些均为常规行为，无迁移期或移除条件。
 
 组网 UDP 流收到真实目的端的端口不可达后，由 `engine-embedded/src/icmp.rs` 向本机来源回同族错误并重建引用（`tunnel.rs` 的流循环调用），该路径遵循 §14.1 UDP 行，无迁移期或移除条件。
+
+`outbound-mesh/src/node/registration/route.rs` 与 `routes/bidirectional.rs` 按 §17.2.9 和 §19.5 处理通告子网登记：B 声明 `external_bridge` 时 W 一律拒绝，名单核实留到后续版本。B 回 Error 3（没有 `MeshPathRpc`）按非桥接节点放行是依据原版节点没有桥接功能（§15.12），不是兼容分支；桥接名单下发 W 之后收紧该拒绝，届时在本文件登记。已知过渡风险：0.6 之前的桥接节点不认识字段 5，开着路径功能时应答里没有该字段、关着时回 Error 3，W 都会当作非桥接节点放行；只有 W 自己在该桥接的成员名单内时才会让其他成员借 W 的地址经桥接访问。移除条件：全部桥接节点升到 0.6（桥接节点由我方以 ansible 部署，升级时一并处理）。
 
 ## 版本承诺中的例外（不是代码，供移除时对照）
 

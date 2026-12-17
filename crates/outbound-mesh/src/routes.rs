@@ -30,6 +30,7 @@ use crate::packet::{self, Malformed};
 use crate::scope::{is_intranet_address, is_intranet_network};
 
 mod bidirectional;
+pub(crate) use bidirectional::SubnetRefusal;
 
 /// Most subnets one peer may advertise; the rest are refused.
 pub const MAX_SUBNETS_PER_PEER: usize = 256;

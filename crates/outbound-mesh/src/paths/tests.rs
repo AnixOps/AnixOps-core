@@ -314,6 +314,7 @@ fn partly_encapsulable_paths_and_first_hops() {
         max_waypoints: 0,
         relay: true,
         bidirectional: false,
+        external_bridge: false,
     });
     answer_all(&mut plain, &world, |_| plain_answer, t0);
     let status = plain.status(&world, t0);

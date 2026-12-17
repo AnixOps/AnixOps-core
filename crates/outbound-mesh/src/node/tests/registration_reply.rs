@@ -9,6 +9,9 @@ use crate::waypoint::registration::{
 #[path = "registration_routes.rs"]
 mod registration_routes;
 
+#[path = "registration_subnet.rs"]
+mod registration_subnet;
+
 fn with_direct_and_relay_sessions() -> Net {
     let mut net = three_in_a_row(true);
     net.nodes[0].call(102, CallKind::PathCaps, Vec::new(), net.now);

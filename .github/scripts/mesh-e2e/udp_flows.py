@@ -10,8 +10,11 @@ so the caller can tell which flows reached the host at all. It creates
 READY_FILE (atomically) once its socket is bound.
 
 `client` opens COUNT flows, each from its own socket (its own source port),
-one after the other. A flow sends `flow-NNNN` and waits 0.2 s for the echo,
-then tries once more. Every socket stays open. When all are done it sends a
+one after the other, at most one new flow every PACE seconds: W allocates
+new mappings from a token bucket of 16 a second, burst 32 (§17.2.9), and a
+rate-limited flow is reported as `bidirectional_capacity`, which would make
+A refuse new flows long before the table is full. A flow sends `flow-NNNN`
+and waits 0.2 s for the echo, then tries once more. Every socket stays open. When all are done it sends a
 second datagram on flow 0 (flow 0 is also refreshed every 10 s while the others are
 opened, so that its 60 s idle time never runs out) and one more flow `flow-late`, and writes RESULT_FILE
 as JSON: {"answered": [flow numbers echoed], "first_alive": bool,
@@ -31,6 +34,8 @@ import time
 WAIT = 0.2
 KEEPALIVE = 10
 INTERVAL = 0.2
+# 12.5 new flows a second, below the 16 a second of W's allocation bucket.
+PACE = 0.08
 
 
 def serve(port, ready_file, log_file):
@@ -65,6 +70,7 @@ def client(address, port, count, result_file):
     socks, answered = [], []
     refreshed, flow0_alive = time.monotonic(), True
     for index in range(count):
+        started = time.monotonic()
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         socks.append(sock)
         if exchange(sock, target, f"flow-{index:04d}".encode()):
@@ -72,6 +78,7 @@ def client(address, port, count, result_file):
         if index and time.monotonic() - refreshed >= KEEPALIVE:
             flow0_alive = exchange(socks[0], target, b"flow-0000") and flow0_alive
             refreshed = time.monotonic()
+        time.sleep(max(0.0, started + PACE - time.monotonic()))
     first_alive = flow0_alive and (exchange(socks[0], target, b"flow-0000") if socks else False)
     late = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     late_answered = exchange(late, target, b"flow-late")

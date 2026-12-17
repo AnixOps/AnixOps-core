@@ -7,10 +7,13 @@ use crate::wire::header::{
     flags, packet_type, NodeHeader, HEADER_LEN, LATENCY_FIRST_MAX_COUNTER, MAX_FORWARD_COUNTER,
 };
 
+mod capabilities;
 pub mod dataplane;
 pub mod leases;
 pub mod nat;
 pub mod registration;
+
+pub use capabilities::Capabilities;
 
 /// Encapsulation version this node speaks (spec §17.2.5).
 pub const VERSION: u8 = 1;
@@ -433,84 +436,6 @@ pub fn step(transit: &Transit<'_>, cx: &WaypointContext<'_>) -> Step {
                 release: Some(packet),
                 ..Step::default()
             }
-        }
-    }
-}
-
-/// The answer of `MeshPathRpc.Capabilities` (spec §17.2.4).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Capabilities {
-    pub version: u32,
-    pub max_waypoints: u32,
-    pub relay: bool,
-    pub bidirectional: bool,
-}
-
-impl Capabilities {
-    /// What this node answers.
-    pub fn local(relays: bool) -> Self {
-        Self {
-            version: u32::from(VERSION),
-            max_waypoints: MAX_REMAINING as u32,
-            relay: relays,
-            bidirectional: false,
-        }
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        if self.version != 0 {
-            out.push(0x08);
-            varint(&mut out, u64::from(self.version));
-        }
-        if self.max_waypoints != 0 {
-            out.push(0x10);
-            varint(&mut out, u64::from(self.max_waypoints));
-        }
-        if self.relay {
-            out.extend_from_slice(&[0x18, 1]);
-        }
-        if self.bidirectional {
-            out.extend_from_slice(&[0x20, 1]);
-        }
-        out
-    }
-
-    /// 解码能力响应，跳过未知字段，无效消息返回 `None`。
-    pub fn decode(mut bytes: &[u8]) -> Option<Self> {
-        let mut caps = Self::default();
-        while !bytes.is_empty() {
-            let key = read_varint(&mut bytes)?;
-            let (field, wire) = (key >> 3, key & 7);
-            match wire {
-                0 => {
-                    let value = read_varint(&mut bytes)?;
-                    match field {
-                        1 => caps.version = u32::try_from(value).ok()?,
-                        2 => caps.max_waypoints = u32::try_from(value).ok()?,
-                        3 => caps.relay = value != 0,
-                        4 => caps.bidirectional = value != 0,
-                        _ => {}
-                    }
-                }
-                1 => bytes = bytes.get(8..)?,
-                2 => {
-                    let len = usize::try_from(read_varint(&mut bytes)?).ok()?;
-                    bytes = bytes.get(len..)?;
-                }
-                5 => bytes = bytes.get(4..)?,
-                _ => return None,
-            }
-        }
-        Some(caps)
-    }
-
-    /// 中转关闭时判为不中转并排除首跳策略。中转开启而版本为 0 时判为不支持（§17.2.4）。
-    pub fn capability(&self) -> Capability {
-        match (self.version >= 1, self.relay) {
-            (true, true) => Capability::Supported,
-            (_, false) => Capability::NotRelay,
-            (false, true) => Capability::Unsupported,
         }
     }
 }
@@ -1744,7 +1669,7 @@ mod tests {
             version: 0,
             max_waypoints: 0,
             relay: true,
-            bidirectional: false,
+            ..Capabilities::default()
         };
         assert_eq!(
             Capabilities::decode(&plain.encode()).unwrap().capability(),
@@ -1754,7 +1679,7 @@ mod tests {
         assert!(!Capability::Unknown.understands_type_40());
         // Unknown fields are skipped.
         let mut extended = local.encode();
-        extended.extend_from_slice(&[0x22, 2, 0xff, 0xff, 0x28, 5]);
+        extended.extend_from_slice(&[0x22, 2, 0xff, 0xff, 0x30, 5]);
         assert_eq!(Capabilities::decode(&extended), Some(local));
         assert_eq!(Capabilities::decode(&[0x08]), None);
         // A version beyond 32 bits, and group wire types 3 and 4.

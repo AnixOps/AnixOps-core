@@ -1747,11 +1747,16 @@ impl Node {
     /// version 0 in a network without encryption, `relay` as configured.
     /// Field 4 (bidirectional waypoint) is true only in secure mode with
     /// field 3 true and `node.bidirectional_waypoint.enabled` (§17.2.4); the
-    /// switch is read live, so a change shows at the next query.
+    /// switch is read live, so a change shows at the next query. Field 5
+    /// (`external_bridge`) is true when this network has an `external_bridge`
+    /// section; the section only changes with a restart, which publishes a new
+    /// route information version, so peers query again (§17.2.4).
     fn capabilities(&self) -> Capabilities {
         let secure = self.settings.security == SecurityMode::ForwardSecrecy;
         let mut caps = Capabilities::local(self.relays_waypoints());
         caps.bidirectional = caps.relay && secure && self.settings.bidirectional_waypoint.enabled;
+        // 字段 5 与加密模式和中转无关：装有桥接配置就如实声明（§17.2.4）。
+        caps.external_bridge = self.settings.external_bridge.is_some();
         if !self.encrypted() {
             caps.version = 0;
             caps.max_waypoints = 0;

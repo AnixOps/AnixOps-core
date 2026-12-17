@@ -12,9 +12,8 @@ A is an `anixcore` node driven through `PUT /v1/mesh`: the per-destination
 states (`destinationStates`) are part of its `GET /v1/mesh` snapshot, not of
 the status line a plain `anixops-mesh run` prints. W and G are plain nodes.
 
-The scenarios are registered as pending (`pending.py`) until the capability
-bit of field 4 opens (see docs/compat-register.md); they are enabled by moving them to
-`ENABLED` in scenarios.py unchanged.
+The scenarios are enabled in scenarios.py (the capability bit of field 4 opens
+when W sets `node.bidirectional_waypoint.enabled` in secure mode).
 """
 
 import json
@@ -133,18 +132,23 @@ def path_state(node):
     return paths[0] if paths else {}
 
 
-def wait_states(node, predicate, what, timeout=90):
-    """Waits until `predicate(list of destination states)` holds."""
+def wait_states(node, predicate, what, timeout=90, drive=None):
+    """Waits until `predicate(list of destination states)` holds. A registration
+    is only started by a packet of a new flow once the path is judged usable
+    (spec §17.2.9: packets before that take default routing and stay pinned to
+    it), so `drive` sends one probe per round for the waits that need it."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate(destination_states(node)):
             return
+        if drive is not None:
+            drive()
         time.sleep(0.5)
     raise LabError(f"A reports no destination {what} within {timeout} s: {path_state(node)}")
 
 
-def wait_destination(node, predicate, what, timeout=90):
-    wait_states(node, lambda states: any(predicate(item) for item in states), what, timeout)
+def wait_destination(node, predicate, what, timeout=90, drive=None):
+    wait_states(node, lambda states: any(predicate(item) for item in states), what, timeout, drive)
 
 
 def same(value, wanted):
@@ -160,7 +164,8 @@ def e28_subnet_return_via_waypoint(lab):
     a.reach(f"{LAN}.10", REACH)
     a.reach(f"{LAN2}.10", REACH)
     wait_destination(na, lambda item: item.get("state") == "active"
-                     and same(item.get("gateway"), names(ng, VG)), f"active through gateway {VG}")
+                     and same(item.get("gateway"), names(ng, VG)), f"active through gateway {VG}",
+                     drive=lambda: a.ping(f"{LAN}.10"))
     deadline = time.monotonic() + 90
     seen = (0, 0)
     while time.monotonic() < deadline:
@@ -236,7 +241,8 @@ def e30_table_full_refuses_new_flows(lab):
     each), and flow 0 is refreshed every 10 s against its 60 s UDP idle time."""
     a, w, h, h2, na, nw, ng, w_wan = topology(lab, waypoint_bidirectional=True)
     a.reach(f"{LAN}.10", REACH)
-    wait_destination(na, lambda item: item.get("state") == "active", "active", 90)
+    wait_destination(na, lambda item: item.get("state") == "active", "active", 90,
+                     drive=lambda: a.ping(f"{LAN}.10"))
     time.sleep(ICMP_IDLE)
     result = os.path.join(lab.workdir, "udp.json")
     if os.path.exists(result):
@@ -292,7 +298,8 @@ def e31_waypoint_down_freezes_flow(lab):
     inside the 60 s UDP idle time of the mapping."""
     a, w, h, h2, na, nw, ng, w_wan = topology(lab, waypoint_bidirectional=True)
     a.reach(f"{LAN}.10", REACH)
-    wait_destination(na, lambda item: item.get("state") == "active", "active", 90)
+    wait_destination(na, lambda item: item.get("state") == "active", "active", 90,
+                     drive=lambda: a.ping(f"{LAN}.10"))
     server, log = start_echo_server(lab, h)
     loop_log = os.path.join(lab.workdir, "udp-loop.log")
     stop = os.path.join(lab.workdir, "udp-loop.stop")
@@ -324,7 +331,8 @@ def e31_waypoint_down_freezes_flow(lab):
         if 0 not in new_flow["answered"]:
             raise LabError("a new flow during the interruption was not carried by default routing")
         wait_destination(na, lambda item: item.get("state") == "active"
-                         and same(item.get("gateway"), names(ng, VG)), "active again", 90)
+                         and same(item.get("gateway"), names(ng, VG)), "active again", 90,
+                         drive=lambda: a.ping(f"{LAN}.10"))
         recovered = time.time()
         # The same socket answers again, and its return crosses W.
         deadline = time.monotonic() + 30
@@ -362,18 +370,14 @@ def e31_waypoint_down_freezes_flow(lab):
                        f"rx/tx {seen} bytes for {packets} echoes of {LOOP_PAYLOAD} bytes")
 
 
-# id: (function, title, requirements, what it waits for)
+# id: (function, title, requirements), spliced into ENABLED in scenarios.py
 BIDIRECTIONAL = {
     "E28": (e28_subnet_return_via_waypoint,
-            "双向路径：子网主机的回程经途经点，途经点网卡两个方向都有计数", ["R8", "R17"],
-            "能力位 4（`mesh_path_bidirectional`）默认开启并启用路由接入（§17.2.9），见 docs/compat-register.md"),
+            "双向路径：子网主机的回程经途经点，途经点网卡两个方向都有计数", ["R8", "R17"]),
     "E29": (e29_waypoint_without_support,
-            "途经点不支持双向时回落默认路由，并报告原因与涉及的途经点", ["R9"],
-            "同 E28"),
+            "途经点不支持双向时回落默认路由，并报告原因与涉及的途经点", ["R9"]),
     "E30": (e30_table_full_refuses_new_flows,
-            "连接表满载只拒新流，已有流不受影响并报告容量原因", ["R8"],
-            "同 E28"),
+            "连接表满载只拒新流，已有流不受影响并报告容量原因", ["R8"]),
     "E31": (e31_waypoint_down_freezes_flow,
-            "途经点中断时已有流冻结（丢弃，不改为普通 Data），新流走默认路由，恢复后原流继续并经途经点", ["R8", "R9"],
-            "同 E28"),
+            "途经点中断时已有流冻结（丢弃，不改为普通 Data），新流走默认路由，恢复后原流继续并经途经点", ["R8", "R9"]),
 }

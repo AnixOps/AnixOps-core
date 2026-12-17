@@ -8,6 +8,15 @@ pub(super) fn is_directed_broadcast(subnet: &IpNet, destination: IpAddr) -> bool
         && !subnet.is_host(destination)
 }
 
+/// 通告子网登记被拒绝的两种情形（§17.2.9）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SubnetRefusal {
+    /// 永久拒绝，答 `bidirectional_denied`。
+    Denied,
+    /// 最终节点的外部桥接声明尚未可知，暂时性，发起端重试。
+    Unavailable,
+}
+
 impl RouteTable {
     pub(super) fn lookup_subnet_by(
         &self,
@@ -25,15 +34,24 @@ impl RouteTable {
             .ok_or(Denied::NoRoute)
     }
 
+    /// 通告子网登记的目的检查（§17.2.9）。`bridge` 是最终节点能力应答的字段 5
+    /// （§17.2.4）：`None` 为尚未可知。
+    ///
+    /// 桥接节点按成员名单做访问控制，经 W 转换后它只看到 W，所以桥接节点通告的
+    /// 目的不能凭普通通告放行；`bridge == Some(true)` 一律拒绝。核实桥接名单留到后续版本。
     pub(crate) fn check_advertised_subnet(
         subnet: &IpNet,
         destination: IpAddr,
-    ) -> Result<(), Denied> {
+        bridge: Option<bool>,
+    ) -> Result<(), SubnetRefusal> {
         if is_directed_broadcast(subnet, destination) {
-            return Err(Denied::NotForUs);
+            return Err(SubnetRefusal::Denied);
         }
-        // §15.12 与普通子网共用通告字段，无法据此核实原成员的访问授权。
-        Err(Denied::NotAllowed)
+        match bridge {
+            Some(false) => Ok(()),
+            Some(true) => Err(SubnetRefusal::Denied),
+            None => Err(SubnetRefusal::Unavailable),
+        }
     }
 
     pub(crate) fn carries_subnets(&self) -> bool {
@@ -73,7 +91,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn advertised_subnet_requires_provenance_and_rejects_broadcast_on_longest_route() {
+    fn advertised_subnet_follows_the_final_peers_bridge_declaration_and_rejects_broadcast() {
         let target = "198.51.100.255".parse().unwrap();
         let broad = IpNet::parse("198.51.100.0/24").unwrap();
         let pair = IpNet::parse("198.51.100.254/31").unwrap();
@@ -85,24 +103,29 @@ mod tests {
         table.peers.entry(gateway).or_default().subnets = vec![pair];
         let hops = |peer| (peer == gateway).then_some(3);
         assert_eq!(table.lookup_subnet_by(target, hops), Ok((gateway, pair)));
-        assert_eq!(
-            RouteTable::check_advertised_subnet(&pair, target),
-            Err(Denied::NotAllowed)
-        );
-        assert_eq!(
-            RouteTable::check_advertised_subnet(&broad, target),
-            Err(Denied::NotForUs)
-        );
+        // 定向广播无论桥接声明如何都被拒绝，且先于「不可用」。
+        for bridge in [Some(false), Some(true), None] {
+            assert_eq!(
+                RouteTable::check_advertised_subnet(&broad, target, bridge),
+                Err(SubnetRefusal::Denied)
+            );
+        }
+        // 非广播目的：最终节点不是桥接节点才放行。
         for (subnet, target) in [
             (pair, "198.51.100.254".parse().unwrap()),
+            (pair, target),
             (host, target),
             (broad, "198.51.100.0".parse().unwrap()),
             (broad, "198.51.100.8".parse().unwrap()),
         ] {
-            assert_eq!(
-                RouteTable::check_advertised_subnet(&subnet, target),
-                Err(Denied::NotAllowed)
-            );
+            let check = |bridge| RouteTable::check_advertised_subnet(&subnet, target, bridge);
+            if is_directed_broadcast(&subnet, target) {
+                assert_eq!(check(Some(false)), Err(SubnetRefusal::Denied));
+                continue;
+            }
+            assert_eq!(check(Some(false)), Ok(()));
+            assert_eq!(check(Some(true)), Err(SubnetRefusal::Denied));
+            assert_eq!(check(None), Err(SubnetRefusal::Unavailable));
         }
     }
 

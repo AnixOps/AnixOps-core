@@ -717,6 +717,13 @@ impl Node {
             }
             // Symmetric NAT punching (methods 3 to 5) is not offered.
             (direct::PUNCH_SERVICE, _) => Err(RpcError::InvalidMethod),
+            // 装有外部桥接的节点必须应答能力查询，否则 W 会把它当成没有该服务的
+            // 原版节点而放行（§17.2.4、§17.2.9）。
+            (waypoint::RPC_SERVICE, waypoint::RPC_CAPABILITIES)
+                if self.settings.external_bridge.is_some() =>
+            {
+                Ok(self.capabilities().encode())
+            }
             (waypoint::RPC_SERVICE, _) if !self.paths_on() => Err(RpcError::InvalidService),
             (waypoint::RPC_SERVICE, waypoint::RPC_CAPABILITIES) => Ok(self.capabilities().encode()),
             (waypoint::RPC_SERVICE, _) => Err(RpcError::InvalidMethod),
@@ -850,6 +857,8 @@ impl Node {
                 self.paths.answered(from, answer, now);
                 let facts = facts!(self);
                 self.paths.evaluate(&facts, now);
+                // B 的桥接声明变化时撤销相应登记（§17.2.9）。
+                self.revalidate_registrations(now);
             }
         }
     }
