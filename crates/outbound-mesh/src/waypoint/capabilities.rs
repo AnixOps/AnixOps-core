@@ -103,7 +103,11 @@ mod tests {
         let plain = Capabilities::local(true);
         assert_eq!(plain.encode(), vec![0x08, 1, 0x10, 6, 0x18, 1]);
         // 没有字段 5 的应答（原版或旧版本节点）解为 false。
-        assert!(!Capabilities::decode(&plain.encode()).unwrap().external_bridge);
+        assert!(
+            !Capabilities::decode(&plain.encode())
+                .unwrap()
+                .external_bridge
+        );
         assert!(!Capabilities::decode(&[]).unwrap().external_bridge);
         // 字段 5 与字段 4 相互独立。
         let both = Capabilities {
@@ -111,7 +115,10 @@ mod tests {
             external_bridge: true,
             ..Capabilities::local(true)
         };
-        assert_eq!(both.encode(), vec![0x08, 1, 0x10, 6, 0x18, 1, 0x20, 1, 0x28, 1]);
+        assert_eq!(
+            both.encode(),
+            vec![0x08, 1, 0x10, 6, 0x18, 1, 0x20, 1, 0x28, 1]
+        );
         assert_eq!(Capabilities::decode(&both.encode()), Some(both));
         // 版本 0 的应答仍携带字段 5。
         let old = Capabilities::decode(&[0x28, 1]).unwrap();

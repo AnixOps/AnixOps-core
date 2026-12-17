@@ -82,12 +82,12 @@ impl Node {
             (Target::Subnet(_), Some(prefix)) => {
                 // 桥接节点按成员名单做访问控制：W 凭 B 的能力应答（字段 5）判定（§17.2.9）。
                 let bridge = self.peer_external_bridge(final_peer.0);
-                RouteTable::check_advertised_subnet(&prefix, address, bridge).map_err(
-                    |refusal| match refusal {
+                RouteTable::check_advertised_subnet(&prefix, address, bridge).map_err(|refusal| {
+                    match refusal {
                         SubnetRefusal::Denied => Refused,
                         SubnetRefusal::Unavailable => Unavailable,
-                    },
-                )
+                    }
+                })
             }
             _ => Err(Refused),
         }?;
@@ -115,7 +115,8 @@ impl Node {
     pub(super) fn want_bridge_capability(&mut self, from: u32, request: Registration) {
         if matches!(request.target, Target::Subnet(_)) {
             let facts = facts!(self);
-            self.paths.want_capability(request.final_peer_id, from, &facts);
+            self.paths
+                .want_capability(request.final_peer_id, from, &facts);
         }
     }
 

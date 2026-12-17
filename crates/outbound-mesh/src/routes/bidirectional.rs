@@ -124,10 +124,7 @@ mod tests {
                 continue;
             }
             assert_eq!(check(Some(false)), Ok(()));
-            assert_eq!(
-                check(Some(true)),
-                Err(SubnetRefusal::Denied)
-            );
+            assert_eq!(check(Some(true)), Err(SubnetRefusal::Denied));
             assert_eq!(check(None), Err(SubnetRefusal::Unavailable));
         }
     }

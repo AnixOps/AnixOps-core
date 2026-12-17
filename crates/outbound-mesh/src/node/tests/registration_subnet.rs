@@ -103,7 +103,11 @@ fn the_bridge_check_keeps_every_other_subnet_check() {
         Err(Refusal::Denied)
     );
     // 桥接声明不影响主机目标的检查。
-    ask(&mut net.nodes[0], caps(true), net.now + REFRESH + Duration::from_secs(1));
+    ask(
+        &mut net.nodes[0],
+        caps(true),
+        net.now + REFRESH + Duration::from_secs(1),
+    );
     let node = &net.nodes[2];
     let host = Registration {
         final_peer_id: B,
@@ -165,10 +169,13 @@ fn revalidation_drops_subnet_registrations_once_the_peer_becomes_a_bridge() {
     let id = {
         let mut authority = net.nodes[0].waypoint_authority();
         authority.leases = waypoint::leases::Leases::isolated();
-        match authority
-            .leases
-            .register_bound(owner, destination, request, now, &SystemRandom::new())
-        {
+        match authority.leases.register_bound(
+            owner,
+            destination,
+            request,
+            now,
+            &SystemRandom::new(),
+        ) {
             Some(Reply::Granted(id)) => id,
             _ => panic!("测试登记未成功"),
         }
@@ -182,7 +189,11 @@ fn revalidation_drops_subnet_registrations_once_the_peer_becomes_a_bridge() {
     };
     net.nodes[0].revalidate_registrations(now);
     assert!(held(&net));
-    ask(&mut net.nodes[0], caps(true), now + REFRESH + Duration::from_secs(1));
+    ask(
+        &mut net.nodes[0],
+        caps(true),
+        now + REFRESH + Duration::from_secs(1),
+    );
     net.nodes[0].revalidate_registrations(now);
     assert!(!held(&net));
 }
