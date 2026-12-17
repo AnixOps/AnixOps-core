@@ -6,9 +6,8 @@ Usage:
   scenarios.py --list
   scenarios.py --check-docs docs/testing/mesh-e2e.md
 
-Every scenario is enabled (any failure fails the run) or pending (its feature is not merged;
-listed as pending, never counted as passed). It moves to `ENABLED` with its docs row, unrelaxed.
-"""
+Every scenario is enabled (any failure fails the run) or pending (its feature is not merged; listed as
+pending, never counted as passed). It moves to `ENABLED` with its docs row, unrelaxed."""
 
 import argparse
 import json
@@ -1753,9 +1752,7 @@ ENABLED = {
     "P10": (p10_dns, "内网域名：节点按后缀本机应答成员名字", ["R28"]),
     "P11": (p11_openwrt, "OpenWrt 设备（官方 x86_64 rootfs 容器）安装软件包后入网并通告局域网", ["R32", "R35"]),
     "P09": (p09_external_bridge, "外部网络桥接：白名单成员经桥接节点访问外部网段，其余被丢弃", ["R36"]),
-    **AUTO_ADDRESS,
-    # E28-E31 (bidirectional paths): (function, title, requirements); the functions live in bidir.py.
-    **{sid: (function, title, reqs) for sid, (function, title, reqs, _) in BIDIRECTIONAL.items()},
+    **AUTO_ADDRESS, **BIDIRECTIONAL,
 }
 
 

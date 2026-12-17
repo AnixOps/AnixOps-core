@@ -361,18 +361,14 @@ def e31_waypoint_down_freezes_flow(lab):
                        f"rx/tx {seen} bytes for {packets} echoes of {LOOP_PAYLOAD} bytes")
 
 
-# id: (function, title, requirements, what it waits for)
+# id: (function, title, requirements), spliced into ENABLED in scenarios.py
 BIDIRECTIONAL = {
     "E28": (e28_subnet_return_via_waypoint,
-            "双向路径：子网主机的回程经途经点，途经点网卡两个方向都有计数", ["R8", "R17"],
-            "能力位 4（`mesh_path_bidirectional`）默认开启并启用路由接入（§17.2.9），见 docs/compat-register.md"),
+            "双向路径：子网主机的回程经途经点，途经点网卡两个方向都有计数", ["R8", "R17"]),
     "E29": (e29_waypoint_without_support,
-            "途经点不支持双向时回落默认路由，并报告原因与涉及的途经点", ["R9"],
-            "同 E28"),
+            "途经点不支持双向时回落默认路由，并报告原因与涉及的途经点", ["R9"]),
     "E30": (e30_table_full_refuses_new_flows,
-            "连接表满载只拒新流，已有流不受影响并报告容量原因", ["R8"],
-            "同 E28"),
+            "连接表满载只拒新流，已有流不受影响并报告容量原因", ["R8"]),
     "E31": (e31_waypoint_down_freezes_flow,
-            "途经点中断时已有流冻结（丢弃，不改为普通 Data），新流走默认路由，恢复后原流继续并经途经点", ["R8", "R9"],
-            "同 E28"),
+            "途经点中断时已有流冻结（丢弃，不改为普通 Data），新流走默认路由，恢复后原流继续并经途经点", ["R8", "R9"]),
 }
