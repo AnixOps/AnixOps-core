@@ -93,7 +93,11 @@ fn a_member_path_whose_owner_differs_from_the_packets_node_does_not_bypass_the_p
     let out = runtime
         .outbound(address(B), true, B, &owner, &world, later)
         .unwrap();
-    assert!(matches!(out.route, Route::Bidirectional(_)), "{:?}", out.route);
+    assert!(
+        matches!(out.route, Route::Bidirectional(_)),
+        "{:?}",
+        out.route
+    );
 }
 
 #[test]
