@@ -4,8 +4,8 @@
 //! 在每次转换前复核登记，登记撤销、过期或失去授权时（见 `WaypointAuthority::sync_nat`）
 //! 同步清除其映射并留下只丢包的退役记录。
 //! 去程与回程由 `node::bidirectional` 调用（种类 5、7、8 的线格式见 `bidir_wire`）。
-//! 双向能力位仍关闭：能力位只在发起端、探测和登记端到端实现后才会置位，在此之前
-//! 双向路径显示 `fallback`（`bidirectional_unsupported`），不会静默按单向生效。
+//! 能力位 4 由 `Node::capabilities` 按配置声明；对端缺少该位时双向路径显示
+//! `fallback`（`bidirectional_unsupported`），不会静默按单向生效。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;

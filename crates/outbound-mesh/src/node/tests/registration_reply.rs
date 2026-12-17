@@ -243,6 +243,8 @@ fn narrowed_grants_apply_before_driver_projection_and_restore_without_revived_le
         })
     };
     node.set_bidirectional_waypoint(full.clone(), true, now);
+    // 不作为途经点转发：本机不声明双向能力，授权内的登记经能力检查返回不可用。
+    node.settings.waypoint_relay = false;
     node.waypoint_authority().replace(narrowed, now);
     assert_eq!(node.settings.bidirectional_waypoint.grants().len(), 2);
     let session = RequestSession {
@@ -265,6 +267,40 @@ fn narrowed_grants_apply_before_driver_projection_and_restore_without_revived_le
     assert!(authority.leases.has_registration(owner, kept, now));
     authority.replace(Default::default(), now);
     assert!(!authority.leases.has_registration(owner, kept, now));
+}
+
+#[test]
+fn the_bidirectional_capability_follows_security_relaying_and_the_switch() {
+    use crate::config::WaypointConfig;
+    use serde_json::json;
+
+    let mut net = three_in_a_row(true);
+    let node = &mut net.nodes[2];
+    let advertised = |node: &Node| Capabilities::decode(&node.capabilities().encode()).unwrap();
+    let enabled = serde_json::from_value::<WaypointConfig>(json!({"enabled": true, "grants": []}))
+        .unwrap()
+        .validate(&node.settings)
+        .unwrap();
+    // 开关关闭（缺省）：不声明。
+    assert!(!advertised(node).bidirectional);
+    // 安全模式、完整节点、两个中转开关都开启时声明；开关随设置立即生效。
+    node.settings.bidirectional_waypoint = enabled.clone();
+    assert!(node.relays_waypoints());
+    assert!(advertised(node).bidirectional);
+    assert_eq!(
+        node.capabilities().encode().last_chunk::<2>(),
+        Some(&[0x20, 1])
+    );
+    node.settings.bidirectional_waypoint = Default::default();
+    assert!(!advertised(node).bidirectional);
+    // 不转发途经点（字段 3 为假）：开关打开也不声明。
+    node.settings.bidirectional_waypoint = enabled.clone();
+    node.settings.waypoint_relay = false;
+    assert!(!advertised(node).bidirectional);
+    node.settings.waypoint_relay = true;
+    // 非安全模式：不声明。
+    node.settings.security = SecurityMode::Default;
+    assert!(!advertised(node).bidirectional);
 }
 
 #[test]

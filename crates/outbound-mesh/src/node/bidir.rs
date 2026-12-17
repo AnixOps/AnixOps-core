@@ -5,7 +5,7 @@
 //! [`Node::send_data`] 交给 [`Node::route_bidirectional`]：登记生效时经
 //! [`Node::send_bidirectional`] 转换发送；登记未完成、被拒绝或不可用（非容量回落）时
 //! 新流按默认选路并固定该模式，只有容量回落拒绝新流（§17.2.9 回落段）。能力位 4
-//! 仍关闭，对端不会声明支持双向。
+//! 由本机在安全模式、两个中转开关与双向途经点开关都开启时声明（`Node::capabilities`）。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -150,6 +150,9 @@ pub(super) struct Bidir {
     capacity_holds: BTreeMap<Target, Instant>,
     /// 末端报告不可用而冻结流的目标。
     pub(super) frozen: BTreeMap<Target, Freeze>,
+    /// 路径层面回落（非明确缺少能力）而冻结流的目标及登记范围：去程丢弃、回包
+    /// 不交付，路径恢复生效后解冻（§17.2.9 回落段）。
+    path_frozen: BTreeMap<Target, u64>,
     mtu: MtuLimiter,
     counters: BidirCounters,
 }
@@ -205,6 +208,7 @@ impl Bidir {
         self.set_registered(target, None);
         self.tracked.remove(&target);
         self.frozen.remove(&target);
+        self.path_frozen.remove(&target);
     }
 }
 
@@ -439,6 +443,7 @@ impl Node {
         self.bidir.tracked.clear();
         self.bidir.by_registration.clear();
         self.bidir.frozen.clear();
+        self.bidir.path_frozen.clear();
         self.bidir.holds.clear();
         self.bidir.capacity_holds.clear();
         self.bidir.flows.clear();
@@ -491,19 +496,42 @@ impl Node {
         if self.bidir.pins.touch(&parsed, now) {
             return self.bidir_default(to, packet, now);
         }
+        let target = self.bidir_target(parsed.flow.dst);
+        if !clear {
+            self.bidir_freeze_path(target);
+        }
         if clear {
-            let destination = parsed.flow.dst;
-            let target = if self.is_member_address(destination) {
-                Target::Peer(destination)
-            } else {
-                Target::Subnet(destination)
-            };
             if let Some(retired) = self.bidir.destinations.remove(target) {
                 self.bidir_retire(retired, now);
             }
             self.bidir.untrack(target);
         }
         self.bidir_fallback_flow(to, &parsed, packet, now)
+    }
+
+    /// 实际目的地址对应的登记目标。
+    fn bidir_target(&self, destination: IpAddr) -> Target {
+        if self.is_member_address(destination) {
+            Target::Peer(destination)
+        } else {
+            Target::Subnet(destination)
+        }
+    }
+
+    /// 路径层面回落（`clear` 为假）：冻结该目的当前登记范围的全部流，使回包也不再
+    /// 交付、计时不刷新，映射按原定超时回收（§17.2.9 回落段）。路径恢复生效、
+    /// `send_bidirectional` 再次取得同一登记范围时解冻。
+    fn bidir_freeze_path(&mut self, target: Target) {
+        let scope = self
+            .bidir
+            .tracked
+            .get(&target)
+            .and_then(|tracked| tracked.registered)
+            .map(|(_, scope)| scope);
+        if let Some(scope) = scope {
+            self.bidir.flows.freeze_scope(scope);
+            self.bidir.path_frozen.insert(target, scope);
+        }
     }
 
     /// 冻结已转换的流，其余新流固定并按默认选路。
@@ -614,6 +642,7 @@ impl Node {
             registration: id,
             remaining,
         };
+        self.bidir_unfreeze_path(target, scope, now);
         let frozen = self.bidir_frozen(target, scope, now);
         let allow_new = !frozen
             && !self
@@ -869,6 +898,17 @@ impl Node {
         );
     }
 
+    /// 路径重新生效且登记范围未变：解除路径层面的冻结。末端不可用的冻结仍在期内时
+    /// 保持冻结，由其保持期结束时恢复；范围已变的流早已随 `retire_scope` 清除。
+    fn bidir_unfreeze_path(&mut self, target: Target, scope: u64, now: Instant) {
+        let Some(frozen_scope) = self.bidir.path_frozen.remove(&target) else {
+            return;
+        };
+        if frozen_scope == scope && !self.bidir.frozen.contains_key(&target) {
+            self.bidir.flows.thaw_scope(scope, now);
+        }
+    }
+
     /// 目标在登记范围 `scope` 上是否处于冻结期。保持期已过时在此恢复冻结流：调用方
     /// 已确认登记仍然有效且范围未变（两端原登记与映射均有效才恢复）。
     fn bidir_frozen(&mut self, target: Target, scope: u64, now: Instant) -> bool {
@@ -883,7 +923,9 @@ impl Node {
             return true;
         }
         self.bidir.frozen.remove(&target);
-        self.bidir.flows.thaw_scope(scope, now);
+        if !self.bidir.path_frozen.contains_key(&target) {
+            self.bidir.flows.thaw_scope(scope, now);
+        }
         false
     }
 
@@ -906,7 +948,9 @@ impl Node {
             match current {
                 Some(Some((_, scope))) if scope == freeze.scope => {
                     self.bidir.frozen.remove(&target);
-                    self.bidir.flows.thaw_scope(scope, now);
+                    if !self.bidir.path_frozen.contains_key(&target) {
+                        self.bidir.flows.thaw_scope(scope, now);
+                    }
                 }
                 Some(None) if live.contains(&freeze.scope) => {}
                 _ => {

@@ -5,8 +5,9 @@
 //! 判定为 `Plan::Strict` 时，选路结果是 [`Route::Bidirectional`]，由节点交给
 //! `Node::send_bidirectional`，不改走默认路径；其余状态按默认路径发送。
 //!
-//! 种类 6 探测与预热不在本模块：目前确认全部途经点的能力即视为可用，能力位 4
-//! 仍关闭，所以对端不会声明支持。
+//! 种类 6 探测与预热不在本模块：目前确认全部途经点的能力即视为可用；能力位 4 由
+//! 途经点在安全模式、`node.relay`、`node.waypoint_relay` 与 `node.bidirectional_waypoint`
+//! 都开启时声明（§17.2.4）。
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -236,7 +237,9 @@ impl PathRuntime {
             PathTarget::Peer(_) if entry.destination.is_none() => {
                 return Outbound::bidirectional_fallback(false);
             }
-            PathTarget::Peer(_) => return Outbound::DEFAULT,
+            // 成员的所有者与本包的 B 不一致（两次判定之间的窗口）：旧登记与流作废，
+            // 仍交给节点按流固定模式，不裸走默认选路而绕过固定表与冻结（§17.2.9）。
+            PathTarget::Peer(_) => return Outbound::bidirectional_fallback(true),
             PathTarget::Subnet(_) => match entry.gateways.get(&b) {
                 Some(gateway) => gateway,
                 None => return Outbound::DEFAULT,
