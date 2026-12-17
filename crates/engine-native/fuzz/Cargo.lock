@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "config-core"
-version = "0.2.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "base64",
  "control-domain",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "control-domain"
-version = "0.2.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "engine-native"
-version = "0.2.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "bytes",
  "control-domain",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "mitm-anixops-sys"
-version = "0.2.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "cc",
  "pcre2-sys",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "mitm-policy"
-version = "0.2.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "config-core",
  "control-domain",
@@ -1176,7 +1176,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "script-runtime"
-version = "0.2.0"
+version = "0.6.0-rc.1"
 dependencies = [
  "rquickjs",
  "serde",
