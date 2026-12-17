@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "engine-inbound"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "bytes",
  "engine-outbound",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "engine-outbound"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "ring",
  "serde",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "inbound-shadowsocks"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "aes",
  "base64",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "inbound-transport"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "engine-inbound",
  "engine-outbound",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "inbound-trojan"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "engine-inbound",
  "engine-outbound",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "inbound-vless"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "engine-inbound",
  "engine-outbound",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "inbound-vmess"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "aes",
  "crc32fast",
@@ -765,7 +765,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "outbound-shadowsocks"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "aes",
  "base64",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "outbound-trojan"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "engine-outbound",
  "serde",
@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "outbound-vless"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "engine-outbound",
  "ring",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "outbound-vmess"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "aes",
  "crc32fast",
@@ -1189,7 +1189,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tls-mimic"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "ml-kem",
  "rand_core 0.6.4",
@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "transport-grpc"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "bytes",
  "engine-outbound",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "transport-quic"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "blake2",
  "engine-outbound",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "transport-tls"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "engine-outbound",
  "ring",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "transport-ws"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "base64",
  "engine-outbound",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "transport-xhttp"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "bytes",
  "engine-outbound",
