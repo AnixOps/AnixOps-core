@@ -123,10 +123,15 @@ fn controlled_tls_connect_session_bounds_persistent_exchanges_over_live_sockets(
         let connection = ServerConnection::new(upstream_server_config)
             .expect("test upstream TLS connection should initialize");
         let mut tls_stream = StreamOwned::new(connection, stream);
+        let upstream_started = Instant::now();
         for exchange_index in 0..CONTROLLED_TLS_MAX_HTTP_EXCHANGES {
             let request = read_explicit_http_proxy_request(&mut tls_stream)
                 .request
                 .expect("test upstream should receive decrypted HTTP request");
+            eprintln!(
+                "exchange {exchange_index}: upstream got request at {:?}",
+                upstream_started.elapsed()
+            );
             assert_eq!(request.origin_path, "/resource");
             assert!(std::str::from_utf8(&request.body)
                 .expect("script-mutated upstream request body should be UTF-8")
@@ -177,7 +182,12 @@ fn controlled_tls_connect_session_bounds_persistent_exchanges_over_live_sockets(
         let connection = ClientConnection::new(downstream_client_config, server_name)
             .expect("test TLS client connection should initialize");
         let mut tls_stream = StreamOwned::new(connection, stream);
+        let client_started = Instant::now();
         for exchange_index in 0..CONTROLLED_TLS_MAX_HTTP_EXCHANGES {
+            eprintln!(
+                "exchange {exchange_index}: client sends request at {:?}",
+                client_started.elapsed()
+            );
             tls_stream
                 .write_all(b"GET /resource HTTP/1.1\r\nHost: example.com\r\n\r\n")
                 .expect("test TLS client should write HTTP request");
@@ -187,6 +197,10 @@ fn controlled_tls_connect_session_bounds_persistent_exchanges_over_live_sockets(
             let response = read_plain_http_proxy_response(&mut tls_stream)
                 .response
                 .expect("test TLS client should receive HTTP response");
+            eprintln!(
+                "exchange {exchange_index}: client got response at {:?}",
+                client_started.elapsed()
+            );
             assert_eq!(response.status_code, 202);
             assert!(std::str::from_utf8(&response.body)
                 .expect("script-mutated client response body should be UTF-8")
@@ -618,19 +632,30 @@ impl MitmPluginService for ControlledTlsScriptDispatchingMitmPluginService {
     }
 }
 
-/// Prints the state of every running node process once if the scripted
+/// Prints the state of the test process's children once if the scripted
 /// exchanges are still running after 3 s (a passing run needs under 1 s), so
-/// a stalled script runner leaves evidence: CPU time, I/O counters and thread
-/// wait reasons tell a process that never ran apart from one blocked on I/O.
+/// a stalled script runner leaves evidence. A PowerShell snapshot can itself
+/// take longer than the script budget on a loaded runner (the run of
+/// 50102454407 printed one that finished after the script had been killed),
+/// so a quick `tasklist` listing is taken first and every snapshot reports
+/// when it started and finished.
 fn spawn_script_stall_watch(done: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let started = Instant::now();
         while !done.load(Ordering::SeqCst) {
             if started.elapsed() >= Duration::from_secs(3) {
                 eprintln!(
-                    "script stall watch: exchanges still running after {:?}\n{}",
+                    "script stall watch: exchanges still running at {:?}\nquick listing:\n{}\nlisting took until {:?}",
                     started.elapsed(),
-                    node_process_snapshot()
+                    quick_process_listing(),
+                    started.elapsed(),
+                );
+                let snapshot = child_process_snapshot();
+                eprintln!(
+                    "script stall watch: detailed snapshot ready at {:?} (exchanges done: {})\n{}",
+                    started.elapsed(),
+                    done.load(Ordering::SeqCst),
+                    snapshot
                 );
                 return;
             }
@@ -639,26 +664,60 @@ fn spawn_script_stall_watch(done: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     })
 }
 
-fn node_process_snapshot() -> String {
+/// Fast listing of every node and PowerShell process, taken before the slow
+/// detailed snapshot.
+fn quick_process_listing() -> String {
+    #[cfg(windows)]
+    let output = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output();
+    #[cfg(not(windows))]
+    let output = std::process::Command::new("ps")
+        .args(["-e", "-o", "pid,ppid,stat,wchan:32,time,etime,args"])
+        .output();
+    match output {
+        Ok(output) => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| {
+                let line = line.to_ascii_lowercase();
+                line.contains("node") || line.contains("powershell") || line.contains("engine_native")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(error) => format!("quick process listing failed: {error}"),
+    }
+}
+
+/// Every child of this test process, not only node: a runner that was never
+/// created, one that is still starting and one that exited all look
+/// different here.
+fn child_process_snapshot() -> String {
+    let own_pid = std::process::id();
     #[cfg(windows)]
     let output = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
             "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | \
-             Format-List ProcessId,ParentProcessId,CreationDate,KernelModeTime,UserModeTime,\
-             ReadTransferCount,WriteTransferCount,ThreadCount,CommandLine; \
-             Get-Process node -ErrorAction SilentlyContinue | ForEach-Object { \
-             \"$($_.Id) threads: \" + (($_.Threads | ForEach-Object { \
-             \"$($_.ThreadState)/$($_.WaitReason)\" }) -join ' ') }; \
-             Get-CimInstance Win32_PerfFormattedData_PerfOS_System | \
-             Format-List ProcessorQueueLength; \
-             Get-CimInstance Win32_OperatingSystem | Format-List FreePhysicalMemory",
+            &format!(
+                "Get-CimInstance Win32_Process -Filter \"ParentProcessId={own_pid}\" | \
+                 Format-List ProcessId,Name,CreationDate,KernelModeTime,UserModeTime,\
+                 ReadTransferCount,WriteTransferCount,ThreadCount,CommandLine; \
+                 Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | \
+                 Format-List ProcessId,ParentProcessId,CreationDate,CommandLine; \
+                 Get-CimInstance Win32_PerfFormattedData_PerfOS_System | \
+                 Format-List ProcessorQueueLength; \
+                 Get-CimInstance Win32_OperatingSystem | Format-List FreePhysicalMemory"
+            ),
         ])
         .output();
     #[cfg(not(windows))]
     let output = std::process::Command::new("ps")
-        .args(["-C", "node", "-o", "pid,ppid,stat,wchan:32,time,etime,args"])
+        .args([
+            "--ppid",
+            &own_pid.to_string(),
+            "-o",
+            "pid,ppid,stat,wchan:32,time,etime,args",
+        ])
         .output();
     match output {
         Ok(output) => format!(

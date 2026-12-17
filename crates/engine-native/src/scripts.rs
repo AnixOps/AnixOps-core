@@ -227,17 +227,24 @@ impl NativeNodeScriptExecutor {
                 )
             }
         };
+        // The runner's stdout is drained on its own thread while the parent
+        // polls for exit, so a runner can never block on a full pipe, and the
+        // wait for end-of-stream stays under the same deadline: a stdout
+        // handle inherited by an unrelated process (Windows spawns share
+        // handles) must not hold the parent past the script budget.
+        let stdout_reader = child.stdout.take().map(|mut stdout| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let mut collected = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut stdout, &mut collected);
+                let _ = sender.send(collected);
+            });
+            receiver
+        });
         let started_at = Instant::now();
-        let output = loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_)) => match child.wait_with_output() {
-                    Ok(output) => break output,
-                    Err(_) => {
-                        return script_execution_failed(
-                            "native HTTP script runtime could not collect runner output",
-                        )
-                    }
-                },
+                Ok(Some(status)) => break status,
                 Ok(None) if started_at.elapsed() >= execution_timeout => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -252,6 +259,25 @@ impl NativeNodeScriptExecutor {
                     );
                 }
             }
+        };
+        let stdout = match stdout_reader {
+            Some(receiver) => {
+                let remaining = execution_timeout.saturating_sub(started_at.elapsed());
+                match receiver.recv_timeout(remaining.max(Duration::from_millis(100))) {
+                    Ok(stdout) => stdout,
+                    Err(_) => {
+                        return script_execution_failed(
+                            "native HTTP script runtime could not collect runner output",
+                        )
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        let output = std::process::Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
         };
         if !output.status.success() {
             return script_execution_failed(
