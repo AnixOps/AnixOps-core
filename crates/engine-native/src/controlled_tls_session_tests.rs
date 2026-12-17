@@ -680,7 +680,9 @@ fn quick_process_listing() -> String {
             .lines()
             .filter(|line| {
                 let line = line.to_ascii_lowercase();
-                line.contains("node") || line.contains("powershell") || line.contains("engine_native")
+                line.contains("node")
+                    || line.contains("powershell")
+                    || line.contains("engine_native")
             })
             .collect::<Vec<_>>()
             .join("\n"),
