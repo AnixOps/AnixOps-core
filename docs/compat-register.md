@@ -51,7 +51,7 @@
 
 组网 UDP 流收到真实目的端的端口不可达后，由 `engine-embedded/src/icmp.rs` 向本机来源回同族错误并重建引用（`tunnel.rs` 的流循环调用），该路径遵循 §14.1 UDP 行，无迁移期或移除条件。
 
-`outbound-mesh/src/node/registration/route.rs` 与 `routes/bidirectional.rs` 按 §17.2.9 和 §19.5 处理通告子网登记：B 声明 `external_bridge` 时 W 一律拒绝，名单核实留到后续版本。B 回 Error 3（没有 `MeshPathRpc`）按非桥接节点放行是依据原版节点没有桥接功能（§15.12），不是兼容分支；桥接名单下发 W 之后收紧该拒绝，届时在本文件登记。
+`outbound-mesh/src/node/registration/route.rs` 与 `routes/bidirectional.rs` 按 §17.2.9 和 §19.5 处理通告子网登记：B 声明 `external_bridge` 时 W 一律拒绝，名单核实留到后续版本。B 回 Error 3（没有 `MeshPathRpc`）按非桥接节点放行是依据原版节点没有桥接功能（§15.12），不是兼容分支；桥接名单下发 W 之后收紧该拒绝，届时在本文件登记。已知过渡风险：0.6 之前的桥接节点不认识字段 5，开着路径功能时应答里没有该字段、关着时回 Error 3，W 都会当作非桥接节点放行；只有 W 自己在该桥接的成员名单内时才会让其他成员借 W 的地址经桥接访问。移除条件：全部桥接节点升到 0.6（桥接节点由我方以 ansible 部署，升级时一并处理）。
 
 ## 版本承诺中的例外（不是代码，供移除时对照）
 
