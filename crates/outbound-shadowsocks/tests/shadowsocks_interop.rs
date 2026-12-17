@@ -4,6 +4,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -164,32 +165,71 @@ fn outbound(method: Method, server: SocketAddr, password: &str) -> Ss2022Outboun
     .expect("valid outbound")
 }
 
+/// Sends `payload_len` bytes through a fresh session and expects them echoed
+/// back, writing `write_step` and reading `read_step` bytes at a time. A
+/// stall reports how far each direction got and where the client stream
+/// stands, so a hang in CI shows which side stopped.
+async fn echo_once(
+    client: &Ss2022Outbound,
+    echo: SocketAddr,
+    payload_len: usize,
+    write_step: usize,
+    read_step: usize,
+) -> io::Result<()> {
+    let mut stream = client.connect_stream(&TargetAddr::Ip(echo)).await?;
+    let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+    let written_bytes = AtomicUsize::new(0);
+    let read_bytes = AtomicUsize::new(0);
+    let outcome = {
+        let (mut reader, mut writer) = tokio::io::split(&mut stream);
+        let expected = &payload;
+        let written_bytes = &written_bytes;
+        let read_bytes = &read_bytes;
+        let write = async move {
+            for piece in expected.chunks(write_step) {
+                writer.write_all(piece).await?;
+                written_bytes.fetch_add(piece.len(), Ordering::Relaxed);
+            }
+            writer.flush().await?;
+            Ok::<_, io::Error>(())
+        };
+        let read = async move {
+            let mut received = vec![0u8; expected.len()];
+            for piece in received.chunks_mut(read_step) {
+                reader.read_exact(piece).await?;
+                read_bytes.fetch_add(piece.len(), Ordering::Relaxed);
+            }
+            Ok::<_, io::Error>(received == *expected)
+        };
+        tokio::time::timeout(TIMEOUT, async { tokio::join!(write, read) }).await
+    };
+    let Ok((written, matched)) = outcome else {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "echo timed out: client wrote {} and read {} of {payload_len} bytes \
+                 (write step {write_step}, read step {read_step}); stream {stream:?}",
+                written_bytes.load(Ordering::Relaxed),
+                read_bytes.load(Ordering::Relaxed),
+            ),
+        ));
+    };
+    written?;
+    if !matched? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "echoed bytes differ",
+        ));
+    }
+    Ok(())
+}
+
 async fn echo_round_trip(method: Method, payload_len: usize) -> io::Result<()> {
     let password = test_key(method);
     let server = start_reference_server(method, &password).await;
     let echo = start_echo_server(None).await;
     let client = outbound(method, server, &password);
-
-    let mut stream = client.connect(&TargetAddr::Ip(echo)).await?;
-    let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
-    let (mut reader, mut writer) = tokio::io::split(&mut stream);
-    let expected = payload.clone();
-    let write = async move {
-        writer.write_all(&payload).await?;
-        writer.flush().await?;
-        Ok::<_, io::Error>(())
-    };
-    let read = async move {
-        let mut received = vec![0u8; expected.len()];
-        reader.read_exact(&mut received).await?;
-        Ok::<_, io::Error>(received == expected)
-    };
-    let (written, matched) = tokio::time::timeout(TIMEOUT, async { tokio::join!(write, read) })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "echo timed out"))?;
-    written?;
-    assert!(matched?, "echoed bytes differ for {}", method.name());
-    Ok(())
+    echo_once(&client, echo, payload_len, payload_len, payload_len).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -202,6 +242,32 @@ async fn aes_256_gcm_round_trips_multi_chunk_payload() {
     echo_round_trip(Method::Aes256Gcm, 300 * 1024)
         .await
         .unwrap();
+}
+
+/// The same echo, many times over with uneven write and read sizes. A rare
+/// stall in the session shows up here within one run instead of once in a
+/// few hundred CI runs; each session still has to echo every byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_multi_chunk_echoes_do_not_stall() {
+    const ROUNDS: usize = 30;
+    for method in [
+        Method::Aes128Gcm,
+        Method::Aes256Gcm,
+        Method::ChaCha20Poly1305,
+    ] {
+        let password = test_key(method);
+        let server = start_reference_server(method, &password).await;
+        let echo = start_echo_server(None).await;
+        let client = outbound(method, server, &password);
+        for round in 0..ROUNDS {
+            let payload_len = 64 * 1024 + (round * 7919) % 250_000;
+            let write_step = [payload_len, 8 * 1024, 1000, 65_536 + 1][round % 4];
+            let read_step = [payload_len, 4 * 1024 + 3, 8 * 1024, 100][(round / 4) % 4];
+            echo_once(&client, echo, payload_len, write_step, read_step)
+                .await
+                .unwrap_or_else(|err| panic!("{} round {round}: {err}", method.name()));
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
