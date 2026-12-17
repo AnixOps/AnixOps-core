@@ -78,3 +78,4 @@ R2 的门槛是绝对值，而托管 runner 的 CPU 快慢相差约 1.5 倍：PR
 - 修复前：抓包关 600 条短连接峰值 87.7 MiB，每批 200 条结束 2 s 后仍全部挂着（约 7 s 才归零）。原因是 netstack 的 `poll_shutdown` 要等套接字到 CLOSED：隧道先发 FIN 的连接要等对端 FIN 加 smoltcp 10 s TIME-WAIT，期间整条转发（出站、TLS、缓冲）和套接字的两个窗口都不释放。
 - `poll_shutdown` 改为 FIN 排队即完成、TIME-WAIT 保留 1 s：41.7 MiB，转发 2 s 内全部释放；一批里的套接字大多同时停在 1 s 的 TIME-WAIT 里。
 - TIME-WAIT 保留 100 ms（只等 smoltcp 的延迟 ACK）：抓包关 22.7 MiB、抓包开 25.1 MiB，门槛 32 MiB。
+- 2026-12-17 起的回退（v0.6.0-rc.1，e8da3fe9）：风暴峰值 32.1 MiB 超门槛。42 个 main / 发布提交的历史（11-25 至 12-17，约 140 次 F8 运行）里，同一提交在不同 runner 上峰值相差 5–8 MiB（例如 4f477e5f 之前 `short_http` 在 23.2–33.2 MiB 间摆动），与隧道进程的 CPU 总时间（`cpu_us`）强负相关（r = -0.82；CPU 1.3 s 的快 runner 均值 31.9 MiB，2.6 s 以上的慢 runner 均值 25.0 MiB）。原因是 TIME-WAIT 固定保留 100 ms，同时存在的套接字数 = 连接速率 × 保留时间，快机器每秒更多连接，每个多占 160 KiB（两个窗口 128 KiB + 两个 16 KiB 暂存）。改为保留 ACK 延迟 + 10 ms（20 ms），只够发出最后的 ACK，峰值不再随机器速度线性增长。
