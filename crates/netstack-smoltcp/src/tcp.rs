@@ -52,7 +52,8 @@ fn stream_buffer_size(window: u32) -> usize {
 /// Longest park of the socket loop when no socket has anything scheduled.
 const IDLE_PARK: Duration = Duration::from_secs(10);
 
-/// How long a socket stays in TIME-WAIT before it is removed.
+/// How long a socket stays in TIME-WAIT before it is removed, beyond the
+/// ACK delay: [`time_wait_linger`].
 ///
 /// smoltcp keeps TIME-WAIT for 10 s, and with it the socket's receive and
 /// send buffers (two windows, 128 KiB at the tunnel's default): every short
@@ -61,6 +62,13 @@ const IDLE_PARK: Duration = Duration::from_secs(10);
 /// towards its memory limit. Even 1 s kept ~30 MiB alive in a burst of 200
 /// connections at 16 at a time (capture-gates F8).
 ///
+/// The sockets lingering at any moment are the connection rate times the
+/// linger, so a fixed 100 ms made the peak depend on the machine's speed:
+/// ~1000 connections a second left ~100 sockets (~16 MiB) in TIME-WAIT, 600
+/// a second ~60 (the F8 peak went from 24 to 32 MiB between runners of the
+/// same class). The linger is therefore only as long as the final ACK
+/// takes: the ACK delay of the socket plus [`TIME_WAIT_MARGIN`].
+///
 /// The peer is the device's own TCP stack across the TUN interface, where
 /// segments are neither delayed nor duplicated, so the old-duplicate
 /// protection of TIME-WAIT buys nothing. The linger only lets smoltcp send
@@ -68,7 +76,17 @@ const IDLE_PARK: Duration = Duration::from_secs(10);
 /// ACK be lost, the peer's retransmitted FIN is answered with a RST, which a
 /// peer in LAST-ACK takes as the end of the connection: its application
 /// has already closed, so nothing is lost either way.
-const TIME_WAIT_LINGER: Duration = Duration::from_millis(100);
+const TIME_WAIT_MARGIN: Duration = Duration::from_millis(10);
+
+/// The TIME-WAIT linger of `socket`: its ACK delay plus [`TIME_WAIT_MARGIN`].
+///
+/// The ACK delay timer of the peer's FIN starts in the poll that took the
+/// FIN, which is the poll that first sees the socket in TIME-WAIT, and the
+/// socket is removed only after a poll at or past the linger, which sends
+/// every ACK that is due first. So the final ACK is out before the removal.
+fn time_wait_linger(socket: &TcpSocket) -> Duration {
+    socket.ack_delay().unwrap_or(Duration::ZERO) + TIME_WAIT_MARGIN
+}
 
 /// How long a socket made for a SYN may stay in LISTEN, once every queued
 /// frame has been handed to smoltcp, before it is removed.
@@ -142,7 +160,7 @@ struct SocketEntry {
     /// socket left LISTEN, never before: a socket in LISTEN takes a SYN from
     /// any source, so only then are its endpoints known.
     emitted: bool,
-    /// Once the socket is in TIME-WAIT, when it is removed ([`TIME_WAIT_LINGER`]).
+    /// Once the socket is in TIME-WAIT, when it is removed ([`time_wait_linger`]).
     time_wait_until: Option<Instant>,
     /// Once the stream was dropped, when the socket is reset ([`ORPHAN_LINGER`]).
     orphan_until: Option<Instant>,
@@ -541,12 +559,12 @@ impl TcpListenerRunner {
                 }
 
                 // Both sides have sent their FIN and ours is acknowledged:
-                // keep the socket only for TIME_WAIT_LINGER, not smoltcp's
+                // keep the socket only for `time_wait_linger`, not smoltcp's
                 // 10 s, so its buffers go back right away.
                 if socket.state() == TcpState::TimeWait {
                     let until = *entry
                         .time_wait_until
-                        .get_or_insert(before_poll + TIME_WAIT_LINGER);
+                        .get_or_insert(before_poll + time_wait_linger(socket));
                     if before_poll < until {
                         next_deadline = Some(next_deadline.map_or(until, |next| next.min(until)));
                     } else if socket.recv_queue() == 0
