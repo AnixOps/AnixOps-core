@@ -186,7 +186,7 @@ fn a_runtime_allowed_mesh_says_whether_it_runs_them() {
     }
     assert_eq!(
         ask(&runtime, json!({"cmd": "capabilities"})),
-        json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": features, "mesh_commands": if cfg!(feature = "mesh") { vec!["mesh_status", "mesh_join", "mesh_leave", "mesh_remove_network", "mesh_save_network", "mesh_managed_generation", "mesh_apply_managed_generation", "mesh_set_subnet_route", "mesh_set_dns", "mesh_set_paths", "mesh_set_bidirectional_waypoint", "mesh_set_policy", "mesh_set_relay", "mesh_engine_stop"] } else { vec![] }}})
+        json!({"capabilities": {"mesh": cfg!(feature = "mesh"), "mesh_features": features, "mesh_commands": if cfg!(feature = "mesh") { vec!["mesh_status", "mesh_join", "mesh_confirm", "mesh_abort", "mesh_leave", "mesh_remove_network", "mesh_save_network", "mesh_managed_generation", "mesh_apply_managed_generation", "mesh_set_subnet_route", "mesh_set_dns", "mesh_set_paths", "mesh_set_bidirectional_waypoint", "mesh_set_policy", "mesh_set_relay", "mesh_engine_stop"] } else { vec![] }}})
     );
 }
 

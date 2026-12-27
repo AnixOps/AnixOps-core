@@ -771,10 +771,28 @@ pub(crate) const LOCAL_PROXY_MESH_SECTIONS: &[(&str, &str)] =
 /// than `unsupported`), listed as `capabilities.mesh_commands` so that a
 /// client shows a control only when its command is there
 /// (`mesh-status.md`): `mesh_set_paths` for a network's custom paths and
-/// `mesh_set_policy` for its route policy. Empty when the engine is built
-/// without the `mesh` feature.
+/// `mesh_set_policy` for its route policy. `mesh_confirm` and `mesh_abort`
+/// are answered by this crate and say that `mesh_join` takes `staged`
+/// (暂存加入). Empty when the engine is built without the `mesh` feature.
 #[cfg(feature = "mesh")]
-pub const MESH_COMMANDS: &[&str] = outbound_mesh::outbound::control::COMMANDS;
+pub const MESH_COMMANDS: &[&str] = &[
+    "mesh_status",
+    "mesh_join",
+    "mesh_confirm",
+    "mesh_abort",
+    "mesh_leave",
+    "mesh_remove_network",
+    "mesh_save_network",
+    "mesh_managed_generation",
+    "mesh_apply_managed_generation",
+    "mesh_set_subnet_route",
+    "mesh_set_dns",
+    "mesh_set_paths",
+    "mesh_set_bidirectional_waypoint",
+    "mesh_set_policy",
+    "mesh_set_relay",
+    "mesh_engine_stop",
+];
 
 /// Every `mesh_*` command this engine runs: none, built without the `mesh`
 /// feature.
@@ -985,6 +1003,14 @@ mod feature_control_tests {
     fn ask_host(request: &str, host: &LocalProxyMeshCapabilities<'_>) -> Option<Value> {
         feature_control_with_mesh_adapter(request.as_bytes(), false, Some(host))
             .map(|answer| serde_json::from_slice(&answer.unwrap()).unwrap())
+    }
+
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn mesh_commands_are_the_engines_plus_the_staged_answers() {
+        let mut expected = outbound_mesh::outbound::control::COMMANDS.to_vec();
+        expected.splice(2..2, ["mesh_confirm", "mesh_abort"]);
+        assert_eq!(MESH_COMMANDS, expected);
     }
 
     #[test]

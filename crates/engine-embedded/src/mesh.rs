@@ -15,26 +15,34 @@
 //! `mesh_save_network` and `mesh_join` start the engine when none runs; the
 //! runtime that answered them then holds it until it stops, so that a
 //! network saved while only the proxy runs keeps running.
+//!
+//! A host that has to install routes before the mesh may claim them joins
+//! with `"staged": true` ([`staged`]).
 
 use std::collections::BTreeMap;
-use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use engine_outbound::registry::OutboundRegistry;
-use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpOutbound, UdpFlow};
 use outbound_mesh::dns::message::Transport;
 use outbound_mesh::outbound::control;
 use outbound_mesh::outbound::engine::{EngineHold, EngineSlot, MeshEngine, GRACE};
-use outbound_mesh::outbound::MeshFactory;
+use outbound_mesh::outbound::{MeshFactory, MeshOutbound};
 use outbound_mesh::{IpNet, MeshSettings, TYPE_NAME};
 use serde_json::{json, Value};
 
 use crate::config::OutboundConfig;
 use crate::connections::MeshDns;
-use crate::routing::{mesh_route_info, MeshRoute, RouteInfo, RoutedOutbound};
+use crate::routing::{MeshRoute, RoutedOutbound};
 use crate::{RuntimeError, RuntimeErrorCode};
+
+mod capture;
+mod staged;
+
+pub(crate) use capture::TunnelRouteCapture;
+use capture::{blocked, CANDIDATE, WITHDRAWN};
+use staged::Verdict;
 
 /// The mesh engine of this process.
 static SLOT: EngineSlot = EngineSlot::new(GRACE);
@@ -60,180 +68,6 @@ pub(crate) struct MeshBinding {
     answers_dns: AtomicBool,
     /// Prefixes a still-live tunnel may have installed from a status reply.
     captured: TunnelRouteCapture,
-}
-
-thread_local! {
-    /// Capture tables whose read guard this thread holds inside
-    /// `guard_ordinary`, with the view that guard has of each.
-    static HELD: std::cell::RefCell<Vec<(usize, CapturedMeshRoutes)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Retained by a native tunnel across successive runtimes. Ordinary runtimes
-/// create a fresh capture so a definitively stopped tunnel leaves no policy.
-#[derive(Clone, Default)]
-pub(crate) struct TunnelRouteCapture(Arc<RwLock<CapturedMeshRoutes>>);
-
-impl TunnelRouteCapture {
-    fn read(&self) -> RwLockReadGuard<'_, CapturedMeshRoutes> {
-        self.0
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn write(&self) -> RwLockWriteGuard<'_, CapturedMeshRoutes> {
-        self.0
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn remember_for_test(&self, routes: &[IpNet]) {
-        assert!(self.write().remember(routes));
-    }
-
-    /// The identity of this table for the re-entrancy marker.
-    fn key(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
-    }
-
-    /// The table as the read guard this thread already holds sees it, if any.
-    fn held_by_this_thread(&self) -> Option<CapturedMeshRoutes> {
-        let key = self.key();
-        HELD.with(|held| {
-            held.borrow()
-                .iter()
-                .rev()
-                .find(|(held_key, _)| *held_key == key)
-                .map(|(_, snapshot)| snapshot.clone())
-        })
-    }
-
-    pub(crate) fn protects(&self, address: IpAddr) -> bool {
-        // Inside `guard_ordinary` on this thread the read guard is already
-        // held, so a second `read()` could block behind a waiting writer that
-        // in turn waits for the outer guard. Use what the outer guard sees.
-        match self.held_by_this_thread() {
-            Some(snapshot) => snapshot.contains(address),
-            None => self.read().contains(address),
-        }
-    }
-
-    /// Fence the nonblocking I/O operation itself, running it while the
-    /// capture table's read lock is held, so a route published concurrently
-    /// waits until the operation returns and is checked by the next one.
-    ///
-    /// Re-entrance: the operation is a synchronous poll that may check the
-    /// fence again (a queued write's own fence, `protects`, the route
-    /// closure) on this same thread. Taking a second read lock then could
-    /// block behind a writer queued after the outer guard, which waits for
-    /// the outer guard, which waits for the nested read: a deadlock. So the
-    /// outer call records the table it holds in a thread-local marker, and a
-    /// nested check on this thread reuses the outer guard's view instead of
-    /// calling `read()` again. Writers stay blocked until the outer guard
-    /// drops, so that view is exactly what a second read would return.
-    ///
-    /// No `.await` is ever inside this scope: `operation` is one synchronous
-    /// poll and the guard and marker are dropped when it returns (also on
-    /// unwind). Another task on this thread can only run after this poll
-    /// returned to the executor, by which time the marker is gone; so a
-    /// std lock guard never lives across a suspension point, and the marker
-    /// can never be seen by an unrelated task. The caller must never wait
-    /// for progress inside `operation`.
-    pub(crate) fn guard_ordinary(&self, address: IpAddr, operation: &mut dyn FnMut()) -> bool {
-        if let Some(snapshot) = self.held_by_this_thread() {
-            if snapshot.contains(address) {
-                return false;
-            }
-            operation();
-            return true;
-        }
-        let captured = self.read();
-        if captured.contains(address) {
-            return false;
-        }
-        struct Marker;
-        impl Drop for Marker {
-            fn drop(&mut self) {
-                HELD.with(|held| {
-                    held.borrow_mut().pop();
-                });
-            }
-        }
-        HELD.with(|held| held.borrow_mut().push((self.key(), captured.clone())));
-        let _marker = Marker;
-        operation();
-        true
-    }
-
-    pub(crate) fn withdrawn_flow(
-        &self,
-        target: &TargetAddr,
-    ) -> Option<(RouteInfo, Arc<dyn TcpOutbound>)> {
-        let TargetAddr::Ip(address) = target else {
-            return None;
-        };
-        self.protects(address.ip()).then(|| {
-            (
-                mesh_route_info("mesh-withdrawn".to_owned()),
-                Arc::new(WithdrawnMeshRoute) as Arc<dyn TcpOutbound>,
-            )
-        })
-    }
-}
-
-const MAX_CAPTURED_MESH_ROUTES: usize = 4096;
-
-#[derive(Default, Clone)]
-struct CapturedMeshRoutes(Arc<Vec<IpNet>>);
-
-impl CapturedMeshRoutes {
-    fn remember(&mut self, routes: &[IpNet]) -> bool {
-        if routes.is_empty() {
-            return true;
-        }
-        let mut next = self.0.as_ref().clone();
-        for range in routes {
-            if next.iter().any(|existing| existing.covers(range)) {
-                continue;
-            }
-            next.retain(|existing| !range.covers(existing));
-            next.push(*range);
-        }
-        if next.len() > MAX_CAPTURED_MESH_ROUTES {
-            return false;
-        }
-        self.0 = Arc::new(next);
-        true
-    }
-
-    fn contains(&self, address: IpAddr) -> bool {
-        let address = address.to_canonical();
-        self.0.iter().any(|net| net.contains(address))
-    }
-}
-
-struct WithdrawnMeshRoute;
-
-impl TcpOutbound for WithdrawnMeshRoute {
-    fn protocol(&self) -> &'static str {
-        TYPE_NAME
-    }
-
-    fn connect<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
-        Box::pin(async { Err(withdrawn_mesh_route()) })
-    }
-
-    fn open_udp<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, io::Result<UdpFlow>> {
-        Box::pin(async { Err(withdrawn_mesh_route()) })
-    }
-}
-
-fn withdrawn_mesh_route() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotConnected,
-        "captured mesh route was withdrawn",
-    )
 }
 
 /// The registry of an engine a runtime looked up for a command.
@@ -339,15 +173,7 @@ impl MeshBinding {
             let route = SLOT
                 .current()
                 .and_then(|engine| engine.registry().route_for(address));
-            match route {
-                Some((network, Some(node))) => Some(MeshRoute::Managed(network, Arc::new(node))),
-                _ if captured.protects(address) => Some(MeshRoute::Managed(
-                    "mesh-withdrawn".to_owned(),
-                    Arc::new(WithdrawnMeshRoute),
-                )),
-                Some((network, None)) => tags.get(&network).cloned().map(MeshRoute::Profile),
-                None => None,
-            }
+            choose_route(route, &captured, address, &tags)
         }));
     }
 
@@ -429,47 +255,66 @@ impl MeshBinding {
                 "error": {"code": "unsupported", "detail": "managed generation requires a running routed mesh tunnel"}
             })));
         }
+        if let Some(answer) = self.staged_control(&name, request, managed_routing) {
+            return Some(encode(&answer));
+        }
         let request = control::parse(request)?;
+        let answer = self.run(&name, request, managed_routing);
+        self.after_command(&name, &answer);
+        Some(encode(&answer))
+    }
+
+    /// Runs one parsed mesh command and publishes its answer.
+    fn run(&self, name: &str, request: control::Request, managed_routing: bool) -> Value {
         // The engine is looked up once the arguments are checked: a
         // malformed `mesh_save_network` starts nothing.
         // Capture must precede registry locks, including when ordinary
         // outbounds consult the mesh while polling their underlying I/O.
-        let mut captured = matches!(
-            name.as_str(),
-            "mesh_status" | "mesh_apply_managed_generation"
-        )
-        .then(|| self.captured.write());
+        let mut captured = matches!(name, "mesh_status" | "mesh_apply_managed_generation")
+            .then(|| self.captured.write());
+        let mut managed = Vec::new();
         let answer = control::answer_with_managed_routes(
             request,
-            |starts| {
-                if !starts {
-                    return SLOT.current().map(Engine);
-                }
-                // The engine this runtime held stopped meanwhile (the user
-                // closed the VPN through another runtime): start a new one,
-                // once.
-                let engine = match self.engine() {
-                    Some(engine) if engine.is_stopped() => {
-                        lock(&self.hold).take();
-                        self.engine()
-                    }
-                    engine => engine,
-                };
-                engine.map(Engine)
-            },
+            |starts| self.engine_for(starts),
             |routes| {
                 if !routes.is_empty() && !managed_routing {
                     return Err(control::ManagedRouteCaptureError::UnroutedTunnel);
                 }
+                managed = routes.to_vec();
                 captured
                     .as_mut()
                     .expect("route commands hold the capture writer")
-                    .remember(routes)
+                    .capture_published(routes)
                     .then_some(())
                     .ok_or(control::ManagedRouteCaptureError::HistoryFull)
             },
         );
-        Some(encode(&self.without_unanswered_dns(answer)))
+        let mut answer = self.without_unanswered_dns(answer);
+        if name == "mesh_status" {
+            if let Some(captured) = captured.as_mut() {
+                captured.stage_mut().publish(&mut answer, &managed);
+            }
+        }
+        answer
+    }
+
+    /// The engine a command uses: the running one, or for a command that
+    /// `starts` a network, one this runtime holds.
+    fn engine_for(&self, starts: bool) -> Option<Engine> {
+        if !starts {
+            return SLOT.current().map(Engine);
+        }
+        // The engine this runtime held stopped meanwhile (the user
+        // closed the VPN through another runtime): start a new one,
+        // once.
+        let engine = match self.engine() {
+            Some(engine) if engine.is_stopped() => {
+                lock(&self.hold).take();
+                self.engine()
+            }
+            engine => engine,
+        };
+        engine.map(Engine)
     }
 
     /// `answer` with `tunnel.dns` set to `null` when the runtime's tunnel
@@ -499,6 +344,29 @@ impl MeshBinding {
         // A network saved while only the proxy runs needs them too.
         start_readers(&engine);
         Some(engine)
+    }
+}
+
+/// Where a flow to `address` goes, `route` being the mesh engine's answer for
+/// it: the mesh, nowhere (withdrawn, or not yet confirmed by the host), or
+/// `None` for the profile's rules.
+fn choose_route(
+    route: Option<(String, Option<MeshOutbound>)>,
+    captured: &TunnelRouteCapture,
+    address: IpAddr,
+    tags: &BTreeMap<String, String>,
+) -> Option<MeshRoute> {
+    let verdict = captured.verdict(address);
+    match route {
+        Some(_) if verdict == Verdict::Awaiting => Some(blocked(CANDIDATE)),
+        Some((network, Some(node))) if verdict == Verdict::Open => {
+            Some(MeshRoute::Managed(network, Arc::new(node)))
+        }
+        _ if captured.protects(address) => Some(blocked(WITHDRAWN)),
+        Some((network, None)) if verdict == Verdict::Open => {
+            tags.get(&network).cloned().map(MeshRoute::Profile)
+        }
+        _ => None,
     }
 }
 
@@ -785,7 +653,8 @@ fn encode(answer: &Value) -> Result<Vec<u8>, RuntimeError> {
 mod tests {
     use super::*;
     use crate::connections::OrdinaryRouteGuard;
-    use engine_outbound::TcpDialer;
+    use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpDialer, TcpOutbound, UdpFlow};
+    use std::io;
     use std::task::Poll;
 
     fn outbound_settings(address: &str) -> engine_outbound::registry::Settings {
@@ -835,7 +704,7 @@ mod tests {
                     // read can no longer be taken. Where the platform lets
                     // readers pass a queued writer, this just times out.
                     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                    while probe.0.try_read().is_ok() && std::time::Instant::now() < deadline {
+                    while probe.readable_for_test() && std::time::Instant::now() < deadline {
                         std::thread::yield_now();
                     }
                     // Nested checks on this thread while the writer waits.
