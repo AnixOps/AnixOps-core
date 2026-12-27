@@ -62,7 +62,9 @@ typedef void (*NetworkCorePacketBatchWriter)(void *context, const NetworkCorePac
 
 uint32_t networkcore_ios_abi_version(void);
 uint32_t networkcore_ios_schema_version(void);
-/* 7: mesh control. 8: route capture handoff within an existing native tunnel. */
+/* 7: mesh control. 8: route capture handoff within an existing native tunnel.
+ * 9: staged mesh join (runtime_control: mesh_join with "staged", mesh_confirm, mesh_abort,
+ * "candidate" in mesh_status). */
 uint32_t networkcore_ios_feature_set_version(void);
 
 int32_t networkcore_ios_runtime_init(const uint8_t *config, size_t config_len, NetworkCoreRuntime **out_handle);
@@ -84,6 +86,11 @@ int32_t networkcore_ios_runtime_stop_tunnel(NetworkCoreRuntime *handle);
 int32_t networkcore_ios_runtime_collect_status(NetworkCoreRuntime *handle, NetworkCoreBuffer *out);
 /* Runtime control (feature set 2): one JSON request {"cmd": ...} in, one JSON answer in `out`.
  * Commands: traffic, connections, close_connection {id}, close_all. See src/control.rs.
+ * Mesh commands: docs/architecture/mesh-status.md. With allow_mesh, a host that has to install
+ * routes before the mesh may claim them sends {"cmd":"mesh_join","network":N,"staged":true}, installs
+ * the returned candidate's routes and DNS, then {"cmd":"mesh_confirm","generation":G} (or
+ * mesh_abort). Unconfirmed destinations are refused to proxied flows only: packets that never
+ * enter the tunnel are not affected.
  * Returns NETWORKCORE_IOS_ERR_INVALID_ARGUMENT for a request that is longer than 4096 bytes,
  * not JSON, or not a known command. path_latency blocks the calling thread while it waits for the
  * network, but other calls on the handle (packets, control) are served meanwhile. */

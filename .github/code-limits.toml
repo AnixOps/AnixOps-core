@@ -214,7 +214,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/engine-embedded/src/mesh.rs"
-baseline = 1671
+baseline = 1540
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 

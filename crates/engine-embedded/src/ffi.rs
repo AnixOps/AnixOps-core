@@ -28,7 +28,9 @@ pub const NETWORKCORE_IOS_SCHEMA_VERSION: u32 = crate::config::CONFIG_SCHEMA_VER
 /// (from 0.3.0-rc.2). The version does not change with the `mesh` feature
 /// or `allow_mesh`: clients read `capabilities.mesh` for that. 8 adds the
 /// local route capture handoff when replacing a runtime in a native tunnel.
-pub const NETWORKCORE_IOS_FEATURE_SET_VERSION: u32 = 8;
+/// 9 adds the staged mesh join: `mesh_join` with `staged`, `mesh_confirm`,
+/// `mesh_abort` and `candidate` in `mesh_status`.
+pub const NETWORKCORE_IOS_FEATURE_SET_VERSION: u32 = 9;
 
 pub const NETWORKCORE_IOS_OK: i32 = 0;
 pub const NETWORKCORE_IOS_ERR_ARTIFACT_MISSING: i32 = 1;

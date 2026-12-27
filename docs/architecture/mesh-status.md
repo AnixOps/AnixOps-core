@@ -303,6 +303,8 @@ Agent 自己产生、上报面板的告警（不经内核），与内核给出�
 |---|---|---|
 | `mesh_status` | `network`（可省略，见「快照」） | 0.3 |
 | `mesh_join` / `mesh_leave` | `network` | 0.3 |
+| `mesh_join`（暂存） | `network`、`staged: true`（仅嵌入式引擎，见「暂存加入」） | 能力集 9 |
+| `mesh_confirm` / `mesh_abort` | `generation`（仅嵌入式引擎，见「暂存加入」） | 能力集 9 |
 | `mesh_engine_stop` | 无；用户关闭 VPN 时在停止隧道前发送，立即停止组网引擎（仅嵌入式引擎，见「隧道生命周期」）；应答 `{"ok":true,"stopped":布尔}`，`stopped` 为 `false` 表示另一份运行中的 profile 仍持有组网引擎 | 0.3 |
 | `mesh_save_network` | `config`：`config_version: 1` 网络配置（见 `mesh-module.md`；密钥由钥匙串注入） | 0.3 |
 | `mesh_remove_network` | `network` | 0.3 |
@@ -336,3 +338,15 @@ Agent 自己产生、上报面板的告警（不经内核），与内核给出�
 - 私钥只由运行引擎的进程注入（#408）：引擎无法分辨 `mesh_save_network` 的配置来自哪个进程，网络扩展、VPN 服务收到 App 经进程间通道转来的、带 `node.private_key` 的配置时应拒绝，只用自己专用安全存储中的私钥填入。
 - `mesh_set_subnet_route` 的 `cidr` 须为主机位为零的网段。
 - `mesh_set_dns` 自 0.3.1 起可用（0.3.0 返回 `unsupported`）。覆盖只保存在运行中的组网引擎里，引擎停止后清除；按网络设置的覆盖随网络一起删除（`mesh_remove_network`，或未保存的网络被 profile 撤下），该网络以后再加入时只继承对全部网络的覆盖。没有组网引擎运行时返回 `not_found`，不启动引擎。managed 网络等待 `native_keys` 期间，驱动不处理 `dns` 的变化，新取值在驱动开始运行后生效（快照的 `dnsEnabled`、`dnsSuffix` 已显示新值）。上表 0.4、0.5 中尚未列入能力的命令（`mesh_set_host_mode`、`mesh_join_credential` 等）与未知的 `mesh_*` 命令返回 `unsupported`。
+
+#### 暂存加入
+
+供须先把系统路由装好、组网才可认领范围的宿主使用。`capabilities.mesh_commands` 列出 `mesh_confirm`、`mesh_abort` 表示支持；不支持的内核对带 `staged` 的 `mesh_join` 返回 `invalid_argument`。不带 `staged`（或 `staged: false`）的 `mesh_join` 与从未暂存过的隧道上的全部应答不变。
+
+- `{"cmd":"mesh_join","network":"office","staged":true}` 要求运行中的路由模式组网隧道，否则返回 `unsupported`。成功应答 `{"ok":true,"candidate":候选或 null}`；`null` 表示该网络没有扩大已确认的范围。
+- 候选为 `{"generation":1,"routes":["10.144.0.0/24"],"addresses":[],"dns":{"servers":["198.18.0.2","fd00:4e43::2"],"matchDomains":["mesh.internal"]}}`，字段含义同 `tunnel`，是宿主应装入的完整范围（含已确认部分）；`dns` 可为 `null`。
+- 首次暂存加入起，本条原生隧道（含其中的运行时替换）一直处于暂存模式：`mesh_status` 的 `tunnel` 只给出已确认部分，并多一个 `candidate` 字段（候选或 `null`）。对端通告扩大范围同样进入候选；范围缩小直接反映到 `tunnel`。进入暂存模式前 `mesh_status` 已给出的范围视为已确认。
+- `{"cmd":"mesh_confirm","generation":1}`：宿主已装好该代次的设置。`{"cmd":"mesh_abort","generation":1}`：放弃该候选，由本候选的暂存加入启动的网络随之退出，已确认范围保留；放弃的部分不再提出，也不再阻断（按规则走），直到下一次 `mesh_join`。两者成功应答 `{"ok":true}`；没有候选返回 `not_found`，代次不是当前候选返回 `stale_candidate`（重新读 `mesh_status`），缺少 `generation` 返回 `invalid_argument`。
+- 确认前，经引擎代理或进入隧道、目的地址落在候选范围内的连接被拒绝（连接列表出站为 `mesh-candidate`），不改走普通出站；候选新增的内网域名后缀下的域名目标同样被拒绝。新通告的地址在宿主读到 `mesh_status` 之前就已被拒绝，新域名后缀与已建立的普通连接要到读到之后。隧道内的组网 DNS 仍应答这些名字，查询不外发。
+- 限制：从不进入隧道、也不经引擎代理的数据包，内核无法拦截；本接口不能单独封住系统拒绝安装路由时的流量。
+- 用户退出或移除网络后，不再有网络路由的范围失去确认，以后重新出现时须再次确认。
