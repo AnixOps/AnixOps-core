@@ -16,6 +16,9 @@ use std::sync::Arc;
 use node_runtime::{api, default_registry, Node, NodeConfig};
 
 fn main() -> ExitCode {
+    // Standard output carries the program's own lines, so warnings go to
+    // standard error.
+    transport_tls::print_warnings_to_stderr();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("version") | Some("--version") => {

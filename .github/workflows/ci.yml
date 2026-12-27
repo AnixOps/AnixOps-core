@@ -612,6 +612,10 @@ jobs:
       - name: Merge queue contracts
         run: bash .github/scripts/test-ci-merge-queue.sh
 
+      # The script of extended-checks-report.yml against a stand-in gh.
+      - name: Post-merge report contracts
+        run: bash .github/scripts/test-post-merge-report.sh
+
   policy-full:
     name: Repository policy
     runs-on: ubuntu-latest

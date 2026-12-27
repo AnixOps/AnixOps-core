@@ -3,6 +3,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -56,10 +58,10 @@ async fn start_reference_server(method: AeadMethod) -> SocketAddr {
                     Ok(Address::SocketAddress(addr)) => addr,
                     _ => return,
                 };
-                let Ok(mut upstream) = TcpStream::connect(target).await else {
+                let Ok(upstream) = TcpStream::connect(target).await else {
                     return;
                 };
-                let _ = tokio::io::copy_bidirectional(&mut session, &mut upstream).await;
+                let _ = common::relay(session, upstream).await;
             });
         }
     });

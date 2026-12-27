@@ -4,9 +4,10 @@ name: Post-merge report
 # (docs/ci-cd-policy.md「分层 CI」): "Extended checks" and "Mesh end-to-end", on every push
 # to main and on the nightly schedule. A failed run opens an issue (label
 # post-merge-failure) that names the pull request that brought the commit and the
-# commits since the last green run; a further failed run comments on it; the next green
-# run comments and closes it. One open issue per workflow. Manual, pull request, tag and
-# release/* runs are watched by whoever started them.
+# commits since the last green run; when that green run was on the same commit, it says
+# the code is unchanged and names no pull request. A further failed run comments on the
+# issue; the next green run comments and closes it. One open issue per workflow. Manual,
+# pull request, tag and release/* runs are watched by whoever started them.
 #
 # This is a separate workflow because extended-checks.yml is also called by ci.yml, whose
 # permissions do not include issues: write, and a called workflow may not ask for more.
@@ -82,19 +83,12 @@ jobs:
             exit 0
           fi
 
-          # The pull request that brought this commit: the merged pull request the API
-          # links to it, else the "(#N)" a squash merge puts in the subject.
-          pr="$(gh api --method GET "repos/${REPOSITORY}/commits/${RUN_SHA}/pulls" \
-            --jq '[.[] | select(.merged_at != null)] | first | .number // empty' 2>/dev/null || true)"
-          subject="$(gh api "repos/${REPOSITORY}/commits/${RUN_SHA}" --jq '.commit.message | split("\n")[0]')"
-          if [[ -z "${pr}" ]]; then
-            pr="$(sed -nE 's/.*\(#([0-9]+)\)[[:space:]]*$/\1/p' <<< "${subject}")"
-          fi
-
           # Suspects: commits since the last green run of this workflow on main.
-          green_sha="$(gh api --method GET "repos/${REPOSITORY}/actions/workflows/${WORKFLOW_ID}/runs" \
+          green="$(gh api --method GET "repos/${REPOSITORY}/actions/workflows/${WORKFLOW_ID}/runs" \
             -f branch=main -f status=success -f per_page=50 \
-            --jq '[.workflow_runs[] | select((.event == "push" or .event == "schedule") and .created_at < "'"${RUN_CREATED}"'")] | first | .head_sha // empty' 2>/dev/null || true)"
+            --jq '[.workflow_runs[] | select((.event == "push" or .event == "schedule") and .created_at < "'"${RUN_CREATED}"'")] | first | if . == null then empty else .head_sha + " " + .html_url end' 2>/dev/null || true)"
+          green_sha="${green%% *}"
+          green_url="${green#* }"
           suspects=""
           if [[ -n "${green_sha}" && "${green_sha}" != "${RUN_SHA}" ]]; then
             suspects="$(gh api --method GET "repos/${REPOSITORY}/compare/${green_sha}...${RUN_SHA}" \
@@ -105,25 +99,43 @@ jobs:
             -f filter=latest -f per_page=100 \
             --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")')"
 
-          if [[ -n "${pr}" ]]; then
-            pr_text="PR #${pr}"
-            pr_line="Introduced by (most likely): #${pr}"
+          if [[ "${green_sha}" == "${RUN_SHA}" ]]; then
+            # The same commit has passed: no pull request is to blame.
+            title_text="${RUN_SHA:0:9}，代码未变"
+            cause_line="The code is unchanged: this commit passed before (${green_url}). Suspect a change in an external dependency or an intermittent failure."
           else
-            pr_text="${RUN_SHA:0:9}"
-            pr_line="No pull request found for this commit."
+            # The pull request that brought this commit: the merged pull request the API
+            # links to it, else the "(#N)" a squash merge puts in the subject.
+            pr="$(gh api --method GET "repos/${REPOSITORY}/commits/${RUN_SHA}/pulls" \
+              --jq '[.[] | select(.merged_at != null)] | first | .number // empty' 2>/dev/null || true)"
+            subject="$(gh api "repos/${REPOSITORY}/commits/${RUN_SHA}" --jq '.commit.message | split("\n")[0]')"
+            if [[ -z "${pr}" ]]; then
+              pr="$(sed -nE 's/.*\(#([0-9]+)\)[[:space:]]*$/\1/p' <<< "${subject}")"
+            fi
+            if [[ -n "${pr}" ]]; then
+              title_text="PR #${pr}"
+              cause_line="Introduced by (most likely): #${pr}"
+            else
+              title_text="${RUN_SHA:0:9}"
+              cause_line="No pull request found for this commit."
+            fi
           fi
           {
             echo "${marker}"
             echo "${WORKFLOW_NAME} failed on \`main\` at \`${RUN_SHA}\` (${RUN_EVENT} run): ${RUN_URL}"
             echo
-            echo "${pr_line}"
+            echo "${cause_line}"
             echo
             echo "Failed jobs: ${failed:-none reported}"
             echo
-            if [[ -n "${suspects}" ]]; then
+            if [[ "${green_sha}" == "${RUN_SHA}" ]]; then
+              echo "Last green run: ${green_sha:0:9} (the same commit), ${green_url}"
+            elif [[ -n "${suspects}" ]]; then
               echo "Commits since the last green run (${green_sha:0:9}):"
               echo
               echo "${suspects}"
+            elif [[ -n "${green_sha}" ]]; then
+              echo "Last green run: ${green_sha:0:9}, ${green_url}; the commits since then could not be listed."
             else
               echo "Last green run: not found among the recent runs, so the suspect commits are unknown."
             fi
@@ -137,7 +149,7 @@ jobs:
             echo "Commented on issue #${existing}."
           else
             number="$(gh api --method POST "repos/${REPOSITORY}/issues" \
-              -f title="合并后检查失败：${WORKFLOW_NAME}（${pr_text}）" \
+              -f title="合并后检查失败：${WORKFLOW_NAME}（${title_text}）" \
               -F body=@"${RUNNER_TEMP}/body.md" -f "labels[]=${label}" --jq .number)"
             echo "Opened issue #${number}."
           fi

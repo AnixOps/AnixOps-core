@@ -12,12 +12,13 @@
 //! server's leaf certificate with or without `insecure`: with it they take
 //! WebPKI's place, without it they come on top of it. `insecure` without a
 //! pin accepts any certificate, so building such a client logs a warning,
-//! once per server name.
+//! once per server name. Programs print it with [`print_warnings_to_stderr`].
 //!
 //! Sessions resume: every configuration keeps tickets in a [`TicketStore`],
 //! and a [`TlsConnector`] counts its handshakes and how many of them
 //! resumed ([`TlsStats`]).
 
+mod stderr;
 pub mod tickets;
 
 use std::collections::BTreeSet;
@@ -36,6 +37,7 @@ use rustls::{
     SignatureScheme,
 };
 
+pub use stderr::{print_warnings_to_stderr, warning_subscriber};
 pub use tickets::TicketStore;
 
 /// TLS settings of one outbound.

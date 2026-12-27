@@ -3,6 +3,11 @@ fn main() {
     let (format, response) = match parsed {
         Ok(command) => {
             let format = command.format();
+            // With `--format json` a failure is one JSON document on standard
+            // error, which a warning line would break.
+            if format == networkcore_linux::OutputFormat::Text {
+                transport_tls::print_warnings_to_stderr();
+            }
             let platform = platform_linux::ReadOnlyLinuxPlatformCapabilityService::new(
                 platform_linux::HostLinuxReadOnlyProbe::new(),
             );

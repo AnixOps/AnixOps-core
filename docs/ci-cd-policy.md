@@ -192,6 +192,7 @@ tag、`release/*` 和手动触发均不复用队列结果。夜间运行（`work
    - `extended-checks-report.yml`（`Post-merge report`）：`main` 上的 push 或 schedule run 失败时，找出引入该提交的 PR（`commits/{sha}/pulls`，
      退而取 squash 标题里的 `(#N)`），与同一工作流上一次成功的 run 比较列出嫌疑提交，开一个带标签 `post-merge-failure`、标题含工作流名与 PR 号的
      issue（每个工作流同时只有一个打开的 issue，后续失败在其下评论）；之后同一工作流在 `main` 上变绿时评论并关闭。规则：**当天修根因**。
+     上一次成功的 run 与失败的 run 是同一提交时，正文写明代码未变、疑似外部依赖变化或偶发失败，标题不带 PR 号（`test-post-merge-report.sh` 覆盖）。
      该工作流与 `extended-checks.yml` 分开，因为后者还被 `ci.yml` 调用，而被调用的工作流不能申请调用方没有的 `issues: write`。
 3. **发布前全绿层（任何 tag，含 rc 与正式版）**：`release-tag.yml` 的 `Verify release candidate`（`release-tag.sh` 的 `check_extended_checks`）要求
    在发布提交上存在 `Extended checks` 与 `Mesh end-to-end` 的 run 且最新一次为 `completed` / `success`；没有 run 或最新一次失败都会以 `::error::` 失败，

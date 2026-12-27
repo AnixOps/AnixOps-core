@@ -104,6 +104,7 @@ dependencies = [
  "node-runtime",
  "serde_json",
  "tokio",
+ "transport-tls",
 ]
 
 [[package]]
@@ -2254,6 +2255,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "signal-hook",
+ "transport-tls",
 ]
 
 [[package]]
