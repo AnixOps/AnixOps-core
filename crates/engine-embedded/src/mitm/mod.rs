@@ -86,7 +86,7 @@ use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use self::body::{
-    body_reservation, decoded_for_rules, hold_body, keep_streamed_body_headers,
+    body_reservation, decoded_for_rules, hold_body, is_interim, keep_streamed_body_headers,
     response_body_reservation, Unheld,
 };
 use self::http1::{Conn, Framing, Head};
@@ -830,11 +830,25 @@ impl MitmEngine {
             // the exchange ends (the request body is kept for the response
             // phase).
             let mut request_held = http2::Held::new(&self.held_bodies);
+            // A held body is read before the origin is asked, so the `100
+            // Continue` its client waits for is answered here (RFC 9110
+            // section 10.1.1).
+            let mut continued = !stream_request
+                && version == "HTTP/1.1"
+                && request.has_token("Expect", "100-continue");
             let held = if stream_request {
                 Err(Unheld::unread(request_framing))
             } else {
                 let reservation = body_reservation(request_framing);
-                hold_body(&mut client, request_framing, reservation, &mut request_held).await?
+                let held = &mut request_held;
+                hold_body(
+                    &mut client,
+                    request_framing,
+                    reservation,
+                    held,
+                    &mut continued,
+                )
+                .await?
             };
             // `unheld`: only the head is planned and the body goes on as it
             // arrives.
@@ -914,6 +928,9 @@ impl MitmEngine {
                     headers.push(("Content-Length".to_string(), report.body.len().to_string()));
                 }
             }
+            if continued {
+                remove(&mut headers, "Expect");
+            }
             if !stream_response {
                 // Rules read the response body as sent, so ask for it
                 // uncompressed.
@@ -928,21 +945,20 @@ impl MitmEngine {
             // The request as the rules and request scripts left it, for the
             // `$request` of response scripts; its body only when it was held.
             let sent_headers = report.headers;
+            // The origin answered without taking the whole body.
+            let mut cut_short = false;
             let sent_body = if let Some(unheld) = unheld {
                 if let (Some(recording), Some(note)) = (&mut recording, unheld.note) {
                     recording.exchange.request_body = unheld.captured_prefix();
                     recording.exchange.note = Some(note);
                     recording.exchange.rules_skipped = true;
                 }
-                let captured = unheld
-                    .relay(
-                        &mut client,
-                        &mut origin,
-                        &mut request_held,
-                        recording.is_some(),
-                    )
+                let capture = recording.is_some();
+                let uploaded = unheld
+                    .upload(&mut client, &mut origin, &mut request_held, capture)
                     .await?;
-                if let (Some(recording), Some(body)) = (&mut recording, captured) {
+                cut_short = uploaded.cut_short;
+                if let (Some(recording), Some(body)) = (&mut recording, uploaded.captured) {
                     recording.exchange.request_body = body;
                 }
                 None
@@ -952,7 +968,7 @@ impl MitmEngine {
             };
 
             // Interim 1xx responses go straight to the client.
-            let (response, status) = loop {
+            let (mut response, status) = loop {
                 let head = tokio::time::timeout(idle_timeout, origin.read_head())
                     .await
                     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
@@ -979,12 +995,19 @@ impl MitmEngine {
                     client.write_all(&head.encode()).await?;
                     return passthrough(client, origin).await;
                 };
-                if (100..200).contains(&status) && status != 101 {
+                if is_interim(status) {
                     client.write_all(&head.encode()).await?;
                     continue;
                 }
                 break (head, status);
             };
+            if cut_short {
+                // What is left of the request would be read as the next one,
+                // so every path below closes after this answer and says so.
+                remove(&mut response.headers, "Connection");
+                let close = ("Connection".to_string(), "close".to_string());
+                response.headers.push(close);
+            }
             let streaming = status == 101
                 || response.header("Content-Type").is_some_and(|value| {
                     value.to_ascii_lowercase().starts_with("text/event-stream")
@@ -1073,7 +1096,8 @@ impl MitmEngine {
             } else {
                 let coded = response.header("Content-Encoding").is_some();
                 let reservation = response_body_reservation(no_body, coded, framing);
-                hold_body(&mut origin, framing, reservation, &mut response_held).await?
+                let held = &mut response_held;
+                hold_body(&mut origin, framing, reservation, held, &mut false).await?
             };
             let mut response_headers = response.headers.clone();
             let (response_body, unheld) = match held {

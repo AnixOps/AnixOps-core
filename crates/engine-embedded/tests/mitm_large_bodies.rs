@@ -171,7 +171,10 @@ enum Seen {
 }
 
 /// A plain HTTP origin: `/big` and `/big-chunked` answer large bodies, any
-/// other path a short text.
+/// other path a short text. It asks for the body of a request that expects
+/// `100 Continue`. `/refuse-close` and `/refuse-open` answer `413` without
+/// reading the body, then close or keep the connection unread; `/early-ok`
+/// sends the head of its `200` before it reads the body.
 struct H1Origin {
     seen: mpsc::UnboundedSender<Seen>,
 }
@@ -190,6 +193,38 @@ impl TcpOutbound for H1Origin {
                 let mut wire = Wire::new(read);
                 while let Some(head) = wire.head().await {
                     let _ = seen.send(Seen::Head(head.clone()));
+                    if head.contains(" /refuse-") {
+                        let answer = "HTTP/1.1 413 Payload Too Large\r\n\
+Content-Type: text/plain\r\nContent-Length: 12\r\n\r\nhello origin";
+                        let _ = write.write_all(answer.as_bytes()).await;
+                        if head.contains(" /refuse-open ") {
+                            std::future::pending::<()>().await;
+                        }
+                        return;
+                    }
+                    if head.contains(" /early-ok ") {
+                        let early = "HTTP/1.1 200 OK\r\n\
+Content-Type: text/plain\r\nContent-Length: 12\r\n\r\n";
+                        if write.write_all(early.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let Some(body) = wire.body(&head).await else {
+                            return;
+                        };
+                        let _ = seen.send(Seen::Body(body));
+                        if write.write_all(b"hello origin").await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    if head.contains("expect: 100-continue")
+                        && write
+                            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
                     let Some(body) = wire.body(&head).await else {
                         return;
                     };
@@ -377,6 +412,118 @@ async fn http1_large_bodies_keep_head_rules_and_the_connection() {
     let (head, got) = next_seen(&mut seen).await;
     assert!(head.contains("x-added: rule"), "{head}");
     assert_eq!(got, b"a masked");
+    server.abort();
+}
+
+#[tokio::test]
+async fn http1_early_answers_reach_the_app_and_close_the_connection() {
+    let body = large("secret");
+    for path in ["/refuse-close", "/refuse-open"] {
+        for (framing, wire_body) in [
+            (format!("Content-Length: {}", body.len()), body.clone()),
+            ("Transfer-Encoding: chunked".to_string(), chunked(&body)),
+        ] {
+            let head = post(path, &framing);
+            let H1Flow {
+                app,
+                server,
+                seen: _seen,
+            } = h1_flow(&head);
+            let (read, mut write) = tokio::io::split(app);
+            let mut wire = Wire::new(read);
+            let (answer, answered) = exchange(&mut write, &mut wire, &wire_body).await;
+            assert!(answer.starts_with("http/1.1 413"), "{path}: {answer}");
+            assert!(answer.contains("connection: close"), "{answer}");
+            // The response rules apply to it.
+            assert!(answer.contains("x-answered: rule"), "{answer}");
+            assert_eq!(answered, b"hello edited");
+            tokio::time::timeout(GUARD, server)
+                .await
+                .expect("closed in time")
+                .unwrap();
+        }
+    }
+}
+
+/// An origin that answers `200` while it reads still gets the whole body, and
+/// the connection goes on.
+#[tokio::test]
+async fn http1_an_early_success_does_not_cut_the_upload_short() {
+    let body = large("secret");
+    let request = post("/early-ok", &format!("Content-Length: {}", body.len()));
+    let H1Flow {
+        app,
+        server,
+        mut seen,
+    } = h1_flow(&request);
+    let (read, mut write) = tokio::io::split(app);
+    let mut wire = Wire::new(read);
+    let mut rest = body.clone();
+    for _ in 0..2 {
+        let (answer, answered) = exchange(&mut write, &mut wire, &rest).await;
+        assert!(answer.starts_with("http/1.1 200"), "{answer}");
+        assert!(!answer.contains("connection: close"), "{answer}");
+        assert_eq!(answered, b"hello edited");
+        let (_, got) = next_seen(&mut seen).await;
+        assert!(got == body, "the body changed");
+        rest = [request.as_bytes(), body.as_slice()].concat();
+    }
+    server.abort();
+}
+
+/// The app sends each body only once it is told to.
+#[tokio::test]
+async fn http1_uploads_that_expect_100_continue_complete() {
+    let large = large("secret");
+    let expect = "\r\nExpect: 100-continue";
+    // Each with whether the origin is the one to say `100 Continue`: the
+    // relay says it itself for a body it reads before asking the origin.
+    let uploads = [
+        (
+            format!("Content-Length: {}{expect}", large.len()),
+            large.clone(),
+            true,
+        ),
+        (
+            format!("Transfer-Encoding: chunked{expect}"),
+            chunked(&large),
+            false,
+        ),
+        (
+            format!("Content-Length: 8{expect}"),
+            b"a secret".to_vec(),
+            false,
+        ),
+    ];
+    let H1Flow {
+        app,
+        server,
+        mut seen,
+    } = h1_flow(&post("/upload", &uploads[0].0));
+    let (read, mut write) = tokio::io::split(app);
+    let mut wire = Wire::new(read);
+    for (index, (framing, wire_body, from_origin)) in uploads.iter().enumerate() {
+        if index > 0 {
+            let head = post("/upload", framing);
+            write.write_all(head.as_bytes()).await.unwrap();
+        }
+        let interim = tokio::time::timeout(GUARD, wire.head())
+            .await
+            .expect("told to go on in time")
+            .expect("an interim response");
+        assert!(interim.starts_with("http/1.1 100"), "{framing}: {interim}");
+        let (answer, answered) = exchange(&mut write, &mut wire, wire_body).await;
+        assert!(answer.starts_with("http/1.1 200"), "{framing}: {answer}");
+        assert!(!answer.contains("connection: close"), "{answer}");
+        assert_eq!(answered, b"hello edited");
+        let (head, got) = next_seen(&mut seen).await;
+        assert_eq!(head.contains("expect:"), *from_origin, "{framing}: {head}");
+        if wire_body.len() > MAX_BODY_BYTES {
+            assert!(got == *wire_body, "the body changed: {framing}");
+        } else {
+            assert_eq!(got, b"a masked");
+        }
+    }
     server.abort();
 }
 

@@ -21,7 +21,9 @@ use std::borrow::Cow;
 
 use std::io;
 
+use bytes::BufMut as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{Empty, Join, ReadHalf, Sink, WriteHalf};
 
 /// Largest message head (start line plus headers).
 pub const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -236,6 +238,12 @@ pub struct Conn<S> {
     tap: Option<Tap>,
 }
 
+/// The read side of a [`Conn`] split in two ([`Conn::split`]); it is only
+/// read from.
+pub type Reading<'a, S> = Conn<Join<ReadHalf<&'a mut S>, Sink>>;
+/// The write side; it is only written to.
+pub type Writing<'a, S> = Conn<Join<Empty, WriteHalf<&'a mut S>>>;
+
 /// Kept as the pieces read and joined once at the end, so a body costs one
 /// allocation of its kept size instead of a chain of ever larger buffers.
 struct Tap {
@@ -307,6 +315,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         (self.io, self.buf)
     }
 
+    /// The two directions apart, so one can be read while the other is
+    /// written. The bytes buffered go with the read side; hand back what it
+    /// has left with [`Conn::unsplit`].
+    pub fn split(&mut self) -> (Reading<'_, S>, Writing<'_, S>) {
+        let buffered = std::mem::take(&mut self.buf);
+        let (read, write) = tokio::io::split(&mut self.io);
+        (
+            Conn::new(tokio::io::join(read, tokio::io::sink()), buffered),
+            Conn::new(tokio::io::join(tokio::io::empty(), write), Vec::new()),
+        )
+    }
+
+    pub fn unsplit(&mut self, buffered: Vec<u8>) {
+        self.buf = buffered;
+    }
+
     pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.io.write_all(bytes).await?;
         self.io.flush().await
@@ -317,11 +341,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// A head that cannot be read is an `InvalidData` error and its bytes
     /// stay buffered, so [`Conn::into_parts`] still has them.
     pub async fn read_head(&mut self) -> io::Result<Option<Head>> {
+        Ok(self.peek_head().await?.map(|(head, length)| {
+            self.consume(length);
+            head
+        }))
+    }
+
+    /// [`Conn::read_head`] that leaves the head buffered, with the length
+    /// to [`Conn::consume`]. Cancel safe: what was read stays buffered.
+    pub async fn peek_head(&mut self) -> io::Result<Option<(Head, usize)>> {
         loop {
             if let Some((end, consumed)) = head_end(&self.buf) {
-                let head = parse_head(&self.buf[..end])?;
-                self.buf.drain(..consumed);
-                return Ok(Some(head));
+                return Ok(Some((parse_head(&self.buf[..end])?, consumed)));
             }
             if self.buf.len() > MAX_HEAD_BYTES {
                 return Err(invalid("message head is too large"));
@@ -334,6 +365,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 };
             }
         }
+    }
+
+    pub fn consume(&mut self, length: usize) {
+        self.buf.drain(..length);
     }
 
     pub async fn read_body(&mut self, framing: Framing, limit: usize) -> io::Result<Body> {
@@ -603,13 +638,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         }
     }
 
+    /// Cancel safe: dropped before it returns, nothing was read and the
+    /// buffer is as it was.
     async fn fill(&mut self) -> io::Result<usize> {
-        let start = self.buf.len();
-        self.buf.resize(start + READ_CHUNK, 0);
-        let read = self.io.read(&mut self.buf[start..]).await;
-        let n = *read.as_ref().unwrap_or(&0);
-        self.buf.truncate(start + n);
-        read
+        self.buf.reserve(READ_CHUNK);
+        self.io
+            .read_buf(&mut (&mut self.buf).limit(READ_CHUNK))
+            .await
     }
 }
 
