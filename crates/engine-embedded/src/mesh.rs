@@ -20,7 +20,6 @@
 //! with `"staged": true` ([`staged`]).
 
 use std::collections::BTreeMap;
-use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -655,6 +654,7 @@ mod tests {
     use super::*;
     use crate::connections::OrdinaryRouteGuard;
     use engine_outbound::{BoxFuture, BoxStream, TargetAddr, TcpDialer, TcpOutbound, UdpFlow};
+    use std::io;
     use std::task::Poll;
 
     fn outbound_settings(address: &str) -> engine_outbound::registry::Settings {
@@ -704,7 +704,7 @@ mod tests {
                     // read can no longer be taken. Where the platform lets
                     // readers pass a queued writer, this just times out.
                     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                    while probe.0.try_read().is_ok() && std::time::Instant::now() < deadline {
+                    while probe.readable_for_test() && std::time::Instant::now() < deadline {
                         std::thread::yield_now();
                     }
                     // Nested checks on this thread while the writer waits.

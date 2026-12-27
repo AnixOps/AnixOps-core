@@ -42,6 +42,12 @@ impl TunnelRouteCapture {
         assert!(self.write().remember(routes));
     }
 
+    /// Whether a new reader gets the table now (no writer holds or awaits it).
+    #[cfg(test)]
+    pub(super) fn readable_for_test(&self) -> bool {
+        self.0.try_read().is_ok()
+    }
+
     /// The identity of this table for the re-entrancy marker.
     fn key(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
