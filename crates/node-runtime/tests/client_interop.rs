@@ -1000,34 +1000,31 @@ fn xray_config(env: &Env, case: &Case, server: SocketAddr, socks: u16) -> Value 
     let (protocol, settings) = match case.proto {
         Proto::VlessReality { vision } => (
             "vless",
-            json!({"vnext": [{"address": address, "port": port, "users": [{
-                "id": env.uuid, "encryption": "none",
-                "flow": if vision { "xtls-rprx-vision" } else { "" },
-            }]}]}),
+            json!({"address": address, "port": port, "id": env.uuid, "encryption": "none",
+                "flow": if vision { "xtls-rprx-vision" } else { "" }}),
         ),
         Proto::Vless => (
             "vless",
-            json!({"vnext": [{"address": address, "port": port,
-                "users": [{"id": env.uuid, "encryption": "none"}]}]}),
+            json!({"address": address, "port": port, "id": env.uuid, "encryption": "none"}),
         ),
         Proto::Vmess => (
             "vmess",
-            json!({"vnext": [{"address": address, "port": port,
-                "users": [{"id": env.uuid, "security": "aes-128-gcm"}]}]}),
+            json!({"address": address, "port": port, "id": env.uuid,
+                "security": "aes-128-gcm"}),
         ),
         Proto::Trojan => (
             "trojan",
-            json!({"servers": [{"address": address, "port": port, "password": PASSWORD}]}),
+            json!({"address": address, "port": port, "password": PASSWORD}),
         ),
         Proto::Shadowsocks => (
             "shadowsocks",
-            json!({"servers": [{"address": address, "port": port, "method": SS_METHOD,
-                "password": format!("{SS_SERVER_KEY}:{SS_USER_KEY}")}]}),
+            json!({"address": address, "port": port, "method": SS_METHOD,
+                "password": format!("{SS_SERVER_KEY}:{SS_USER_KEY}")}),
         ),
         Proto::ShadowsocksAead => (
             "shadowsocks",
-            json!({"servers": [{"address": address, "port": port, "method": SS_AEAD_METHOD,
-                "password": PASSWORD}]}),
+            json!({"address": address, "port": port, "method": SS_AEAD_METHOD,
+                "password": PASSWORD}),
         ),
         Proto::Hysteria2 { .. }
         | Proto::Tuic
