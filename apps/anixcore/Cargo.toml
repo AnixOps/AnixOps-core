@@ -17,6 +17,8 @@ profile-auto-address = ["node-runtime/profile-auto-address", "mesh-node/profile-
 [dependencies]
 node-runtime = { path = "../../crates/node-runtime" }
 serde_json = "1"
+# Prints the warning for unverified TLS certificates.
+transport-tls = { path = "../../crates/transport-tls" }
 tokio = { version = "1", default-features = false, features = ["net", "rt", "rt-multi-thread", "signal", "macros"] }
 
 # The managed mesh networks of `PUT /v1/mesh`: one virtual interface and
