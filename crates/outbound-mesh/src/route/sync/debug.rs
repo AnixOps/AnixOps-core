@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
-use crate::route::messages::{sync_error, SyncRouteRequest, SyncRouteResponse};
+use crate::route::messages::{sync_error, ConnGraph, SyncRouteRequest, SyncRouteResponse};
 
 /// Longest list of node IDs written on one line.
 const MAX_IDS: usize = 16;
@@ -31,7 +31,34 @@ macro_rules! sync_trace {
     };
 }
 
-/// What a request carries: `infos=N [ids] graph=none|rows/edges`.
+/// The rows of a graph with their versions and neighbours, `1v3>[2,4]`: a
+/// node is unreachable when a row it needs is missing or lacks a neighbour.
+fn describe_rows(graph: &ConnGraph) -> String {
+    let mut rows: Vec<String> = graph
+        .peers
+        .iter()
+        .enumerate()
+        .take(MAX_IDS)
+        .map(|(row, (id, version))| {
+            let neighbours: Vec<String> = graph
+                .edges
+                .iter()
+                .filter(|(from, _)| *from == row)
+                .filter_map(|(_, to)| graph.peers.get(*to))
+                .take(MAX_IDS)
+                .map(|(neighbour, _)| neighbour.to_string())
+                .collect();
+            format!("{id}v{version}>[{}]", neighbours.join(","))
+        })
+        .collect();
+    let more = graph.peers.len().saturating_sub(MAX_IDS);
+    if more > 0 {
+        rows.push(format!("+{more}"));
+    }
+    rows.join(" ")
+}
+
+/// What a request carries: `infos=N [ids] graph=none|rows/edges {rows}`.
 fn describe(request: &SyncRouteRequest) -> String {
     let ids: Vec<String> = request
         .peer_infos
@@ -41,7 +68,12 @@ fn describe(request: &SyncRouteRequest) -> String {
         .collect();
     let more = request.peer_infos.len().saturating_sub(MAX_IDS);
     let graph = match &request.conn_graph {
-        Some(graph) => format!("{} rows/{} edges", graph.peers.len(), graph.edges.len()),
+        Some(graph) => format!(
+            "{} rows/{} edges {{{}}}",
+            graph.peers.len(),
+            graph.edges.len(),
+            describe_rows(graph)
+        ),
         None => "none".to_string(),
     };
     format!(
@@ -141,4 +173,18 @@ pub(crate) fn request_handled(
 /// A request or answer that was dropped before the synchronisation saw it.
 pub(crate) fn dropped(from: u32, what: &str) {
     sync_trace!("dropped {what} from {from}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_rows_name_versions_and_neighbours() {
+        let graph = ConnGraph {
+            peers: vec![(7, 2), (9, 0)],
+            edges: vec![(0, 1)],
+        };
+        assert_eq!(describe_rows(&graph), "7v2>[9] 9v0>[]");
+    }
 }
