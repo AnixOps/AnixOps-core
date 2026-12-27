@@ -10,9 +10,9 @@ P0–P3 已完成，当前仓库不再处于 P3。当前迭代、发布说明和
 
 ```text
 current-main-release-state=released
-current-main-source-candidate=v0.2.0
-current-main-latest-published-tag=v0.2.0
-current-main-latest-stable-tag=v0.2.0
+current-main-source-candidate=v0.6.1
+current-main-latest-published-tag=v0.6.1
+current-main-latest-stable-tag=v0.6.1
 current-main-subscription-foreground=embedded-engine-run-url-and-run-catalog-active
 current-main-subscription-background=linux-systemd-oneshot-timer-and-windows-opt-in-single-source-active
 ```
@@ -20,7 +20,7 @@ current-main-subscription-background=linux-systemd-oneshot-timer-and-windows-opt
 当前 main 概况：
 
 - **仓库边界**：本仓库是 AnixOps Net 的网络内核；客户端（Windows/Linux 桌面、Windows MSI、iOS/macOS App）在 [AnixOps/anixops-net](https://github.com/AnixOps/anixops-net)，固定引用本仓库的一个内核 commit。此后本仓库 tag 只发布 Linux CLI artifact。
-- **发布**：最新 stable `v0.2.0`（2026-10-26，Linux CLI tarball + Linux 图形客户端 tarball/.deb + Windows MSI + Windows portable ZIP，各四件套；rc.1/rc.2 为候选，rc.2 通过真机验收），全部须通过同 commit CI、checksum、manifest、attestation、release notes、rollback 和 publish eligibility。Linux artifact marker：`linux-artifact-release-state=confirmed-release-path`。
+- **发布**：最新 stable `v0.6.1`（2026-12-27：Linux CLI 四件套、`anixops-mesh` 组网程序与 OpenWrt 软件包），全部须通过同 commit CI、checksum、manifest、attestation、release notes、rollback 和 publish eligibility。Linux artifact marker：`linux-artifact-release-state=confirmed-release-path`。
 - **订阅与运行**：所有平台都在进程内运行自研嵌入式引擎（`engine-embedded`），协议按 crate 和 cargo feature 模块化；第三方内核 adapter 已于 2026-10-26 移除。解析层包含 Hysteria2/TUIC share-link parser gate、Clash YAML parser gate、sing-box JSON parser gate、Surge proxy line parser gate、Loon proxy line parser gate 和 Quantumult X proxy/server line parser gate；Hysteria2/TUIC 前台路径不启用 HTTP/3 MITM。
 - **持久订阅与刷新**：`v0.1.2-alpha.1` 起的显式本地 catalog（add/list/remove/select/update/rollback，见 [Persistent Subscription Catalog Source Contract](docs/architecture/subscription-catalog-persistence-source-contract.md)）；`subscription update` 先验证候选再写 snapshot，失败保留旧 catalog。Linux `subscription refresh schedule` 生成 systemd oneshot/timer；Windows 客户端提供 opt-in 单 HTTP(S) source 小时级刷新。默认路径扫描仍未启用。
 - **managed 记录**：`managed-status`、`managed-event`（含 `networkcore-linux managed-event list` 有界分页）和 `managed-log` 只读写显式 schema v1 记录，固定 `liveness_verified=false`。
@@ -34,11 +34,11 @@ P4 backlog buckets：
 - 订阅和客户端兼容：规则/策略组运行时、运行中节点切换、默认路径与更多订阅格式（如 Hysteria v1），继续走 public engine adapter 路线。
 - MITM 数据面和证书生命周期：CA 安装/信任检测/撤销/trust-store 回滚、HTTP/2 等协议扩展、跨平台 script runtime；通过 `MITM_CLI_COMMAND_GATE`、`MITM_CERTIFICATE_LIFECYCLE_GATE`、`MITM_HTTP_TLS_DATA_PLANE_GATE`、`MITM_BROWSER_CAPTURE_GATE` 逐项放开。
 - 浏览器捕获用户闭环：完整 live browser traffic proof 自动化、显式 browser/system proxy 或系统 PAC、snapshot 与 rollback；完整 managed session 编排。
-- SD-WAN 组网：外部组网程序适配已于 2026-10-26 删除，组网能力等 ANX 私有协议重新提供。
+- SD-WAN 组网：外部组网程序适配已于 2026-10-26 删除；组网能力自 0.3 起由自研组网模块提供（见 [组网协议](docs/protocols/intranet-mesh.md)）。
 
 ## 里程碑（2026-10 起）
 
-> 0.3 起的版本规划（内核 0.3.x / 0.4 / 0.5 与客户端 1.1 / 1.2 / 1.3、ANX 交付边界）见 [发展路线：内核 0.3 → 0.5](docs/roadmap-0.5.md)，下表是 2026-10 的早期规划，仅作历史记录。
+> 0.3 起的版本规划（内核 0.3.x / 0.4 / 0.5 与客户端 1.1 / 1.2 / 1.3、ANX 交付边界）见 [发展路线：内核 0.3 → 0.5](docs/roadmap-0.5.md)，0.6 见 [发展路线：内核 0.6](docs/roadmap-0.6.md)。下表是 2026-10 的早期规划，仅作历史记录。
 
 | 里程碑 | 内容 |
 |---|---|
@@ -57,7 +57,8 @@ iOS Network Extension 与桌面端都使用仓库内自研的 Rust 引擎，不�
 - `v0.1.0`：Linux-only explicit HTTPS rewrite preview，已发布（alpha.14–alpha.20、rc.1 依次交付 plain HTTP data plane、TLS termination foundation、HTTPS request/response rewrite preview、traffic-proof binding 与 release hardening）。不含 Windows、script dispatch、system trust/proxy mutation、daemon、TUN、DNS 或 firewall mutation。
 - `v0.1.1`：引入 Windows CLI artifact，订阅兼容为主线（各 parser gates、节点选择与 cross-platform run plan）。
 - `v0.1.2`：managed lifecycle（persistent catalog、managed status/events/logs/reload/rollback、受控 script dispatch、system trust/proxy mutation 与 managed MITM session）；高风险 mutation 必须显式授权、可检测、可回滚。
-- `v0.2.0`：Windows managed client（MSI 自 `v0.2.0-alpha.1`），当前候选 `v0.2.0-rc.2`（`v0.2.0-rc.1` 已发布）。
+- `v0.2.0`：Windows managed client（MSI 自 `v0.2.0-alpha.1`），已发布正式版。
+- `v0.3.0`–`v0.6.1`：组网等后续小版本与补丁版，已发布；最新 stable 为 `v0.6.1`，见 [CHANGELOG](CHANGELOG.md)。
 
 发布门禁与流程见 [Release Strategy](docs/release-strategy.md)。
 

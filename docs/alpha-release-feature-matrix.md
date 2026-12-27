@@ -19,9 +19,9 @@ GitHub Release asset 为准；`main` 中 tag 之后的源码增量不等于用�
 
 ```text
 current-main-release-state=released
-current-main-source-candidate=v0.2.0
-current-main-latest-published-tag=v0.2.0
-current-main-latest-stable-tag=v0.2.0
+current-main-source-candidate=v0.6.1
+current-main-latest-published-tag=v0.6.1
+current-main-latest-stable-tag=v0.6.1
 current-main-subscription-foreground=embedded-engine-run-url-and-run-catalog-active
 current-main-subscription-background=linux-systemd-oneshot-timer-and-windows-opt-in-single-source-active
 ```
