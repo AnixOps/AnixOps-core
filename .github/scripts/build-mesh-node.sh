@@ -97,6 +97,13 @@ export CARGO_PROFILE_RELEASE_STRIP=symbols
 export CARGO_PROFILE_RELEASE_LTO=fat
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 
+# The shipped program is built with a fixed compiler: a new stable Rust changes
+# its size without any change of ours (1.101.0 adds 0.5% on x86_64 and takes
+# 0.2-0.5% off on Arm), which must not decide a size budget
+# (.github/artifact-budget.toml). Raise it on purpose, in a pull request that
+# measures the packages. Lints and tests stay on the current stable.
+export RUSTUP_TOOLCHAIN=1.100.1
+rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal --no-self-update
 rustup target add "${target}"
 cargo build --locked --release --package mesh-node --bin anixops-mesh --target "${target}"
 

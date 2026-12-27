@@ -155,29 +155,6 @@ impl HostDir {
     }
 }
 
-#[cfg(test)]
-mod run_base_tests {
-    use super::*;
-
-    #[test]
-    fn run_is_used_when_it_is_a_directory() {
-        assert_eq!(run_base_for(true), Path::new("/run"));
-        assert_eq!(
-            host_dir_under(run_base_for(true)),
-            Path::new("/run/anixops-mesh-host")
-        );
-    }
-
-    #[test]
-    fn var_run_is_used_when_run_is_not_a_directory() {
-        assert_eq!(run_base_for(false), Path::new("/var/run"));
-        assert_eq!(
-            host_dir_under(run_base_for(false)),
-            Path::new("/var/run/anixops-mesh-host")
-        );
-    }
-}
-
 /// What to do about the owner of a file in the host directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
@@ -784,5 +761,28 @@ pub(crate) mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
         assert_eq!(std::fs::metadata(path.join("third")).unwrap().uid(), 4242);
         std::fs::remove_dir_all(&path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod run_base_tests {
+    use super::*;
+
+    #[test]
+    fn run_is_used_when_it_is_a_directory() {
+        assert_eq!(run_base_for(true), Path::new("/run"));
+        assert_eq!(
+            host_dir_under(run_base_for(true)),
+            Path::new("/run/anixops-mesh-host")
+        );
+    }
+
+    #[test]
+    fn var_run_is_used_when_run_is_not_a_directory() {
+        assert_eq!(run_base_for(false), Path::new("/var/run"));
+        assert_eq!(
+            host_dir_under(run_base_for(false)),
+            Path::new("/var/run/anixops-mesh-host")
+        );
     }
 }

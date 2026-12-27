@@ -292,7 +292,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/node-runtime/tests/client_interop.rs"
-baseline = 1993
+baseline = 1990
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 

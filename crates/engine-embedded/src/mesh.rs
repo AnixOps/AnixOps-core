@@ -888,7 +888,7 @@ mod tests {
         let guard = ordinary_guard(&capture, address);
         let polls = std::sync::atomic::AtomicUsize::new(0);
         let nested_ready = std::sync::atomic::AtomicBool::new(false);
-        let mut future = Box::pin(guard.run(std::future::poll_fn(|_cx| {
+        let mut future = std::pin::pin!(guard.run(std::future::poll_fn(|_cx| {
             let first = polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
             if first {
                 // A nested check inside the poll still goes through the fence.

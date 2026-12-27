@@ -180,7 +180,6 @@ impl QuickJsScriptRuntime {
 
 struct QuickJsContext {
     context: Context,
-    runtime: Runtime,
     interrupted: Arc<AtomicBool>,
     bytecode: Arc<BytecodeCache>,
 }
@@ -225,7 +224,6 @@ impl QuickJsContext {
             })?;
         Ok(Self {
             context,
-            runtime,
             interrupted,
             bytecode: Arc::default(),
         })
@@ -273,18 +271,15 @@ impl JsEngineContext for QuickJsContext {
     }
 
     fn run_jobs(&mut self) -> Result<(), JsEngineError> {
-        loop {
-            match self.runtime.execute_pending_job() {
-                Ok(true) => continue,
-                Ok(false) => return Ok(()),
-                Err(job) => {
-                    let message = job.0.with(|ctx| {
-                        CaughtError::from_error(&ctx, rquickjs::Error::Exception).to_string()
-                    });
-                    return Err(self.classify(message));
-                }
-            }
-        }
+        // Stops at the first job that throws, like the deadline or heap limit.
+        let result = self.context.with(|ctx| {
+            ctx.drain_jobs().map_err(|job| match job.into_value(&ctx) {
+                // Rethrown and caught so it reads like an eval error.
+                Ok(value) => CaughtError::from_error(&ctx, ctx.throw(value)).to_string(),
+                Err(error) => error.to_string(),
+            })
+        });
+        result.map_err(|message| self.classify(message))
     }
 }
 
