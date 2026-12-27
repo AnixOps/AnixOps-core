@@ -29,9 +29,9 @@ P2 Core Kernel Skeleton 和 P3 Runtime Capability Baseline 已完成，当前阶
 
 ```text
 current-main-release-state=released
-current-main-source-candidate=v0.2.0
-current-main-latest-published-tag=v0.2.0
-current-main-latest-stable-tag=v0.2.0
+current-main-source-candidate=v0.6.1
+current-main-latest-published-tag=v0.6.1
+current-main-latest-stable-tag=v0.6.1
 current-main-subscription-foreground=embedded-engine-run-url-and-run-catalog-active
 current-main-managed-reload=explicit-foreground-control-socket-active
 current-main-linux-node-switch=explicit-loopback-selector-active
@@ -43,8 +43,8 @@ current-main-cross-platform-run-plan=public-engine-run-plan-active
 
 - 当前阶段源：P4 Client And Platform Integration。
 - P3 是已完成历史基线；后续章节、TODO 已完成项或 CHANGELOG 中出现的 P3 只表示历史源码合同，不代表当前阶段、发布状态或开发优先级。
-- 最新 stable：`v0.2.0`（2026-10-26，tag 在 `a636b89`，与通过真机验收的 `v0.2.0-rc.2` 同一提交）：Linux CLI、Linux 图形客户端 tarball 与 `.deb`、Windows MSI 与 portable ZIP，各四件套。上一个 stable 是 `v0.1.0`（Linux-only）。
-- `v0.2.0` 已发布（macOS 不在范围内）。同名 tag 由 GitHub Actions 发布 Linux CLI 四件套、Linux 图形客户端 tarball 与 `.deb` 四件套、Windows managed-client MSI 四件套和 Windows portable ZIP 四件套；`v0.2.0-beta.5` 与 `v0.2.0-rc.1` 已作为 prerelease 发布。历史 `v0.1.1-alpha.2` Windows manual-extract CLI zip 只保留为审计记录。
+- 最新 stable：`v0.6.1`（2026-12-27，tag 在 `d948a26`，从维护分支 `release/0.6` 发布）：Linux CLI 四件套、`anixops-mesh` 组网程序（Linux musl、macOS、Windows）与 OpenWrt 软件包。变更见 [CHANGELOG](CHANGELOG.md)。
+- 历史：`v0.2.0`（2026-10-26，macOS 不在范围内）的 tag 由 GitHub Actions 发布 Linux CLI 四件套、Linux 图形客户端 tarball 与 `.deb` 四件套、Windows managed-client MSI 四件套和 Windows portable ZIP 四件套；`v0.2.0-beta.5` 与 `v0.2.0-rc.1` 已作为 prerelease 发布。历史 `v0.1.1-alpha.2` Windows manual-extract CLI zip 只保留为审计记录。
 - 自客户端拆分起，本仓库 tag 只发布 Linux CLI 四件套；Linux 图形客户端、Windows MSI 与 portable ZIP、iOS App 由 [AnixOps/anixops-net](https://github.com/AnixOps/anixops-net) 发布。
 - Linux artifact release-state marker：`linux-artifact-release-state=confirmed-release-path`。`docs/manual-intervention.md` 中的 license/NOTICE 状态已是 `confirmed`，但每次 Linux tag release 仍须通过同 commit CI、checksum、manifest、attestation、release notes、rollback 和 publish eligibility gates。
 
@@ -135,7 +135,8 @@ HTTP/2、HTTP/3/QUIC、pinning bypass、streaming、无界 CONNECT session 和 b
 - `v0.1.0`：Linux-only explicit HTTPS rewrite preview，已发布正式版（alpha.14–alpha.20、rc.1 逐步交付 plain HTTP data plane、TLS termination foundation、HTTPS request/response rewrite preview、traffic-proof binding 和 release hardening）。
 - `v0.1.1`：引入 Windows CLI artifact，订阅兼容为主线（各 parser gates）。
 - `v0.1.2`：managed lifecycle（persistent subscription catalog、managed status/events/logs/reload/rollback、受控 script dispatch 与系统 mutation，均须显式授权且可回滚）。
-- `v0.2.0`：Windows managed client（MSI 自 `v0.2.0-alpha.1`），当前候选 `v0.2.0-rc.2`（`v0.2.0-rc.1` 已发布）。
+- `v0.2.0`：Windows managed client（MSI 自 `v0.2.0-alpha.1`），已发布正式版。
+- `v0.3.0`–`v0.6.1`：组网等后续小版本与补丁版，已发布；最新 stable 为 `v0.6.1`，见 [CHANGELOG](CHANGELOG.md)。
 
 各版本精确能力边界见 [docs/alpha-release-feature-matrix.md](docs/alpha-release-feature-matrix.md)，变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 

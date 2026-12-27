@@ -4,7 +4,7 @@
 
 ## 当前发布状态
 
-- 当前最新已发布 Linux artifact 是 `v0.2.0` 正式版（2026-10-26，tag 在 `a636b89`）；同一 stable 发布的产物包括 Linux CLI、Linux 图形客户端 tarball 与 `.deb`、Windows MSI 与 portable ZIP 四件套。上一个 stable 是 `v0.1.0`（Linux-only）。
+- 当前最新已发布 Linux artifact 是 `v0.6.1` 正式版（2026-12-27，tag 在 `d948a26`，从 `release/0.6` 发布）。`v0.2.0` 正式版（2026-10-26，tag 在 `a636b89`）是本仓库最后一次同时发布 Linux CLI、Linux 图形客户端 tarball 与 `.deb`、Windows MSI 与 portable ZIP 四件套。
 - `v0.2.0` 之前最后的 prerelease 是 `v0.2.0-rc.2`；更早的 `v0.2.0-beta.5` 与 `v0.2.0-beta.4`（`v0.2.0-beta.3`、`v0.2.0-beta.4` 均为维护者授权的验收候选，未通过真实主机验收）。
 - `v0.2.0-beta.5` 的真机验收没有完成，验收改在 `v0.2.0-rc.2` 上进行并已通过。
 - 客户端已拆分到 [AnixOps/anixops-net](https://github.com/AnixOps/anixops-net)：此后本仓库每次 tag release 产出 Linux CLI 四件套（archive、sha256、manifest、manifest sha256）与 `anixops-mesh` 组网程序（Linux musl、macOS、Windows 可执行文件、安装脚本与 wintun，均带 attestation），release body 注明 Windows/Linux 桌面客户端、MSI 与 iOS App 由 AnixOps/anixops-net 发布。`v0.2.0` 及更早的 tag 曾在本仓库同时产出 Linux 图形客户端 tarball 与 `.deb`、Windows managed client MSI 和 Windows portable ZIP 四件套，只保留为历史记录。分支上的手动 Release 运行仅验证。
@@ -130,7 +130,7 @@ PR 不直接编辑 `CHANGELOG.md` 的 Unreleased 小节，而是新增 `changelo
 
 ### 维护分支
 
-- 每个小版本冻结时，从 `main` 的冻结提交创建维护分支 `release/X.Y`（如 `release/0.3`）。该版本的 RC、正式版与补丁版都从这条分支打标签；`main` 继续合入下一个小版本的功能，不因发布而冻结。
+- 每个小版本冻结时，从 `main` 的冻结提交创建维护分支 `release/X.Y`（如 `release/0.3`）。该版本的 RC、正式版与补丁版都从这条分支打标签；`main` 继续合入下一个小版本的功能，不因发布而冻结。当前做法是只在 `release/X.Y` 上修改版本号，发布后也不回改 `main`，所以 `main` 的 workspace 版本仍是 `0.2.0`，不代表 `main` 的代码对应哪个发布版本。
 - CI 对 `release/X.Y` 的 push 与 `main` 一样运行；`release-policy` 只接受从 `main` 或与版本号同一 `X.Y` 的 `release/X.Y` 发起的手动验证；`release-ci-gate` 只接受同一提交在 `main`（手动运行）或 `release/X.Y`（push 或手动运行）上、macOS 全绿的成功 CI，其他分支（包括 `release/` 下版本号不符的分支）一律拒绝。
 - 修复先以 PR 合入 `main`（`main` 已不含该问题时除外），再以单独 PR 挑选到 `release/X.Y`（连同原 PR 的 `changelog.d/` 片段文件），PR 描述引用 `main` 上的原 PR；只存在于维护分支的问题直接对 `release/X.Y` 提 PR。维护分支不接受新功能。
 - `release/*` 的分支保护（禁止强推与删除、合并前要求 CI 通过）需要仓库管理员在 GitHub 设置中开启，见 `docs/manual-intervention.md`。
