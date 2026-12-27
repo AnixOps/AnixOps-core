@@ -1,5 +1,6 @@
 //! Keeps other devices that use the LAN share (`crate::lan_share`) from
-//! reaching this computer itself through DIRECT.
+//! reaching this computer itself through DIRECT, or through a proxy node
+//! whose server runs on this computer.
 //!
 //! A phone that sets this computer as its Wi-Fi proxy asks for any
 //! destination it likes. A flow that a rule (or the direct mode) sends DIRECT
@@ -9,10 +10,18 @@
 //! client's own control and metrics ports), and the addresses of other
 //! interfaces (Docker bridges, VPN and mesh tunnels) would be one hop away.
 //!
-//! The [`crate::connections::Dispatcher`] checks every DIRECT flow that
-//! carries a [`LanPeer`] after routing and name resolution, and dials the
-//! checked address itself, so a name that resolves to loopback (DNS
-//! rebinding) is refused as well. Refused, whatever the rules say:
+//! A node whose server is on this computer (another proxy program at
+//! `127.0.0.1:7890`) dials from here too, so its flows are checked like
+//! DIRECT ones: every server of the node's `via` chain is on loopback, on an
+//! address of this computer or named `localhost` (or cannot be looked up).
+//! Nodes without a `server` setting (mesh networks, outbound types of other
+//! builds) are not recognised as local.
+//!
+//! The [`crate::connections::Dispatcher`] checks every such flow that carries
+//! a [`LanPeer`] after routing and name resolution, and dials the checked
+//! address itself (a node is handed that address, not the name), so a name
+//! that resolves to loopback (DNS rebinding) is refused as well. Refused,
+//! whatever the rules say:
 //!
 //! - loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`),
 //!   link-local (`169.254.0.0/16`, `fe80::/10`), multicast and broadcast
@@ -35,10 +44,10 @@
 //!
 //! Flows from loopback clients (this computer's own programs using the
 //! share's port) carry no [`LanPeer`] and are not checked; flows through a
-//! proxy node are resolved on the far side and are not checked either. A
-//! `redirects` line that names a new host is the user's own choice and is
-//! not checked: it is how a user lets phones reach a development server on
-//! this computer.
+//! proxy node whose server is elsewhere are resolved on the far side and are
+//! not checked either. A `redirects` line that names a new host is the user's
+//! own choice and is not checked: it is how a user lets phones reach a
+//! development server on this computer.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -52,7 +61,7 @@ pub struct LanPeer {
     /// [`Self::share_port`].
     pub via: IpAddr,
     /// The share's own listener port: the only port of [`Self::via`] the
-    /// device may reach through DIRECT, since it reaches it directly anyway
+    /// device may reach through a checked flow, since it reaches it directly anyway
     /// (the setup page).
     pub share_port: u16,
     /// Also refuse private destinations; see the module documentation.
@@ -68,7 +77,8 @@ pub fn refused() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         "lan share: devices on the local network may not reach this computer's \
-         loopback, link-local or interface addresses through DIRECT",
+         loopback, link-local or interface addresses through DIRECT or a proxy \
+         server on this computer",
     )
 }
 
@@ -79,7 +89,8 @@ pub fn is_local_name(name: &str) -> bool {
     name == "localhost" || name.ends_with(".localhost")
 }
 
-/// Whether `peer` may not reach `target` through DIRECT. `own` tells this
+/// Whether `peer` may not reach `target` through a flow dialed from this
+/// computer (DIRECT, or a node whose server is here). `own` tells this
 /// computer's interface addresses; see [`is_own_address`].
 pub fn refuses(peer: LanPeer, target: SocketAddr, own: impl Fn(IpAddr) -> bool) -> bool {
     let address = target.ip().to_canonical();

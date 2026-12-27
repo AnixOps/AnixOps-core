@@ -33,6 +33,7 @@ use crate::direct::DirectOutbound;
 use crate::dns_policy::DnsPolicy;
 use crate::dns_resolver::PolicyResolver;
 use crate::fake_ip::FakeIpPool;
+use crate::node_servers::NodeServers;
 use crate::routing::RoutedOutbound;
 use crate::rule_set_cache::RuleSetCache;
 use crate::rule_sets::{
@@ -1106,7 +1107,8 @@ impl RuntimeConfig {
                 .with_direct(Arc::new(DirectOutbound::new(dialer))),
         }
         .with_redirects(self.redirect_table()?)
-        .with_fake_ip(self.runtime_fake_ip_pool()?);
+        .with_fake_ip(self.runtime_fake_ip_pool()?)
+        .with_node_servers(NodeServers::from_config(self));
         dispatcher.set_mode(self.mode);
         dispatcher.set_block_quic(self.block_quic);
         Ok(dispatcher)

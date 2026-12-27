@@ -1,10 +1,10 @@
 //! Contracts for the in-process QuickJS `[Script]` executor on the MITM hook.
 
 use control_domain::{
-    AuditEvent, Diagnostic, DomainResult, GrantedPermissions, HookPoint, HttpEvent, HttpMitmAction,
-    HttpMitmEvent, HttpMitmOutcome, HttpMitmPhase, HttpMitmScriptDispatch, HttpMitmScriptKind,
-    MetadataEntry, MitmPluginService, PluginInstance, PluginManifest, PluginPackage,
-    PluginPermission, PluginResult,
+    AuditEvent, Diagnostic, DomainResult, GrantedPermissions, HookPoint, HttpBodyMutation,
+    HttpEvent, HttpMitmAction, HttpMitmEvent, HttpMitmOutcome, HttpMitmPhase,
+    HttpMitmScriptDispatch, HttpMitmScriptKind, MetadataEntry, MitmPluginService, PluginInstance,
+    PluginManifest, PluginPackage, PluginPermission, PluginResult,
 };
 use engine_native::{
     scaled_memory_limit, NativeHttpMitmPluginHook, NativePlainHttpMessage,
@@ -12,7 +12,8 @@ use engine_native::{
     NativeScheduledScriptRun, ScriptMemoryPressure, ScriptStoreRecovery,
     ENGINE_NATIVE_QUICKJS_SCRIPT_CONFIG_INVALID_CODE,
     ENGINE_NATIVE_RUNTIME_HTTP_SCRIPT_BODY_IGNORED_CODE,
-    ENGINE_NATIVE_RUNTIME_HTTP_SCRIPT_FAILED_CODE, QUICKJS_MAX_SCALED_MEMORY_LIMIT_BYTES,
+    ENGINE_NATIVE_RUNTIME_HTTP_SCRIPT_DEFERRED_CODE, ENGINE_NATIVE_RUNTIME_HTTP_SCRIPT_FAILED_CODE,
+    QUICKJS_MAX_SCALED_MEMORY_LIMIT_BYTES,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -129,7 +130,7 @@ fn hook_with(
 
 fn hook_for(
     executor: NativeQuickJsScriptExecutor,
-    service: ScriptDispatchingService,
+    service: impl MitmPluginService + Send + Sync + 'static,
 ) -> NativeHttpMitmPluginHook {
     NativeHttpMitmPluginHook::new(
         PluginInstance {
@@ -449,6 +450,93 @@ fn quickjs_script_without_requires_body_cannot_replace_the_body() {
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.code == ENGINE_NATIVE_RUNTIME_HTTP_SCRIPT_BODY_IGNORED_CODE));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// [`ScriptDispatchingService`] with a body rule that matches too.
+struct WithBodyRule(ScriptDispatchingService);
+
+impl MitmPluginService for WithBodyRule {
+    fn validate_manifest(&self, plugin_manifest: &PluginManifest) -> Vec<Diagnostic> {
+        self.0.validate_manifest(plugin_manifest)
+    }
+
+    fn load(
+        &self,
+        plugin_package: &PluginPackage,
+        granted_permissions: &GrantedPermissions,
+    ) -> DomainResult<PluginInstance> {
+        self.0.load(plugin_package, granted_permissions)
+    }
+
+    fn handle_http_event(
+        &self,
+        plugin_instance: &PluginInstance,
+        http_event: &HttpEvent,
+    ) -> DomainResult<PluginResult> {
+        self.0.handle_http_event(plugin_instance, http_event)
+    }
+
+    fn handle_http_mitm_event(
+        &self,
+        plugin_instance: &PluginInstance,
+        http_event: &HttpMitmEvent,
+    ) -> DomainResult<HttpMitmOutcome> {
+        let mut outcome = self.0.handle_http_mitm_event(plugin_instance, http_event)?;
+        outcome.body_mutation = Some(HttpBodyMutation {
+            body: b"rule".to_vec(),
+            truncated: false,
+        });
+        Ok(outcome)
+    }
+
+    fn audit(&self, plugin_result: &PluginResult) -> Vec<AuditEvent> {
+        self.0.audit(plugin_result)
+    }
+}
+
+/// A message whose body the data plane could not hold: no body rule and no
+/// `requires-body` script runs on the empty stand-in, other scripts do.
+#[test]
+fn quickjs_head_only_plan_leaves_the_unheld_body_alone() {
+    let dir = temp_dir("head-only");
+    let script = dir.join("head-only.js");
+    std::fs::write(
+        &script,
+        "$done({ body: 'replaced', headers: { 'X-Script': '1' } });",
+    )
+    .unwrap();
+    let service = |requires_body| {
+        WithBodyRule(ScriptDispatchingService {
+            timeout_ms: 1000,
+            binary_body_mode: false,
+            requires_body,
+        })
+    };
+    let unheld = message(HttpMitmPhase::Response, "");
+    let scripted = |report: &engine_native::NativePlainHttpRewriteReport| {
+        report
+            .headers
+            .iter()
+            .any(|header| header.key == "X-Script" && header.value == "1")
+    };
+
+    let reading = hook_for(executor(&script, None), service(true));
+    let report = reading.plan_plain_http_head(&unheld);
+    assert!(report.body.is_empty(), "no body rule on an empty body");
+    assert!(!report.script_dispatch_executed);
+    assert!(report.script_dispatch_deferred);
+    assert!(!scripted(&report));
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == ENGINE_NATIVE_RUNTIME_HTTP_SCRIPT_DEFERRED_CODE));
+
+    let heading = hook_for(executor(&script, None), service(false));
+    let report = heading.plan_plain_http_head(&unheld);
+    assert!(report.script_dispatch_executed, "{:?}", report.diagnostics);
+    assert!(scripted(&report));
+    assert!(report.body.is_empty(), "neither rule nor script body");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

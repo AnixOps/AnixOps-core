@@ -55,6 +55,7 @@ use crate::dns_policy::DnsPolicy;
 use crate::fake_ip::FakeIpPool;
 use crate::first_payload::ServerFirst;
 use crate::lan_guard::{self, LanPeer};
+use crate::node_servers::NodeServers;
 use crate::path_latency::PathLatency;
 use crate::routing::{
     DomainResolver, FlowDetails, FlowSource, RemoteGeo, RouteInfo, RouteTraceView, RoutedOutbound,
@@ -865,6 +866,9 @@ pub struct Dispatcher {
     /// section of a routed config); without one the direct dialer gets the
     /// name.
     resolver: Option<Arc<dyn DomainResolver>>,
+    /// Which nodes' servers are on this computer, for the flows of LAN
+    /// share devices.
+    node_servers: Arc<NodeServers>,
     /// `block_quic`: refuse UDP flows to [`QUIC_PORT`]; see
     /// [`Dispatcher::set_block_quic`].
     block_quic: AtomicBool,
@@ -928,6 +932,7 @@ impl Dispatcher {
             redirects: Arc::default(),
             fake_ip: None,
             resolver: None,
+            node_servers: Arc::default(),
             block_quic: AtomicBool::new(false),
             server_first: Arc::default(),
             tunnel_dns: Mutex::default(),
@@ -954,6 +959,7 @@ impl Dispatcher {
             tracker: Arc::default(),
             redirects: Arc::default(),
             fake_ip: None,
+            node_servers: Arc::default(),
             block_quic: AtomicBool::new(false),
             server_first: Arc::default(),
             tunnel_dns: Mutex::default(),
@@ -1001,6 +1007,14 @@ impl Dispatcher {
         self
     }
 
+    /// The servers of the config's nodes: a LAN share device's flow to a
+    /// node whose server is on this computer is checked like a DIRECT one;
+    /// see [`crate::lan_guard`].
+    pub(crate) fn with_node_servers(mut self, servers: NodeServers) -> Self {
+        self.node_servers = Arc::new(servers);
+        self
+    }
+
     /// What the packet tunnel learned about destinations that stay silent
     /// until the server speaks; see [`crate::first_payload`].
     pub fn server_first(&self) -> &ServerFirst {
@@ -1034,7 +1048,9 @@ impl Dispatcher {
     /// The target to hand `outbound` for a Fake-IP flow routed in `mode`: a
     /// DIRECT flow gets the address the `dns` section gives, so the name
     /// never goes to the system resolver (which may answer from the tunnel's
-    /// own fake range). In the direct mode every DNS server is asked
+    /// own fake range). A `checked` flow (see [`crate::lan_guard`]) gets
+    /// that address whatever its outbound is, so the address checked is the
+    /// one dialed. In the direct mode every DNS server is asked
     /// directly ([`DomainResolver::resolve_direct`]), so the flow does not
     /// depend on a node.
     async fn direct_target(
@@ -1042,11 +1058,12 @@ impl Dispatcher {
         target: &TargetAddr,
         outbound: &dyn TcpOutbound,
         mode: Mode,
+        checked: bool,
     ) -> io::Result<Option<TargetAddr>> {
         let (TargetAddr::Domain(name, port), Some(resolver)) = (target, &self.resolver) else {
             return Ok(None);
         };
-        if outbound.protocol() != direct::PROTOCOL {
+        if !checked && outbound.protocol() != direct::PROTOCOL {
             return Ok(None);
         }
         let address = if mode == Mode::Direct {
@@ -1690,14 +1707,21 @@ impl Dispatcher {
             )
             .await?;
         // A device using the LAN share may not reach this computer itself
-        // through DIRECT (see `crate::lan_guard`), unless a `redirects` line
-        // the user wrote named the new host.
+        // through DIRECT or a node whose server is on this computer (see
+        // `crate::lan_guard`), unless a `redirects` line the user wrote named
+        // the new host.
         let host_redirected = redirected
             .as_ref()
             .is_some_and(|(_, _, new_host)| *new_host);
-        let lan_peer = origin
-            .lan_peer
-            .filter(|_| outbound.protocol() == direct::PROTOCOL && !host_redirected);
+        let lan_peer = match origin.lan_peer.filter(|_| !host_redirected) {
+            Some(peer) => {
+                let node = self.routed.as_ref().map(|_| route.outbound.as_str());
+                let dials_from_here = outbound.protocol() == direct::PROTOCOL
+                    || (!managed_target && self.node_servers.on_this_computer(node).await);
+                dials_from_here.then_some(peer)
+            }
+            None => None,
+        };
         if lan_peer.is_some() {
             if let TargetAddr::Domain(name, _) = target {
                 if lan_guard::is_local_name(name) {
@@ -1708,9 +1732,10 @@ impl Dispatcher {
         }
         // With a LAN peer the name is resolved here, the way a Fake-IP flow's
         // is, so the address checked is the address dialed.
-        let resolved = if unfaked.is_some() || lan_peer.is_some() {
+        let checked = lan_peer.is_some();
+        let resolved = if unfaked.is_some() || checked {
             ordinary
-                .run(self.direct_target(target, &*outbound, mode))
+                .run(self.direct_target(target, &*outbound, mode, checked))
                 .await?
         } else {
             None
@@ -1721,7 +1746,9 @@ impl Dispatcher {
         let named = if managed_target {
             None
         } else {
-            resolved.or_else(|| proxied_name(target, host, &*outbound))
+            // A checked address is never swapped for the sniffed name,
+            // which the node's server would look up again.
+            resolved.or_else(|| proxied_name(target, host, &*outbound).filter(|_| !checked))
         };
         let dial = named.as_ref().unwrap_or(target);
         let connected = ordinary
@@ -1747,14 +1774,15 @@ impl Dispatcher {
         }))
     }
 
-    /// Connects a DIRECT flow of a device using the LAN share to `target`,
+    /// Connects a flow of a device using the LAN share that is dialed from
+    /// this computer (DIRECT, or a node whose server is here) to `target`,
     /// refusing it when any address of `target` is this computer itself, its
     /// loopback or link-local, or (on request) a private network; see
     /// [`crate::lan_guard`]. A name is resolved here (the way the DIRECT
-    /// outbound would) and the checked addresses are dialed in turn, so a
-    /// later lookup cannot answer with another address. An address in the
-    /// Fake-IP range is refused too: dialing it would bring the flow back
-    /// through the tunnel without its origin.
+    /// outbound would) and the checked addresses are handed to `outbound` in
+    /// turn, so a later lookup cannot answer with another address. An address
+    /// in the Fake-IP range is refused too: dialing it would bring the flow
+    /// back through the tunnel without its origin.
     async fn connect_lan_peer(
         &self,
         peer: LanPeer,
@@ -1931,7 +1959,7 @@ impl Dispatcher {
             .await?;
         let resolved = if unfaked.is_some() {
             ordinary
-                .run(self.direct_target(target, &*outbound, mode))
+                .run(self.direct_target(target, &*outbound, mode, false))
                 .await?
         } else {
             None
@@ -2064,8 +2092,9 @@ pub struct FlowOrigin<'a> {
     /// The process id, for the connection list only.
     pub pid: Option<u32>,
     pub source: FlowSource,
-    /// Set for a flow of another device through the LAN share: DIRECT may
-    /// not take it to this computer itself; see [`crate::lan_guard`].
+    /// Set for a flow of another device through the LAN share: neither
+    /// DIRECT nor a node whose server is on this computer may take it to
+    /// this computer itself; see [`crate::lan_guard`].
     pub lan_peer: Option<LanPeer>,
 }
 

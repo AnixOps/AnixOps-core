@@ -14,7 +14,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use crate::tunnel::{PacketWriter, MAX_WRITE_BATCH};
-use crate::{EmbeddedRuntime, RuntimeErrorCode};
+use crate::{EmbeddedRuntime, RuntimeError, RuntimeErrorCode};
 
 pub const NETWORKCORE_IOS_ABI_VERSION: u32 = 1;
 pub const NETWORKCORE_IOS_SCHEMA_VERSION: u32 = crate::config::CONFIG_SCHEMA_VERSION;
@@ -255,7 +255,7 @@ unsafe fn init_runtime(
         }
         // SAFETY: the caller guarantees `config_len` readable bytes.
         let bytes = unsafe { std::slice::from_raw_parts(config, config_len) };
-        let store = |runtime: Result<EmbeddedRuntime, crate::RuntimeError>| match runtime {
+        let store = |runtime: Result<EmbeddedRuntime, RuntimeError>| match runtime {
             Ok(runtime) => {
                 let cell = Box::new(RuntimeCell {
                     inner: Mutex::new(runtime),
@@ -607,6 +607,10 @@ pub unsafe extern "C" fn networkcore_ios_checkup(
 /// and after it stops. A request that is too long, not JSON or not a known
 /// command returns `NETWORKCORE_IOS_ERR_INVALID_ARGUMENT`.
 ///
+/// `path_latency` blocks the calling thread while it waits for the network,
+/// but not the runtime: packets and other commands on the same handle are
+/// served meanwhile.
+///
 /// # Safety
 ///
 /// `handle` must come from one of the runtime initializers, `request` must
@@ -634,14 +638,29 @@ pub unsafe extern "C" fn networkcore_ios_runtime_control(
         }
         // SAFETY: the caller guarantees `request_len` readable bytes.
         let request = unsafe { std::slice::from_raw_parts(request, request_len) };
-        with_runtime(handle, |runtime| match runtime.control_json(request) {
+        let write = |answer: Result<Vec<u8>, RuntimeError>| match answer {
             Ok(bytes) => {
                 // SAFETY: checked non-null above; the empty placeholder owns no memory.
                 unsafe { out.write(NetworkCoreBuffer::from_vec(bytes)) };
                 NETWORKCORE_IOS_OK
             }
             Err(err) => code_for(err.code),
-        })
+        };
+        // A request that waits for the network is only taken out of the
+        // runtime under the lock, and answered after it is released.
+        let mut detached = None;
+        let code = with_runtime(handle, |runtime| {
+            detached = runtime.detach_control(request);
+            match detached {
+                Some(_) => NETWORKCORE_IOS_OK,
+                None => write(runtime.control_json(request)),
+            }
+        });
+        // Nothing of the handle is used from here on.
+        match detached {
+            Some(detached) => write(detached.answer()),
+            None => code,
+        }
     })
 }
 

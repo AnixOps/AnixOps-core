@@ -557,6 +557,50 @@ impl NativeHttpMitmPluginHook {
         }
         report
     }
+
+    /// [`Self::plan_plain_http`] for a message whose body the data plane
+    /// could not hold; `message.body` stands empty for it. Terminal actions
+    /// keep their own body. Otherwise nothing that reads the body runs: a
+    /// body mutation is dropped and a script with `requires-body` stays
+    /// deferred. Scripts without it run as usual.
+    pub fn plan_plain_http_head(
+        &self,
+        message: &NativePlainHttpMessage,
+    ) -> NativePlainHttpRewriteReport {
+        let mut report = plan_and_apply_plain_http_mitm(
+            message,
+            &self.plugin_instance,
+            self.plugin_service.as_ref(),
+        );
+        if report.terminal_action.is_some() {
+            return report;
+        }
+        report.body = message.body.clone();
+        let Some(script_executor) = self.script_executor.as_ref() else {
+            return report;
+        };
+        let requires_body = report
+            .outcome
+            .as_ref()
+            .and_then(|outcome| outcome.script_dispatch.as_ref())
+            .is_some_and(|dispatch| dispatch.requires_body);
+        if requires_body {
+            report.script_dispatch_deferred = true;
+            report.diagnostics.push(engine_diagnostic(
+                DiagnosticSeverity::Warning,
+                ENGINE_NATIVE_RUNTIME_HTTP_SCRIPT_DEFERRED_CODE,
+                "native HTTP script dispatch requires a body the data plane does not hold",
+                SOURCE_ENGINE_NATIVE_MITM,
+            ));
+        } else {
+            apply_script_dispatch_to_plain_http_rewrite_report(
+                &mut report,
+                message,
+                script_executor,
+            );
+        }
+        report
+    }
 }
 
 impl NativeHttpMitmPluginHook {
