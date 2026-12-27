@@ -209,10 +209,12 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
-      XRAY_VERSION: latest
-      SINGBOX_VERSION: latest
-      HYSTERIA_VERSION: latest
-      MIHOMO_VERSION: latest
+      # Pinned so an upstream release cannot break a run on its own; raise
+      # them on purpose, in both ci.yml and extended-checks.yml.
+      XRAY_VERSION: v26.12.22
+      SINGBOX_VERSION: v1.14.11
+      HYSTERIA_VERSION: app/v2.14.1
+      MIHOMO_VERSION: v1.19.36
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
