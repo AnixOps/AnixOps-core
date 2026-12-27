@@ -1,5 +1,11 @@
 //! C ABI contract tests, calling the exported symbols the way Swift does.
 
+#[cfg(feature = "local-proxy")]
+#[path = "../../engine-outbound/tests/support/free_port.rs"]
+mod free_port;
+#[cfg(feature = "local-proxy")]
+use free_port::free_port;
+
 use std::ffi::c_void;
 use std::net::UdpSocket;
 use std::ptr;
@@ -964,10 +970,8 @@ fn checkup_reports_latency_through_the_outbound() {
 #[cfg(feature = "local-proxy")]
 #[test]
 fn checkup_reports_an_unreachable_node_as_loss() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Nothing listens there, and no other test is handed the port.
+    let closed = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let options = format!(
         r#"{{"samples":1,"timeout_ms":2000,"handshake_url":"http://{closed}/","latency_url":"http://{closed}/"}}"#
     );

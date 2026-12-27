@@ -4,6 +4,10 @@
 
 #![cfg(feature = "local-proxy")]
 
+#[path = "../../engine-outbound/tests/support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread;
@@ -204,10 +208,9 @@ fn connections_through_the_listener_use_the_tunnel_dispatcher() {
 #[test]
 fn a_restart_keeps_the_preferred_port_and_a_taken_one_falls_back() {
     let runtime = running(DIRECT);
-    let first = proxy_addr(&control(
-        &runtime,
-        r#"{"cmd":"start_system_proxy","port":0}"#,
-    ));
+    // A port no other test is handed, so nothing takes it during the restart.
+    let preferred = format!(r#"{{"cmd":"start_system_proxy","port":{}}}"#, free_port());
+    let first = proxy_addr(&control(&runtime, &preferred));
     // Asking again for the port in use restarts on that port: the old
     // listener frees it first.
     let request = format!(r#"{{"cmd":"start_system_proxy","port":{}}}"#, first.port());

@@ -2,6 +2,10 @@
 //! without UDP), servers raced against each other, the fallback servers, and
 //! the device's own resolvers (`system`).
 
+#[path = "../../engine-outbound/tests/support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,7 +61,12 @@ fn answer(query: &[u8], rcode: u8, address: [u8; 4], truncate: bool) -> Vec<u8> 
 
 /// A UDP DNS server; the counter is the queries it received.
 async fn udp_server(behaviour: Behaviour) -> (SocketAddr, Arc<AtomicUsize>) {
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    udp_server_on(0, behaviour).await
+}
+
+/// [`udp_server`] on `port` of 127.0.0.1.
+async fn udp_server_on(port: u16, behaviour: Behaviour) -> (SocketAddr, Arc<AtomicUsize>) {
+    let socket = Arc::new(UdpSocket::bind(("127.0.0.1", port)).await.unwrap());
     let address = socket.local_addr().unwrap();
     let received = Arc::new(AtomicUsize::new(0));
     let counter = received.clone();
@@ -193,17 +202,14 @@ async fn datagrams_for_another_query_are_ignored() {
 
 #[tokio::test]
 async fn truncated_udp_answers_are_asked_again_over_tcp() {
-    let (server, _) = udp_server(Behaviour {
+    // One port for both: the TCP server answers on the UDP server's port.
+    let port = free_port();
+    let truncated = Behaviour {
         truncate: true,
         ..ANSWER
-    })
-    .await;
-    // The same port over TCP; skip when another program holds it.
-    let Ok(listener) = std::net::TcpListener::bind(server) else {
-        return;
     };
-    drop(listener);
-    let (_, tcp_received) = tcp_server(Some(server.port()), [192, 0, 2, 99]).await;
+    let (server, _) = udp_server_on(port, truncated).await;
+    let (_, tcp_received) = tcp_server(Some(port), [192, 0, 2, 99]).await;
     let policy = policy(json!({
         "servers": [{ "name": "udp", "url": format!("udp://{server}"), "via": "direct" }],
     }));

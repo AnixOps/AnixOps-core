@@ -12,8 +12,12 @@
 
 #![cfg(feature = "outbound")]
 
+#[path = "../../engine-outbound/tests/support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,16 +36,6 @@ const RECORD: usize = 64;
 /// The longest a single record may take to go out and come back across the
 /// whole test, path changes included.
 const MAX_GAP: Duration = Duration::from_secs(2);
-
-/// A port nothing listens on now. The other tests of this crate are in other
-/// binaries, which cargo runs one after the other.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// A full node of network `hot-paths` that listens on `port` (when given)
 /// and dials `peers`; every node is a waypoint.

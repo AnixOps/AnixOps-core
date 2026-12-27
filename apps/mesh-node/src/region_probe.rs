@@ -573,9 +573,7 @@ mod tests {
         }
 
         // Measure against it on a known port (port 0 hides the bound one).
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = socket.local_addr().unwrap().port();
-        drop(socket);
+        let port = crate::free_port::free_port();
         let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut section = section;
         section.responder = Some(vec![listen]);

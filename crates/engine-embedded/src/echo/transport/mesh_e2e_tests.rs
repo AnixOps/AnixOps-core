@@ -40,6 +40,7 @@ use super::Ingress;
 use crate::connections::Dispatcher;
 use crate::echo::enqueue_input_packet;
 use crate::echo::tunnel_tests::routed;
+use crate::free_port::free_port;
 use crate::routing::MeshRoute;
 use crate::tunnel::{PacketWriter, TunnelStats};
 
@@ -126,14 +127,6 @@ async fn pipe(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, delay: Duration) 
         }
     };
     tokio::join!(reader, writer);
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 // ---------------------------------------------------------------------

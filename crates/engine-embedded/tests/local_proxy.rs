@@ -3,6 +3,10 @@
 
 #![cfg(feature = "local-proxy")]
 
+#[path = "../../engine-outbound/tests/support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -350,7 +354,7 @@ fn src_ip_and_in_port_rules_apply_to_local_proxy_connections() {
     assert_eq!(reply, 0x00, "another source passes");
 
     // IN-PORT matches the port of the listener the client reached.
-    let free = TcpListener::bind(loopback()).unwrap().local_addr().unwrap();
+    let free = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let proxy = start(
         &format!(
             r#""AND,((IN-PORT,{}),(DST-PORT,{port})),REJECT""#,
@@ -360,7 +364,7 @@ fn src_ip_and_in_port_rules_apply_to_local_proxy_connections() {
     );
     let (_stream, reply) = socks_connect(proxy.local_addr(), echo);
     assert_eq!(reply, 0x01, "rejected by the IN-PORT rule");
-    let other = TcpListener::bind(loopback()).unwrap().local_addr().unwrap();
+    let other = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let proxy = start(
         &format!(
             r#""AND,((IN-PORT,{}),(DST-PORT,{port})),REJECT""#,
