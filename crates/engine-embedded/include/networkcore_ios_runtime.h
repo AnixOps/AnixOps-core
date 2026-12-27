@@ -85,7 +85,8 @@ int32_t networkcore_ios_runtime_collect_status(NetworkCoreRuntime *handle, Netwo
 /* Runtime control (feature set 2): one JSON request {"cmd": ...} in, one JSON answer in `out`.
  * Commands: traffic, connections, close_connection {id}, close_all. See src/control.rs.
  * Returns NETWORKCORE_IOS_ERR_INVALID_ARGUMENT for a request that is longer than 4096 bytes,
- * not JSON, or not a known command. */
+ * not JSON, or not a known command. path_latency blocks the calling thread while it waits for the
+ * network, but other calls on the handle (packets, control) are served meanwhile. */
 int32_t networkcore_ios_runtime_control(NetworkCoreRuntime *handle, const uint8_t *request, size_t request_len,
                                         NetworkCoreBuffer *out);
 /* Delay test: time to the first HTTP response line of `url` through the outbound of `config`,

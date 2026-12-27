@@ -572,6 +572,19 @@ impl EmbeddedRuntime {
         }
     }
 
+    /// The part of [`Self::control_json`] that must not run while the caller
+    /// holds the runtime: `Some` for a `path_latency` request of an engine
+    /// with flows, which waits for the network. Its
+    /// [`control::DetachedControl::answer`] is what `control_json` answers.
+    pub(crate) fn detach_control(&self, request: &[u8]) -> Option<control::DetachedControl> {
+        match &self.engine {
+            Engine::Stack(dispatcher) => control::DetachedControl::of(dispatcher, request),
+            // A WireGuard tunnel refuses `path_latency` at once.
+            #[cfg(feature = "wireguard")]
+            Engine::WireGuard(..) => None,
+        }
+    }
+
     /// The commands of [`lan_share`], [`replay_proxy`] and [`system_proxy`];
     /// the listeners stop with the runtime.
     #[cfg(feature = "local-proxy")]

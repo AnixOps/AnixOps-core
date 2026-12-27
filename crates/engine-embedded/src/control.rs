@@ -136,6 +136,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use config_core::routing::{RouteNetwork, RouteQuery};
 use serde::{Deserialize, Serialize};
@@ -475,6 +476,39 @@ fn network_context(
 /// Runs one JSON request against the flows of `dispatcher`.
 pub fn handle(dispatcher: &Dispatcher, request: &[u8]) -> Result<Vec<u8>, RuntimeError> {
     handle_with_interceptor(dispatcher, None, request)
+}
+
+/// A request that waits for the network (`path_latency`), taken out of the
+/// runtime that got it: it holds the engine's [`Dispatcher`] by itself, so
+/// the caller can answer it without keeping packets and other commands
+/// waiting.
+pub(crate) struct DetachedControl {
+    dispatcher: Arc<Dispatcher>,
+    request: Vec<u8>,
+}
+
+impl DetachedControl {
+    /// `Some` when `request` is a `path_latency` request [`handle`] accepts;
+    /// every other request is answered where it arrived.
+    pub(crate) fn of(dispatcher: &Arc<Dispatcher>, request: &[u8]) -> Option<Self> {
+        if request.len() > MAX_REQUEST_LEN
+            || !matches!(
+                serde_json::from_slice(request),
+                Ok(ControlRequest::PathLatency { .. })
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            dispatcher: dispatcher.clone(),
+            request: request.to_vec(),
+        })
+    }
+
+    /// The answer [`handle`] gives.
+    pub(crate) fn answer(self) -> Result<Vec<u8>, RuntimeError> {
+        handle(&self.dispatcher, &self.request)
+    }
 }
 
 /// [`handle`], with the script commands going to `interceptor`.

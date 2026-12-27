@@ -176,7 +176,9 @@ impl Default for PathLatency {
 /// Answers `path_latency` for the control handler, which is synchronous:
 /// the probe runs on a runtime of its own on a scoped thread, so a caller
 /// already inside a runtime is safe too. `None` when that runtime could not
-/// be built or the probe panicked.
+/// be built or the probe panicked. It blocks for up to the timeout (longer
+/// behind a probe already running), so a caller must not hold a lock that
+/// packets need (see `EmbeddedRuntime::detach_control`).
 pub fn measure_blocking(
     dispatcher: &Dispatcher,
     timeout_ms: Option<i64>,

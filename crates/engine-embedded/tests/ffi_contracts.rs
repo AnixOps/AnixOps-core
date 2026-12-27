@@ -1,8 +1,10 @@
 //! C ABI contract tests, calling the exported symbols the way Swift does.
 
 use std::ffi::c_void;
+use std::net::UdpSocket;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use engine_embedded::ffi::*;
 
@@ -570,6 +572,74 @@ fn control_answers_json_and_rejects_bad_requests() {
         networkcore_ios_runtime_control(handle, request.as_ptr(), request.len(), ptr::null_mut())
     };
     assert_eq!(code, NETWORKCORE_IOS_ERR_INVALID_ARGUMENT);
+
+    unsafe { networkcore_ios_runtime_free_handle(handle) };
+}
+
+/// The handle as a `Send` value, as Swift passes it between threads.
+#[derive(Clone, Copy)]
+struct Shared(*mut NetworkCoreRuntime);
+// SAFETY: every exported call takes the runtime's own lock.
+unsafe impl Send for Shared {}
+
+fn probe_latency(handle: Shared) -> (i32, Option<serde_json::Value>) {
+    control(handle.0, r#"{"cmd":"path_latency","timeout_ms":3000}"#)
+}
+
+#[test]
+fn path_latency_waits_for_the_network_without_blocking_the_runtime() {
+    // A DNS server that answers only when the test lets it.
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let config = format!(
+        r#"{{"schema_version":1,"profile_id":"latency","outbound":{{"type":"direct"}},"dns":{{"servers":[{{"name":"held","url":"udp://{}","via":"direct"}}]}}}}"#,
+        server.local_addr().unwrap()
+    );
+    let (code, handle) = init(&config);
+    assert_eq!(code, NETWORKCORE_IOS_OK);
+    let packets = Box::new(AtomicUsize::new(0));
+    let context = &*packets as *const AtomicUsize as *mut c_void;
+    assert_eq!(
+        unsafe { networkcore_ios_runtime_start_tunnel(handle, Some(count_packets), context) },
+        NETWORKCORE_IOS_OK
+    );
+
+    let shared = Shared(handle);
+    let probe = std::thread::spawn(move || probe_latency(shared));
+    // The query arriving shows that the probe is waiting for the answer.
+    let mut query = [0u8; 512];
+    let (length, from) = server.recv_from(&mut query).unwrap();
+
+    let junk = [0u8; 20];
+    let packet = NetworkCorePacket {
+        ptr: junk.as_ptr(),
+        len: junk.len(),
+    };
+    let mut accepted = 0usize;
+    assert_eq!(
+        unsafe { networkcore_ios_runtime_input_packets(handle, &packet, 1, &mut accepted) },
+        NETWORKCORE_IOS_OK
+    );
+    assert_eq!(accepted, 1);
+    let (code, _) = control(handle, r#"{"cmd":"traffic"}"#);
+    assert_eq!(code, NETWORKCORE_IOS_OK);
+    assert_eq!(
+        unsafe { networkcore_ios_runtime_stop_tunnel(handle) },
+        NETWORKCORE_IOS_OK
+    );
+    assert!(!probe.is_finished());
+
+    // Answered only now: had any call above waited for the probe, the row
+    // would hold `timeout` instead of a time.
+    query[2] |= 0x80;
+    server.send_to(&query[..length], from).unwrap();
+    let (code, answer) = probe.join().unwrap();
+    assert_eq!(code, NETWORKCORE_IOS_OK);
+    let answer = answer.unwrap();
+    assert!(answer["gateway"].is_null());
+    assert!(answer["dns"][0]["ms"].is_u64(), "{answer}");
 
     unsafe { networkcore_ios_runtime_free_handle(handle) };
 }
