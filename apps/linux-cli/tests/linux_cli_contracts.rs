@@ -1,3 +1,7 @@
+#[path = "../../../crates/engine-outbound/tests/support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 use config_core::CoreConfigurationService;
 use control_domain::{
     CertificateTrustState, ConfigSnapshot, ConfigurationService, Diagnostic, DiagnosticSeverity,
@@ -7070,7 +7074,7 @@ profile = "default"
 
 #[test]
 fn runtime_entrypoint_wires_start_to_native_engine_and_foreground_lifecycle() {
-    let port = unused_loopback_port();
+    let port = free_port();
     let platform =
         StaticLinuxPlatformCapabilityService::new(LinuxPlatformSnapshot::available_for_tests());
     let orchestrator = RuntimeOrchestrator::new(
@@ -7513,7 +7517,7 @@ fn current_process_lifecycle_host_maps_interruption_to_stable_exit_contract() {
 
 #[test]
 fn foreground_interruption_stops_native_runtime_and_aggregates_release_diagnostics() {
-    let port = unused_loopback_port();
+    let port = free_port();
     let platform =
         StaticLinuxPlatformCapabilityService::new(LinuxPlatformSnapshot::available_for_tests());
     let engine = NativeProxyEngineService::new();
@@ -7597,7 +7601,7 @@ fn managed_reload_then_rollback_restores_runtime_before_interruption_cleanup() {
     let _managed_control_lock = MANAGED_CONTROL_SIGNAL_TEST_LOCK
         .lock()
         .expect("managed control test lock should not be poisoned");
-    let port = unused_loopback_port();
+    let port = free_port();
     let platform =
         StaticLinuxPlatformCapabilityService::new(LinuxPlatformSnapshot::available_for_tests());
     let engine = NativeProxyEngineService::new();
@@ -9605,7 +9609,7 @@ fn managed_start_records_running_status_and_lifecycle_events() {
     let status_path = root.join("status.json");
     let snapshot_path = root.join("starting.snapshot.json");
     let event_directory = root.join("events");
-    let port = unused_loopback_port();
+    let port = free_port();
     let command = parse_args([
         "start",
         "--config",
@@ -9737,15 +9741,4 @@ fn runtime_operation_result(
         },
         diagnostics,
     }
-}
-
-fn unused_loopback_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .expect("test should reserve an ephemeral loopback tcp port");
-    let port = listener
-        .local_addr()
-        .expect("reserved listener should expose its local address")
-        .port();
-    drop(listener);
-    port
 }

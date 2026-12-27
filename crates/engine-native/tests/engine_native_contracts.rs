@@ -1,3 +1,7 @@
+#[path = "../../engine-outbound/tests/support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 use control_domain::MitmHostnameDecision;
 use control_domain::{
     AuditDecision, AuditEvent, ConfigSnapshot, Diagnostic, DiagnosticSeverity, DomainResult,
@@ -458,7 +462,7 @@ fn validate_config_reports_disabled_and_invalid_listener_boundaries() {
 
 #[test]
 fn start_readiness_allows_service_owned_runtime_lifecycle() {
-    let port = unused_loopback_port();
+    let port = free_port();
     let service = NativeProxyEngineService::new();
     let engine_config = graph_config(
         DEFAULT_NATIVE_ENGINE_ID,
@@ -684,7 +688,7 @@ fn runtime_accept_loop_contract_accepts_loopback_tcp_connection_and_shuts_down()
 
 #[test]
 fn runtime_accept_loop_contract_writes_client_success_response_and_relays_finite_data() {
-    let port = unused_loopback_port();
+    let port = free_port();
     let outbound_listener =
         TcpListener::bind(("127.0.0.1", 0)).expect("test outbound listener should bind");
     outbound_listener
@@ -2719,7 +2723,7 @@ fn runtime_accept_loop_contract_applies_mitm_connect_reject_before_outbound() {
     let outbound = NativeOutboundHandlerHandle::from_node(&NodeDescriptor {
         endpoint: Endpoint {
             host: "127.0.0.1".to_string(),
-            port: unused_loopback_port(),
+            port: free_port(),
         },
         ..node()
     })
@@ -2830,7 +2834,7 @@ fn runtime_accept_loop_contract_applies_plain_http_reject_for_http_listener() {
     let outbound = NativeOutboundHandlerHandle::from_node(&NodeDescriptor {
         endpoint: Endpoint {
             host: "127.0.0.1".to_string(),
-            port: unused_loopback_port(),
+            port: free_port(),
         },
         ..node()
     })
@@ -2910,7 +2914,7 @@ fn http_accept_loop_processes_a_second_connection_while_the_first_is_stalled() {
     let outbound = NativeOutboundHandlerHandle::from_node(&NodeDescriptor {
         endpoint: Endpoint {
             host: "127.0.0.1".to_string(),
-            port: unused_loopback_port(),
+            port: free_port(),
         },
         ..node()
     })
@@ -4228,7 +4232,7 @@ fn runtime_handle_contract_reports_loopback_tcp_bind_failure() {
 
 #[test]
 fn runtime_assembly_plan_selects_loopback_tcp_listener_and_socks_outbound_from_config_graph() {
-    let port = unused_loopback_port();
+    let port = free_port();
     let service = NativeProxyEngineService::new();
     let engine_config = graph_config(
         DEFAULT_NATIVE_ENGINE_ID,
@@ -4347,7 +4351,7 @@ fn runtime_assembly_plan_reports_bind_failure_with_release_boundary() {
 
 #[test]
 fn runtime_assembly_plan_releases_bound_listener_when_lifecycle_handoff_fails() {
-    let port = unused_loopback_port();
+    let port = free_port();
     let engine_config = graph_config(
         DEFAULT_NATIVE_ENGINE_ID,
         vec![node()],
@@ -4517,7 +4521,7 @@ fn runtime_handle_contract_releases_acquired_resources_on_start_failure() {
 
 #[test]
 fn service_start_owns_runtime_state_for_status_events_and_stop() {
-    let port = unused_loopback_port();
+    let port = free_port();
     let service = NativeProxyEngineService::new();
     let engine_config = graph_config(
         DEFAULT_NATIVE_ENGINE_ID,
@@ -4609,8 +4613,8 @@ fn service_start_owns_runtime_state_for_status_events_and_stop() {
 
 #[test]
 fn service_reload_replaces_the_current_process_runtime() {
-    let initial_port = unused_loopback_port();
-    let replacement_port = unused_loopback_port();
+    let initial_port = free_port();
+    let replacement_port = free_port();
     let service = NativeProxyEngineService::new();
     let initial_config = graph_config(
         DEFAULT_NATIVE_ENGINE_ID,
@@ -4673,7 +4677,7 @@ fn service_reload_replaces_the_current_process_runtime() {
 
 #[test]
 fn service_reload_restores_the_previous_runtime_when_replacement_start_fails() {
-    let initial_port = unused_loopback_port();
+    let initial_port = free_port();
     let occupied_listener = TcpListener::bind(("127.0.0.1", 0))
         .expect("test should reserve a replacement loopback port");
     let occupied_port = occupied_listener
@@ -5693,17 +5697,6 @@ fn wait_until_relayed_count(
     );
 }
 
-fn unused_loopback_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .expect("test should allocate an ephemeral loopback tcp port");
-    let port = listener
-        .local_addr()
-        .expect("ephemeral listener should expose its local address")
-        .port();
-    drop(listener);
-    port
-}
-
 fn bind_http_loopback_listener_with_retry(
     listener_id: &str,
     route: ListenerRoute,
@@ -5722,16 +5715,15 @@ fn bind_local_tcp_loopback_listener_with_retry(
     })
 }
 
-/// The listener contract requires an explicit port, so tests probe an
-/// ephemeral port and release it before the handle binds. Tests run in
-/// parallel, and another test's listener or outgoing connection can take the
-/// probed port in between; only that bind race is retried with a new port.
+/// The listener contract requires an explicit port, so tests pick one with
+/// [`free_port`] before the handle binds. Another process on the host can still
+/// take it in between; only that bind race is retried with a new port.
 fn bind_loopback_listener_with_retry(
     listener_id: &str,
     descriptor: impl Fn(u16) -> ListenerDescriptor,
 ) -> (u16, BoundLoopbackTcpListenerHandle) {
     for _ in 0..16 {
-        let port = unused_loopback_port();
+        let port = free_port();
         let listener = LoopbackListenerHandle::from_descriptor(&descriptor(port))
             .expect("loopback listener handle should be representable");
         match BoundLoopbackTcpListenerHandle::bind(listener) {

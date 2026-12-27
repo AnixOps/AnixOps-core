@@ -949,6 +949,11 @@ fn feature_control_with_mesh_adapter(
     }))
 }
 
+/// Test ports, shared with other crates' tests; see the file.
+#[cfg(test)]
+#[path = "../../engine-outbound/tests/support/free_port.rs"]
+mod free_port;
+
 #[cfg(test)]
 mod feature_control_tests {
     use super::{

@@ -100,7 +100,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "apps/linux-cli/tests/linux_cli_contracts.rs"
-baseline = 9751
+baseline = 9744
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
@@ -250,7 +250,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/engine-native/tests/engine_native_contracts.rs"
-baseline = 5747
+baseline = 5739
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
@@ -292,7 +292,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/node-runtime/tests/client_interop.rs"
-baseline = 1990
+baseline = 1932
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 

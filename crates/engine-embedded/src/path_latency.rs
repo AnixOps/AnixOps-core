@@ -1200,11 +1200,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_tcp_connection_is_unreachable() {
-        // A port that was just free and has no listener.
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        // A port with no listener, which no other test is handed.
+        let port = crate::free_port::free_port();
         let upstream = Upstream::Tcp(TargetAddr::Ip(([127, 0, 0, 1], port).into()));
         let direct = direct();
         // Windows answers a refused connect only after retrying the SYN for

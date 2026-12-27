@@ -69,6 +69,11 @@ pub mod win_security;
 pub mod winstart;
 pub mod winsvc;
 
+/// Test ports, shared with other crates' tests; see the file.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+#[path = "../../../crates/engine-outbound/tests/support/free_port.rs"]
+mod free_port;
+
 /// Version of this program.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
