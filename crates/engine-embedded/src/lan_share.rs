@@ -10,7 +10,8 @@
 //! private and link-local addresses are answered
 //! ([`PeerFilter::PrivateNetworks`]), optionally with proxy credentials.
 //!
-//! A device's flows that go DIRECT never reach this computer itself: its
+//! A device's flows that go DIRECT, or to a proxy node whose server is on
+//! this computer, never reach this computer itself: its
 //! loopback (`127.0.0.0/8`, `::1`, `localhost`), every interface address
 //! (the one the device reached the share on included; only the share's own
 //! port there stays open, for the setup page), link-local addresses and,
@@ -75,9 +76,10 @@ pub struct LanShareOptions {
     pub port: u16,
     /// Proxy credentials the phone must send; the setup page needs none.
     pub credentials: Option<Credentials>,
-    /// Also refuse DIRECT flows of other devices to private networks
-    /// (RFC 1918, `100.64.0.0/10`, IPv6 ULA), not only to this computer;
-    /// see [`crate::lan_guard`].
+    /// Also refuse DIRECT flows (and flows to a node whose server is on this
+    /// computer) of other devices to private networks (RFC 1918,
+    /// `100.64.0.0/10`, IPv6 ULA), not only to this computer; see
+    /// [`crate::lan_guard`].
     pub block_private_networks: bool,
 }
 
@@ -248,8 +250,9 @@ pub struct LanShareStatus {
     pub certificate: bool,
     /// Whether the proxy asks for credentials.
     pub credentials: bool,
-    /// Whether other devices' DIRECT flows to private networks are refused
-    /// as well; flows to this computer itself always are.
+    /// Whether other devices' flows to private networks, DIRECT or through a
+    /// node whose server is on this computer, are refused as well; flows to
+    /// this computer itself always are.
     pub block_private_networks: bool,
     /// Client connections accepted, refused (not from a private address,
     /// or over the connection limit), open now, and setup pages served.

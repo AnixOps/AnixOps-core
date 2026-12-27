@@ -12,6 +12,10 @@
 //! those bytes as Latin-1 for capture. A head that still cannot be read is
 //! an `InvalidData` error with its bytes left buffered, so the caller can
 //! relay the connection on unchanged.
+//!
+//! A body too large to hold is read only so far ([`Body::TooLarge`]); the
+//! rest is copied on as framed ([`Conn::copy_rest`]), so the connection
+//! still carries the next message.
 
 use std::borrow::Cow;
 
@@ -181,8 +185,8 @@ pub enum Framing {
 pub enum Body {
     Complete(Vec<u8>),
     /// Larger than the limit (or, for a chunked body, framed with more
-    /// extension or trailer bytes than are held): the message is relayed on
-    /// unread from here.
+    /// extension or trailer bytes than are held): `raw` is sent on and then
+    /// `rest` is copied ([`Conn::copy_rest`]).
     TooLarge {
         /// The bytes consumed so far, still framed as on the wire, to be
         /// sent on first.
@@ -190,17 +194,36 @@ pub enum Body {
         /// The start of the body they carry without chunk framing, at most
         /// [`crate::capture::MAX_HTTP_BODY_BYTES`], for capture.
         body: Vec<u8>,
-        /// Body bytes read so far (the length named, for a
-        /// `Content-Length` body).
+        /// Body bytes read so far.
         size: u64,
+        /// What of the body is still to come after `raw`.
+        rest: Rest,
     },
 }
 
+/// Where a body read in part stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rest {
+    /// The whole of a body framed this way; for [`Framing::UntilClose`],
+    /// whatever follows the bytes already read.
+    Body(Framing),
+    /// Chunked: the data of a chunk of this size (not zero) whose size line
+    /// was read, then the chunks after it.
+    Chunk(usize),
+    /// Chunked: the trailer lines still unread, up to the empty one.
+    Trailers,
+}
+
 impl Body {
-    fn too_large(raw: Vec<u8>, mut body: Vec<u8>) -> Self {
+    fn too_large(raw: Vec<u8>, mut body: Vec<u8>, rest: Rest) -> Self {
         let size = body.len() as u64;
         body.truncate(crate::capture::MAX_HTTP_BODY_BYTES);
-        Self::TooLarge { raw, body, size }
+        Self::TooLarge {
+            raw,
+            body,
+            size,
+            rest,
+        }
     }
 }
 
@@ -261,6 +284,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         });
     }
 
+    /// [`Conn::start_tap`] for a body already read in part: `body` are its
+    /// first bytes and `size` how many were read.
+    pub fn start_tap_after(&mut self, limit: usize, body: &[u8], size: u64) {
+        self.start_tap(limit);
+        if let Some(tap) = &mut self.tap {
+            tap.keep(body);
+            tap.size = size;
+        }
+    }
+
     /// The bytes kept since [`Conn::start_tap`] and the body length seen.
     pub fn take_tap(&mut self) -> Option<(Vec<u8>, u64)> {
         self.tap.take().map(|tap| {
@@ -307,11 +340,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         match framing {
             Framing::Length(length) => {
                 if length > limit {
-                    return Ok(Body::TooLarge {
-                        raw: Vec::new(),
-                        body: Vec::new(),
-                        size: length as u64,
-                    });
+                    return Ok(Body::too_large(Vec::new(), Vec::new(), Rest::Body(framing)));
                 }
                 while self.buf.len() < length {
                     if self.fill().await? == 0 {
@@ -329,6 +358,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                         size: raw.len() as u64,
                         raw,
                         body,
+                        rest: Rest::Body(framing),
                     });
                 }
                 if self.fill().await? == 0 {
@@ -343,7 +373,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// too, to be sent on as it came if the body turns out too large, so
     /// it is bounded as well: all held bytes stay within `limit` plus
     /// [`MAX_HEAD_BYTES`], and trailers within [`MAX_HEADERS`] lines;
-    /// past either the body is [`Body::TooLarge`] and relayed unread.
+    /// past either the body is [`Body::TooLarge`] and the rest is not held.
     async fn read_chunked(&mut self, limit: usize) -> io::Result<Body> {
         let mut raw = Vec::new();
         let mut body = Vec::new();
@@ -352,7 +382,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             let line = self.read_line(&mut raw).await?;
             let size = chunk_size(&line)?;
             if raw.len() > held {
-                return Ok(Body::too_large(raw, body));
+                let rest = match size {
+                    0 => Rest::Trailers,
+                    size => Rest::Chunk(size),
+                };
+                return Ok(Body::too_large(raw, body, rest));
             }
             if size == 0 {
                 // Trailers end with an empty line.
@@ -360,7 +394,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 while !self.read_line(&mut raw).await?.is_empty() {
                     trailers += 1;
                     if trailers > MAX_HEADERS || raw.len() > held {
-                        return Ok(Body::too_large(raw, body));
+                        return Ok(Body::too_large(raw, body, Rest::Trailers));
                     }
                 }
                 return Ok(Body::Complete(body));
@@ -368,7 +402,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             // `size` is checked against what is left before anything is
             // added to it, so nothing below can overflow.
             if size > limit.saturating_sub(body.len()) {
-                return Ok(Body::too_large(raw, body));
+                return Ok(Body::too_large(raw, body, Rest::Chunk(size)));
             }
             while self.buf.len() < size + 2 {
                 if self.fill().await? == 0 {
@@ -392,6 +426,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         W: AsyncRead + AsyncWrite + Unpin,
     {
         self.copy_body_with(framing, dst, |_| {}, false).await
+    }
+
+    /// Copies what is left of a body read in part, framed as on the wire;
+    /// bytes past the body stay buffered for the next message.
+    pub async fn copy_rest<W>(&mut self, rest: Rest, dst: &mut Conn<W>) -> io::Result<()>
+    where
+        W: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut ignore = |_: &[u8]| {};
+        match rest {
+            Rest::Body(framing) => return self.copy_body(framing, dst).await,
+            Rest::Chunk(size) => {
+                self.copy_chunk_data(size, dst, &mut ignore, false).await?;
+                self.copy_chunks(dst, &mut ignore, false).await?;
+            }
+            Rest::Trailers => self.copy_trailers(dst).await?,
+        }
+        dst.io.flush().await
     }
 
     /// [`Conn::copy_body`] for a stream (server-sent events): each piece of
@@ -424,25 +476,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         let observe = &mut observe;
         match framing {
             Framing::Length(length) => self.copy_exact(length, dst, Some(observe), flush).await?,
-            Framing::Chunked => loop {
-                let mut line = Vec::new();
-                let size = chunk_size(&self.read_line(&mut line).await?)?;
-                dst.io.write_all(&line).await?;
-                if size == 0 {
-                    loop {
-                        let mut trailer = Vec::new();
-                        let done = self.read_line(&mut trailer).await?.is_empty();
-                        dst.io.write_all(&trailer).await?;
-                        if done {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                self.copy_exact(size, dst, Some(&mut *observe), false)
-                    .await?;
-                self.copy_exact::<W, F>(2, dst, None, flush).await?;
-            },
+            Framing::Chunked => self.copy_chunks(dst, observe, flush).await?,
             Framing::UntilClose => loop {
                 if !self.buf.is_empty() {
                     dst.io.write_all(&self.buf).await?;
@@ -461,6 +495,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             },
         }
         dst.io.flush().await
+    }
+
+    /// Copies chunks, from the next size line to the end of the trailers.
+    async fn copy_chunks<W, F>(
+        &mut self,
+        dst: &mut Conn<W>,
+        observe: &mut F,
+        flush: bool,
+    ) -> io::Result<()>
+    where
+        W: AsyncRead + AsyncWrite + Unpin,
+        F: FnMut(&[u8]),
+    {
+        loop {
+            let mut line = Vec::new();
+            let size = chunk_size(&self.read_line(&mut line).await?)?;
+            dst.io.write_all(&line).await?;
+            if size == 0 {
+                return self.copy_trailers(dst).await;
+            }
+            self.copy_chunk_data(size, dst, observe, flush).await?;
+        }
+    }
+
+    /// Copies a chunk's data and the CRLF after it (apart, so no size
+    /// overflows).
+    async fn copy_chunk_data<W, F>(
+        &mut self,
+        size: usize,
+        dst: &mut Conn<W>,
+        observe: &mut F,
+        flush: bool,
+    ) -> io::Result<()>
+    where
+        W: AsyncRead + AsyncWrite + Unpin,
+        F: FnMut(&[u8]),
+    {
+        self.copy_exact(size, dst, Some(observe), false).await?;
+        self.copy_exact::<W, F>(2, dst, None, flush).await
+    }
+
+    /// Copies trailer lines, the empty one that ends them included.
+    async fn copy_trailers<W>(&mut self, dst: &mut Conn<W>) -> io::Result<()>
+    where
+        W: AsyncRead + AsyncWrite + Unpin,
+    {
+        loop {
+            let mut trailer = Vec::new();
+            let done = self.read_line(&mut trailer).await?.is_empty();
+            dst.io.write_all(&trailer).await?;
+            if done {
+                return Ok(());
+            }
+        }
     }
 
     /// Copies `remaining` bytes; body bytes (those with an `observe`) are
@@ -674,7 +762,9 @@ mod tests {
         assert_eq!(conn.into_parts().1, b"rest");
 
         let mut conn = buffered(b"4\r\nwiki\r\n5\r\npedia\r\n0\r\n\r\n");
-        let Body::TooLarge { raw, body, size } = conn.read_body(Framing::Chunked, 6).await.unwrap()
+        let Body::TooLarge {
+            raw, body, size, ..
+        } = conn.read_body(Framing::Chunked, 6).await.unwrap()
         else {
             panic!("body should be too large");
         };
@@ -732,6 +822,84 @@ mod tests {
         assert!(bytes.starts_with(&raw));
         let (_, rest) = conn.into_parts();
         assert_eq!([raw.as_slice(), rest.as_slice()].concat(), bytes);
+    }
+
+    /// Reads `wire` (a chunked body and a following message) with `limit`,
+    /// sends it on as the relay does and checks that the body goes out byte
+    /// for byte, the next message stays buffered and the tap holds the data.
+    async fn relays_in_two_parts(wire: &[u8], limit: usize, stopped: Rest, data: &[u8]) {
+        let next = b"GET /next HTTP/1.1\r\n\r\n";
+        let (out, mut far) = tokio::io::duplex(1024 * 1024);
+        let mut dst = Conn::new(out, Vec::new());
+        let mut conn = buffered(&[wire, next.as_slice()].concat());
+        let Body::TooLarge {
+            raw,
+            body,
+            size,
+            rest,
+        } = conn.read_body(Framing::Chunked, limit).await.unwrap()
+        else {
+            panic!("body should be too large");
+        };
+        assert_eq!(rest, stopped);
+        conn.start_tap_after(crate::capture::MAX_HTTP_BODY_BYTES, &body, size);
+        dst.write_all(&raw).await.unwrap();
+        conn.copy_rest(rest, &mut dst).await.unwrap();
+        assert_eq!(conn.take_tap(), Some((data.to_vec(), data.len() as u64)));
+        let following = conn.read_head().await.unwrap().unwrap();
+        assert_eq!(following.start_line, "GET /next HTTP/1.1");
+        drop(dst);
+        let mut sent = Vec::new();
+        far.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(sent, wire);
+    }
+
+    #[tokio::test]
+    async fn chunked_bodies_read_in_part_are_copied_on_as_framed() {
+        // Stopped before the data of a chunk that does not fit.
+        relays_in_two_parts(
+            b"4\r\nwiki\r\n5;x=1\r\npedia\r\n1\r\n!\r\n0\r\nT: y\r\n\r\n",
+            6,
+            Rest::Chunk(5),
+            b"wikipedia!",
+        )
+        .await;
+
+        // Stopped inside the trailers.
+        let mut wire = b"1\r\nA\r\n0\r\n".to_vec();
+        for _ in 0..(MAX_HEADERS + 10) {
+            wire.extend_from_slice(b"X-Trailer: a\r\n");
+        }
+        wire.extend_from_slice(b"\r\n");
+        relays_in_two_parts(&wire, 1024, Rest::Trailers, b"A").await;
+
+        // Stopped after a size line that took the framing past what is held:
+        // before a chunk's data, and before the trailers.
+        let extension = format!(";x={}", "e".repeat(40 * 1024));
+        let chunk = format!("1{extension}\r\nA\r\n");
+        let wire = format!("{chunk}{chunk}{chunk}0\r\n\r\n");
+        relays_in_two_parts(wire.as_bytes(), 16, Rest::Chunk(1), b"AAA").await;
+        let wire = format!("{chunk}0{extension}\r\nT: y\r\n\r\n");
+        relays_in_two_parts(wire.as_bytes(), 16, Rest::Trailers, b"A").await;
+    }
+
+    #[tokio::test]
+    async fn length_bodies_too_large_to_hold_are_left_to_be_copied() {
+        let (out, _far) = tokio::io::duplex(1024);
+        let mut dst = Conn::new(out, Vec::new());
+        let mut conn = buffered(b"abcdeNEXT");
+        let Body::TooLarge {
+            raw, size, rest, ..
+        } = conn.read_body(Framing::Length(5), 4).await.unwrap()
+        else {
+            panic!("body should be too large");
+        };
+        assert!(raw.is_empty());
+        assert_eq!((size, rest), (0, Rest::Body(Framing::Length(5))));
+        conn.start_tap_after(3, &[], size);
+        conn.copy_rest(rest, &mut dst).await.unwrap();
+        assert_eq!(conn.take_tap(), Some((b"abc".to_vec(), 5)));
+        assert_eq!(conn.into_parts().1, b"NEXT");
     }
 
     #[tokio::test]

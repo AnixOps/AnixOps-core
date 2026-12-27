@@ -83,6 +83,7 @@ pub mod mesh_host;
 pub mod metrics;
 #[cfg(feature = "mitm")]
 pub mod mitm;
+pub(crate) mod node_servers;
 pub mod nodes;
 pub mod path_latency;
 pub mod pro;
@@ -119,6 +120,7 @@ use serde::Serialize;
 use crate::config::{RuntimeConfig, TunnelMode};
 use crate::connections::Dispatcher;
 use crate::dns_policy::DnsPolicy;
+use crate::node_servers::NodeServers;
 use crate::routing::RoutedOutbound;
 use crate::tunnel::{FlowInterceptor, PacketWriter, Tunnel, TunnelSettings, TunnelStatsSnapshot};
 #[cfg(feature = "wireguard")]
@@ -322,7 +324,8 @@ impl EmbeddedRuntime {
                     let dispatcher = Dispatcher::single(outbound)
                         .with_direct(Arc::new(direct::DirectOutbound::new(dialer)))
                         .with_redirects(config.redirect_table()?)
-                        .with_fake_ip(config.runtime_fake_ip_pool()?);
+                        .with_fake_ip(config.runtime_fake_ip_pool()?)
+                        .with_node_servers(NodeServers::from_config(&config));
                     dispatcher.set_mode(config.mode);
                     dispatcher.set_block_quic(config.block_quic);
                     stack(dispatcher)

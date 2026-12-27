@@ -400,8 +400,8 @@ impl ClientConnector for ProcessRouting {
 /// request is routed on its own (`URL-REGEX`, `USER-AGENT`, `REJECT`) as in
 /// the tunnel. On the LAN share (`ClientProcess::LanDevice`) every
 /// connection it opens, each request's included, carries the device's
-/// [`LanPeer`], so DIRECT does not take it to this computer itself (see
-/// [`crate::lan_guard`]).
+/// [`LanPeer`], so neither DIRECT nor a node whose server is on this
+/// computer takes it to this computer itself (see [`crate::lan_guard`]).
 pub struct Decrypting {
     dispatcher: Arc<Dispatcher>,
     interceptor: Arc<dyn FlowInterceptor>,
@@ -818,7 +818,7 @@ hostname = api.example.test\n";
     /// sends DIRECT to this computer's loopback is refused like any of its
     /// other flows (`crate::lan_guard`): routing request by request does not
     /// get around the check. Its other requests are still routed on their
-    /// own, through the nodes, which resolve the far side.
+    /// own, through the nodes, which resolve on the far side.
     #[tokio::test]
     async fn a_phones_decrypted_request_routed_direct_to_loopback_is_refused() {
         let device_root = root("NetworkCore Test Device Root");

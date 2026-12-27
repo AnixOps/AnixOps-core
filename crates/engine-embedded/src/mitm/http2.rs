@@ -8,13 +8,14 @@
 //!
 //! - A body no rule reads is relayed frame by frame as flow control
 //!   allows, trailers included (gRPC), and only its head is planned; a
-//!   body a rule reads is held whole up to [`MAX_BODY_BYTES`], and a
-//!   larger one is relayed without rewriting (`too_large`). All streams of
-//!   one connection hold at most [`MAX_HELD_BODY_BYTES`] of such bodies at
-//!   once, and all connections of the engine (HTTP/1.1 ones included) at
-//!   most [`super::MAX_ENGINE_HELD_BODY_BYTES`]; a body that finds no room
-//!   is relayed without rewriting too (`busy`), never waited for, since a
-//!   stream that waits holds flow control window the others need.
+//!   body a rule reads is held whole up to [`MAX_BODY_BYTES`]. A larger one
+//!   (`too_large`) is relayed frame by frame the same way: its head is still
+//!   planned, and only what needs the body is skipped. All streams of one
+//!   connection hold at most [`MAX_HELD_BODY_BYTES`] of such bodies at once,
+//!   and all connections of the engine (HTTP/1.1 ones included) at most
+//!   [`super::MAX_ENGINE_HELD_BODY_BYTES`]; a body that finds no room is
+//!   treated like a larger one (`busy`), never waited for, since a stream
+//!   that waits holds flow control window the others need.
 //! - `text/event-stream` responses are relayed as they arrive
 //!   (`streaming`).
 //! - A request for another authority than the intercepted host gets
@@ -213,12 +214,20 @@ impl<'a> Held<'a> {
     }
 }
 
+impl Held<'_> {
+    /// Gives back what is held, once the bytes it stands for are sent on.
+    pub(super) fn release(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.budget.give(bytes);
+        if let Some(parent) = &self.budget.parent {
+            parent.give(bytes);
+        }
+    }
+}
+
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        self.budget.give(self.bytes);
-        if let Some(parent) = &self.budget.parent {
-            parent.give(self.bytes);
-        }
+        self.release();
     }
 }
 
@@ -460,53 +469,39 @@ impl MitmEngine {
         // connection's budget goes back when this stream ends.
         let mut held = Held::new(budget);
         let mut held_request = None;
+        // A body a rule reads but that is not held: what was read of it and
+        // why.
+        let (mut prefix, mut skipped) = (Vec::new(), None);
         if !stream_request && !request_ends {
             match collect(&mut request_body, MAX_BODY_BYTES, &mut held).await? {
                 Collected::Complete(body, trailers) => held_request = Some((body, trailers)),
-                Collected::Partial(prefix, note) => {
-                    // Relayed as it is, without rewriting.
-                    if let Some(recording) = &mut recording {
-                        recording.exchange.request_body = CapturedBody {
-                            data: prefix[..prefix.len().min(MAX_HTTP_BODY_BYTES)].to_vec(),
-                            size: prefix.len() as u64,
-                        };
-                        recording.exchange.note = Some(note);
-                        recording.exchange.rules_skipped = true;
-                    }
-                    let headers = upstream_headers(&parts.headers);
-                    let upstream_request = build_request(&parts.method, authority, &path, headers)?;
-                    let mut upstream = upstream.ready().await.map_err(not_sent)?;
-                    let (response, mut send) = upstream
-                        .send_request(upstream_request, false)
-                        .map_err(not_sent)?;
-                    send_bytes(&mut send, Bytes::from(prefix)).await?;
-                    pump(&mut request_body, &mut send, None).await?;
-                    let response = response.await.map_err(h2_error)?;
-                    return self
-                        .forward_response(respond, response, None, recording.as_mut())
-                        .await;
-                }
+                Collected::Partial(data, why) => (prefix, skipped) = (data, Some(why)),
             }
         }
+        // Only the head is planned, and the body goes on as it arrives.
+        let unheld = stream_request || skipped.is_some();
         let holds_request = held_request.is_some();
         let (body_for_plan, request_trailers) = held_request.unwrap_or_default();
         if let (Some(recording), true) = (&mut recording, holds_request) {
             recording.exchange.request_body = CapturedBody::of(&body_for_plan);
         }
         let request_id = self.next_request_id();
-        let report = self
-            .plan(NativePlainHttpMessage {
-                request_id: request_id.clone(),
-                url: url.clone(),
-                method: Some(method.clone()),
-                phase: HttpMitmPhase::Request,
-                status_code: None,
-                headers: to_metadata(&request_headers),
-                body: body_for_plan,
-                request_headers: Vec::new(),
-                request_body: None,
-            })
-            .await?;
+        let message = NativePlainHttpMessage {
+            request_id: request_id.clone(),
+            url: url.clone(),
+            method: Some(method.clone()),
+            phase: HttpMitmPhase::Request,
+            status_code: None,
+            headers: to_metadata(&request_headers),
+            body: body_for_plan,
+            request_headers: Vec::new(),
+            request_body: None,
+        };
+        let report = if unheld {
+            self.plan_head(message).await?
+        } else {
+            self.plan(message).await?
+        };
 
         if report.terminal_action.is_some() {
             let status = status(report.final_status_code, StatusCode::OK);
@@ -526,6 +521,14 @@ impl MitmEngine {
             }
             return answer(respond, status, headers, Bytes::from(report.body), is_head);
         }
+        if let (Some(recording), Some(why)) = (&mut recording, skipped) {
+            recording.exchange.request_body = CapturedBody {
+                data: prefix[..prefix.len().min(MAX_HTTP_BODY_BYTES)].to_vec(),
+                size: prefix.len() as u64,
+            };
+            recording.exchange.note = Some(why);
+            recording.exchange.rules_skipped = true;
+        }
 
         // A rewrite may change the path; the authority stays the host.
         let path = report
@@ -537,14 +540,14 @@ impl MitmEngine {
         let mut headers = header_map(&from_metadata(&report.headers));
         strip_connection_headers(&mut headers);
         split_cookie_fields(&mut headers);
-        if holds_request || !report.body.is_empty() && !stream_request {
+        if holds_request || !report.body.is_empty() && !unheld {
             headers.remove(http::header::CONTENT_LENGTH);
             headers.insert(
                 http::header::CONTENT_LENGTH,
                 HeaderValue::from(report.body.len()),
             );
         }
-        if stream_request {
+        if unheld {
             keep_streamed_body_headers(&mut headers, &parts.headers);
         }
         if !stream_response {
@@ -557,7 +560,7 @@ impl MitmEngine {
         }
         let upstream_request = build_request(&parts.method, authority, &path, headers)?;
         let mut upstream = upstream.ready().await.map_err(not_sent)?;
-        if !stream_request {
+        if !unheld {
             let trailers = request_trailers;
             let sent_body = Bytes::from(report.body);
             let end = sent_body.is_empty() && trailers.is_none();
@@ -599,6 +602,11 @@ impl MitmEngine {
             .map_err(not_sent)?;
         let mut tap = Tap::new(recording.is_some());
         let request = async {
+            if !prefix.is_empty() {
+                tap.add(&prefix);
+                send_bytes(&mut send, Bytes::from(prefix)).await?;
+            }
+            held.release();
             if !request_ends {
                 pump(&mut request_body, &mut send, Some(&mut tap)).await?;
             }
@@ -654,29 +662,42 @@ impl MitmEngine {
                 recording.stream(!stream_response);
             }
             let response = Response::from_parts(parts, body);
-            return self
-                .forward_response(respond, response, None, recording)
-                .await;
+            return self.forward_response(respond, response, recording).await;
         }
         let no_body = is_head
             || parts.status == StatusCode::NO_CONTENT
             || parts.status == StatusCode::NOT_MODIFIED
             || body.is_end_stream();
         let mut response_headers = header_list(&parts.headers);
-        if stream_response || no_body {
-            let report = self
-                .plan(NativePlainHttpMessage {
-                    request_id,
-                    url,
-                    method: Some(method),
-                    phase: HttpMitmPhase::Response,
-                    status_code: Some(parts.status.as_u16()),
-                    headers: to_metadata(&response_headers),
-                    body: Vec::new(),
-                    request_headers: sent.headers,
-                    request_body: sent.body,
-                })
-                .await?;
+        // A rule reads the body: hold it whole, unless it is too large or
+        // the budget has no room for it.
+        let mut held = Held::new(budget);
+        let mut whole = None;
+        let (mut prefix, mut skipped) = (Vec::new(), None);
+        if !stream_response && !no_body {
+            match collect(&mut body, MAX_BODY_BYTES, &mut held).await? {
+                Collected::Complete(data, trailers) => whole = Some((data, trailers)),
+                Collected::Partial(data, why) => (prefix, skipped) = (data, Some(why)),
+            }
+        }
+        let Some((data, trailers)) = whole else {
+            // Only the head is planned; the body follows as it arrives.
+            let message = NativePlainHttpMessage {
+                request_id,
+                url,
+                method: Some(method),
+                phase: HttpMitmPhase::Response,
+                status_code: Some(parts.status.as_u16()),
+                headers: to_metadata(&response_headers),
+                body: Vec::new(),
+                request_headers: sent.headers,
+                request_body: sent.body,
+            };
+            let report = if no_body {
+                self.plan(message).await?
+            } else {
+                self.plan_head(message).await?
+            };
             if report.terminal_action.is_some() {
                 let status = status(report.final_status_code, parts.status);
                 let headers = header_map(&from_metadata(&report.headers));
@@ -696,38 +717,28 @@ impl MitmEngine {
             if let Some(recording) = recording.as_deref_mut() {
                 recording.exchange.status = Some(head.status().as_u16());
                 recording.exchange.response_headers = header_list(head.headers());
+                if let Some(why) = skipped {
+                    recording.exchange.note = Some(why);
+                    recording.exchange.rules_skipped = true;
+                }
             }
-            let end = body.is_end_stream();
+            let end = prefix.is_empty() && body.is_end_stream();
             let mut send = respond.send_response(head, end).map_err(h2_error)?;
             if !end {
                 let mut tap = Tap::new(recording.is_some());
+                if !prefix.is_empty() {
+                    tap.add(&prefix);
+                    send_bytes(&mut send, Bytes::from(prefix)).await?;
+                }
+                held.release();
                 pump(&mut body, &mut send, Some(&mut tap)).await?;
                 if let (Some(recording), Some(body)) = (recording, tap.into_body()) {
                     recording.exchange.response_body = body;
                 }
             }
             return Ok(());
-        }
-
-        // A rule reads the body: hold it whole, or relay it unchanged when
-        // it is too large or the connection's budget has no room for it.
-        let mut held = Held::new(budget);
-        let (data, trailers) = match collect(&mut body, MAX_BODY_BYTES, &mut held).await? {
-            Collected::Complete(data, trailers) => (
-                super::decoded_for_rules(&mut response_headers, data),
-                trailers,
-            ),
-            Collected::Partial(prefix, note) => {
-                if let Some(recording) = recording.as_deref_mut() {
-                    recording.exchange.note = Some(note);
-                    recording.exchange.rules_skipped = true;
-                }
-                let response = Response::from_parts(parts, body);
-                return self
-                    .forward_response(respond, response, Some(prefix), recording)
-                    .await;
-            }
         };
+        let data = super::body::decoded_for_rules(&mut response_headers, data);
         let report = self
             .plan(NativePlainHttpMessage {
                 request_id,
@@ -775,13 +786,12 @@ impl MitmEngine {
         Ok(())
     }
 
-    /// Relays an origin response unchanged: `prefix` (body bytes already
-    /// read) and then the rest of `response`'s body and trailers.
+    /// Relays an event stream as it arrives, keeping its events with
+    /// capture on.
     async fn forward_response(
         &self,
         respond: &mut SendResponse<Bytes>,
         response: Response<RecvStream>,
-        prefix: Option<Vec<u8>>,
         recording: Option<&mut Recording<'_>>,
     ) -> io::Result<()> {
         let (parts, mut body) = response.into_parts();
@@ -789,41 +799,21 @@ impl MitmEngine {
         *head.status_mut() = parts.status;
         *head.headers_mut() = parts.headers;
         strip_connection_headers(head.headers_mut());
-        let streaming = recording
-            .as_ref()
-            .is_some_and(|recording| recording.exchange.note == Some("streaming"));
-        let mut tap = Tap::new(recording.is_some() && !streaming);
-        let end = body.is_end_stream() && prefix.as_ref().is_none_or(Vec::is_empty);
+        let end = body.is_end_stream();
         let status = head.status().as_u16();
         let headers = header_list(head.headers());
         let mut send = respond.send_response(head, end).map_err(h2_error)?;
-        if let Some(recording) = recording {
-            recording.exchange.status = Some(status);
-            recording.exchange.response_headers = headers;
-            if streaming {
-                recording.start_events();
-            }
+        let Some(recording) = recording else {
             if !end {
-                if let Some(prefix) = prefix {
-                    tap.add(&prefix);
-                    send_bytes(&mut send, Bytes::from(prefix)).await?;
-                }
-                if streaming {
-                    pump_events(&mut body, &mut send, recording).await?;
-                } else {
-                    pump(&mut body, &mut send, Some(&mut tap)).await?;
-                }
-            }
-            if let Some(body) = tap.into_body() {
-                recording.exchange.response_body = body;
+                pump(&mut body, &mut send, None).await?;
             }
             return Ok(());
-        }
+        };
+        recording.exchange.status = Some(status);
+        recording.exchange.response_headers = headers;
+        recording.start_events();
         if !end {
-            if let Some(prefix) = prefix {
-                send_bytes(&mut send, Bytes::from(prefix)).await?;
-            }
-            pump(&mut body, &mut send, None).await?;
+            pump_events(&mut body, &mut send, recording).await?;
         }
         Ok(())
     }
@@ -1125,12 +1115,6 @@ fn build_request(
     *request.version_mut() = http::Version::HTTP_2;
     *request.headers_mut() = headers;
     Ok(request)
-}
-
-fn upstream_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut headers = headers.clone();
-    strip_connection_headers(&mut headers);
-    headers
 }
 
 /// A body relayed frame by frame goes on exactly as `original` sized and

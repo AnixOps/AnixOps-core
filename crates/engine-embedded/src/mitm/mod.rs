@@ -13,12 +13,16 @@
 //! Limits that keep the extension inside its memory budget: a body that no
 //! body rule or script reads is forwarded as it arrives and only its head is
 //! planned. A body a rule reads is held whole up to [`MAX_BODY_BYTES`]; a
-//! larger one, `text/event-stream` responses and protocol upgrades stop
-//! rewriting for the rest of the connection and are relayed as they are.
+//! larger one is forwarded as it arrives too, its head still planned (URL
+//! and header rules, and scripts without `requires-body`), and the
+//! connection stays decrypted for the next message. Protocol upgrades,
+//! event streams that are not captured and messages that cannot be read are
+//! relayed as they are for the rest of the connection.
 //! Requests whose response a rule reads ask for `Accept-Encoding: identity`,
 //! so body rules see plain text. An app that offers `h2` gets HTTP/2 when
 //! the origin chooses it too; each stream then goes through the same hook
-//! and capture (see [`http2`]).
+//! and capture (see [`http2`]). What is held for rules, and how a body that
+//! is not held goes on, is in the `body` module.
 //!
 //! Remote `[Map Local]` bodies (and Quantumult X `echo-response` files) are
 //! downloaded by the app and named in `resource_assets`; they are read once
@@ -39,6 +43,7 @@
 //! command. What any script posts with `$notification` waits for the
 //! client's `script_notifications` command.
 
+mod body;
 mod http1;
 mod http2;
 #[cfg(feature = "scripts")]
@@ -80,7 +85,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use self::http1::{Body, Conn, Framing, Head};
+use self::body::{
+    body_reservation, decoded_for_rules, hold_body, keep_streamed_body_headers,
+    response_body_reservation, Unheld,
+};
+use self::http1::{Conn, Framing, Head};
 use self::request_route::{Decision, RequestRoutes};
 use crate::capture::stream::SseParser;
 use crate::capture::websocket::{Deflate, WsParser};
@@ -95,8 +104,9 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Body bytes all decrypted connections of one engine hold at once for
 /// rules to read: every HTTP/2 connection's share (`MAX_HELD_BODY_BYTES` in
 /// the `http2` module) and every HTTP/1.1 body come out of it. A body that
-/// finds no room is relayed without rewriting (`busy`) instead of being
-/// held, so many connections reading bodies at once cannot add up past it.
+/// finds no room is not held (`busy`): it is forwarded as it arrives and
+/// only its head is planned, so many connections reading bodies at once
+/// cannot add up past it.
 #[cfg(not(target_os = "ios"))]
 pub const MAX_ENGINE_HELD_BODY_BYTES: usize = 16 * MAX_BODY_BYTES;
 /// The iOS total, within the Network Extension's memory limit of about
@@ -352,23 +362,41 @@ impl MitmEngine {
         })
     }
 
-    /// Runs the rewrite hook. Script dispatches block, so with scripts the
-    /// plan runs on the blocking pool, where planning may wait for one of
-    /// the policy's loaded engines instead of loading the whole policy again
-    /// for each parallel message ([`plan_waiting_for_engines`]).
+    /// Runs the rewrite hook on a message held whole.
     async fn plan(
         &self,
         message: NativePlainHttpMessage,
     ) -> io::Result<NativePlainHttpRewriteReport> {
+        self.run_hook(message, NativeHttpMitmPluginHook::plan_plain_http)
+            .await
+    }
+
+    /// [`MitmEngine::plan`] for a message whose body is not held: only what
+    /// does not read the body runs.
+    async fn plan_head(
+        &self,
+        message: NativePlainHttpMessage,
+    ) -> io::Result<NativePlainHttpRewriteReport> {
+        self.run_hook(message, NativeHttpMitmPluginHook::plan_plain_http_head)
+            .await
+    }
+
+    /// Script dispatches block, so with scripts the hook runs on the
+    /// blocking pool, where planning may wait for one of the policy's loaded
+    /// engines instead of loading the whole policy again for each parallel
+    /// message ([`plan_waiting_for_engines`]).
+    async fn run_hook(
+        &self,
+        message: NativePlainHttpMessage,
+        run: fn(&NativeHttpMitmPluginHook, &NativePlainHttpMessage) -> NativePlainHttpRewriteReport,
+    ) -> io::Result<NativePlainHttpRewriteReport> {
         if !self.scripts {
-            return Ok(self.hook.plan_plain_http(&message));
+            return Ok(run(&self.hook, &message));
         }
         let hook = self.hook.clone();
-        tokio::task::spawn_blocking(move || {
-            plan_waiting_for_engines(|| hook.plan_plain_http(&message))
-        })
-        .await
-        .map_err(|_| io::Error::other("mitm rewrite failed"))
+        tokio::task::spawn_blocking(move || plan_waiting_for_engines(|| run(&hook, &message)))
+            .await
+            .map_err(|_| io::Error::other("mitm rewrite failed"))
     }
 
     /// Replaces the verifying upstream client, e.g. to trust a test origin.
@@ -802,58 +830,47 @@ impl MitmEngine {
             // the exchange ends (the request body is kept for the response
             // phase).
             let mut request_held = http2::Held::new(&self.held_bodies);
-            let request_body = if stream_request {
-                Vec::new()
+            let held = if stream_request {
+                Err(Unheld::unread(request_framing))
             } else {
-                if !request_held.grow(body_reservation(request_framing)) {
-                    // No room to hold the body: it is relayed as it is.
+                let reservation = body_reservation(request_framing);
+                hold_body(&mut client, request_framing, reservation, &mut request_held).await?
+            };
+            // `unheld`: only the head is planned and the body goes on as it
+            // arrives.
+            let (request_body, unheld) = match held {
+                Ok(body) => {
                     if let Some(recording) = &mut recording {
-                        recording.exchange.note = Some("busy");
-                        recording.exchange.rules_skipped = true;
+                        recording.exchange.request_body = CapturedBody::of(&body);
                     }
-                    origin.write_all(&request.encode()).await?;
-                    return passthrough(client, origin).await;
+                    (body, None)
                 }
-                match client.read_body(request_framing, MAX_BODY_BYTES).await? {
-                    Body::Complete(body) => {
-                        if let Some(recording) = &mut recording {
-                            recording.exchange.request_body = CapturedBody::of(&body);
-                        }
-                        body
-                    }
-                    Body::TooLarge { raw, body, size } => {
-                        if let Some(recording) = &mut recording {
-                            recording.exchange.request_body = CapturedBody { data: body, size };
-                            recording.exchange.note = Some("too_large");
-                            recording.exchange.rules_skipped = true;
-                        }
-                        origin.write_all(&request.encode()).await?;
-                        origin.write_all(&raw).await?;
-                        return passthrough(client, origin).await;
-                    }
-                }
+                Err(unheld) => (Vec::new(), Some(unheld)),
             };
             let request_id = self.next_request_id();
-            let report = self
-                .plan(NativePlainHttpMessage {
-                    request_id: request_id.clone(),
-                    url: url.clone(),
-                    method: Some(method.clone()),
-                    phase: HttpMitmPhase::Request,
-                    status_code: None,
-                    headers: to_metadata(&request.headers),
-                    body: request_body,
-                    request_headers: Vec::new(),
-                    request_body: None,
-                })
-                .await?;
+            let message = NativePlainHttpMessage {
+                request_id: request_id.clone(),
+                url: url.clone(),
+                method: Some(method.clone()),
+                phase: HttpMitmPhase::Request,
+                status_code: None,
+                headers: to_metadata(&request.headers),
+                body: request_body,
+                request_headers: Vec::new(),
+                request_body: None,
+            };
+            let report = if unheld.is_none() {
+                self.plan(message).await?
+            } else {
+                self.plan_head(message).await?
+            };
             let client_close = request.has_token("Connection", "close") || version == "HTTP/1.0";
             let had_body = !matches!(request_framing, Framing::Length(0));
 
             if report.terminal_action.is_some() {
-                // A streamed body was never read, so the connection cannot
-                // carry another request after this answer.
-                let close = client_close || (stream_request && had_body);
+                // An unheld body is not read to its end, so the connection
+                // cannot carry another request after this answer.
+                let close = client_close || (unheld.is_some() && had_body);
                 let response = response_head(
                     report.final_status_code.unwrap_or(200),
                     &report.headers,
@@ -888,7 +905,7 @@ impl MitmEngine {
                 .unwrap_or(path.as_str())
                 .to_string();
             let mut headers = from_metadata(&report.headers);
-            if stream_request {
+            if unheld.is_some() {
                 keep_streamed_body_headers(&mut headers, &request.headers);
             } else {
                 remove(&mut headers, "Transfer-Encoding");
@@ -908,21 +925,31 @@ impl MitmEngine {
                 headers,
             };
             origin.write_all(&upstream_request.encode()).await?;
-            if stream_request {
-                if recording.is_some() {
-                    client.start_tap(crate::capture::MAX_HTTP_BODY_BYTES);
-                }
-                client.copy_body(request_framing, &mut origin).await?;
-                if let (Some(recording), Some((data, size))) = (&mut recording, client.take_tap()) {
-                    recording.exchange.request_body = CapturedBody { data, size };
-                }
-            } else {
-                origin.write_all(&report.body).await?;
-            }
             // The request as the rules and request scripts left it, for the
             // `$request` of response scripts; its body only when it was held.
             let sent_headers = report.headers;
-            let sent_body = (!stream_request).then_some(report.body);
+            let sent_body = if let Some(unheld) = unheld {
+                if let (Some(recording), Some(note)) = (&mut recording, unheld.note) {
+                    recording.exchange.request_body = unheld.captured_prefix();
+                    recording.exchange.note = Some(note);
+                    recording.exchange.rules_skipped = true;
+                }
+                let captured = unheld
+                    .relay(
+                        &mut client,
+                        &mut origin,
+                        &mut request_held,
+                        recording.is_some(),
+                    )
+                    .await?;
+                if let (Some(recording), Some(body)) = (&mut recording, captured) {
+                    recording.exchange.request_body = body;
+                }
+                None
+            } else {
+                origin.write_all(&report.body).await?;
+                Some(report.body)
+            };
 
             // Interim 1xx responses go straight to the client.
             let (response, status) = loop {
@@ -1040,21 +1067,37 @@ impl MitmEngine {
                 || framing == Framing::UntilClose
                 || response.has_token("Connection", "close");
 
-            if stream_response && !no_body {
-                // Only the head is planned; the body follows as it arrives.
-                let report = self
-                    .plan(NativePlainHttpMessage {
-                        request_id,
-                        url,
-                        method: Some(method.clone()),
-                        phase: HttpMitmPhase::Response,
-                        status_code: Some(status),
-                        headers: to_metadata(&response.headers),
-                        body: Vec::new(),
-                        request_headers: sent_headers,
-                        request_body: sent_body,
-                    })
-                    .await?;
+            let mut response_held = http2::Held::new(&self.held_bodies);
+            let held = if stream_response && !no_body {
+                Err(Unheld::unread(framing))
+            } else {
+                let coded = response.header("Content-Encoding").is_some();
+                let reservation = response_body_reservation(no_body, coded, framing);
+                hold_body(&mut origin, framing, reservation, &mut response_held).await?
+            };
+            let mut response_headers = response.headers.clone();
+            let (response_body, unheld) = match held {
+                Ok(body) => (decoded_for_rules(&mut response_headers, body), None),
+                Err(unheld) => (Vec::new(), Some(unheld)),
+            };
+            let message = NativePlainHttpMessage {
+                request_id,
+                url,
+                method: Some(method.clone()),
+                phase: HttpMitmPhase::Response,
+                status_code: Some(status),
+                headers: to_metadata(&response_headers),
+                body: response_body,
+                request_headers: sent_headers,
+                request_body: sent_body,
+            };
+            let report = if unheld.is_none() {
+                self.plan(message).await?
+            } else {
+                self.plan_head(message).await?
+            };
+            if let Some(unheld) = unheld {
+                // Only the head was planned; the body follows as it arrives.
                 if report.terminal_action.is_some() {
                     let head = response_head(
                         report.final_status_code.unwrap_or(status),
@@ -1079,61 +1122,25 @@ impl MitmEngine {
                 };
                 client.write_all(&head.encode()).await?;
                 if let Some(recording) = &mut recording {
-                    recording.response(&head, &[], None);
-                    origin.start_tap(crate::capture::MAX_HTTP_BODY_BYTES);
+                    recording.response(&head, &[], unheld.note);
+                    recording.exchange.rules_skipped |= unheld.note.is_some();
                 }
-                origin.copy_body(framing, &mut client).await?;
-                if let (Some(recording), Some((data, size))) = (&mut recording, origin.take_tap()) {
-                    recording.exchange.response_body = CapturedBody { data, size };
+                let captured = unheld
+                    .relay(
+                        &mut origin,
+                        &mut client,
+                        &mut response_held,
+                        recording.is_some(),
+                    )
+                    .await?;
+                if let (Some(recording), Some(body)) = (&mut recording, captured) {
+                    recording.exchange.response_body = body;
                 }
                 if close {
                     return Ok(());
                 }
                 continue;
             }
-
-            let mut response_headers = response.headers.clone();
-            let reservation = response_body_reservation(
-                no_body,
-                response.header("Content-Encoding").is_some(),
-                framing,
-            );
-            let mut response_held = http2::Held::new(&self.held_bodies);
-            if !response_held.grow(reservation) {
-                // No room to hold the body: it is relayed as it is.
-                if let Some(recording) = &mut recording {
-                    recording.response(&response, &[], Some("busy"));
-                    recording.exchange.rules_skipped = true;
-                }
-                client.write_all(&response.encode()).await?;
-                return passthrough(client, origin).await;
-            }
-            let response_body = match origin.read_body(framing, MAX_BODY_BYTES).await? {
-                Body::Complete(body) => decoded_for_rules(&mut response_headers, body),
-                Body::TooLarge { raw, body, size } => {
-                    if let Some(recording) = &mut recording {
-                        recording.response(&response, &[], Some("too_large"));
-                        recording.exchange.response_body = CapturedBody { data: body, size };
-                        recording.exchange.rules_skipped = true;
-                    }
-                    client.write_all(&response.encode()).await?;
-                    client.write_all(&raw).await?;
-                    return passthrough(client, origin).await;
-                }
-            };
-            let report = self
-                .plan(NativePlainHttpMessage {
-                    request_id,
-                    url,
-                    method: Some(method.clone()),
-                    phase: HttpMitmPhase::Response,
-                    status_code: Some(status),
-                    headers: to_metadata(&response_headers),
-                    body: response_body,
-                    request_headers: sent_headers,
-                    request_body: sent_body,
-                })
-                .await?;
             let mut head = response_head(
                 report.final_status_code.unwrap_or(status),
                 &report.headers,
@@ -1593,61 +1600,6 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Bytes an HTTP/1.1 exchange takes from the engine's body budget before
-/// it reads a body framed by `framing` for rules: its announced length, or
-/// the most a held body grows to when no length is announced.
-fn body_reservation(framing: Framing) -> usize {
-    match framing {
-        Framing::Length(length) => length.min(MAX_BODY_BYTES),
-        Framing::Chunked | Framing::UntilClose => MAX_BODY_BYTES,
-    }
-}
-
-/// Bytes a response takes from the engine's body budget before rules read
-/// its body. A response that carries no body (`HEAD`, `204`, `304`) takes
-/// nothing, even when it names a `Content-Encoding`; a coded body may
-/// decode to up to [`MAX_BODY_BYTES`], so it takes that much; any other
-/// body takes what [`body_reservation`] gives for its framing.
-fn response_body_reservation(no_body: bool, coded: bool, framing: Framing) -> usize {
-    if no_body {
-        0
-    } else if coded {
-        MAX_BODY_BYTES
-    } else {
-        body_reservation(framing)
-    }
-}
-
-/// A response body a rule reads, decoded when the origin sent it with a
-/// `Content-Encoding` although the request asked for `identity`, so rules
-/// and scripts see the text; the header goes and the body is sent on
-/// decoded (the caller sets its length). A body that does not decode whole
-/// within [`MAX_BODY_BYTES`] and the extension's window limit is left as it
-/// came, with its header.
-fn decoded_for_rules(headers: &mut Vec<(String, String)>, body: Vec<u8>) -> Vec<u8> {
-    use crate::capture::decode::{codings, decode_body, DecodeLimits};
-
-    let Some(coding) = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, value)| value.clone())
-        .filter(|value| !codings(value).is_empty())
-    else {
-        return body;
-    };
-    let limits = DecodeLimits {
-        output: MAX_BODY_BYTES,
-        ..DecodeLimits::EXTENSION
-    };
-    match decode_body(&body, &coding, true, limits) {
-        Ok(decoded) if !decoded.truncated => {
-            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"));
-            decoded.data
-        }
-        _ => body,
-    }
-}
-
 fn to_metadata(headers: &[(String, String)]) -> Vec<MetadataEntry> {
     headers
         .iter()
@@ -1667,25 +1619,6 @@ fn from_metadata(headers: &[MetadataEntry]) -> Vec<(String, String)> {
 
 fn remove(headers: &mut Vec<(String, String)>, name: &str) {
     headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
-}
-
-/// Headers that frame and encode a body.
-const BODY_FRAMING_HEADERS: [&str; 3] = ["Content-Length", "Transfer-Encoding", "Content-Encoding"];
-
-/// A streamed body goes on exactly as `original` framed and encoded it, so
-/// those headers stay the original's whatever a rule or a script without
-/// `requires-body` did to the head (a script's `$done({headers})` replaces
-/// all of them).
-fn keep_streamed_body_headers(headers: &mut Vec<(String, String)>, original: &[(String, String)]) {
-    for name in BODY_FRAMING_HEADERS {
-        remove(headers, name);
-        headers.extend(
-            original
-                .iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-                .cloned(),
-        );
-    }
 }
 
 #[cfg(feature = "scripts")]
@@ -1835,35 +1768,5 @@ mod tests {
         );
         let last = format!("host-{}.example.test", DECISION_CACHE_ENTRIES * 4 - 1);
         assert_eq!(cache.get(&last), Some(false));
-    }
-
-    /// A response with no body (HEAD, 204, 304) takes nothing from the
-    /// engine's body budget, even when it names a Content-Encoding, so it
-    /// never goes busy for bytes it does not carry.
-    #[test]
-    fn bodiless_responses_reserve_no_body_budget() {
-        for framing in [Framing::Length(0), Framing::Chunked, Framing::UntilClose] {
-            assert_eq!(response_body_reservation(true, true, framing), 0);
-            assert_eq!(response_body_reservation(true, false, framing), 0);
-        }
-        assert_eq!(
-            response_body_reservation(false, true, Framing::Length(10)),
-            MAX_BODY_BYTES
-        );
-        assert_eq!(
-            response_body_reservation(false, false, Framing::Length(10)),
-            10
-        );
-        assert_eq!(
-            response_body_reservation(false, false, Framing::Length(MAX_BODY_BYTES * 2)),
-            MAX_BODY_BYTES
-        );
-        assert_eq!(
-            response_body_reservation(false, false, Framing::Chunked),
-            MAX_BODY_BYTES
-        );
-        let budget = http2::BodyBudget::new(0);
-        let mut held = http2::Held::new(&budget);
-        assert!(held.grow(response_body_reservation(true, true, Framing::Length(0))));
     }
 }
