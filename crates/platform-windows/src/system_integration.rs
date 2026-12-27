@@ -305,155 +305,6 @@ fn startup_task_matches(xml: &str, executable: &str) -> bool {
         && xml_values(xml, "GroupId").is_empty()
 }
 
-#[cfg(test)]
-mod startup_task_tests {
-    use super::*;
-
-    #[test]
-    fn task_xml_escapes_the_executable_and_runs_elevated_at_logon() {
-        let xml = startup_task_xml("S-1-5-21-1-2-3-1001", r"C:\A&B\<gui>.exe");
-        assert!(xml.contains(r"<Command>C:\A&amp;B\&lt;gui&gt;.exe</Command>"));
-        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
-        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
-        assert_eq!(
-            xml.matches("<UserId>S-1-5-21-1-2-3-1001</UserId>").count(),
-            2
-        );
-        assert!(xml.contains("<Arguments>--start-after-login</Arguments>"));
-    }
-
-    #[test]
-    fn registered_task_must_match_the_definition() {
-        let executable = r"C:\Program Files\AnixOps Net\anixops-net.exe";
-        let xml = startup_task_xml("S-1-5-21-1-2-3-1001", executable);
-        assert!(startup_task_matches(&xml, executable));
-        // Read back as schtasks prints it: UTF-16 with a byte order mark,
-        // or plain UTF-8.
-        let mut utf16 = vec![0xFF, 0xFE];
-        for unit in xml.encode_utf16() {
-            utf16.extend_from_slice(&unit.to_le_bytes());
-        }
-        assert_eq!(decode_task_xml(&utf16), vec![xml.clone()]);
-        assert_eq!(decode_task_xml(xml.as_bytes()), vec![xml.clone()]);
-        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
-        with_bom.extend_from_slice(xml.as_bytes());
-        assert_eq!(decode_task_xml(&with_bom), vec![xml.clone()]);
-
-        let other = r"C:\Users\Public\evil.exe";
-        assert!(!startup_task_matches(
-            &xml.replace(executable, other),
-            executable
-        ));
-        assert!(!startup_task_matches(
-            &xml.replace("S-1-5-21-1-2-3-1001", "S-1-5-18"),
-            executable
-        ));
-        assert!(!startup_task_matches(
-            &xml.replace("InteractiveToken", "ServiceAccount"),
-            executable
-        ));
-        assert!(!startup_task_matches(
-            &xml.replace("--start-after-login", "--evil"),
-            executable
-        ));
-        let second_action = xml.replace(
-            "</Exec>",
-            "</Exec>\n    <Exec><Command>C:\\evil.exe</Command></Exec>",
-        );
-        assert!(!startup_task_matches(&second_action, executable));
-    }
-
-    #[test]
-    fn output_in_a_legacy_code_page_still_has_a_reading() {
-        // 0xE9 alone is not UTF-8; the lossy reading is always offered,
-        // after any code page readings.
-        let bytes = b"<Command>C:\\Caf\xE9\\app.exe</Command>";
-        let readings = decode_task_xml(bytes);
-        assert_eq!(
-            readings.last().map(String::as_str),
-            Some("<Command>C:\\Caf\u{FFFD}\\app.exe</Command>")
-        );
-        #[cfg(not(windows))]
-        assert_eq!(readings.len(), 1);
-    }
-
-    /// A non-ASCII install path, printed in the ANSI code page (as a
-    /// redirected console tool may), is still recognised.
-    #[cfg(windows)]
-    #[test]
-    fn registered_task_in_the_ansi_code_page_matches() {
-        use windows_sys::Win32::Globalization::{
-            WideCharToMultiByte, CP_ACP, WC_NO_BEST_FIT_CHARS,
-        };
-
-        let executable = "C:\\Users\\Caf\u{e9}\\AnixOps Net\\anixops-net.exe";
-        let xml = startup_task_xml("S-1-5-21-1-2-3-1001", executable);
-        let wide: Vec<u16> = xml.encode_utf16().collect();
-        let length = i32::try_from(wide.len()).expect("the definition is small");
-        let mut ansi = vec![0u8; wide.len() * 4];
-        let mut used_default: windows_sys::core::BOOL = 0;
-        // SAFETY: `wide` holds `length` units and `ansi` has room for
-        // four bytes per unit, more than any code page needs.
-        let written = unsafe {
-            WideCharToMultiByte(
-                CP_ACP,
-                WC_NO_BEST_FIT_CHARS,
-                wide.as_ptr(),
-                length,
-                ansi.as_mut_ptr(),
-                i32::try_from(ansi.len()).expect("the buffer is small"),
-                std::ptr::null(),
-                &mut used_default,
-            )
-        };
-        assert!(written > 0, "the definition converts to the ANSI code page");
-        if used_default != 0 {
-            // This code page has no such letter; nothing to check here.
-            return;
-        }
-        ansi.truncate(usize::try_from(written).expect("a positive length"));
-        assert!(decode_task_xml(&ansi)
-            .iter()
-            .any(|reading| startup_task_matches(reading, executable)));
-    }
-
-    #[test]
-    fn task_name_is_scoped_to_the_user_sid() {
-        assert_eq!(
-            startup_task_name("S-1-5-21-1-2-3-1001"),
-            r"\AnixOps\AnixOps Net S-1-5-21-1-2-3-1001"
-        );
-    }
-
-    #[test]
-    fn sid_text_validation_rejects_anything_but_a_sid() {
-        assert!(is_valid_sid_text("S-1-5-18"));
-        assert!(is_valid_sid_text("S-1-5-21-111-222-333-1001"));
-        assert!(!is_valid_sid_text("S-1-5-"));
-        assert!(!is_valid_sid_text("S-1-5-21 & x"));
-        assert!(!is_valid_sid_text("X-1-5-18"));
-    }
-
-    #[test]
-    fn owned_task_names_come_only_from_the_fixed_prefix() {
-        let csv = concat!(
-            "\"\\AnixOps\\AnixOps Net S-1-5-21-1-2-3-1001\",\"N/A\",\"Ready\"\r\n",
-            "\"\\AnixOps\\AnixOps Net S-1-5-21-1-2-3-1001\",\"N/A\",\"Ready\"\r\n",
-            "\"\\AnixOps\\AnixOps Net evil\",\"N/A\",\"Ready\"\r\n",
-            "\"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\",\"N/A\",\"Ready\"\r\n",
-            "\r\n",
-            "\"\\AnixOps\\AnixOps Net S-1-5-21-4-5-6-1002\",\"N/A\",\"Ready\"\r\n",
-        );
-        assert_eq!(
-            owned_startup_task_names(csv),
-            vec![
-                r"\AnixOps\AnixOps Net S-1-5-21-1-2-3-1001".to_string(),
-                r"\AnixOps\AnixOps Net S-1-5-21-4-5-6-1002".to_string(),
-            ]
-        );
-    }
-}
-
 /// Reads the current interactive user's WinINet proxy settings without changing
 /// either WinINet or WinHTTP. GUI status surfaces use this as an observation,
 /// never as evidence that a managed runtime successfully started.
@@ -671,121 +522,6 @@ fn snapshot_winhttp(snapshot: &WindowsProxySnapshot) -> WindowsWinHttpProxy {
     }
 }
 
-#[cfg(test)]
-mod proxy_ownership_tests {
-    use super::*;
-
-    fn proxy(server: &str) -> WindowsProxySettings {
-        WindowsProxySettings {
-            enabled: true,
-            server: server.to_string(),
-            bypass: "<local>".to_string(),
-        }
-    }
-
-    fn winhttp(access_type: u32, server: &str, bypass: &str) -> WindowsWinHttpProxy {
-        WindowsWinHttpProxy {
-            access_type,
-            server: server.to_string(),
-            bypass: bypass.to_string(),
-        }
-    }
-
-    #[test]
-    fn winhttp_is_restored_only_while_it_holds_the_written_value() {
-        let applied = proxy("127.0.0.1:7890");
-        let ours = winhttp(WINHTTP_NAMED_PROXY, "127.0.0.1:7890", "<local>");
-        let corporate = winhttp(WINHTTP_NAMED_PROXY, "proxy.corp:8080", "*.corp");
-        let none = winhttp(WINHTTP_NO_PROXY, "", "");
-        // Still ours: back to what it was.
-        assert_eq!(
-            winhttp_restore_target(&corporate, &ours, &applied),
-            Some(corporate.clone())
-        );
-        // Changed since (an administrator or another tool): left alone.
-        assert_eq!(winhttp_restore_target(&none, &corporate, &applied), None);
-        assert_eq!(winhttp_restore_target(&corporate, &none, &applied), None);
-        // The "previous" value was a leftover of a crashed session: cleared,
-        // never written back.
-        assert_eq!(
-            winhttp_restore_target(&ours, &ours, &applied),
-            Some(none.clone())
-        );
-    }
-
-    #[test]
-    fn a_connection_the_user_changed_is_not_restored_over() {
-        let applied = proxy("127.0.0.1:7890");
-        let written = applied_connection(None, &applied);
-        assert_eq!(
-            written.flags,
-            WININET_PROXY_TYPE_DIRECT | WININET_PROXY_TYPE_PROXY
-        );
-        assert!(written.auto_config_url.is_empty());
-        assert!(connection_still_applied(&written, &applied));
-        // The configuration script was turned back on.
-        let mut pac = written.clone();
-        pac.flags |= WININET_PROXY_TYPE_AUTO_PROXY_URL;
-        pac.auto_config_url = "http://wpad.corp/proxy.pac".to_string();
-        assert!(!connection_still_applied(&pac, &applied));
-        // Automatic detection was turned back on.
-        let mut detect = written.clone();
-        detect.flags |= WININET_PROXY_TYPE_AUTO_DETECT;
-        assert!(!connection_still_applied(&detect, &applied));
-        // Another proxy.
-        let mut other = written.clone();
-        other.server = "127.0.0.1:8888".to_string();
-        assert!(!connection_still_applied(&other, &applied));
-        // A disabled apply writes direct only.
-        let direct = WindowsProxySettings {
-            enabled: false,
-            ..applied.clone()
-        };
-        assert_eq!(
-            applied_connection(Some("VPN".into()), &direct).flags,
-            WININET_PROXY_TYPE_DIRECT
-        );
-    }
-
-    #[test]
-    fn effective_proxy_must_not_be_overridden_by_automatic_configuration() {
-        let settings = proxy("127.0.0.1:7890");
-        let mut effective = WindowsEffectiveProxy {
-            proxy: "127.0.0.1:7890".to_string(),
-            bypass: "<local>".to_string(),
-            ..WindowsEffectiveProxy::default()
-        };
-        assert!(effective.routes_through(&settings));
-        effective.proxy = "http=127.0.0.1:7890;https=127.0.0.1:7890".to_string();
-        assert!(effective.routes_through(&settings));
-        effective.proxy = "http=127.0.0.1:7890;https=proxy.corp:8080".to_string();
-        assert!(!effective.routes_through(&settings));
-        effective.proxy = "127.0.0.1:7890".to_string();
-        effective.auto_config_url = "http://wpad.corp/proxy.pac".to_string();
-        assert!(!effective.routes_through(&settings));
-        effective.auto_config_url.clear();
-        effective.auto_detect = true;
-        assert!(!effective.routes_through(&settings));
-    }
-
-    #[test]
-    fn snapshots_written_before_one_point_zero_still_load() {
-        let legacy = serde_json::json!({
-            "enabled": false,
-            "server": "",
-            "bypass": "",
-            "winhttp_access_type": 1,
-            "winhttp_server": "",
-            "winhttp_bypass": ""
-        });
-        let snapshot: WindowsProxySnapshot = serde_json::from_value(legacy).unwrap();
-        assert!(!snapshot.winhttp_untouched);
-        assert!(snapshot.applied.is_none());
-        assert!(snapshot.connections.is_empty());
-        assert_eq!(snapshot_winhttp(&snapshot).access_type, WINHTTP_NO_PROXY);
-    }
-}
-
 /// Probes the explicit loopback endpoint configured for the managed desktop
 /// proxy. This is an observation only; it never changes proxy settings.
 pub fn managed_proxy_listener_ready(
@@ -832,35 +568,6 @@ fn parse_proxy_port(port: &str) -> DomainResult<u16> {
 
 fn proxy_error(message: &str) -> DomainError {
     DomainError::new(WINDOWS_PROXY_OPERATION_FAILED_CODE, message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn settings(server: &str) -> WindowsProxySettings {
-        WindowsProxySettings {
-            enabled: true,
-            server: server.to_string(),
-            bypass: "<local>".to_string(),
-        }
-    }
-
-    #[test]
-    fn managed_desktop_proxy_requires_an_explicit_loopback_endpoint() {
-        assert_eq!(
-            managed_loopback_proxy_endpoint(&settings("127.0.0.1:7890"))
-                .expect("IPv4 loopback endpoint is accepted"),
-            SocketAddr::from(([127, 0, 0, 1], 7890))
-        );
-        assert_eq!(
-            managed_loopback_proxy_endpoint(&settings("localhost:7890"))
-                .expect("localhost endpoint is accepted"),
-            SocketAddr::from(([127, 0, 0, 1], 7890))
-        );
-        assert!(managed_loopback_proxy_endpoint(&settings("198.51.100.1:7890")).is_err());
-        assert!(managed_loopback_proxy_endpoint(&settings("127.0.0.1:0")).is_err());
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2818,5 +2525,298 @@ mod native {
             assert!(!current_user_startup_enabled(&executable)
                 .expect("disabled startup entry should be queryable"));
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_task_tests {
+    use super::*;
+
+    #[test]
+    fn task_xml_escapes_the_executable_and_runs_elevated_at_logon() {
+        let xml = startup_task_xml("S-1-5-21-1-2-3-1001", r"C:\A&B\<gui>.exe");
+        assert!(xml.contains(r"<Command>C:\A&amp;B\&lt;gui&gt;.exe</Command>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert_eq!(
+            xml.matches("<UserId>S-1-5-21-1-2-3-1001</UserId>").count(),
+            2
+        );
+        assert!(xml.contains("<Arguments>--start-after-login</Arguments>"));
+    }
+
+    #[test]
+    fn registered_task_must_match_the_definition() {
+        let executable = r"C:\Program Files\AnixOps Net\anixops-net.exe";
+        let xml = startup_task_xml("S-1-5-21-1-2-3-1001", executable);
+        assert!(startup_task_matches(&xml, executable));
+        // Read back as schtasks prints it: UTF-16 with a byte order mark,
+        // or plain UTF-8.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_task_xml(&utf16), vec![xml.clone()]);
+        assert_eq!(decode_task_xml(xml.as_bytes()), vec![xml.clone()]);
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(xml.as_bytes());
+        assert_eq!(decode_task_xml(&with_bom), vec![xml.clone()]);
+
+        let other = r"C:\Users\Public\evil.exe";
+        assert!(!startup_task_matches(
+            &xml.replace(executable, other),
+            executable
+        ));
+        assert!(!startup_task_matches(
+            &xml.replace("S-1-5-21-1-2-3-1001", "S-1-5-18"),
+            executable
+        ));
+        assert!(!startup_task_matches(
+            &xml.replace("InteractiveToken", "ServiceAccount"),
+            executable
+        ));
+        assert!(!startup_task_matches(
+            &xml.replace("--start-after-login", "--evil"),
+            executable
+        ));
+        let second_action = xml.replace(
+            "</Exec>",
+            "</Exec>\n    <Exec><Command>C:\\evil.exe</Command></Exec>",
+        );
+        assert!(!startup_task_matches(&second_action, executable));
+    }
+
+    #[test]
+    fn output_in_a_legacy_code_page_still_has_a_reading() {
+        // 0xE9 alone is not UTF-8; the lossy reading is always offered,
+        // after any code page readings.
+        let bytes = b"<Command>C:\\Caf\xE9\\app.exe</Command>";
+        let readings = decode_task_xml(bytes);
+        assert_eq!(
+            readings.last().map(String::as_str),
+            Some("<Command>C:\\Caf\u{FFFD}\\app.exe</Command>")
+        );
+        #[cfg(not(windows))]
+        assert_eq!(readings.len(), 1);
+    }
+
+    /// A non-ASCII install path, printed in the ANSI code page (as a
+    /// redirected console tool may), is still recognised.
+    #[cfg(windows)]
+    #[test]
+    fn registered_task_in_the_ansi_code_page_matches() {
+        use windows_sys::Win32::Globalization::{
+            WideCharToMultiByte, CP_ACP, WC_NO_BEST_FIT_CHARS,
+        };
+
+        let executable = "C:\\Users\\Caf\u{e9}\\AnixOps Net\\anixops-net.exe";
+        let xml = startup_task_xml("S-1-5-21-1-2-3-1001", executable);
+        let wide: Vec<u16> = xml.encode_utf16().collect();
+        let length = i32::try_from(wide.len()).expect("the definition is small");
+        let mut ansi = vec![0u8; wide.len() * 4];
+        let mut used_default: windows_sys::core::BOOL = 0;
+        // SAFETY: `wide` holds `length` units and `ansi` has room for
+        // four bytes per unit, more than any code page needs.
+        let written = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                WC_NO_BEST_FIT_CHARS,
+                wide.as_ptr(),
+                length,
+                ansi.as_mut_ptr(),
+                i32::try_from(ansi.len()).expect("the buffer is small"),
+                std::ptr::null(),
+                &mut used_default,
+            )
+        };
+        assert!(written > 0, "the definition converts to the ANSI code page");
+        if used_default != 0 {
+            // This code page has no such letter; nothing to check here.
+            return;
+        }
+        ansi.truncate(usize::try_from(written).expect("a positive length"));
+        assert!(decode_task_xml(&ansi)
+            .iter()
+            .any(|reading| startup_task_matches(reading, executable)));
+    }
+
+    #[test]
+    fn task_name_is_scoped_to_the_user_sid() {
+        assert_eq!(
+            startup_task_name("S-1-5-21-1-2-3-1001"),
+            r"\AnixOps\AnixOps Net S-1-5-21-1-2-3-1001"
+        );
+    }
+
+    #[test]
+    fn sid_text_validation_rejects_anything_but_a_sid() {
+        assert!(is_valid_sid_text("S-1-5-18"));
+        assert!(is_valid_sid_text("S-1-5-21-111-222-333-1001"));
+        assert!(!is_valid_sid_text("S-1-5-"));
+        assert!(!is_valid_sid_text("S-1-5-21 & x"));
+        assert!(!is_valid_sid_text("X-1-5-18"));
+    }
+
+    #[test]
+    fn owned_task_names_come_only_from_the_fixed_prefix() {
+        let csv = concat!(
+            "\"\\AnixOps\\AnixOps Net S-1-5-21-1-2-3-1001\",\"N/A\",\"Ready\"\r\n",
+            "\"\\AnixOps\\AnixOps Net S-1-5-21-1-2-3-1001\",\"N/A\",\"Ready\"\r\n",
+            "\"\\AnixOps\\AnixOps Net evil\",\"N/A\",\"Ready\"\r\n",
+            "\"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\",\"N/A\",\"Ready\"\r\n",
+            "\r\n",
+            "\"\\AnixOps\\AnixOps Net S-1-5-21-4-5-6-1002\",\"N/A\",\"Ready\"\r\n",
+        );
+        assert_eq!(
+            owned_startup_task_names(csv),
+            vec![
+                r"\AnixOps\AnixOps Net S-1-5-21-1-2-3-1001".to_string(),
+                r"\AnixOps\AnixOps Net S-1-5-21-4-5-6-1002".to_string(),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod proxy_ownership_tests {
+    use super::*;
+
+    fn proxy(server: &str) -> WindowsProxySettings {
+        WindowsProxySettings {
+            enabled: true,
+            server: server.to_string(),
+            bypass: "<local>".to_string(),
+        }
+    }
+
+    fn winhttp(access_type: u32, server: &str, bypass: &str) -> WindowsWinHttpProxy {
+        WindowsWinHttpProxy {
+            access_type,
+            server: server.to_string(),
+            bypass: bypass.to_string(),
+        }
+    }
+
+    #[test]
+    fn winhttp_is_restored_only_while_it_holds_the_written_value() {
+        let applied = proxy("127.0.0.1:7890");
+        let ours = winhttp(WINHTTP_NAMED_PROXY, "127.0.0.1:7890", "<local>");
+        let corporate = winhttp(WINHTTP_NAMED_PROXY, "proxy.corp:8080", "*.corp");
+        let none = winhttp(WINHTTP_NO_PROXY, "", "");
+        // Still ours: back to what it was.
+        assert_eq!(
+            winhttp_restore_target(&corporate, &ours, &applied),
+            Some(corporate.clone())
+        );
+        // Changed since (an administrator or another tool): left alone.
+        assert_eq!(winhttp_restore_target(&none, &corporate, &applied), None);
+        assert_eq!(winhttp_restore_target(&corporate, &none, &applied), None);
+        // The "previous" value was a leftover of a crashed session: cleared,
+        // never written back.
+        assert_eq!(
+            winhttp_restore_target(&ours, &ours, &applied),
+            Some(none.clone())
+        );
+    }
+
+    #[test]
+    fn a_connection_the_user_changed_is_not_restored_over() {
+        let applied = proxy("127.0.0.1:7890");
+        let written = applied_connection(None, &applied);
+        assert_eq!(
+            written.flags,
+            WININET_PROXY_TYPE_DIRECT | WININET_PROXY_TYPE_PROXY
+        );
+        assert!(written.auto_config_url.is_empty());
+        assert!(connection_still_applied(&written, &applied));
+        // The configuration script was turned back on.
+        let mut pac = written.clone();
+        pac.flags |= WININET_PROXY_TYPE_AUTO_PROXY_URL;
+        pac.auto_config_url = "http://wpad.corp/proxy.pac".to_string();
+        assert!(!connection_still_applied(&pac, &applied));
+        // Automatic detection was turned back on.
+        let mut detect = written.clone();
+        detect.flags |= WININET_PROXY_TYPE_AUTO_DETECT;
+        assert!(!connection_still_applied(&detect, &applied));
+        // Another proxy.
+        let mut other = written.clone();
+        other.server = "127.0.0.1:8888".to_string();
+        assert!(!connection_still_applied(&other, &applied));
+        // A disabled apply writes direct only.
+        let direct = WindowsProxySettings {
+            enabled: false,
+            ..applied.clone()
+        };
+        assert_eq!(
+            applied_connection(Some("VPN".into()), &direct).flags,
+            WININET_PROXY_TYPE_DIRECT
+        );
+    }
+
+    #[test]
+    fn effective_proxy_must_not_be_overridden_by_automatic_configuration() {
+        let settings = proxy("127.0.0.1:7890");
+        let mut effective = WindowsEffectiveProxy {
+            proxy: "127.0.0.1:7890".to_string(),
+            bypass: "<local>".to_string(),
+            ..WindowsEffectiveProxy::default()
+        };
+        assert!(effective.routes_through(&settings));
+        effective.proxy = "http=127.0.0.1:7890;https=127.0.0.1:7890".to_string();
+        assert!(effective.routes_through(&settings));
+        effective.proxy = "http=127.0.0.1:7890;https=proxy.corp:8080".to_string();
+        assert!(!effective.routes_through(&settings));
+        effective.proxy = "127.0.0.1:7890".to_string();
+        effective.auto_config_url = "http://wpad.corp/proxy.pac".to_string();
+        assert!(!effective.routes_through(&settings));
+        effective.auto_config_url.clear();
+        effective.auto_detect = true;
+        assert!(!effective.routes_through(&settings));
+    }
+
+    #[test]
+    fn snapshots_written_before_one_point_zero_still_load() {
+        let legacy = serde_json::json!({
+            "enabled": false,
+            "server": "",
+            "bypass": "",
+            "winhttp_access_type": 1,
+            "winhttp_server": "",
+            "winhttp_bypass": ""
+        });
+        let snapshot: WindowsProxySnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(!snapshot.winhttp_untouched);
+        assert!(snapshot.applied.is_none());
+        assert!(snapshot.connections.is_empty());
+        assert_eq!(snapshot_winhttp(&snapshot).access_type, WINHTTP_NO_PROXY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(server: &str) -> WindowsProxySettings {
+        WindowsProxySettings {
+            enabled: true,
+            server: server.to_string(),
+            bypass: "<local>".to_string(),
+        }
+    }
+
+    #[test]
+    fn managed_desktop_proxy_requires_an_explicit_loopback_endpoint() {
+        assert_eq!(
+            managed_loopback_proxy_endpoint(&settings("127.0.0.1:7890"))
+                .expect("IPv4 loopback endpoint is accepted"),
+            SocketAddr::from(([127, 0, 0, 1], 7890))
+        );
+        assert_eq!(
+            managed_loopback_proxy_endpoint(&settings("localhost:7890"))
+                .expect("localhost endpoint is accepted"),
+            SocketAddr::from(([127, 0, 0, 1], 7890))
+        );
+        assert!(managed_loopback_proxy_endpoint(&settings("198.51.100.1:7890")).is_err());
+        assert!(managed_loopback_proxy_endpoint(&settings("127.0.0.1:0")).is_err());
     }
 }
