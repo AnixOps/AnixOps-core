@@ -303,80 +303,6 @@ pub fn replacement(directions: &[Direction<'_>]) -> io::Result<String> {
     Ok(out)
 }
 
-#[cfg(all(test, target_endian = "little"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn translation_requires_a_reserved_direction_owner() {
-        let ingress = Link {
-            index: NonZeroU32::new(2).unwrap(),
-            name: "mesh0",
-        };
-        let egress = Link {
-            index: NonZeroU32::new(9).unwrap(),
-            name: "mesh1",
-        };
-        let sources = [IpNet::parse("10.80.0.0/24").unwrap()];
-        let destinations = [IpNet::parse("192.168.20.0/24").unwrap()];
-        let mut direction = Direction {
-            ingress,
-            egress,
-            sources: &sources,
-            destinations: &destinations,
-            protected: &[],
-            local_delivery: &[],
-            translated: &destinations,
-            nat_v4: None,
-            nat_v6: None,
-        };
-        assert!(replacement(std::slice::from_ref(&direction)).is_err());
-
-        direction.nat_v4 = NonZeroU64::new(42);
-        let script = replacement(std::slice::from_ref(&direction)).unwrap();
-        assert!(script.contains("ct label set ct label | (\"65\" | \"67\" | \"69\")"));
-        assert!(script.contains(&format!(
-            "ct label & {} == {}",
-            label_bits(OWNER_MASK),
-            label_bits(42u128 << 64)
-        )));
-        assert!(script.contains(&format!(
-            "ct label & {} == {}",
-            label_bits(RESERVED_MASK),
-            label_bits(0)
-        )));
-        assert!(script.contains("ct label & (\"63\") == (\"63\") ct status snat return"));
-        assert!(script.contains("ct status & (confirmed | snat | dnat) == 0"));
-        assert!(script.contains("priority 105"));
-        assert!(script.contains("ct status snat return"));
-        assert!(script.contains("ip daddr != @translated_0_ip accept"));
-        let reverse = Direction {
-            ingress: egress,
-            egress: ingress,
-            sources: &destinations,
-            destinations: &sources,
-            protected: &[],
-            local_delivery: &[],
-            translated: &sources,
-            nat_v4: direction.nat_v4,
-            nat_v6: None,
-        };
-        assert!(replacement(&[direction, reverse]).is_err());
-    }
-
-    #[test]
-    fn typed_label_expressions_cover_exact_reserved_bits() {
-        let owner = label_bits(OWNER_MASK);
-        let reserved = label_bits(RESERVED_MASK);
-        for bit in 0..128 {
-            let token = format!("\"{bit}\"");
-            assert_eq!(owner.contains(&token), bit >= 64);
-            assert_eq!(reserved.contains(&token), bit >= 63);
-        }
-        assert_eq!(label_bits(0), "(\"63\" ^ \"63\")");
-    }
-}
-
 /// Verify the installed input guards before treating local FIB entries as
 /// guarded. Call while holding the same host lock that protects table updates;
 /// the caller must also revalidate interface identities and route generation.
@@ -591,5 +517,79 @@ mod local_delivery_readback_tests {
         .is_ok());
         assert!(verify_local_delivery_json(&value, &expected, |_| Some(8)).is_err());
         assert!(verify_local_delivery_json(&value, &expected, |_| None).is_err());
+    }
+}
+
+#[cfg(all(test, target_endian = "little"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translation_requires_a_reserved_direction_owner() {
+        let ingress = Link {
+            index: NonZeroU32::new(2).unwrap(),
+            name: "mesh0",
+        };
+        let egress = Link {
+            index: NonZeroU32::new(9).unwrap(),
+            name: "mesh1",
+        };
+        let sources = [IpNet::parse("10.80.0.0/24").unwrap()];
+        let destinations = [IpNet::parse("192.168.20.0/24").unwrap()];
+        let mut direction = Direction {
+            ingress,
+            egress,
+            sources: &sources,
+            destinations: &destinations,
+            protected: &[],
+            local_delivery: &[],
+            translated: &destinations,
+            nat_v4: None,
+            nat_v6: None,
+        };
+        assert!(replacement(std::slice::from_ref(&direction)).is_err());
+
+        direction.nat_v4 = NonZeroU64::new(42);
+        let script = replacement(std::slice::from_ref(&direction)).unwrap();
+        assert!(script.contains("ct label set ct label | (\"65\" | \"67\" | \"69\")"));
+        assert!(script.contains(&format!(
+            "ct label & {} == {}",
+            label_bits(OWNER_MASK),
+            label_bits(42u128 << 64)
+        )));
+        assert!(script.contains(&format!(
+            "ct label & {} == {}",
+            label_bits(RESERVED_MASK),
+            label_bits(0)
+        )));
+        assert!(script.contains("ct label & (\"63\") == (\"63\") ct status snat return"));
+        assert!(script.contains("ct status & (confirmed | snat | dnat) == 0"));
+        assert!(script.contains("priority 105"));
+        assert!(script.contains("ct status snat return"));
+        assert!(script.contains("ip daddr != @translated_0_ip accept"));
+        let reverse = Direction {
+            ingress: egress,
+            egress: ingress,
+            sources: &destinations,
+            destinations: &sources,
+            protected: &[],
+            local_delivery: &[],
+            translated: &sources,
+            nat_v4: direction.nat_v4,
+            nat_v6: None,
+        };
+        assert!(replacement(&[direction, reverse]).is_err());
+    }
+
+    #[test]
+    fn typed_label_expressions_cover_exact_reserved_bits() {
+        let owner = label_bits(OWNER_MASK);
+        let reserved = label_bits(RESERVED_MASK);
+        for bit in 0..128 {
+            let token = format!("\"{bit}\"");
+            assert_eq!(owner.contains(&token), bit >= 64);
+            assert_eq!(reserved.contains(&token), bit >= 63);
+        }
+        assert_eq!(label_bits(0), "(\"63\" ^ \"63\")");
     }
 }

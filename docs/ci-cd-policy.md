@@ -134,14 +134,14 @@ CI summary job 必须显式输出 commit SHA、workflow run ID/URL、变更来�
 - 检测到 Rust workspace 且 Rust 路径需要验证时，summary 必须同时检查 Rust build/test 矩阵和 Rust dependency
   security audit；Go 路径需要验证时必须检查 Go job；iOS/Apple 路径或完整矩阵需要验证时必须检查 `iOS runtime static libraries`。
 - Rust 路径或完整矩阵变化时，summary 还必须检查 `REALITY interop (Linux)`：该 job 在 Ubuntu runner 上下载
-  Xray-core 与 sing-box 官方 release 二进制（`XRAY_VERSION`/`SINGBOX_VERSION`，默认解析为最新正式 release，
-  并写入 Step Summary），每次生成新的 REALITY 密钥、UUID 与 short id，只监听 127.0.0.1，再以 `--ignored`
+  Xray-core 与 sing-box 官方 release 二进制（`XRAY_VERSION`/`SINGBOX_VERSION`，workflow 固定到具体 tag，
+  并写入 Step Summary；Hysteria、mihomo 同样固定，升级须同时改 `ci.yml` 与 `extended-checks.yml`），每次生成新的 REALITY 密钥、UUID 与 short id，只监听 127.0.0.1，再以 `--ignored`
   运行 `outbound-vless` 的互通测试。第三方客户端互通（`client_interop`）已移到合并后层，见下文「分层 CI」。
 
 #### 客户端互通矩阵
 
 `Extended checks` 的 `Client interop (third-party clients)`（合并后层，复用 `reality-interop.sh` 的下载与启动）反向验证节点入站：`crates/node-runtime/tests/client_interop.rs` 用 `anixcore`
-入站配置起节点，让 Xray-core、sing-box、官方 Hysteria 客户端和 mihomo（`MIHOMO_VERSION`，默认最新正式 release；
+入站配置起节点，让 Xray-core、sing-box、官方 Hysteria 客户端和 mihomo（`MIHOMO_VERSION`，workflow 固定到具体 tag；
 下载不到时只告警，其用例记为 `skip`）经 SOCKS5 连入，回显 TCP 与 UDP 并核对按用户计费。四个客户端都跑完后，
 测试把 协议 × 传输 × 安全层 × 客户端 的 `pass` / `fail` / `skip` / `n/a` 表追加到 Step Summary。
 sing-box 的 `naive` 出站要从二进制同目录加载 release 包里的 `libcronet.so`，`reality-interop.sh` 会一并拷到
