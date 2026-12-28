@@ -1,6 +1,6 @@
 //! Dialing and the direct (hole punching) connections: the dial loops and their delays, the UDP sessions and the endpoint tasks.
 
-use super::bind::punch_socket;
+use super::bind::{member_address, punch_socket};
 use super::*;
 use crate::config::PeerEndpoint;
 use crate::nat;
@@ -880,10 +880,10 @@ async fn open_session(
             conn,
             writer: tx,
             closer: closer.clone(),
-            inbound: inbound.then_some((nat::canonical(from), link::Transport::Udp)),
+            inbound: inbound.then_some((member_address(from), link::Transport::Udp)),
             transport: link::Transport::Udp,
             refused,
-            remote: Some(nat::canonical(from)),
+            remote: Some(member_address(from)),
             up,
         })
         .await
