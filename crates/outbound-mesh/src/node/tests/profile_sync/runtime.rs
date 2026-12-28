@@ -188,7 +188,8 @@ fn data_stays_closed_until_the_barrier_and_then_uses_a_free_address() {
 #[test]
 fn members_keep_their_addresses_shown_while_this_node_chooses_its_own() {
     let directory = StateDir::new();
-    let mut net = pair(&directory.0, "192.0.2.1/28", serde_json::json!({}));
+    // An intranet address: the route table's own scope check applies to it.
+    let mut net = pair(&directory.0, "10.144.0.1/28", serde_json::json!({}));
     net.link(0, 1);
     net.settle();
     // Route information is sent by a tick.
@@ -204,7 +205,7 @@ fn members_keep_their_addresses_shown_while_this_node_chooses_its_own() {
     assert!(accepted.is_empty());
     assert_eq!(
         node.shown_addresses(peer, accepted),
-        ["192.0.2.1".parse::<std::net::IpAddr>().unwrap()]
+        ["10.144.0.1".parse::<std::net::IpAddr>().unwrap()]
     );
     assert!(run_until_open(&mut net, 30));
 }
