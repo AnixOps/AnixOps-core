@@ -1398,11 +1398,14 @@ async fn run_tcp(
     let opened = Instant::now();
     let _ = stream.set_nodelay(true);
     let conn = shared.conn_id();
+    // A dual-stack socket reports an IPv4 peer in mapped form; the handshake
+    // limits, the known members and the status take it as IPv4.
+    let inbound = inbound.map(|(address, transport)| (crate::nat::canonical(address), transport));
     // The dialed address, or the source of the connection a peer opened.
     let remote = inbound
         .as_ref()
         .map(|(address, _)| *address)
-        .or_else(|| stream.peer_addr().ok());
+        .or_else(|| stream.peer_addr().ok().map(crate::nat::canonical));
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CONN_QUEUE);
     let closer = Arc::new(Notify::new());

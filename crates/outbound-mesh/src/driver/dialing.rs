@@ -880,10 +880,10 @@ async fn open_session(
             conn,
             writer: tx,
             closer: closer.clone(),
-            inbound: inbound.then_some((from, link::Transport::Udp)),
+            inbound: inbound.then_some((nat::canonical(from), link::Transport::Udp)),
             transport: link::Transport::Udp,
             refused,
-            remote: Some(from),
+            remote: Some(nat::canonical(from)),
             up,
         })
         .await

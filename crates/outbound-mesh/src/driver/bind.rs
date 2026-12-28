@@ -131,9 +131,10 @@ mod tests {
     use super::*;
     use crate::config::MeshConfig;
     use crate::driver::dialing::{serve_udp, stun_probe};
-    use crate::driver::{Event, Shared, StunWaiters};
+    use crate::driver::{accept_tcp, Event, Shared, StunWaiters};
     use crate::nat::{self, Endpoint};
     use crate::stun;
+    use crate::wire::udp;
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
     use tokio::net::TcpStream;
@@ -205,6 +206,53 @@ mod tests {
             p2p: true,
         };
         (shared, event_rx)
+    }
+
+    async fn inbound_of(events: &mut mpsc::Receiver<Event>) -> [SocketAddr; 2] {
+        let opened = timeout(WAIT, events.recv()).await.unwrap();
+        let Some(Event::Opened {
+            inbound: Some((address, _)),
+            remote: Some(remote),
+            ..
+        }) = opened
+        else {
+            panic!("no connection opened");
+        };
+        [address, remote]
+    }
+
+    /// An IPv4 member reaching a dual-stack listener is reported by its
+    /// IPv4 address, not the mapped form: mapped, every IPv4 source would
+    /// share one `/64` of the handshake limits.
+    #[tokio::test]
+    async fn an_ipv4_member_is_reported_by_its_ipv4_address() {
+        let settings = any_port(full_node(serde_json::json!([
+            {"transport": "tcp"},
+            {"transport": "udp"},
+        ])));
+        let mut listeners = Listeners::bind(&settings).await.unwrap();
+
+        let listener = listeners.tcp.remove(0);
+        let port = listener.local_addr().unwrap().port();
+        let (state, mut events) = shared();
+        tokio::spawn(accept_tcp(listener, state));
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let own = stream.local_addr().unwrap();
+        assert_eq!(inbound_of(&mut events).await, [own, own]);
+
+        let socket = listeners.udp.remove(0);
+        let port = socket.local_addr().unwrap().port();
+        let (state, mut events) = shared();
+        tokio::spawn(serve_udp(socket, state));
+        let member = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        member
+            .send_to(&udp::syn(1, 2), (Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let own = member.local_addr().unwrap();
+        assert_eq!(inbound_of(&mut events).await, [own, own]);
     }
 
     /// From the default listener to an IPv4 STUN server and back: the
