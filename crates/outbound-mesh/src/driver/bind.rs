@@ -148,6 +148,7 @@ mod tests {
             "config_version": 1,
             "network": {"name": "office", "secret": "s3cr3t", "kind": "legacy"},
             "node": {"address": "10.144.0.1/24", "role": "full", "listen": listen},
+            "peers": [],
         });
         let config: MeshConfig = serde_json::from_value(config).unwrap();
         config.validate().unwrap()
