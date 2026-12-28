@@ -932,6 +932,13 @@ jobs:
         shell: bash
         run: cargo test --locked --workspace --all-targets
 
+      # The patched quinn-proto is not a workspace member; test it with its own lockfile
+      # (docs/compat-register.md).
+      - name: Test patched quinn-proto stream reassembly
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo test --locked --manifest-path third_party/quinn-proto/Cargo.toml --target-dir target/quinn-proto --lib assembler
+
       - name: Cross-check native mesh primitive, handshake and certificate vectors
         if: runner.os == 'Linux'
         run: bash .github/scripts/cross-check-mesh-vectors.sh
