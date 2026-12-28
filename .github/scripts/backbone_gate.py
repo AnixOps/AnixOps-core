@@ -17,6 +17,7 @@ comes from the BACKBONE_REPO repository secret (a secret, not a variable, so Act
 this repo is public and its logs are public), and the gate needs BACKBONE_TOKEN (a fine-grained
 PAT with read-only "Actions" and read-only "Contents" on that repository). Without either the gate fails closed.
 """
+import base64
 import io
 import json
 import os
@@ -62,20 +63,79 @@ LOCK_SOURCE = re.compile(rf'^source = "git\+([^"\s?#]+)\?rev=({HEX40})#({HEX40})
 LOCK_DEP = re.compile(r'^ "[A-Za-z0-9_.-]+( [0-9][0-9A-Za-z.+-]*)?",$')
 
 
+HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
 def patch_lines(patch):
-    """Yield (sign, text, context_text) for each diff line of a unified patch."""
+    """Yield (sign, text, file_line) for each diff line of a unified patch.
+
+    file_line is the 1-based line number in the new file for "+", in the old file for "-",
+    and None when the hunk header does not give it.
+    """
+    old = new = None
     for line in patch.split("\n"):
         if line.startswith("@@"):
-            yield "@", "", ""
-        elif line[:1] in ("+", "-"):
-            yield line[0], line[1:], line[1:]
-        elif line[:1] in (" ", "\\") or line == "":
-            yield " ", line[1:], line[1:]
+            m = HUNK.match(line)
+            old, new = (int(m.group(1)), int(m.group(2))) if m else (None, None)
+            yield "@", "", None
+        elif line[:1] == "+":
+            yield "+", line[1:], new
+            new = None if new is None else new + 1
+        elif line[:1] == "-":
+            yield "-", line[1:], old
+            old = None if old is None else old + 1
+        elif line[:1] == "\\":
+            yield " ", line[1:], None
+        elif line[:1] == " " or line == "":
+            yield " ", line[1:], None
+            old = None if old is None else old + 1
+            new = None if new is None else new + 1
         else:
-            yield "?", line, line
+            yield "?", line, None
 
 
-def check_patch(basename, patch, sha):
+def lock_blocks(text):
+    """Parse the [[package]] blocks of a Cargo.lock: ({line number: name}, {name: [source line or None]})."""
+    blocks, block = [], None
+    for number, line in enumerate(text.split("\n"), 1):
+        if line.startswith("["):  # any table ends a block, so [[patch.unused]] is not part of one
+            block = {"name": None, "source": None, "lines": []} if line == "[[package]]" else None
+            if block:
+                blocks.append(block)
+        if block:
+            block["lines"].append(number)
+            if line.startswith('name = "'):
+                block["name"] = line
+            elif line.startswith('source = "'):
+                block["source"] = line
+    owners, sources = {}, {}
+    for block in blocks:
+        sources.setdefault(block["name"], []).append(block["source"])
+        owners.update(dict.fromkeys(block["lines"], block["name"]))
+    return owners, sources
+
+
+def pinned_dep_line(sign, number, sha, contents):
+    """Whether the changed line at `number` sits in a core package block whose pin this branch moves to sha.
+
+    GitHub splits a long dependency list from its block's `source` line into separate hunks,
+    so the block is read from the whole files instead: `contents` is (old text, new text).
+    A name held by more than one package in either file is ambiguous and never accepted.
+    """
+    if contents is None or number is None:
+        return False
+    (old_names, old_sources), (new_names, new_sources) = (lock_blocks(text) for text in contents)
+    name = (new_names if sign == "+" else old_names).get(number)
+    before, after = old_sources.get(name, []), new_sources.get(name, [])
+    if name is None or len(before) != 1 or len(after) != 1:
+        return False
+    old, new = (LOCK_SOURCE.match(source or "") for source in (before[0], after[0]))
+    if not old or not new:
+        return False
+    return old.group(1) == new.group(1) and old.group(2) != sha and new.group(2) == sha and new.group(3) == sha
+
+
+def check_patch(basename, patch, sha, lock_contents=None):
     """Return None when the patch only moves the core pin to sha, else the reason.
 
     The reason is public log text: it carries only a category and an ordinal change-line
@@ -88,7 +148,8 @@ def check_patch(basename, patch, sha):
     in_deps = False
     dep_changes = 0
     changed = 0  # ordinal of the current +/- line
-    for sign, text, _ in patch_lines(patch):
+    contents = None
+    for sign, text, number in patch_lines(patch):
         if sign == "?":
             return "the patch has an unrecognised line type"
         if sign == "@":
@@ -126,6 +187,12 @@ def check_patch(basename, patch, sha):
                 bucket.append(("version",))
             elif in_deps and block_pinned and LOCK_DEP.match(text):
                 dep_changes += 1  # the pinned core crate's own dependency list, see docs
+            elif not in_deps and LOCK_DEP.match(text) and lock_contents:
+                # A hunk that does not show which block it is in: look in the whole files.
+                contents = contents or lock_contents()
+                if not pinned_dep_line(sign, number, sha, contents):
+                    return f"change line {changed} is not a core pin line"
+                dep_changes += 1
             else:
                 return f"change line {changed} is not a core pin line"
     if len(added) != len(removed):
@@ -162,6 +229,14 @@ def gh_api(path, params=None, binary=False):
             f"access to its Actions and Contents data. {SETUP}"
         )
     return proc.stdout if binary else json.loads(proc.stdout)
+
+
+def file_text(api, repo, path, ref):
+    """The content of a file of the closed repository, or None when the API does not return it."""
+    data = api(f"repos/{repo}/contents/{path}", {"ref": ref})
+    if not isinstance(data, dict) or data.get("encoding") != "base64" or not data.get("content"):
+        return None
+    return base64.b64decode(data["content"]).decode()
 
 
 def check_artifact(zip_bytes, sha):
@@ -211,7 +286,12 @@ def check_run(run, repo, api, sha):
         return f"{len(extra)} changed files are outside the pin set"
     for index, f in enumerate(files, 1):
         basename = f["filename"].split("/")[-1]
-        problem = check_patch(basename, f.get("patch"), sha)
+        def lock_contents(path=f["filename"]):
+            base = (cmp.get("base_commit") or {}).get("sha") or MAIN
+            texts = (file_text(api, repo, path, base), file_text(api, repo, path, head_sha))
+            return None if None in texts else texts
+
+        problem = check_patch(basename, f.get("patch"), sha, lock_contents)
         if problem:
             return f"{basename} file {index} of {len(files)}: {problem}"
     return None
