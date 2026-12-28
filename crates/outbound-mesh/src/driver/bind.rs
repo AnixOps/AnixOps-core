@@ -130,8 +130,14 @@ pub(super) fn punch_socket() -> Option<UdpSocket> {
 mod tests {
     use super::*;
     use crate::config::MeshConfig;
+    use crate::driver::dialing::{serve_udp, stun_probe};
+    use crate::driver::{Event, Shared, StunWaiters};
+    use crate::nat::{self, Endpoint};
+    use crate::stun;
+    use std::sync::atomic::AtomicU64;
     use std::time::Duration;
     use tokio::net::TcpStream;
+    use tokio::sync::mpsc;
     use tokio::time::timeout;
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -188,6 +194,60 @@ mod tests {
         let to = member.local_addr().unwrap();
         let mapped = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), to.port());
         arrives(&member, socket, mapped).await;
+    }
+
+    fn shared() -> (Shared, mpsc::Receiver<Event>) {
+        let (events, event_rx) = mpsc::channel(64);
+        let shared = Shared {
+            events,
+            next_conn: Arc::new(AtomicU64::new(1)),
+            stun: StunWaiters::default(),
+            p2p: true,
+        };
+        (shared, event_rx)
+    }
+
+    /// From the default listener to an IPv4 STUN server and back: the
+    /// answer arrives and gives a NAT type.
+    #[tokio::test]
+    async fn the_default_listener_measures_its_nat_over_ipv4() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = server.local_addr().unwrap();
+        tokio::spawn(serve_udp(Arc::new(server), shared().0));
+        let settings = any_port(full_node(serde_json::json!([{"transport": "udp"}])));
+        let socket = Listeners::bind(&settings).await.unwrap().udp.remove(0);
+        let port = socket.local_addr().unwrap().port();
+        let (shared, mut events) = shared();
+        tokio::spawn(serve_udp(socket.clone(), shared.clone()));
+        let probe = nat::Probe {
+            endpoint: Endpoint::Listener(port),
+            round: 1,
+            servers: vec![address],
+            names: Vec::new(),
+        };
+        tokio::spawn(stun_probe(socket, probe, shared));
+        let done = timeout(WAIT * 2, events.recv()).await.unwrap();
+        let Some(Event::StunDone { samples, .. }) = done else {
+            panic!("no STUN report");
+        };
+        assert_eq!(samples.len(), 1, "no answer over IPv4");
+        assert_eq!(samples[0].mapped, (Ipv4Addr::LOCALHOST, port).into());
+        assert_eq!(
+            stun::classify(port, &[Ipv4Addr::LOCALHOST.into()], &samples),
+            stun::nat_type::OPEN_INTERNET
+        );
+    }
+
+    /// What the tests above guard against, shown on the system that does it:
+    /// a socket bound to `[::]` without saying otherwise, as this crate
+    /// bound it before, cannot send to IPv4 on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_an_untold_socket_to_ipv6() {
+        let socket = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+        let to = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), 9);
+        assert!(socket2::SockRef::from(&socket).only_v6().unwrap());
+        assert!(socket.send_to(b"ping", to).is_err());
     }
 
     #[tokio::test]
