@@ -5,17 +5,18 @@
 //! `IPV6_V6ONLY` is cleared before the bind. Left alone there, a node hears
 //! nothing over IPv4: no member reaches its listener, and its STUN requests
 //! never leave, so its NAT type stays unknown and it never punches a hole.
+//! Only Windows needs its own socket calls, so only its build carries them.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::config::{ListenConfig, MeshSettings, Role, Transport};
 
 /// Connections waiting to be accepted, as tokio's own bind asks for.
+#[cfg(windows)]
 const BACKLOG: i32 = 1024;
 
 /// Sockets bound before the driver starts, so a caller can learn the ports
@@ -40,16 +41,20 @@ impl Listeners {
         if settings.role != Role::Full {
             return Ok(listeners);
         }
-        let mut entries: Vec<&ListenConfig> = settings.listen.iter().collect();
-        entries.sort_by_key(|entry| !entry.address.is_some_and(|ip| ip.is_ipv4()));
-        for entry in entries {
+        let named_ipv4 = |entry: &&ListenConfig| entry.address.is_some_and(|ip| ip.is_ipv4());
+        let listen = &settings.listen;
+        for entry in listen
+            .iter()
+            .filter(named_ipv4)
+            .chain(listen.iter().filter(|entry| !named_ipv4(entry)))
+        {
             let address = SocketAddr::new(
                 entry.address.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
                 entry.port,
             );
             let dual = takes_ipv4(&settings.listen, entry);
             match entry.transport {
-                Transport::Tcp => listeners.tcp.push(tcp_listener(address, dual)?),
+                Transport::Tcp => listeners.tcp.push(tcp_listener(address, dual).await?),
                 Transport::Udp => listeners
                     .udp
                     .push(Arc::new(UdpSocket::from_std(udp_socket(address, dual)?)?)),
@@ -85,36 +90,49 @@ fn takes_ipv4(entries: &[ListenConfig], entry: &ListenConfig) -> bool {
 /// An unbound socket for `address`; on the IPv6 wildcard it is told whether
 /// to take IPv4 too, whatever the system's default. A system that cannot
 /// say keeps its default.
+#[cfg(windows)]
 fn socket_for(
     address: SocketAddr,
-    kind: Type,
-    protocol: Protocol,
+    kind: socket2::Type,
+    protocol: socket2::Protocol,
     dual: bool,
-) -> io::Result<Socket> {
-    let socket = Socket::new(Domain::for_address(address), kind, Some(protocol))?;
+) -> io::Result<socket2::Socket> {
+    let domain = socket2::Domain::for_address(address);
+    let socket = socket2::Socket::new(domain, kind, Some(protocol))?;
     if address.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
         let _ = socket.set_only_v6(!dual);
     }
     Ok(socket)
 }
 
+#[cfg(windows)]
 fn udp_socket(address: SocketAddr, dual: bool) -> io::Result<std::net::UdpSocket> {
-    let socket = socket_for(address, Type::DGRAM, Protocol::UDP, dual)?;
+    let socket = socket_for(address, socket2::Type::DGRAM, socket2::Protocol::UDP, dual)?;
     socket.bind(&address.into())?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
 
-fn tcp_listener(address: SocketAddr, dual: bool) -> io::Result<TcpListener> {
-    let socket = socket_for(address, Type::STREAM, Protocol::TCP, dual)?;
-    // As tokio's own bind does: a restart does not wait for old connections.
-    // Not on Windows, where the option lets two programs take one port.
-    #[cfg(not(windows))]
-    socket.set_reuse_address(true)?;
+/// No `SO_REUSEADDR`: on Windows it lets two programs take one port.
+#[cfg(windows)]
+async fn tcp_listener(address: SocketAddr, dual: bool) -> io::Result<TcpListener> {
+    let socket = socket_for(address, socket2::Type::STREAM, socket2::Protocol::TCP, dual)?;
     socket.bind(&address.into())?;
     socket.listen(BACKLOG)?;
     socket.set_nonblocking(true)?;
     TcpListener::from_std(socket.into())
+}
+
+#[cfg(not(windows))]
+fn udp_socket(address: SocketAddr, _dual: bool) -> io::Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(address)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+#[cfg(not(windows))]
+async fn tcp_listener(address: SocketAddr, _dual: bool) -> io::Result<TcpListener> {
+    TcpListener::bind(address).await
 }
 
 /// A UDP socket on a system-chosen port for hole punching (spec §20.3), for
