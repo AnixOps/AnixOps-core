@@ -58,6 +58,9 @@ members = [
     "crates/transport-ws",
     "crates/transport-xhttp",
 ]
+# Vendored and patched third-party crate (see [patch.crates-io]); it keeps upstream's own
+# Cargo.lock, with which CI runs its tests.
+exclude = ["third_party/quinn-proto"]
 resolver = "2"
 
 [workspace.package]
@@ -65,3 +68,8 @@ version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/AnixOps/networkcore_anixops"
+
+# quinn-proto 0.11.19 closes healthy connections with "too many gaps in stream buffer"
+# (quinn-rs/quinn#2955). Removal condition: docs/compat-register.md.
+[patch.crates-io]
+quinn-proto = { path = "third_party/quinn-proto" }
