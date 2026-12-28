@@ -28,6 +28,8 @@ Rust 依赖的许可证由 CI `rust-security-audit` job 中的 `cargo deny check
 
 `crates/netstack-smoltcp` 来自 netstack-smoltcp 0.2.4（https://github.com/cavivie/netstack-smoltcp ，MIT OR Apache-2.0），为了按手机的耗电和内存调优而并入本仓库；许可证文本随目录保留，改动记录在该目录的 README.md。
 
+`third_party/quinn-proto` 是 quinn-proto 0.11.19（https://github.com/quinn-rs/quinn ，MIT OR Apache-2.0），许可证文本随目录保留。本仓库只修改了 `src/connection/assembler.rs`（流重组缓冲的段数上限与整理方式，见 `docs/compat-register.md`），按 `[patch.crates-io]` 替换 crates.io 版本。
+
 ## 自有子模块
 
 `third_party/mitm_anixops` 指向 AnixOps 自有仓库 https://github.com/AnixOps/mitm_anixops，不属于第三方代码。

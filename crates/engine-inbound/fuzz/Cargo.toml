@@ -28,6 +28,10 @@ serde_json = "1"
 # instead of running into the libFuzzer timeout.
 tokio = { version = "1", default-features = false, features = ["io-util", "rt", "time", "test-util"] }
 
+# Same patched quinn-proto as the root workspace (fuzz_lockfiles.py requires it).
+[patch.crates-io]
+quinn-proto = { path = "../../../third_party/quinn-proto" }
+
 [[bin]]
 name = "inbound_handshakes"
 path = "fuzz_targets/inbound_handshakes.rs"
