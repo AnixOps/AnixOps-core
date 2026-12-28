@@ -493,7 +493,8 @@ impl RouteTable {
             .collect()
     }
 
-    fn admit_address(&self, address: IpAddr) -> Result<(), Denied> {
+    /// The checks of a member's address that need no virtual subnet.
+    pub(crate) fn admit_scope(&self, address: IpAddr) -> Result<(), Denied> {
         let in_scope = is_intranet_address(address);
         #[cfg(test)]
         let in_scope = in_scope || self.documentation_route_allowed(&IpNet::host(address));
@@ -503,6 +504,11 @@ impl RouteTable {
         if self.local.contains(&address) {
             return Err(Denied::Local);
         }
+        Ok(())
+    }
+
+    fn admit_address(&self, address: IpAddr) -> Result<(), Denied> {
+        self.admit_scope(address)?;
         let subnet = self
             .virtual_subnets
             .iter()
