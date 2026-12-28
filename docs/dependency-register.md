@@ -60,7 +60,7 @@
 | cargo | shadowsocks | `inbound-shadowsocks`、`outbound-shadowsocks` | MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | signal-hook | `linux-cli` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | smoltcp | `netstack-smoltcp`、`outbound-iwan`、`outbound-mesh`、`outbound-wireguard` | 0BSD | 既有依赖（2026-12-09 前引入） |
-| cargo | socket2 | `node-runtime` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
+| cargo | socket2 | `node-runtime`、`outbound-mesh` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | spin | `netstack-smoltcp` | MIT | 既有依赖（2026-12-09 前引入） |
 | cargo | subtle | `mesh-native-core`、`mesh-native-graph` | BSD-3-Clause | 常量时间检查 X25519 共享密钥是否全零、比对证书哈希与公钥 |
 | cargo | time | `config-core`、`control-domain`、`engine-embedded`、`mitm-policy`、`platform-windows` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |

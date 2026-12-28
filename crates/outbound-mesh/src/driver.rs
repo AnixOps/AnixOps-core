@@ -21,6 +21,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{interval, sleep, MissedTickBehavior};
 
+pub use self::bind::Listeners;
 use self::dialing::{
     dial, note_refusal, serve_endpoint, AbortAll, DirectDriver, EndpointHandle, EndpointKind,
 };
@@ -30,7 +31,7 @@ pub(crate) use self::start::run_with_path_queries;
 pub(crate) use self::start::PathQuery;
 pub use self::start::{run, run_with_migration, run_with_migration_and_witness};
 use crate::config::{
-    CustomPath, HostGroupUpdate, MeshSettings, Role, RoutePolicy, SecurityMode, Transport,
+    CustomPath, HostGroupUpdate, MeshSettings, RoutePolicy, SecurityMode, Transport,
 };
 use crate::direct;
 use crate::dns::{DnsSettings, Names};
@@ -115,54 +116,6 @@ const STUN_WAITS: [Duration; 3] = [
 /// measurement's channel and the server's place in it).
 type StunWaiters =
     Arc<std::sync::Mutex<HashMap<stun::TransactionId, (mpsc::Sender<(usize, SocketAddr)>, usize)>>>;
-
-/// Sockets bound before the driver starts, so a caller can learn the ports
-/// (a configured port 0) and fail early on a port in use.
-pub struct Listeners {
-    tcp: Vec<TcpListener>,
-    /// Shared with the direct connector, which sends hole punching packets
-    /// from them (spec §20.2 step 3).
-    udp: Vec<Arc<UdpSocket>>,
-}
-
-impl Listeners {
-    /// Binds every `listen` entry of a full node; access nodes listen on
-    /// nothing (spec §1.3).
-    pub async fn bind(settings: &MeshSettings) -> io::Result<Self> {
-        let mut listeners = Self {
-            tcp: Vec::new(),
-            udp: Vec::new(),
-        };
-        if settings.role != Role::Full {
-            return Ok(listeners);
-        }
-        for listen in &settings.listen {
-            let address = SocketAddr::new(
-                listen.address.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
-                listen.port,
-            );
-            match listen.transport {
-                Transport::Tcp => listeners.tcp.push(TcpListener::bind(address).await?),
-                Transport::Udp => listeners
-                    .udp
-                    .push(Arc::new(UdpSocket::bind(address).await?)),
-            }
-        }
-        Ok(listeners)
-    }
-
-    /// The bound addresses, TCP first.
-    pub fn local_addrs(&self) -> io::Result<Vec<(Transport, SocketAddr)>> {
-        let mut out = Vec::new();
-        for listener in &self.tcp {
-            out.push((Transport::Tcp, listener.local_addr()?));
-        }
-        for socket in &self.udp {
-            out.push((Transport::Udp, socket.local_addr()?));
-        }
-        Ok(out)
-    }
-}
 
 /// What the driver reports to whoever runs it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1521,6 +1474,7 @@ async fn run_tcp(
     opened.elapsed()
 }
 
+mod bind;
 mod dialing;
 mod report;
 mod start;

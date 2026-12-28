@@ -27,6 +27,9 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # The `runtime` driver: sockets and timers. Already used by the rest of the
 # kernel.
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros"], optional = true }
+# The `runtime` driver binds its sockets dual-stack (`IPV6_V6ONLY` is on by
+# default on Windows). Already used by node-runtime.
+socket2 = { version = "0.6", optional = true }
 # The `runtime` driver resolves peer names with its host resolver hook; the
 # `outbound` feature: the engine's outbound traits, and the private
 # TCP/IP stack that holds the node's virtual addresses (as iWAN and
@@ -45,7 +48,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 [features]
 default = ["runtime"]
 # The socket driver (`driver`); without it the crate has no I/O at all.
-runtime = ["dep:tokio", "dep:engine-outbound"]
+runtime = ["dep:tokio", "dep:engine-outbound", "dep:socket2"]
 # `"type": "mesh"` as a routable outbound of the embedded engine (`outbound`).
 outbound = ["runtime", "dep:engine-outbound", "dep:smoltcp"]
 # Lets `MeshConfig::validate_host` accept the empty address of a user-added
