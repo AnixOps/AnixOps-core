@@ -1219,6 +1219,7 @@ fn members(node: &Node, paths: &[PathStatus]) -> Vec<Member> {
                 .peer(PeerId(peer))
                 .map(|view| (view.addresses.to_vec(), view.subnets.to_vec()))
                 .unwrap_or_default();
+            let addresses = node.shown_addresses(peer, addresses);
             // A member with an `active` or `first_hop_only` custom path
             // shows the route it is expected to take (`mesh-status.md`,
             // `members[].path`).
