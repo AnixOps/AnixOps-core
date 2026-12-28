@@ -1,0 +1,2 @@
+# Upstream quinn formats with the 2024 style; `cargo fmt --all --check` also covers path crates.
+style_edition = "2024"

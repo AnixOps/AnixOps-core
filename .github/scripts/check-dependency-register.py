@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """New third-party dependency review: docs/dependency-register.md must list every direct dependency.
 
-Direct third-party dependencies are collected from tracked manifests:
+Direct third-party dependencies are collected from tracked manifests outside third_party/:
   * Cargo.toml: non-path entries of [dependencies], [build-dependencies], [dev-dependencies], their
     [target.*] variants and [workspace.dependencies]; `workspace = true` entries resolve to the workspace
     entry; a renamed dependency counts under its `package` name; each crate counts once,
@@ -105,7 +105,8 @@ def collect():
     tracked = subprocess.run(["git", "ls-files"], check=True, capture_output=True, text=True).stdout.splitlines()
     for path in tracked:
         base = path.rsplit("/", 1)[-1]
-        if base not in ("Cargo.toml", "go.mod", "package.json", "Package.swift"):
+        # third_party/ holds upstream code (the patched quinn-proto): its dependencies are not ours.
+        if path.startswith("third_party/") or base not in ("Cargo.toml", "go.mod", "package.json", "Package.swift"):
             continue
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
