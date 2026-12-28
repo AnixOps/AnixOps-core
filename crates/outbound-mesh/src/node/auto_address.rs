@@ -34,6 +34,27 @@ impl Node {
         own
     }
 
+    /// The addresses shown for a member whose accepted ones are `accepted`.
+    /// While this node still chooses its own address of a family, the route
+    /// table has no subnet to check members' addresses against and refuses
+    /// them all, so what they advertise is shown. For display only: Data
+    /// stays closed until the address is installed (§15.10.3 item 5).
+    pub fn shown_addresses(&self, peer: u32, accepted: Vec<IpAddr>) -> Vec<IpAddr> {
+        let Some(info) = self.peer_info(peer).filter(|_| self.data_closed()) else {
+            return accepted;
+        };
+        let shown = |address: &IpAddr| self.routes.admit_scope(*address).is_ok();
+        let ipv4 = info.ipv4.map(IpAddr::V4);
+        let ipv4 = ipv4.filter(|_| self.settings.auto_pending(true));
+        let ipv6 = info.ipv6.map(|(address, _)| IpAddr::V6(address));
+        let ipv6 = ipv6.filter(|_| self.settings.auto_pending(false));
+        ipv4.into_iter()
+            .filter(shown)
+            .chain(accepted)
+            .chain(ipv6.into_iter().filter(shown))
+            .collect()
+    }
+
     /// Whether any direct connection is up.
     pub fn has_neighbours(&self) -> bool {
         !self.neighbours().is_empty()

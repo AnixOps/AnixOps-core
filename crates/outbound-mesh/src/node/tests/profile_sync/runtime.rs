@@ -186,6 +186,27 @@ fn data_stays_closed_until_the_barrier_and_then_uses_a_free_address() {
 }
 
 #[test]
+fn members_keep_their_addresses_shown_while_this_node_chooses_its_own() {
+    let directory = StateDir::new();
+    let mut net = pair(&directory.0, "192.0.2.1/28", serde_json::json!({}));
+    net.link(0, 1);
+    net.settle();
+    let peer = net.nodes[1].id();
+    let node = &net.nodes[0];
+    assert!(node.data_closed());
+    // The route table refuses the address: there is no subnet to hold it.
+    let accepted = node.route_table().peer(PeerId(peer));
+    let accepted = accepted.map(|view| view.addresses.to_vec());
+    let accepted = accepted.unwrap_or_default();
+    assert!(accepted.is_empty());
+    assert_eq!(
+        node.shown_addresses(peer, accepted),
+        ["192.0.2.1".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert!(run_until_open(&mut net, 30));
+}
+
+#[test]
 fn a_restart_keeps_the_saved_address() {
     let learn = |directory: &Path, peer: &str| {
         let mut net = pair(directory, peer, serde_json::json!({}));
