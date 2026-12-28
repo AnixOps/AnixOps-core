@@ -2451,6 +2451,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smoltcp",
+ "socket2",
  "tokio",
  "windows-sys 0.61.2",
  "x25519-dalek 3.0.0",
