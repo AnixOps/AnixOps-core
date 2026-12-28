@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline fixtures for backbone_gate.py. No network or token needed."""
+import base64
 import io
 import json
 import os
@@ -91,6 +92,42 @@ def fake(zip_bytes, run_obj, expired=False, empty=False, compare="ahead", files=
             return out
         return run_obj
     return api
+
+
+def split_lock(owner_rev=SHA):
+    """A dependency added far below its block's source line, so the two are in separate hunks."""
+    block = ["[[package]]", 'name = "outbound-mesh"', 'version = "0.5.2"',
+             f'source = "git+{URL}?rev={{rev}}#{{rev}}"', "dependencies = [", ' "a",', ' "b",', ' "c",', ' "d",', "]"]
+    other = ["", "[[package]]", 'name = "tokio"', 'version = "1.0.0"', "dependencies = [", ' "x",', "]"]
+    old = [x.format(rev=OLD) for x in block] + other
+    new = [x.format(rev=owner_rev) for x in block] + other
+    new.insert(9, ' "e",')
+    patch = "\n".join(["@@ -2,4 +2,4 @@", ' name = "outbound-mesh"', ' version = "0.5.2"',
+                       "-" + old[3], "+" + new[3], " dependencies = [",
+                       "@@ -8,3 +8,4 @@", ' "c",', ' "d",', '+ "e",', " ]"])
+    return patch, "\n".join(old), "\n".join(new)
+
+
+def with_contents(patch, old, new):
+    """A fake API that also serves the two Cargo.lock files."""
+    inner = fake(make_zip(), run(), files=[{"filename": "Cargo.lock", "status": "modified", "patch": patch}])
+
+    def api(path, params=None, binary=False):
+        if "/contents/" in path:
+            text = new if params["ref"] == HEAD else old
+            return {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
+        return inner(path, params, binary)
+    return api
+
+
+def check_split_hunks():
+    patch, old, new = split_lock()
+    assert accepts(with_contents(patch, old, new)), "dependency of a pinned crate in its own hunk rejected"
+    moved = patch.replace("@@ -8,3 +8,4 @@", "@@ -15,3 +16,4 @@")
+    unpinned = new.replace(' "x",', ' "x",\n "e",')
+    assert rejected(with_contents(moved, old, unpinned)), "dependency added to an unpinned block accepted"
+    patch, old, new = split_lock(owner_rev="e" * 40)
+    assert rejected(with_contents(patch, old, new)), "block pinned to another commit accepted"
 
 
 def accepts(api, sha=SHA):
@@ -295,6 +332,7 @@ def main():
     assert rejected(fake(make_zip(), run(), expired=True)), "expired artifact accepted"
     assert rejected(fake(make_zip(), run(), empty=True)), "no artifact accepted"
     assert rejected(fake(b"not a zip", run())), "garbage artifact accepted"
+    check_split_hunks()
     check_messages()
     del os.environ["BACKBONE_TOKEN"]
     try:
