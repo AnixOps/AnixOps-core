@@ -1,5 +1,6 @@
 //! Dialing and the direct (hole punching) connections: the dial loops and their delays, the UDP sessions and the endpoint tasks.
 
+use super::bind::{member_address, punch_socket};
 use super::*;
 use crate::config::PeerEndpoint;
 use crate::nat;
@@ -69,16 +70,6 @@ fn socket_target(socket: &UdpSocket, to: SocketAddr) -> Option<SocketAddr> {
         (SocketAddr::V4(_), SocketAddr::V6(_)) => None,
         (_, to) => Some(to),
     }
-}
-
-/// A UDP socket on a system-chosen port, dual-stack where the system
-/// allows it, for hole punching (spec §20.3).
-fn bind_punch_socket() -> Option<UdpSocket> {
-    let socket = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-        .or_else(|_| std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)))
-        .ok()?;
-    socket.set_nonblocking(true).ok()?;
-    UdpSocket::from_std(socket).ok()
 }
 
 impl DirectDriver {
@@ -168,7 +159,7 @@ impl DirectDriver {
     /// Opens the punch socket `id` and tells the node about it, or that it
     /// could not be opened.
     pub(super) fn open_punch(&mut self, id: u32, node: &mut Node) {
-        let Some(socket) = bind_punch_socket() else {
+        let Some(socket) = punch_socket() else {
             node.punch_closed(id);
             return;
         };
@@ -889,10 +880,10 @@ async fn open_session(
             conn,
             writer: tx,
             closer: closer.clone(),
-            inbound: inbound.then_some((from, link::Transport::Udp)),
+            inbound: inbound.then_some((member_address(from), link::Transport::Udp)),
             transport: link::Transport::Udp,
             refused,
-            remote: Some(from),
+            remote: Some(member_address(from)),
             up,
         })
         .await
