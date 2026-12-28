@@ -95,43 +95,44 @@ def patch_lines(patch):
 
 
 def lock_blocks(text):
-    """Map each line number of a Cargo.lock to its package block: (name, source line or None)."""
-    owners, start, name, source = {}, None, None, None
-
-    def close(end):
-        if start is not None:
-            for number in range(start, end):
-                owners[number] = (name, source)
-
-    lines = text.split("\n")
-    for number, line in enumerate(lines, 1):
-        if line == "[[package]]":
-            close(number)
-            start, name, source = number, None, None
-        elif start is not None and line.startswith('name = "'):
-            name = line
-        elif start is not None and line.startswith('source = "'):
-            source = line
-    close(len(lines) + 1)
-    return owners
+    """Parse the [[package]] blocks of a Cargo.lock: ({line number: name}, {name: [source line or None]})."""
+    blocks, block = [], None
+    for number, line in enumerate(text.split("\n"), 1):
+        if line.startswith("["):  # any table ends a block, so [[patch.unused]] is not part of one
+            block = {"name": None, "source": None, "lines": []} if line == "[[package]]" else None
+            if block:
+                blocks.append(block)
+        if block:
+            block["lines"].append(number)
+            if line.startswith('name = "'):
+                block["name"] = line
+            elif line.startswith('source = "'):
+                block["source"] = line
+    owners, sources = {}, {}
+    for block in blocks:
+        sources.setdefault(block["name"], []).append(block["source"])
+        owners.update(dict.fromkeys(block["lines"], block["name"]))
+    return owners, sources
 
 
 def pinned_dep_line(sign, number, sha, contents):
-    """Whether the changed line at `number` sits in a core package block that the branch pins to sha.
+    """Whether the changed line at `number` sits in a core package block whose pin this branch moves to sha.
 
     GitHub splits a long dependency list from its block's `source` line into separate hunks,
     so the block is read from the whole files instead: `contents` is (old text, new text).
+    A name held by more than one package in either file is ambiguous and never accepted.
     """
     if contents is None or number is None:
         return False
-    old, new = (lock_blocks(text) for text in contents)
-    pinned = set()
-    for name, source in new.values():
-        m = LOCK_SOURCE.match(source or "")
-        if m and m.group(2) == sha and m.group(3) == sha:
-            pinned.add(name)
-    owner = (new if sign == "+" else old).get(number)
-    return owner is not None and owner[0] in pinned
+    (old_names, old_sources), (new_names, new_sources) = (lock_blocks(text) for text in contents)
+    name = (new_names if sign == "+" else old_names).get(number)
+    before, after = old_sources.get(name, []), new_sources.get(name, [])
+    if name is None or len(before) != 1 or len(after) != 1:
+        return False
+    old, new = (LOCK_SOURCE.match(source or "") for source in (before[0], after[0]))
+    if not old or not new:
+        return False
+    return old.group(1) == new.group(1) and old.group(2) != sha and new.group(2) == sha and new.group(3) == sha
 
 
 def check_patch(basename, patch, sha, lock_contents=None):

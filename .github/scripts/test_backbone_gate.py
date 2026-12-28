@@ -128,6 +128,12 @@ def check_split_hunks():
     assert rejected(with_contents(moved, old, unpinned)), "dependency added to an unpinned block accepted"
     patch, old, new = split_lock(owner_rev="e" * 40)
     assert rejected(with_contents(patch, old, new)), "block pinned to another commit accepted"
+    patch, old, new = split_lock()
+    assert rejected(with_contents(patch, new, new)), "dependency edit without a moved pin accepted"
+    copy = '\n[[package]]\nname = "outbound-mesh"\nversion = "9.0.0"\n'
+    assert rejected(with_contents(patch, old + copy, new + copy)), "ambiguous package name accepted"
+    unused = "\n[[patch.unused]]\n" + new.split("\n")[1] + "\n" + new.split("\n")[3].replace(SHA, "e" * 40)
+    assert accepts(with_contents(patch, old + unused, new + unused)), "patch.unused table read as part of a package"
 
 
 def accepts(api, sha=SHA):
