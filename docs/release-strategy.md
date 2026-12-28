@@ -4,7 +4,7 @@
 
 ## 当前发布状态
 
-- 当前最新已发布 Linux artifact 是 `v0.6.1` 正式版（2026-12-27，tag 在 `d948a26`，从 `release/0.6` 发布）。`v0.2.0` 正式版（2026-10-26，tag 在 `a636b89`）是本仓库最后一次同时发布 Linux CLI、Linux 图形客户端 tarball 与 `.deb`、Windows MSI 与 portable ZIP 四件套。
+- 当前最新已发布 Linux artifact 是 `v0.6.2` 正式版（2026-12-28，tag 在 `ec574cc`，从 `release/0.6` 发布）。`v0.2.0` 正式版（2026-10-26，tag 在 `a636b89`）是本仓库最后一次同时发布 Linux CLI、Linux 图形客户端 tarball 与 `.deb`、Windows MSI 与 portable ZIP 四件套。
 - `v0.2.0` 之前最后的 prerelease 是 `v0.2.0-rc.2`；更早的 `v0.2.0-beta.5` 与 `v0.2.0-beta.4`（`v0.2.0-beta.3`、`v0.2.0-beta.4` 均为维护者授权的验收候选，未通过真实主机验收）。
 - `v0.2.0-beta.5` 的真机验收没有完成，验收改在 `v0.2.0-rc.2` 上进行并已通过。
 - 客户端已拆分到 [AnixOps/anixops-net](https://github.com/AnixOps/anixops-net)：此后本仓库每次 tag release 产出 Linux CLI 四件套（archive、sha256、manifest、manifest sha256）与 `anixops-mesh` 组网程序（Linux musl、macOS、Windows 可执行文件、安装脚本与 wintun，均带 attestation），release body 注明 Windows/Linux 桌面客户端、MSI 与 iOS App 由 AnixOps/anixops-net 发布。`v0.2.0` 及更早的 tag 曾在本仓库同时产出 Linux 图形客户端 tarball 与 `.deb`、Windows managed client MSI 和 Windows portable ZIP 四件套，只保留为历史记录。分支上的手动 Release 运行仅验证。
