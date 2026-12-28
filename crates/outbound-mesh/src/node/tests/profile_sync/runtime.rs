@@ -191,9 +191,12 @@ fn members_keep_their_addresses_shown_while_this_node_chooses_its_own() {
     let mut net = pair(&directory.0, "192.0.2.1/28", serde_json::json!({}));
     net.link(0, 1);
     net.settle();
+    // Route information is sent by a tick.
+    net.tick(Duration::from_secs(1));
     let peer = net.nodes[1].id();
     let node = &net.nodes[0];
     assert!(node.data_closed());
+    assert!(node.peer_info(peer).is_some());
     // The route table refuses the address: there is no subnet to hold it.
     let accepted = node.route_table().peer(PeerId(peer));
     let accepted = accepted.map(|view| view.addresses.to_vec());
