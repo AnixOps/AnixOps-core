@@ -30,9 +30,7 @@ pub struct Listeners {
 
 impl Listeners {
     /// Binds every `listen` entry of a full node; access nodes listen on
-    /// nothing (spec §1.3). Entries with an IPv4 address come first: the
-    /// direct connector takes the first UDP socket of a port, and that one
-    /// has to reach IPv4.
+    /// nothing (spec §1.3).
     pub async fn bind(settings: &MeshSettings) -> io::Result<Self> {
         let mut listeners = Self {
             tcp: Vec::new(),
@@ -41,23 +39,18 @@ impl Listeners {
         if settings.role != Role::Full {
             return Ok(listeners);
         }
-        let named_ipv4 = |entry: &&ListenConfig| entry.address.is_some_and(|ip| ip.is_ipv4());
-        let listen = &settings.listen;
-        for entry in listen
-            .iter()
-            .filter(named_ipv4)
-            .chain(listen.iter().filter(|entry| !named_ipv4(entry)))
-        {
+        for entry in entries(&settings.listen) {
             let address = SocketAddr::new(
                 entry.address.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
                 entry.port,
             );
-            let dual = takes_ipv4(&settings.listen, entry);
             match entry.transport {
-                Transport::Tcp => listeners.tcp.push(tcp_listener(address, dual).await?),
-                Transport::Udp => listeners
-                    .udp
-                    .push(Arc::new(UdpSocket::from_std(udp_socket(address, dual)?)?)),
+                Transport::Tcp => listeners
+                    .tcp
+                    .push(tcp_listener(address, &settings.listen, entry).await?),
+                Transport::Udp => listeners.udp.push(Arc::new(
+                    udp_listener(address, &settings.listen, entry).await?,
+                )),
             }
         }
         Ok(listeners)
@@ -76,9 +69,21 @@ impl Listeners {
     }
 }
 
+/// Entries with an IPv4 address come first: the direct connector takes the
+/// first UDP socket of a port, and that one has to reach IPv4.
+#[cfg(windows)]
+fn entries(listen: &[ListenConfig]) -> impl Iterator<Item = &ListenConfig> {
+    let named_ipv4 = |entry: &&ListenConfig| entry.address.is_some_and(|ip| ip.is_ipv4());
+    listen
+        .iter()
+        .filter(named_ipv4)
+        .chain(listen.iter().filter(move |entry| !named_ipv4(entry)))
+}
+
 /// Whether the socket of `entry` takes IPv4 as well, should it be on the
 /// IPv6 wildcard address: not when another entry of the same transport and
 /// port already names an IPv4 address, which the two would fight over.
+#[cfg(any(windows, test))]
 fn takes_ipv4(entries: &[ListenConfig], entry: &ListenConfig) -> bool {
     !entries.iter().any(|other| {
         other.transport == entry.transport
@@ -106,16 +111,30 @@ fn socket_for(
 }
 
 #[cfg(windows)]
-fn udp_socket(address: SocketAddr, dual: bool) -> io::Result<std::net::UdpSocket> {
+fn udp_socket(address: SocketAddr, dual: bool) -> io::Result<UdpSocket> {
     let socket = socket_for(address, socket2::Type::DGRAM, socket2::Protocol::UDP, dual)?;
     socket.bind(&address.into())?;
     socket.set_nonblocking(true)?;
-    Ok(socket.into())
+    UdpSocket::from_std(socket.into())
+}
+
+#[cfg(windows)]
+async fn udp_listener(
+    address: SocketAddr,
+    listen: &[ListenConfig],
+    entry: &ListenConfig,
+) -> io::Result<UdpSocket> {
+    udp_socket(address, takes_ipv4(listen, entry))
 }
 
 /// No `SO_REUSEADDR`: on Windows it lets two programs take one port.
 #[cfg(windows)]
-async fn tcp_listener(address: SocketAddr, dual: bool) -> io::Result<TcpListener> {
+async fn tcp_listener(
+    address: SocketAddr,
+    listen: &[ListenConfig],
+    entry: &ListenConfig,
+) -> io::Result<TcpListener> {
+    let dual = takes_ipv4(listen, entry);
     let socket = socket_for(address, socket2::Type::STREAM, socket2::Protocol::TCP, dual)?;
     socket.bind(&address.into())?;
     socket.listen(BACKLOG)?;
@@ -123,24 +142,46 @@ async fn tcp_listener(address: SocketAddr, dual: bool) -> io::Result<TcpListener
     TcpListener::from_std(socket.into())
 }
 
-#[cfg(not(windows))]
-fn udp_socket(address: SocketAddr, _dual: bool) -> io::Result<std::net::UdpSocket> {
-    let socket = std::net::UdpSocket::bind(address)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket)
+/// A UDP socket on a system-chosen port for hole punching (spec §20.3), for
+/// both address families where the system has IPv6.
+#[cfg(windows)]
+pub(super) fn punch_socket() -> Option<UdpSocket> {
+    udp_socket((Ipv6Addr::UNSPECIFIED, 0).into(), true)
+        .or_else(|_| udp_socket((Ipv4Addr::UNSPECIFIED, 0).into(), true))
+        .ok()
 }
 
 #[cfg(not(windows))]
-async fn tcp_listener(address: SocketAddr, _dual: bool) -> io::Result<TcpListener> {
+fn entries(listen: &[ListenConfig]) -> impl Iterator<Item = &ListenConfig> {
+    listen.iter()
+}
+
+#[cfg(not(windows))]
+async fn udp_listener(
+    address: SocketAddr,
+    _listen: &[ListenConfig],
+    _entry: &ListenConfig,
+) -> io::Result<UdpSocket> {
+    UdpSocket::bind(address).await
+}
+
+#[cfg(not(windows))]
+async fn tcp_listener(
+    address: SocketAddr,
+    _listen: &[ListenConfig],
+    _entry: &ListenConfig,
+) -> io::Result<TcpListener> {
     TcpListener::bind(address).await
 }
 
 /// A UDP socket on a system-chosen port for hole punching (spec §20.3), for
 /// both address families where the system has IPv6.
+#[cfg(not(windows))]
 pub(super) fn punch_socket() -> Option<UdpSocket> {
-    let socket = udp_socket((Ipv6Addr::UNSPECIFIED, 0).into(), true)
-        .or_else(|_| udp_socket((Ipv4Addr::UNSPECIFIED, 0).into(), true))
+    let socket = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+        .or_else(|_| std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)))
         .ok()?;
+    socket.set_nonblocking(true).ok()?;
     UdpSocket::from_std(socket).ok()
 }
 
