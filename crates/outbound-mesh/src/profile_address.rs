@@ -273,6 +273,28 @@ impl Acquisition {
     }
 }
 
+/// Records the fixed addresses (IPv4, IPv6) this device runs a user-added
+/// network with, where the automatic selection looks for the last address: a
+/// later switch to automatic keeps them while they are free (spec §15.10.3
+/// item 3). A family without a fixed address keeps what was saved for it.
+pub(crate) fn remember_fixed(
+    directory: &Path,
+    profile_id: &str,
+    instance_id: &str,
+    fixed: Addresses,
+) -> std::io::Result<()> {
+    if fixed == [None; 2] {
+        return Ok(());
+    }
+    let store = Store::new(directory, profile_id, instance_id);
+    let saved = store.load().unwrap_or([None; 2]);
+    let next = std::array::from_fn(|index| fixed[index].or(saved[index]));
+    if next.map(exact) == saved.map(exact) {
+        return Ok(());
+    }
+    store.save(next)
+}
+
 impl Routes<'_> {
     fn occupies(&self, host: IpAddr) -> bool {
         self.occupied.contains(&host) || self.members.iter().any(|net| net.address() == host)
@@ -367,5 +389,31 @@ mod tests {
             }
         );
         assert!(acquisition.verified_addresses().is_none());
+    }
+
+    #[test]
+    fn a_fixed_address_is_preferred_after_switching_to_automatic() {
+        let directory = TestDirectory::new();
+        let fixed = IpNet::parse("10.144.1.187/24").unwrap();
+        remember_fixed(
+            &directory.0,
+            "sample-profile",
+            "device-a",
+            [Some(fixed), None],
+        )
+        .unwrap();
+        // A run without a fixed address of a family leaves it saved.
+        remember_fixed(&directory.0, "sample-profile", "device-a", [None; 2]).unwrap();
+        let mut acquisition = start(&directory.0);
+        let members = [IpNet::parse("10.144.1.1/24").unwrap()];
+        let offer = acquisition.refresh(&Routes {
+            members: &members,
+            occupied: &[],
+            excluded: &[],
+        });
+        assert_eq!(
+            offer.addresses()[0].map(|net| net.address()),
+            Some(fixed.address())
+        );
     }
 }

@@ -3,7 +3,7 @@
 //! reports while the address is acquired, and how the claims and names of the
 //! network follow the address once the node installs it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -14,8 +14,9 @@ use super::registry::Registry;
 use super::snapshot::NetworkView;
 use super::stack::Instance;
 use crate::claims::HostRoutes;
+use crate::config::NetworkKind;
 use crate::dns::QueryScope;
-use crate::profile_address::{ensure_private, Reason, Status};
+use crate::profile_address::{ensure_private, remember_fixed, Reason, Status};
 use crate::{IpNet, MeshSettings};
 
 /// The private directory that holds the saved addresses of the networks that
@@ -45,16 +46,38 @@ impl Registry {
 
     /// The settings a network runs with: those of the configuration, and for
     /// an automatic address the state directory, made private first. A
-    /// directory that cannot be made private is not used.
+    /// directory that cannot be made private is not used. The fixed addresses
+    /// of a user-added network are remembered there.
     pub(super) fn host_settings(&self, settings: &MeshSettings) -> MeshSettings {
         let mut settings = settings.clone();
+        let dir = STATE_DIR.lock();
+        let dir = dir.unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        let used = settings.auto_address.is_some() || settings.kind == NetworkKind::Legacy;
+        let dir = dir.filter(|dir| used && dir.is_absolute() && ensure_private(dir).is_ok());
+        if let Some((dir, instance_id)) = dir.as_ref().zip(settings.instance_id.as_deref()) {
+            remember_fixed_addresses(dir, &settings, instance_id);
+        }
         if let Some(auto) = settings.auto_address.as_mut() {
-            let dir = STATE_DIR.lock();
-            let dir = dir.unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
-            auto.state_dir = dir.filter(|dir| dir.is_absolute() && ensure_private(dir).is_ok());
+            auto.state_dir = dir;
         }
         settings
     }
+}
+
+/// Best effort: without the record a later automatic address is only chosen
+/// afresh.
+fn remember_fixed_addresses(dir: &Path, settings: &MeshSettings, instance_id: &str) {
+    if settings.kind != NetworkKind::Legacy {
+        return;
+    }
+    let auto = settings.auto_address.as_ref();
+    let v4 = auto
+        .is_none_or(|auto| auto.v4.is_none())
+        .then_some(settings.address);
+    let v6 = settings
+        .address_v6
+        .filter(|_| auto.is_none_or(|auto| auto.v6.is_none()));
+    let _ = remember_fixed(dir, &settings.network_name, instance_id, [v4, v6]);
 }
 
 /// What the status shows for the addresses of one network: `address`,
