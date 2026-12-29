@@ -287,7 +287,12 @@ pub(crate) fn remember_fixed(
         return Ok(());
     }
     let store = Store::new(directory, profile_id, instance_id);
-    let saved = store.load().unwrap_or([None; 2]);
+    // A damaged record is replaced; one that cannot be read now is left alone.
+    let saved = match store.load() {
+        Ok(saved) => saved,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => [None; 2],
+        Err(error) => return Err(error),
+    };
     let next = std::array::from_fn(|index| fixed[index].or(saved[index]));
     if next.map(exact) == saved.map(exact) {
         return Ok(());
@@ -402,7 +407,9 @@ mod tests {
             [Some(fixed), None],
         )
         .unwrap();
-        // A run without a fixed address of a family leaves it saved.
+        // The other family is recorded on its own; a run without a fixed address of a family leaves it saved.
+        let v6 = IpNet::parse("fd00:144::187/64").unwrap();
+        remember_fixed(&directory.0, "sample-profile", "device-a", [None, Some(v6)]).unwrap();
         remember_fixed(&directory.0, "sample-profile", "device-a", [None; 2]).unwrap();
         let mut acquisition = start(&directory.0);
         let members = [IpNet::parse("10.144.1.1/24").unwrap()];
@@ -414,6 +421,10 @@ mod tests {
         assert_eq!(
             offer.addresses()[0].map(|net| net.address()),
             Some(fixed.address())
+        );
+        assert_eq!(
+            acquisition.saved.map(exact),
+            [exact(Some(fixed)), exact(Some(v6))]
         );
     }
 }

@@ -52,9 +52,12 @@ impl Registry {
         let mut settings = settings.clone();
         let dir = STATE_DIR.lock();
         let dir = dir.unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
-        let used = settings.auto_address.is_some() || settings.kind == NetworkKind::Legacy;
+        // Only a build that offers automatic addresses keeps the record.
+        let record = cfg!(feature = "profile-auto-address") && settings.kind == NetworkKind::Legacy;
+        let used = settings.auto_address.is_some() || record;
         let dir = dir.filter(|dir| used && dir.is_absolute() && ensure_private(dir).is_ok());
-        if let Some((dir, instance_id)) = dir.as_ref().zip(settings.instance_id.as_deref()) {
+        let target = dir.as_ref().filter(|_| record);
+        if let Some((dir, instance_id)) = target.zip(settings.instance_id.as_deref()) {
             remember_fixed_addresses(dir, &settings, instance_id);
         }
         if let Some(auto) = settings.auto_address.as_mut() {
@@ -67,9 +70,6 @@ impl Registry {
 /// Best effort: without the record a later automatic address is only chosen
 /// afresh.
 fn remember_fixed_addresses(dir: &Path, settings: &MeshSettings, instance_id: &str) {
-    if settings.kind != NetworkKind::Legacy {
-        return;
-    }
     let auto = settings.auto_address.as_ref();
     let v4 = auto
         .is_none_or(|auto| auto.v4.is_none())
