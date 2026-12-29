@@ -277,6 +277,7 @@ impl Acquisition {
 /// network with, where the automatic selection looks for the last address: a
 /// later switch to automatic keeps them while they are free (spec §15.10.3
 /// item 3). A family without a fixed address keeps what was saved for it.
+#[cfg(any(feature = "outbound", test))]
 pub(crate) fn remember_fixed(
     directory: &Path,
     profile_id: &str,
