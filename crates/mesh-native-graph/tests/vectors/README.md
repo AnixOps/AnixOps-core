@@ -1,4 +1,4 @@
-# Mesh Native V1 and V2 vectors
+# Mesh Native V1, V2 and network graph vectors
 
 These fixtures follow [Mesh Native §§2.2–2.4 and §17](../../../../docs/protocols/mesh-native.md#22-证书格式确定性编码). The Python reference uses the standard library and derives every test key from public fictional labels.
 
@@ -14,3 +14,11 @@ For §2.7, the first 16 bytes of BLAKE2s-256 over the `typical` static public ke
 The V1 member-key cases include an order-eight point, a canonical `y` with no curve point, and a sign bit of one for `x = 0`. The V2 rows `cofactor_only_equation` and `mixed_order_commitment` use commitments with torsion components of order four and two respectively. Both satisfy the cofactored equation and fail the strict equation. The small-order CA, mixed-order CA, small-order commitment, and `S > L` cases satisfy the strict equation and isolate the relevant point or scalar admission check. A separate row covers `S = L`.
 
 GitHub Actions runs `python3 -B crates/mesh-native-graph/tests/vectors/reference.py --check` to compare the fixture bytes to the Python reference and check the rejection and equation outcomes. To author updated fixtures, use the reference script with `--write`.
+
+## Network graph vectors
+
+`graph.tsv` follows [Mesh Native §§11.2–11.4](../../../../docs/protocols/mesh-native.md#112-网络图格式确定性编码). `graph_reference.py` encodes manifests and pages from the specification, reusing the certificate reference for member hashes. `K` rows carry trust anchors, `P` rows name page bytes, and `S` rows are ordered steps: steps sharing a case name share one persisted trust state. `expect` is `accept` or the name of the `GraphError` variant.
+
+The choices the specification leaves open, as encoded here: the CA page header count equals the inner one-byte count; `ca_key_hash` is undomained BLAKE2s-256 of the public key; endpoint ports are little endian; without an offline root, a CA key's recorded expiry bounds later graphs it signs, so an expired key cannot extend itself.
+
+Run `python3 -B graph_reference.py --check` to compare the fixtures, or `--write` to author them.

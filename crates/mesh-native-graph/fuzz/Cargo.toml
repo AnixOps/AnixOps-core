@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-description = "Certificate decoder fuzz target for the native mesh protocol."
+description = "Certificate and graph decoder fuzz targets for the native mesh protocol."
 
 [package.metadata]
 cargo-fuzz = true
@@ -20,6 +20,13 @@ mesh-native-graph = { path = ".." }
 [[bin]]
 name = "certificate_decode"
 path = "fuzz_targets/certificate_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "graph_decode"
+path = "fuzz_targets/graph_decode.rs"
 test = false
 doc = false
 bench = false
