@@ -221,7 +221,7 @@ fn owner(ip: IpAddr, mut peers: impl Iterator<Item = u32>) -> Option<Known> {
     })
 }
 
-fn socket_address(endpoint: &Endpoint) -> Option<SocketAddr> {
+pub(crate) fn socket_address(endpoint: &Endpoint) -> Option<SocketAddr> {
     let ip = match endpoint.family {
         4 => {
             let [a, b, c, d, ..] = endpoint.address;

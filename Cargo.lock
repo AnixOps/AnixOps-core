@@ -2143,6 +2143,7 @@ name = "mesh-native-node"
 version = "0.2.0"
 dependencies = [
  "mesh-native-core",
+ "mesh-native-driver",
  "mesh-native-graph",
 ]
 
