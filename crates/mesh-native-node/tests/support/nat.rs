@@ -260,7 +260,7 @@ impl<'key> World<'key> {
         } else {
             place(&mut boxes, 3, c)
         };
-        let public = |id| SocketAddr::from(([11, 0, 0, id], PORT));
+        let public = |id: u8| SocketAddr::from(([11, 0, 0, id], PORT));
         let mut directory = Directory::of(&identities[..]);
         for (&id, member) in &mut directory.members {
             // Nothing tells one peer where the other is.
