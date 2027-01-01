@@ -38,7 +38,8 @@ pub(crate) enum Path {
 pub(crate) enum SessionLink {
     /// On the carrier, with the endpoint validation of §4.4.
     Direct(EndpointTracker<SocketAddr>),
-    /// Through forwarding frames by way of this link peer. There is no address.
+    /// Through forwarding frames by way of this link peer, the one the peer was
+    /// last heard through. There is no address.
     Relayed(u32),
 }
 
@@ -134,6 +135,8 @@ pub(crate) struct Peer<'key> {
     queued: usize,
     /// The host asked for a session without sending a packet.
     pub connect: bool,
+    /// The open attempt is for a link session and stays off every next hop.
+    pub linking: bool,
     pub round: u64,
     pub sends: u32,
     pub cookie: Option<(Path, InitiatorCookie)>,
@@ -162,6 +165,7 @@ impl Peer<'_> {
             queue: PendingPackets::new(config.admission),
             queued: 0,
             connect: false,
+            linking: false,
             round: 0,
             sends: 0,
             cookie: None,

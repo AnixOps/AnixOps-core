@@ -61,9 +61,13 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return Err(SendError::UnknownPeer);
         }
         self.close_expired(env.now, node);
-        let hop_down = hop
-            .and_then(|hop| self.peers.get(hop))
-            .is_some_and(|link| env.now < link.quiet_until);
+        let hop_down = hop.is_some_and(|hop| {
+            !self.has_link(env.now, hop)
+                && self
+                    .peers
+                    .get(hop)
+                    .is_some_and(|link| env.now < link.quiet_until)
+        });
         let Some(peer) = self.peers.get_mut(node) else {
             return Err(SendError::UnknownPeer);
         };
@@ -198,6 +202,15 @@ impl<D: PeerDirectory> Manager<'_, D> {
             let from = origin.address();
             if confirmed {
                 meta.reportable = from.is_some() && meta.link.endpoint() == from;
+            }
+            // Answers follow the peer to another relay (§5.3 point 3). That link
+            // peer is authenticated, and only a fresh packet counts.
+            if let (Origin::Relay { hop, .. }, SessionLink::Relayed(back)) =
+                (origin, &mut meta.link)
+            {
+                if received.newest {
+                    *back = hop;
+                }
             }
             // A challenge can only be sent inside the current session.
             if after == Some(Slot::Current) && !throttled {

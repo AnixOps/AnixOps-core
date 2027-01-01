@@ -59,10 +59,19 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// A peer behind a next hop waits until the link session with it is up
     /// (§6.2 point 2).
     pub(super) fn start_attempt(&mut self, env: &mut Env<'_>, node: u32) {
+        let hop = self.next_hop(env.now, node);
+        self.open_window(env, node, hop, false);
+    }
+
+    /// The same for a link session, whatever path the peer's session takes now.
+    pub(super) fn start_link(&mut self, env: &mut Env<'_>, node: u32) {
+        self.open_window(env, node, None, true);
+    }
+
+    fn open_window(&mut self, env: &mut Env<'_>, node: u32, hop: Option<u32>, linking: bool) {
         let Some(record) = self.directory.peer(node) else {
             return;
         };
-        let hop = self.next_hop(env.now, node);
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
@@ -96,6 +105,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return;
         }
         peer.permit = Some(permit);
+        peer.linking = linking;
         peer.round = peer.round.wrapping_add(1);
         peer.sends = 0;
         peer.window_ends = later(env.now, REKEY_ATTEMPT_TIME);
@@ -185,7 +195,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
         node: u32,
         listed: Option<SocketAddr>,
     ) -> Option<(RetryMessageId, Path)> {
-        let hop = self.next_hop(now, node);
+        let linking = self.peers.get(node).is_some_and(|peer| peer.linking);
+        let hop = if linking {
+            None
+        } else {
+            self.next_hop(now, node)
+        };
         let peer = self.peers.get_mut(node)?;
         let message_id = peer.retry.message_id()?;
         peer.pending = None;

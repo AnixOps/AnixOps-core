@@ -22,6 +22,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 if !self.may_route(node, hop) {
                     return false;
                 }
+                // Repeating a route must not restart a running handshake.
+                if self.routes.get(&node) == Some(&hop) {
+                    return true;
+                }
                 self.routes.insert(node, hop);
             }
             None => {
@@ -154,7 +158,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
     }
 
     /// The next hop of `node`: the configured one, or the link peer its current
-    /// session was set up through.
+    /// relayed session was last heard through.
     pub(super) fn next_hop(&mut self, now: MonoMs, node: u32) -> Option<u32> {
         if let Some(&hop) = self.routes.get(&node) {
             return Some(hop);
@@ -182,15 +186,16 @@ impl<D: PeerDirectory> Manager<'_, D> {
         })
     }
 
-    /// Asks for the link session a peer behind `hop` waits for.
+    /// Asks for the link session a peer behind `hop` waits for. A session that
+    /// `hop` set up through a relay is none, so the attempt goes out directly.
     pub(super) fn connect_link(&mut self, env: &mut Env<'_>, hop: u32) {
-        if !self.ensure_peer(env.now, hop) {
+        if self.has_link(env.now, hop) || !self.ensure_peer(env.now, hop) {
             return;
         }
         if let Some(peer) = self.peers.get_mut(hop) {
             peer.connect = !peer.has_current(env.now);
         }
-        self.maybe_start(env, hop);
+        self.start_link(env, hop);
     }
 
     /// Destinations behind `hop` that have no attempt of their own open.

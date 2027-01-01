@@ -23,7 +23,7 @@ use mesh_native_core::{MonoMs, WallTime};
 use mesh_native_driver::Driver;
 
 use crate::local::LINK_DROPS;
-use crate::peer::{Path, Peer, Peers};
+use crate::peer::{Path, Peer, Peers, SessionLink};
 use crate::{
     AccessFilter, Env, Event, LocalIdentity, LocalPolicy, NodeConfig, Output, PacketDrop,
     PeerDirectory, PeerGrant, Restored, SourceIndex,
@@ -181,15 +181,16 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
     }
 
     /// Rechecks every session against the directory's new content (§2.7) and
-    /// forgets peers it no longer lists. A member on a page that is not loaded
-    /// counts as not listed, so load the pages of held peers first, and this
-    /// node's own: without it every inner packet is dropped.
+    /// forgets peers it no longer lists, also as next hops. A member on a page
+    /// that is not loaded counts as not listed, so load the pages of held peers
+    /// and next hops first, and this node's own: without it every inner packet
+    /// is dropped.
     pub fn directory_changed(&mut self, env: &mut Env<'_>) {
         self.directory.fill_sources(&mut self.sources);
         self.local = local_policy(&self.directory, self.identity);
         let directory = &self.directory;
         self.routes
-            .retain(|&node, _| directory.peer(node).is_some());
+            .retain(|&node, hop| directory.peer(node).is_some() && directory.peer(*hop).is_some());
         for node in self.peers.nodes() {
             let listed = self.directory.peer(node).is_some();
             let Some(peer) = self.peers.get_mut(node) else {
@@ -207,6 +208,12 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             }
             for index in revoked {
                 peer.sessions.invalidate(index);
+            }
+            // Nothing can leave through a next hop that is gone.
+            for (&index, meta) in &peer.meta {
+                if matches!(meta.link, SessionLink::Relayed(hop) if directory.peer(hop).is_none()) {
+                    peer.sessions.invalidate(index);
+                }
             }
             self.settle(env.now, node);
             if !listed {

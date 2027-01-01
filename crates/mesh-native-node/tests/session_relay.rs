@@ -12,6 +12,7 @@ use sim::{identity, packet, Net};
 const A: u32 = 1;
 const B: u32 = 2;
 const C: u32 = 3;
+const D: u32 = 4;
 /// What is left of a 1452-byte datagram behind a next hop: M − 35 − 12 − 35.
 const RELAYED_MTU: usize = 1_370;
 
@@ -34,11 +35,7 @@ impl Trio {
     /// it, and A reaches C through it.
     fn net(&self, seed: u64) -> Net<'_> {
         let mut net = Net::new(&[&self.a, &self.b, &self.c], seed);
-        let relaying = NodeConfig {
-            relay_handoff: true,
-            ..NodeConfig::default()
-        };
-        net.restart(1, &self.b, relaying);
+        net.restart(1, &self.b, relaying());
         let now = net.now;
         assert!(net.nodes[2].run(now, |manager, env| manager.connect(env, B)));
         net.run_for(1_000);
@@ -46,6 +43,23 @@ impl Trio {
         assert!(net.nodes[0].run(now, |manager, env| manager.set_next_hop(env, C, Some(B))));
         net
     }
+}
+
+fn relaying() -> NodeConfig {
+    NodeConfig {
+        relay_handoff: true,
+        ..NodeConfig::default()
+    }
+}
+
+fn connect(net: &mut Net<'_>, at: usize, to: u32) {
+    let now = net.now;
+    assert!(net.nodes[at].run(now, |manager, env| manager.connect(env, to)));
+}
+
+fn route(net: &mut Net<'_>, at: usize, to: u32, hop: Option<u32>) {
+    let now = net.now;
+    assert!(net.nodes[at].run(now, |manager, env| manager.set_next_hop(env, to, hop)));
 }
 
 /// An IPv4 packet of `len` bytes from `source`, otherwise like [`packet`].
@@ -213,13 +227,96 @@ fn next_hops_do_not_nest() {
 }
 
 #[test]
+fn answers_follow_the_peer_to_another_relay() {
+    let trio = Trio::new();
+    let d = identity(D);
+    let mut net = Net::new(&[&trio.a, &trio.b, &trio.c, &d], 11);
+    net.restart(1, &trio.b, relaying());
+    net.restart(3, &d, relaying());
+    connect(&mut net, 2, B);
+    connect(&mut net, 2, D);
+    connect(&mut net, 0, D);
+    route(&mut net, 0, C, Some(B));
+    net.send(0, C, &packet(1)).unwrap();
+    net.run_for(3_000);
+    // B stops forwarding, and A moves to D within the same session.
+    net.restart(1, &trio.b, NodeConfig::default());
+    route(&mut net, 0, C, Some(D));
+    net.send(0, C, &packet(2)).unwrap();
+    net.run_for(1_000);
+    assert_eq!(net.nodes[2].packets(), vec![packet(1), packet(2)]);
+    net.send(2, A, &packet(3)).unwrap();
+    net.run_for(1_000);
+    assert_eq!(net.nodes[0].packets(), vec![packet(3)]);
+}
+
+#[test]
+fn a_next_hop_that_came_through_a_relay_gets_a_link_of_its_own() {
+    let trio = Trio::new();
+    let mut net = Net::new(&[&trio.a, &trio.b, &trio.c], 12);
+    net.restart(1, &trio.b, relaying());
+    net.restart(2, &trio.c, relaying());
+    connect(&mut net, 2, A);
+    connect(&mut net, 2, B);
+    net.run_for(1_000);
+    // B sets up its session with A through C, which leaves A no link to B.
+    route(&mut net, 1, A, Some(C));
+    connect(&mut net, 1, A);
+    // Past the five seconds in which A leaves the next attempt to B (§3.10).
+    net.run_for(6_000);
+    assert!(net.nodes[0].events.contains(&Event::SessionUp { peer: B }));
+    assert_eq!(send_control(&mut net, 0, B, &[0x01]), Err(SendError::Route));
+    route(&mut net, 0, C, Some(B));
+    // This one finds no link and is lost, but asks for it.
+    net.send(0, C, &packet(1)).unwrap();
+    net.run_for(3_000);
+    assert_eq!(send_control(&mut net, 0, B, &[0x01]), Ok(()));
+    net.send(0, C, &packet(2)).unwrap();
+    net.run_for(1_000);
+    assert_eq!(net.nodes[2].packets(), vec![packet(2)]);
+}
+
+#[test]
+fn a_next_hop_that_leaves_the_graph_is_no_longer_used() {
+    let trio = Trio::new();
+    let mut net = trio.net(13);
+    net.send(0, C, &packet(1)).unwrap();
+    net.run_for(3_000);
+    let now = net.now;
+    for at in [0, 2] {
+        net.nodes[at].run(now, |manager, env| {
+            manager.directory_mut().members.remove(&B);
+            manager.directory_changed(env);
+        });
+    }
+    // C has no relayed session left and reaches A directly, once it may start
+    // an attempt after answering that of A (§3.10).
+    net.send(2, A, &packet(2)).unwrap();
+    net.run_for(8_000);
+    assert_eq!(net.nodes[0].packets(), vec![packet(2)]);
+}
+
+#[test]
+fn repeating_a_next_hop_keeps_the_running_attempt() {
+    let trio = Trio::new();
+    let mut net = trio.net(14);
+    net.send(0, C, &packet(1)).unwrap();
+    for _ in 0..50 {
+        route(&mut net, 0, C, Some(B));
+        net.run_for(1);
+    }
+    assert_eq!(net.nodes[2].packets(), vec![packet(1)]);
+}
+
+#[test]
 fn a_source_node_the_handshake_does_not_prove_is_refused() {
     let trio = Trio::new();
     let mut net = trio.net(7);
-    // The relay claims the frames of A for itself.
+    // The relay passes the frames of A off as another node's. Its own ID would
+    // not do: a node never relays a frame that names itself as the source.
     net.tamper = Some(|frame| {
         if frame[4..8] == A.to_le_bytes() {
-            frame[4..8].copy_from_slice(&B.to_le_bytes());
+            frame[4..8].copy_from_slice(&D.to_le_bytes());
         }
     });
     net.send(0, C, &packet(1)).unwrap();
