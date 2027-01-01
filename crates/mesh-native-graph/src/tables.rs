@@ -56,24 +56,22 @@ pub(crate) struct CaKeyRecord {
     pub(crate) not_after: u64,
 }
 
-/// The CA page body repeats the record count in one byte.
+/// The page header's count is the only count; records ascend by `key_id`.
 pub(crate) fn decode_ca_keys(
     body: &mut Reader<'_>,
     count: u16,
 ) -> Result<Vec<CaKeyRecord>, GraphError> {
-    let inner = body.u8()?;
-    if !(1..=2).contains(&inner) || u16::from(inner) != count {
+    if !(1..=2).contains(&count) {
         return Err(GraphError::Record);
     }
     let mut keys: Vec<CaKeyRecord> = Vec::with_capacity(2);
-    for _ in 0..inner {
+    for _ in 0..count {
         let key_id = body.u8()?;
         let public: [u8; 32] = body.array()?;
         let not_after = body.u64()?;
         let key = Ed25519PublicKey::from_bytes(&public).map_err(|_| GraphError::Record)?;
-        if keys
-            .iter()
-            .any(|other| other.key_id == key_id || other.public == public)
+        if keys.last().is_some_and(|last| last.key_id >= key_id)
+            || keys.iter().any(|other| other.public == public)
         {
             return Err(GraphError::Order);
         }

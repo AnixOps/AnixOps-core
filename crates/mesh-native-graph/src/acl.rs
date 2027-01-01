@@ -1,6 +1,6 @@
 //! Access rule data model and encoding (§12.2). Matching is not implemented here.
 
-use crate::wire::Reader;
+use crate::wire::{ascending, Reader};
 use crate::{GraphError, Prefix};
 
 const MAX_GROUPS: usize = 8;
@@ -70,9 +70,7 @@ fn decode_groups(body: &mut Reader<'_>) -> Result<Vec<u16>, GraphError> {
     let mut groups = Vec::with_capacity(count);
     for _ in 0..count {
         let group = body.u16()?;
-        if groups.contains(&group) {
-            return Err(GraphError::Order);
-        }
+        ascending(&groups, &group)?;
         groups.push(group);
     }
     Ok(groups)
@@ -86,9 +84,7 @@ fn decode_ports(body: &mut Reader<'_>) -> Result<Vec<(u16, u16)>, GraphError> {
         if range.0 > range.1 {
             return Err(GraphError::Record);
         }
-        if ports.contains(&range) {
-            return Err(GraphError::Order);
-        }
+        ascending(&ports, &range)?;
         ports.push(range);
     }
     Ok(ports)

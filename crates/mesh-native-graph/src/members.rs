@@ -148,6 +148,10 @@ fn decode_member(
     let start = *body;
     let advertise = body.prefixes(MAX_ADVERTISE)?;
     project(start, body, projection)?;
+    // Without a certificate there is nothing to authorize an advertised prefix.
+    if flags & FLAG_NATIVE == 0 && !advertise.is_empty() {
+        return Err(GraphError::Record);
+    }
 
     let crypto = Crypto {
         static_pub,
@@ -295,7 +299,7 @@ fn decode_region(body: &mut Reader<'_>, projection: &mut Vec<u8>) -> Result<Regi
         if node_id == 0 || !valid_x25519_key(&static_pub) {
             return Err(GraphError::Record);
         }
-        if borders.iter().any(|border| border.node_id == node_id) {
+        if borders.last().is_some_and(|last| last.node_id >= node_id) {
             return Err(GraphError::Order);
         }
         borders.push(BorderNode {

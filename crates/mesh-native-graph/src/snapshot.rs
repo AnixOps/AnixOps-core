@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::acl::{decode_rule, MAX_RULES};
+use crate::cert::static_key_hash;
 use crate::member_index::MemberIndex;
 use crate::members::{decode_members, decode_regions};
 use crate::tables::{
@@ -13,8 +14,8 @@ use crate::tables::{
 };
 use crate::wire::{hash, Reader};
 use crate::{
-    AccessList, CertificateAuthority, GenerationRevocation, GraphError, Manifest, Member,
-    MemberRecord, NameEntry, PageAuthority, PageItem, PageKind, Prefix, Region, Relay,
+    active_member, AccessList, CertificateAuthority, GenerationRevocation, GraphError, Manifest,
+    Member, MemberRecord, NameEntry, PageAuthority, PageItem, PageKind, Prefix, Region, Relay,
     Restrictions, RevocationKey, Transition, TransitionKind, VerifiedGraph,
 };
 
@@ -58,6 +59,9 @@ pub struct Snapshot {
     index: MemberIndex,
     relays: Vec<Relay>,
     names: Vec<NameEntry>,
+    /// Records held per loaded page index, to keep both lists in page order.
+    relay_pages: BTreeMap<u16, usize>,
+    name_pages: BTreeMap<u16, usize>,
     loaded: BTreeSet<(PageKind, u16)>,
     /// A listed page proved the signed graph inconsistent after adoption.
     poisoned: bool,
@@ -120,6 +124,35 @@ fn open_page<'a>(item: &PageItem, bytes: &'a [u8]) -> Result<(u16, Reader<'a>), 
         return Err(GraphError::PageContent);
     }
     Ok((count, body))
+}
+
+/// Inserts one page's records at its place in page order. The whole list must
+/// stay strictly ascending, whatever order the pages arrive in.
+fn insert_page<T>(
+    list: &mut Vec<T>,
+    sizes: &mut BTreeMap<u16, usize>,
+    index: u16,
+    added: Vec<T>,
+    max: usize,
+    below: impl Fn(&T, &T) -> bool,
+) -> Result<(), GraphError> {
+    let at: usize = sizes.range(..index).map(|(_, &size)| size).sum();
+    let joined = list[..at]
+        .last()
+        .into_iter()
+        .chain(&added)
+        .chain(list.get(at));
+    if !joined.clone().zip(joined.skip(1)).all(|(a, b)| below(a, b)) {
+        return Err(GraphError::Order);
+    }
+    if list.len() + added.len() > max {
+        return Err(GraphError::SizeLimit);
+    }
+    sizes.insert(index, added.len());
+    let tail = list.split_off(at);
+    list.extend(added);
+    list.extend(tail);
+    Ok(())
 }
 
 fn check_rc_hash(item: &PageItem, projection: &[u8]) -> Result<(), GraphError> {
@@ -207,6 +240,8 @@ impl Snapshot {
             index: MemberIndex::default(),
             relays: Vec::new(),
             names: Vec::new(),
+            relay_pages: BTreeMap::new(),
+            name_pages: BTreeMap::new(),
             loaded: BTreeSet::new(),
             poisoned: false,
         }
@@ -242,10 +277,15 @@ impl Snapshot {
         let page = decode_regions(body, count)?;
         check_rc_hash(item, &page.projection)?;
         for region in page.records {
+            // Codes ascend across pages, so only network ids need a full scan.
             if self
                 .regions
-                .iter()
-                .any(|other| other.code == region.code || other.network_id == region.network_id)
+                .last()
+                .is_some_and(|last| last.code >= region.code)
+                || self
+                    .regions
+                    .iter()
+                    .any(|other| other.network_id == region.network_id)
             {
                 return Err(GraphError::Order);
             }
@@ -422,13 +462,17 @@ impl Snapshot {
                 return Err(GraphError::SizeLimit);
             }
         }
-        // A node below every member page is listed nowhere.
+        // A node below every member page is listed nowhere. Revocations may
+        // outlive their member, suspensions and transitions may not.
         let first_listed = self.member_items().next().map(|item| item.first_id);
-        if self
-            .transitions
-            .first()
-            .is_some_and(|entry| first_listed.is_none_or(|first| entry.node_id < first))
-        {
+        let lowest_entry = [
+            self.suspensions.keys().next().copied(),
+            self.transitions.first().map(|entry| entry.node_id),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if lowest_entry.is_some_and(|node_id| first_listed.is_none_or(|first| node_id < first)) {
             return Err(GraphError::Consistency);
         }
         Ok(())
@@ -438,8 +482,8 @@ impl Snapshot {
         let (count, mut body) = open_page(item, bytes)?;
         match item.kind {
             PageKind::Members => self.load_members(item, &mut body, count)?,
-            PageKind::Relays => self.load_relays(&mut body, count)?,
-            PageKind::Names => self.load_names(&mut body, count)?,
+            PageKind::Relays => self.load_relays(item, &mut body, count)?,
+            PageKind::Names => self.load_names(item, &mut body, count)?,
             _ => return Err(GraphError::PageContent),
         }
         self.loaded.insert((item.kind, item.index));
@@ -519,48 +563,46 @@ impl Snapshot {
         Ok(())
     }
 
-    fn load_relays(&mut self, body: &mut Reader<'_>, count: u16) -> Result<(), GraphError> {
-        let mut added: Vec<Relay> = Vec::new();
-        for _ in 0..count {
-            let relay = decode_relay(body)?;
-            let duplicate = self
-                .relays
-                .iter()
-                .chain(&added)
-                .any(|other: &Relay| other.node_id == relay.node_id);
-            if duplicate {
-                return Err(GraphError::Order);
-            }
-            added.push(relay);
-        }
-        body.finish()?;
-        if self.relays.len() + added.len() > MAX_RELAYS {
-            return Err(GraphError::SizeLimit);
-        }
-        self.relays.append(&mut added);
-        Ok(())
-    }
-
-    fn load_names(&mut self, body: &mut Reader<'_>, count: u16) -> Result<(), GraphError> {
-        let mut seen: BTreeSet<(u32, Prefix, String)> = self
-            .names
-            .iter()
-            .map(|name| (name.owner_node, name.address, name.label.clone()))
-            .collect();
+    fn load_relays(
+        &mut self,
+        item: &PageItem,
+        body: &mut Reader<'_>,
+        count: u16,
+    ) -> Result<(), GraphError> {
         let mut added = Vec::new();
         for _ in 0..count {
-            let name = decode_name(body)?;
-            if !seen.insert((name.owner_node, name.address, name.label.clone())) {
-                return Err(GraphError::Order);
-            }
-            added.push(name);
+            added.push(decode_relay(body)?);
         }
         body.finish()?;
-        if self.names.len() + added.len() > MAX_NAMES {
-            return Err(GraphError::SizeLimit);
+        insert_page(
+            &mut self.relays,
+            &mut self.relay_pages,
+            item.index,
+            added,
+            MAX_RELAYS,
+            |a, b| a.node_id < b.node_id,
+        )
+    }
+
+    fn load_names(
+        &mut self,
+        item: &PageItem,
+        body: &mut Reader<'_>,
+        count: u16,
+    ) -> Result<(), GraphError> {
+        let mut added = Vec::new();
+        for _ in 0..count {
+            added.push(decode_name(body)?);
         }
-        self.names.append(&mut added);
-        Ok(())
+        body.finish()?;
+        insert_page(
+            &mut self.names,
+            &mut self.name_pages,
+            item.index,
+            added,
+            MAX_NAMES,
+            |a, b| (a.owner_node, a.address, &a.label) < (b.owner_node, b.address, &b.label),
+        )
     }
 
     /// Adds an on-demand page (members, relays or names) of the adopted
@@ -633,6 +675,23 @@ impl Snapshot {
         self.index
             .node_by_static(static_pub)
             .filter(|node_id| self.members.contains_key(node_id))
+    }
+
+    /// Native members on loaded pages that the adopted graph enables and that
+    /// neither a suspension, a whole-node revocation nor a static key
+    /// revocation excludes. Empty once the graph is poisoned.
+    pub fn active_members(&self) -> impl Iterator<Item = &MemberRecord> {
+        let listed = (!self.poisoned).then_some(&self.members);
+        listed
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(move |record| {
+                record.native.as_ref().is_some_and(|native| {
+                    let key_hash = static_key_hash(&native.static_pub);
+                    // Only a whole-node revocation covers generation `u32::MAX`.
+                    active_member(self, record.node_id, u32::MAX, &key_hash).is_ok()
+                })
+            })
     }
 
     /// `rs_digest` over the items written no later than `rc_version`.

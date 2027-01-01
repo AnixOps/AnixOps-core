@@ -1,6 +1,5 @@
-//! Test reference for §3.7 source classification. The Phase 2 networking crate
-//! will implement the production callback using its authenticated, locally loaded
-//! member, AddrPing and session indexes.
+//! Test reference for §3.7 source classification. The production callback is
+//! `mesh_native_node::SourceIndex`, which runs the same contract.
 
 use mesh_native_core::admission::{Known, Source, SourceClassifier};
 use std::net::{IpAddr, SocketAddr};

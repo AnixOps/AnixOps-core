@@ -1,0 +1,11 @@
+[package]
+name = "mesh-native-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Networking layer of the native mesh protocol."
+
+[dependencies]
+mesh-native-core = { path = "../mesh-native-core" }
+mesh-native-graph = { path = "../mesh-native-graph" }
