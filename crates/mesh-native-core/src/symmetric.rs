@@ -1,10 +1,11 @@
 //! Symmetric primitives for the fixed v1 suite (specification §§3.1, 3.3, 4.2).
 
 use crate::SecretBytes;
-use blake2::digest::Output;
-use blake2::{Blake2s256, Digest};
+use blake2::digest::{consts::U16, Output};
+use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const HASH_LEN: usize = 32;
@@ -113,4 +114,22 @@ pub fn chachapoly_open(
     ChaCha20Poly1305::new(Key::from_slice(key))
         .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, payload, Tag::from_slice(tag))
         .map_err(|_| AeadError)
+}
+
+/// BLAKE2s keyed with at most 32 bytes, 16 bytes of output (§0.5 `MAC128`).
+///
+/// # Panics
+///
+/// If the key is longer than 32 bytes.
+pub fn blake2s_mac128(key: &[u8], input: &[u8]) -> [u8; 16] {
+    use blake2::digest::Mac;
+    let mut mac =
+        <Blake2sMac<U16> as KeyInit>::new_from_slice(key).expect("key of at most 32 bytes");
+    Mac::update(&mut mac, input);
+    mac.finalize().into_bytes().into()
+}
+
+/// Constant-time check of [`blake2s_mac128`].
+pub fn blake2s_mac128_verify(key: &[u8], input: &[u8], tag: &[u8; 16]) -> bool {
+    bool::from(blake2s_mac128(key, input).ct_eq(tag))
 }
