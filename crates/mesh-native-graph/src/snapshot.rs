@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::acl::{decode_rule, MAX_RULES};
+use crate::cert::static_key_hash;
 use crate::member_index::MemberIndex;
 use crate::members::{decode_members, decode_regions};
 use crate::tables::{
@@ -13,8 +14,8 @@ use crate::tables::{
 };
 use crate::wire::{hash, Reader};
 use crate::{
-    AccessList, CertificateAuthority, GenerationRevocation, GraphError, Manifest, Member,
-    MemberRecord, NameEntry, PageAuthority, PageItem, PageKind, Prefix, Region, Relay,
+    active_member, AccessList, CertificateAuthority, GenerationRevocation, GraphError, Manifest,
+    Member, MemberRecord, NameEntry, PageAuthority, PageItem, PageKind, Prefix, Region, Relay,
     Restrictions, RevocationKey, Transition, TransitionKind, VerifiedGraph,
 };
 
@@ -633,6 +634,23 @@ impl Snapshot {
         self.index
             .node_by_static(static_pub)
             .filter(|node_id| self.members.contains_key(node_id))
+    }
+
+    /// Native members on loaded pages that the adopted graph enables and that
+    /// neither a suspension, a whole-node revocation nor a static key
+    /// revocation excludes. Empty once the graph is poisoned.
+    pub fn active_members(&self) -> impl Iterator<Item = &MemberRecord> {
+        let listed = (!self.poisoned).then_some(&self.members);
+        listed
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(move |record| {
+                record.native.as_ref().is_some_and(|native| {
+                    let key_hash = static_key_hash(&native.static_pub);
+                    // Only a whole-node revocation covers generation `u32::MAX`.
+                    active_member(self, record.node_id, u32::MAX, &key_hash).is_ok()
+                })
+            })
     }
 
     /// `rs_digest` over the items written no later than `rc_version`.

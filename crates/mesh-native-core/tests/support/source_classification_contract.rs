@@ -1,8 +1,9 @@
-#[path = "source_classification.rs"]
-mod source_classification;
+//! Contract for §3.7 source classification. The including test crate declares a
+//! `source_classification` module that provides `EndpointEvidence`: the reference
+//! in the core, and an adapter over the production index in the networking crate.
 
+use super::source_classification::EndpointEvidence;
 use mesh_native_core::admission::{Known, Source, SourceClassifier};
-use source_classification::EndpointEvidence;
 use std::net::SocketAddr;
 
 #[test]

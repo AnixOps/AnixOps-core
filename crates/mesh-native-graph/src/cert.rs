@@ -312,11 +312,15 @@ impl Certificate {
     /// Computes the undomained static public key revocation identifier (§2.7).
     pub fn static_key_hash(&self) -> [u8; 16] {
         let span = self.public_keys_offset..self.public_keys_offset + PUBLIC_KEY_LEN;
-        let digest = Blake2s256::digest(&self.bytes[span]);
-        let mut prefix = [0; 16];
-        prefix.copy_from_slice(&digest[..16]);
-        prefix
+        static_key_hash(&self.bytes[span])
     }
+}
+
+pub(crate) fn static_key_hash(public_key: &[u8]) -> [u8; 16] {
+    let digest = Blake2s256::digest(public_key);
+    let mut prefix = [0; 16];
+    prefix.copy_from_slice(&digest[..16]);
+    prefix
 }
 
 fn domain_hash(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
