@@ -694,6 +694,17 @@ impl Snapshot {
             })
     }
 
+    /// Compatibility-only members on loaded pages that are not suspended, whose
+    /// addresses a transit node carries (§§4.5, 13.5). Empty once the graph is
+    /// poisoned.
+    pub fn compatibility_members(&self) -> impl Iterator<Item = &MemberRecord> {
+        let listed = (!self.poisoned).then_some(&self.members);
+        listed
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(|record| record.native.is_none() && !record.suspended)
+    }
+
     /// `rs_digest` over the items written no later than `rc_version`.
     pub fn baseline_digest(&self, rc_version: u64) -> [u8; 32] {
         let mut body = Vec::new();

@@ -1,5 +1,7 @@
 //! Canonical certificate prefixes (§§2.2 and 2.4).
 
+use std::net::IpAddr;
+
 /// Rejected prefix field or encoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrefixError {
@@ -8,6 +10,18 @@ pub enum PrefixError {
     HostBits,
     UnusedBytes,
     NotPrivate,
+}
+
+/// Whether `address` lies in the private allowlist of §2.4. IPv4-mapped IPv6
+/// addresses do not.
+pub fn private_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => matches!(
+            ip.octets(),
+            [10, ..] | [172, 16..=31, ..] | [192, 168, ..] | [100, 64..=127, ..]
+        ),
+        IpAddr::V6(ip) => ip.octets()[0] & 0xfe == 0xfc,
+    }
 }
 
 /// A network prefix in the protocol's private allowlist.
@@ -93,6 +107,14 @@ impl Prefix {
         self.family == other.family
             && self.prefix_len <= other.prefix_len
             && self.covers_address(&other.address)
+    }
+
+    /// Whether the prefix covers a host address of its own family.
+    pub fn covers(&self, address: IpAddr) -> bool {
+        match address {
+            IpAddr::V4(ip) => self.covers_ipv4(&ip.octets()),
+            IpAddr::V6(ip) => self.covers_ipv6(&ip.octets()),
+        }
     }
 
     pub fn covers_ipv4(&self, address: &[u8; 4]) -> bool {

@@ -46,6 +46,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 available: mtu.saturating_sub(DATA_OVERHEAD),
             });
         }
+        if self.directory.peer(node).is_none() {
+            return Err(SendError::UnknownPeer);
+        }
+        let checked = self.filter.outbound(&self.directory, node, packet)?;
         if !self.ensure_peer(env.now, node) {
             return Err(SendError::UnknownPeer);
         }
@@ -53,6 +57,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(peer) = self.peers.get_mut(node) else {
             return Err(SendError::UnknownPeer);
         };
+        // A queued packet opens its flow when it leaves.
+        if peer.has_current(env.now) {
+            self.filter.track(env.now, &checked)?;
+        }
         match peer
             .sessions
             .send_ip(env.now, packet, family, DataPath::Direct, mtu)
@@ -162,10 +170,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
         payload: DataPayload<'_>,
     ) -> bool {
         match payload {
-            DataPayload::Ip(body) => self.event(Event::Packet {
-                peer: node,
-                packet: body.to_vec(),
-            }),
+            DataPayload::Ip(body) => {
+                if self.admits(env.now, (node, index), body) {
+                    self.event(Event::Packet {
+                        peer: node,
+                        packet: body.to_vec(),
+                    });
+                }
+            }
             DataPayload::Control([ADDR_PING, id @ .., _flags]) => {
                 if let Ok(id) = <[u8; 8]>::try_from(id) {
                     self.answer_ping(env, node, index, id, from);
@@ -179,6 +191,19 @@ impl<D: PeerDirectory> Manager<'_, D> {
             DataPayload::Control(_) | DataPayload::Forward(_) | DataPayload::Keepalive => {}
         }
         false
+    }
+
+    /// Nothing reaches the host unless the session's grant and the rules allow
+    /// it (§§4.5 and 12).
+    fn admits(&mut self, now: MonoMs, (node, index): (u32, NonZeroU32), packet: &[u8]) -> bool {
+        let Some(meta) = self.peers.get(node).and_then(|peer| peer.meta.get(&index)) else {
+            return false;
+        };
+        let local = self.local.as_ref();
+        let peer = (node, &meta.grant);
+        self.filter
+            .inbound(now, &self.directory, local, peer, packet)
+            .is_ok()
     }
 
     fn close(&mut self, node: u32, index: NonZeroU32) {

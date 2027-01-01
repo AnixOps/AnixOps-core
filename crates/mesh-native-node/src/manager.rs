@@ -23,7 +23,8 @@ use mesh_native_driver::Driver;
 
 use crate::peer::{Peer, Peers};
 use crate::{
-    Env, Event, LocalIdentity, NodeConfig, Output, PeerDirectory, PeerGrant, Restored, SourceIndex,
+    AccessFilter, Env, Event, LocalIdentity, LocalPolicy, NodeConfig, Output, PacketDrop,
+    PeerDirectory, PeerGrant, Restored, SourceIndex,
 };
 
 /// Handshake datagrams never exceed this, whatever the carrier allows (§3.2).
@@ -47,6 +48,9 @@ pub struct Manager<'key, D> {
     replay: ResponderReplay,
     timestamps: BTreeMap<(u32, [u8; 32]), InitiatorTimestamps>,
     sources: SourceIndex,
+    filter: AccessFilter,
+    /// This node as the directory sees its current certificate.
+    local: Option<LocalPolicy>,
     peers: Peers<'key>,
     outputs: VecDeque<Output>,
 }
@@ -87,6 +91,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             replay,
             timestamps,
             sources,
+            filter: AccessFilter::new(config.flows),
+            local: local_policy(&directory, identity),
             peers: Peers::default(),
             outputs: VecDeque::new(),
             identity,
@@ -102,6 +108,19 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
     /// Change the directory, then call [`Self::directory_changed`].
     pub fn directory_mut(&mut self) -> &mut D {
         &mut self.directory
+    }
+
+    /// How many inner packets were dropped for `reason`.
+    pub fn dropped(&self, reason: PacketDrop) -> u64 {
+        self.filter.dropped(reason)
+    }
+
+    /// The diagnostic `local_certificate_mismatch` of §4.5: this node's current
+    /// certificate grants something else than the graph's record of it.
+    pub fn local_certificate_mismatch(&self) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|local| local.certificate_mismatch)
     }
 
     pub fn poll_output(&mut self) -> Option<Output> {
@@ -152,9 +171,11 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
 
     /// Rechecks every session against the directory's new content (§2.7) and
     /// forgets peers it no longer lists. A member on a page that is not loaded
-    /// counts as not listed, so load the pages of held peers first.
+    /// counts as not listed, so load the pages of held peers first, and this
+    /// node's own: without it every inner packet is dropped.
     pub fn directory_changed(&mut self, env: &mut Env<'_>) {
         self.directory.fill_sources(&mut self.sources);
+        self.local = local_policy(&self.directory, self.identity);
         for node in self.peers.nodes() {
             let listed = self.directory.peer(node).is_some();
             let Some(peer) = self.peers.get_mut(node) else {
@@ -167,6 +188,9 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
                 .filter(|(_, meta)| !listed || !directory.permits(node, &meta.grant))
                 .map(|(&index, _)| index)
                 .collect();
+            if !listed || !revoked.is_empty() {
+                self.filter.forget(node);
+            }
             for index in revoked {
                 peer.sessions.invalidate(index);
             }
@@ -190,6 +214,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             return false;
         }
         self.identity = identity;
+        self.local = local_policy(&self.directory, identity);
         self.driver = new_driver(identity, &self.config, env);
         self.requests = ReassemblyPool::new(self.config.admission);
         for node in self.peers.nodes() {
@@ -249,6 +274,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
                 return false;
             };
             self.peers.remove(idle);
+            // Flows belong to held peers, so that a revocation finds them all.
+            self.filter.forget(idle);
         }
         self.peers.insert(node, peer);
         true
@@ -288,6 +315,10 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
     fn event(&mut self, event: Event) {
         self.outputs.push_back(Output::Event(event));
     }
+}
+
+fn local_policy<D: PeerDirectory>(directory: &D, identity: &LocalIdentity) -> Option<LocalPolicy> {
+    directory.local(identity.node_id.get(), &identity.current.certificate)
 }
 
 fn new_driver(identity: &LocalIdentity, config: &NodeConfig, env: &mut Env<'_>) -> Driver<Vec<u8>> {

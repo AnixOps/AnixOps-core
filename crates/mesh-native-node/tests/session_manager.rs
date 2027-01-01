@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use mesh_native_core::admission::HandshakeMac;
 use mesh_native_core::fragment::{Carrier, Fragments, MessageKind};
-use mesh_native_node::{Event, LocalIdentity, NodeConfig, Output, SendError};
+use mesh_native_node::{Event, LocalIdentity, NodeConfig, Output, PacketDrop, SendError};
 use sim::{address, identity, key, packet, Link, Member, Net};
 
 const A: u32 = 1;
@@ -324,4 +324,32 @@ fn unreachable_peers_do_not_block_a_rekey() {
     net.send(0, B, &packet(10)).unwrap();
     net.run_for(2_000);
     assert_eq!(net.nodes[0].sessions_up(), 2);
+}
+
+#[test]
+fn a_forged_source_or_a_denied_packet_never_reaches_the_host() {
+    let (a, b) = pair();
+    let mut net = Net::new(&[&a, &b], 15);
+    let mut outside = packet(1);
+    outside[12] = 11;
+    assert_eq!(net.send(0, B, &outside), Err(SendError::Address));
+    let mut elsewhere = packet(2);
+    elsewhere[16..20].copy_from_slice(&[192, 168, 0, 1]);
+    assert_eq!(net.send(0, B, &elsewhere), Err(SendError::Route));
+    // A private source outside what A's certificate allows.
+    let mut forged = packet(3);
+    forged[12..16].copy_from_slice(&[192, 168, 0, 1]);
+    net.send(0, B, &forged).unwrap();
+    net.run_for(2_000);
+    assert!(net.nodes[1].packets().is_empty());
+    assert_eq!(net.nodes[1].manager.dropped(PacketDrop::Source), 1);
+    let now = net.now;
+    net.nodes[1].run(now, |manager, env| {
+        manager.directory_mut().rules.rules.clear();
+        manager.directory_changed(env);
+    });
+    net.send(0, B, &packet(4)).unwrap();
+    net.run_for(2_000);
+    assert!(net.nodes[1].packets().is_empty());
+    assert_eq!(net.nodes[1].manager.dropped(PacketDrop::Denied), 1);
 }

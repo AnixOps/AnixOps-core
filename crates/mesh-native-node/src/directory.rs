@@ -1,13 +1,13 @@
 //! What the session manager needs to know about the network's members.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use mesh_native_core::authorization::{AuthorizationDecision, PeerAuthorization};
 use mesh_native_core::{MonoMs, WallTime};
 use mesh_native_graph::{
-    active_member, authorize_peer, effective_now, Lookup, MemberRecord, SigningKeyCache, Snapshot,
-    VerifiedGraph,
+    active_member, authorize_peer, effective_now, AccessList, Certificate, Lookup, MemberRecord,
+    Prefix, Role, SigningKeyCache, Snapshot, VerifiedGraph,
 };
 
 use crate::source::socket_address;
@@ -15,6 +15,8 @@ use crate::SourceIndex;
 
 /// The `carrier` value of a UDP endpoint in the graph (§11.2).
 const UDP_CARRIER: u8 = 1;
+/// The `border` bit of a certificate role (§2.3).
+const BORDER_ROLE: u8 = 0x04;
 
 /// How to reach one member.
 #[derive(Clone, Copy, Debug)]
@@ -23,12 +25,38 @@ pub struct PeerRecord {
     pub endpoint: Option<SocketAddr>,
 }
 
-/// What a session keeps from authorization so that it can be rechecked (§2.7).
-#[derive(Clone, Copy, Debug)]
+/// What a session keeps from authorization so that it can be rechecked (§2.7)
+/// and its packets filtered (§§4.5 and 12).
+#[derive(Clone, Debug)]
 pub struct PeerGrant {
     pub generation: u32,
     pub static_key_hash: [u8; 16],
     pub certificate_not_after: u64,
+    pub role: Role,
+    pub groups: Vec<u16>,
+    /// The certificate's source prefixes. What the graph adds on top is asked
+    /// of [`PeerDirectory::carries`] per packet.
+    pub allowed_src: Vec<Prefix>,
+    /// All zero means none.
+    pub vaddr4: [u8; 4],
+    pub vaddr6: [u8; 16],
+}
+
+/// What this node's own certificate says about the packets it may receive.
+#[derive(Clone, Debug)]
+pub struct LocalPolicy {
+    pub node_id: u32,
+    pub groups: Vec<u16>,
+    /// All zero means none.
+    pub vaddr4: [u8; 4],
+    pub vaddr6: [u8; 16],
+    /// The certificate's advertised prefixes. Only those the graph enables
+    /// ([`PeerDirectory::routes`]) take packets.
+    pub advertise: Vec<Prefix>,
+    /// The certificate grants something else than the graph's record of this
+    /// node, as it may while a new one is not yet in use (§4.5). Packets are
+    /// still delivered.
+    pub certificate_mismatch: bool,
 }
 
 /// A verified view of one network. [`GraphDirectory`] is the production one.
@@ -45,6 +73,18 @@ pub trait PeerDirectory {
     fn authorize(&self, request: PeerAuthorization<'_>, now_secs: u64) -> Option<PeerGrant>;
     /// Whether a session authorized earlier may continue.
     fn permits(&self, node_id: u32, grant: &PeerGrant) -> bool;
+    /// This node as its certificate and the graph describe it. `None` stops all
+    /// inner packets from being delivered.
+    fn local(&self, node_id: u32, certificate: &[u8]) -> Option<LocalPolicy>;
+    /// Whether the graph adds `address` to what an enabled member sends and
+    /// receives: another region's virtual subnet behind a border node, or a
+    /// compatibility-only member behind a transit node (§4.5).
+    fn carries(&self, node_id: u32, address: IpAddr) -> bool;
+    /// Whether packets for `address` belong to `node_id`: its virtual address,
+    /// an enabled advertised prefix, or what [`Self::carries`] adds (§10.7).
+    fn routes(&self, node_id: u32, address: IpAddr) -> bool;
+    /// The rules of §12.2.
+    fn access_list(&self) -> &AccessList;
     /// Loads enabled members and registered endpoints into the source index.
     fn fill_sources(&self, sources: &mut SourceIndex);
 }
@@ -57,12 +97,15 @@ pub struct GraphDirectory {
     configured: BTreeMap<u32, SocketAddr>,
     /// Native members that nothing excludes, recomputed per snapshot.
     active: BTreeSet<u32>,
+    /// Virtual addresses of compatibility-only members, per snapshot.
+    compatibility: BTreeSet<IpAddr>,
 }
 
 impl GraphDirectory {
     pub fn new(snapshot: Snapshot, now: MonoMs) -> Self {
         Self {
             active: active(&snapshot),
+            compatibility: compatibility(&snapshot),
             snapshot,
             cache: SigningKeyCache::default(),
             adopted: now,
@@ -78,6 +121,7 @@ impl GraphDirectory {
             self.adopted = now;
         }
         self.active = active(&snapshot);
+        self.compatibility = compatibility(&snapshot);
         self.snapshot = snapshot;
     }
 
@@ -115,6 +159,39 @@ fn active(snapshot: &Snapshot) -> BTreeSet<u32> {
         .collect()
 }
 
+fn compatibility(snapshot: &Snapshot) -> BTreeSet<IpAddr> {
+    snapshot
+        .compatibility_members()
+        .flat_map(|record| virtual_addresses(record.vaddr4, record.vaddr6))
+        .collect()
+}
+
+/// The addresses of a pair in which all zero means none.
+pub(crate) fn virtual_addresses(v4: [u8; 4], v6: [u8; 16]) -> impl Iterator<Item = IpAddr> {
+    let v4 = (v4 != [0; 4]).then(|| IpAddr::from(v4));
+    let v6 = (v6 != [0; 16]).then(|| IpAddr::from(v6));
+    v4.into_iter().chain(v6)
+}
+
+impl GraphDirectory {
+    /// The record of an enabled native member.
+    fn record(&self, node_id: u32) -> Option<&MemberRecord> {
+        let Lookup::Present(record) = self.snapshot.lookup(node_id) else {
+            return None;
+        };
+        (record.native.is_some() && self.active.contains(&node_id)).then_some(record)
+    }
+
+    fn in_other_region(&self, address: IpAddr) -> bool {
+        let own = self.snapshot.network_id();
+        self.snapshot
+            .regions()
+            .iter()
+            .filter(|region| region.network_id != *own)
+            .any(|region| region.subnets.iter().any(|subnet| subnet.covers(address)))
+    }
+}
+
 impl PeerDirectory for GraphDirectory {
     fn network_id(&self) -> [u8; 16] {
         *self.snapshot.network_id()
@@ -131,13 +208,8 @@ impl PeerDirectory for GraphDirectory {
     }
 
     fn peer(&self, node_id: u32) -> Option<PeerRecord> {
-        let Lookup::Present(record) = self.snapshot.lookup(node_id) else {
-            return None;
-        };
+        let record = self.record(node_id)?;
         let native = record.native.as_ref()?;
-        if !self.active.contains(&node_id) {
-            return None;
-        }
         Some(PeerRecord {
             static_public: native.static_pub,
             endpoint: self.udp_endpoint(record),
@@ -154,6 +226,11 @@ impl PeerDirectory for GraphDirectory {
                 generation: permissions.generation,
                 static_key_hash: permissions.static_key_hash,
                 certificate_not_after: permissions.certificate_not_after,
+                role: permissions.role,
+                groups: permissions.groups,
+                allowed_src: permissions.allowed_src,
+                vaddr4: permissions.vaddr4,
+                vaddr6: permissions.vaddr6,
             }),
             AuthorizationDecision::Reject => None,
         }
@@ -167,6 +244,58 @@ impl PeerDirectory for GraphDirectory {
             &grant.static_key_hash,
         )
         .is_ok()
+    }
+
+    fn local(&self, node_id: u32, certificate: &[u8]) -> Option<LocalPolicy> {
+        // The host's own certificate is trusted input; it is only parsed.
+        let certificate = Certificate::decode(certificate).ok()?;
+        let fields = certificate.fields();
+        let native = self.record(node_id)?.native.as_ref()?;
+        if fields.node_id != node_id
+            || fields.network_id != *self.snapshot.network_id()
+            || fields.vaddr4 != native.vaddr4
+            || fields.vaddr6 != native.vaddr6
+        {
+            return None;
+        }
+        let key_hash = certificate.static_key_hash();
+        active_member(&self.snapshot, node_id, fields.generation, &key_hash).ok()?;
+        Some(LocalPolicy {
+            node_id,
+            groups: fields.groups.clone(),
+            vaddr4: fields.vaddr4,
+            vaddr6: fields.vaddr6,
+            advertise: fields.advertise.clone(),
+            certificate_mismatch: certificate.hashes().auth_hash != native.hashes.auth_hash,
+        })
+    }
+
+    fn carries(&self, node_id: u32, address: IpAddr) -> bool {
+        let Some(record) = self.record(node_id) else {
+            return false;
+        };
+        let border = record
+            .native
+            .as_ref()
+            .is_some_and(|native| native.role.bits() & BORDER_ROLE != 0);
+        (border && self.in_other_region(address))
+            || (record.transit && self.compatibility.contains(&address))
+    }
+
+    fn routes(&self, node_id: u32, address: IpAddr) -> bool {
+        let Some(record) = self.record(node_id) else {
+            return false;
+        };
+        virtual_addresses(record.vaddr4, record.vaddr6).any(|own| own == address)
+            || record.native.as_ref().is_some_and(|native| {
+                let enabled = &native.enabled_advertise;
+                enabled.iter().any(|prefix| prefix.covers(address))
+            })
+            || self.carries(node_id, address)
+    }
+
+    fn access_list(&self) -> &AccessList {
+        self.snapshot.access_list()
     }
 
     fn fill_sources(&self, sources: &mut SourceIndex) {

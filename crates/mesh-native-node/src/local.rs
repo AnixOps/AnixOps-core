@@ -9,6 +9,8 @@ use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::session::DEFAULT_PERSISTENT_KEEPALIVE_SECS;
 use mesh_native_core::{MonoMs, WallTime};
 
+use crate::{FlowLimits, PacketDrop};
+
 /// The smallest datagram budget that can carry a handshake (§3.2): 691 bytes of
 /// fragment data and 48 bytes of envelope.
 const MIN_DATAGRAM: usize = 739;
@@ -46,6 +48,8 @@ pub struct NodeConfig {
     pub persistent_keepalive_secs: u8,
     /// Peers that hold state at the same time.
     pub max_peers: usize,
+    /// The flow table budget (§12.3).
+    pub flows: FlowLimits,
 }
 
 impl Default for NodeConfig {
@@ -57,6 +61,7 @@ impl Default for NodeConfig {
             datagram_mtu: 1452,
             persistent_keepalive_secs: DEFAULT_PERSISTENT_KEEPALIVE_SECS,
             max_peers: 4096,
+            flows: FlowLimits::DESKTOP,
         }
     }
 }
@@ -92,7 +97,9 @@ pub enum Event {
     SessionUp { peer: u32 },
     /// A handshake window closed without a session; queued packets were dropped.
     AttemptFailed { peer: u32 },
-    /// An IP packet from `peer`. Its addresses are not checked here (§4.5).
+    /// An IP packet from `peer` that passed §4.5 points 1 to 5 and the access
+    /// rules of §12. A destination other than this node's own address is for the
+    /// host to forward, which includes lowering its TTL (§4.5 point 6).
     Packet { peer: u32, packet: Vec<u8> },
 }
 
@@ -103,11 +110,28 @@ pub enum Output {
     Event(Event),
 }
 
+impl From<PacketDrop> for SendError {
+    fn from(reason: PacketDrop) -> Self {
+        match reason {
+            PacketDrop::NotPrivate => Self::Address,
+            PacketDrop::Route => Self::Route,
+            PacketDrop::FlowFull | PacketDrop::FlowRate => Self::Flow,
+            _ => Self::Packet,
+        }
+    }
+}
+
 /// Why a packet was not taken.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SendError {
-    /// Not an IPv4 or IPv6 packet.
+    /// Not one whole, readable IPv4 or IPv6 packet.
     Packet,
+    /// An address outside the private ranges (§4.5 point 7).
+    Address,
+    /// The destination does not belong to this peer (§4.5 point 7).
+    Route,
+    /// No room for the connection this packet opens (§12.3).
+    Flow,
     /// Not a peer of this network, or the peer table is full.
     UnknownPeer,
     /// The peer did not answer and is cooling down (§3.10).
