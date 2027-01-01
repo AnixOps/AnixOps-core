@@ -24,6 +24,10 @@ struct Pipes<'key> {
     ends: BTreeMap<(usize, ConnectionId), (usize, ConnectionId)>,
     dials: u16,
     now: u64,
+    /// Frames of this packet type are lost on their way.
+    lose: Option<u8>,
+    /// The other end does not learn that this node closed a connection.
+    silent: Option<usize>,
 }
 
 impl<'key> Pipes<'key> {
@@ -33,6 +37,8 @@ impl<'key> Pipes<'key> {
             ends: BTreeMap::new(),
             dials: 0,
             now: 0,
+            lose: None,
+            silent: None,
         }
     }
 
@@ -59,6 +65,10 @@ impl<'key> Pipes<'key> {
                 let Some(&(far, id)) = self.ends.get(&(at, connection)) else {
                     return;
                 };
+                // The type follows the two bytes of length.
+                if bytes.get(2).copied() == self.lose {
+                    return;
+                }
                 // Split, as a stream may split anywhere.
                 for part in bytes.chunks(700) {
                     self.net.nodes[far].run(now, |manager, env| {
@@ -67,6 +77,9 @@ impl<'key> Pipes<'key> {
                 }
             }
             Output::Disconnect { connection } => {
+                if self.silent == Some(at) {
+                    return;
+                }
                 if let Some((far, id)) = self.ends.remove(&(at, connection)) {
                     self.ends.remove(&(far, id));
                     self.net.nodes[far].run(now, |manager, env| manager.tcp_closed(env, id));
@@ -177,6 +190,54 @@ fn closing_the_connection_ends_its_sessions() {
     pipes.send(1, A, &packet(1));
     pipes.run_for(1_000);
     assert!(pipes.net.nodes[0].packets().is_empty());
+}
+
+#[test]
+fn an_accepted_connection_without_a_handshake_is_closed_in_time() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = Pipes::new(&[&a, &b]);
+    // Message 1 arrives, the packet that would confirm the session does not.
+    pipes.lose = Some(4);
+    pipes.fall_back().unwrap();
+    pipes.run_for(29_000);
+    assert!(!pipes.ends.is_empty());
+    pipes.run_for(2_000);
+    assert!(pipes.ends.is_empty());
+}
+
+#[test]
+fn an_expired_binding_gives_an_accepted_connection_a_new_time_limit() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = Pipes::new(&[&a, &b]);
+    pipes.fall_back().unwrap();
+    pipes.run_for(1_000);
+    // No further handshake gets through, and the accepting end does not hear
+    // that the dialler gave up.
+    pipes.lose = Some(1);
+    pipes.silent = Some(0);
+    // Data keeps the connection from going idle until the session expires.
+    for round in 0..35 {
+        pipes.send(0, B, &packet(round));
+        pipes.run_for(5_000);
+    }
+    // The binding ran out at 180 seconds.
+    pipes.run_for(30_000);
+    assert!(!pipes.ends.is_empty(), "closed before its time");
+    pipes.run_for(10_000);
+    assert!(pipes.ends.is_empty());
+}
+
+#[test]
+fn a_next_hop_closes_the_dialled_connection_with_its_session() {
+    let (a, b, c) = (identity(A), identity(B), identity(3));
+    let mut pipes = Pipes::new(&[&a, &b, &c]);
+    pipes.fall_back().unwrap();
+    pipes.run_for(1_000);
+    assert!(!pipes.ends.is_empty());
+    let now = pipes.now;
+    assert!(pipes.net.nodes[0].run(now, |manager, env| manager.set_next_hop(env, B, Some(3))));
+    pipes.pump();
+    assert!(pipes.ends.is_empty());
 }
 
 /// The outputs of one node after bytes on a fresh inbound connection.

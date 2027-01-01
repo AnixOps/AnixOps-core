@@ -16,7 +16,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// `None`. A session set up directly carries over to the new path (§5.1
     /// point 5). One set up through frames has no address and is closed when
     /// the next hop goes. A session on a TCP connection cannot move into frames
-    /// and is closed when a next hop is set. Returns false, changing nothing, for a next hop that
+    /// and is closed when a next hop is set, together with a dialled connection
+    /// left without one. Returns false, changing nothing, for a next hop that
     /// is not another listed member, or that would nest one route in another.
     pub fn set_next_hop(&mut self, env: &mut Env<'_>, node: u32, hop: Option<u32>) -> bool {
         match hop {
@@ -41,6 +42,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         if let Some(peer) = self.peers.get_mut(node) {
             peer.cancel_attempt();
         }
+        self.drop_spent(env.now, node);
         self.maybe_start(env, node);
         self.kick(env);
         self.peers.rearm(env.now);

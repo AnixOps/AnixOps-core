@@ -839,6 +839,17 @@ jobs:
         shell: bash
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # The workspace lint above only builds the default features, which hold
+      # both carriers of the native mesh protocol.
+      - name: Lint the native mesh node without each carrier
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for features in "" udp tcp; do
+            cargo clippy --locked -p mesh-native-node --no-default-features --features "${features}" --all-targets -- -D warnings
+          done
+
   rust-build-test:
     name: Rust build and test
     runs-on: ${{ matrix.os }}

@@ -433,6 +433,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 let until = later(peer.window_ends, RETRY_COOLDOWN);
                 self.fail(node, until);
                 self.drop_dial(env.now, node);
+                self.drop_spent(env.now, node);
                 // Peers that wait for this link have nothing to wait for.
                 for behind in self.waiting_on(node) {
                     self.fail(behind, until);

@@ -13,6 +13,9 @@ use crate::ConnectionId;
 
 /// An accepted connection must show a valid message 1 this soon.
 const FIRST_FRAME_MS: u64 = 5_000;
+/// An accepted connection must complete a handshake this soon, and again after
+/// its binding ran out.
+const HANDSHAKE_MS: u64 = 30_000;
 /// A frame above the data limit must be complete this soon.
 const LARGE_FRAME_MS: u64 = 5_000;
 /// Nothing authenticated for this long closes the connection.
@@ -41,6 +44,8 @@ pub(crate) struct Connection {
     /// Message 1s sent on it before it was bound.
     sends: u8,
     first_until: Option<MonoMs>,
+    /// Only on accepted connections, while no session authenticates them.
+    handshake_until: Option<MonoMs>,
     large_until: Option<MonoMs>,
     idle_until: MonoMs,
     /// When the binding of the latest handshake runs out.
@@ -61,6 +66,7 @@ impl Connection {
             nodes: Vec::new(),
             sends: 0,
             first_until: (!outbound).then(|| after(now, FIRST_FRAME_MS)),
+            handshake_until: (!outbound).then(|| after(now, HANDSHAKE_MS)),
             large_until: None,
             idle_until: after(now, IDLE_MS),
             auth_until: None,
@@ -85,6 +91,7 @@ impl Connection {
     pub fn authenticated_until(&mut self, now: MonoMs) {
         let life = u64::try_from(REJECT_AFTER_TIME.as_millis()).unwrap_or(u64::MAX);
         self.auth_until = Some(after(now, life));
+        self.handshake_until = None;
     }
 
     /// Starts or ends the large-frame deadline after input was decoded.
@@ -98,14 +105,17 @@ impl Connection {
     /// One of the deadlines that close the connection has passed.
     pub fn overdue(&self, now: MonoMs) -> bool {
         now >= self.idle_until
-            || [self.first_until, self.large_until]
+            || [self.first_until, self.handshake_until, self.large_until]
                 .into_iter()
                 .flatten()
                 .any(|at| now >= at)
     }
 
-    pub fn clear_binding_deadline(&mut self) {
+    /// An accepted connection is unauthenticated again and gets a new time
+    /// limit for its next handshake.
+    pub fn binding_expired(&mut self, now: MonoMs) {
         self.auth_until = None;
+        self.handshake_until = Some(after(now, HANDSHAKE_MS));
     }
 
     pub fn auth_due(&self, now: MonoMs) -> bool {
@@ -113,10 +123,15 @@ impl Connection {
     }
 
     fn deadline(&self) -> MonoMs {
-        [self.first_until, self.large_until, self.auth_until]
-            .into_iter()
-            .flatten()
-            .fold(self.idle_until, MonoMs::min)
+        [
+            self.first_until,
+            self.handshake_until,
+            self.large_until,
+            self.auth_until,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(self.idle_until, MonoMs::min)
     }
 
     /// Takes one of the message 1s the server accepts before a session.
@@ -197,6 +212,15 @@ impl Streams {
             .iter()
             .find(|(_, connection)| connection.peer() == Some(node))
             .map(|(&id, _)| id)
+    }
+
+    /// Connections dialled for `node` that a session authenticated.
+    pub fn bound_dials(&self, node: u32) -> Vec<ConnectionId> {
+        self.connections
+            .iter()
+            .filter(|(_, c)| c.outbound && c.bound == Some(node))
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     /// Connections that hold anything of `node`.

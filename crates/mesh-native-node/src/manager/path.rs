@@ -39,6 +39,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     pub(super) fn drop_dial(&mut self, _now: MonoMs, _node: u32) {}
 
+    pub(super) fn drop_spent(&mut self, _now: MonoMs, _node: u32) {}
+
     pub(super) fn tick_streams(&mut self, _env: &mut Env<'_>) {}
 
     pub(super) fn stream_deadline(&self) -> Option<MonoMs> {

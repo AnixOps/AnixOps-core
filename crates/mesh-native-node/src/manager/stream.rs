@@ -321,8 +321,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
         Verdict::Keep
     }
 
-    /// The peer closed the sessions on this connection, or they ended with its
-    /// certificate. No handshake would use the connection again.
+    /// A bound connection whose sessions have all ended, with no handshake
+    /// under way on it.
     fn spent(&mut self, now: MonoMs, id: ConnectionId) -> bool {
         let Some(node) = self.tcp.connections.get(&id).and_then(|held| held.bound) else {
             return false;
@@ -331,10 +331,24 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return true;
         };
         let sessions = &mut peer.sessions;
+        let pending = peer.pending.as_ref();
+        if pending.is_some_and(|p| p.path.stream() == Some(id.0)) {
+            return false;
+        }
         !peer.meta.iter().any(|(&index, meta)| {
             matches!(meta.link, SessionLink::Stream(held, _) if held == id)
                 && sessions.slot(now, index).is_some()
         })
+    }
+
+    /// §7.2 point 7: a dialled connection that carries no session any more is
+    /// closed at once.
+    pub(super) fn drop_spent(&mut self, now: MonoMs, node: u32) {
+        for id in self.tcp.bound_dials(node) {
+            if self.spent(now, id) {
+                self.close_stream(now, id);
+            }
+        }
     }
 
     /// A handshake completed on `id`: it is now the one connection of `node`.
@@ -443,7 +457,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             if held.state.is_authenticated() {
                 held.authenticated_until(now);
             } else {
-                held.clear_binding_deadline();
+                held.binding_expired(now);
             }
         }
         self.tcp.rearm(id);

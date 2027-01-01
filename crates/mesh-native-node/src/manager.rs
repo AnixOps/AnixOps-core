@@ -321,7 +321,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         true
     }
 
-    /// Forgets released slots and reports the others' endpoints.
+    /// Forgets released slots, reports the others' endpoints and closes a
+    /// dialled connection that has no session left.
     fn settle(&mut self, now: MonoMs, node: u32) {
         let Some(peer) = self.peers.get_mut(node) else {
             return;
@@ -349,6 +350,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             peer.meta.remove(&index);
             self.sources.remove_session(index);
         }
+        self.drop_spent(now, node);
     }
 
     fn transmit(&mut self, to: SocketAddr, datagram: Vec<u8>) {
