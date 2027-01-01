@@ -168,6 +168,7 @@ impl PeerDirectory for Directory {
             vaddr4: [0; 4],
             vaddr6: [0; 16],
             advertise: vec![network()],
+            certificate_mismatch: false,
         })
     }
 

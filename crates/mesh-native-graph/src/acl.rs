@@ -15,6 +15,8 @@ pub const BACKBONE_GROUP: u16 = 0xffff;
 
 const PROTOCOL_ICMP: u8 = 1;
 const PROTOCOL_ICMPV6: u8 = 58;
+/// Router and neighbour solicitation, advertisement and redirect.
+const NEIGHBOUR_DISCOVERY: std::ops::RangeInclusive<u8> = 133..=137;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
@@ -46,6 +48,9 @@ pub struct AccessQuery<'a> {
     pub protocol: Option<u8>,
     /// `None` without a TCP or UDP header, as in a later fragment.
     pub destination_port: Option<u16>,
+    /// The ICMP or ICMPv6 message type; `None` for other packets and later
+    /// fragments.
+    pub icmp_type: Option<u8>,
     /// The session peer's certificate groups, or [`BACKBONE_GROUP`] alone.
     pub source_groups: &'a [u16],
     /// This node's certificate groups.
@@ -57,12 +62,13 @@ pub struct AccessQuery<'a> {
 
 impl Rule {
     /// Whether the rule decides `query`. Where a packet hides what a rule asks
-    /// about, a deny rule matches and an allow rule does not.
+    /// about, a deny rule matches and an allow rule does not. `forwarded_ok`
+    /// limits allow rules only.
     pub fn matches(&self, query: &AccessQuery<'_>) -> bool {
         let prefix = |list: &[Prefix], address| {
             list.is_empty() || list.iter().any(|prefix| prefix.covers(address))
         };
-        (!query.forwarded || self.forwarded_ok)
+        (!query.forwarded || self.forwarded_ok || self.action == Action::Deny)
             && self.matches_protocol(query)
             && group_matches(&self.src_groups, query.source_groups)
             && group_matches(&self.dst_groups, query.destination_groups)
@@ -71,14 +77,19 @@ impl Rule {
             && self.matches_port(query.destination_port)
     }
 
-    /// `ICMP` allows IPv4 ICMP only, and denies both ICMP versions.
+    /// `ICMP` covers both ICMP versions, but never allows neighbour discovery.
     fn matches_protocol(&self, query: &AccessQuery<'_>) -> bool {
         let deny = self.action == Action::Deny;
         match (self.protocol, query.protocol) {
             (0, _) => true,
             (_, None) => deny,
             (PROTOCOL_ICMP, Some(PROTOCOL_ICMP)) => query.destination.is_ipv4(),
-            (PROTOCOL_ICMP, Some(PROTOCOL_ICMPV6)) => deny && query.destination.is_ipv6(),
+            (PROTOCOL_ICMP, Some(PROTOCOL_ICMPV6)) => {
+                let discovery = query
+                    .icmp_type
+                    .is_some_and(|kind| NEIGHBOUR_DISCOVERY.contains(&kind));
+                query.destination.is_ipv6() && (deny || !discovery)
+            }
             (wanted, Some(found)) => wanted == found,
         }
     }

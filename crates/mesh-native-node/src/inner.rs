@@ -17,6 +17,22 @@ pub(crate) struct Inner {
     pub source: IpAddr,
     pub destination: IpAddr,
     pub layer4: Layer4,
+    /// Set if the packet is one piece of a fragmented datagram.
+    pub fragment: Option<Fragment>,
+    /// The ICMP or ICMPv6 type, where the packet shows it.
+    pub icmp_type: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fragment {
+    /// The datagram identification.
+    pub id: u32,
+    /// Where this piece starts in the fragmentable part, in bytes.
+    pub offset: usize,
+    /// How many bytes of the fragmentable part this piece holds.
+    pub length: usize,
+    /// Further pieces follow.
+    pub more: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +43,8 @@ pub(crate) enum Layer4 {
         destination: u16,
         /// A TCP segment with SYN and without ACK.
         opens: bool,
+        /// The TCP flags; zero for UDP.
+        flags: u8,
     },
     Echo {
         protocol: u8,
@@ -49,6 +67,25 @@ impl Layer4 {
             | Self::Echo { protocol, .. }
             | Self::Error { protocol, .. } => Some(protocol),
             Self::Other { protocol } => protocol,
+        }
+    }
+
+    /// Whether the packet may start a flow: a TCP SYN without ACK, a UDP
+    /// datagram or an echo request.
+    pub fn opening(self) -> bool {
+        match self {
+            Self::Ports {
+                protocol, opens, ..
+            } => opens || protocol != TCP,
+            Self::Echo { request, .. } => request,
+            Self::Error { .. } | Self::Other { .. } => false,
+        }
+    }
+
+    pub fn tcp_flags(self) -> u8 {
+        match self {
+            Self::Ports { flags, .. } => flags,
+            _ => 0,
         }
     }
 
@@ -79,6 +116,7 @@ struct Network<'a> {
     /// `None` if a later fragment does not show it.
     protocol: Option<u8>,
     later_fragment: bool,
+    fragment: Option<Fragment>,
     payload: &'a [u8],
 }
 
@@ -91,10 +129,16 @@ pub(crate) fn parse(packet: &[u8]) -> Option<Inner> {
         }
         protocol => Layer4::Other { protocol },
     };
+    let icmp_type = match network.protocol {
+        Some(ICMP | ICMPV6) if !network.later_fragment => network.payload.first().copied(),
+        _ => None,
+    };
     Some(Inner {
         source: network.source,
         destination: network.destination,
         layer4,
+        fragment: network.fragment,
+        icmp_type,
     })
 }
 
@@ -126,13 +170,21 @@ fn ipv4(packet: &[u8], whole: bool) -> Option<Network<'_>> {
         return None;
     }
     plain_options(packet.get(20..header)?)?;
-    let fragment = be16(packet, 6)?;
+    let field = be16(packet, 6)?;
+    let payload = packet.get(header..)?;
+    let fragment = Fragment {
+        id: u32::from(be16(packet, 4)?),
+        offset: usize::from(field & 0x1fff) * 8,
+        length: payload.len(),
+        more: field & 0x2000 != 0,
+    };
     Some(Network {
         source: address::<4>(packet, 12)?,
         destination: address::<4>(packet, 16)?,
         protocol: Some(*packet.get(9)?),
-        later_fragment: fragment & 0x1fff != 0,
-        payload: packet.get(header..)?,
+        later_fragment: fragment.offset != 0,
+        fragment: (fragment.offset != 0 || fragment.more).then_some(fragment),
+        payload,
     })
 }
 
@@ -166,6 +218,8 @@ fn ipv6(packet: &[u8], whole: bool) -> Option<Network<'_>> {
     let mut next = *packet.get(6)?;
     let mut rest = packet.get(40..)?;
     let mut later_fragment = false;
+    let mut fragment = None;
+    let mut fragment_headers = 0;
     for _ in 0..=MAX_EXTENSIONS {
         let length = match next {
             0 | 60 => (usize::from(*rest.get(1)?) + 1) * 8,
@@ -174,7 +228,18 @@ fn ipv6(packet: &[u8], whole: bool) -> Option<Network<'_>> {
             43 => return None,
             51 => (usize::from(*rest.get(1)?) + 2) * 4,
             44 => {
-                later_fragment = be16(rest, 2)? >> 3 != 0;
+                let field = be16(rest, 2)?;
+                let piece = Fragment {
+                    id: u32::from_be_bytes(rest.get(4..8)?.try_into().ok()?),
+                    offset: usize::from(field & !7),
+                    length: rest.len() - 8,
+                    more: field & 1 != 0,
+                };
+                later_fragment = piece.offset != 0;
+                fragment_headers += 1;
+                // Only a single fragment header describes a datagram for sure.
+                fragment =
+                    (fragment_headers == 1 && (later_fragment || piece.more)).then_some(piece);
                 8
             }
             _ => {
@@ -183,6 +248,7 @@ fn ipv6(packet: &[u8], whole: bool) -> Option<Network<'_>> {
                     destination,
                     protocol: Some(next),
                     later_fragment,
+                    fragment,
                     payload: rest,
                 })
             }
@@ -195,6 +261,7 @@ fn ipv6(packet: &[u8], whole: bool) -> Option<Network<'_>> {
                 destination,
                 protocol: (!extension(next)).then_some(next),
                 later_fragment,
+                fragment,
                 payload: rest,
             });
         }
@@ -220,12 +287,16 @@ fn layer4(protocol: u8, v4: bool, data: &[u8]) -> Option<Layer4> {
         return None;
     }
     match protocol {
-        TCP | UDP => Some(Layer4::Ports {
-            protocol,
-            source: be16(data, 0)?,
-            destination: be16(data, 2)?,
-            opens: protocol == TCP && *data.get(13)? & 0x12 == 0x02,
-        }),
+        TCP | UDP => {
+            let flags = if protocol == TCP { *data.get(13)? } else { 0 };
+            Some(Layer4::Ports {
+                protocol,
+                source: be16(data, 0)?,
+                destination: be16(data, 2)?,
+                opens: flags & 0x12 == 0x02,
+                flags,
+            })
+        }
         _ => icmp(protocol, data),
     }
 }

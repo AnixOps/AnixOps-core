@@ -7,6 +7,7 @@ use mesh_native_graph::{private_address, AccessQuery};
 
 use crate::directory::virtual_addresses;
 use crate::flow::{FlowKey, FlowRefusal, FlowTable, Origin};
+use crate::fragments::FragmentTable;
 use crate::inner::{parse, Inner, Layer4, Quoted};
 use crate::{FlowLimits, LocalPolicy, PeerDirectory, PeerGrant};
 
@@ -55,6 +56,7 @@ pub struct Outbound {
 /// the drop counters. It performs no I/O and reads no clock.
 pub struct AccessFilter {
     flows: FlowTable,
+    fragments: FragmentTable,
     drops: [u64; REASONS],
 }
 
@@ -62,6 +64,7 @@ impl AccessFilter {
     pub fn new(limits: FlowLimits) -> Self {
         Self {
             flows: FlowTable::new(limits),
+            fragments: FragmentTable::default(),
             drops: [0; REASONS],
         }
     }
@@ -79,6 +82,7 @@ impl AccessFilter {
     /// Drops every flow with `peer`, after it lost its authorization or its state.
     pub fn forget(&mut self, peer: u32) {
         self.flows.forget(peer);
+        self.fragments.forget(peer);
     }
 
     /// Decides whether a packet decrypted in a session with `peer`, authorized
@@ -149,15 +153,38 @@ impl AccessFilter {
         if !takes(directory, local, destination) {
             return Err(PacketDrop::Destination);
         }
-        if self.answers(now, peer, &inner) {
+        if let Some(passes) = self.fragments.verdict(now, peer, &inner) {
+            return passes.then_some(()).ok_or(PacketDrop::Denied);
+        }
+        self.admit(now, directory, local, (peer, grant), &inner)?;
+        self.fragments.record(now, peer, &inner);
+        Ok(())
+    }
+
+    /// Lets a packet with checked addresses in through a flow or a rule.
+    fn admit<D: PeerDirectory>(
+        &mut self,
+        now: MonoMs,
+        directory: &D,
+        local: &LocalPolicy,
+        (peer, grant): (u32, &PeerGrant),
+        inner: &Inner,
+    ) -> Result<(), PacketDrop> {
+        if self.answers(now, peer, inner) {
             return Ok(());
         }
+        let Inner {
+            source,
+            destination,
+            ..
+        } = *inner;
         let direct = virtual_addresses(grant.vaddr4, grant.vaddr6).any(|held| held == source);
         let query = AccessQuery {
             source,
             destination,
             protocol: inner.layer4.protocol(),
             destination_port: inner.layer4.destination_port(),
+            icmp_type: inner.icmp_type,
             source_groups: &grant.groups,
             destination_groups: &local.groups,
             forwarded: !direct,
@@ -165,12 +192,18 @@ impl AccessFilter {
         if !directory.access_list().permits(&query) {
             return Err(PacketDrop::Denied);
         }
-        match key(peer, &inner, false) {
-            // A reply without a request opens nothing.
-            Some(_) if matches!(inner.layer4, Layer4::Echo { request: false, .. }) => Ok(()),
-            Some(key) => Ok(self.flows.admit(now, key, Origin::Peer)?),
-            None => Ok(()),
+        let Some(key) = key(peer, inner, false) else {
+            return Ok(());
+        };
+        let flags = inner.layer4.tcp_flags();
+        // The middle of a TCP connection or a reply without a request opens
+        // nothing, even when a rule lets it in.
+        if inner.layer4.opening() {
+            self.flows.admit(now, key, Origin::Peer, flags)?;
+        } else {
+            self.flows.refresh(now, &key, false, flags);
         }
+        Ok(())
     }
 
     /// Whether the packet belongs to something this node started: a reply in a
@@ -188,7 +221,10 @@ impl AccessFilter {
             Layer4::Ports { opens: true, .. } | Layer4::Echo { request: true, .. } => false,
             Layer4::Ports { .. } | Layer4::Echo { .. } => key(peer, inner, false)
                 .filter(|key| self.flows.origin(now, key) == Some(Origin::Local))
-                .is_some_and(|key| self.flows.refresh(now, &key)),
+                .is_some_and(|key| {
+                    let flags = inner.layer4.tcp_flags();
+                    self.flows.refresh(now, &key, false, flags)
+                }),
             Layer4::Error { .. } | Layer4::Other { .. } => false,
         }
     }
@@ -197,19 +233,14 @@ impl AccessFilter {
         let Some(key) = key(packet.peer, &packet.inner, true) else {
             return Ok(());
         };
-        let opens = match packet.inner.layer4 {
-            Layer4::Ports {
-                protocol, opens, ..
-            } => opens || protocol != 6,
-            Layer4::Echo { request, .. } => request,
-            Layer4::Error { .. } | Layer4::Other { .. } => false,
-        };
+        let layer4 = packet.inner.layer4;
+        let flags = layer4.tcp_flags();
         // The middle of a TCP connection or a reply only keeps a flow alive, so
         // it cannot turn a flow the rules closed into a local one.
-        if opens {
-            self.flows.admit(now, key, Origin::Local)
+        if layer4.opening() {
+            self.flows.admit(now, key, Origin::Local, flags)
         } else {
-            self.flows.refresh(now, &key);
+            self.flows.refresh(now, &key, true, flags);
             Ok(())
         }
     }

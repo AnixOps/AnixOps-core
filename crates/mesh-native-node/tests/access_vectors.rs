@@ -123,6 +123,7 @@ fn local() -> LocalPolicy {
         vaddr4: [10, 1, 0, 1],
         vaddr6,
         advertise: vec![prefix("10.8.0.0/24")],
+        certificate_mismatch: false,
     }
 }
 
@@ -283,6 +284,7 @@ fn backbone_packets_match_only_forwarded_rules_of_the_reserved_group() {
         destination: ip("10.1.0.1"),
         protocol: Some(17),
         destination_port: Some(5000),
+        icmp_type: None,
         source_groups: &[BACKBONE_GROUP],
         destination_groups: &[10],
         forwarded: true,

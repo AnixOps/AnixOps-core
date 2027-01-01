@@ -53,6 +53,10 @@ pub struct LocalPolicy {
     /// The certificate's advertised prefixes. Only those the graph enables
     /// ([`PeerDirectory::routes`]) take packets.
     pub advertise: Vec<Prefix>,
+    /// The certificate grants something else than the graph's record of this
+    /// node, as it may while a new one is not yet in use (§4.5). Packets are
+    /// still delivered.
+    pub certificate_mismatch: bool,
 }
 
 /// A verified view of one network. [`GraphDirectory`] is the production one.
@@ -262,6 +266,7 @@ impl PeerDirectory for GraphDirectory {
             vaddr4: fields.vaddr4,
             vaddr6: fields.vaddr6,
             advertise: fields.advertise.clone(),
+            certificate_mismatch: certificate.hashes().auth_hash != native.hashes.auth_hash,
         })
     }
 

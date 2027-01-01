@@ -115,6 +115,14 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         self.filter.dropped(reason)
     }
 
+    /// The diagnostic `local_certificate_mismatch` of §4.5: this node's current
+    /// certificate grants something else than the graph's record of it.
+    pub fn local_certificate_mismatch(&self) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|local| local.certificate_mismatch)
+    }
+
     pub fn poll_output(&mut self) -> Option<Output> {
         self.outputs.pop_front()
     }

@@ -9,6 +9,7 @@
 mod directory;
 mod filter;
 mod flow;
+mod fragments;
 mod inner;
 mod local;
 mod manager;
