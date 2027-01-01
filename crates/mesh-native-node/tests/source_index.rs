@@ -177,3 +177,15 @@ fn members_behind_shared_addresses_stay_within_the_shared_group() {
     assert!(take("192.0.2.4:1"));
     assert!(!take("192.0.2.5:1"), "the shared group is full");
 }
+
+#[test]
+fn a_connection_source_port_never_matches_a_session_exactly() {
+    let mut index = index(&[(7, &[]), (8, &[at(9000)])]);
+    assert!(index.set_session(slot(1), 7, at(4000)));
+    assert!(index.record_verified(8, at(9000).ip()));
+    assert_eq!(udp(&index, 4000), Known::Member(7));
+    assert_eq!(
+        index.classify(Source::Tcp(at(4000))),
+        Known::Shared(at(4000).ip())
+    );
+}

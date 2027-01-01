@@ -379,6 +379,9 @@ impl<'key> Net<'key> {
                         let from = self.nodes[at].address;
                         self.launch(from, to, datagram);
                     }
+                    // This network only carries datagrams; see tcp_carrier.rs.
+                    #[cfg(feature = "tcp")]
+                    _ => {}
                 }
             }
         }

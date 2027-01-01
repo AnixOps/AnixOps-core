@@ -129,6 +129,8 @@ fn exchange(nodes: &mut [TestNode<'_>; 2], now: u64) {
                 match output {
                     Output::Transmit { to, datagram } => flying.push((address(*id), to, datagram)),
                     Output::Event(event) => events.push(event),
+                    #[cfg(feature = "tcp")]
+                    _ => {}
                 }
             }
         }

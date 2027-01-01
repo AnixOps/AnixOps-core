@@ -9,6 +9,8 @@ use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::session::DEFAULT_PERSISTENT_KEEPALIVE_SECS;
 use mesh_native_core::{MonoMs, WallTime};
 
+#[cfg(feature = "tcp")]
+use crate::ConnectionId;
 use crate::{FlowLimits, PacketDrop};
 
 /// The smallest datagram budget that can carry a handshake (§3.2): 691 bytes of
@@ -143,8 +145,29 @@ pub(crate) const LINK_DROPS: usize = 7;
 /// What the host must do after a call, in order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Output {
-    Transmit { to: SocketAddr, datagram: Vec<u8> },
+    Transmit {
+        to: SocketAddr,
+        datagram: Vec<u8>,
+    },
     Event(Event),
+    /// Open a TCP connection, then call `tcp_opened` or `tcp_closed`.
+    #[cfg(feature = "tcp")]
+    Connect {
+        connection: ConnectionId,
+        to: SocketAddr,
+    },
+    /// Write these bytes, already framed, to the connection. A host that cannot
+    /// keep up drops the whole item, never part of it.
+    #[cfg(feature = "tcp")]
+    Stream {
+        connection: ConnectionId,
+        bytes: Vec<u8>,
+    },
+    /// Close the connection and forget it.
+    #[cfg(feature = "tcp")]
+    Disconnect {
+        connection: ConnectionId,
+    },
 }
 
 impl From<PacketDrop> for SendError {

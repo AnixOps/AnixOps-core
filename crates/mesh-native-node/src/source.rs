@@ -182,8 +182,11 @@ impl SourceIndex {
     /// In order: sessions at the exact address; sessions at the IP together
     /// with verified registrations there; all registrations there. The first
     /// level with evidence decides, and two members at one level share the IP.
-    fn classify_address(&self, Address { ip, port }: Address) -> Known {
-        if let Some(known) = owner(ip, self.session_peers(ip, port..=port)) {
+    fn classify_address(&self, Address { ip, port }: Address, exact: bool) -> Known {
+        let at_port = exact
+            .then(|| owner(ip, self.session_peers(ip, port..=port)))
+            .flatten();
+        if let Some(known) = at_port {
             return known;
         }
         let held = self.session_peers(ip, 0..=u16::MAX);
@@ -204,8 +207,11 @@ impl SourceClassifier for SourceIndex {
                 Known::Member(peer)
             }
             Source::Forwarded { .. } => Known::Unknown,
-            Source::Udp(address) | Source::Tcp(address) | Source::Quic(address) => {
-                self.classify_address(Address::from(address))
+            Source::Udp(address) => self.classify_address(Address::from(address), true),
+            // The source port of a connection proves nothing: only the IP
+            // counts (§3.7, K class item 3).
+            Source::Tcp(address) | Source::Quic(address) => {
+                self.classify_address(Address::from(address), false)
             }
         }
     }

@@ -7,14 +7,16 @@ use mesh_native_core::session::Slot;
 use mesh_native_core::MonoMs;
 
 use super::{Manager, Origin};
-use crate::peer::{Path, SessionLink};
+use crate::link::Path;
+use crate::peer::SessionLink;
 use crate::{Env, Event, Frame, LinkDrop, PeerDirectory};
 
 impl<D: PeerDirectory> Manager<'_, D> {
     /// Reaches `node` through a link session with `hop`, or directly again with
     /// `None`. A session set up directly carries over to the new path (§5.1
     /// point 5). One set up through frames has no address and is closed when
-    /// the next hop goes. Returns false, changing nothing, for a next hop that
+    /// the next hop goes. A session on a TCP connection cannot move into frames
+    /// and is closed when a next hop is set. Returns false, changing nothing, for a next hop that
     /// is not another listed member, or that would nest one route in another.
     pub fn set_next_hop(&mut self, env: &mut Env<'_>, node: u32, hop: Option<u32>) -> bool {
         match hop {
@@ -27,10 +29,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
                     return true;
                 }
                 self.routes.insert(node, hop);
+                // A session on a connection cannot move into frames.
+                self.close_where(env.now, node, |link| link.path().stream().is_some());
             }
             None => {
                 self.routes.remove(&node);
-                self.close_relayed(env.now, node);
+                self.close_where(env.now, node, |link| !link.is_link());
             }
         }
         // An outstanding message 1 went the old way.
@@ -120,6 +124,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
     pub(super) fn dispatch(&mut self, env: &mut Env<'_>, node: u32, path: Path, datagram: Vec<u8>) {
         match path {
             Path::Udp(to) => self.transmit(to, datagram),
+            #[cfg(feature = "tcp")]
+            Path::Stream(connection, _) => self.stream_send(connection, &datagram),
             Path::Via(hop) => {
                 let frame = Frame::encode(self.identity.node_id.get(), node, &datagram);
                 // A lost frame is a lost datagram, but ask for the link.
@@ -143,14 +149,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
         else {
             return false;
         };
-        let address = peer
-            .meta
-            .get(&traffic.index)
-            .and_then(|meta| meta.link.endpoint());
-        let Some(to) = address else {
+        let path = peer.meta.get(&traffic.index).map(|meta| meta.link.path());
+        // A link session is direct, so this never comes back here.
+        let Some(path) = path.filter(|path| !matches!(path, Path::Via(_))) else {
             return false;
         };
-        self.transmit(to, datagram);
+        self.dispatch(env, hop, path, datagram);
         if traffic.rekey {
             self.start_attempt(env, hop);
         }
@@ -158,21 +162,17 @@ impl<D: PeerDirectory> Manager<'_, D> {
     }
 
     /// The next hop of `node`: the configured one, or the link peer its current
-    /// relayed session was last heard through.
+    /// relayed session was last heard through. A current session on a
+    /// connection only speaks there, so it has none.
     pub(super) fn next_hop(&mut self, now: MonoMs, node: u32) -> Option<u32> {
-        if let Some(&hop) = self.routes.get(&node) {
-            return Some(hop);
+        let current = self.current_path(now, node);
+        if current.is_some_and(|path| path.stream().is_some()) {
+            return None;
         }
-        let peer = self.peers.get_mut(node)?;
-        let sessions = &mut peer.sessions;
-        let (_, meta) = peer
-            .meta
-            .iter()
-            .find(|&(&index, _)| sessions.slot(now, index) == Some(Slot::Current))?;
-        match meta.link {
-            SessionLink::Relayed(hop) => Some(hop),
-            SessionLink::Direct(_) => None,
-        }
+        self.routes.get(&node).copied().or(match current {
+            Some(Path::Via(hop)) => Some(hop),
+            _ => None,
+        })
     }
 
     /// Whether frames can leave through `hop` now.
@@ -182,7 +182,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         };
         let sessions = &mut peer.sessions;
         peer.meta.iter().any(|(&index, meta)| {
-            meta.link.endpoint().is_some() && sessions.slot(now, index) == Some(Slot::Current)
+            meta.link.is_link() && sessions.slot(now, index) == Some(Slot::Current)
         })
     }
 
@@ -218,12 +218,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
             && self.directory.peer(hop).is_some()
     }
 
-    fn close_relayed(&mut self, now: MonoMs, node: u32) {
+    fn close_where(&mut self, now: MonoMs, node: u32, gone: impl Fn(&SessionLink) -> bool) {
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         for (&index, meta) in &peer.meta {
-            if meta.link.endpoint().is_none() {
+            if gone(&meta.link) {
                 peer.sessions.invalidate(index);
             }
         }

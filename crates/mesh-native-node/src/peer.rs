@@ -13,6 +13,9 @@ use mesh_native_core::MonoMs;
 use mesh_native_driver::limits::PendingPackets;
 
 use crate::control::Budget;
+#[cfg(feature = "tcp")]
+use crate::link::ConnectionId;
+use crate::link::Path;
 use crate::{NodeConfig, PeerGrant};
 
 /// Sessions close this long after the certificate expires (§2.5).
@@ -22,40 +25,56 @@ const PONG_WINDOW_MS: u64 = 10_000;
 const PONGS_PER_WINDOW: usize = 32;
 const PONGS_PER_ID: usize = 2;
 
-/// Where one protocol datagram goes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Path {
-    /// Straight to the UDP carrier.
-    Udp(SocketAddr),
-    /// In a forwarding frame, through the link session with this node (§5.1).
-    Via(u32),
-}
-
 /// How a session was set up, which is where it sends without a configured
 /// next hop.
 // One per session slot, a handful per peer: not worth boxing.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SessionLink {
-    /// On the carrier, with the endpoint validation of §4.4.
+    /// On the datagram carrier, with the endpoint validation of §4.4.
     Direct(EndpointTracker<SocketAddr>),
     /// Through forwarding frames by way of this link peer, the one the peer was
     /// last heard through. There is no address.
     Relayed(u32),
+    /// On this TCP connection; such a session only ever uses that one.
+    #[cfg(feature = "tcp")]
+    Stream(ConnectionId, SocketAddr),
 }
 
 impl SessionLink {
+    /// For a session whose handshake went over `path`.
+    pub fn new(path: Path) -> Self {
+        match path {
+            Path::Udp(at) => Self::Direct(EndpointTracker::new(at)),
+            Path::Via(hop) => Self::Relayed(hop),
+            #[cfg(feature = "tcp")]
+            Path::Stream(connection, at) => Self::Stream(connection, at),
+        }
+    }
+
     pub fn path(&self) -> Path {
         match self {
             Self::Direct(tracker) => Path::Udp(tracker.current()),
             Self::Relayed(hop) => Path::Via(*hop),
+            #[cfg(feature = "tcp")]
+            Self::Stream(connection, at) => Path::Stream(*connection, *at),
         }
     }
 
-    pub fn endpoint(&self) -> Option<SocketAddr> {
+    /// The endpoint the source index learns from the session. A TCP source port
+    /// says nothing about any UDP port, so only the address is reported (§3.7).
+    pub fn reported(&self) -> Option<SocketAddr> {
         match self {
             Self::Direct(tracker) => Some(tracker.current()),
             Self::Relayed(_) => None,
+            #[cfg(feature = "tcp")]
+            Self::Stream(_, at) => Some(SocketAddr::new(at.ip(), 0)),
         }
+    }
+
+    /// Whether it can carry forwarding frames: a link session never runs
+    /// through another next hop.
+    pub fn is_link(&self) -> bool {
+        !matches!(self, Self::Relayed(_))
     }
 }
 

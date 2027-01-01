@@ -9,6 +9,10 @@ use mesh_native_core::{MonoMs, WallTime};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
+#[cfg(feature = "tcp")]
+use crate::tcp_io::{Sockets, StreamEvent};
+#[cfg(feature = "tcp")]
+use crate::ConnectionId;
 use crate::{
     Env, Event, LocalIdentity, Manager, NodeConfig, Output, PeerDirectory, Restored, SendError,
 };
@@ -30,6 +34,8 @@ pub struct Listen {
 enum Wake {
     Datagram(bool, io::Result<(usize, SocketAddr)>),
     Timer,
+    #[cfg(feature = "tcp")]
+    Stream(StreamEvent),
 }
 
 /// A manager bound to its sockets. Drive it with [`Self::next_event`].
@@ -42,6 +48,8 @@ pub struct UdpNode<'key, D> {
     buffer4: Vec<u8>,
     buffer6: Vec<u8>,
     events: VecDeque<Event>,
+    #[cfg(feature = "tcp")]
+    streams: Sockets,
 }
 
 fn wall() -> WallTime {
@@ -88,6 +96,8 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
             buffer4: vec![0; BUFFER],
             buffer6: vec![0; BUFFER],
             events: VecDeque::new(),
+            #[cfg(feature = "tcp")]
+            streams: Sockets::default(),
         })
     }
 
@@ -121,6 +131,21 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
         operation(&mut self.manager, &mut env)
     }
 
+    /// Accepts TCP connections on `address` too, and returns the bound address.
+    #[cfg(feature = "tcp")]
+    pub async fn listen_tcp(&mut self, address: SocketAddr) -> io::Result<SocketAddr> {
+        self.streams.listen(address).await
+    }
+
+    /// Falls back to TCP for `peer` (§7.2). The connection is made while
+    /// [`Self::next_event`] runs.
+    #[cfg(feature = "tcp")]
+    pub async fn connect_tcp(&mut self, peer: u32, to: SocketAddr) -> Option<ConnectionId> {
+        let connection = self.with_env(|manager, env| manager.connect_tcp(env, peer, to));
+        self.flush().await;
+        connection
+    }
+
     /// Sends one IP packet to a peer.
     pub async fn send(&mut self, peer: u32, packet: &[u8]) -> Result<(), SendError> {
         let result = self.with_env(|manager, env| manager.send(env, peer, packet));
@@ -152,6 +177,12 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
                     }
                     self.events.push_back(event);
                 }
+                #[cfg(feature = "tcp")]
+                Output::Connect { connection, to } => self.streams.connect(connection, to),
+                #[cfg(feature = "tcp")]
+                Output::Stream { connection, bytes } => self.streams.send(connection, bytes),
+                #[cfg(feature = "tcp")]
+                Output::Disconnect { connection } => self.streams.close(connection),
             }
         }
     }
@@ -161,15 +192,29 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
             .manager
             .next_deadline()
             .and_then(|at| self.epoch.checked_add(Duration::from_millis(at.0)));
-        let wake = tokio::select! {
-            received = receive(self.v4.as_ref(), &mut self.buffer4) => {
-                Wake::Datagram(false, received)
+        let datagram = async {
+            tokio::select! {
+                received = receive(self.v4.as_ref(), &mut self.buffer4) => {
+                    Wake::Datagram(false, received)
+                }
+                received = receive(self.v6.as_ref(), &mut self.buffer6) => {
+                    Wake::Datagram(true, received)
+                }
+                () = sleep(deadline) => Wake::Timer,
             }
-            received = receive(self.v6.as_ref(), &mut self.buffer6) => {
-                Wake::Datagram(true, received)
-            }
-            () = sleep(deadline) => Wake::Timer,
         };
+        #[cfg(feature = "tcp")]
+        let wake = tokio::select! {
+            wake = datagram => wake,
+            event = self.streams.receive() => Wake::Stream(event),
+        };
+        #[cfg(not(feature = "tcp"))]
+        let wake = datagram.await;
+        #[cfg(feature = "tcp")]
+        if let Wake::Stream(event) = wake {
+            self.on_stream(event);
+            return Ok(());
+        }
         let now = self.now();
         let mut env = Env {
             now,
@@ -190,8 +235,42 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
                     io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
                 ) => {}
             Wake::Datagram(_, Err(error)) => return Err(error),
+            // Handled above.
+            #[cfg(feature = "tcp")]
+            Wake::Stream(_) => {}
         }
         Ok(())
+    }
+
+    #[cfg(feature = "tcp")]
+    fn on_stream(&mut self, event: StreamEvent) {
+        match event {
+            StreamEvent::Accepted(stream, from) => {
+                // A refused connection is dropped, which closes it.
+                if let Some(id) = self.with_env(|manager, env| manager.tcp_accept(env, from)) {
+                    self.streams.attach(id, stream);
+                }
+            }
+            StreamEvent::Connected(id, stream) => {
+                if !self.streams.take_dial(id) {
+                    return;
+                }
+                match stream {
+                    Some(stream) => {
+                        self.streams.attach(id, stream);
+                        self.with_env(|manager, env| manager.tcp_opened(env, id));
+                    }
+                    None => self.with_env(|manager, env| manager.tcp_closed(env, id)),
+                }
+            }
+            StreamEvent::Data(id, bytes) => {
+                self.with_env(|manager, env| manager.handle_stream(env, id, &bytes));
+            }
+            StreamEvent::Closed(id) => {
+                self.streams.close(id);
+                self.with_env(|manager, env| manager.tcp_closed(env, id));
+            }
+        }
     }
 }
 

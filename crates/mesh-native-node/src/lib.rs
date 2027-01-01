@@ -3,7 +3,8 @@
 //! [`Manager`] is a caller-driven state machine: it performs no I/O, starts no
 //! threads and reads no clock. The host supplies datagrams, packets, time and
 //! randomness, and drains [`Output`]s. The `udp` feature adds a thin UDP
-//! carrier around it (§7.2).
+//! carrier around it (§7.2). The `tcp` feature adds length-prefixed TCP
+//! framing and connection limits, and with `udp` the sockets too.
 //!
 //! A pair of nodes has one session (§5.1). It serves as a link session when its
 //! packets go straight to the carrier, and as an end-to-end session when they
@@ -18,10 +19,17 @@ mod flow;
 mod fragments;
 mod frame;
 mod inner;
+mod link;
 mod local;
 mod manager;
 mod peer;
 mod source;
+#[cfg(feature = "tcp")]
+mod stream_frame;
+#[cfg(feature = "tcp")]
+mod streams;
+#[cfg(all(feature = "tcp", feature = "udp"))]
+mod tcp_io;
 #[cfg(feature = "udp")]
 pub mod udp;
 
@@ -29,6 +37,8 @@ pub use directory::{GraphDirectory, LocalPolicy, PeerDirectory, PeerGrant, PeerR
 pub use filter::{AccessFilter, Outbound, PacketDrop};
 pub use flow::FlowLimits;
 pub use frame::Frame;
+#[cfg(feature = "tcp")]
+pub use link::ConnectionId;
 pub use local::{
     Env, Event, LinkDrop, LocalIdentity, LocalKey, NodeConfig, Output, Restored, SendError,
 };
