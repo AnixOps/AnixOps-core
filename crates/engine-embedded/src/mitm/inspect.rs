@@ -14,11 +14,17 @@ pub const MAX_PLUGIN_LEN: usize = mitm_policy::loon_plugin::LOON_PLUGIN_MAX_BYTE
 ///  "hostnames": ["…"], "excluded_hostnames": ["…"],
 ///  "lines": {"supported": 3, "partial": 0, "unsupported": 1, "deferred": 0},
 ///  "resources": [{"url": "https://…", "kind": "script|map_local_data", "line": 7}],
+///  "redirects": [{"line": 12, "rule": "IP-CIDR,203.0.113.10/32,10.8.0.5:7000",
+///                 "match": "IP-CIDR,203.0.113.10/32", "to": "10.8.0.5:7000"}],
+///  "sensitive_permissions": ["redirect_traffic"],
 ///  "report": "…"}
 /// ```
 ///
 /// `resources` are the remote files the app downloads: scripts after the
 /// user consents, `map_local_data` as plain data for `resource_assets`.
+/// `redirects` move traffic: the app shows each `match` and `to`, and puts
+/// the `rule` of those the user confirms into the config's
+/// `plugin_redirects`. `sensitive_permissions` is empty when there are none.
 /// `None` when the text is not UTF-8, empty or too large.
 pub fn inspect_plugin_json(text: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(text).ok()?;
@@ -48,6 +54,21 @@ fn describe(plugin: &LoonPluginImport) -> Value {
                 "line": resource.line,
             }))
             .collect::<Vec<_>>(),
+        "redirects": plugin
+            .redirects
+            .iter()
+            .map(|redirect| json!({
+                "line": redirect.line,
+                "rule": redirect.text,
+                "match": redirect.rule.matcher.to_string(),
+                "to": redirect.rule.to.to_string(),
+            }))
+            .collect::<Vec<_>>(),
+        "sensitive_permissions": if plugin.redirects.is_empty() {
+            Vec::new()
+        } else {
+            vec!["redirect_traffic"]
+        },
         "report": report.render_text(plugin.metadata.name.as_deref().unwrap_or("plugin")),
     })
 }
@@ -80,7 +101,31 @@ mod tests {
                 {"url": "https://cdn.example.com/e.json", "kind": "map_local_data", "line": 4},
             ])
         );
+        assert_eq!(value["redirects"], json!([]));
+        assert_eq!(value["sensitive_permissions"], json!([]));
         assert!(inspect_plugin_json(b"").is_none());
         assert!(inspect_plugin_json(&[0xff, 0xfe]).is_none());
+    }
+
+    #[test]
+    fn lists_redirects_as_the_sensitive_lines_to_approve() {
+        let text = concat!(
+            "[Argument]\n",
+            "Server = input,10.8.0.5\n",
+            "[Redirect]\n",
+            "IP-CIDR,203.0.113.10/32,{Server}:7000\n",
+        );
+        let value: Value =
+            serde_json::from_slice(&inspect_plugin_json(text.as_bytes()).unwrap()).unwrap();
+        assert_eq!(
+            value["redirects"],
+            json!([{
+                "line": 4,
+                "rule": "IP-CIDR,203.0.113.10/32,10.8.0.5:7000",
+                "match": "IP-CIDR,203.0.113.10/32",
+                "to": "10.8.0.5:7000",
+            }])
+        );
+        assert_eq!(value["sensitive_permissions"], json!(["redirect_traffic"]));
     }
 }

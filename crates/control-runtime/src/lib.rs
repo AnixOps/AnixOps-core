@@ -890,6 +890,7 @@ fn plugin_permission_name(permission: &PluginPermission) -> &'static str {
         PluginPermission::ModifyResponse => "modify_response",
         PluginPermission::NetworkAccess => "network_access",
         PluginPermission::PersistentStorage => "persistent_storage",
+        PluginPermission::RedirectTraffic => "redirect_traffic",
     }
 }
 

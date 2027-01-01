@@ -25,6 +25,9 @@
 //! off until a client turns them on and only affect connections opened
 //! afterwards; none of this is written to exports, status, logs or errors.
 
+mod redirect;
+pub use self::redirect::RedirectSnapshot;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::io;
@@ -35,8 +38,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use config_core::redirect::{RedirectHost, RedirectTable, RedirectTo};
-use config_core::routing::{RejectKind, RouteNetwork, RouteQuery, RuleProtocol};
+use config_core::redirect::RedirectTable;
+use config_core::routing::{RejectKind, RouteNetwork, RuleProtocol};
 use engine_outbound::sniff::HttpRequestHead;
 use engine_outbound::{
     BoxFuture, BoxStream, DatagramRecv, DatagramSend, RequestRouter, TargetAddr, TcpDialer,
@@ -238,13 +241,6 @@ pub struct ConnectionSnapshot {
     /// while the `route_trace` switch was on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_trace: Option<RouteTraceView>,
-}
-
-/// A rewritten destination: the new one and the `redirects` line that chose it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct RedirectSnapshot {
-    pub destination: String,
-    pub rule: String,
 }
 
 /// Totals since the tunnel started and the current rates in bytes per second.
@@ -1084,53 +1080,6 @@ impl Dispatcher {
         Ok(Some(TargetAddr::Ip(SocketAddr::new(address, *port))))
     }
 
-    /// Rewrites the destination of every matching flow before it is routed;
-    /// see [`config_core::redirect`]. The rules then route the new
-    /// destination alone: the sniffed host no longer applies to it. Managed
-    /// mesh destinations retain their original address.
-    pub fn with_redirects(mut self, redirects: RedirectTable) -> Self {
-        self.redirects = Arc::new(redirects);
-        self
-    }
-
-    /// The new destination of a flow a `redirects` line matches, with that
-    /// line and whether the line named a new host, or `None`.
-    fn redirect(
-        &self,
-        target: &TargetAddr,
-        host: Option<&str>,
-        origin: FlowOrigin<'_>,
-        network: RouteNetwork,
-        http: Option<&HttpRequestHead>,
-    ) -> Option<(TargetAddr, String, bool)> {
-        if self.redirects.is_empty() {
-            return None;
-        }
-        let mut query = match target {
-            TargetAddr::Ip(addr) => RouteQuery::ip(addr.ip()),
-            TargetAddr::Domain(domain, _) => RouteQuery::domain(domain.clone()),
-        }
-        .with_port(target.port())
-        .with_network(network)
-        .with_source(origin.source.address, origin.source.in_port)
-        .with_source_port(origin.source.port);
-        if query.domain.is_none() {
-            query.domain = host.map(str::to_string);
-        }
-        query.process = origin.process.map(str::to_string);
-        if let Some(http) = http {
-            query.user_agent.clone_from(&http.user_agent);
-            query.url.clone_from(&http.url);
-        }
-        let rule = self.redirects.find(&query)?;
-        let new_host = rule.to.host != RedirectHost::Keep;
-        Some((
-            redirected_target(target, &rule.to),
-            rule.to_string(),
-            new_host,
-        ))
-    }
-
     /// Replaces the outbound of the direct mode.
     pub fn with_direct(mut self, direct: Arc<dyn TcpOutbound>) -> Self {
         self.direct = direct;
@@ -1681,11 +1630,8 @@ impl Dispatcher {
             None
         };
         let (target, host) = match &redirected {
-            Some((new, rule, _)) => {
-                guard.set_redirect(RedirectSnapshot {
-                    destination: new.to_string(),
-                    rule: rule.clone(),
-                });
+            Some((new, snapshot, _)) => {
+                guard.set_redirect(snapshot.clone());
                 (new, None)
             }
             None => (target, host),
@@ -1709,10 +1655,10 @@ impl Dispatcher {
         // A device using the LAN share may not reach this computer itself
         // through DIRECT or a node whose server is on this computer (see
         // `crate::lan_guard`), unless a `redirects` line the user wrote named
-        // the new host.
+        // the new host. A plugin's line does not lift this.
         let host_redirected = redirected
             .as_ref()
-            .is_some_and(|(_, _, new_host)| *new_host);
+            .is_some_and(|(_, _, user_host)| *user_host);
         let lan_peer = match origin.lan_peer.filter(|_| !host_redirected) {
             Some(peer) => {
                 let node = self.routed.as_ref().map(|_| route.outbound.as_str());
@@ -1931,11 +1877,8 @@ impl Dispatcher {
             None
         };
         let (target, host) = match &redirected {
-            Some((new, rule, _)) => {
-                guard.set_redirect(RedirectSnapshot {
-                    destination: new.to_string(),
-                    rule: rule.clone(),
-                });
+            Some((new, snapshot, _)) => {
+                guard.set_redirect(snapshot.clone());
                 (new, None)
             }
             None => (target, host),
@@ -2221,20 +2164,6 @@ impl RequestRouter for HostedDispatcher<'_> {
 }
 
 /// `target` rewritten by `to`: its host, its port, or both.
-fn redirected_target(target: &TargetAddr, to: &RedirectTo) -> TargetAddr {
-    let port = to.port.unwrap_or_else(|| target.port());
-    match (&to.host, target) {
-        (RedirectHost::Ip(ip), _) => TargetAddr::Ip(SocketAddr::new(*ip, port)),
-        (RedirectHost::Domain(domain), _) => TargetAddr::Domain(domain.clone(), port),
-        (RedirectHost::Keep, TargetAddr::Ip(addr)) => {
-            TargetAddr::Ip(SocketAddr::new(addr.ip(), port))
-        }
-        (RedirectHost::Keep, TargetAddr::Domain(domain, _)) => {
-            TargetAddr::Domain(domain.clone(), port)
-        }
-    }
-}
-
 /// The route of a config with one outbound.
 fn single_route(outbound: &dyn TcpOutbound) -> RouteInfo {
     let name = match outbound.protocol() {

@@ -72,6 +72,9 @@ impl fmt::Display for RedirectTo {
 pub struct RedirectRule {
     pub matcher: RuleMatcher,
     pub to: RedirectTo,
+    /// The plugin that asked for the line
+    /// ([`RedirectTable::extend_from_plugin`]); `None` for the user's own.
+    pub plugin: Option<String>,
 }
 
 impl fmt::Display for RedirectRule {
@@ -90,24 +93,40 @@ impl RedirectTable {
     /// Parses `lines` in order. Blank lines and lines starting with `#` or
     /// `;` are skipped.
     pub fn parse<S: AsRef<str>>(lines: &[S]) -> DomainResult<Self> {
-        let mut rules = Vec::new();
+        let mut table = Self::default();
+        table.extend(None, lines)?;
+        Ok(table)
+    }
+
+    /// Appends `lines` of `plugin` after those already held, which keep
+    /// precedence. [`MAX_REDIRECTS`] counts all of them together.
+    pub fn extend_from_plugin<S: AsRef<str>>(
+        &mut self,
+        plugin: &str,
+        lines: &[S],
+    ) -> DomainResult<()> {
+        self.extend(Some(plugin), lines)
+    }
+
+    fn extend<S: AsRef<str>>(&mut self, plugin: Option<&str>, lines: &[S]) -> DomainResult<()> {
         for (index, line) in lines.iter().enumerate() {
             let line = line.as_ref().trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if rules.len() == MAX_REDIRECTS {
+            if self.rules.len() == MAX_REDIRECTS {
                 return Err(DomainError::new(
                     REDIRECT_TOO_MANY_CODE,
                     format!("at most {MAX_REDIRECTS} redirect lines are supported"),
                 ));
             }
-            let rule = parse_redirect_line(line).map_err(|error| {
+            let mut rule = parse_redirect_line(line).map_err(|error| {
                 DomainError::new(error.code, format!("redirect {index}: {}", error.message))
             })?;
-            rules.push(rule);
+            rule.plugin = plugin.map(str::to_string);
+            self.rules.push(rule);
         }
-        Ok(Self { rules })
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -144,6 +163,7 @@ pub fn parse_redirect_line(line: &str) -> DomainResult<RedirectRule> {
     Ok(RedirectRule {
         matcher,
         to: parse_redirect_target(&target)?,
+        plugin: None,
     })
 }
 
