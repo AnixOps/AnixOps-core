@@ -2,7 +2,8 @@
 //!
 //! [`Manager`] is a caller-driven state machine: it performs no I/O, starts no
 //! threads and reads no clock. The host supplies datagrams, packets, time and
-//! randomness, and drains [`Output`]s.
+//! randomness, and drains [`Output`]s. The `udp` feature adds a thin UDP
+//! carrier around it (§7.2).
 #![forbid(unsafe_code)]
 
 mod directory;
@@ -10,6 +11,8 @@ mod local;
 mod manager;
 mod peer;
 mod source;
+#[cfg(feature = "udp")]
+pub mod udp;
 
 pub use directory::{GraphDirectory, PeerDirectory, PeerGrant, PeerRecord};
 pub use local::{Env, Event, LocalIdentity, LocalKey, NodeConfig, Output, Restored, SendError};

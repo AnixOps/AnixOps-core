@@ -2145,6 +2145,7 @@ dependencies = [
  "mesh-native-core",
  "mesh-native-driver",
  "mesh-native-graph",
+ "tokio",
 ]
 
 [[package]]
