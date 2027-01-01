@@ -50,6 +50,9 @@ pub struct NodeConfig {
     pub max_peers: usize,
     /// The flow table budget (§12.3).
     pub flows: FlowLimits,
+    /// Hand frames meant for another node, or for this node as a waypoint, to
+    /// the host as [`Event::Transit`]. Off, they are dropped (§9.1).
+    pub relay_handoff: bool,
 }
 
 impl Default for NodeConfig {
@@ -62,6 +65,7 @@ impl Default for NodeConfig {
             persistent_keepalive_secs: DEFAULT_PERSISTENT_KEEPALIVE_SECS,
             max_peers: 4096,
             flows: FlowLimits::DESKTOP,
+            relay_handoff: false,
         }
     }
 }
@@ -101,7 +105,40 @@ pub enum Event {
     /// rules of §12. A destination other than this node's own address is for the
     /// host to forward, which includes lowering its TTL (§4.5 point 6).
     Packet { peer: u32, packet: Vec<u8> },
+    /// A control message of §5.4 for a later layer, within the sender's budget
+    /// and on a session that may carry its type. `relayed` means it came
+    /// through a forwarding frame, end to end.
+    Control {
+        peer: u32,
+        relayed: bool,
+        body: Vec<u8>,
+    },
+    /// A forwarding frame for another node or waypoint, received from the link
+    /// peer `from`. Nothing has checked that this node may or should forward
+    /// it. Only with [`NodeConfig::relay_handoff`].
+    Transit { from: u32, frame: Vec<u8> },
 }
+
+/// Why something from a link or end-to-end session was dropped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkDrop {
+    /// A forwarding frame that breaks §5.2, or one inside another.
+    Frame,
+    /// A frame of this node's own that came back.
+    Loop,
+    /// A frame for another node while hand-off is off.
+    Transit,
+    /// The authenticated peer is not the `src_node` of the frame.
+    Source,
+    /// A payload type this layer does not take yet (PathError).
+    Payload,
+    /// Over the control message budget of §5.4.
+    ControlRate,
+    /// A reserved or malformed control message, or one on the wrong session.
+    ControlType,
+}
+
+pub(crate) const LINK_DROPS: usize = 7;
 
 /// What the host must do after a call, in order.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,6 +173,8 @@ pub enum SendError {
     UnknownPeer,
     /// The peer did not answer and is cooling down (§3.10).
     Unreachable,
+    /// No current session to carry a control message.
+    NoSession,
     /// The packet does not fit; `available` is the inner MTU.
     Mtu { available: usize },
 }

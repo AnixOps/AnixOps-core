@@ -1,13 +1,13 @@
 //! The responding side: admission, the driver's handshake hooks and glare.
 
 use std::cell::Cell;
-use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
 use mesh_native_core::admission::replay::ReplayPeer;
 use mesh_native_core::admission::{AdmissionTime, FirstReceive, HandshakeMac, Source};
 use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::authorization::PeerIdentity;
+use mesh_native_core::data::EndpointTracker;
 use mesh_native_core::fragment::{Fragment, MessageKind, Receive};
 use mesh_native_core::handshake::{Initiation, Response};
 use mesh_native_core::session::{
@@ -16,9 +16,9 @@ use mesh_native_core::session::{
 use mesh_native_core::MonoMs;
 use mesh_native_driver::{ResponderHandshake, Response as Outcome, Work, WorkerReply};
 
-use super::{authorize, frames, reserve, Manager, HANDSHAKE_MTU};
-use crate::peer::{Peers, SessionMeta};
-use crate::{Env, LocalIdentity, Output, PeerDirectory, PeerGrant};
+use super::{authorize, frames, reserve, Manager, Origin, HANDSHAKE_MTU};
+use crate::peer::{Path, Peers, SessionLink, SessionMeta};
+use crate::{Env, LinkDrop, LocalIdentity, PeerDirectory, PeerGrant};
 
 /// An authorized initiation, with what message 2 needs.
 pub(super) struct Granted {
@@ -43,6 +43,10 @@ struct Answer<'a, 'key, D> {
     now_secs: u64,
     /// The local key that opened message 1.
     key: Cell<usize>,
+    /// The `src_node` of the frame that carried message 1, if one did.
+    claimed: Option<u32>,
+    /// Set when the authenticated peer is not `claimed`.
+    contradicted: bool,
 }
 
 impl<D: PeerDirectory> ResponderHandshake<Vec<u8>> for Answer<'_, '_, D> {
@@ -68,6 +72,11 @@ impl<D: PeerDirectory> ResponderHandshake<Vec<u8>> for Answer<'_, '_, D> {
 
     fn authorize(&mut self, peer: ReplayPeer, payload: Initiation<'_>) -> Option<Granted> {
         let node = peer.node_id.get();
+        // The reply is routed to `src_node`, so it must be who authenticated.
+        if self.claimed.is_some_and(|claimed| claimed != node) {
+            self.contradicted = true;
+            return None;
+        }
         let held = self.peers.get(node);
         // Glare (§3.10): the smaller node ID keeps its own initiation. Only one
         // sent at almost the same time counts. An older one went unanswered, and
@@ -133,8 +142,17 @@ impl<D: PeerDirectory> ResponderHandshake<Vec<u8>> for Answer<'_, '_, D> {
 
 impl<D: PeerDirectory> Manager<'_, D> {
     /// One fragment of message 1 through admission and reassembly (§3.6).
-    pub(super) fn on_initiation(&mut self, env: &mut Env<'_>, from: SocketAddr, datagram: &[u8]) {
-        let source = Source::Udp(from);
+    pub(super) fn on_initiation(&mut self, env: &mut Env<'_>, origin: Origin, datagram: &[u8]) {
+        // Quotas of a forwarded initiation go to the link peer, not to the
+        // claimed source (§§3.7 and 5.3).
+        let source = match origin {
+            Origin::Udp(from) => Source::Udp(from),
+            Origin::Relay { hop, index, src } => Source::Forwarded {
+                peer: hop,
+                session: index.get(),
+                src_node: src,
+            },
+        };
         let Some(ingress) = source.ingress_key(env.now, None) else {
             return;
         };
@@ -152,10 +170,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 &mut *env.entropy,
             ) {
                 FirstReceive::Cookie(reply) => {
-                    self.outputs.push_back(Output::Transmit {
-                        to: from,
-                        datagram: reply.to_vec(),
-                    });
+                    // Back on the link that brought it (§3.5.2).
+                    let to = match origin {
+                        Origin::Udp(_) => 0,
+                        Origin::Relay { src, .. } => src,
+                    };
+                    self.dispatch(env, to, origin.path(), reply.to_vec());
                     return;
                 }
                 FirstReceive::Reassembly(received) => received,
@@ -176,8 +196,23 @@ impl<D: PeerDirectory> Manager<'_, D> {
     }
 
     fn answer(&mut self, env: &mut Env<'_>, work: Work<Vec<u8>>) {
-        let Source::Udp(from) = work.source() else {
-            return;
+        let origin = match work.source() {
+            Source::Udp(from) => Origin::Udp(from),
+            Source::Forwarded {
+                peer,
+                session,
+                src_node,
+            } => {
+                let Some(index) = NonZeroU32::new(session) else {
+                    return;
+                };
+                Origin::Relay {
+                    hop: peer,
+                    index,
+                    src: src_node,
+                }
+            }
+            Source::Tcp(_) | Source::Quic(_) => return,
         };
         let at = AdmissionTime {
             monotonic_ms: env.now,
@@ -193,17 +228,25 @@ impl<D: PeerDirectory> Manager<'_, D> {
             now: env.now,
             now_secs: at.wall.0.as_secs(),
             key: Cell::new(0),
+            claimed: match origin {
+                Origin::Udp(_) => None,
+                Origin::Relay { src, .. } => Some(src),
+            },
+            contradicted: false,
         };
         let outcome = self
             .driver
             .respond(at, &mut self.replay, work, None, &mut handshake);
+        if handshake.contradicted {
+            self.count_drop(LinkDrop::Source);
+        }
         if let Outcome::Reply { reply, authorized } = outcome {
-            self.accept(env, from, reply, authorized);
+            self.accept(env, origin, reply, authorized);
         }
     }
 
     /// Stages the unconfirmed session and sends message 2.
-    fn accept(&mut self, env: &mut Env<'_>, from: SocketAddr, reply: WorkerReply, peer: Granted) {
+    fn accept(&mut self, env: &mut Env<'_>, origin: Origin, reply: WorkerReply, peer: Granted) {
         let node = peer.node.get();
         if !self.ensure_peer(env.now, node) {
             return;
@@ -215,8 +258,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let hold = u64::try_from(REKEY_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
         state.hold_until = MonoMs(env.now.0.saturating_add(hold));
         let index = peer.reservation.index();
-        let Some(session) = Session::new(peer.reservation, Carrier::Udp, env.now, reply.session)
-        else {
+        let (carrier, link) = match origin {
+            Origin::Udp(from) => (
+                Carrier::Udp,
+                SessionLink::Direct(EndpointTracker::new(from)),
+            ),
+            Origin::Relay { hop, .. } => (Carrier::Relay, SessionLink::Relayed(hop)),
+        };
+        let Some(session) = Session::new(peer.reservation, carrier, env.now, reply.session) else {
             return;
         };
         if !state.sessions.install_responder(env.now, session) {
@@ -224,19 +273,25 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
         state.meta.insert(
             index,
-            SessionMeta::new(from, peer.grant, false, env.now, peer.now_secs),
+            SessionMeta::new(link, peer.grant, false, env.now, peer.now_secs),
         );
         let mac = HandshakeMac::new(&self.identity.network_id, &peer.remote_static);
+        // The answer follows this node's own next hop, if it has one (§5.3
+        // point 3).
+        let path = self
+            .routes
+            .get(&node)
+            .map_or(origin.path(), |&hop| Path::Via(hop));
         let datagrams = frames(
             MessageKind::Response,
             (index.get(), peer.remote_index),
             &reply.message,
-            self.config.datagram_mtu,
+            (path, self.config.datagram_mtu),
             &mac,
             |_| [0; 16],
         );
         for datagram in datagrams.into_iter().flatten() {
-            self.transmit(from, datagram);
+            self.dispatch(env, node, path, datagram);
         }
         self.settle(env.now, node);
         // A yielded attempt returned its permit.

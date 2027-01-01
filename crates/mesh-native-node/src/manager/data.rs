@@ -9,17 +9,15 @@ use mesh_native_core::data::{
 use mesh_native_core::session::Slot;
 use mesh_native_core::MonoMs;
 
-use super::Manager;
-use crate::peer::Peer;
-use crate::{Env, Event, PeerDirectory, SendError};
+use super::{Manager, Origin};
+use crate::control::{scope, Scope, ADDR_PING, ADDR_PONG, SESSION_CLOSE};
+use crate::peer::{Path, Peer, SessionLink};
+use crate::{frame, Env, Event, LinkDrop, PeerDirectory, SendError};
 
 /// Receiving is bounded by UDP itself, not by this node's send budget.
 const MAX_DATAGRAM: usize = 65_535;
 /// Envelope and body header of a data packet (§4.6).
 const DATA_OVERHEAD: usize = 35;
-const ADDR_PING: u8 = 0x27;
-const ADDR_PONG: u8 = 0x28;
-const SESSION_CLOSE: u8 = 0x70;
 
 impl<D: PeerDirectory> Manager<'_, D> {
     /// Sends one IP packet to `node`, queueing it while a handshake runs.
@@ -41,9 +39,18 @@ impl<D: PeerDirectory> Manager<'_, D> {
             _ => return Err(SendError::Packet),
         };
         let mtu = self.config.datagram_mtu;
-        if inner_ip_mtu(mtu, DataPath::Direct, family).is_none_or(|limit| packet.len() > limit) {
+        // Through a next hop the link session takes its share too (§4.6).
+        let hop = self.next_hop(env.now, node);
+        let (route, overhead) = match hop {
+            Some(_) => (
+                DataPath::Relayed { waypoints: 0 },
+                2 * DATA_OVERHEAD + frame::OVERHEAD,
+            ),
+            None => (DataPath::Direct, DATA_OVERHEAD),
+        };
+        if inner_ip_mtu(mtu, route, family).is_none_or(|limit| packet.len() > limit) {
             return Err(SendError::Mtu {
-                available: mtu.saturating_sub(DATA_OVERHEAD),
+                available: mtu.saturating_sub(overhead),
             });
         }
         if self.directory.peer(node).is_none() {
@@ -54,6 +61,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return Err(SendError::UnknownPeer);
         }
         self.close_expired(env.now, node);
+        let hop_down = hop
+            .and_then(|hop| self.peers.get(hop))
+            .is_some_and(|link| env.now < link.quiet_until);
         let Some(peer) = self.peers.get_mut(node) else {
             return Err(SendError::UnknownPeer);
         };
@@ -61,14 +71,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
         if peer.has_current(env.now) {
             self.filter.track(env.now, &checked)?;
         }
-        match peer
-            .sessions
-            .send_ip(env.now, packet, family, DataPath::Direct, mtu)
-        {
+        match peer.sessions.send_ip(env.now, packet, family, route, mtu) {
             Ok((traffic, datagram)) => {
-                if let Some(meta) = peer.meta.get(&traffic.index) {
-                    let to = meta.tracker.current();
-                    self.transmit(to, datagram);
+                let direct = peer.meta.get(&traffic.index).map(|meta| meta.link.path());
+                if let Some(path) = hop.map(Path::Via).or(direct) {
+                    self.dispatch(env, node, path, datagram);
                 }
                 if traffic.rekey {
                     self.start_attempt(env, node);
@@ -77,13 +84,65 @@ impl<D: PeerDirectory> Manager<'_, D> {
             }
             Err(IpSendError::Mtu { available }) => Err(SendError::Mtu { available }),
             Err(_) if self.directory.peer(node).is_none() => Err(SendError::UnknownPeer),
-            Err(_) if env.now < peer.quiet_until => Err(SendError::Unreachable),
+            Err(_) if env.now < peer.quiet_until || hop_down => Err(SendError::Unreachable),
             Err(_) => {
                 peer.enqueue(packet.to_vec());
                 self.maybe_start(env, node);
                 Ok(())
             }
         }
+    }
+
+    /// Sends a control message of §5.4 in the current session with `node`, for
+    /// the layers above. Types the manager handles itself are refused, and so
+    /// are hop-by-hop types to a node behind a next hop.
+    pub fn send_control(
+        &mut self,
+        env: &mut Env<'_>,
+        node: u32,
+        body: &[u8],
+    ) -> Result<(), SendError> {
+        let result = self.control_out(env, node, body);
+        self.peers.rearm(env.now);
+        result
+    }
+
+    fn control_out(&mut self, env: &mut Env<'_>, node: u32, body: &[u8]) -> Result<(), SendError> {
+        let kind = body.first().and_then(|&msg_type| scope(msg_type));
+        if !matches!(kind, Some(Scope::Link | Scope::EndToEnd)) {
+            return Err(SendError::Packet);
+        }
+        let hop = self.next_hop(env.now, node);
+        if hop.is_some() && kind == Some(Scope::Link) {
+            return Err(SendError::Route);
+        }
+        let mut mtu = self.config.datagram_mtu;
+        if hop.is_some() {
+            mtu = mtu.saturating_sub(DATA_OVERHEAD + frame::OVERHEAD);
+        }
+        self.close_expired(env.now, node);
+        let Some(peer) = self.peers.get_mut(node) else {
+            return Err(SendError::NoSession);
+        };
+        if !peer.has_current(env.now) {
+            return Err(SendError::NoSession);
+        }
+        let Some((traffic, datagram)) =
+            peer.sessions
+                .send(env.now, DataPayload::Control(body), Padding::None, mtu)
+        else {
+            return Err(SendError::Mtu {
+                available: mtu.saturating_sub(DATA_OVERHEAD),
+            });
+        };
+        let direct = peer.meta.get(&traffic.index).map(|meta| meta.link.path());
+        if let Some(path) = hop.map(Path::Via).or(direct) {
+            self.dispatch(env, node, path, datagram);
+        }
+        if traffic.rekey {
+            self.start_attempt(env, node);
+        }
+        Ok(())
     }
 
     /// Sends what waited for a session. Nothing leaves without one.
@@ -104,7 +163,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
     }
 
-    pub(super) fn on_data(&mut self, env: &mut Env<'_>, from: SocketAddr, datagram: &[u8]) {
+    pub(super) fn on_data(&mut self, env: &mut Env<'_>, origin: Origin, datagram: &[u8]) {
         let Some(header) = DataHeader::parse(datagram) else {
             return;
         };
@@ -112,6 +171,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(node) = self.indices.peer(index) else {
             return;
         };
+        if origin.contradicts(node) {
+            self.count_drop(LinkDrop::Source);
+            return;
+        }
         self.close_expired(env.now, node);
         let Some(peer) = self.peers.get_mut(node) else {
             return;
@@ -126,20 +189,24 @@ impl<D: PeerDirectory> Manager<'_, D> {
         if confirmed {
             peer.connect = false;
         }
+        // Over budget, the message has no effect at all (§5.4).
+        let throttled =
+            matches!(received.payload(), DataPayload::Control(_)) && !peer.control.admit(env.now);
         let mut challenge = None;
         let mut moved = false;
         if let Some(meta) = peer.meta.get_mut(&index) {
+            let from = origin.address();
             if confirmed {
-                meta.reportable = meta.tracker.current() == from;
+                meta.reportable = from.is_some() && meta.link.endpoint() == from;
             }
             // A challenge can only be sent inside the current session.
-            if after == Some(Slot::Current) {
-                let old = meta.tracker.current();
-                challenge = meta
-                    .tracker
-                    .observe(&received, from, env.now, &mut *env.entropy);
-                moved = meta.tracker.current() != old;
-                meta.reportable |= moved;
+            if after == Some(Slot::Current) && !throttled {
+                if let (Some(from), SessionLink::Direct(tracker)) = (from, &mut meta.link) {
+                    let old = tracker.current();
+                    challenge = tracker.observe(&received, from, env.now, &mut *env.entropy);
+                    moved = tracker.current() != old;
+                    meta.reportable |= moved;
+                }
             }
         }
         // A late confirmation can land in a standby slot instead.
@@ -147,9 +214,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
             self.event(Event::SessionUp { peer: node });
         }
         if let Some(challenge) = challenge {
-            self.send_control(env, node, &challenge.control_body(), challenge.destination);
+            self.send_on_address(env, node, &challenge.control_body(), challenge.destination);
         }
-        let closed = self.deliver(env, (node, index), from, received.payload());
+        let closed = if throttled {
+            self.count_drop(LinkDrop::ControlRate);
+            false
+        } else {
+            self.deliver(env, (node, index), origin, received.payload())
+        };
         if closed || moved || before != after {
             self.settle(env.now, node);
         }
@@ -158,6 +230,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
         if confirmed {
             self.flush(env, node);
+            // Peers behind this link may start now.
+            self.kick(env);
         }
     }
 
@@ -166,10 +240,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
         &mut self,
         env: &mut Env<'_>,
         (node, index): (u32, NonZeroU32),
-        from: SocketAddr,
+        origin: Origin,
         payload: DataPayload<'_>,
     ) -> bool {
         match payload {
+            // The filter judges by the session's own peer, never by a link
+            // peer that carried the packet (§§4.5 and 12.2).
             DataPayload::Ip(body) => {
                 if self.admits(env.now, (node, index), body) {
                     self.event(Event::Packet {
@@ -178,19 +254,58 @@ impl<D: PeerDirectory> Manager<'_, D> {
                     });
                 }
             }
-            DataPayload::Control([ADDR_PING, id @ .., _flags]) => {
-                if let Ok(id) = <[u8; 8]>::try_from(id) {
-                    self.answer_ping(env, node, index, id, from);
+            DataPayload::Forward(body) => match origin {
+                Origin::Udp(_) => self.on_frame(env, (node, index), body),
+                // An end-to-end session is no link to forward from.
+                Origin::Relay { .. } => self.count_drop(LinkDrop::Frame),
+            },
+            DataPayload::Control(body) => {
+                return self.on_control(env, (node, index), origin, body);
+            }
+            DataPayload::Keepalive => {}
+        }
+        false
+    }
+
+    /// Dispatches a control message that is within budget (§5.4). True if it
+    /// closed the session.
+    fn on_control(
+        &mut self,
+        env: &mut Env<'_>,
+        (node, index): (u32, NonZeroU32),
+        origin: Origin,
+        body: &[u8],
+    ) -> bool {
+        let from = origin.address();
+        let kind = body.first().and_then(|&msg_type| scope(msg_type));
+        match (kind, body) {
+            // Address validation speaks about a direct path, so a forwarded
+            // AddrPing or AddrPong means nothing.
+            (Some(Scope::Session), [ADDR_PING, id @ .., _flags]) => {
+                match (from, <[u8; 8]>::try_from(id)) {
+                    (Some(from), Ok(id)) => self.answer_ping(env, node, index, id, from),
+                    _ => self.count_drop(LinkDrop::ControlType),
                 }
             }
-            DataPayload::Control([SESSION_CLOSE, _reason]) => {
+            // The endpoint tracker has already read it.
+            (Some(Scope::Session), [ADDR_PONG, ..]) if from.is_some() => {}
+            (Some(Scope::Session), [SESSION_CLOSE, _reason]) => {
                 self.close(node, index);
                 return true;
             }
-            // Forwarding frames and other control belong to later layers.
-            DataPayload::Control(_) | DataPayload::Forward(_) | DataPayload::Keepalive => {}
+            (Some(Scope::Link), _) if from.is_some() => self.control_event(node, false, body),
+            (Some(Scope::EndToEnd), _) => self.control_event(node, from.is_none(), body),
+            _ => self.count_drop(LinkDrop::ControlType),
         }
         false
+    }
+
+    fn control_event(&mut self, peer: u32, relayed: bool, body: &[u8]) {
+        self.event(Event::Control {
+            peer,
+            relayed,
+            body: body.to_vec(),
+        });
     }
 
     /// Nothing reaches the host unless the session's grant and the rules allow
@@ -212,7 +327,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
     }
 
-    fn send_control(&mut self, env: &mut Env<'_>, node: u32, body: &[u8], to: SocketAddr) {
+    /// A control message to one carrier address, whatever the session's path:
+    /// for address validation (§4.4).
+    fn send_on_address(&mut self, env: &mut Env<'_>, node: u32, body: &[u8], to: SocketAddr) {
         let mtu = self.config.datagram_mtu;
         let Some(peer) = self.peers.get_mut(node) else {
             return;
@@ -256,7 +373,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             }
         }
         body[26..].copy_from_slice(&from.port().to_le_bytes());
-        self.send_control(env, node, &body, from);
+        self.send_on_address(env, node, &body, from);
     }
 
     /// Closes sessions whose peer certificate ran out (§2.5), also when a packet
@@ -280,6 +397,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         self.tick_retry(env, node);
         self.close_expired(env.now, node);
         let mtu = self.config.datagram_mtu;
+        let hop = self.next_hop(env.now, node);
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
@@ -288,9 +406,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 peer.sessions
                     .send(env.now, DataPayload::Keepalive, Padding::None, mtu)
             {
-                if let Some(meta) = peer.meta.get(&traffic.index) {
-                    let to = meta.tracker.current();
-                    self.transmit(to, datagram);
+                let direct = peer.meta.get(&traffic.index).map(|meta| meta.link.path());
+                if let Some(path) = hop.map(Path::Via).or(direct) {
+                    self.dispatch(env, node, path, datagram);
                 }
                 if traffic.rekey {
                     self.start_attempt(env, node);

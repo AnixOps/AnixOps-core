@@ -12,6 +12,7 @@ use mesh_native_core::session::{IndexReservation, PeerSessions, Retry, RetryMess
 use mesh_native_core::MonoMs;
 use mesh_native_driver::limits::PendingPackets;
 
+use crate::control::Budget;
 use crate::{NodeConfig, PeerGrant};
 
 /// Sessions close this long after the certificate expires (§2.5).
@@ -21,6 +22,42 @@ const PONG_WINDOW_MS: u64 = 10_000;
 const PONGS_PER_WINDOW: usize = 32;
 const PONGS_PER_ID: usize = 2;
 
+/// Where one protocol datagram goes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Path {
+    /// Straight to the UDP carrier.
+    Udp(SocketAddr),
+    /// In a forwarding frame, through the link session with this node (§5.1).
+    Via(u32),
+}
+
+/// How a session was set up, which is where it sends without a configured
+/// next hop.
+// One per session slot, a handful per peer: not worth boxing.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SessionLink {
+    /// On the carrier, with the endpoint validation of §4.4.
+    Direct(EndpointTracker<SocketAddr>),
+    /// Through forwarding frames by way of this link peer. There is no address.
+    Relayed(u32),
+}
+
+impl SessionLink {
+    pub fn path(&self) -> Path {
+        match self {
+            Self::Direct(tracker) => Path::Udp(tracker.current()),
+            Self::Relayed(hop) => Path::Via(*hop),
+        }
+    }
+
+    pub fn endpoint(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Direct(tracker) => Some(tracker.current()),
+            Self::Relayed(_) => None,
+        }
+    }
+}
+
 /// The outstanding message 1.
 pub(crate) struct Pending<'key> {
     pub initiator: Initiator<'key>,
@@ -29,14 +66,14 @@ pub(crate) struct Pending<'key> {
     pub mac1: [u8; 16],
     pub message_id: RetryMessageId,
     pub sent: MonoMs,
-    pub endpoint: SocketAddr,
+    pub path: Path,
     /// This message 1 was itself an immediate resend after a cookie reply.
     pub after_cookie: bool,
 }
 
 /// What the manager keeps beside a session slot.
 pub(crate) struct SessionMeta {
-    pub tracker: EndpointTracker<SocketAddr>,
+    pub link: SessionLink,
     pub grant: PeerGrant,
     /// The session's endpoint may be reported to the source index.
     pub reportable: bool,
@@ -48,7 +85,7 @@ pub(crate) struct SessionMeta {
 impl SessionMeta {
     /// `now_secs` is the effective time the certificate was checked at.
     pub fn new(
-        endpoint: SocketAddr,
+        link: SessionLink,
         grant: PeerGrant,
         reportable: bool,
         now: MonoMs,
@@ -60,7 +97,7 @@ impl SessionMeta {
             .saturating_sub(now_secs);
         Self {
             ends: MonoMs(now.0.saturating_add(left.saturating_mul(1000))),
-            tracker: EndpointTracker::new(endpoint),
+            link,
             grant,
             reportable,
             pongs: VecDeque::new(),
@@ -99,7 +136,9 @@ pub(crate) struct Peer<'key> {
     pub connect: bool,
     pub round: u64,
     pub sends: u32,
-    pub cookie: Option<(SocketAddr, InitiatorCookie)>,
+    pub cookie: Option<(Path, InitiatorCookie)>,
+    /// Control messages this peer may still send (§5.4), over all its sessions.
+    pub control: Budget,
     /// The endpoint of the latest current session.
     pub endpoint: Option<SocketAddr>,
     pub window_ends: MonoMs,
@@ -126,6 +165,7 @@ impl Peer<'_> {
             round: 0,
             sends: 0,
             cookie: None,
+            control: Budget::default(),
             endpoint: None,
             window_ends: MonoMs::default(),
             quiet_until: MonoMs::default(),

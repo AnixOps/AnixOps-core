@@ -2,6 +2,7 @@
 
 mod data;
 mod initiator;
+mod relay;
 mod responder;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -21,7 +22,8 @@ use mesh_native_core::session::{IndexReservation, IndexTable, Slot};
 use mesh_native_core::{MonoMs, WallTime};
 use mesh_native_driver::Driver;
 
-use crate::peer::{Peer, Peers};
+use crate::local::LINK_DROPS;
+use crate::peer::{Path, Peer, Peers};
 use crate::{
     AccessFilter, Env, Event, LocalIdentity, LocalPolicy, NodeConfig, Output, PacketDrop,
     PeerDirectory, PeerGrant, Restored, SourceIndex,
@@ -42,7 +44,7 @@ pub struct Manager<'key, D> {
     driver: Driver<Vec<u8>>,
     requests: ReassemblyPool<IngressKey, AdmittedSlot>,
     /// Keyed by source and by the outstanding message 1 they answer.
-    responses: ReassemblyPool<(SocketAddr, NonZeroU32), ()>,
+    responses: ReassemblyPool<(Path, NonZeroU32), ()>,
     indices: IndexTable,
     permits: PendingInitiations,
     replay: ResponderReplay,
@@ -52,6 +54,9 @@ pub struct Manager<'key, D> {
     /// This node as the directory sees its current certificate.
     local: Option<LocalPolicy>,
     peers: Peers<'key>,
+    /// The next hop of each destination reached through one.
+    routes: BTreeMap<u32, u32>,
+    link_drops: [u64; LINK_DROPS],
     outputs: VecDeque<Output>,
 }
 
@@ -94,6 +99,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             filter: AccessFilter::new(config.flows),
             local: local_policy(&directory, identity),
             peers: Peers::default(),
+            routes: BTreeMap::new(),
+            link_drops: [0; LINK_DROPS],
             outputs: VecDeque::new(),
             identity,
             directory,
@@ -130,15 +137,19 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
     /// Processes one datagram from the UDP carrier.
     pub fn handle_datagram(&mut self, env: &mut Env<'_>, from: SocketAddr, datagram: &[u8]) {
         self.advance(env);
-        let from = canonical(from);
+        self.receive(env, Origin::Udp(canonical(from)), datagram);
+        self.peers.rearm(env.now);
+    }
+
+    /// One protocol datagram, from the carrier or out of a forwarding frame.
+    fn receive(&mut self, env: &mut Env<'_>, origin: Origin, datagram: &[u8]) {
         match datagram.first() {
-            Some(1) => self.on_initiation(env, from, datagram),
-            Some(2) => self.on_response(env, from, datagram),
-            Some(3) => self.on_cookie(env, from, datagram),
-            Some(4) => self.on_data(env, from, datagram),
+            Some(1) => self.on_initiation(env, origin, datagram),
+            Some(2) => self.on_response(env, origin, datagram),
+            Some(3) => self.on_cookie(env, origin, datagram),
+            Some(4) => self.on_data(env, origin, datagram),
             _ => {}
         }
-        self.peers.rearm(env.now);
     }
 
     /// Runs every timer that is due. Process datagrams of the same instant
@@ -176,6 +187,9 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
     pub fn directory_changed(&mut self, env: &mut Env<'_>) {
         self.directory.fill_sources(&mut self.sources);
         self.local = local_policy(&self.directory, self.identity);
+        let directory = &self.directory;
+        self.routes
+            .retain(|&node, _| directory.peer(node).is_some());
         for node in self.peers.nodes() {
             let listed = self.directory.peer(node).is_some();
             let Some(peer) = self.peers.get_mut(node) else {
@@ -292,12 +306,14 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
                 None => released.push(index),
                 Some(Slot::Next) => {}
                 Some(slot) => {
+                    let Some(endpoint) = meta.link.endpoint() else {
+                        continue;
+                    };
                     if slot == Slot::Current {
-                        peer.endpoint = Some(meta.tracker.current());
+                        peer.endpoint = Some(endpoint);
                     }
                     if meta.reportable {
-                        self.sources
-                            .set_session(index, node, meta.tracker.current());
+                        self.sources.set_session(index, node, endpoint);
                     }
                 }
             }
@@ -328,6 +344,41 @@ fn new_driver(identity: &LocalIdentity, config: &NodeConfig, env: &mut Env<'_>) 
         .collect();
     let cookies = CookieSecrets::new(env.now, &mut *env.entropy);
     Driver::new(config.admission, keys, cookies)
+}
+
+/// Where a protocol datagram came from.
+#[derive(Clone, Copy)]
+enum Origin {
+    Udp(SocketAddr),
+    /// Out of a forwarding frame that the link session `index` of `hop`
+    /// carried. `src` is only claimed.
+    Relay {
+        hop: u32,
+        index: NonZeroU32,
+        src: u32,
+    },
+}
+
+impl Origin {
+    /// The way an answer goes back.
+    fn path(self) -> Path {
+        match self {
+            Self::Udp(from) => Path::Udp(from),
+            Self::Relay { hop, .. } => Path::Via(hop),
+        }
+    }
+
+    fn address(self) -> Option<SocketAddr> {
+        match self {
+            Self::Udp(from) => Some(from),
+            Self::Relay { .. } => None,
+        }
+    }
+
+    /// Whether the frame named someone else than the authenticated `node`.
+    fn contradicts(self, node: u32) -> bool {
+        matches!(self, Self::Relay { src, .. } if src != node)
+    }
 }
 
 /// Folds an IPv4-mapped address so that every layer sees one form of it.
@@ -387,12 +438,16 @@ fn frames(
     kind: MessageKind,
     indices: (u32, u32),
     message: &[u8],
-    mtu: usize,
+    (path, mtu): (Path, usize),
     mac: &HandshakeMac,
     mac2: impl Fn(&[u8]) -> [u8; 16],
 ) -> Option<Vec<Vec<u8>>> {
-    let carrier = Carrier::Datagram {
-        mtu: mtu.min(HANDSHAKE_MTU),
+    let carrier = match path {
+        Path::Udp(_) => Carrier::Datagram {
+            mtu: mtu.min(HANDSHAKE_MTU),
+        },
+        // At most 960 bytes of data each (§5.3).
+        Path::Via(_) => Carrier::Forwarded,
     };
     Fragments::new(kind, indices.0, indices.1, message, carrier)?
         .map(|fragment| {
