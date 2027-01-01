@@ -6,11 +6,14 @@ mod sim;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
-use mesh_native_node::{Event, LocalIdentity, SendError};
-use sim::{identity, key, packet, Link, Net};
+use mesh_native_core::admission::HandshakeMac;
+use mesh_native_core::fragment::{Carrier, Fragments, MessageKind};
+use mesh_native_node::{Event, LocalIdentity, NodeConfig, Output, SendError};
+use sim::{address, identity, key, packet, Link, Net};
 
 const A: u32 = 1;
 const B: u32 = 2;
+const C: u32 = 3;
 
 fn pair() -> (LocalIdentity, LocalIdentity) {
     (identity(A), identity(B))
@@ -112,7 +115,8 @@ fn a_restarted_peer_that_speaks_first_reconnects_at_once() {
         let mut net = Net::new(&[&a, &b], 4);
         assert_connected(&mut net, 1);
         net.run_for(10_000);
-        net.restart(restarted, if restarted == 0 { &a } else { &b });
+        let identity = if restarted == 0 { &a } else { &b };
+        net.restart(restarted, identity, NodeConfig::default());
         let peer = if restarted == 0 { B } else { A };
         net.send(restarted, peer, &packet(50)).unwrap();
         net.run_for(2_000);
@@ -126,7 +130,7 @@ fn a_restarted_peer_is_recovered_by_the_next_rekey() {
     let (a, b) = pair();
     let mut net = Net::new(&[&a, &b], 5);
     assert_connected(&mut net, 1);
-    net.restart(1, &b);
+    net.restart(1, &b, NodeConfig::default());
     for round in 0..40 {
         net.send(0, B, &packet(100 + round)).unwrap();
         net.run_for(5_000);
@@ -210,4 +214,84 @@ fn packets_that_cannot_be_carried_are_refused() {
         Err(SendError::Mtu { available: 1_417 })
     );
     assert_eq!(net.send(0, 99, &packet(1)), Err(SendError::UnknownPeer));
+}
+
+#[test]
+fn an_old_unanswered_initiation_does_not_block_the_peer() {
+    let (a, b) = pair();
+    let mut net = Net::new(&[&a, &b], 11);
+    // The smaller node has a dead address for the larger one.
+    net.nodes[0].run(0, |manager, env| {
+        let members = &mut manager.directory_mut().members;
+        members.get_mut(&B).unwrap().endpoint = SocketAddr::from(([203, 0, 113, 9], 4000));
+        manager.directory_changed(env);
+    });
+    net.send(0, B, &packet(1)).unwrap();
+    // The retries fall in 4 to 6 and 12 to 18 seconds.
+    net.run_for(11_500);
+    net.send(1, A, &packet(2)).unwrap();
+    net.run_for(400);
+    assert_eq!(net.nodes[0].packets(), vec![packet(2)]);
+    assert_eq!(net.nodes[1].packets(), vec![packet(1)]);
+}
+
+#[test]
+fn an_idle_peer_makes_room_for_another() {
+    let (a, b, c) = (identity(A), identity(B), identity(C));
+    let mut net = Net::new(&[&a, &b, &c], 12);
+    let quiet = NodeConfig {
+        persistent_keepalive_secs: 0,
+        ..NodeConfig::default()
+    };
+    net.restart(
+        0,
+        &a,
+        NodeConfig {
+            max_peers: 1,
+            ..quiet
+        },
+    );
+    net.restart(1, &b, quiet);
+    net.send(0, B, &packet(1)).unwrap();
+    net.run_for(2_000);
+    assert_eq!(net.nodes[1].packets(), vec![packet(1)]);
+    assert_eq!(net.send(0, C, &packet(2)), Err(SendError::UnknownPeer));
+    // Without traffic or persistent keepalives the session runs out.
+    net.run_for(200_000);
+    net.send(0, C, &packet(3)).unwrap();
+    net.run_for(2_000);
+    assert_eq!(net.nodes[2].packets(), vec![packet(3)]);
+}
+
+#[test]
+fn a_responder_cannot_crowd_out_other_answers() {
+    let (a, b, c) = (identity(A), identity(B), identity(C));
+    let mut net = Net::new(&[&a, &b, &c], 13);
+    let initiator = &mut net.nodes[0];
+    initiator
+        .run(0, |manager, env| manager.send(env, C, &packet(1)))
+        .unwrap();
+    let Some(Output::Transmit { datagram, .. }) = initiator.manager.poll_output() else {
+        panic!("no message 1");
+    };
+    let index = u32::from_le_bytes(datagram[4..8].try_into().unwrap());
+    // First fragments only, each of which would hold a slot.
+    let mac = HandshakeMac::new(&a.network_id, &a.current.secret.public_key());
+    for sender in 1..=64 {
+        let message = [0; 1_400];
+        let carrier = Carrier::Datagram { mtu: 1_200 };
+        let first = Fragments::new(MessageKind::Response, sender, index, &message, carrier)
+            .and_then(|mut fragments| fragments.next())
+            .unwrap();
+        let mut buffer = [0; 1_200];
+        let forged = first
+            .write(&mut buffer, |bytes| mac.mac1(bytes), |_| [0; 16])
+            .unwrap();
+        initiator.run(0, |manager, env| {
+            manager.handle_datagram(env, address(C), forged);
+        });
+    }
+    net.send(0, B, &packet(2)).unwrap();
+    net.run_for(500);
+    assert_eq!(net.nodes[1].packets(), vec![packet(2)]);
 }

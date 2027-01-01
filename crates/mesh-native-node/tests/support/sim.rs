@@ -211,14 +211,20 @@ fn wall(now: u64) -> WallTime {
     ))
 }
 
-fn new_node(identity: &LocalIdentity, directory: Directory, now: u64, mut rng: Rng) -> Node<'_> {
+fn new_node(
+    identity: &LocalIdentity,
+    directory: Directory,
+    config: NodeConfig,
+    now: u64,
+    mut rng: Rng,
+) -> Node<'_> {
     let mut entropy = |output: &mut [u8]| rng.fill(output);
     let mut env = Env {
         now: MonoMs(now),
         wall: wall(now),
         entropy: &mut entropy,
     };
-    let manager = Manager::new(identity, directory, NodeConfig::default(), None, &mut env).unwrap();
+    let manager = Manager::new(identity, directory, config, None, &mut env).unwrap();
     Node {
         manager,
         address: address(identity.node_id.get()),
@@ -237,7 +243,8 @@ struct Datagram {
 pub struct Link {
     pub loss_percent: u64,
     pub duplicate_percent: u64,
-    /// Delay is drawn from `1..=max_delay_ms`, which reorders.
+    /// Delay is drawn from `1..=max_delay_ms`, which reorders above 1. A tail
+    /// fragment that overtakes the first one costs the whole message (§3.2).
     pub max_delay_ms: u64,
 }
 
@@ -245,7 +252,7 @@ impl Link {
     pub const CLEAN: Self = Self {
         loss_percent: 0,
         duplicate_percent: 0,
-        max_delay_ms: 10,
+        max_delay_ms: 1,
     };
 }
 
@@ -267,7 +274,7 @@ impl<'key> Net<'key> {
             .enumerate()
             .map(|(at, identity)| {
                 let rng = Rng::new(seed.wrapping_add(at as u64 + 1));
-                new_node(identity, directory.clone(), 0, rng)
+                new_node(identity, directory.clone(), NodeConfig::default(), 0, rng)
             })
             .collect();
         Self {
@@ -281,10 +288,10 @@ impl<'key> Net<'key> {
     }
 
     /// Replaces a node's manager, as after a process restart without storage.
-    pub fn restart(&mut self, at: usize, identity: &'key LocalIdentity) {
+    pub fn restart(&mut self, at: usize, identity: &'key LocalIdentity, config: NodeConfig) {
         let directory = self.nodes[at].manager.directory().clone();
         let rng = Rng::new(self.rng.draw());
-        self.nodes[at] = new_node(identity, directory, self.now, rng);
+        self.nodes[at] = new_node(identity, directory, config, self.now, rng);
     }
 
     pub fn send(&mut self, from: usize, to: u32, packet: &[u8]) -> Result<(), SendError> {
@@ -330,7 +337,7 @@ impl<'key> Net<'key> {
         let timer = self
             .nodes
             .iter()
-            .filter_map(|node| node.manager.next_deadline(MonoMs(self.now)))
+            .filter_map(|node| node.manager.next_deadline())
             .map(|at| at.0.max(self.now + 1))
             .min();
         arrival.into_iter().chain(timer).min()
@@ -353,11 +360,7 @@ impl<'key> Net<'key> {
         }
         let now = self.now;
         for node in &mut self.nodes {
-            if node
-                .manager
-                .next_deadline(MonoMs(now.saturating_sub(1)))
-                .is_some_and(|at| at.0 <= now)
-            {
+            if node.manager.next_deadline().is_some_and(|at| at.0 <= now) {
                 node.run(now, |manager, env| manager.tick(env));
             }
         }

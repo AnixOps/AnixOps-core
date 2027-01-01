@@ -95,14 +95,16 @@ impl GraphDirectory {
         self.configured.insert(node_id, endpoint);
     }
 
-    fn endpoints<'a>(&'a self, record: &'a MemberRecord) -> impl Iterator<Item = SocketAddr> + 'a {
+    /// Where this node can send UDP datagrams to the member.
+    fn udp_endpoint(&self, record: &MemberRecord) -> Option<SocketAddr> {
         let configured = self.configured.get(&record.node_id).copied();
-        let registered = record
-            .endpoints
-            .iter()
-            .filter(|endpoint| endpoint.carrier == UDP_CARRIER)
-            .filter_map(socket_address);
-        configured.into_iter().chain(registered)
+        configured.or_else(|| {
+            record
+                .endpoints
+                .iter()
+                .filter(|endpoint| endpoint.carrier == UDP_CARRIER)
+                .find_map(socket_address)
+        })
     }
 }
 
@@ -138,7 +140,7 @@ impl PeerDirectory for GraphDirectory {
         }
         Some(PeerRecord {
             static_public: native.static_pub,
-            endpoint: self.endpoints(record).next(),
+            endpoint: self.udp_endpoint(record),
         })
     }
 
@@ -147,14 +149,13 @@ impl PeerDirectory for GraphDirectory {
     }
 
     fn authorize(&self, request: PeerAuthorization<'_>, now_secs: u64) -> Option<PeerGrant> {
-        match authorize_peer(&self.cache, &self.snapshot, now_secs, request, |_| ()) {
-            Ok(AuthorizationDecision::Accept(permissions)) => Some(PeerGrant {
+        match authorize_peer(&self.cache, &self.snapshot, now_secs, request, |_| ()).ok()? {
+            AuthorizationDecision::Accept(permissions) => Some(PeerGrant {
                 generation: permissions.generation,
                 static_key_hash: permissions.static_key_hash,
                 certificate_not_after: permissions.certificate_not_after,
             }),
-            Ok(AuthorizationDecision::Reject) => None,
-            Err(never) => match never {},
+            AuthorizationDecision::Reject => None,
         }
     }
 
@@ -169,10 +170,11 @@ impl PeerDirectory for GraphDirectory {
     }
 
     fn fill_sources(&self, sources: &mut SourceIndex) {
-        sources.set_members(
-            self.snapshot
-                .active_members()
-                .map(|record| (record.node_id, self.endpoints(record))),
-        );
+        // Any registered address marks its member, whatever the carrier (§3.7).
+        sources.set_members(self.snapshot.active_members().map(|record| {
+            let configured = self.configured.get(&record.node_id).copied();
+            let registered = record.endpoints.iter().filter_map(socket_address);
+            (record.node_id, configured.into_iter().chain(registered))
+        }));
     }
 }

@@ -143,7 +143,9 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
     async fn flush(&mut self) {
         while let Some(output) = self.manager.poll_output() {
             match output {
-                Output::Transmit { to, datagram } => self.transmit(to, &datagram).await,
+                Output::Transmit { to, datagram } => {
+                    transmit(self.v4.as_ref(), self.v6.as_ref(), to, &datagram).await;
+                }
                 Output::Event(event) => {
                     if self.events.len() == MAX_EVENTS {
                         self.events.pop_front();
@@ -154,25 +156,10 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
         }
     }
 
-    /// A send failure is a lost datagram, which the protocol tolerates.
-    async fn transmit(&self, to: SocketAddr, datagram: &[u8]) {
-        let (socket, to) = match (to.ip(), &self.v4, &self.v6) {
-            (IpAddr::V4(_), Some(socket), _) => (socket, to),
-            // A single dual-stack socket takes the mapped form.
-            (IpAddr::V4(ip), None, Some(socket)) => (
-                socket,
-                SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), to.port()),
-            ),
-            (IpAddr::V6(_), _, Some(socket)) => (socket, to),
-            _ => return,
-        };
-        let _ = socket.send_to(datagram, to).await;
-    }
-
     async fn wait(&mut self) -> io::Result<()> {
         let deadline = self
             .manager
-            .next_deadline(self.now())
+            .next_deadline()
             .and_then(|at| self.epoch.checked_add(Duration::from_millis(at.0)));
         let wake = tokio::select! {
             received = receive(self.v4.as_ref(), &mut self.buffer4) => {
@@ -206,6 +193,21 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
         }
         Ok(())
     }
+}
+
+/// A send failure is a lost datagram, which the protocol tolerates.
+async fn transmit(v4: Option<&UdpSocket>, v6: Option<&UdpSocket>, to: SocketAddr, datagram: &[u8]) {
+    let (socket, to) = match (to.ip(), v4, v6) {
+        (IpAddr::V4(_), Some(socket), _) => (socket, to),
+        // A single dual-stack socket takes the mapped form.
+        (IpAddr::V4(ip), None, Some(socket)) => (
+            socket,
+            SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), to.port()),
+        ),
+        (IpAddr::V6(_), _, Some(socket)) => (socket, to),
+        _ => return,
+    };
+    let _ = socket.send_to(datagram, to).await;
 }
 
 async fn receive(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {

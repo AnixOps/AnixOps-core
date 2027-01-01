@@ -1,5 +1,6 @@
 //! The initiating side: attempt windows, retries, cookies and message 2.
 
+use std::collections::btree_map::Entry;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
@@ -38,15 +39,14 @@ fn jitter(env: &mut Env<'_>) -> i8 {
 impl<D: PeerDirectory> Manager<'_, D> {
     /// Lets peers that wait for a free attempt permit start.
     pub(super) fn kick(&mut self, env: &mut Env<'_>) {
-        let nodes: Vec<u32> = self.peers.keys().copied().collect();
-        for node in nodes {
+        for node in self.peers.waiting() {
             self.maybe_start(env, node);
         }
     }
 
     /// Starts a window for a peer that has something to send and no session.
     pub(super) fn maybe_start(&mut self, env: &mut Env<'_>, node: u32) {
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         if peer.wanted() && !peer.has_current(env.now) {
@@ -59,7 +59,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(record) = self.directory.peer(node) else {
             return;
         };
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         let Some(id) = NonZeroU32::new(node) else {
@@ -119,7 +119,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         ) else {
             return;
         };
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         let mac = HandshakeMac::new(&identity.network_id, &record.static_public);
@@ -152,6 +152,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             peer_static: record.static_public,
             mac1,
             message_id,
+            sent: env.now,
             endpoint,
             after_cookie,
         });
@@ -166,7 +167,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         node: u32,
         listed: Option<SocketAddr>,
     ) -> Option<(RetryMessageId, SocketAddr)> {
-        let peer = self.peers.get_mut(&node)?;
+        let peer = self.peers.get_mut(node)?;
         let message_id = peer.retry.message_id()?;
         peer.pending = None;
         Some((message_id, peer.pick_endpoint(listed)?))
@@ -174,10 +175,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     /// Strictly increasing per destination static key (§3.7).
     fn next_timestamp(&mut self, key: (u32, [u8; 32]), wall: WallTime) -> Option<Timestamp> {
-        if !self.timestamps.contains_key(&key) {
-            self.timestamps.insert(key, InitiatorTimestamps::new(None)?);
-        }
-        let stamp = self.timestamps.get_mut(&key)?.next(wall)?;
+        let stamps = match self.timestamps.entry(key) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(free) => free.insert(InitiatorTimestamps::new(None)?),
+        };
+        let stamp = stamps.next(wall)?;
         Some(Timestamp {
             seconds: stamp.0.as_secs(),
             nanoseconds: stamp.0.subsec_nanos(),
@@ -197,7 +199,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return;
         };
         let network = self.identity.network_id;
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         // Only the path that carried message 1 may answer it (§3.5).
@@ -236,23 +238,36 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(node) = self.indices.peer(index) else {
             return;
         };
-        let outstanding = self
+        let Some(endpoint) = self
             .peers
-            .get(&node)
+            .get(node)
             .and_then(|peer| peer.pending.as_ref())
-            .is_some_and(|pending| pending.reservation.index() == index);
-        if !outstanding {
+            .filter(|pending| pending.reservation.index() == index)
+            .map(|pending| pending.endpoint)
+        else {
             return;
-        }
+        };
         let public = self.identity.current.secret.public_key();
         let mac = HandshakeMac::new(&self.identity.network_id, &public);
         let Some(fragment) = fragment.authenticate(|f| mac.verifies_mac1(f.mac1_input(), f.mac1()))
         else {
             return;
         };
-        let received =
-            self.responses
-                .receive(from, fragment, env.now, |_, _, _| Some(()), |_, _| true);
+        // One slot for the address message 1 went to and one for all others, so
+        // that no responder can crowd out the answers to other handshakes.
+        let expected = from == endpoint;
+        let received = self.responses.receive(
+            (from, index),
+            fragment,
+            env.now,
+            |pool, _, _| {
+                let free = pool
+                    .active()
+                    .all(|(&(at, answered), _)| answered != index || (at == endpoint) != expected);
+                free.then_some(())
+            },
+            |_, _| true,
+        );
         let Receive::Complete(message) = received else {
             return;
         };
@@ -274,7 +289,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(id) = NonZeroU32::new(node) else {
             return;
         };
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         let Some(pending) = peer.pending.as_mut() else {
@@ -330,7 +345,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     pub(super) fn tick_retry(&mut self, env: &mut Env<'_>, node: u32) {
         let jitter = jitter(env);
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         match peer.retry.tick(env.now, jitter) {

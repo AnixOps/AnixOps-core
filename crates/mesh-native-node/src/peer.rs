@@ -1,6 +1,6 @@
 //! Per-peer state of the session manager.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
@@ -28,6 +28,7 @@ pub(crate) struct Pending<'key> {
     pub peer_static: [u8; 32],
     pub mac1: [u8; 16],
     pub message_id: RetryMessageId,
+    pub sent: MonoMs,
     pub endpoint: SocketAddr,
     /// This message 1 was itself an immediate resend after a cookie reply.
     pub after_cookie: bool,
@@ -106,6 +107,9 @@ pub(crate) struct Peer<'key> {
     pub quiet_until: MonoMs,
     /// No own attempt before this, after answering the peer's initiation.
     pub hold_until: MonoMs,
+    /// The timer entry held for this peer, and whether it may be out of date.
+    armed: Option<MonoMs>,
+    touched: bool,
 }
 
 impl Peer<'_> {
@@ -126,6 +130,8 @@ impl Peer<'_> {
             window_ends: MonoMs::default(),
             quiet_until: MonoMs::default(),
             hold_until: MonoMs::default(),
+            armed: None,
+            touched: false,
         })
     }
 
@@ -160,7 +166,38 @@ impl Peer<'_> {
     pub fn cancel_attempt(&mut self) {
         self.retry.cancel();
         self.pending = None;
-        self.permit = None;
+        drop(self.permit.take());
+    }
+
+    /// Wants a session but has no attempt window open.
+    fn waiting(&self) -> bool {
+        self.wanted() && self.retry.message_id().is_none()
+    }
+
+    /// Forgetting this peer would lose nothing.
+    fn idle(&self, now: MonoMs) -> bool {
+        self.meta.is_empty()
+            && self.retry.message_id().is_none()
+            && !self.wanted()
+            && now >= self.quiet_until
+    }
+
+    /// The earliest instant at which the peer has timed work.
+    fn deadline(&self, now: MonoMs) -> Option<MonoMs> {
+        let start = self
+            .waiting()
+            .then(|| self.hold_until.max(self.quiet_until))
+            .filter(|at| *at > now);
+        let expiry = self.meta.values().map(|meta| meta.ends).min();
+        [
+            self.retry.deadline(),
+            self.sessions.next_deadline(),
+            start,
+            expiry,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Alternates between the latest session's endpoint and the directory's,
@@ -172,6 +209,104 @@ impl Peer<'_> {
             self.endpoint.or(listed)
         } else {
             listed.or(self.endpoint)
+        }
+    }
+}
+
+/// The peers that hold state, with at most one timer each. A datagram or a
+/// timer then costs only the work of its own peer, however many are held.
+#[derive(Default)]
+pub(crate) struct Peers<'key> {
+    held: BTreeMap<u32, Peer<'key>>,
+    timers: BTreeSet<(MonoMs, u32)>,
+    touched: Vec<u32>,
+}
+
+impl<'key> Peers<'key> {
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn contains(&self, node: u32) -> bool {
+        self.held.contains_key(&node)
+    }
+
+    pub fn nodes(&self) -> Vec<u32> {
+        self.held.keys().copied().collect()
+    }
+
+    pub fn get(&self, node: u32) -> Option<&Peer<'key>> {
+        self.held.get(&node)
+    }
+
+    /// Lends the peer for changes. [`Self::rearm`] must follow before the
+    /// manager returns to its caller.
+    pub fn get_mut(&mut self, node: u32) -> Option<&mut Peer<'key>> {
+        let peer = self.held.get_mut(&node)?;
+        if !peer.touched {
+            peer.touched = true;
+            self.touched.push(node);
+        }
+        Some(peer)
+    }
+
+    pub fn insert(&mut self, node: u32, peer: Peer<'key>) {
+        self.remove(node);
+        self.held.insert(node, peer);
+    }
+
+    pub fn remove(&mut self, node: u32) {
+        if let Some(at) = self.held.remove(&node).and_then(|peer| peer.armed) {
+            self.timers.remove(&(at, node));
+        }
+    }
+
+    /// A peer that can make room for another one.
+    pub fn idle(&self, now: MonoMs) -> Option<u32> {
+        self.held
+            .iter()
+            .find(|(_, peer)| peer.idle(now))
+            .map(|(&node, _)| node)
+    }
+
+    /// Peers that want a session and have no attempt window open.
+    pub fn waiting(&self) -> Vec<u32> {
+        self.held
+            .iter()
+            .filter(|(_, peer)| peer.waiting())
+            .map(|(&node, _)| node)
+            .collect()
+    }
+
+    pub fn next_deadline(&self) -> Option<MonoMs> {
+        self.timers.first().map(|&(at, _)| at)
+    }
+
+    pub fn due(&self, now: MonoMs) -> Vec<u32> {
+        self.timers
+            .range(..=(now, u32::MAX))
+            .map(|&(_, node)| node)
+            .collect()
+    }
+
+    /// Brings the timers of every lent peer up to date.
+    pub fn rearm(&mut self, now: MonoMs) {
+        for node in self.touched.drain(..) {
+            let Some(peer) = self.held.get_mut(&node) else {
+                continue;
+            };
+            peer.touched = false;
+            let deadline = peer.deadline(now);
+            if deadline == peer.armed {
+                continue;
+            }
+            if let Some(at) = peer.armed {
+                self.timers.remove(&(at, node));
+            }
+            if let Some(at) = deadline {
+                self.timers.insert((at, node));
+            }
+            peer.armed = deadline;
         }
     }
 }

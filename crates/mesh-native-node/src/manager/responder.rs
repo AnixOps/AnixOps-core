@@ -1,7 +1,6 @@
 //! The responding side: admission, the driver's handshake hooks and glare.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
@@ -18,7 +17,7 @@ use mesh_native_core::MonoMs;
 use mesh_native_driver::{ResponderHandshake, Response as Outcome, Work, WorkerReply};
 
 use super::{authorize, frames, reserve, Manager, HANDSHAKE_MTU};
-use crate::peer::{Peer, SessionMeta};
+use crate::peer::{Peers, SessionMeta};
 use crate::{Env, LocalIdentity, Output, PeerDirectory, PeerGrant};
 
 /// An authorized initiation, with what message 2 needs.
@@ -36,10 +35,11 @@ pub(super) struct Granted {
 struct Answer<'a, 'key, D> {
     identity: &'a LocalIdentity,
     directory: &'a D,
-    peers: &'a BTreeMap<u32, Peer<'key>>,
-    room: bool,
+    peers: &'a Peers<'key>,
+    max_peers: usize,
     indices: &'a mut IndexTable,
     entropy: &'a mut dyn FnMut(&mut [u8]),
+    now: MonoMs,
     now_secs: u64,
     /// The local key that opened message 1.
     key: Cell<usize>,
@@ -68,13 +68,23 @@ impl<D: PeerDirectory> ResponderHandshake<Vec<u8>> for Answer<'_, '_, D> {
 
     fn authorize(&mut self, peer: ReplayPeer, payload: Initiation<'_>) -> Option<Granted> {
         let node = peer.node_id.get();
-        let held = self.peers.get(&node);
-        // Glare (§3.10): the smaller node ID keeps its own initiation.
-        let outstanding = held.is_some_and(|state| state.pending.is_some());
-        if outstanding && !yield_initiation(self.identity.node_id.get(), node) {
+        let held = self.peers.get(node);
+        // Glare (§3.10): the smaller node ID keeps its own initiation. Only one
+        // sent at almost the same time counts. An older one went unanswered, and
+        // the peer's initiation may be the only direction that works.
+        let recent = held
+            .and_then(|state| state.pending.as_ref())
+            .is_some_and(|pending| {
+                let age = self.now.0.saturating_sub(pending.sent.0);
+                u128::from(age) < REKEY_TIMEOUT.as_millis()
+            });
+        if recent && !yield_initiation(self.identity.node_id.get(), node) {
             return None;
         }
-        if held.is_none() && !self.room {
+        if held.is_none()
+            && self.peers.len() >= self.max_peers
+            && self.peers.idle(self.now).is_none()
+        {
             return None;
         }
         let grant = authorize(
@@ -173,14 +183,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
             monotonic_ms: env.now,
             wall: self.directory.now(env.wall, env.now),
         };
-        let room = self.peers.len() < self.config.max_peers;
         let mut handshake = Answer {
             identity: self.identity,
             directory: &self.directory,
             peers: &self.peers,
-            room,
+            max_peers: self.config.max_peers,
             indices: &mut self.indices,
             entropy: &mut *env.entropy,
+            now: env.now,
             now_secs: at.wall.0.as_secs(),
             key: Cell::new(0),
         };
@@ -195,10 +205,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// Stages the unconfirmed session and sends message 2.
     fn accept(&mut self, env: &mut Env<'_>, from: SocketAddr, reply: WorkerReply, peer: Granted) {
         let node = peer.node.get();
-        if !self.ensure_peer(node) {
+        if !self.ensure_peer(env.now, node) {
             return;
         }
-        let Some(state) = self.peers.get_mut(&node) else {
+        let Some(state) = self.peers.get_mut(node) else {
             return;
         };
         state.cancel_attempt();
@@ -229,5 +239,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             self.transmit(from, datagram);
         }
         self.settle(env.now, node);
+        // A yielded attempt returned its permit.
+        self.kick(env);
     }
 }

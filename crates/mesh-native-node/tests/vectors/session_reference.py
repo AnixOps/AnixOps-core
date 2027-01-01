@@ -15,7 +15,9 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 DIRECTORY = Path(__file__).resolve().parent
-sys.path.append(str(DIRECTORY.parents[2] / "mesh-native-graph" / "tests" / "vectors"))
+# CI mounts this directory alone and names the other one in PYTHONPATH.
+CRATES = DIRECTORY.parent.parent.parent
+sys.path.append(str(CRATES / "mesh-native-graph" / "tests" / "vectors"))
 
 import graph_reference as graphs  # noqa: E402
 import reference as certs  # noqa: E402

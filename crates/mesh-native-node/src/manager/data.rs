@@ -7,6 +7,7 @@ use mesh_native_core::data::{
     inner_ip_mtu, DataHeader, DataPath, DataPayload, IpFamily, IpSendError, Padding,
 };
 use mesh_native_core::session::Slot;
+use mesh_native_core::MonoMs;
 
 use super::Manager;
 use crate::peer::Peer;
@@ -23,6 +24,17 @@ const SESSION_CLOSE: u8 = 0x70;
 impl<D: PeerDirectory> Manager<'_, D> {
     /// Sends one IP packet to `node`, queueing it while a handshake runs.
     pub fn send(&mut self, env: &mut Env<'_>, node: u32, packet: &[u8]) -> Result<(), SendError> {
+        let result = self.send_packet(env, node, packet);
+        self.peers.rearm(env.now);
+        result
+    }
+
+    fn send_packet(
+        &mut self,
+        env: &mut Env<'_>,
+        node: u32,
+        packet: &[u8],
+    ) -> Result<(), SendError> {
         let family = match packet.first().map(|byte| byte >> 4) {
             Some(4) => IpFamily::V4,
             Some(6) => IpFamily::V6,
@@ -34,10 +46,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 available: mtu.saturating_sub(DATA_OVERHEAD),
             });
         }
-        if !self.ensure_peer(node) {
+        if !self.ensure_peer(env.now, node) {
             return Err(SendError::UnknownPeer);
         }
-        let Some(peer) = self.peers.get_mut(&node) else {
+        self.close_expired(env.now, node);
+        let Some(peer) = self.peers.get_mut(node) else {
             return Err(SendError::UnknownPeer);
         };
         match peer
@@ -67,7 +80,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     /// Sends what waited for a session. Nothing leaves without one.
     pub(super) fn flush(&mut self, env: &mut Env<'_>, node: u32) {
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         if !peer.has_current(env.now) {
@@ -75,11 +88,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
         // Bounded, in case a packet cannot be sent and queues again.
         for _ in 0..peer.queued() {
-            let Some(packet) = self.peers.get_mut(&node).and_then(Peer::dequeue) else {
+            let Some(packet) = self.peers.get_mut(node).and_then(Peer::dequeue) else {
                 return;
             };
             // Its size and family were checked when it was queued.
-            let _ = self.send(env, node, &packet);
+            let _ = self.send_packet(env, node, &packet);
         }
     }
 
@@ -91,7 +104,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(node) = self.indices.peer(index) else {
             return;
         };
-        let Some(peer) = self.peers.get_mut(&node) else {
+        self.close_expired(env.now, node);
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         let before = peer.sessions.slot(env.now, index);
@@ -168,14 +182,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
     }
 
     fn close(&mut self, node: u32, index: NonZeroU32) {
-        if let Some(peer) = self.peers.get_mut(&node) {
+        if let Some(peer) = self.peers.get_mut(node) {
             peer.sessions.invalidate(index);
         }
     }
 
     fn send_control(&mut self, env: &mut Env<'_>, node: u32, body: &[u8], to: SocketAddr) {
         let mtu = self.config.datagram_mtu;
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         if let Some((_, datagram)) =
@@ -197,7 +211,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
     ) {
         let admitted = self
             .peers
-            .get_mut(&node)
+            .get_mut(node)
             .and_then(|peer| peer.meta.get_mut(&index))
             .is_some_and(|meta| meta.admit_pong(env.now, u64::from_le_bytes(id)));
         if !admitted {
@@ -220,23 +234,28 @@ impl<D: PeerDirectory> Manager<'_, D> {
         self.send_control(env, node, &body, from);
     }
 
-    /// Closes sessions whose peer certificate ran out.
-    fn close_expired(&mut self, env: &mut Env<'_>, node: u32) {
-        let Some(peer) = self.peers.get_mut(&node) else {
+    /// Closes sessions whose peer certificate ran out (§2.5), also when a packet
+    /// comes before the timer.
+    fn close_expired(&mut self, now: MonoMs, node: u32) {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
+        let mut closed = false;
         for (&index, meta) in &peer.meta {
-            if env.now >= meta.ends {
-                peer.sessions.invalidate(index);
+            if now >= meta.ends {
+                closed |= peer.sessions.invalidate(index);
             }
+        }
+        if closed {
+            self.settle(now, node);
         }
     }
 
     pub(super) fn tick_peer(&mut self, env: &mut Env<'_>, node: u32) {
         self.tick_retry(env, node);
-        self.close_expired(env, node);
+        self.close_expired(env.now, node);
         let mtu = self.config.datagram_mtu;
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         if peer.sessions.tick(env.now).keepalive {

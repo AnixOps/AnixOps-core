@@ -9,7 +9,7 @@ use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::{MonoMs, SecretBytes, WallTime};
 use mesh_native_graph::{adopt, Clock, Enrollment, Snapshot, TrustState};
 use mesh_native_node::{
-    Env, Event, GraphDirectory, LocalIdentity, LocalKey, Manager, NodeConfig, Output, SendError,
+    Env, Event, GraphDirectory, LocalIdentity, LocalKey, Manager, NodeConfig, Output,
 };
 
 const FIXTURES: &str = include_str!("vectors/session.tsv");
@@ -180,8 +180,10 @@ fn graph_members_handshake_and_a_revocation_ends_the_session() {
         .directory_mut()
         .replace(snapshot("b_revoked"), MonoMs(20));
     run(state, 20, |env| manager.directory_changed(env));
-    assert_eq!(
-        run(state, 30, |env| manager.send(env, B, &packet)),
-        Err(SendError::UnknownPeer)
-    );
+    // The new graph still lists B, for a certificate of a later generation. The
+    // old session is gone, and the old certificate cannot open another one.
+    run(state, 30, |env| manager.send(env, B, &packet)).unwrap();
+    exchange(&mut nodes, 30);
+    assert_eq!(nodes[0].3.len(), 1);
+    assert_eq!(nodes[1].3.len(), 2);
 }

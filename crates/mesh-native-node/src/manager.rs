@@ -21,7 +21,7 @@ use mesh_native_core::session::{IndexReservation, IndexTable, Slot};
 use mesh_native_core::{MonoMs, WallTime};
 use mesh_native_driver::Driver;
 
-use crate::peer::Peer;
+use crate::peer::{Peer, Peers};
 use crate::{
     Env, Event, LocalIdentity, NodeConfig, Output, PeerDirectory, PeerGrant, Restored, SourceIndex,
 };
@@ -40,13 +40,14 @@ pub struct Manager<'key, D> {
     config: NodeConfig,
     driver: Driver<Vec<u8>>,
     requests: ReassemblyPool<IngressKey, AdmittedSlot>,
-    responses: ReassemblyPool<SocketAddr, ()>,
+    /// Keyed by source and by the outstanding message 1 they answer.
+    responses: ReassemblyPool<(SocketAddr, NonZeroU32), ()>,
     indices: IndexTable,
     permits: PendingInitiations,
     replay: ResponderReplay,
     timestamps: BTreeMap<(u32, [u8; 32]), InitiatorTimestamps>,
     sources: SourceIndex,
-    peers: BTreeMap<u32, Peer<'key>>,
+    peers: Peers<'key>,
     outputs: VecDeque<Output>,
 }
 
@@ -86,7 +87,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             replay,
             timestamps,
             sources,
-            peers: BTreeMap::new(),
+            peers: Peers::default(),
             outputs: VecDeque::new(),
             identity,
             directory,
@@ -118,59 +119,45 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             Some(4) => self.on_data(env, from, datagram),
             _ => {}
         }
+        self.peers.rearm(env.now);
     }
 
     /// Runs every timer that is due. Process datagrams of the same instant
     /// first (§3.10).
     pub fn tick(&mut self, env: &mut Env<'_>) {
         self.advance(env);
-        let nodes: Vec<u32> = self.peers.keys().copied().collect();
-        for node in nodes {
+        for node in self.peers.due(env.now) {
             self.tick_peer(env, node);
         }
+        self.peers.rearm(env.now);
     }
 
     /// The earliest instant at which [`Self::tick`] has work.
-    pub fn next_deadline(&self, now: MonoMs) -> Option<MonoMs> {
-        self.peers
-            .values()
-            .filter_map(|peer| {
-                let waiting = (peer.wanted() && peer.retry.message_id().is_none())
-                    .then(|| peer.hold_until.max(peer.quiet_until))
-                    .filter(|at| *at > now);
-                let expiry = peer.meta.values().map(|meta| meta.ends).min();
-                [
-                    peer.retry.deadline(),
-                    peer.sessions.next_deadline(),
-                    waiting,
-                    expiry,
-                ]
-                .into_iter()
-                .flatten()
-                .min()
-            })
-            .min()
+    pub fn next_deadline(&self) -> Option<MonoMs> {
+        self.peers.next_deadline()
     }
 
     /// Asks for a session with `node` without waiting for traffic.
     pub fn connect(&mut self, env: &mut Env<'_>, node: u32) -> bool {
-        if !self.ensure_peer(node) {
+        if !self.ensure_peer(env.now, node) {
             return false;
         }
-        if let Some(peer) = self.peers.get_mut(&node) {
+        if let Some(peer) = self.peers.get_mut(node) {
             peer.connect = !peer.has_current(env.now);
         }
         self.maybe_start(env, node);
+        self.peers.rearm(env.now);
         true
     }
 
-    /// Rechecks every session against the directory's new content (§2.7).
+    /// Rechecks every session against the directory's new content (§2.7) and
+    /// forgets peers it no longer lists. A member on a page that is not loaded
+    /// counts as not listed, so load the pages of held peers first.
     pub fn directory_changed(&mut self, env: &mut Env<'_>) {
         self.directory.fill_sources(&mut self.sources);
-        let nodes: Vec<u32> = self.peers.keys().copied().collect();
-        for node in nodes {
+        for node in self.peers.nodes() {
             let listed = self.directory.peer(node).is_some();
-            let Some(peer) = self.peers.get_mut(&node) else {
+            let Some(peer) = self.peers.get_mut(node) else {
                 continue;
             };
             let directory = &self.directory;
@@ -183,13 +170,14 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             for index in revoked {
                 peer.sessions.invalidate(index);
             }
-            if !listed {
-                peer.cancel_attempt();
-                peer.connect = false;
-                while peer.dequeue().is_some() {}
-            }
             self.settle(env.now, node);
+            if !listed {
+                self.peers.remove(node);
+            }
         }
+        // An attempt permit or a new endpoint may let others start.
+        self.kick(env);
+        self.peers.rearm(env.now);
     }
 
     /// Switches keys or certificate, for renewal and rotation (§2.6). Sessions
@@ -204,9 +192,13 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         self.identity = identity;
         self.driver = new_driver(identity, &self.config, env);
         self.requests = ReassemblyPool::new(self.config.admission);
-        for peer in self.peers.values_mut() {
-            peer.cancel_attempt();
+        for node in self.peers.nodes() {
+            if let Some(peer) = self.peers.get_mut(node) {
+                peer.cancel_attempt();
+            }
         }
+        self.kick(env);
+        self.peers.rearm(env.now);
         true
     }
 
@@ -241,25 +233,30 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         admission.refresh_load(env.now);
     }
 
-    fn ensure_peer(&mut self, node: u32) -> bool {
-        if self.peers.contains_key(&node) {
+    /// Makes sure `node` holds state, in place of an idle peer if need be.
+    fn ensure_peer(&mut self, now: MonoMs, node: u32) -> bool {
+        if self.peers.contains(node) {
             return true;
         }
-        if node == self.identity.node_id.get()
-            || self.peers.len() >= self.config.max_peers
-            || self.directory.peer(node).is_none()
-        {
+        if node == self.identity.node_id.get() || self.directory.peer(node).is_none() {
             return false;
         }
-        match Peer::new(&self.config) {
-            Some(peer) => self.peers.insert(node, peer).is_none(),
-            None => false,
+        let Some(peer) = Peer::new(&self.config) else {
+            return false;
+        };
+        if self.peers.len() >= self.config.max_peers {
+            let Some(idle) = self.peers.idle(now) else {
+                return false;
+            };
+            self.peers.remove(idle);
         }
+        self.peers.insert(node, peer);
+        true
     }
 
     /// Forgets released slots and reports the others' endpoints.
     fn settle(&mut self, now: MonoMs, node: u32) {
-        let Some(peer) = self.peers.get_mut(&node) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
         let mut released = Vec::new();
