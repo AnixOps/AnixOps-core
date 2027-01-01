@@ -11,6 +11,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 use crate::ConnectionId;
 
@@ -173,8 +174,15 @@ async fn write_all(
     events: mpsc::Sender<StreamEvent>,
     id: ConnectionId,
 ) {
+    // Once the connection is given up, its whole queue shares one deadline: a
+    // peer that reads slowly would otherwise hold the socket for each frame.
+    let mut last = None;
     while let Some(bytes) = queue.recv().await {
-        let written = tokio::time::timeout(WRITE_TIMEOUT, half.write_all(&bytes)).await;
+        let mut until = Instant::now() + WRITE_TIMEOUT;
+        if queue.is_closed() {
+            until = *last.get_or_insert(until);
+        }
+        let written = tokio::time::timeout_at(until, half.write_all(&bytes)).await;
         if !matches!(written, Ok(Ok(()))) {
             // A partial frame leaves the stream unusable.
             let _ = events.send(StreamEvent::Closed(id)).await;

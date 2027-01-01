@@ -47,9 +47,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
     }
 
     /// The fallback path: a TCP connection to `node` at `to`. Returns the
-    /// connection it already has, or asks the host to connect with
-    /// [`Output::Connect`]. The host then calls [`Self::tcp_opened`], or
-    /// [`Self::tcp_closed`] if connecting failed.
+    /// connection it already has, unless every session on that one has ended, or
+    /// asks the host to connect with [`Output::Connect`]. The host then calls
+    /// [`Self::tcp_opened`], or [`Self::tcp_closed`] if connecting failed.
     pub fn connect_tcp(
         &mut self,
         env: &mut Env<'_>,
@@ -61,7 +61,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return None;
         }
         if let Some(held) = self.tcp.of_peer(node) {
-            return Some(held);
+            if !self.spent(env.now, held) {
+                return Some(held);
+            }
+            self.close_stream(env.now, held);
+            self.peers.rearm(env.now);
         }
         let to = canonical(to);
         let connection = self.tcp.dial(node, to, env.now);
@@ -317,8 +321,31 @@ impl<D: PeerDirectory> Manager<'_, D> {
         Verdict::Keep
     }
 
+    /// The peer closed the sessions on this connection, or they ended with its
+    /// certificate. No handshake would use the connection again.
+    fn spent(&mut self, now: MonoMs, id: ConnectionId) -> bool {
+        let Some(node) = self.tcp.connections.get(&id).and_then(|held| held.bound) else {
+            return false;
+        };
+        let Some(peer) = self.peers.get_mut(node) else {
+            return true;
+        };
+        let sessions = &mut peer.sessions;
+        !peer.meta.iter().any(|(&index, meta)| {
+            matches!(meta.link, SessionLink::Stream(held, _) if held == id)
+                && sessions.slot(now, index).is_some()
+        })
+    }
+
     /// A handshake completed on `id`: it is now the one connection of `node`.
     fn bind_stream(&mut self, now: MonoMs, id: ConnectionId, node: u32) {
+        // A late confirmation must not displace the newer connection that
+        // already holds the current session.
+        let current = self.current_path(now, node);
+        if matches!(current, Some(Path::Stream(newer, _)) if newer != id) {
+            self.close_stream(now, id);
+            return;
+        }
         let Some(held) = self.tcp.connections.get_mut(&id) else {
             return;
         };
