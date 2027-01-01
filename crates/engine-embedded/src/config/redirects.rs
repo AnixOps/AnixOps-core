@@ -1,8 +1,8 @@
 //! `redirects` and `plugin_redirects`: the one table the engine applies.
 
 use config_core::redirect::{
-    RedirectTable, REDIRECT_MATCHER_UNSUPPORTED_CODE, REDIRECT_TARGET_INVALID_CODE,
-    REDIRECT_TOO_MANY_CODE,
+    RedirectTable, REDIRECT_DIRECT_NOT_ALLOWED_CODE, REDIRECT_MATCHER_UNSUPPORTED_CODE,
+    REDIRECT_TARGET_INVALID_CODE, REDIRECT_TOO_MANY_CODE,
 };
 use serde::Deserialize;
 
@@ -19,7 +19,7 @@ const MAX_PLUGIN_LABEL_LEN: usize = 128;
 /// `networkcore_ios_mitm_inspect_plugin` (`redirects[].rule`), shows them,
 /// and passes back the ones the user confirmed, so an updated plugin changes
 /// nothing until the user confirms again. Removing or disabling a plugin
-/// means leaving its entry out.
+/// means leaving its entry out. A line may not end with `direct`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginRedirects {
@@ -55,6 +55,7 @@ fn rejected_redirect(error: control_domain::DomainError) -> RuntimeError {
         REDIRECT_TARGET_INVALID_CODE => {
             "redirect target must be host, host:port, [v6]:port or :port"
         }
+        REDIRECT_DIRECT_NOT_ALLOWED_CODE => "plugin_redirects lines may not end with direct",
         REDIRECT_MATCHER_UNSUPPORTED_CODE => "redirects cannot match GEOIP, GEOSITE or RULE-SET",
         _ => "redirect line must be a rule followed by its new destination",
     })

@@ -130,7 +130,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "apps/mesh-node/src/host.rs"
-baseline = 2684
+baseline = 2573
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
@@ -202,13 +202,13 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/engine-embedded/src/capture.rs"
-baseline = 1832
+baseline = 1811
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/engine-embedded/src/connections.rs"
-baseline = 2319
+baseline = 2260
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 

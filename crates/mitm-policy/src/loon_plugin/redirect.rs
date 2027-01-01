@@ -36,6 +36,8 @@ pub(super) fn redirect_line(
     // The policy core does not read this section.
     parser.replaced.insert(line, format!("# {text}"));
     let reason = match parse_redirect_line(&resolved) {
+        // Bypassing the proxy is the user's choice alone.
+        Ok(rule) if rule.direct => "redirect.direct_unsupported",
         Ok(_) if redirects.len() == MAX_REDIRECTS => "redirect.too_many",
         Ok(rule) => {
             redirects.push(LoonPluginRedirect {

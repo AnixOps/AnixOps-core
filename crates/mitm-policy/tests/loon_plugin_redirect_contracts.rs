@@ -88,3 +88,10 @@ fn grades_lines_the_engine_cannot_apply() {
         ]
     );
 }
+
+#[test]
+fn a_redirect_ending_with_direct_is_not_offered() {
+    let plugin =
+        import_loon_plugin("[Redirect]\nIP-CIDR,203.0.113.10/32,10.8.0.5,direct\n").unwrap();
+    assert!(plugin.redirects.is_empty());
+}

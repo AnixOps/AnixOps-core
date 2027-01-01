@@ -32,7 +32,9 @@ pub const NETWORKCORE_IOS_SCHEMA_VERSION: u32 = crate::config::CONFIG_SCHEMA_VER
 /// `mesh_abort` and `candidate` in `mesh_status`. 10 adds the config's
 /// `plugin_redirects`, `redirects` in the plugin inspection, and
 /// `set_capture`'s `max_connection_bytes`.
-pub const NETWORKCORE_IOS_FEATURE_SET_VERSION: u32 = 10;
+/// 11 adds the `direct` suffix of `redirects` lines and the `redirects` and
+/// `probe_target` commands.
+pub const NETWORKCORE_IOS_FEATURE_SET_VERSION: u32 = 11;
 
 pub const NETWORKCORE_IOS_OK: i32 = 0;
 pub const NETWORKCORE_IOS_ERR_ARTIFACT_MISSING: i32 = 1;

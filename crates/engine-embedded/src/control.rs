@@ -13,6 +13,8 @@
 //! | `close_all` | | `{"closed": count}` |
 //! | `mode` | | `{"mode": "rule" \| "global" \| "direct"}` |
 //! | `set_mode` | `mode` | `{"mode": ...}` |
+//! | `redirects` | | `{"redirects": [`[`crate::connections::RedirectStatus`]`]}`: one `{"line", "direct", "plugin", "hits", "failures", "last_error", "last_at_ms"}` per redirect line in the order they are tried (`redirects`, then `plugin_redirects` with their `plugin`, absent for the user's own), counted since the engine started; `last_error` is `null` when the latest result was a success, `last_at_ms` `null` before any |
+//! | `probe_target` | `host` (domain or IP), `port`, optional `direct` (default `true`), `timeout_ms` (default 3000, clamped to 100–10000) | [`crate::connections::ProbeResult`]: `{"ok", "elapsed_ms", "error"}` of one TCP connect through DIRECT (a mesh address through its network), or with `direct: false` the way an app's connection would go; it is not listed and counts for no `redirects` line |
 //! | `block_quic` | | `{"block_quic": bool}` |
 //! | `set_block_quic` | `enabled` | `{"block_quic": bool}`: refuse UDP to port 443 so apps fall back to TCP |
 //! | `connection_details` | | `{"process": bool, "route_trace": bool}`: the switches for the extra fields of `connections` (`docs/architecture/connection-details.md`), both off until set |
@@ -135,16 +137,19 @@
 //! `default`) for the next start.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
+use config_core::redirect::{parse_redirect_target, RedirectHost};
 use config_core::routing::{RouteNetwork, RouteQuery};
+use engine_outbound::TargetAddr;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::capture::filter::Filter;
 use crate::capture::{self, ExportFormat, ExportRequest, Language, Selection};
-use crate::connections::{Dispatcher, Mode};
+use crate::connections::{probe_blocking, Dispatcher, Mode, ProbeResult};
 use crate::metrics;
 use crate::pro;
 use crate::tunnel::FlowInterceptor;
@@ -173,6 +178,15 @@ enum ControlRequest {
     Mode,
     SetMode {
         mode: Mode,
+    },
+    Redirects,
+    ProbeTarget {
+        host: String,
+        port: u16,
+        #[serde(default = "default_true")]
+        direct: bool,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
     BlockQuic,
     SetBlockQuic {
@@ -480,7 +494,8 @@ pub fn handle(dispatcher: &Dispatcher, request: &[u8]) -> Result<Vec<u8>, Runtim
     handle_with_interceptor(dispatcher, None, request)
 }
 
-/// A request that waits for the network (`path_latency`), taken out of the
+/// A request that waits for the network (`path_latency`, `probe_target`),
+/// taken out of the
 /// runtime that got it: it holds the engine's [`Dispatcher`] by itself, so
 /// the caller can answer it without keeping packets and other commands
 /// waiting.
@@ -490,13 +505,14 @@ pub(crate) struct DetachedControl {
 }
 
 impl DetachedControl {
-    /// `Some` when `request` is a `path_latency` request [`handle`] accepts;
+    /// `Some` when `request` is a `path_latency` or `probe_target` request
+    /// [`handle`] accepts;
     /// every other request is answered where it arrived.
     pub(crate) fn of(dispatcher: &Arc<Dispatcher>, request: &[u8]) -> Option<Self> {
         if request.len() > MAX_REQUEST_LEN
             || !matches!(
                 serde_json::from_slice(request),
-                Ok(ControlRequest::PathLatency { .. })
+                Ok(ControlRequest::PathLatency { .. } | ControlRequest::ProbeTarget { .. })
             )
         {
             return None;
@@ -548,6 +564,13 @@ pub fn handle_with_interceptor(
             dispatcher.set_mode(mode);
             Ok(json!({ "mode": dispatcher.mode() }))
         }
+        ControlRequest::Redirects => Ok(json!({ "redirects": dispatcher.redirect_status() })),
+        ControlRequest::ProbeTarget {
+            host,
+            port,
+            direct,
+            timeout_ms,
+        } => serde_json::to_value(probe_target(dispatcher, &host, port, direct, timeout_ms)?),
         ControlRequest::BlockQuic => Ok(json!({ "block_quic": dispatcher.block_quic() })),
         ControlRequest::SetBlockQuic { enabled } => {
             dispatcher.set_block_quic(enabled);
@@ -1112,6 +1135,29 @@ fn mitm_hosts(interceptor: Option<&dyn FlowInterceptor>, clear: bool) -> serde_j
 
 fn storage_error(error: capture::storage::StorageError) -> RuntimeError {
     invalid(error.message())
+}
+
+/// Answers `probe_target`.
+fn probe_target(
+    dispatcher: &Dispatcher,
+    host: &str,
+    port: u16,
+    direct: bool,
+    timeout_ms: Option<u64>,
+) -> Result<ProbeResult, RuntimeError> {
+    let bad_host = || invalid("probe_target needs a host name or an IP address");
+    let to = parse_redirect_target(host).map_err(|_| bad_host())?;
+    if port == 0 {
+        return Err(invalid("port must be 1-65535"));
+    }
+    let target = match (to.host, to.port) {
+        (RedirectHost::Ip(ip), None) => TargetAddr::Ip(SocketAddr::new(ip, port)),
+        (RedirectHost::Domain(domain), None) => TargetAddr::Domain(domain, port),
+        _ => return Err(bad_host()),
+    };
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(3000).clamp(100, 10_000));
+    probe_blocking(dispatcher, &target, direct, timeout)
+        .ok_or_else(|| RuntimeError::new(RuntimeErrorCode::InternalError, "probe failed"))
 }
 
 /// The `connection_details` answer: the switches as they are now.

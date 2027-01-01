@@ -115,6 +115,8 @@ struct 必须采用 C-compatible layout，字段必须固定大小、对齐和 o
 | `close_all` | | `{"closed": 关闭数量}` |
 | `mode` | | `{"mode": "rule" \| "global" \| "direct"}` |
 | `set_mode` | `mode` | `{"mode": ...}`；之后的新连接按新模式选路，已建立的连接不变 |
+| `redirects` | | `{"redirects": [{"line", "direct", "plugin"?, "hits", "failures", "last_error", "last_at_ms"}]}`：按匹配顺序每条目标改写行一项（先用户的 `redirects`，再插件的行，后者带 `plugin`），自引擎启动起累计（不受连接列表裁剪影响）；最近一次结果成功时 `last_error` 为 `null`，尚无结果时 `last_at_ms` 也为 `null`（能力集 11） |
+| `probe_target` | `host`（域名或 IP）、`port`，可选 `direct`（缺省 `true`）、`timeout_ms`（缺省 3000，限制在 100–10000） | `{"ok", "elapsed_ms", "error"}`：做一次 TCP 连接后立即关闭。`direct: true` 经直连出站（组网地址仍走组网）；`false` 按应用连接的实际路径（含改写与分流）。不进连接列表，不计入任何改写行（能力集 11） |
 | `block_quic` | | `{"block_quic": bool}` |
 | `set_block_quic` | `enabled` | `{"block_quic": bool}`；之后的新 UDP 流按新设置处理，已建立的流不变 |
 | `groups` | | `{"groups": [{"id", "type", "now", "members": [{"name", "latency_ms"}]}]}`，单出站配置为空列表 |
