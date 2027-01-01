@@ -26,6 +26,8 @@ const ACTIVE_FLOOR_MS: u64 = 10_000;
 const RETRY_MEMORY_MS: u64 = 60_000;
 /// Millionths of a request.
 const COST: u64 = 1_000_000;
+/// How often idle members are dropped and the active ones counted again.
+const SWEEP_MS: u64 = 500;
 /// Requests the whole node may serve at once.
 const SERVICE_BURST: u64 = 20;
 
@@ -52,8 +54,11 @@ pub(crate) struct Server {
     /// The node-wide service budget.
     service: (u64, MonoMs),
     busy: Window,
-    /// `retry_after` values sent in the last minute.
+    /// The largest `retry_after` of each second of the last minute.
     retries: VecDeque<(MonoMs, u16)>,
+    /// Members that asked within the window `W`, as of the last sweep.
+    active: u64,
+    swept: Option<MonoMs>,
 }
 
 impl Server {
@@ -67,6 +72,8 @@ impl Server {
             service: (SERVICE_BURST * COST, MonoMs::default()),
             busy: Window::default(),
             retries: VecDeque::new(),
+            active: 0,
+            swept: None,
         }
     }
 
@@ -79,13 +86,20 @@ impl Server {
         store: &Store,
         out: &mut Outputs,
     ) {
-        self.forget(now);
+        self.sweep(now);
+        if !self.members.contains_key(&peer) {
+            self.active += 1;
+        }
         let member = self.members.entry(peer).or_default();
         member.asked = now;
         if !member.received.admit(now, 1_000, LINK_PER_SECOND) {
             return out.count(Discard::PageFlood);
         }
-        if self.dedup.contains_key(&(peer, hash, offset)) {
+        let repeated = self
+            .dedup
+            .get(&(peer, hash, offset))
+            .is_some_and(|at| now.0.saturating_sub(at.0) < DEDUP_MS);
+        if repeated {
             return out.count(Discard::PageRepeat);
         }
         // Only what is held, at an offset inside it.
@@ -130,7 +144,7 @@ impl Server {
 
     /// The fair share and the queue bounds. `Err` is the `retry_after`.
     fn charge(&mut self, now: MonoMs, peer: u32) -> Result<(), u16> {
-        let active = self.active(now);
+        let active = self.active.max(1);
         let rate = self.rate;
         let capacity = (5 * rate).div_ceil(2 * active).max(4) * COST;
         let queued = self.queued;
@@ -152,25 +166,6 @@ impl Server {
         Ok(())
     }
 
-    /// Members that asked within the window `W`.
-    fn active(&mut self, now: MonoMs) -> u64 {
-        while self
-            .retries
-            .front()
-            .is_some_and(|(at, _)| now.0.saturating_sub(at.0) >= RETRY_MEMORY_MS)
-        {
-            self.retries.pop_front();
-        }
-        let longest = self.retries.iter().map(|&(_, ms)| u64::from(ms)).max();
-        let window = (2 * longest.unwrap_or_default()).max(ACTIVE_FLOOR_MS);
-        let count = self
-            .members
-            .values()
-            .filter(|member| now.0.saturating_sub(member.asked.0) < window)
-            .count();
-        (count as u64).max(1)
-    }
-
     fn refuse(
         &mut self,
         now: MonoMs,
@@ -188,7 +183,12 @@ impl Server {
             return out.count(Discard::BusyLimit);
         }
         member.busy.admit(now, 1_000, BUSY_LINK_PER_SECOND);
-        self.retries.push_back((now, retry_after));
+        match self.retries.back_mut() {
+            Some((at, longest)) if now.0.saturating_sub(at.0) < 1_000 => {
+                *longest = retry_after.max(*longest);
+            }
+            _ => self.retries.push_back((now, retry_after)),
+        }
         out.send(
             peer,
             &Message::PageBusy {
@@ -259,15 +259,26 @@ impl Server {
         }
     }
 
-    /// Drops deduplication keys and idle members.
-    fn forget(&mut self, now: MonoMs) {
+    /// Drops deduplication keys and idle members. Both walk every member, so a
+    /// request must not pay for it each time.
+    fn sweep(&mut self, now: MonoMs) {
+        let recent = self
+            .swept
+            .is_some_and(|at| now.0.saturating_sub(at.0) < SWEEP_MS);
+        if recent {
+            return;
+        }
+        self.swept = Some(now);
         self.dedup
             .retain(|_, at| now.0.saturating_sub(at.0) < DEDUP_MS);
+        self.retries
+            .retain(|(at, _)| now.0.saturating_sub(at.0) < RETRY_MEMORY_MS);
         let longest = self.retries.iter().map(|&(_, ms)| u64::from(ms)).max();
         let window = (2 * longest.unwrap_or_default()).max(ACTIVE_FLOOR_MS);
         self.members.retain(|_, member| {
             !member.queue.is_empty() || now.0.saturating_sub(member.asked.0) < window
         });
+        self.active = self.members.len() as u64;
     }
 
     pub fn next_deadline(&self, now: MonoMs) -> Option<MonoMs> {

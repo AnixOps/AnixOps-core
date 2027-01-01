@@ -17,9 +17,9 @@ pub(crate) enum Assessment {
     Need(Hash, u32),
     /// Every rule passed. `pages` are the restriction pages, for serving.
     Done(RestrictionSet, Vec<Vec<u8>>),
-    /// Not above the adopted version: passed, nothing to apply.
-    Passed,
-    /// Depends on the local clock only; not held against the hash for good.
+    /// Not above the adopted version: nothing to apply, now or later.
+    Old,
+    /// Depends on the local clock; not held against the hash for good.
     Time,
     /// Above the version window; may fit after the next adoption.
     Window,
@@ -66,8 +66,11 @@ pub(crate) fn assess(
 
 fn classify(error: GraphError) -> Assessment {
     match error {
-        GraphError::Rollback => Assessment::Passed,
-        GraphError::Expired | GraphError::IssuedInFuture => Assessment::Time,
+        GraphError::Rollback => Assessment::Old,
+        // The age of a root signature is a matter of the clock as well.
+        GraphError::Expired | GraphError::IssuedInFuture | GraphError::RootSignatureStale => {
+            Assessment::Time
+        }
         GraphError::VersionGap => Assessment::Window,
         GraphError::CaKey
         | GraphError::CaSignature

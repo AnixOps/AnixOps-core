@@ -213,7 +213,7 @@ impl Spread {
             self.out.push(SpreadOutput::PendingChanged);
         }
         self.fetch.adopted(version);
-        let tables = (
+        let tables: Tables = (
             env.graph.revocations().keys().copied().collect(),
             env.graph.suspensions().keys().copied().collect(),
         );
@@ -247,7 +247,7 @@ impl Spread {
     pub fn link_down(&mut self, env: &mut SpreadEnv<'_>, peer: u32) {
         self.links.remove(&peer);
         self.server.link_down(peer);
-        self.fetch.link_down(peer);
+        self.fetch.link_down(env.now, peer);
         self.push.link_down(peer);
         self.hint.link_down(peer);
         self.drive(env);
@@ -331,9 +331,10 @@ impl Spread {
         self.hint.mismatch(env, node, &mut self.out);
     }
 
-    /// The control plane answered a [`SpreadOutput::Refresh`], or could not.
-    pub fn refresh_done(&mut self, env: &mut SpreadEnv<'_>) {
-        self.hint.refresh_done(env);
+    /// A [`SpreadOutput::Refresh`] has ended and what it brought is adopted.
+    /// `answered` is false when the control plane could not be reached.
+    pub fn refresh_done(&mut self, env: &mut SpreadEnv<'_>, answered: bool) {
+        self.hint.refresh_done(env, answered);
     }
 
     /// The wall clock was set by 60 seconds or more.
@@ -403,6 +404,9 @@ impl Spread {
         let Some((top_version, top_hash)) = self.store.top() else {
             return;
         };
+        if self.links.values().all(|link| link.sync_at > env.now) {
+            return;
+        }
         let pend_digest = self.pending.digest();
         for (&peer, link) in &mut self.links {
             if link.sync_at > env.now {

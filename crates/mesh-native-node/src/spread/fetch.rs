@@ -43,6 +43,9 @@ pub(crate) struct Verified {
 }
 
 struct Neighbor {
+    /// Kept for a while after the link is gone, so that reconnecting clears
+    /// no failures.
+    linked: bool,
     rtt_ms: u64,
     sent: Window,
     /// Hints that did not hold up in the last hour.
@@ -89,18 +92,29 @@ pub(crate) struct Fetcher {
 
 impl Fetcher {
     pub fn link_up(&mut self, now: MonoMs, peer: u32) {
-        self.neighbors.entry(peer).or_insert_with(|| Neighbor {
+        let neighbor = self.neighbors.entry(peer).or_insert_with(|| Neighbor {
+            linked: true,
             rtt_ms: DEFAULT_RTT_MS,
             sent: Window::default(),
             failures: VecDeque::new(),
             decayed: now,
             demoted_at: None,
         });
+        neighbor.linked = true;
     }
 
-    pub fn link_down(&mut self, peer: u32) {
-        self.park(peer);
-        self.neighbors.remove(&peer);
+    /// A transfer cut short backs off like any other that was not answered, or
+    /// a neighbor could use up the attempts of a hash by reconnecting.
+    pub fn link_down(&mut self, now: MonoMs, peer: u32) {
+        self.fail(now, peer, false);
+        if let Some(neighbor) = self.neighbors.get_mut(&peer) {
+            neighbor.linked = false;
+            neighbor.rtt_ms = DEFAULT_RTT_MS;
+        }
+    }
+
+    fn linked(&self, peer: u32) -> bool {
+        self.neighbors.get(&peer).is_some_and(|n| n.linked)
     }
 
     pub fn set_rtt(&mut self, peer: u32, rtt_ms: u64) {
@@ -131,7 +145,7 @@ impl Fetcher {
                     .offers
                     .iter()
                     .filter(|(peer, offer)| {
-                        self.neighbors.contains_key(*peer) && (offer.busy || offer.after <= now)
+                        self.linked(**peer) && (offer.busy || offer.after <= now)
                     })
                     .map(|(&peer, _)| peer)
                     .collect::<Vec<_>>()
@@ -139,43 +153,46 @@ impl Fetcher {
             .filter(|offers| !offers.is_empty())
     }
 
-    /// The best candidate `peer` can serve now: the highest claim.
-    fn candidate(&self, now: MonoMs, peer: u32) -> Option<Hash> {
-        self.records
-            .map
-            .iter()
-            .filter(|(hash, record)| {
-                record.status == Status::Wanted
-                    && self.transfers.values().all(|t| t.record != **hash)
-                    && record.offers.get(&peer).is_some_and(|offer| {
-                        let recent = record
-                            .attempts
-                            .iter()
-                            .filter(|at| now.0.saturating_sub(at.0) < HOUR_MS)
-                            .count();
-                        offer.after <= now && (offer.busy || recent < ATTEMPTS_PER_HOUR)
-                    })
-            })
-            .max_by_key(|(_, record)| record.offers.get(&peer).map(|offer| offer.claimed))
-            .map(|(&hash, _)| hash)
+    /// What each neighbor without a slot can serve now: its highest claim. The
+    /// hourly limit of a hash binds only providers that have failed it, so
+    /// those cannot keep another one from its first try.
+    fn candidates(&self, now: MonoMs) -> BTreeMap<u32, (u64, Hash)> {
+        let mut best = BTreeMap::new();
+        for (&hash, record) in &self.records.map {
+            if record.status != Status::Wanted || self.transfers.values().any(|t| t.record == hash)
+            {
+                continue;
+            }
+            let recent = record
+                .attempts
+                .iter()
+                .filter(|at| now.0.saturating_sub(at.0) < HOUR_MS)
+                .count();
+            for (&peer, offer) in &record.offers {
+                let allowed = offer.busy || offer.fails == 0 || recent < ATTEMPTS_PER_HOUR;
+                if !allowed
+                    || offer.after > now
+                    || !self.linked(peer)
+                    || self.transfers.contains_key(&peer)
+                {
+                    continue;
+                }
+                let entry = best.entry(peer).or_insert((offer.claimed, hash));
+                if offer.claimed > entry.0 {
+                    *entry = (offer.claimed, hash);
+                }
+            }
+        }
+        best
     }
 
     /// The next neighbor to get a slot: in turn after the last one, demoted
     /// neighbors last and rarely.
     fn pick(&mut self, now: MonoMs) -> Option<(u32, Hash)> {
+        let best = self.candidates(now);
         let after = self.turn.saturating_add(1);
-        let order: Vec<u32> = self
-            .neighbors
-            .range(after..)
-            .chain(self.neighbors.range(..after))
-            .map(|(&peer, _)| peer)
-            .filter(|peer| !self.transfers.contains_key(peer))
-            .collect();
         let mut last = None;
-        for peer in order {
-            let Some(hash) = self.candidate(now, peer) else {
-                continue;
-            };
+        for (&peer, &(_, hash)) in best.range(after..).chain(best.range(..after)) {
             let neighbor = self.neighbors.get_mut(&peer)?;
             if !neighbor.demoted(now) {
                 return Some((peer, hash));
@@ -240,6 +257,17 @@ impl Fetcher {
             .manifest
             .as_ref()
             .map(|manifest| assess(env, store, manifest, &record.pages));
+        // Only signed content redeems a hint; anyone can hash bytes of their own.
+        let signed = matches!(
+            assessment,
+            Some(Assessment::Need(..) | Assessment::Done(..))
+        );
+        let claimed = record.offers.get(&peer).map(|offer| offer.claimed);
+        if signed && claimed == Some(record.version) {
+            if let Some(neighbor) = self.neighbors.get_mut(&peer) {
+                neighbor.failures.clear();
+            }
+        }
         let (wanted, len) = match assessment {
             None => (hash, None),
             Some(Assessment::Need(page, len)) => (page, Some(len)),
@@ -268,6 +296,11 @@ impl Fetcher {
             return self.fail_offer(now, peer, hash, true);
         }
         self.transfers.remove(&peer);
+        if matches!(assessment, Assessment::Old) {
+            // Not verified either, so it must not outlive verified records.
+            self.records.map.remove(&hash);
+            return;
+        }
         let Some(record) = self.records.map.get_mut(&hash) else {
             return;
         };
@@ -284,7 +317,6 @@ impl Fetcher {
                 }
                 Status::Passed
             }
-            Assessment::Passed => Status::Passed,
             Assessment::Time => Status::TimeMismatch(now),
             Assessment::Window => Status::WindowMismatch(now),
             _ => Status::Discarded,
@@ -316,8 +348,8 @@ impl Fetcher {
         if let Some(record) = self.records.map.get_mut(&hash) {
             record.touched = now;
             if let Some(offer) = record.offers.get_mut(&peer) {
-                offer.fails = offer.fails.saturating_add(1);
                 let backoff = 60_000_u64 << offer.fails.min(6);
+                offer.fails = offer.fails.saturating_add(1);
                 offer.after = MonoMs(now.0 + backoff.min(HOUR_MS));
                 offer.busy = false;
                 offer.silent_since = None;
@@ -336,7 +368,7 @@ impl Fetcher {
         else {
             return;
         };
-        while transfer.sent.len() < OUTSTANDING {
+        while transfer.busy.is_none() && transfer.sent.len() < OUTSTANDING {
             let Some(offset) = transfer.object.next_offset(&transfer.sent) else {
                 return;
             };
@@ -403,6 +435,7 @@ impl Fetcher {
         if let Some(bytes) = complete {
             self.completed(env, store, peer, bytes);
         }
+        self.rest(env.now, peer);
     }
 
     fn completed(&mut self, env: &mut SpreadEnv<'_>, store: &Store, peer: u32, bytes: Vec<u8>) {
@@ -429,10 +462,9 @@ impl Fetcher {
                 record.version = version;
                 record.signed = true;
                 record.manifest = Some(bytes);
-                if let Some(neighbor) = self.neighbors.get_mut(&peer) {
-                    match claimed == Some(version) {
-                        true => neighbor.failures.clear(),
-                        false => neighbor.failed(env.now),
+                if claimed != Some(version) {
+                    if let Some(neighbor) = self.neighbors.get_mut(&peer) {
+                        neighbor.failed(env.now);
                     }
                 }
             }
@@ -454,21 +486,38 @@ impl Fetcher {
         if !self.expected(peer, &hash, offset) {
             return out.count(Discard::PageUnsolicited);
         }
-        let Some(record) = self.transfers.get(&peer).map(|t| t.record) else {
+        let wait = jitter(&mut *env.entropy, u64::from(retry_after).min(60_000)).max(400);
+        if let Some(transfer) = self.transfers.get_mut(&peer) {
+            let resume = MonoMs(env.now.0 + wait);
+            transfer.sent.remove(&offset);
+            transfer.progress = env.now;
+            transfer.busy = transfer.busy.max(Some(resume));
+        }
+        self.rest(env.now, peer);
+    }
+
+    /// Gives up the slot of an overloaded provider once nothing it accepted is
+    /// outstanding: that answer comes after the PageBusy of the next request.
+    fn rest(&mut self, now: MonoMs, peer: u32) {
+        let Some((hash, resume)) = self
+            .transfers
+            .get(&peer)
+            .filter(|transfer| transfer.sent.is_empty())
+            .and_then(|transfer| Some((transfer.record, transfer.busy?)))
+        else {
             return;
         };
         self.park(peer);
-        let wait = jitter(&mut *env.entropy, u64::from(retry_after).min(60_000)).max(400);
         if let Some(offer) = self
             .records
             .map
-            .get_mut(&record)
+            .get_mut(&hash)
             .and_then(|record| record.offers.get_mut(&peer))
         {
             offer.busy = true;
-            offer.after = MonoMs(env.now.0 + wait);
+            offer.after = resume;
         }
-        if self.queued(env.now).count() > QUEUE {
+        if self.queued(now).count() > QUEUE {
             self.records.drop_newest_fresh();
         }
     }
@@ -480,6 +529,9 @@ impl Fetcher {
             self.tick_transfer(now, peer, out);
         }
         self.tick_busy(now);
+        self.neighbors.retain(|_, neighbor| {
+            neighbor.linked || neighbor.demoted(now) || !neighbor.failures.is_empty()
+        });
         let active: BTreeSet<Hash> = self.transfers.values().map(|t| t.record).collect();
         self.records.expire(now, &active);
     }
@@ -491,6 +543,12 @@ impl Fetcher {
             return;
         };
         let timeout = REQUEST_TIMEOUT_MS.max(neighbor.rtt_ms.saturating_mul(4));
+        if transfer.busy.is_some() {
+            transfer
+                .sent
+                .retain(|_, sent| now.0.saturating_sub(sent.at.0) < timeout);
+            return self.rest(now, peer);
+        }
         let mut dead = now.0.saturating_sub(transfer.progress.0) >= NO_PROGRESS_MS
             || now >= transfer.limit(neighbor.rtt_ms);
         let hash = transfer.object.hash;
@@ -558,7 +616,8 @@ impl Fetcher {
                 .map_or(DEFAULT_RTT_MS, |n| n.rtt_ms);
             let timeout = REQUEST_TIMEOUT_MS.max(rtt.saturating_mul(4));
             // A request held back by a rate limit is retried within a second.
-            let held = (transfer.sent.len() < OUTSTANDING
+            let held = (transfer.busy.is_none()
+                && transfer.sent.len() < OUTSTANDING
                 && transfer.object.next_offset(&transfer.sent).is_some())
             .then(|| MonoMs(now.0 + 1_000));
             transfer

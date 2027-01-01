@@ -331,6 +331,68 @@ fn a_mangled_signature_does_not_shut_out_the_real_manifest() {
     assert!(holds(net.pending(1), revoked_item()));
 }
 
+/// Manifests anyone can make: well formed, hashed correctly, signed by no one.
+#[test]
+fn a_neighbor_that_offers_unsigned_manifests_is_demoted() {
+    let mut net = Net::line(1);
+    net.call(1, |spread, env| spread.link_up(env, 9));
+    for round in 1..=5 {
+        let mut forged = Signed::load("revoked");
+        // The lowest byte of `issued_at`.
+        forged.manifest[32] ^= round;
+        let body = notice(11, forged.hash());
+        net.call(1, |spread, env| spread.handle(env, 9, &body));
+        net.run(500);
+        let asked = net
+            .strays
+            .iter()
+            .any(|(_, _, body)| body[0] == 0x62 && body[1..33] == forged.hash());
+        // Three failures demote; then one hint every five minutes is followed.
+        assert_eq!(asked, round <= 4, "round {round}");
+        serve_once(&mut net, &forged);
+        net.run(3_000);
+    }
+    assert!(net.pending(1).is_empty());
+}
+
+#[test]
+fn what_an_overloaded_neighbor_did_accept_is_kept() {
+    let mut net = Net::line(1);
+    net.call(1, |spread, env| spread.link_up(env, 9));
+    let hash = [5_u8; 32];
+    let chunk = |offset: u32| {
+        let mut body = vec![0x63];
+        body.extend_from_slice(&hash);
+        body.extend_from_slice(&offset.to_le_bytes());
+        body.extend_from_slice(&2_880_u32.to_le_bytes());
+        body.extend_from_slice(&[0; 960]);
+        body
+    };
+    let mut busy = vec![0x65];
+    busy.extend_from_slice(&hash);
+    busy.extend_from_slice(&1_920_u32.to_le_bytes());
+    busy.extend_from_slice(&500_u16.to_le_bytes());
+    let clue = notice(11, hash);
+    net.call(1, |spread, env| spread.handle(env, 9, &clue));
+    // The first chunk tells the length, and two more are asked for at once.
+    let (first, second) = (chunk(0), chunk(960));
+    net.call(1, |spread, env| spread.handle(env, 9, &first));
+    net.run(100);
+    net.strays.clear();
+    // The refusal of the third overtakes the answer to the second.
+    net.call(1, |spread, env| spread.handle(env, 9, &busy));
+    net.call(1, |spread, env| spread.handle(env, 9, &second));
+    assert_eq!(net.discarded(1, Discard::PageUnsolicited), 0);
+    net.run(2_000);
+    let asked: Vec<&[u8]> = net
+        .strays
+        .iter()
+        .filter(|(_, _, body)| body[0] == 0x62)
+        .map(|(_, _, body)| &body[33..37])
+        .collect();
+    assert_eq!(asked, [&1_920_u32.to_le_bytes()[..]]);
+}
+
 #[test]
 fn forged_manifests_restrict_nothing() {
     for name in [
@@ -409,12 +471,20 @@ fn version_hints_ask_for_one_refresh_and_a_false_one_is_not_believed() {
     assert_eq!(net.discarded(2, Discard::HintWindow), 1);
     net.run(31_000);
     assert_eq!(net.hosts[&2].refreshes, 1);
-    // The refresh brought nothing newer.
-    net.call(2, |spread, env| spread.refresh_done(env));
+    // An unreachable control plane proves nothing.
+    net.call(2, |spread, env| spread.refresh_done(env, false));
     net.run(60_000);
     net.call(2, |spread, env| spread.handle(env, 1, &near));
     net.run(91_000);
-    assert_eq!(net.hosts[&2].refreshes, 1);
+    assert_eq!(net.hosts[&2].refreshes, 2);
+    // The refresh brought nothing newer, and reconnecting changes nothing.
+    net.call(2, |spread, env| spread.refresh_done(env, true));
+    net.call(2, |spread, env| spread.link_down(env, 1));
+    net.call(2, |spread, env| spread.link_up(env, 1));
+    net.run(60_000);
+    net.call(2, |spread, env| spread.handle(env, 1, &near));
+    net.run(91_000);
+    assert_eq!(net.hosts[&2].refreshes, 2);
 }
 
 #[test]

@@ -70,8 +70,11 @@ pub(crate) struct Transfer {
     pub object: Object,
     pub sent: BTreeMap<u32, Sent>,
     pub started: MonoMs,
-    /// The last valid PageResp.
+    /// The last valid PageResp or PageBusy.
     pub progress: MonoMs,
+    /// The provider is overloaded: nothing more is asked, and the slot is
+    /// given up once the requests it did take are answered. When to resume.
+    pub busy: Option<MonoMs>,
     /// Chunks of every object of this transfer whose length is known.
     pub packets: u64,
 }
@@ -84,6 +87,7 @@ impl Transfer {
             sent: BTreeMap::new(),
             started: now,
             progress: now,
+            busy: None,
             packets: 0,
         };
         transfer.switch(object);

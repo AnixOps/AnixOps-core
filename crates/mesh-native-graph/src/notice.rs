@@ -13,6 +13,10 @@ use crate::{
 
 /// The widest version step above the adopted graph (§11.2).
 const VERSION_WINDOW: u64 = 1 << 20;
+/// Record bytes of both tables at their limits (§11.2). More cannot be valid,
+/// whatever the page count, and is refused before any page is fetched.
+const MAX_RESTRICTION_BYTES: u64 = 4096 * 17 + 1024 * 25 + 4096 * 12;
+const PAGE_HEADER_LEN: u64 = 5;
 
 /// The revocations and suspensions of one verified manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -65,6 +69,13 @@ pub fn check_source_manifest(
         .verify(&manifest.signing_message(), manifest.ca_signature())
         .map_err(|_| GraphError::CaSignature)?;
     check_root_signature(enrollment, &manifest)?;
+    let records: u64 = manifest
+        .restriction_pages()
+        .map(|item| u64::from(item.len).saturating_sub(PAGE_HEADER_LEN))
+        .sum();
+    if records > MAX_RESTRICTION_BYTES {
+        return Err(GraphError::SizeLimit);
+    }
     Ok(manifest)
 }
 

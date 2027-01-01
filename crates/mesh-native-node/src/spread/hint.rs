@@ -23,12 +23,13 @@ const PENALTY_MS: u64 = 3_600_000;
 struct Link {
     send_at: MonoMs,
     received: Option<MonoMs>,
-    ignored_until: MonoMs,
 }
 
 #[derive(Default)]
 pub(crate) struct Hint {
     links: BTreeMap<u32, Link>,
+    /// Neighbors not believed until then. Reconnecting does not clear it.
+    ignored: BTreeMap<u32, MonoMs>,
     /// Versions neighbors claimed since the last refresh request.
     claims: BTreeMap<u32, u64>,
     /// Those behind the refresh that is running.
@@ -45,7 +46,6 @@ impl Hint {
         self.links.entry(peer).or_insert(Link {
             send_at,
             received: None,
-            ignored_until: MonoMs(0),
         });
     }
 
@@ -62,7 +62,12 @@ impl Hint {
         let soon = link
             .received
             .is_some_and(|at| env.now.0.saturating_sub(at.0) < RECEIVE_INTERVAL_MS);
-        if soon || link.ignored_until > env.now {
+        if soon
+            || self
+                .ignored
+                .get(&peer)
+                .is_some_and(|&until| until > env.now)
+        {
             return out.count(Discard::HintRate);
         }
         link.received = Some(env.now);
@@ -95,7 +100,7 @@ impl Hint {
             .iter()
             .filter(|item| item.kind == PageKind::Members && item.first_id <= node)
             .map(|item| item.index)
-            .last();
+            .next_back();
         let Some(page) = page else {
             return self.want(env);
         };
@@ -111,20 +116,19 @@ impl Hint {
         out.push(SpreadOutput::PageRefresh { node });
     }
 
-    /// The refresh asked for has ended. A neighbor that claimed more than it
-    /// brought is not believed for an hour.
-    pub fn refresh_done(&mut self, env: &SpreadEnv<'_>) {
+    /// The refresh asked for has ended. A neighbor that claimed more than an
+    /// answer brought is not believed for an hour; no answer proves nothing.
+    pub fn refresh_done(&mut self, env: &SpreadEnv<'_>, answered: bool) {
         for (peer, claimed) in std::mem::take(&mut self.asked) {
-            if env.state.max_version < claimed {
-                if let Some(link) = self.links.get_mut(&peer) {
-                    link.ignored_until = MonoMs(env.now.0 + PENALTY_MS);
-                }
+            if answered && env.state.max_version < claimed {
+                self.ignored.insert(peer, MonoMs(env.now.0 + PENALTY_MS));
             }
         }
     }
 
     pub fn tick(&mut self, env: &mut SpreadEnv<'_>, out: &mut Outputs) {
         let now = env.now;
+        self.ignored.retain(|_, until| *until > now);
         let version = env.state.max_version;
         let mut hash = [0; 16];
         hash.copy_from_slice(&env.graph.manifest().hash()[..16]);
