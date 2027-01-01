@@ -154,6 +154,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 session: index.get(),
                 src_node: src,
             },
+            // A connection admits its own initiations (§7.2).
+            #[cfg(feature = "tcp")]
+            Origin::Stream(..) => return,
         };
         let Some(ingress) = source.ingress_key(env.now, None) else {
             return;
@@ -176,6 +179,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
                     let to = match origin {
                         Origin::Udp(_) => 0,
                         Origin::Relay { src, .. } => src,
+                        #[cfg(feature = "tcp")]
+                        Origin::Stream(..) => return,
                     };
                     self.dispatch(env, to, origin.path(), reply.to_vec());
                     return;
