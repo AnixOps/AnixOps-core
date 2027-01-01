@@ -58,9 +58,8 @@ impl<'a> Frame<'a> {
 
     /// The waypoints, in order.
     pub fn route(&self) -> impl Iterator<Item = u32> + 'a {
-        self.route
-            .chunks_exact(4)
-            .filter_map(|id| <[u8; 4]>::try_from(id).ok().map(u32::from_le_bytes))
+        let (ids, _) = self.route.as_chunks::<4>();
+        ids.iter().map(|id| u32::from_le_bytes(*id))
     }
 
     pub fn route_len(&self) -> u8 {
