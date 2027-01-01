@@ -74,6 +74,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(peer) = self.peers.get_mut(node) else {
             return Err(SendError::UnknownPeer);
         };
+        peer.last_data = Some(env.now);
+        self.latest_data = Some(env.now);
         // A queued packet opens its flow when it leaves.
         if peer.has_current(env.now) {
             self.filter.track(env.now, &checked)?;
@@ -208,6 +210,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             .receive(env.now, datagram, MAX_DATAGRAM, connection)
             .ok()?;
         let after = peer.sessions.slot(env.now, index);
+        note_heard(peer, origin, received.newest, env.now);
         let confirmed = before == Some(Slot::Next);
         if confirmed {
             peer.connect = false;
@@ -264,6 +267,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
             // peer that carried the packet (§§4.5 and 12.2).
             DataPayload::Ip(body) => {
                 if self.admits(env.now, (node, index), body) {
+                    self.latest_data = Some(env.now);
+                    if let Some(peer) = self.peers.get_mut(node) {
+                        peer.last_data = Some(env.now);
+                    }
                     self.event(Event::Packet {
                         peer: node,
                         packet: body.to_vec(),
@@ -299,14 +306,19 @@ impl<D: PeerDirectory> Manager<'_, D> {
         match (kind, body) {
             // Address validation speaks about a direct path, so a forwarded
             // AddrPing or AddrPong means nothing.
-            (Some(Scope::Session), [ADDR_PING, id @ .., _flags]) => {
+            (Some(Scope::Session), [ADDR_PING, id @ .., flags]) => {
                 match (from, <[u8; 8]>::try_from(id)) {
-                    (Some(from), Ok(id)) => self.answer_ping(env, node, index, id, from),
+                    (Some(from), Ok(id)) => {
+                        self.answer_ping(env, node, index, id, from);
+                        self.ping_event(node, origin, flags & 1 != 0);
+                    }
                     _ => self.count_drop(LinkDrop::ControlType),
                 }
             }
             // The endpoint tracker has already read it.
-            (Some(Scope::Session), [ADDR_PONG, ..]) if from.is_some() => {}
+            (Some(Scope::Session), [ADDR_PONG, ..]) if from.is_some() => {
+                self.pong_event(node, origin, body);
+            }
             (Some(Scope::Session), [SESSION_CLOSE, _reason]) => {
                 self.close(node, index);
                 return true;
@@ -316,6 +328,33 @@ impl<D: PeerDirectory> Manager<'_, D> {
             _ => self.count_drop(LinkDrop::ControlType),
         }
         false
+    }
+
+    /// For the probing layer: only datagrams speak about direct paths.
+    fn ping_event(&mut self, peer: u32, origin: Origin, supplement: bool) {
+        if let (true, Origin::Udp(from)) = (self.config.probe_events, origin) {
+            self.event(Event::DirectPing {
+                peer,
+                from,
+                supplement,
+            });
+        }
+    }
+
+    fn pong_event(&mut self, peer: u32, origin: Origin, body: &[u8]) {
+        let (true, Origin::Udp(from)) = (self.config.probe_events, origin) else {
+            return;
+        };
+        let tx_id = body.get(1..9).and_then(|id| <[u8; 8]>::try_from(id).ok());
+        let observed = body.get(9..).and_then(crate::nat::observed_address);
+        if let (Some(tx_id), Some(observed)) = (tx_id, observed) {
+            self.event(Event::DirectPong {
+                peer,
+                from,
+                tx_id: u64::from_le_bytes(tx_id),
+                observed,
+            });
+        }
     }
 
     fn control_event(&mut self, peer: u32, relayed: bool, body: &[u8]) {
@@ -348,7 +387,13 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// A control message to one carrier address, whatever the session's path:
     /// for address validation (§4.4). A session on a connection has only that
     /// one place to send to.
-    fn send_on_address(&mut self, env: &mut Env<'_>, node: u32, body: &[u8], to: SocketAddr) {
+    pub(super) fn send_on_address(
+        &mut self,
+        env: &mut Env<'_>,
+        node: u32,
+        body: &[u8],
+        to: SocketAddr,
+    ) {
         let mtu = self.config.datagram_mtu;
         let Some(peer) = self.peers.get_mut(node) else {
             return;
@@ -392,7 +437,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
             .get_mut(node)
             .and_then(|peer| peer.meta.get_mut(&index))
             .is_some_and(|meta| meta.admit_pong(env.now, u64::from_le_bytes(id)));
-        if !admitted {
+        // The node-wide reply budget of §8.8 holds over all sessions.
+        if !admitted || !self.replies.admit_pong(env.now) {
             return;
         }
         let mut body = [0; 28];
@@ -414,7 +460,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     /// Closes sessions whose peer certificate ran out (§2.5), also when a packet
     /// comes before the timer.
-    fn close_expired(&mut self, now: MonoMs, node: u32) {
+    pub(super) fn close_expired(&mut self, now: MonoMs, node: u32) {
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
@@ -453,6 +499,15 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
         self.settle(env.now, node);
         self.maybe_start(env, node);
+    }
+}
+
+/// Which way the peer was last heard, for path switching (§8.7).
+fn note_heard(peer: &mut Peer<'_>, origin: Origin, newest: bool, now: MonoMs) {
+    match origin {
+        Origin::Udp(_) => peer.direct_heard = Some(now),
+        Origin::Relay { hop, .. } if newest => peer.relay_heard = Some((hop, now)),
+        _ => {}
     }
 }
 

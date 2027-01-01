@@ -22,6 +22,7 @@ mod inner;
 mod link;
 mod local;
 mod manager;
+pub mod nat;
 mod peer;
 mod source;
 #[cfg(feature = "tcp")]

@@ -173,6 +173,15 @@ impl SourceIndex {
         self.registrants.get(&ip).into_iter().flatten().copied()
     }
 
+    /// Whether `ip` is a registered, session or verified address of a member
+    /// (§8.1 point 1(a)).
+    pub(crate) fn knows_ip(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.registrants.contains_key(&ip)
+            || self.session_addresses.contains_key(&ip)
+            || self.verified.values().any(|list| list.contains(&ip))
+    }
+
     fn is_verified(&self, node_id: u32, ip: IpAddr) -> bool {
         self.verified
             .get(&node_id)

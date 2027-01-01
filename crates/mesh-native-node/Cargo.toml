@@ -7,13 +7,15 @@ repository.workspace = true
 description = "Networking layer of the native mesh protocol."
 
 [features]
-default = ["udp", "tcp"]
+default = ["udp", "tcp", "portmap"]
 # The UDP carrier on the tokio runtime (§7.2). Without it the crate holds only
 # the caller-driven protocol state machine.
 udp = ["dep:tokio"]
 # The TCP carrier (§7.2): framing and connection limits in the manager, and the
 # sockets too when `udp` provides the runtime node.
 tcp = ["tokio?/io-util", "tokio?/sync"]
+# The socket side of the port mapping client (§8.2).
+portmap = ["udp"]
 
 [dependencies]
 mesh-native-core = { path = "../mesh-native-core" }
@@ -22,4 +24,5 @@ mesh-native-graph = { path = "../mesh-native-graph" }
 tokio = { version = "1", default-features = false, features = ["net", "time", "rt", "macros"], optional = true }
 
 [dev-dependencies]
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast"] }
 tokio = { version = "1", default-features = false, features = ["net", "time", "rt", "macros"] }

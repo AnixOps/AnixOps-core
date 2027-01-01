@@ -23,7 +23,7 @@
 | cargo | cc | `mitm-anixops-sys` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | chacha20poly1305 | `inbound-shadowsocks`、`mesh-native-core`、`outbound-mieru`、`outbound-shadowsocks` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入）；原生握手与传输的 AEAD |
 | cargo | crc32fast | `inbound-vmess`、`outbound-vmess` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | ed25519-dalek | `mesh-native-graph` | BSD-3-Clause | 原生证书与网络图的 Ed25519 公钥子群准入与严格单签验证（§2.2、§11.2） |
+| cargo | ed25519-dalek | `mesh-native-graph`、`mesh-native-node` | BSD-3-Clause | 原生证书与网络图的 Ed25519 公钥子群准入与严格单签验证（§2.2、§11.2）；`mesh-native-node` 仅作开发依赖，测试里为 CandidateSet 签名（§8.4） |
 | cargo | etherparse | `engine-embedded`、`netstack-smoltcp` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | flate2 | `engine-embedded` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | futures | `engine-embedded`、`inbound-iwan`、`netstack-smoltcp`、`outbound-trojan`、`outbound-vless`、`transport-ws` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |

@@ -209,7 +209,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             .collect()
     }
 
-    fn may_route(&self, node: u32, hop: u32) -> bool {
+    pub(super) fn may_route(&self, node: u32, hop: u32) -> bool {
         let own = self.identity.node_id.get();
         node != own
             && hop != own

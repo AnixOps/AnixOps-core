@@ -1,6 +1,6 @@
 //! Per-peer state of the session manager.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
@@ -16,14 +16,11 @@ use crate::control::Budget;
 #[cfg(feature = "tcp")]
 use crate::link::ConnectionId;
 use crate::link::Path;
+use crate::nat::ReplyWindow;
 use crate::{NodeConfig, PeerGrant};
 
 /// Sessions close this long after the certificate expires (§2.5).
 const EXPIRY_GRACE_SECS: u64 = 300;
-/// AddrPong budget of one session (§8.1A).
-const PONG_WINDOW_MS: u64 = 10_000;
-const PONGS_PER_WINDOW: usize = 32;
-const PONGS_PER_ID: usize = 2;
 
 /// How a session was set up, which is where it sends without a configured
 /// next hop.
@@ -99,7 +96,8 @@ pub(crate) struct SessionMeta {
     pub reportable: bool,
     /// The peer's certificate stops counting here (§2.5).
     pub ends: MonoMs,
-    pongs: VecDeque<(MonoMs, u64)>,
+    /// AddrPong budget of this session (§8.1A).
+    pongs: ReplyWindow,
 }
 
 impl SessionMeta {
@@ -120,25 +118,13 @@ impl SessionMeta {
             link,
             grant,
             reportable,
-            pongs: VecDeque::new(),
+            pongs: ReplyWindow::default(),
         }
     }
 
     /// Charges one AddrPong for `tx_id` if the budget allows it.
     pub fn admit_pong(&mut self, now: MonoMs, tx_id: u64) -> bool {
-        while self
-            .pongs
-            .front()
-            .is_some_and(|(at, _)| now.0.saturating_sub(at.0) >= PONG_WINDOW_MS)
-        {
-            self.pongs.pop_front();
-        }
-        let same = self.pongs.iter().filter(|(_, id)| *id == tx_id).count();
-        if self.pongs.len() >= PONGS_PER_WINDOW || same >= PONGS_PER_ID {
-            return false;
-        }
-        self.pongs.push_back((now, tx_id));
-        true
+        self.pongs.admit_pong(now, tx_id)
     }
 }
 
@@ -163,6 +149,12 @@ pub(crate) struct Peer<'key> {
     pub control: Budget,
     /// The endpoint of the latest current session.
     pub endpoint: Option<SocketAddr>,
+    /// The last inner packet to or from this peer.
+    pub last_data: Option<MonoMs>,
+    /// The last authenticated datagram straight from this peer.
+    pub direct_heard: Option<MonoMs>,
+    /// The link peer its packets last came through, and when.
+    pub relay_heard: Option<(u32, MonoMs)>,
     pub window_ends: MonoMs,
     /// No new attempt for traffic before this, after a failed window.
     pub quiet_until: MonoMs,
@@ -190,6 +182,9 @@ impl Peer<'_> {
             cookie: None,
             control: Budget::default(),
             endpoint: None,
+            last_data: None,
+            direct_heard: None,
+            relay_heard: None,
             window_ends: MonoMs::default(),
             quiet_until: MonoMs::default(),
             hold_until: MonoMs::default(),
