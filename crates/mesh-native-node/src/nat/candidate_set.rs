@@ -109,7 +109,9 @@ impl CandidateSet {
             return None;
         }
         let candidates = bytes[HEADER..HEADER + count * ITEM]
-            .chunks_exact(ITEM)
+            .as_chunks::<ITEM>()
+            .0
+            .iter()
             .map(|item| {
                 Some(Candidate {
                     kind: CandidateKind::from_byte(item[0])?,
