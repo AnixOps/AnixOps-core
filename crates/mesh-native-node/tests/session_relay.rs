@@ -42,6 +42,7 @@ impl Trio {
         let now = net.now;
         assert!(net.nodes[2].run(now, |manager, env| manager.connect(env, B)));
         net.run_for(1_000);
+        let now = net.now;
         assert!(net.nodes[0].run(now, |manager, env| manager.set_next_hop(env, C, Some(B))));
         net
     }
