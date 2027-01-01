@@ -89,30 +89,55 @@ pub enum InitiatorTransport {
 }
 
 /// A network's bounded pool of pending initiations across all destinations and carriers.
-pub struct PendingInitiations(Slots<(NonZeroU32, InitiatorTransport)>);
+pub struct PendingInitiations(Slots<(NonZeroU32, InitiatorTransport, bool)>);
 
 impl PendingInitiations {
     pub fn new(config: AdmissionConfig) -> Self {
         Self(Slots::new(config.pending_initiations))
     }
 
-    /// Acquire before starting Noise and keep the permit until completion or cancellation.
+    /// Rekeys a usable session. Acquire before starting Noise and keep the permit
+    /// until completion or cancellation.
     pub fn try_start(
         &mut self,
         peer: NonZeroU32,
         transport: InitiatorTransport,
     ) -> Option<InitiationPermit> {
-        let attempts = || self.0.active().map(|(attempt, _)| *attempt);
+        self.claim(peer, transport, false)
+    }
+
+    /// Like [`Self::try_start`] for a peer without a usable session. A quarter of
+    /// the pool stays free for rekeys, so unreachable peers cannot block them.
+    pub fn try_start_new(
+        &mut self,
+        peer: NonZeroU32,
+        transport: InitiatorTransport,
+    ) -> Option<InitiationPermit> {
+        let capacity = self.0.capacity();
+        let new = self.0.active().filter(|((_, _, new), _)| *new).count();
+        if new >= capacity - capacity / 4 {
+            return None;
+        }
+        self.claim(peer, transport, true)
+    }
+
+    fn claim(
+        &mut self,
+        peer: NonZeroU32,
+        transport: InitiatorTransport,
+        new: bool,
+    ) -> Option<InitiationPermit> {
+        let attempts = || self.0.active().map(|((id, t, _), _)| (*id, *t));
         if attempts().any(|a| a == (peer, transport))
             || attempts().filter(|(id, _)| *id == peer).count() >= 3
         {
             return None;
         }
-        self.0.claim((peer, transport), Known::Unknown)
+        self.0.claim((peer, transport, new), Known::Unknown)
     }
 }
 
-pub type InitiationPermit = Permit<(NonZeroU32, InitiatorTransport)>;
+pub type InitiationPermit = Permit<(NonZeroU32, InitiatorTransport, bool)>;
 
 /// Inbound connection quota for one TCP or QUIC carrier instance.
 /// Share the pool across that carrier's listeners.

@@ -6,6 +6,17 @@ license.workspace = true
 repository.workspace = true
 description = "Networking layer of the native mesh protocol."
 
+[features]
+default = ["udp"]
+# The UDP carrier on the tokio runtime (§7.2). Without it the crate holds only
+# the caller-driven protocol state machine.
+udp = ["dep:tokio"]
+
 [dependencies]
 mesh-native-core = { path = "../mesh-native-core" }
+mesh-native-driver = { path = "../mesh-native-driver" }
 mesh-native-graph = { path = "../mesh-native-graph" }
+tokio = { version = "1", default-features = false, features = ["net", "time", "rt", "macros"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["net", "time", "rt", "macros"] }
