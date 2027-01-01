@@ -57,14 +57,27 @@ fn an_earlier_session_endpoint_stays_verified() {
 }
 
 #[test]
+fn a_translated_or_connected_port_verifies_the_registered_ip() {
+    let mut index = index(&[(7, &[at(4000)]), (9, &[at(4000)])]);
+    // Seen only on a NAT port or a TCP source port, never on its listen port.
+    assert!(index.set_session(slot(1), 7, at(61000)));
+    index.remove_session(slot(1));
+    assert_eq!(udp(&index, 62000), Known::Member(7));
+    // A second member proved at the same IP makes it shared.
+    assert!(index.set_session(slot(2), 9, at(63000)));
+    index.remove_session(slot(2));
+    assert_eq!(udp(&index, 62000), Known::Shared(ip()));
+}
+
+#[test]
 fn squatting_a_registration_gains_nothing() {
     let mut index = index(&[(7, &[at(4000)]), (9, &[at(4000)])]);
     assert_eq!(udp(&index, 4000), Known::Shared(ip()));
-    assert!(index.record_verified(7, at(4000)));
+    assert!(index.record_verified(7, ip()));
     assert_eq!(udp(&index, 4000), Known::Member(7));
     assert_eq!(udp(&index, 4999), Known::Member(7));
     // The squatter proves only an address of its own.
-    assert!(index.record_verified(9, "192.0.2.99:4000".parse().unwrap()));
+    assert!(index.record_verified(9, "192.0.2.99".parse().unwrap()));
     assert_eq!(udp(&index, 4000), Known::Member(7));
 }
 
@@ -104,19 +117,21 @@ fn session_slots_are_bounded() {
 
 #[test]
 fn verified_addresses_are_bounded_and_registered_ones_survive() {
-    let mut index = index(&[(7, &[at(1)])]);
-    assert!(index.record_verified(7, at(1)));
-    let last = 2 * VERIFIED_PER_MEMBER as u16 + 2;
-    for port in 2..=last {
-        assert!(index.record_verified(7, at(port)));
+    let on = |host: u8| SocketAddr::new(IpAddr::from([198, 51, 100, host]), 4000);
+    let known = |index: &SourceIndex, host| index.classify(Source::Udp(on(host)));
+    let mut index = index(&[(7, &[on(1)])]);
+    assert!(index.record_verified(7, on(1).ip()));
+    let last = 2 * VERIFIED_PER_MEMBER as u8 + 2;
+    for host in 2..=last {
+        assert!(index.record_verified(7, on(host).ip()));
     }
-    index.set_members([(7, vec![at(1)]), (8, vec![at(1)])]);
-    assert_eq!(udp(&index, 9000), Known::Member(7));
-    // Port 2 was evicted, so registering it proves nothing; the newest stayed.
-    index.set_members([(7, vec![at(2)]), (8, vec![at(2)])]);
-    assert_eq!(udp(&index, 9000), Known::Shared(ip()));
-    index.set_members([(7, vec![at(last)]), (8, vec![at(last)])]);
-    assert_eq!(udp(&index, 9000), Known::Member(7));
+    index.set_members([(7, vec![on(1)]), (8, vec![on(1)])]);
+    assert_eq!(known(&index, 1), Known::Member(7));
+    // Host 2 was evicted, so registering it proves nothing; the newest stayed.
+    index.set_members([(7, vec![on(2)]), (8, vec![on(2)])]);
+    assert_eq!(known(&index, 2), Known::Shared(on(2).ip()));
+    index.set_members([(7, vec![on(last)]), (8, vec![on(last)])]);
+    assert_eq!(known(&index, last), Known::Member(7));
 }
 
 /// Admits one fragment and reports whether it took a reserved slot.

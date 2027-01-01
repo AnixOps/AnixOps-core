@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 
-/// The contract registers addresses without ports; no session uses this one.
+/// The contract registers addresses without ports, which classification ignores.
 const REGISTERED_PORT: u16 = 1;
 
 #[derive(Default)]
@@ -34,7 +34,7 @@ impl EndpointEvidence<'_> {
         index.set_members(members);
         for &(ip, peer, verified) in self.registered {
             if verified {
-                assert!(index.record_verified(peer, SocketAddr::new(ip, REGISTERED_PORT)));
+                assert!(index.record_verified(peer, ip));
             }
         }
         for (slot, &(address, peer)) in (1..).zip(self.sessions) {

@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
+use std::ops::RangeInclusive;
 
 use mesh_native_core::admission::{Known, Source, SourceClassifier};
 use mesh_native_graph::{Endpoint, Snapshot};
 
 /// Verified addresses retained for one member. A graph lists at most eight
-/// endpoints per member, so this keeps them all beside recent roaming.
+/// endpoints per member, so this keeps all their IPs beside recent roaming.
 pub const VERIFIED_PER_MEMBER: usize = 16;
 
 /// Members with retained verified addresses, the member limit of a graph.
@@ -36,21 +37,24 @@ impl From<SocketAddr> for Address {
 /// enabled members. Everything is in memory and bounded.
 pub struct SourceIndex {
     max_sessions: usize,
-    /// Enabled members and their registered endpoints.
-    members: BTreeMap<u32, BTreeSet<Address>>,
-    /// The same registrations as `(member, port)` by address.
-    registrants: BTreeMap<IpAddr, BTreeSet<(u32, u16)>>,
+    /// Enabled members and the IPs of their registered endpoints.
+    members: BTreeMap<u32, BTreeSet<IpAddr>>,
+    /// The same registrations by IP.
+    registrants: BTreeMap<IpAddr, BTreeSet<u32>>,
     /// Held sessions by local receiver index.
     sessions: BTreeMap<NonZeroU32, (u32, Address)>,
     /// The same sessions as `(port, member, index)` by address.
     session_addresses: BTreeMap<IpAddr, BTreeSet<(u16, u32, NonZeroU32)>>,
-    /// Addresses a member answered from or held a session on, oldest first.
-    verified: BTreeMap<u32, Vec<Address>>,
+    /// IPs a member answered from or held a session on, oldest first. Ports are
+    /// left out: behind a NAT, or over TCP and QUIC, the port a member is seen
+    /// on need not be the one it registers.
+    verified: BTreeMap<u32, Vec<IpAddr>>,
 }
 
 impl SourceIndex {
-    /// `max_sessions` bounds held session slots: the platform's session limit
-    /// times the current, previous and standby slots.
+    /// `max_sessions` bounds held session slots: the platform's peer session
+    /// limit times six, for one `current`, one `previous` and up to four
+    /// `standby` slots per peer (§3.10).
     pub fn new(max_sessions: usize) -> Self {
         Self {
             max_sessions,
@@ -63,7 +67,7 @@ impl SourceIndex {
     }
 
     /// Takes members and endpoints from the loaded pages of an adopted graph.
-    /// Call it after every adoption and page load.
+    /// Call it after every adoption and after every batch of page loads.
     pub fn update_graph(&mut self, snapshot: &Snapshot) {
         self.set_members(snapshot.active_members().map(|record| {
             let endpoints = record.endpoints.iter().filter_map(socket_address);
@@ -82,17 +86,17 @@ impl SourceIndex {
         self.registrants.clear();
         for (node_id, endpoints) in members {
             let registered = self.members.entry(node_id).or_default();
-            for address in endpoints.into_iter().map(Address::from) {
-                registered.insert(address);
-                let at_ip = self.registrants.entry(address.ip).or_default();
-                at_ip.insert((node_id, address.port));
+            for ip in endpoints.into_iter().map(|at| at.ip().to_canonical()) {
+                registered.insert(ip);
+                self.registrants.entry(ip).or_default().insert(node_id);
             }
         }
     }
 
     /// Records or moves the endpoint of a `current`, `previous` or `standby`
     /// session. Do not report a session still awaiting confirmation, and report
-    /// a new endpoint only after it passed address validation (§4.4). Returns
+    /// a new endpoint only after it passed address validation (§4.4). A session
+    /// carried in forwarded frames has no address and is not reported. Returns
     /// false, changing nothing, when a new session exceeds the bound.
     pub fn set_session(&mut self, index: NonZeroU32, peer: u32, endpoint: SocketAddr) -> bool {
         if !self.sessions.contains_key(&index) && self.sessions.len() >= self.max_sessions {
@@ -104,7 +108,7 @@ impl SourceIndex {
         let at_ip = self.session_addresses.entry(address.ip).or_default();
         at_ip.insert((address.port, peer, index));
         // An address that was a session endpoint stays verified (§3.7).
-        self.record_verified(peer, endpoint);
+        self.record_verified(peer, address.ip);
         true
     }
 
@@ -121,11 +125,11 @@ impl SourceIndex {
         }
     }
 
-    /// Records that an `AddrPong` inside a session with `peer` matched an
-    /// `AddrPing` sent to `endpoint` (§§4.4, 8.1A). Beyond the per-member bound
-    /// the oldest address that is not a registered endpoint goes first. Returns
+    /// Records that an `AddrPong` inside a session with `peer` arrived from `ip`
+    /// and matched an `AddrPing` sent there (§§4.4, 8.1A). Beyond the per-member
+    /// bound the oldest IP without a registered endpoint goes first. Returns
     /// false if no room can be made for a further member.
-    pub fn record_verified(&mut self, peer: u32, endpoint: SocketAddr) -> bool {
+    pub fn record_verified(&mut self, peer: u32, ip: IpAddr) -> bool {
         if !self.verified.contains_key(&peer) && self.verified.len() >= MAX_VERIFIED_MEMBERS {
             let mut held = self.verified.keys().copied();
             let Some(gone) = held.find(|id| !self.members.contains_key(id)) else {
@@ -133,10 +137,10 @@ impl SourceIndex {
             };
             self.verified.remove(&gone);
         }
-        let address = Address::from(endpoint);
+        let ip = ip.to_canonical();
         let registered = self.members.get(&peer);
         let list = self.verified.entry(peer).or_default();
-        if let Some(at) = list.iter().position(|held| *held == address) {
+        if let Some(at) = list.iter().position(|held| *held == ip) {
             list.remove(at);
         } else if list.len() >= VERIFIED_PER_MEMBER {
             let spare = list
@@ -144,50 +148,50 @@ impl SourceIndex {
                 .position(|held| !registered.is_some_and(|set| set.contains(held)));
             list.remove(spare.unwrap_or(0));
         }
-        list.push(address);
+        list.push(ip);
         true
     }
 
-    /// `(port, member)` of held sessions at `ip` belonging to enabled members.
-    fn session_peers(&self, ip: IpAddr) -> impl Iterator<Item = (u16, u32)> + '_ {
+    /// Enabled members with a held session at `ip`, on `ports` only.
+    fn session_peers(
+        &self,
+        ip: IpAddr,
+        ports: RangeInclusive<u16>,
+    ) -> impl Iterator<Item = u32> + '_ {
+        let first = (*ports.start(), 0, NonZeroU32::MIN);
+        let last = (*ports.end(), u32::MAX, NonZeroU32::MAX);
         self.session_addresses
             .get(&ip)
             .into_iter()
-            .flatten()
-            .filter(|(_, peer, _)| self.members.contains_key(peer))
-            .map(|&(port, peer, _)| (port, peer))
+            .flat_map(move |at_ip| at_ip.range(first..=last))
+            .map(|&(_, peer, _)| peer)
+            .filter(move |peer| self.members.contains_key(peer))
     }
 
-    /// `(member, port)` of the endpoints registered at `ip`.
-    fn registered_at(&self, ip: IpAddr) -> impl Iterator<Item = (u32, u16)> + '_ {
+    /// Enabled members with an endpoint registered at `ip`.
+    fn registered_at(&self, ip: IpAddr) -> impl Iterator<Item = u32> + '_ {
         self.registrants.get(&ip).into_iter().flatten().copied()
     }
 
-    fn is_verified(&self, node_id: u32, address: Address) -> bool {
+    fn is_verified(&self, node_id: u32, ip: IpAddr) -> bool {
         self.verified
             .get(&node_id)
-            .is_some_and(|list| list.contains(&address))
+            .is_some_and(|list| list.contains(&ip))
     }
 
     /// In order: sessions at the exact address; sessions at the IP together
     /// with verified registrations there; all registrations there. The first
     /// level with evidence decides, and two members at one level share the IP.
-    fn classify_address(&self, address: Address) -> Known {
-        let ip = address.ip;
-        let exact = self
-            .session_peers(ip)
-            .filter(|&(port, _)| port == address.port)
-            .map(|(_, peer)| peer);
-        if let Some(known) = owner(ip, exact) {
+    fn classify_address(&self, Address { ip, port }: Address) -> Known {
+        if let Some(known) = owner(ip, self.session_peers(ip, port..=port)) {
             return known;
         }
+        let held = self.session_peers(ip, 0..=u16::MAX);
         let verified = self
             .registered_at(ip)
-            .filter(|&(node_id, port)| self.is_verified(node_id, Address { ip, port }))
-            .map(|(node_id, _)| node_id);
-        let held = self.session_peers(ip).map(|(_, peer)| peer);
-        owner(ip, verified.chain(held))
-            .or_else(|| owner(ip, self.registered_at(ip).map(|(node_id, _)| node_id)))
+            .filter(|&node_id| self.is_verified(node_id, ip));
+        owner(ip, held.chain(verified))
+            .or_else(|| owner(ip, self.registered_at(ip)))
             .unwrap_or(Known::Unknown)
     }
 }
