@@ -56,6 +56,9 @@ impl TcpOutbound for Record {
     fn connect<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxStream>> {
         Box::pin(async move {
             self.seen.lock().unwrap().push(format!("tcp {target}"));
+            if self.name == "test-refuse" {
+                return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+            }
             let (client, _server) = tokio::io::duplex(64);
             Ok(Box::new(client) as BoxStream)
         })
@@ -212,5 +215,180 @@ fn the_config_carries_redirects_and_rejects_bad_ones() {
     ] {
         let error = EmbeddedRuntime::from_json(config(bad).as_bytes()).err();
         assert!(error.is_some(), "{bad} was accepted");
+    }
+}
+
+/// A routed dispatcher whose global target is the node `office-vpn`, with
+/// `10.9.0.0/16` in that node's mesh network.
+fn global_dispatcher(direct: &Arc<Record>, node: &Arc<Record>, redirects: &[&str]) -> Dispatcher {
+    let nodes = BTreeMap::from([(
+        "office-vpn".to_string(),
+        node.clone() as Arc<dyn TcpOutbound>,
+    )]);
+    let spec = RoutingSpec {
+        rules: vec![
+            "IP-CIDR,10.8.0.0/16,REJECT".to_string(),
+            "FINAL,office-vpn".to_string(),
+        ],
+        groups: Vec::new(),
+    };
+    let routed = RoutedOutbound::new(&spec, direct.clone(), nodes).unwrap();
+    routed.set_mesh_routes(Arc::new(|address: std::net::IpAddr| {
+        address
+            .to_string()
+            .starts_with("10.9.")
+            .then(|| "office-vpn".to_string())
+    }));
+    let dispatcher = Dispatcher::routed(Arc::new(routed)).with_redirects(table(redirects));
+    dispatcher.set_mode(Mode::Global);
+    dispatcher
+}
+
+#[test]
+fn a_direct_line_goes_direct_whatever_the_mode_and_rules_say() {
+    runtime().block_on(async {
+        let direct = Record::named("test-direct");
+        let node = Record::named("test-node");
+        let dispatcher = global_dispatcher(
+            &direct,
+            &node,
+            &[
+                "IP-CIDR,203.0.113.10/32,10.8.0.5,direct",
+                "IP-CIDR,203.0.113.11/32,10.9.0.5,direct",
+                "IP-CIDR,203.0.113.12/32,10.8.0.6",
+            ],
+        );
+        for mode in [Mode::Global, Mode::Rule] {
+            dispatcher.set_mode(mode);
+            let _tcp = dispatcher
+                .connect_flow(&ip("203.0.113.10:443"), None)
+                .await
+                .unwrap();
+            let _udp = dispatcher
+                .open_udp_flow(&ip("203.0.113.10:7000"), None)
+                .await
+                .unwrap();
+            let list = dispatcher.tracker().connections();
+            assert_eq!(list.active[0].rule, "REDIRECT-DIRECT");
+            assert_eq!(list.active[0].chain, ["DIRECT"]);
+            assert_eq!(list.active[0].outbound, "DIRECT");
+        }
+        assert_eq!(
+            direct.seen(),
+            [
+                "tcp 10.8.0.5:443",
+                "udp 10.8.0.5:7000",
+                "tcp 10.8.0.5:443",
+                "udp 10.8.0.5:7000",
+            ]
+        );
+        assert!(node.seen().is_empty());
+
+        // A mesh address keeps its network; a plain line follows the mode.
+        dispatcher.set_mode(Mode::Global);
+        let _mesh = dispatcher
+            .connect_flow(&ip("203.0.113.11:443"), None)
+            .await
+            .unwrap();
+        let _plain = dispatcher
+            .connect_flow(&ip("203.0.113.12:443"), None)
+            .await
+            .unwrap();
+        assert_eq!(node.seen(), ["tcp 10.9.0.5:443", "tcp 10.8.0.6:443"]);
+        assert_eq!(direct.seen().len(), 4);
+    });
+}
+
+#[test]
+fn every_line_counts_its_hits_failures_and_last_result() {
+    runtime().block_on(async {
+        let direct = Record::named("test-refuse");
+        let node = Record::named("test-node");
+        let dispatcher = global_dispatcher(
+            &direct,
+            &node,
+            &[
+                "DST-PORT,7000,10.8.0.5,direct",
+                "DST-PORT,8000,10.9.0.5",
+                "DST-PORT,9000,10.8.0.5",
+            ],
+        );
+        assert!(dispatcher
+            .connect_flow(&ip("203.0.113.10:7000"), None)
+            .await
+            .is_err());
+        // More than the closed list keeps.
+        for _ in 0..200 {
+            drop(
+                dispatcher
+                    .connect_flow(&ip("203.0.113.10:8000"), None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let answer = control(&dispatcher, r#"{"cmd":"redirects"}"#);
+        let lines = answer["redirects"].as_array().unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["line"], "DST-PORT,7000,10.8.0.5,direct");
+        assert_eq!(lines[0]["direct"], true);
+        assert_eq!(lines[0]["hits"], 1);
+        assert_eq!(lines[0]["failures"], 1);
+        assert!(lines[0]["last_error"].is_string());
+        assert!(lines[0]["last_at_ms"].as_u64().unwrap() > 0);
+        assert_eq!(lines[1]["direct"], false);
+        assert_eq!(lines[1]["hits"], 200);
+        assert_eq!(lines[1]["failures"], 0);
+        assert!(lines[1]["last_error"].is_null());
+        assert!(lines[1]["last_at_ms"].is_u64());
+        assert_eq!(lines[2]["hits"], 0);
+        assert!(lines[2]["last_at_ms"].is_null());
+    });
+}
+
+fn control(dispatcher: &Dispatcher, request: &str) -> serde_json::Value {
+    let answer = engine_embedded::control::handle(dispatcher, request.as_bytes()).unwrap();
+    serde_json::from_slice(&answer).unwrap()
+}
+
+#[test]
+fn probe_target_reports_whether_a_destination_answers() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = listener.local_addr().unwrap().port();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let node = Record::named("test-refuse");
+    let dispatcher = Dispatcher::single(node.clone())
+        .with_redirects(table(&["IP-CIDR,203.0.113.10/32,127.0.0.1"]));
+    let probe = |host: &str, port: u16, extra: &str| {
+        control(
+            &dispatcher,
+            &format!(r#"{{"cmd":"probe_target","host":"{host}","port":{port}{extra}}}"#),
+        )
+    };
+
+    let answer = probe("127.0.0.1", open, "");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(answer["error"].is_null());
+    assert!(answer["elapsed_ms"].is_u64());
+    let answer = probe("127.0.0.1", closed, r#","timeout_ms":2000"#);
+    assert_eq!(answer["ok"], false);
+    assert!(answer["error"].is_string());
+
+    // Normal routing: the redirect applies and the outbound refuses.
+    let answer = probe("203.0.113.10", open, r#","direct":false"#);
+    assert_eq!(answer["ok"], false);
+    assert_eq!(node.seen(), [format!("tcp 127.0.0.1:{open}")]);
+
+    // Nothing is listed or counted.
+    let list = dispatcher.tracker().connections();
+    assert!(list.active.is_empty() && list.closed.is_empty());
+    assert_eq!(dispatcher.redirect_status()[0].hits, 0);
+
+    for (host, port) in [("", 80), ("a.example:80", 80), ("a.example", 0)] {
+        let request = format!(r#"{{"cmd":"probe_target","host":"{host}","port":{port}}}"#);
+        assert!(engine_embedded::control::handle(&dispatcher, request.as_bytes()).is_err());
     }
 }

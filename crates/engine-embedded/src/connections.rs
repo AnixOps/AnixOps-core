@@ -35,8 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use config_core::redirect::{RedirectHost, RedirectTable, RedirectTo};
-use config_core::routing::{RejectKind, RouteNetwork, RouteQuery, RuleProtocol};
+use config_core::routing::{RejectKind, RouteNetwork, RuleProtocol};
 use engine_outbound::sniff::HttpRequestHead;
 use engine_outbound::{
     BoxFuture, BoxStream, DatagramRecv, DatagramSend, RequestRouter, TargetAddr, TcpDialer,
@@ -240,13 +239,6 @@ pub struct ConnectionSnapshot {
     pub route_trace: Option<RouteTraceView>,
 }
 
-/// A rewritten destination: the new one and the `redirects` line that chose it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct RedirectSnapshot {
-    pub destination: String,
-    pub rule: String,
-}
-
 /// Totals since the tunnel started and the current rates in bytes per second.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct TrafficSnapshot {
@@ -277,6 +269,7 @@ struct Entry {
     destination: String,
     started_at_ms: u64,
     redirect: Mutex<Option<RedirectSnapshot>>,
+    line: LineTally,
     route: Mutex<RouteInfo>,
     remote: Mutex<Option<RemoteSnapshot>>,
     route_trace: Mutex<Option<RouteTraceView>>,
@@ -439,6 +432,7 @@ impl ConnectionTracker {
             destination,
             started_at_ms,
             redirect: Mutex::default(),
+            line: LineTally::default(),
             route: Mutex::default(),
             remote: Mutex::default(),
             route_trace: Mutex::default(),
@@ -560,6 +554,8 @@ impl ConnectionTracker {
         if removed.is_none() {
             return;
         }
+        let connected = entry.connected.load(Ordering::Relaxed);
+        entry.line.finished(connected, *lock(&entry.error));
         let snapshot = entry.snapshot(Some(unix_millis()));
         if entry.captured {
             self.capture
@@ -609,8 +605,12 @@ impl ConnectionGuard {
         *lock(&self.entry.route) = route;
     }
 
-    fn set_redirect(&self, redirect: RedirectSnapshot) {
-        *lock(&self.entry.redirect) = Some(redirect);
+    fn set_redirect(&self, hit: &RedirectHit) {
+        self.entry.line.matched(hit);
+        *lock(&self.entry.redirect) = Some(RedirectSnapshot {
+            destination: hit.target.to_string(),
+            rule: hit.rule.clone(),
+        });
     }
 
     /// Whether the destination address is already recorded as `ip`.
@@ -634,6 +634,7 @@ impl ConnectionGuard {
 
     fn connected(&self) {
         self.entry.connected.store(true, Ordering::Relaxed);
+        self.entry.line.connected();
     }
 
     fn count_upload(&self, bytes: usize) {
@@ -859,7 +860,7 @@ pub struct Dispatcher {
     mode: AtomicU8,
     tracker: Arc<ConnectionTracker>,
     /// Destination rewrites applied before routing, in every mode.
-    redirects: Arc<RedirectTable>,
+    redirects: Arc<Redirects>,
     /// Fake-IP table: flows to its addresses go out by name.
     fake_ip: Option<Arc<FakeIpPool>>,
     /// Resolves the name of a Fake-IP flow that goes DIRECT (the `dns`
@@ -1082,53 +1083,6 @@ impl Dispatcher {
             ));
         }
         Ok(Some(TargetAddr::Ip(SocketAddr::new(address, *port))))
-    }
-
-    /// Rewrites the destination of every matching flow before it is routed;
-    /// see [`config_core::redirect`]. The rules then route the new
-    /// destination alone: the sniffed host no longer applies to it. Managed
-    /// mesh destinations retain their original address.
-    pub fn with_redirects(mut self, redirects: RedirectTable) -> Self {
-        self.redirects = Arc::new(redirects);
-        self
-    }
-
-    /// The new destination of a flow a `redirects` line matches, with that
-    /// line and whether the line named a new host, or `None`.
-    fn redirect(
-        &self,
-        target: &TargetAddr,
-        host: Option<&str>,
-        origin: FlowOrigin<'_>,
-        network: RouteNetwork,
-        http: Option<&HttpRequestHead>,
-    ) -> Option<(TargetAddr, String, bool)> {
-        if self.redirects.is_empty() {
-            return None;
-        }
-        let mut query = match target {
-            TargetAddr::Ip(addr) => RouteQuery::ip(addr.ip()),
-            TargetAddr::Domain(domain, _) => RouteQuery::domain(domain.clone()),
-        }
-        .with_port(target.port())
-        .with_network(network)
-        .with_source(origin.source.address, origin.source.in_port)
-        .with_source_port(origin.source.port);
-        if query.domain.is_none() {
-            query.domain = host.map(str::to_string);
-        }
-        query.process = origin.process.map(str::to_string);
-        if let Some(http) = http {
-            query.user_agent.clone_from(&http.user_agent);
-            query.url.clone_from(&http.url);
-        }
-        let rule = self.redirects.find(&query)?;
-        let new_host = rule.to.host != RedirectHost::Keep;
-        Some((
-            redirected_target(target, &rule.to),
-            rule.to_string(),
-            new_host,
-        ))
     }
 
     /// Replaces the outbound of the direct mode.
@@ -1528,8 +1482,11 @@ impl Dispatcher {
             None => (target, host),
         };
         let redirected = self.redirect(target, host, origin, RouteNetwork::Tcp, http);
+        if let Some(hit) = redirected.as_ref().filter(|hit| hit.direct) {
+            return Some(self.direct_or_mesh(&hit.target).0.outbound);
+        }
         let (target, host) = match &redirected {
-            Some((new, _, _)) => (new, None),
+            Some(hit) => (&hit.target, None),
             None => (target, host),
         };
         let (route, _) = routed
@@ -1681,18 +1638,21 @@ impl Dispatcher {
             None
         };
         let (target, host) = match &redirected {
-            Some((new, rule, _)) => {
-                guard.set_redirect(RedirectSnapshot {
-                    destination: new.to_string(),
-                    rule: rule.clone(),
-                });
-                (new, None)
+            Some(hit) => {
+                guard.set_redirect(hit);
+                (&hit.target, None)
             }
             None => (target, host),
         };
         if let TargetAddr::Ip(address) = target {
             self.note_remote(&guard, address.ip());
         }
+        // A `direct` line skips the mode and the rules.
+        let forced = redirected
+            .as_ref()
+            .filter(|hit| hit.direct)
+            .map(|_| self.direct_or_mesh(target));
+        let name_mode = forced.as_ref().map_or(mode, |_| Mode::Direct);
         let managed_target = managed_mesh.is_some();
         let (outbound, route) = self
             .route(
@@ -1703,16 +1663,14 @@ impl Dispatcher {
                 RouteNetwork::Tcp,
                 http,
                 &guard,
-                managed_mesh,
+                managed_mesh.or(forced),
             )
             .await?;
         // A device using the LAN share may not reach this computer itself
         // through DIRECT or a node whose server is on this computer (see
         // `crate::lan_guard`), unless a `redirects` line the user wrote named
         // the new host.
-        let host_redirected = redirected
-            .as_ref()
-            .is_some_and(|(_, _, new_host)| *new_host);
+        let host_redirected = redirected.as_ref().is_some_and(|hit| hit.new_host);
         let lan_peer = match origin.lan_peer.filter(|_| !host_redirected) {
             Some(peer) => {
                 let node = self.routed.as_ref().map(|_| route.outbound.as_str());
@@ -1735,7 +1693,7 @@ impl Dispatcher {
         let checked = lan_peer.is_some();
         let resolved = if unfaked.is_some() || checked {
             ordinary
-                .run(self.direct_target(target, &*outbound, mode, checked))
+                .run(self.direct_target(target, &*outbound, name_mode, checked))
                 .await?
         } else {
             None
@@ -1762,6 +1720,7 @@ impl Dispatcher {
         let stream = match connected {
             Ok(stream) => stream,
             Err(error) => {
+                guard.entry.line.dial_failed(&error);
                 self.report_connect_failure(&route, &error);
                 return Err(error);
             }
@@ -1931,18 +1890,21 @@ impl Dispatcher {
             None
         };
         let (target, host) = match &redirected {
-            Some((new, rule, _)) => {
-                guard.set_redirect(RedirectSnapshot {
-                    destination: new.to_string(),
-                    rule: rule.clone(),
-                });
-                (new, None)
+            Some(hit) => {
+                guard.set_redirect(hit);
+                (&hit.target, None)
             }
             None => (target, host),
         };
         if let TargetAddr::Ip(address) = target {
             self.note_remote(&guard, address.ip());
         }
+        // A `direct` line skips the mode and the rules.
+        let forced = redirected
+            .as_ref()
+            .filter(|hit| hit.direct)
+            .map(|_| self.direct_or_mesh(target));
+        let name_mode = forced.as_ref().map_or(mode, |_| Mode::Direct);
         // UDP failures do not retest: a node without UDP relay still passes
         // the (TCP) health check, so a retest would only cost a dial.
         let (outbound, _) = self
@@ -1954,12 +1916,12 @@ impl Dispatcher {
                 RouteNetwork::Udp,
                 None,
                 &guard,
-                managed_mesh,
+                managed_mesh.or(forced),
             )
             .await?;
         let resolved = if unfaked.is_some() {
             ordinary
-                .run(self.direct_target(target, &*outbound, mode, false))
+                .run(self.direct_target(target, &*outbound, name_mode, false))
                 .await?
         } else {
             None
@@ -1969,7 +1931,8 @@ impl Dispatcher {
         }
         let flow = ordinary
             .run(outbound.open_udp(resolved.as_ref().unwrap_or(target)))
-            .await?;
+            .await
+            .inspect_err(|error| guard.entry.line.dial_failed(error))?;
         guard.connected();
         let flow = UdpFlow::new(
             Box::new(TrackedSend {
@@ -2220,21 +2183,6 @@ impl RequestRouter for HostedDispatcher<'_> {
     }
 }
 
-/// `target` rewritten by `to`: its host, its port, or both.
-fn redirected_target(target: &TargetAddr, to: &RedirectTo) -> TargetAddr {
-    let port = to.port.unwrap_or_else(|| target.port());
-    match (&to.host, target) {
-        (RedirectHost::Ip(ip), _) => TargetAddr::Ip(SocketAddr::new(*ip, port)),
-        (RedirectHost::Domain(domain), _) => TargetAddr::Domain(domain.clone(), port),
-        (RedirectHost::Keep, TargetAddr::Ip(addr)) => {
-            TargetAddr::Ip(SocketAddr::new(addr.ip(), port))
-        }
-        (RedirectHost::Keep, TargetAddr::Domain(domain, _)) => {
-            TargetAddr::Domain(domain.clone(), port)
-        }
-    }
-}
-
 /// The route of a config with one outbound.
 fn single_route(outbound: &dyn TcpOutbound) -> RouteInfo {
     let name = match outbound.protocol() {
@@ -2314,6 +2262,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+mod redirects;
+pub(crate) use redirects::probe_blocking;
+use redirects::{LineTally, RedirectHit, Redirects};
+pub use redirects::{ProbeResult, RedirectSnapshot, RedirectStatus, REDIRECT_DIRECT_RULE};
 
 #[cfg(test)]
 mod lan_peer_tests;

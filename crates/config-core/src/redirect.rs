@@ -17,6 +17,13 @@
 //! `GEOIP`, `GEOSITE` and `RULE-SET` need data that only routing loads, so
 //! they are refused here. The engine applies the rewrite before routing, so
 //! the routing rules then see the new destination.
+//!
+//! A line may end with `direct` (any case), as in
+//! `DOMAIN-SUFFIX,game.example.com,10.8.0.5,direct`: the matching connection
+//! then goes DIRECT whatever the mode and the rules say, unless the new
+//! destination is a mesh address. A line whose third field is its only
+//! target, such as `DOMAIN,a.com,direct`, still redirects to the host
+//! `direct`.
 
 use control_domain::{DomainError, DomainResult};
 use std::fmt;
@@ -72,11 +79,17 @@ impl fmt::Display for RedirectTo {
 pub struct RedirectRule {
     pub matcher: RuleMatcher,
     pub to: RedirectTo,
+    /// The line ends with `direct`.
+    pub direct: bool,
 }
 
 impl fmt::Display for RedirectRule {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{},{}", self.matcher, self.to)
+        write!(formatter, "{},{}", self.matcher, self.to)?;
+        if self.direct {
+            formatter.write_str(",direct")?;
+        }
+        Ok(())
     }
 }
 
@@ -120,16 +133,32 @@ impl RedirectTable {
 
     /// The first rule matching `query`, if any.
     pub fn find(&self, query: &RouteQuery) -> Option<&RedirectRule> {
+        self.find_indexed(query).map(|(_, rule)| rule)
+    }
+
+    /// [`Self::find`], with the rule's position in [`Self::rules`].
+    pub fn find_indexed(&self, query: &RouteQuery) -> Option<(usize, &RedirectRule)> {
         self.rules
             .iter()
-            .find(|rule| rule.matcher.matches(query, &StaticRoutingEnvironment))
+            .enumerate()
+            .find(|(_, rule)| rule.matcher.matches(query, &StaticRoutingEnvironment))
     }
 }
 
 /// Parses one redirect line: a routing rule whose target is the new
-/// destination.
+/// destination, optionally followed by `direct`.
 pub fn parse_redirect_line(line: &str) -> DomainResult<RedirectRule> {
-    let (matcher, target) = match parse_rule_line(line)? {
+    // `direct` is the suffix only when what is before it is a whole line.
+    let suffixed = line
+        .rsplit_once(',')
+        .filter(|(_, last)| last.trim().eq_ignore_ascii_case("direct"))
+        .and_then(|(rest, _)| parse_rule_line(rest).ok());
+    let direct = suffixed.is_some();
+    let parsed = match suffixed {
+        Some(parsed) => parsed,
+        None => parse_rule_line(line)?,
+    };
+    let (matcher, target) = match parsed {
         RuleLine::Rule {
             matcher, target, ..
         } => (matcher, target),
@@ -144,6 +173,7 @@ pub fn parse_redirect_line(line: &str) -> DomainResult<RedirectRule> {
     Ok(RedirectRule {
         matcher,
         to: parse_redirect_target(&target)?,
+        direct,
     })
 }
 

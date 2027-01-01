@@ -45,7 +45,7 @@
 | --- | --- | --- |
 | `crates/engine-embedded/include/networkcore_ios_runtime.h` | `networkcore_ios_abi_version()` | ABI 1 |
 | 同上 | `networkcore_ios_schema_version()` | 配置 schema 1 |
-| 同上 | `networkcore_ios_feature_set_version()` | 能力集 9（7 起含 `capabilities`，8 加入原生隧道内运行时替换接口，9 加入暂存加入组网的控制命令） |
+| 同上 | `networkcore_ios_feature_set_version()` | 能力集 10（7 起含 `capabilities`，8 加入原生隧道内运行时替换接口，9 加入暂存加入组网的控制命令，10 加入 `redirects` 行的 `direct` 后缀与 `redirects`、`probe_target` 命令；旧内核拒绝带 `direct` 的配置，客户端须先判断能力集版本） |
 | `crates/node-import/include/networkcore_import.h` | `networkcore_import_abi_version()` | ABI 1 |
 
 规则：

@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::RuntimeConfig;
+use config_core::redirect::RedirectTable;
 use config_core::routing::{PolicyGroupSpec, RoutingSpec};
 use serde_json::{json, Value};
 
@@ -267,6 +268,28 @@ fn a_redirect_to_a_new_host_is_the_users_choice() {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(direct.seen(), ["127.0.0.1:3000"]);
+    });
+}
+
+#[test]
+fn a_direct_redirect_gives_a_lan_device_nothing_more() {
+    runtime().block_on(async {
+        let direct = Record::new(direct::PROTOCOL);
+        let node = Record::new("vless");
+        let dispatcher = with_names(
+            Dispatcher::single(node.clone())
+                .with_direct(direct.clone())
+                .with_redirects(
+                    RedirectTable::parse(&["DOMAIN,rebind.example,:8080,direct"]).unwrap(),
+                ),
+        );
+        // The line keeps the host and now dials from here: checked.
+        let error = connect(&dispatcher, &name("rebind.example", 443), phone(false))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(direct.seen().is_empty());
+        assert!(node.seen().is_empty());
     });
 }
 

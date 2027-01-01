@@ -159,3 +159,42 @@ fn errors_name_the_line_and_the_count_is_capped() {
     );
     assert!(RedirectTable::parse(&many[..MAX_REDIRECTS]).is_ok());
 }
+
+#[test]
+fn a_line_may_end_with_direct() {
+    for (line, shown) in [
+        (
+            "IP-CIDR,203.0.113.10/32,10.8.0.5,direct",
+            "IP-CIDR,203.0.113.10/32,10.8.0.5,direct",
+        ),
+        (
+            "IP-CIDR,203.0.113.10/32,10.8.0.5, DIRECT ",
+            "IP-CIDR,203.0.113.10/32,10.8.0.5,direct",
+        ),
+        (
+            "AND,((IP-CIDR,203.0.113.10/32),(PROTOCOL,UDP)),:9000,Direct",
+            "AND,((IP-CIDR,203.0.113.10/32),(PROTOCOL,UDP)),:9000,direct",
+        ),
+        (
+            "OR,((DST-PORT,80),(DST-PORT,81)),10.8.0.5,direct",
+            "OR,((DST-PORT,80),(DST-PORT,81)),10.8.0.5,direct",
+        ),
+        (
+            "NOT,((DST-PORT,80)),10.8.0.5,direct",
+            "NOT,((DST-PORT,80)),10.8.0.5,direct",
+        ),
+    ] {
+        let rule = parse_redirect_line(line).unwrap();
+        assert!(rule.direct, "{line}");
+        assert_eq!(rule.to_string(), shown);
+        assert_eq!(parse_redirect_line(shown).unwrap(), rule);
+    }
+    // Without another target, `direct` is the new host.
+    for line in ["DOMAIN,a.example,direct", "NOT,((DST-PORT,80)),direct"] {
+        let rule = parse_redirect_line(line).unwrap();
+        assert!(!rule.direct, "{line}");
+        assert_eq!(rule.to.host, RedirectHost::Domain("direct".to_string()));
+    }
+    assert!(parse_redirect_line("DOMAIN,a.example,10.8.0.5,proxy").is_err());
+    assert!(parse_redirect_line("DOMAIN,a.example,10.8.0.5,direct,direct").is_err());
+}
