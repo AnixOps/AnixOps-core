@@ -88,6 +88,8 @@ jobs:
           - { target: admission, crate: crates/mesh-native-core, max_len: 4096, dict: "" }
           # Include lengths above the certificate wire limit to exercise rejection.
           - { target: certificate_decode, crate: crates/mesh-native-graph, max_len: 1024, dict: "" }
+          # Network graph manifests and page records.
+          - { target: graph_decode, crate: crates/mesh-native-graph, max_len: 8192, dict: "" }
     env:
       CARGO_INCREMENTAL: "0"
       # Pull requests (the workflow's own path filter) fuzz each target for 30 s; nightly, tag and manual runs for 60 s.

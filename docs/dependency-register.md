@@ -15,7 +15,7 @@
 | cargo | arbitrary | `crates/*/fuzz` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | argon2 | `outbound-snell` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | base64 | `config-core`、`engine-embedded`、`inbound-naive`、`inbound-shadowsocks`、`outbound-http`、`outbound-mesh`、`outbound-shadowsocks`、`outbound-snell`、`outbound-wireguard`、`transport-ws` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | blake2 | `mesh-native-core`、`mesh-native-graph`、`outbound-snell`、`transport-quic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入）；原生握手的 BLAKE2s-256 与 HMAC/HKDF、原生证书哈希 |
+| cargo | blake2 | `mesh-native-core`、`mesh-native-graph`、`outbound-snell`、`transport-quic` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入）；原生握手的 BLAKE2s-256 与 HMAC/HKDF、原生证书与网络图哈希 |
 | cargo | blake3 | `inbound-shadowsocks`、`outbound-shadowsocks` | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | 既有依赖（2026-12-09 前引入） |
 | cargo | boringtun | `engine-embedded`、`outbound-wireguard` | BSD-3-Clause | 既有依赖（2026-12-09 前引入） |
 | cargo | brotli-decompressor | `engine-embedded` | BSD-3-Clause OR MIT | 既有依赖（2026-12-09 前引入） |
@@ -23,7 +23,7 @@
 | cargo | cc | `mitm-anixops-sys` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | chacha20poly1305 | `inbound-shadowsocks`、`mesh-native-core`、`outbound-mieru`、`outbound-shadowsocks` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入）；原生握手与传输的 AEAD |
 | cargo | crc32fast | `inbound-vmess`、`outbound-vmess` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
-| cargo | ed25519-dalek | `mesh-native-graph` | BSD-3-Clause | 原生证书的 Ed25519 公钥子群准入与严格单签验证（§2.2） |
+| cargo | ed25519-dalek | `mesh-native-graph` | BSD-3-Clause | 原生证书与网络图的 Ed25519 公钥子群准入与严格单签验证（§2.2、§11.2） |
 | cargo | etherparse | `engine-embedded`、`netstack-smoltcp` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | flate2 | `engine-embedded` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |
 | cargo | futures | `engine-embedded`、`inbound-iwan`、`netstack-smoltcp`、`outbound-trojan`、`outbound-vless`、`transport-ws` | MIT OR Apache-2.0 | 既有依赖（2026-12-09 前引入） |

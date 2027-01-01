@@ -1,18 +1,43 @@
-//! Certificate admission and peer authorization for native mesh (§2 and §3.8).
+//! Certificate admission, network graph verification and peer authorization for
+//! native mesh (§§2, 3.8 and 11.1 to 11.5).
 #![forbid(unsafe_code)]
 
+mod acl;
+mod adopt;
 mod cert;
+mod error;
+mod fuzzing;
 mod graph;
 mod key_cache;
+mod manifest;
+mod member_index;
+mod members;
 mod peer;
+mod plan;
 mod prefixes;
 mod signatures;
+mod snapshot;
+mod tables;
+mod wire;
+
+pub use acl::{AccessList, Action, Rule};
+pub use adopt::{adopt, restore, Clock, Enrollment, RootPin, RootState, TrustState};
 
 pub use cert::{
     Capabilities, Certificate, CertificateError, CertificateFields, CertificateHashes, Role,
 };
+pub use error::GraphError;
+pub use fuzzing::decode_page_records;
 pub use graph::*;
 pub use key_cache::SigningKeyCache;
+pub use manifest::{
+    Manifest, ManifestHeader, PageItem, PageKind, MAX_MANIFEST_LEN, MAX_PAGES, MAX_PAGE_LEN,
+    MAX_TOTAL_PAGE_BYTES,
+};
+pub use members::{BorderNode, Endpoint, MemberRecord, Region};
 pub use peer::{active_member, authorize_peer, PeerPermissions, RejectReason};
+pub use plan::{Members, Wanted};
 pub use prefixes::{Prefix, PrefixError};
 pub use signatures::{Ed25519PublicKey, SignatureError};
+pub use snapshot::{Lookup, Snapshot};
+pub use tables::{NameEntry, Relay, RevocationKey};
