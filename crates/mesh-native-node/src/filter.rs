@@ -76,7 +76,7 @@ impl AccessFilter {
         self.flows.len()
     }
 
-    /// Drops every flow with `peer`, after it lost its authorization.
+    /// Drops every flow with `peer`, after it lost its authorization or its state.
     pub fn forget(&mut self, peer: u32) {
         self.flows.forget(peer);
     }

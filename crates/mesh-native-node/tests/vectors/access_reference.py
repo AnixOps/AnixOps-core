@@ -71,7 +71,7 @@ def connections():
     yield "return", 600_000, back, 2, tcp(PLAIN, ME, 9000, 40000, ACK), "Denied"
 
     # The middle of a connection opens nothing.
-    yield "midway", 0, out, 2, tcp(ME, PLAIN, 22, 41000, ACK), "ok"
+    yield "midway", 0, out, 2, tcp(ME, PLAIN, 2200, 41000, ACK), "ok"
     yield "midway", 1, back, 2, tcp(PLAIN, ME, 41000, 2200, ACK), "Denied"
     yield "midway", 2, back, 2, tcp(PLAIN, ME, 41000, 22), "ok"
     yield "midway", 3, out, 2, tcp(ME, PLAIN, 22, 41000, SYN | ACK), "ok"
@@ -102,6 +102,10 @@ def forwarders():
     yield "gateway", 5, out, 3, udp(ME, "192.168.7.5", 1, 2), "ok"
     yield "gateway", 6, back, 3, udp("192.168.7.5", ME, 2, 1), "ok"
     yield "gateway", 7, out, 2, udp(ME, "192.168.7.5", 1, 2), "Route"
+
+    # An error about a host behind the forwarder may come from the forwarder.
+    sent = udp(ME, "192.168.7.5", 1, 2)
+    yield "gateway", 8, back, 3, icmp(GATEWAY, ME, 3, 0, sent), "ok"
 
     # Across regions, through the border node.
     yield "region", 0, back, 4, udp("10.2.5.5", ME, 1, 2), "ok"
@@ -134,12 +138,19 @@ def addresses():
     routing = bytes([UDP, 0, 0, 1, 0, 0, 0, 0]) + struct.pack("!HHHH", 1, 53, 8, 0)
     yield "malformed", 4, back, 2, ip("fd00::2", "fd00::1", 43, routing), "Malformed"
     yield "malformed", 5, back, 2, ip(PLAIN, ME, TCP, bytes(8)), "Malformed"
+    yield "malformed", 6, back, 2, udp(PLAIN, ME, 1, 53, options=b"\x07\x00\x00\x00"), "Malformed"
 
     # A later fragment shows no port: port rules deny it and never allow it.
     yield "fragment", 0, back, 2, udp(PLAIN, ME, 1, 53, fragment=0x2000), "ok"
     yield "fragment", 1, back, 2, ip(PLAIN, ME, UDP, bytes(8), fragment=1), "Denied"
     yield "fragment", 2, back, 2, ip(PLAIN, ME, TCP, bytes(8), fragment=1), "Denied"
     yield "fragment", 3, back, 4, ip("10.2.5.5", ME, UDP, bytes(8), fragment=1), "ok"
+
+    # A first fragment must show its ports, whatever headers stand before them.
+    hidden = bytes([60, 0, 0, 1, 0, 0, 0, 1]) + bytes([UDP, 0, 1, 4, 0, 0, 0, 0])
+    first = hidden + struct.pack("!HHHH", 1, 53, 8, 0)
+    yield "fragment", 4, back, 2, ip("fd00::2", "fd00::1", 44, first), "ok"
+    yield "fragment", 5, back, 2, ip("fd00::2", "fd00::1", 44, hidden), "Malformed"
 
     # No groups means group 0; default deny.
     yield "groups", 0, back, 5, udp(UNGROUPED, ME, 1, 5000), "ok"

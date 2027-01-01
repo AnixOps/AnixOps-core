@@ -1,7 +1,7 @@
 //! The bounded flow table of §§12.1 and 12.3.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use mesh_native_core::MonoMs;
 
@@ -152,11 +152,31 @@ impl FlowTable {
         Ok(())
     }
 
-    /// Drops every flow with `peer`.
+    /// Drops every flow with `peer`. Costs only that peer's entries.
     pub fn forget(&mut self, peer: u32) {
-        self.entries.retain(|key, _| key.peer != peer);
-        self.ends.retain(|(_, key)| key.peer != peer);
-        self.peers.remove(&peer);
+        if self.peers.remove(&peer).is_none() {
+            return;
+        }
+        let lowest = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let first = FlowKey {
+            peer,
+            protocol: 0,
+            local: lowest,
+            remote: lowest,
+            local_port: 0,
+            remote_port: 0,
+            local_echo: false,
+        };
+        let held: Vec<(MonoMs, FlowKey)> = self
+            .entries
+            .range(first..)
+            .take_while(|(key, _)| key.peer == peer)
+            .map(|(key, entry)| (entry.ends, *key))
+            .collect();
+        for flow in held {
+            self.entries.remove(&flow.1);
+            self.ends.remove(&flow);
+        }
     }
 
     fn expire(&mut self, now: MonoMs) {

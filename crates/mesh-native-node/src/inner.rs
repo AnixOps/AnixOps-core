@@ -143,7 +143,10 @@ fn plain_options(mut options: &[u8]) -> Option<()> {
             0 => return Some(()),
             1 => 1,
             _ if SOURCE_ROUTES.contains(&kind) => return None,
-            _ => usize::from(*options.get(1)?).max(2),
+            _ => match usize::from(*options.get(1)?) {
+                0 | 1 => return None,
+                length => length,
+            },
         };
         options = options.get(length..)?;
     }

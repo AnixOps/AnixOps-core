@@ -239,6 +239,42 @@ fn reference_cases_are_decided_as_written() {
     }
 }
 
+fn udp(from: u8, to: u8, ports: (u16, u16)) -> Vec<u8> {
+    let mut packet = vec![0; 28];
+    packet[0] = 0x45;
+    packet[3] = 28;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&[10, 1, 0, from]);
+    packet[16..20].copy_from_slice(&[10, 1, 0, to]);
+    packet[20..22].copy_from_slice(&ports.0.to_be_bytes());
+    packet[22..24].copy_from_slice(&ports.1.to_be_bytes());
+    packet[25] = 8;
+    packet
+}
+
+#[test]
+fn a_forgotten_peer_loses_its_flows_and_no_other_does() {
+    let network = Network(rules());
+    let policy = local();
+    let mut filter = AccessFilter::new(FlowLimits::DESKTOP);
+    let now = MonoMs(0);
+    for peer in [2, 3, 5] {
+        for port in [50_000, 50_001] {
+            let packet = udp(1, peer, (port, 9_999));
+            let step = (now, "out", u32::from(peer));
+            decide(&mut filter, &network, None, step, &packet).unwrap();
+        }
+    }
+    filter.forget(3);
+    assert_eq!(filter.flows(), 4);
+    for (peer, expected) in [(2, Ok(())), (3, Err(PacketDrop::Denied)), (5, Ok(()))] {
+        let packet = udp(peer, 1, (9_999, 50_001));
+        let step = (now, "in", u32::from(peer));
+        let decision = decide(&mut filter, &network, Some(&policy), step, &packet);
+        assert_eq!(decision, expected, "peer {peer}");
+    }
+}
+
 /// Backbone packets have no session: the reserved group, always forwarded.
 #[test]
 fn backbone_packets_match_only_forwarded_rules_of_the_reserved_group() {

@@ -163,7 +163,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
 
     /// Rechecks every session against the directory's new content (§2.7) and
     /// forgets peers it no longer lists. A member on a page that is not loaded
-    /// counts as not listed, so load the pages of held peers first.
+    /// counts as not listed, so load the pages of held peers first, and this
+    /// node's own: without it every inner packet is dropped.
     pub fn directory_changed(&mut self, env: &mut Env<'_>) {
         self.directory.fill_sources(&mut self.sources);
         self.local = local_policy(&self.directory, self.identity);
@@ -265,6 +266,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
                 return false;
             };
             self.peers.remove(idle);
+            // Flows belong to held peers, so that a revocation finds them all.
+            self.filter.forget(idle);
         }
         self.peers.insert(node, peer);
         true
