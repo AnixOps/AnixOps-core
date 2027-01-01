@@ -8,6 +8,7 @@ use mesh_native_core::admission::limits::InitiatorTransport;
 use mesh_native_core::admission::replay::InitiatorTimestamps;
 use mesh_native_core::admission::HandshakeMac;
 use mesh_native_core::authorization::PeerIdentity;
+use mesh_native_core::data::EndpointTracker;
 use mesh_native_core::fragment::{Carrier, Fragment, MessageKind, Receive};
 use mesh_native_core::handshake::{Initiation, Initiator, Timestamp};
 use mesh_native_core::session::{
@@ -16,9 +17,9 @@ use mesh_native_core::session::{
 };
 use mesh_native_core::{MonoMs, WallTime};
 
-use super::{authorize, frames, reserve, Manager, HANDSHAKE_MTU};
-use crate::peer::{Pending, SessionMeta};
-use crate::{Env, Event, PeerDirectory};
+use super::{authorize, frames, reserve, Manager, Origin, HANDSHAKE_MTU};
+use crate::peer::{Path, Pending, SessionLink, SessionMeta};
+use crate::{Env, Event, LinkDrop, PeerDirectory};
 
 const TAG: usize = 16;
 
@@ -55,7 +56,19 @@ impl<D: PeerDirectory> Manager<'_, D> {
     }
 
     /// Opens an attempt window unless one is open or the peer is cooling down.
+    /// A peer behind a next hop waits until the link session with it is up
+    /// (§6.2 point 2).
     pub(super) fn start_attempt(&mut self, env: &mut Env<'_>, node: u32) {
+        let hop = self.next_hop(env.now, node);
+        self.open_window(env, node, hop, false);
+    }
+
+    /// The same for a link session, whatever path the peer's session takes now.
+    pub(super) fn start_link(&mut self, env: &mut Env<'_>, node: u32) {
+        self.open_window(env, node, None, true);
+    }
+
+    fn open_window(&mut self, env: &mut Env<'_>, node: u32, hop: Option<u32>, linking: bool) {
         let Some(record) = self.directory.peer(node) else {
             return;
         };
@@ -68,10 +81,17 @@ impl<D: PeerDirectory> Manager<'_, D> {
         if env.now < peer.quiet_until
             || env.now < peer.hold_until
             || peer.retry.message_id().is_some()
-            || record.endpoint.or(peer.endpoint).is_none()
+            || (hop.is_none() && record.endpoint.or(peer.endpoint).is_none())
         {
             return;
         }
+        if let Some(hop) = hop.filter(|&hop| !self.has_link(env.now, hop)) {
+            self.connect_link(env, hop);
+            return;
+        }
+        let Some(peer) = self.peers.get_mut(node) else {
+            return;
+        };
         // Part of the pool is kept for rekeys (§3.7).
         let permit = if peer.has_current(env.now) {
             self.permits.try_start(id, InitiatorTransport::Udp)
@@ -85,6 +105,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return;
         }
         peer.permit = Some(permit);
+        peer.linking = linking;
         peer.round = peer.round.wrapping_add(1);
         peer.sends = 0;
         peer.window_ends = later(env.now, REKEY_ATTEMPT_TIME);
@@ -99,7 +120,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return;
         };
         let wall = self.directory.now(env.wall, env.now);
-        let Some((message_id, endpoint)) = self.next_target(node, record.endpoint) else {
+        let Some((message_id, path)) = self.next_target(env.now, node, record.endpoint) else {
             return;
         };
         let Some(reservation) = reserve(&mut self.indices, node, &mut *env.entropy) else {
@@ -132,14 +153,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let cookie = peer
             .cookie
             .as_ref()
-            .filter(|(at, _)| *at == endpoint)
+            .filter(|(at, _)| *at == path)
             .map(|(_, cookie)| cookie);
         let now = env.now;
         let Some(datagrams) = frames(
             MessageKind::Init,
             (sender_index, 0),
             &message,
-            self.config.datagram_mtu,
+            (path, self.config.datagram_mtu),
             &mac,
             |bytes| {
                 cookie
@@ -159,24 +180,35 @@ impl<D: PeerDirectory> Manager<'_, D> {
             mac1,
             message_id,
             sent: env.now,
-            endpoint,
+            path,
             after_cookie,
         });
         for datagram in datagrams {
-            self.transmit(endpoint, datagram);
+            self.dispatch(env, node, path, datagram);
         }
     }
 
     /// Drops the previous message 1 and picks where the next one goes.
     fn next_target(
         &mut self,
+        now: MonoMs,
         node: u32,
         listed: Option<SocketAddr>,
-    ) -> Option<(RetryMessageId, SocketAddr)> {
+    ) -> Option<(RetryMessageId, Path)> {
+        let linking = self.peers.get(node).is_some_and(|peer| peer.linking);
+        let hop = if linking {
+            None
+        } else {
+            self.next_hop(now, node)
+        };
         let peer = self.peers.get_mut(node)?;
         let message_id = peer.retry.message_id()?;
         peer.pending = None;
-        Some((message_id, peer.pick_endpoint(listed)?))
+        let path = match hop {
+            Some(hop) => Path::Via(hop),
+            None => Path::Udp(peer.pick_endpoint(listed)?),
+        };
+        Some((message_id, path))
     }
 
     /// Strictly increasing per destination static key (§3.7).
@@ -192,7 +224,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         })
     }
 
-    pub(super) fn on_cookie(&mut self, env: &mut Env<'_>, from: SocketAddr, reply: &[u8]) {
+    pub(super) fn on_cookie(&mut self, env: &mut Env<'_>, origin: Origin, reply: &[u8]) {
         let Some(index) = reply
             .get(4..8)
             .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
@@ -204,6 +236,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(node) = self.indices.peer(index) else {
             return;
         };
+        if origin.contradicts(node) {
+            self.count_drop(LinkDrop::Source);
+            return;
+        }
+        let from = origin.path();
         let network = self.identity.network_id;
         let Some(peer) = self.peers.get_mut(node) else {
             return;
@@ -212,7 +249,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(pending) = peer
             .pending
             .as_ref()
-            .filter(|p| p.reservation.index() == index && p.endpoint == from)
+            .filter(|p| p.reservation.index() == index && p.path == from)
         else {
             return;
         };
@@ -230,8 +267,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
     }
 
-    pub(super) fn on_response(&mut self, env: &mut Env<'_>, from: SocketAddr, datagram: &[u8]) {
-        let carrier = Carrier::Datagram { mtu: HANDSHAKE_MTU };
+    pub(super) fn on_response(&mut self, env: &mut Env<'_>, origin: Origin, datagram: &[u8]) {
+        let carrier = match origin {
+            Origin::Udp(_) => Carrier::Datagram { mtu: HANDSHAKE_MTU },
+            Origin::Relay { .. } => Carrier::Forwarded,
+        };
         let Some(fragment) = Fragment::parse(datagram, carrier) else {
             return;
         };
@@ -244,12 +284,16 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(node) = self.indices.peer(index) else {
             return;
         };
-        let Some(endpoint) = self
+        if origin.contradicts(node) {
+            self.count_drop(LinkDrop::Source);
+            return;
+        }
+        let Some(sent_to) = self
             .peers
             .get(node)
             .and_then(|peer| peer.pending.as_ref())
             .filter(|pending| pending.reservation.index() == index)
-            .map(|pending| pending.endpoint)
+            .map(|pending| pending.path)
         else {
             return;
         };
@@ -259,9 +303,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
         else {
             return;
         };
-        // One slot for the address message 1 went to and one for all others, so
-        // that no responder can crowd out the answers to other handshakes.
-        let expected = from == endpoint;
+        // One slot for the path message 1 went on and one for all others, so
+        // that no responder can crowd out the answers to other handshakes. The
+        // answer may take another path than the request (§5.3 point 3).
+        let from = origin.path();
+        let expected = from == sent_to;
         let received = self.responses.receive(
             (from, index),
             fragment,
@@ -269,7 +315,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             |pool, _, _| {
                 let free = pool
                     .active()
-                    .all(|(&(at, answered), _)| answered != index || (at == endpoint) != expected);
+                    .all(|(&(at, answered), _)| answered != index || (at == sent_to) != expected);
                 free.then_some(())
             },
             |_, _| true,
@@ -279,7 +325,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         };
         let indices = (message.sender_index, message.receiver_index);
         let body = message.data.to_vec();
-        self.complete_initiation(env, node, from, indices, &body);
+        self.complete_initiation(env, node, origin, indices, &body);
     }
 
     /// Authenticates and authorizes message 2, then confirms the session.
@@ -287,7 +333,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         &mut self,
         env: &mut Env<'_>,
         node: u32,
-        from: SocketAddr,
+        origin: Origin,
         (sender, receiver): (u32, u32),
         body: &[u8],
     ) {
@@ -323,11 +369,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
         };
         peer.permit = None;
         peer.connect = false;
-        let endpoint = pending.endpoint;
+        let path = pending.path;
         let index = pending.reservation.index();
         let Some(session) = Session::new(
             pending.reservation,
-            SessionCarrier::Udp,
+            match path {
+                Path::Udp(_) => SessionCarrier::Udp,
+                Path::Via(_) => SessionCarrier::Relay,
+            },
             env.now,
             completed.into_data_session(),
         ) else {
@@ -340,9 +389,16 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return;
         };
         // An address that did not answer has not shown that it can be reached.
-        let meta = SessionMeta::new(endpoint, grant, from == endpoint, env.now, now_secs);
+        let (link, answered) = match path {
+            Path::Udp(at) => (
+                SessionLink::Direct(EndpointTracker::new(at)),
+                origin.address() == Some(at),
+            ),
+            Path::Via(hop) => (SessionLink::Relayed(hop), false),
+        };
+        let meta = SessionMeta::new(link, grant, answered, env.now, now_secs);
         peer.meta.insert(index, meta);
-        self.transmit(endpoint, confirmation);
+        self.dispatch(env, node, path, confirmation);
         self.event(Event::SessionUp { peer: node });
         self.settle(env.now, node);
         self.flush(env, node);
@@ -358,16 +414,28 @@ impl<D: PeerDirectory> Manager<'_, D> {
             RetryAction::Idle => {}
             RetryAction::Send => self.send_initiation(env, node, false),
             RetryAction::Failed => {
-                peer.cancel_attempt();
-                peer.connect = false;
-                peer.endpoint = None;
-                while peer.dequeue().is_some() {}
                 // From the window boundary, even when polled late.
-                peer.quiet_until = later(peer.window_ends, RETRY_COOLDOWN);
-                self.event(Event::AttemptFailed { peer: node });
+                let until = later(peer.window_ends, RETRY_COOLDOWN);
+                self.fail(node, until);
+                // Peers that wait for this link have nothing to wait for.
+                for behind in self.waiting_on(node) {
+                    self.fail(behind, until);
+                }
                 self.kick(env);
             }
         }
+    }
+
+    fn fail(&mut self, node: u32, until: MonoMs) {
+        let Some(peer) = self.peers.get_mut(node) else {
+            return;
+        };
+        peer.cancel_attempt();
+        peer.connect = false;
+        peer.endpoint = None;
+        while peer.dequeue().is_some() {}
+        peer.quiet_until = until;
+        self.event(Event::AttemptFailed { peer: node });
     }
 }
 

@@ -10,8 +10,8 @@ use mesh_native_core::authorization::{PeerAuthorization, PeerIdentity};
 use mesh_native_core::{MonoMs, SecretBytes, WallTime};
 use mesh_native_graph::{AccessList, Action, Prefix, Role, Rule};
 use mesh_native_node::{
-    Env, Event, LocalIdentity, LocalKey, LocalPolicy, Manager, NodeConfig, Output, PeerDirectory,
-    PeerGrant, PeerRecord, SendError, SourceIndex,
+    Env, Event, Frame, LocalIdentity, LocalKey, LocalPolicy, Manager, NodeConfig, Output,
+    PeerDirectory, PeerGrant, PeerRecord, SendError, SourceIndex,
 };
 
 const NETWORK: [u8; 16] = *b"mesh-sim-network";
@@ -55,6 +55,9 @@ pub struct Member {
     pub certificates: Vec<Vec<u8>>,
     pub endpoint: SocketAddr,
     pub generation: u32,
+    /// All zero means none.
+    pub vaddr4: [u8; 4],
+    pub allowed_src: Vec<Prefix>,
 }
 
 /// The one private network every test packet stays in.
@@ -98,6 +101,8 @@ impl Directory {
                 certificates: vec![identity.current.certificate.clone()],
                 endpoint: address(node),
                 generation: 1,
+                vaddr4: [0; 4],
+                allowed_src: vec![network()],
             };
             (node, member)
         });
@@ -149,8 +154,8 @@ impl PeerDirectory for Directory {
                 certificate_not_after: u64::MAX,
                 role: Role::Full,
                 groups: Vec::new(),
-                allowed_src: vec![network()],
-                vaddr4: [0; 4],
+                allowed_src: member.allowed_src.clone(),
+                vaddr4: member.vaddr4,
                 vaddr6: [0; 16],
             })
     }
@@ -320,6 +325,8 @@ pub struct Net<'key> {
     flying: BTreeMap<(u64, u64), Datagram>,
     sent: u64,
     rng: Rng,
+    /// Changes a frame before a relaying node sends it on.
+    pub tamper: Option<fn(&mut [u8])>,
 }
 
 impl<'key> Net<'key> {
@@ -340,6 +347,7 @@ impl<'key> Net<'key> {
             flying: BTreeMap::new(),
             sent: 0,
             rng: Rng::new(seed ^ 0xa5a5),
+            tamper: None,
         }
     }
 
@@ -361,6 +369,11 @@ impl<'key> Net<'key> {
         for at in 0..self.nodes.len() {
             while let Some(output) = self.nodes[at].manager.poll_output() {
                 match output {
+                    // A relay with no rules of its own: eligibility and
+                    // quotas belong to a later layer.
+                    Output::Event(Event::Transit { from, mut frame }) => {
+                        self.relay(at, from, &mut frame)
+                    }
                     Output::Event(event) => self.nodes[at].events.push(event),
                     Output::Transmit { to, datagram } => {
                         let from = self.nodes[at].address;
@@ -369,6 +382,19 @@ impl<'key> Net<'key> {
                 }
             }
         }
+    }
+
+    fn relay(&mut self, at: usize, from: u32, frame: &mut [u8]) {
+        let Some(target) = Frame::parse(frame).map(|parsed| parsed.target()) else {
+            return;
+        };
+        if let Some(tamper) = self.tamper {
+            tamper(frame);
+        }
+        let now = self.now;
+        self.nodes[at].run(now, |manager, env| {
+            manager.relay(env, from, target, frame);
+        });
     }
 
     fn launch(&mut self, from: SocketAddr, to: SocketAddr, bytes: Vec<u8>) {

@@ -12,4 +12,5 @@ docker run --rm -v "$GITHUB_WORKSPACE/crates/mesh-native-core/tests:/vectors:ro"
     python3 -B /cert-vectors/reference.py --check
     python3 -B /cert-vectors/graph_reference.py --check
     PYTHONPATH=/cert-vectors python3 -B /node-vectors/session_reference.py --check
-    python3 -B /node-vectors/access_reference.py --check'
+    python3 -B /node-vectors/access_reference.py --check
+    python3 -B /node-vectors/frame_reference.py --check'
