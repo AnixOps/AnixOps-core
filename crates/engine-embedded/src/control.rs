@@ -39,8 +39,8 @@
 //! | `metrics` | `anonymous` (optional bool) | `{"content_type", "text"}`: [`crate::metrics`] in the Prometheus text format |
 //! | `reload_rules` | `rules`, optional `dry_run` | `{"reloaded": bool, "rules", "generation"}` or `{"reloaded": false, "error": {"line", "code"}}` |
 //! | `outbound_reuse` | | `{"outbounds": [{"node", "protocol", "reuse"}]}`: connection pool (`mux`) and TLS resumption counters, only outbounds that keep them |
-//! | `capture` | | [`crate::capture::CaptureStatus`]: `enabled`, `max_total_bytes`, `used_bytes`, `connections`, `dropped_exchanges`, `dropped_bodies` (what the budget let go of since the last clear), `run_session` (this run's session id) |
-//! | `set_capture` | `enabled`, optional `max_total_bytes` | [`crate::capture::CaptureStatus`]: keep the bytes of new connections |
+//! | `capture` | | [`crate::capture::CaptureStatus`]: `enabled`, `max_total_bytes` (in effect), `max_connection_bytes`, `used_bytes`, `connections`, `dropped_exchanges`, `dropped_bodies` (what the budget let go of since the last clear), `run_session` (this run's session id) |
+//! | `set_capture` | `enabled`, optional `max_total_bytes`, `max_connection_bytes` (per direction; default 64 KiB, at most 4 MiB, 1 MiB on iOS; above the default the budget is at least 4 times it) | [`crate::capture::CaptureStatus`]: keep the bytes of new connections |
 //! | `clear_capture` | | [`crate::capture::CaptureStatus`]: connections still open record their later exchanges under new indexes |
 //! | `capture_connection` | `id` | `{"capture": {...} \| null}`: kept bytes and decrypted HTTP messages of one connection |
 //! | `export_capture` | `format` (`pcapng` \| `har` \| `zip` (both and a listing of the connections, [`crate::capture::archive`]) \| `curl` \| `code` \| `postman` \| `insomnia`), optional `id`, `exchange` (index in that connection's `http`), `language` (`code`: `python` \| `javascript` \| `swift` \| `kotlin` \| `go`), `redact` (default `true`) | `{"format", "file_name", "content_type", "size", "redacted", "data_base64"}` |
@@ -264,6 +264,8 @@ enum ControlRequest {
         enabled: bool,
         #[serde(default)]
         max_total_bytes: Option<usize>,
+        #[serde(default)]
+        max_connection_bytes: Option<usize>,
     },
     ClearCapture,
     CaptureConnection {
@@ -847,10 +849,14 @@ fn capture_command(
         ControlRequest::SetCapture {
             enabled,
             max_total_bytes,
+            max_connection_bytes,
         } => {
             if enabled && host == CaptureHost::Viewer {
                 Err(invalid("the capture viewer only opens saved sessions"))
             } else {
+                if let Some(bytes) = max_connection_bytes {
+                    store.set_max_connection_bytes(bytes);
+                }
                 store.set(enabled, max_total_bytes);
                 json_value(store.status())
             }

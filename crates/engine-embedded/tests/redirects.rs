@@ -214,3 +214,61 @@ fn the_config_carries_redirects_and_rejects_bad_ones() {
         assert!(error.is_some(), "{bad} was accepted");
     }
 }
+
+#[test]
+fn approved_plugin_lines_follow_the_users_and_name_their_plugin() {
+    runtime().block_on(async {
+        let out = Record::named("test-record");
+        let mut lines = table(&["IP-CIDR,203.0.113.10/32,10.8.0.1"]);
+        lines
+            .extend_from_plugin(
+                "First",
+                &[
+                    "IP-CIDR,203.0.113.10/32,10.8.0.2",
+                    "IP-CIDR,203.0.113.11/32,10.8.0.3",
+                ],
+            )
+            .unwrap();
+        lines
+            .extend_from_plugin("Second", &["IP-CIDR,203.0.113.0/24,10.8.0.4"])
+            .unwrap();
+        let dispatcher = Dispatcher::single(out.clone()).with_redirects(lines);
+        let mut flows = Vec::new();
+        for destination in ["203.0.113.10:80", "203.0.113.11:80", "203.0.113.12:80"] {
+            flows.push(
+                dispatcher
+                    .connect_flow(&ip(destination), None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            out.seen(),
+            ["tcp 10.8.0.1:80", "tcp 10.8.0.3:80", "tcp 10.8.0.4:80"]
+        );
+        let json = serde_json::to_value(dispatcher.tracker().connections()).unwrap();
+        assert!(json["active"][0]["redirect"].get("plugin").is_none());
+        assert_eq!(json["active"][1]["redirect"]["plugin"], "First");
+        assert_eq!(json["active"][2]["redirect"]["plugin"], "Second");
+    });
+}
+
+#[test]
+fn plugin_redirects_share_the_limit_and_the_checks_of_redirects() {
+    let line = "IP-CIDR,203.0.113.10/32,10.8.0.5";
+    let config = |user: usize, plugin: &str, lines: Vec<&str>| {
+        serde_json::json!({
+            "schema_version": 1,
+            "profile_id": "p",
+            "outbound": {"type": "direct"},
+            "redirects": vec![line; user],
+            "plugin_redirects": [{"plugin": plugin, "lines": lines}],
+        })
+        .to_string()
+    };
+    let accepted = |config: String| EmbeddedRuntime::from_json(config.as_bytes()).is_ok();
+    assert!(accepted(config(255, "Mapping", vec![line])));
+    assert!(!accepted(config(255, "Mapping", vec![line, line])));
+    assert!(!accepted(config(0, "", vec![line])));
+    assert!(!accepted(config(0, "Mapping", vec!["GEOIP,CN,10.8.0.5"])));
+}

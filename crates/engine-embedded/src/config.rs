@@ -9,14 +9,13 @@
 //! before the call and are never written back out by this crate (no `Debug`,
 //! no status field).
 
+mod redirects;
+pub use self::redirects::PluginRedirects;
+
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use config_core::redirect::{
-    RedirectTable, REDIRECT_MATCHER_UNSUPPORTED_CODE, REDIRECT_TARGET_INVALID_CODE,
-    REDIRECT_TOO_MANY_CODE,
-};
 use config_core::routing::{NetworkRuleSpec, PolicyGroupSpec, RoutingRule, RoutingSpec};
 use config_core::rule_set::{BareDomain, RuleSet, RuleSetEntries, MAX_RULE_SET_ENTRIES};
 use engine_outbound::mux::{MuxConfig, MuxOutbound};
@@ -96,6 +95,10 @@ pub struct RuntimeConfig {
     /// see [`config_core::redirect`].
     #[serde(default)]
     pub redirects: Vec<String>,
+    /// Plugin `[Redirect]` lines the user approved, tried after `redirects`;
+    /// see [`PluginRedirects`].
+    #[serde(default)]
+    pub plugin_redirects: Vec<PluginRedirects>,
     /// A ClientHello fingerprint bundle (`tls_mimic::install_profiles`:
     /// `{"format": 1, "revision": ..., "profiles": {"chrome": ..., "safari":
     /// ...}}`) that replaces the browser shapes built into this engine, so a
@@ -950,22 +953,6 @@ impl RuntimeConfig {
             .decode(mitm.ca_certificate.trim())
             .ok()
             .filter(|der| !der.is_empty())
-    }
-
-    /// The parsed `redirects` lines.
-    pub fn redirect_table(&self) -> Result<RedirectTable, RuntimeError> {
-        RedirectTable::parse(&self.redirects).map_err(|error| {
-            rejected(match error.code.as_str() {
-                REDIRECT_TOO_MANY_CODE => "redirects may hold at most 256 lines",
-                REDIRECT_TARGET_INVALID_CODE => {
-                    "redirect target must be host, host:port, [v6]:port or :port"
-                }
-                REDIRECT_MATCHER_UNSUPPORTED_CODE => {
-                    "redirects cannot match GEOIP, GEOSITE or RULE-SET"
-                }
-                _ => "redirect line must be a rule followed by its new destination",
-            })
-        })
     }
 
     fn validate(&self) -> Result<(), RuntimeError> {

@@ -216,8 +216,7 @@ pub const NODE_UNSUPPORTED_OPTION_HTTP_OBFS: &str = "http-obfs";
 pub const NODE_UNSUPPORTED_OPTION_TRANSPORT: &str = "transport";
 /// Encrypted Client Hello turned on (Clash `ech-opts`).
 pub const NODE_UNSUPPORTED_OPTION_ECH: &str = "ech";
-/// XHTTP settings other than path, host, mode and headers (Clash
-/// `xhttp-opts`).
+/// XHTTP settings other than path, host, mode and headers (Clash `xhttp-opts`).
 pub const NODE_UNSUPPORTED_OPTION_XHTTP: &str = "xhttp-option";
 /// Extra request headers or a request path of an HTTP proxy node (Clash
 /// `headers`, sing-box `headers` and `path`).
@@ -931,6 +930,7 @@ pub enum PluginPermission {
     ModifyResponse,
     NetworkAccess,
     PersistentStorage,
+    RedirectTraffic,
 }
 
 /// Plugin hook declaration.
