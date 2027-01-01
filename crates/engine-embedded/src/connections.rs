@@ -268,8 +268,7 @@ struct Entry {
     source: SourceSnapshot,
     destination: String,
     started_at_ms: u64,
-    redirect: Mutex<Option<RedirectSnapshot>>,
-    line: LineTally,
+    redirect: EntryRedirect,
     route: Mutex<RouteInfo>,
     remote: Mutex<Option<RemoteSnapshot>>,
     route_trace: Mutex<Option<RouteTraceView>>,
@@ -300,7 +299,7 @@ impl Entry {
             remote_ip: remote.as_ref().map(|remote| remote.ip.to_string()),
             remote_geo: remote.and_then(|remote| remote.geo),
             destination: self.destination.clone(),
-            redirect: lock(&self.redirect).clone(),
+            redirect: self.redirect.snapshot(),
             rule: route.rule,
             chain: route.chain,
             outbound: route.outbound,
@@ -431,8 +430,7 @@ impl ConnectionTracker {
             source,
             destination,
             started_at_ms,
-            redirect: Mutex::default(),
-            line: LineTally::default(),
+            redirect: EntryRedirect::default(),
             route: Mutex::default(),
             remote: Mutex::default(),
             route_trace: Mutex::default(),
@@ -555,7 +553,7 @@ impl ConnectionTracker {
             return;
         }
         let connected = entry.connected.load(Ordering::Relaxed);
-        entry.line.finished(connected, *lock(&entry.error));
+        entry.redirect.finished(connected, *lock(&entry.error));
         let snapshot = entry.snapshot(Some(unix_millis()));
         if entry.captured {
             self.capture
@@ -606,8 +604,7 @@ impl ConnectionGuard {
     }
 
     fn set_redirect(&self, hit: &RedirectHit) {
-        self.entry.line.matched(hit);
-        *lock(&self.entry.redirect) = Some(hit.snapshot.clone());
+        self.entry.redirect.matched(hit);
     }
 
     /// Whether the destination address is already recorded as `ip`.
@@ -631,7 +628,7 @@ impl ConnectionGuard {
 
     fn connected(&self) {
         self.entry.connected.store(true, Ordering::Relaxed);
-        self.entry.line.connected();
+        self.entry.redirect.connected();
     }
 
     fn count_upload(&self, bytes: usize) {
@@ -1645,11 +1642,8 @@ impl Dispatcher {
             self.note_remote(&guard, address.ip());
         }
         // A `direct` line skips the mode and the rules.
-        let forced = redirected
-            .as_ref()
-            .filter(|hit| hit.direct)
-            .map(|_| self.direct_or_mesh(target));
-        let name_mode = forced.as_ref().map_or(mode, |_| Mode::Direct);
+        let direct_line = redirected.as_ref().is_some_and(|hit| hit.direct);
+        let name_mode = if direct_line { Mode::Direct } else { mode };
         let managed_target = managed_mesh.is_some();
         let (outbound, route) = self
             .route(
@@ -1660,7 +1654,7 @@ impl Dispatcher {
                 RouteNetwork::Tcp,
                 http,
                 &guard,
-                managed_mesh.or(forced),
+                managed_mesh.or_else(|| direct_line.then(|| self.direct_or_mesh(target))),
             )
             .await?;
         // A device using the LAN share may not reach this computer itself
@@ -1717,7 +1711,7 @@ impl Dispatcher {
         let stream = match connected {
             Ok(stream) => stream,
             Err(error) => {
-                guard.entry.line.dial_failed(&error);
+                guard.entry.redirect.dial_failed(&error);
                 self.report_connect_failure(&route, &error);
                 return Err(error);
             }
@@ -1897,11 +1891,8 @@ impl Dispatcher {
             self.note_remote(&guard, address.ip());
         }
         // A `direct` line skips the mode and the rules.
-        let forced = redirected
-            .as_ref()
-            .filter(|hit| hit.direct)
-            .map(|_| self.direct_or_mesh(target));
-        let name_mode = forced.as_ref().map_or(mode, |_| Mode::Direct);
+        let direct_line = redirected.as_ref().is_some_and(|hit| hit.direct);
+        let name_mode = if direct_line { Mode::Direct } else { mode };
         // UDP failures do not retest: a node without UDP relay still passes
         // the (TCP) health check, so a retest would only cost a dial.
         let (outbound, _) = self
@@ -1913,7 +1904,7 @@ impl Dispatcher {
                 RouteNetwork::Udp,
                 None,
                 &guard,
-                managed_mesh.or(forced),
+                managed_mesh.or_else(|| direct_line.then(|| self.direct_or_mesh(target))),
             )
             .await?;
         let resolved = if unfaked.is_some() {
@@ -1929,7 +1920,7 @@ impl Dispatcher {
         let flow = ordinary
             .run(outbound.open_udp(resolved.as_ref().unwrap_or(target)))
             .await
-            .inspect_err(|error| guard.entry.line.dial_failed(error))?;
+            .inspect_err(|error| guard.entry.redirect.dial_failed(error))?;
         guard.connected();
         let flow = UdpFlow::new(
             Box::new(TrackedSend {
@@ -2262,7 +2253,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 mod redirect;
 pub(crate) use redirect::probe_blocking;
-use redirect::{LineTally, RedirectHit, Redirects};
+use redirect::{EntryRedirect, RedirectHit, Redirects};
 pub use redirect::{ProbeResult, RedirectSnapshot, RedirectStatus, REDIRECT_DIRECT_RULE};
 
 #[cfg(test)]

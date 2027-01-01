@@ -6,7 +6,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use config_core::redirect::{RedirectHost, RedirectTable, RedirectTo};
@@ -80,28 +80,44 @@ impl LineStats {
     }
 }
 
-/// The part of a connection that counts for the line that redirected it. The
-/// counters belong to the dispatcher, so they outlive the connection list.
-#[derive(Default)]
-pub(super) struct LineTally {
-    stats: OnceLock<Arc<LineStats>>,
-    dial_error: OnceLock<String>,
+/// What a redirected connection keeps. Boxed in [`EntryRedirect`]: most
+/// connections match no line, and there can be 100k of them.
+struct Redirected {
+    snapshot: RedirectSnapshot,
+    /// The line's counters belong to the dispatcher, so they outlive the
+    /// connection list.
+    stats: Arc<LineStats>,
+    dial_error: Option<String>,
 }
 
-impl LineTally {
+/// A connection's redirect: what the list shows and what counts for the line.
+#[derive(Default)]
+pub(super) struct EntryRedirect(Mutex<Option<Box<Redirected>>>);
+
+impl EntryRedirect {
     pub(super) fn matched(&self, hit: &RedirectHit) {
         hit.stats.hits.fetch_add(1, Ordering::Relaxed);
-        let _ = self.stats.set(hit.stats.clone());
+        *lock(&self.0) = Some(Box::new(Redirected {
+            snapshot: hit.snapshot.clone(),
+            stats: hit.stats.clone(),
+            dial_error: None,
+        }));
+    }
+
+    pub(super) fn snapshot(&self) -> Option<RedirectSnapshot> {
+        lock(&self.0).as_ref().map(|kept| kept.snapshot.clone())
     }
 
     pub(super) fn connected(&self) {
-        if let Some(stats) = self.stats.get() {
-            stats.record(None);
+        if let Some(kept) = lock(&self.0).as_ref() {
+            kept.stats.record(None);
         }
     }
 
     pub(super) fn dial_failed(&self, error: &io::Error) {
-        let _ = self.dial_error.set(error.to_string());
+        if let Some(kept) = lock(&self.0).as_mut() {
+            kept.dial_error = Some(error.to_string());
+        }
     }
 
     /// The connection ended; one that never connected is a failure.
@@ -109,9 +125,9 @@ impl LineTally {
         if connected {
             return;
         }
-        if let Some(stats) = self.stats.get() {
-            let error = self.dial_error.get().cloned();
-            stats.record(Some(
+        if let Some(kept) = lock(&self.0).as_ref() {
+            let error = kept.dial_error.clone();
+            kept.stats.record(Some(
                 error.unwrap_or_else(|| code.unwrap_or("connect_failed").to_string()),
             ));
         }
@@ -170,7 +186,8 @@ impl Dispatcher {
             .collect()
     }
 
-    /// The new destination of a flow a redirect line matches, or `None`.
+    /// The new destination of a flow a redirect line matches, or `None`. Boxed
+    /// to keep every flow's future small.
     pub(super) fn redirect(
         &self,
         target: &TargetAddr,
@@ -178,7 +195,7 @@ impl Dispatcher {
         origin: FlowOrigin<'_>,
         network: RouteNetwork,
         http: Option<&HttpRequestHead>,
-    ) -> Option<RedirectHit> {
+    ) -> Option<Box<RedirectHit>> {
         if self.redirects.table.is_empty() {
             return None;
         }
@@ -205,14 +222,14 @@ impl Dispatcher {
             rule: rule.to_string(),
             plugin: rule.plugin.clone(),
         };
-        Some(RedirectHit {
+        Some(Box::new(RedirectHit {
             target: new,
             snapshot,
             user_host: rule.plugin.is_none() && rule.to.host != RedirectHost::Keep,
             // A plugin's line can never bypass the proxy.
             direct: rule.direct && rule.plugin.is_none(),
             stats: self.redirects.stats.get(index)?.clone(),
-        })
+        }))
     }
 
     /// Where a `direct` line sends `target`: its mesh network when it is a
