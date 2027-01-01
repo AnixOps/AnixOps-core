@@ -25,7 +25,7 @@ DAY = 86400
 ISSUED = NOW - 60
 NETWORK = b"mesh-vector-net1"
 OTHER_NETWORK = b"mesh-vector-net2"
-CA = {7: b"CA 7", 19: b"CA 19"}
+CA = {7: b"CA 7", 19: b"CA 19", 23: b"CA 23"}
 ROOT = b"graph root"
 
 MEMBERS, DIRECTORY_PAGE, RELAYS, ACL, REVOCATIONS, CA_KEYS, ROTATIONS, NAMES, RENEWALS, SUSPENSIONS = range(1, 11)
@@ -125,6 +125,29 @@ def typical(**changes):
 
 
 @dataclass(frozen=True)
+class Region:
+    code: bytes
+    network: bytes
+    subnets: tuple
+    borders: tuple = (900,)
+
+
+@dataclass(frozen=True)
+class Rule:
+    src_groups: tuple = (0x1234,)
+    dst_groups: tuple = ()
+    src: tuple = ()
+    dst: tuple = ()
+    ports: tuple = ((22, 22),)
+    action: int = 0
+
+
+HOME = Region(b"r01", NETWORK, ("10.20.0.0/16",))
+AWAY = Region(b"r02", OTHER_NETWORK, ("10.30.0.0/16",))
+PRINTER = (5, "10.20.9.9/32", b"printer")
+
+
+@dataclass(frozen=True)
 class Graph:
     version: int = 10
     issued: int = ISSUED
@@ -141,6 +164,10 @@ class Graph:
     signer: int = 7
     ca_until: int = START + 365 * DAY
     network: bytes = NETWORK
+    region_pages: tuple = ((HOME, AWAY),)
+    relay_pages: tuple = ((5,),)
+    rules: tuple = (Rule(),)
+    name_pages: tuple = ((PRINTER,),)
 
     def rooted(self, rc_version=None, signed_at=None):
         return replace(self, rc_version=self.version if rc_version is None else rc_version,
@@ -151,23 +178,36 @@ def page(kind, index, count, body):
     return bytes([kind]) + u16(index) + u16(count) + body
 
 
-def directory_page():
+def directory_page(index, regions):
     body, projection = b"", b""
-    for code, network, subnet in ((b"r01", NETWORK, "10.20.0.0/16"), (b"r02", OTHER_NETWORK, "10.30.0.0/16")):
-        fixed = counted(code) + network + digest_ca() + prefix_list((subnet,)) + b"\x01"
-        border = u32(900) + ed.little32(2000 + network[-1])
-        body += fixed + border + b"\x01" + endpoint("192.168.1.1")
-        projection += fixed + border
-    return page(DIRECTORY_PAGE, 0, 2, body), projection
+    for region in regions:
+        fixed = (counted(region.code) + region.network + digest_ca() + prefix_list(region.subnets)
+                 + bytes([len(region.borders)]))
+        body += fixed
+        projection += fixed
+        for node_id in region.borders:
+            border = u32(node_id) + ed.little32(2000 + region.network[-1] + node_id - 900)
+            body += border + b"\x01" + endpoint("192.168.1.1")
+            projection += border
+    return page(DIRECTORY_PAGE, index, len(regions), body), projection
 
 
 def digest_ca():
     return blake2s(public(CA[7])).digest()
 
 
-def acl_page():
-    rule = bytes([0, 6, 0]) + b"\x01" + u16(0x1234) + b"\x00" + prefix_list(()) + prefix_list(()) + b"\x01" + u16(22) + u16(22)
-    return page(ACL, 0, 1, b"\x00" + u16(1) + rule)
+def group_list(values):
+    return bytes([len(values)]) + b"".join(map(u16, values))
+
+
+def acl_rule(rule):
+    ports = b"".join(u16(low) + u16(high) for low, high in rule.ports)
+    return (bytes([rule.action, 6, 0]) + group_list(rule.src_groups) + group_list(rule.dst_groups)
+            + prefix_list(rule.src) + prefix_list(rule.dst) + bytes([len(rule.ports)]) + ports)
+
+
+def acl_page(rules):
+    return page(ACL, 0, len(rules), b"\x00" + u16(len(rules)) + b"".join(map(acl_rule, rules)))
 
 
 def revocation(item):
@@ -187,19 +227,24 @@ def tables(graph):
         body = b"".join(member.record() for member in members)
         yield (MEMBERS, page(MEMBERS, index, len(members), body), members[0].node_id,
                b"".join(member.projection() for member in members))
-    directory, projection = directory_page()
-    yield DIRECTORY_PAGE, directory, 0, projection
-    yield RELAYS, page(RELAYS, 0, 1, u32(5) + counted(b"r01")), 0, None
-    yield ACL, acl_page(), 0, None
+    for index, regions in enumerate(graph.region_pages):
+        directory, projection = directory_page(index, regions)
+        yield DIRECTORY_PAGE, directory, 0, projection
+    for index, relays in enumerate(graph.relay_pages):
+        body = b"".join(u32(node_id) + counted(b"r01") for node_id in relays)
+        yield RELAYS, page(RELAYS, index, len(relays), body), 0, None
+    yield ACL, acl_page(graph.rules), 0, None
     if graph.revocations:
         yield REVOCATIONS, page(REVOCATIONS, 0, len(graph.revocations), b"".join(map(revocation, graph.revocations))), 0, None
     keys = b"".join(bytes([key_id]) + public(CA[key_id]) + u64(graph.ca_until) for key_id in graph.ca_ids)
-    yield CA_KEYS, page(CA_KEYS, 0, len(graph.ca_ids), bytes([len(graph.ca_ids)]) + keys), 0, None
+    yield CA_KEYS, page(CA_KEYS, 0, len(graph.ca_ids), keys), 0, None
     if graph.rotations:
         body = b"".join(u32(node) + b"\x01" + cert + static + signing for node, cert, static, signing in graph.rotations)
         yield ROTATIONS, page(ROTATIONS, 0, len(graph.rotations), body), graph.rotations[0][0], None
-    name = u32(5) + certs.encode_prefix("10.20.9.9/32") + counted(b"printer")
-    yield NAMES, page(NAMES, 0, 1, name), 0, None
+    for index, names in enumerate(graph.name_pages):
+        body = b"".join(u32(owner) + certs.encode_prefix(address) + counted(label)
+                        for owner, address, label in names)
+        yield NAMES, page(NAMES, index, len(names), body), 0, None
     if graph.renewals:
         body = b"".join(u32(node) + b"\x00" + cert for node, cert in graph.renewals)
         yield RENEWALS, page(RENEWALS, 0, len(graph.renewals), body), graph.renewals[0][0], None
@@ -476,9 +521,106 @@ def authorization_steps():
     yield step("admit_suspended", "accept", build(suspended))
 
 
+def compat_member(**changes):
+    member = Member(5, bytes(32), bytes(32), (bytes(32),) * 3, "10.20.4.6", flags=2, role=0, caps=0,
+                    host=b"compat", compat=b"\x07" * 32)
+    return replace(member, **changes)
+
+
+def ca_page_steps():
+    base = Graph()
+
+    def inner_count(data):
+        # The former layout: the header count repeated in front of the records.
+        return data[:5] + bytes([data[3]]) + data[5:]
+
+    yield step("ca_inner_count", "Record", with_page(base, CA_KEYS, inner_count))
+    yield step("ca_key_order", "Order", build(replace(base, ca_ids=(19, 7))))
+    yield step("ca_key_duplicate", "Order", build(replace(base, ca_ids=(7, 7))))
+    yield step("ca_key_count", "Record", build(replace(base, ca_ids=(7, 19, 23))))
+
+
+def list_order_steps():
+    base = Graph()
+    low, high = "10.20.8.0/24", "10.20.9.0/24"
+    wide = replace(HOME, subnets=("10.20.0.0/16", "10.40.0.0/16"), borders=(900, 901))
+    peer = other_member(advertised=("192.168.10.0/24", "192.168.20.0/24", "fd00:1::/64"))
+    target = typical(endpoints=(endpoint("10.20.0.9"), endpoint("10.20.0.8")))
+    # Rules and endpoints keep their order; every set-like list ascends.
+    ordered = graph_of(
+        peer, target,
+        region_pages=((wide,), (AWAY,)),
+        relay_pages=((4, 5), (6,)),
+        rules=(Rule((2, 3), (1, 2), ("10.20.0.0/16", "10.20.0.0/24"), (low, high), ((22, 22), (22, 30), (80, 80))),
+               Rule((1,), action=1)),
+        name_pages=(((5, "10.20.9.9/32", b"a"), (5, "10.20.9.9/32", b"b"), (5, "10.20.9.10/32", b"a")),
+                    ((6, "10.20.9.1/32", b"a"),)),
+    )
+    yield step("lists_ascending", "accept", build(ordered))
+
+    for name, rule in (
+        ("src_group_order", Rule(src_groups=(2, 1))),
+        ("src_group_duplicate", Rule(src_groups=(1, 1))),
+        ("dst_group_order", Rule(dst_groups=(2, 1))),
+        ("src_prefix_order", Rule(src=(high, low))),
+        ("dst_prefix_order", Rule(dst=(high, low))),
+        ("dst_prefix_duplicate", Rule(dst=(low, low))),
+        ("port_order", Rule(ports=((80, 80), (22, 22)))),
+        ("port_end_order", Rule(ports=((22, 30), (22, 22)))),
+        ("port_duplicate", Rule(ports=((22, 22), (22, 22)))),
+    ):
+        yield step(name, "Order", build(replace(base, rules=(rule,))))
+
+    for name, advertised in (
+        ("advertise_order", ("192.168.20.0/24", "192.168.10.0/24")),
+        ("advertise_duplicate", ("192.168.10.0/24", "192.168.10.0/24")),
+    ):
+        yield step(name, "Order", build(graph_of(other_member(advertised=advertised), typical())))
+
+    two = ("10.20.0.0/16", "10.40.0.0/16")
+    for name, pages in (
+        ("subnet_order", ((replace(HOME, subnets=two[::-1]), AWAY),)),
+        ("border_order", ((replace(HOME, borders=(901, 900)), AWAY),)),
+        ("border_duplicate", ((replace(HOME, borders=(900, 900)), AWAY),)),
+        ("region_order", ((AWAY, HOME),)),
+        ("region_pages_order", ((AWAY,), (HOME,))),
+    ):
+        yield step(name, "Order", build(replace(base, region_pages=pages)))
+
+    for name, pages in (
+        ("relay_order", ((6, 5),)),
+        ("relay_pages_order", ((6,), (5,))),
+        ("relay_pages_duplicate", ((5,), (5,))),
+    ):
+        yield step(name, "Order", build(replace(base, relay_pages=pages)))
+
+    first, later = (5, "10.20.9.9/32", b"b"), (6, "10.20.9.1/32", b"a")
+    for name, pages in (
+        ("name_owner_order", ((later, first),)),
+        ("name_address_order", (((5, "10.20.9.10/32", b"b"), first),)),
+        ("name_label_order", ((first, (5, "10.20.9.9/32", b"a")),)),
+        ("name_pages_order", ((later,), (first,))),
+    ):
+        yield step(name, "Order", build(replace(base, name_pages=pages)))
+
+
+def compat_and_range_steps():
+    base = Graph()
+    yield step("compat_member", "accept", build(graph_of(compat_member(), typical())))
+    yield step("compat_advertise", "Record",
+               build(graph_of(compat_member(advertised=("192.168.10.0/24",)), typical())))
+    # Node 4 is below the first member page, which starts at node 5.
+    gone = (4, bytes(32), ed.little32(3000), public(b"gone member"))
+    yield step("suspension_below_first", "Consistency", build(replace(base, suspensions=((4, 10),))))
+    yield step("renewal_below_first", "Consistency", build(replace(base, renewals=((4, bytes(32)),))))
+    yield step("rotation_below_first", "Consistency", build(replace(base, rotations=(gone,))))
+    yield step("revocation_below_first", "accept", build(replace(base, revocations=(((0, 4, 1), 10),))))
+
+
 def all_steps():
     for source in (monotonic_steps, time_and_signature_steps, ca_chain_steps, page_steps, record_steps,
-                   transition_steps, rooted_steps, stale_steps, authorization_steps):
+                   transition_steps, rooted_steps, stale_steps, authorization_steps, ca_page_steps,
+                   list_order_steps, compat_and_range_steps):
         yield from source()
 
 

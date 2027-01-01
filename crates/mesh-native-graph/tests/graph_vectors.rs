@@ -213,6 +213,25 @@ fn an_inconsistent_listed_page_fails_closed() {
 }
 
 #[test]
+fn relay_and_name_order_holds_whatever_order_pages_arrive_in() {
+    let fixtures = Fixtures::load();
+    // Relays are kind 3 and names kind 8.
+    let (mut graph, held) = fixtures.partial("lists_ascending", |kind| kind != 3 && kind != 8);
+    for page in held.iter().rev() {
+        graph.load_page(page).unwrap();
+    }
+    let relays: Vec<u32> = graph.relays().iter().map(|relay| relay.node_id).collect();
+    assert_eq!(relays, [4, 5, 6]);
+    let owners: Vec<u32> = graph.names().iter().map(|name| name.owner_node).collect();
+    assert_eq!(owners, [5, 5, 5, 6]);
+
+    // Each page is ascending on its own; together they are not.
+    let (mut graph, held) = fixtures.partial("relay_pages_order", |kind| kind != 3);
+    graph.load_page(&held[1]).unwrap();
+    assert_eq!(graph.load_page(&held[0]), Err(GraphError::Order));
+}
+
+#[test]
 fn only_needed_and_changed_pages_are_planned() {
     let fixtures = Fixtures::load();
     let manifest = Manifest::decode(&fixtures.step("admit").manifest).unwrap();

@@ -72,15 +72,13 @@ impl<'a> Reader<'a> {
         Prefix::decode(&self.array()?).map_err(|_| GraphError::Record)
     }
 
-    /// A counted prefix list without duplicates; the order is kept as encoded.
+    /// A counted prefix list, strictly ascending in the certificate order.
     pub(crate) fn prefixes(&mut self, max: usize) -> Result<Vec<Prefix>, GraphError> {
         let count = self.count(max)?;
         let mut list = Vec::with_capacity(count);
         for _ in 0..count {
             let prefix = self.prefix()?;
-            if list.contains(&prefix) {
-                return Err(GraphError::Order);
-            }
+            ascending(&list, &prefix)?;
             list.push(prefix);
         }
         Ok(list)
@@ -106,6 +104,14 @@ impl<'a> Reader<'a> {
         }
         Ok(bytes.iter().map(|&byte| char::from(byte)).collect())
     }
+}
+
+/// A set-like list is encoded strictly ascending, so it has one byte form.
+pub(crate) fn ascending<T: Ord>(list: &[T], next: &T) -> Result<(), GraphError> {
+    if list.last().is_some_and(|last| last >= next) {
+        return Err(GraphError::Order);
+    }
+    Ok(())
 }
 
 fn label_byte(byte: u8) -> bool {
