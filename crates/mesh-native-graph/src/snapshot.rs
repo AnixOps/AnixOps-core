@@ -707,7 +707,7 @@ impl Snapshot {
         listed
             .into_iter()
             .flat_map(BTreeMap::values)
-            .filter(|record| {
+            .filter(move |record| {
                 let (_, pending) = self.restrictions(record.node_id);
                 record.native.is_none() && !record.suspended && !pending.suspended
             })
