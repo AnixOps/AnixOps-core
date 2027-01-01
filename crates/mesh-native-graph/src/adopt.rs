@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::snapshot::{read_ca_keys, PageSet};
+use crate::snapshot::{baseline_digest_of, read_ca_keys, PageSet};
 use crate::tables::CaKeyRecord;
 use crate::wire::hash;
 use crate::{
-    effective_now, Ed25519PublicKey, GraphError, Lookup, Manifest, RevocationKey, Snapshot,
+    effective_now, Ed25519PublicKey, GraphError, Lookup, Manifest, ManifestHeader, RevocationKey,
+    Snapshot,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -133,7 +134,15 @@ pub fn adopt(
     let rooted = enrollment.root.is_some();
     let graph = Snapshot::assemble(manifest, rooted, ca_keys, &pages)?;
     let root = match &enrollment.root {
-        Some(pin) => Some(check_root_state(pin, state.root.as_ref(), now, &graph)?),
+        Some(pin) => {
+            let items = Items {
+                header: graph.manifest().header(),
+                revocations: graph.revocations(),
+                suspensions: graph.suspensions(),
+                absent: &|node_id| matches!(graph.lookup(node_id), Lookup::Absent),
+            };
+            Some(check_root_state(pin, state.root.as_ref(), now, &items)?)
+        }
         None => None,
     };
     let header = *graph.manifest().header();
@@ -200,7 +209,7 @@ fn check_version(
     Ok(())
 }
 
-fn check_times(
+pub(crate) fn check_times(
     enrollment: &Enrollment,
     state: &TrustState,
     clock: Clock,
@@ -260,7 +269,10 @@ fn check_ca_signature(
 }
 
 /// The root checks that need no state.
-fn check_root_signature(enrollment: &Enrollment, manifest: &Manifest) -> Result<(), GraphError> {
+pub(crate) fn check_root_signature(
+    enrollment: &Enrollment,
+    manifest: &Manifest,
+) -> Result<(), GraphError> {
     let h = manifest.header();
     let Some(pin) = &enrollment.root else {
         let unused = h.rc_version == 0
@@ -291,14 +303,29 @@ fn check_root_signature(enrollment: &Enrollment, manifest: &Manifest) -> Result<
     Ok(())
 }
 
-fn check_root_state(
+/// The restriction tables of one signed manifest, as the rooted rules see them.
+pub(crate) struct Items<'a> {
+    pub(crate) header: &'a ManifestHeader,
+    pub(crate) revocations: &'a BTreeMap<RevocationKey, u64>,
+    pub(crate) suspensions: &'a BTreeMap<u32, u64>,
+    /// Whether the member set under the held root signature lacks a node.
+    pub(crate) absent: &'a dyn Fn(u32) -> bool,
+}
+
+pub(crate) fn check_root_state(
     pin: &RootPin,
     previous: Option<&RootState>,
     now: u64,
-    graph: &Snapshot,
+    items: &Items<'_>,
 ) -> Result<RootState, GraphError> {
-    let h = graph.manifest().header();
-    if graph.baseline_digest(h.rc_version) != h.rs_digest {
+    let h = items.header;
+    let baseline = baseline_digest_of(
+        &h.network_id,
+        h.rc_version,
+        items.revocations,
+        items.suspensions,
+    );
+    if baseline != h.rs_digest {
         return Err(GraphError::RootSetDigest);
     }
     let mut same_signature = false;
@@ -326,7 +353,7 @@ fn check_root_state(
         _ => return Err(GraphError::RootSignatureStale),
     };
     if let Some(prev) = previous {
-        check_union(prev, graph)?;
+        check_union(prev, items)?;
     }
     Ok(RootState {
         rc_version: h.rc_version,
@@ -334,21 +361,21 @@ fn check_root_state(
         rc_digest: h.rc_digest,
         rs_digest: h.rs_digest,
         last_fresh_at,
-        revocations: union_of(graph.revocations(), previous.map(|p| &p.revocations)),
-        suspensions: union_of(graph.suspensions(), previous.map(|p| &p.suspensions)),
+        revocations: union_of(items.revocations, previous.map(|p| &p.revocations)),
+        suspensions: union_of(items.suspensions, previous.map(|p| &p.suspensions)),
     })
 }
 
 /// Items this node holds may disappear only when a newer root signature
 /// reviewed a version that already contained them (§2.8 item 7).
-fn check_union(previous: &RootState, graph: &Snapshot) -> Result<(), GraphError> {
-    let rc_version = graph.manifest().header().rc_version;
+fn check_union(previous: &RootState, items: &Items<'_>) -> Result<(), GraphError> {
+    let rc_version = items.header.rc_version;
     let equal = rc_version == previous.rc_version;
     let required = |since: u64| equal || since > rc_version;
     let revocations = previous
         .revocations
         .iter()
-        .filter(|&(key, &since)| required(since) && !graph.revocations().contains_key(key))
+        .filter(|&(key, &since)| required(since) && !items.revocations.contains_key(key))
         .map(|(_, &since)| since);
     let suspensions = previous
         .suspensions
@@ -356,8 +383,8 @@ fn check_union(previous: &RootState, graph: &Snapshot) -> Result<(), GraphError>
         .filter(|&(&node_id, &since)| {
             // Under one signature a suspended member may have been deleted.
             required(since)
-                && !graph.suspensions().contains_key(&node_id)
-                && !(equal && matches!(graph.lookup(node_id), Lookup::Absent))
+                && !items.suspensions.contains_key(&node_id)
+                && !(equal && (items.absent)(node_id))
         })
         .map(|(_, &since)| since);
     let (missing, highest_since) = revocations
