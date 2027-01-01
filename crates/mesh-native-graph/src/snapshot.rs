@@ -46,7 +46,6 @@ pub struct Snapshot {
     manifest: Manifest,
     requires_root: bool,
     cas: BTreeMap<u8, CertificateAuthority>,
-    ca_publics: Vec<[u8; 32]>,
     regions: Vec<Region>,
     local_subnets: Vec<Prefix>,
     access_list: AccessList,
@@ -166,7 +165,6 @@ impl Snapshot {
     ) -> Result<Self, GraphError> {
         let mut graph = Self::empty(manifest, requires_root);
         for record in ca_keys {
-            graph.ca_publics.push(record.public);
             graph.cas.insert(
                 record.key_id,
                 CertificateAuthority {
@@ -197,7 +195,6 @@ impl Snapshot {
             manifest,
             requires_root,
             cas: BTreeMap::new(),
-            ca_publics: Vec::new(),
             regions: Vec::new(),
             local_subnets: Vec::new(),
             access_list: AccessList::default(),
@@ -471,9 +468,8 @@ impl Snapshot {
             return Err(GraphError::SizeLimit);
         }
         self.check_against_tables(&page.records, u64::from(item.first_id), end)?;
-        let mut index = self.index.clone();
-        index.add(&page.records, &self.local_subnets)?;
-        self.index = index;
+        // A failure discards or poisons the whole graph, so no rollback is needed.
+        self.index.add(&page.records, &self.local_subnets)?;
         for record in page.records {
             self.members.insert(record.node_id, record);
         }
@@ -572,6 +568,9 @@ impl Snapshot {
     /// matching the signed hash but breaking a graph rule reject the whole graph:
     /// every later member lookup fails closed until a new graph is adopted.
     pub fn load_page(&mut self, bytes: &[u8]) -> Result<(), GraphError> {
+        if self.poisoned {
+            return Err(GraphError::Consistency);
+        }
         if bytes.len() > crate::MAX_PAGE_LEN {
             return Err(GraphError::SizeLimit);
         }
@@ -695,8 +694,12 @@ impl Snapshot {
         &self.suspensions
     }
 
-    pub(crate) fn ca_publics(&self) -> &[[u8; 32]] {
-        &self.ca_publics
+    /// Listed CA public keys and their expiry, for the next adoption.
+    pub(crate) fn ca_keys(&self) -> BTreeMap<[u8; 32], u64> {
+        self.cas
+            .values()
+            .map(|ca| (*ca.key.as_bytes(), ca.not_after))
+            .collect()
     }
 }
 

@@ -56,7 +56,8 @@ pub struct Enrollment {
 #[derive(Clone, Copy)]
 pub struct Clock {
     pub wall: u64,
-    /// Monotonic seconds since the current graph was adopted; zero without one.
+    /// Monotonic seconds since the current version was first adopted; zero
+    /// without one. Redelivery of the same version must not restart it.
     pub elapsed: u64,
     /// Synchronized within the last 24 hours.
     pub reliable: bool,
@@ -85,8 +86,9 @@ pub struct TrustState {
     /// `issued_at` of the accepted graph (`A` in §2.5).
     pub issued_at: u64,
     pub max_issued_at: u64,
-    /// CA public keys of the accepted graph; one of them must sign the next.
-    pub ca_keys: Vec<[u8; 32]>,
+    /// CA public keys of the accepted graph with their expiry; one of them must
+    /// sign the next.
+    pub ca_keys: BTreeMap<[u8; 32], u64>,
     pub root: Option<RootState>,
 }
 
@@ -123,8 +125,8 @@ pub fn adopt(
     check_times(enrollment, state, clock, now, &manifest)?;
     let pages = PageSet::new(&manifest, pages)?;
     let ca_keys = read_ca_keys(&manifest, &pages)?;
-    let signer = check_ca_signature(enrollment, state, &manifest, &ca_keys)?;
-    if now > signer {
+    let signer_expiry = check_ca_signature(enrollment, state, &manifest, &ca_keys)?;
+    if now > signer_expiry {
         return Err(GraphError::CaKey);
     }
     check_root_signature(enrollment, &manifest)?;
@@ -140,7 +142,7 @@ pub fn adopt(
         manifest_hash: graph.manifest().hash(),
         issued_at: header.issued_at,
         max_issued_at: state.max_issued_at.max(header.issued_at),
-        ca_keys: graph.ca_publics().to_vec(),
+        ca_keys: graph.ca_keys(),
         root,
     };
     Ok((graph, next))
@@ -224,7 +226,9 @@ fn check_times(
 
 /// The signer must be listed by this graph and already trusted: by the
 /// credential for a first graph, by the previous CA page afterwards.
-/// Returns the signer's expiry.
+/// Returns the signer's expiry. Without an offline root, an expired key must not
+/// extend itself through the page it signs, so the earlier recorded expiry wins.
+/// With a root, the page is root controlled and its expiry is authoritative.
 fn check_ca_signature(
     enrollment: &Enrollment,
     state: &TrustState,
@@ -235,19 +239,24 @@ fn check_ca_signature(
         .iter()
         .find(|record| record.key_id == manifest.ca_key_id())
         .ok_or(GraphError::CaKey)?;
-    let trusted = if state.ca_keys.is_empty() {
-        hash(&[&signer.public]) == enrollment.ca_key_hash
+    let expiry = if state.ca_keys.is_empty() {
+        if hash(&[&signer.public]) != enrollment.ca_key_hash {
+            return Err(GraphError::CaKey);
+        }
+        signer.not_after
     } else {
-        state.ca_keys.contains(&signer.public)
+        let recorded = *state.ca_keys.get(&signer.public).ok_or(GraphError::CaKey)?;
+        if enrollment.root.is_some() {
+            signer.not_after
+        } else {
+            signer.not_after.min(recorded)
+        }
     };
-    if !trusted {
-        return Err(GraphError::CaKey);
-    }
     signer
         .key
         .verify(&manifest.signing_message(), manifest.ca_signature())
         .map_err(|_| GraphError::CaSignature)?;
-    Ok(signer.not_after)
+    Ok(expiry)
 }
 
 /// The root checks that need no state.

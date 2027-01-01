@@ -199,6 +199,20 @@ fn an_unloaded_page_is_unknown_until_fetched() {
 }
 
 #[test]
+fn an_inconsistent_listed_page_fails_closed() {
+    let fixtures = Fixtures::load();
+    let (mut graph, held) = fixtures.partial("suspension_without_member", |kind| kind != 1);
+    for index in [0, 1] {
+        let page = held.iter().find(|page| page[1] == index).unwrap();
+        assert_eq!(graph.load_page(page), Err(GraphError::Consistency));
+    }
+    for id in [PEER, TARGET] {
+        assert!(matches!(graph.lookup(id), Lookup::Absent));
+        assert!(graph.member(id).is_none());
+    }
+}
+
+#[test]
 fn only_needed_and_changed_pages_are_planned() {
     let fixtures = Fixtures::load();
     let manifest = Manifest::decode(&fixtures.step("admit").manifest).unwrap();
@@ -256,13 +270,17 @@ fn adopted_graphs_drive_peer_authorization() {
     for (case, expected) in [
         ("admit", None),
         ("admit_renewal", None),
+        ("admit_rotation", None),
         ("admit_revoked", Some(RejectReason::Revoked)),
         ("admit_suspended", Some(RejectReason::Suspended)),
     ] {
         assert_eq!(authorize(&fixtures.graph(case)), expected, "{case}");
     }
-    let graph = fixtures.graph("admit");
     let static_pub = certificate().fields().static_pub;
+    // During a rotation the previous key still identifies the member.
+    let rotated = fixtures.graph("admit_rotation");
+    assert_eq!(rotated.node_by_static_key(&static_pub), Some(TARGET));
+    let graph = fixtures.graph("admit");
     assert_eq!(graph.node_by_static_key(&static_pub), Some(TARGET));
     assert_eq!(graph.node_by_static_key(&[7; 32]), None);
     assert_eq!(graph.regions().len(), 2);

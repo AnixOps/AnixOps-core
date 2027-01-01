@@ -139,6 +139,7 @@ class Graph:
     rotations: tuple = ()
     ca_ids: tuple = (7, 19)
     signer: int = 7
+    ca_until: int = START + 365 * DAY
     network: bytes = NETWORK
 
     def rooted(self, rc_version=None, signed_at=None):
@@ -192,7 +193,7 @@ def tables(graph):
     yield ACL, acl_page(), 0, None
     if graph.revocations:
         yield REVOCATIONS, page(REVOCATIONS, 0, len(graph.revocations), b"".join(map(revocation, graph.revocations))), 0, None
-    keys = b"".join(bytes([key_id]) + public(CA[key_id]) + u64(START + 365 * DAY) for key_id in graph.ca_ids)
+    keys = b"".join(bytes([key_id]) + public(CA[key_id]) + u64(graph.ca_until) for key_id in graph.ca_ids)
     yield CA_KEYS, page(CA_KEYS, 0, len(graph.ca_ids), bytes([len(graph.ca_ids)]) + keys), 0, None
     if graph.rotations:
         body = b"".join(u32(node) + b"\x01" + cert + static + signing for node, cert, static, signing in graph.rotations)
@@ -260,7 +261,7 @@ def build(graph, listed=None, override=None):
     return manifest, [item["data"] for item in listed]
 
 
-def with_page(graph, kind, change, fix_rc=True):
+def with_page(graph, kind, change):
     """Rebuild one page's bytes and keep the manifest consistent with it."""
     listed = items(graph)
     item = next(i for i in listed if i["kind"] == kind)
@@ -317,6 +318,25 @@ def time_and_signature_steps():
     yield step("reserved_flag", "Header", build(base, override={"flags": b"\x02"}))
     yield step("reserved_field", "Header", build(base, override={"reserved": b"\x01\x00"}))
     yield step("version_zero", "VersionRange", build(replace(base, version=0)))
+
+
+def ca_chain_steps():
+    base = Graph()
+    yield step("ca_rollover", "accept", build(base))
+    yield step("ca_rollover", "accept", build(replace(base, version=11, signer=19, ca_ids=(19,))))
+    yield step("ca_rollover", "CaKey", build(replace(base, version=12)))
+
+    short = replace(base, ca_until=NOW + 100)
+    yield step("ca_expired", "accept", build(short), wall=NOW + 100)
+    yield step("ca_expired", "CaKey", build(replace(short, version=11)), wall=NOW + 101)
+    # An expired key cannot extend itself; only the offline root can.
+    yield step("ca_expired", "CaKey", build(replace(base, version=11)), wall=NOW + 101)
+    yield step("ca_expired", "accept", build(replace(base, version=11)), wall=NOW + 100)
+    rooted = replace(short, version=20).rooted()
+    yield step("ca_extended_by_root", "accept", build(rooted), rooted=True)
+    extended = replace(base, version=21).rooted()
+    yield step("ca_extended_by_root", "accept", build(extended), rooted=True, wall=NOW + 101)
+    yield step("ca_extended_by_root", "accept", build(extended), rooted=True, mode="restore", wall=NOW + 101)
 
 
 def page_steps():
@@ -416,6 +436,28 @@ def stale_steps():
     yield step("stale", "RootSignatureStale", build(at(33, gone)), rooted=True, wall=gone)
 
 
+def rotation_graph():
+    """The member moved to new keys; the old certificate and keys stay listed."""
+    old = positives()["typical"]
+    wire, _ = certs.signed(old)
+    current = certified(positives()["typical_rotated"])
+    return graph_of(other_member(), current,
+                    rotations=((old.node_id, digest(b"certhash", wire), old.static, old.signing),))
+
+
+def transition_steps():
+    peer, target = other_member(), typical()
+    unchanged = ((target.node_id, bytes(32), target.static, target.signing),)
+    yield step("rotation_same_keys", "Consistency", build(graph_of(peer, target, rotations=unchanged)))
+    foreign = ((target.node_id, bytes(32), peer.static, target.signing),)
+    yield step("rotation_foreign_key", "Consistency", build(graph_of(peer, target, rotations=foreign)))
+    yield step("renewal_unknown_member", "Consistency", build(graph_of(peer, target, renewals=((6, bytes(32)),))))
+    four = tuple((target.node_id, bytes(31) + bytes([n])) for n in range(4))
+    yield step("renewal_limit", "accept", build(graph_of(peer, target, renewals=four)))
+    five = four + ((target.node_id, bytes(31) + b"\x04"),)
+    yield step("renewal_over_limit", "SizeLimit", build(graph_of(peer, target, renewals=five)))
+
+
 def transition_graph():
     """The member moved to the renewed certificate; the old one stays listed."""
     old = positives()["typical"]
@@ -428,14 +470,15 @@ def authorization_steps():
     target = typical()
     yield step("admit", "accept", build(Graph()))
     yield step("admit_renewal", "accept", build(transition_graph()))
+    yield step("admit_rotation", "accept", build(rotation_graph()))
     yield step("admit_revoked", "accept", build(replace(Graph(), revocations=(((0, target.node_id, 4), 10),))))
     suspended = graph_of(other_member(), replace(target, status=1), suspensions=((target.node_id, 10),))
     yield step("admit_suspended", "accept", build(suspended))
 
 
 def all_steps():
-    for source in (monotonic_steps, time_and_signature_steps, page_steps, record_steps, rooted_steps,
-                   stale_steps, authorization_steps):
+    for source in (monotonic_steps, time_and_signature_steps, ca_chain_steps, page_steps, record_steps,
+                   transition_steps, rooted_steps, stale_steps, authorization_steps):
         yield from source()
 
 

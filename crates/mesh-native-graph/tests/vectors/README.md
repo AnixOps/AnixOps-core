@@ -19,6 +19,6 @@ GitHub Actions runs `python3 -B crates/mesh-native-graph/tests/vectors/reference
 
 `graph.tsv` follows [Mesh Native §§11.2–11.4](../../../../docs/protocols/mesh-native.md#112-网络图格式确定性编码). `graph_reference.py` encodes manifests and pages from the specification, reusing the certificate reference for member hashes. `K` rows carry trust anchors, `P` rows name page bytes, and `S` rows are ordered steps: steps sharing a case name share one persisted trust state. `expect` is `accept` or the name of the `GraphError` variant.
 
-The choices the specification leaves open, as encoded here: the CA page header count equals the inner one-byte count; `ca_key_hash` is undomained BLAKE2s-256 of the public key; endpoint ports are little endian.
+The choices the specification leaves open, as encoded here: the CA page header count equals the inner one-byte count; `ca_key_hash` is undomained BLAKE2s-256 of the public key; endpoint ports are little endian; without an offline root, a CA key's recorded expiry bounds later graphs it signs, so an expired key cannot extend itself.
 
 Run `python3 -B graph_reference.py --check` to compare the fixtures, or `--write` to author them.

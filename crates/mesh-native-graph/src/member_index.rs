@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{GraphError, MemberRecord, Prefix};
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct MemberIndex {
     /// Current and previous static keys.
     statics: BTreeMap<[u8; 32], u32>,
