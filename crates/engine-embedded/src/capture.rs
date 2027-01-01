@@ -4,7 +4,7 @@
 //! Off by default. The client turns it on with the `set_capture` control
 //! command; from then on every new connection the [`crate::connections`]
 //! dispatcher opens keeps the first [`MAX_DIRECTION_BYTES`] of each
-//! direction (the app's own payload, before any proxy protocol: plain text
+//! direction (more with `max_connection_bytes`; the app's own payload, before any proxy protocol: plain text
 //! for plain protocols, TLS records for HTTPS) and, for connections HTTPS
 //! decryption (`mitm`) took over, the decrypted HTTP/1.1 requests and
 //! responses with the first [`MAX_HTTP_BODY_BYTES`] of each body. All of it
@@ -52,6 +52,7 @@ pub mod decode;
 pub mod export;
 pub mod filter;
 pub mod h2frames;
+mod limits;
 pub mod redact;
 pub mod storage;
 pub mod stream;
@@ -62,7 +63,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -74,6 +75,7 @@ use crate::connections::Network;
 
 pub use self::export::Language;
 use self::filter::Filter;
+pub use self::limits::*;
 
 /// `http_version` of an HTTP/1.x exchange.
 pub const HTTP_1_1: &str = "HTTP/1.1";
@@ -84,17 +86,6 @@ pub const DEFAULT_REQUEST_ROWS: usize = 500;
 /// Most rows one `capture_requests` answer holds.
 pub const MAX_REQUEST_ROWS: usize = 2000;
 
-/// Capture budget when `set_capture` names none.
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
-/// Largest budget `set_capture` accepts.
-pub const MAX_TOTAL_BYTES_LIMIT: usize = 16 * 1024 * 1024;
-/// Smallest budget `set_capture` accepts.
-pub const MIN_TOTAL_BYTES: usize = 64 * 1024;
-/// Bytes kept per connection and direction.
-pub const MAX_DIRECTION_BYTES: usize = 64 * 1024;
-/// Datagrams (or TCP reads and writes that could not be merged) kept per
-/// connection.
-pub const MAX_CHUNKS: usize = 512;
 /// Bytes kept of one HTTP request or response body.
 pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 /// HTTP exchanges kept per connection.
@@ -374,7 +365,7 @@ impl Captured {
     /// bodies of its finished exchanges, oldest first, then its HTTP/2
     /// frame timeline, then its oldest finished exchanges themselves, then
     /// the bodies of exchanges still in progress. Raw bytes stay: they are
-    /// at most [`MAX_DIRECTION_BYTES`] a direction and stop being kept at
+    /// at most the connection limit a direction and stop being kept at
     /// the connection's share instead (see [`CaptureStore::record`]).
     fn trim(&mut self, target: usize) -> Trimmed {
         let mut trimmed = Trimmed::default();
@@ -697,7 +688,7 @@ pub(crate) fn reserve_capped(buf: &mut Vec<u8>, more: usize, limit: usize) {
 /// The capture switch, its budget and what it kept.
 pub struct CaptureStore {
     enabled: AtomicBool,
-    max_total_bytes: AtomicUsize,
+    limits: limits::Limits,
     /// The `seq` the next filed exchange gets.
     next_seq: AtomicU64,
     inner: Mutex<Inner>,
@@ -712,7 +703,7 @@ impl Default for CaptureStore {
         let now = unix_millis();
         Self {
             enabled: AtomicBool::new(false),
-            max_total_bytes: AtomicUsize::new(DEFAULT_MAX_TOTAL_BYTES),
+            limits: limits::Limits::default(),
             next_seq: AtomicU64::new(1),
             inner: Mutex::default(),
             storage: Mutex::default(),
@@ -732,6 +723,8 @@ impl Default for CaptureStore {
 pub struct CaptureStatus {
     pub enabled: bool,
     pub max_total_bytes: usize,
+    /// Bytes kept per connection and direction.
+    pub max_connection_bytes: usize,
     pub used_bytes: usize,
     pub connections: usize,
     /// Exchanges let go of for the budget or the per-connection limit of
@@ -752,18 +745,6 @@ impl CaptureStore {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    /// Turns capture on or off for later connections and data. `max_total_bytes`
-    /// is clamped to [`MIN_TOTAL_BYTES`]..=[`MAX_TOTAL_BYTES_LIMIT`]; a smaller
-    /// budget drops the oldest connections at once.
-    pub fn set(&self, enabled: bool, max_total_bytes: Option<usize>) {
-        if let Some(budget) = max_total_bytes {
-            let budget = budget.clamp(MIN_TOTAL_BYTES, MAX_TOTAL_BYTES_LIMIT);
-            self.max_total_bytes.store(budget, Ordering::Relaxed);
-            lock(&self.inner).make_room(u64::MAX, budget);
-        }
-        self.enabled.store(enabled, Ordering::Relaxed);
-    }
-
     /// Forgets everything captured; the switch stays as it is. Connections
     /// still open keep recording their later exchanges, under new indexes.
     pub fn clear(&self) {
@@ -775,7 +756,8 @@ impl CaptureStore {
         let inner = lock(&self.inner);
         CaptureStatus {
             enabled: self.enabled(),
-            max_total_bytes: self.max_total_bytes.load(Ordering::Relaxed),
+            max_total_bytes: self.limits.budget(),
+            max_connection_bytes: self.limits.direction(),
             used_bytes: inner.used,
             connections: inner.connections.len(),
             dropped_exchanges: inner.dropped_exchanges,
@@ -803,7 +785,7 @@ impl CaptureStore {
             return false;
         }
         let memory = CONNECTION_OVERHEAD + destination.len() + host.map_or(0, str::len);
-        let budget = self.max_total_bytes.load(Ordering::Relaxed);
+        let budget = self.limits.budget();
         let mut inner = lock(&self.inner);
         // Ids are not reused while the tunnel runs; should one come again,
         // what it held is accounted for before it is replaced.
@@ -840,7 +822,7 @@ impl CaptureStore {
         if data.is_empty() || !self.enabled() {
             return;
         }
-        let budget = self.max_total_bytes.load(Ordering::Relaxed);
+        let budget = self.limits.budget();
         let mut inner = lock(&self.inner);
         // A dormant connection (dropped for the budget, or cleared) keeps
         // no more raw bytes: they would start in the middle of its stream.
@@ -859,7 +841,7 @@ impl CaptureStore {
         if captured.decrypted || gap {
             return;
         }
-        let room = MAX_DIRECTION_BYTES - captured.kept[index];
+        let room = self.limits.direction().saturating_sub(captured.kept[index]);
         let take = data.len().min(room);
         if take == 0 {
             return;
@@ -873,11 +855,12 @@ impl CaptureStore {
             && captured.chunks.last().is_some_and(|last| {
                 last.direction == direction && last.data.len() + take <= CHUNK_PIECE_BYTES
             });
-        // One connection keeps at most half the budget: past it the rest of
+        // One connection keeps about half the budget: past it the rest of
         // its bytes are only counted (`seen`), so the direction reads as
         // truncated, and no other connection is dropped for them.
         let overhead = if merge { 0 } else { CHUNK_OVERHEAD };
-        let share = (budget / 2).saturating_sub(captured.memory + overhead);
+        let share = self.limits.share(budget);
+        let share = share.saturating_sub(captured.memory + overhead);
         let take = take.min(share);
         if take == 0 {
             return;
@@ -891,7 +874,7 @@ impl CaptureStore {
             }
             take
         } else {
-            if captured.chunks.len() >= MAX_CHUNKS {
+            if captured.chunks.len() >= self.limits.max_chunks() {
                 return;
             }
             captured.chunks.push(Chunk {
@@ -955,7 +938,7 @@ impl CaptureStore {
             return None;
         }
         exchange.seq = 0;
-        let budget = self.max_total_bytes.load(Ordering::Relaxed);
+        let budget = self.limits.budget();
         let memory = exchange.memory();
         let mut inner = lock(&self.inner);
         exchange.rev = inner.next_rev();
@@ -1041,7 +1024,7 @@ impl CaptureStore {
     /// new `rev` and accounting the change in memory against the budget.
     #[cfg_attr(not(feature = "mitm"), allow(dead_code))]
     fn change(&self, id: u64, index: usize, edit: impl FnOnce(&mut HttpExchange)) {
-        let budget = self.max_total_bytes.load(Ordering::Relaxed);
+        let budget = self.limits.budget();
         let mut inner = lock(&self.inner);
         let rev = inner.next_rev();
         let Some(captured) = inner.connections.get_mut(&id) else {
@@ -1070,7 +1053,7 @@ impl CaptureStore {
         if frames.is_empty() || !self.enabled() {
             return;
         }
-        let budget = self.max_total_bytes.load(Ordering::Relaxed);
+        let budget = self.limits.budget();
         let mut inner = lock(&self.inner);
         inner.revive(id);
         let Some(captured) = inner.connections.get_mut(&id) else {
@@ -1258,11 +1241,7 @@ impl CaptureStore {
                 exchange.rev = inner.next_rev();
             }
             inner.connections.extend(connections);
-            let budget = self.max_total_bytes.load(Ordering::Relaxed);
-            if inner.used > budget {
-                self.max_total_bytes
-                    .store(inner.used.min(MAX_TOTAL_BYTES_LIMIT), Ordering::Relaxed);
-            }
+            self.limits.raise_total(inner.used);
         }
         Ok(self.status())
     }

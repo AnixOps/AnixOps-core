@@ -115,14 +115,14 @@ struct 必须采用 C-compatible layout，字段必须固定大小、对齐和 o
 | `close_all` | | `{"closed": 关闭数量}` |
 | `mode` | | `{"mode": "rule" \| "global" \| "direct"}` |
 | `set_mode` | `mode` | `{"mode": ...}`；之后的新连接按新模式选路，已建立的连接不变 |
-| `redirects` | | `{"redirects": [{"line", "direct", "hits", "failures", "last_error", "last_at_ms"}]}`：按顺序每条目标改写行一项，自引擎启动起累计（不受连接列表裁剪影响）；最近一次结果成功时 `last_error` 为 `null`，尚无结果时 `last_at_ms` 也为 `null`（能力集 10） |
-| `probe_target` | `host`（域名或 IP）、`port`，可选 `direct`（缺省 `true`）、`timeout_ms`（缺省 3000，限制在 100–10000） | `{"ok", "elapsed_ms", "error"}`：做一次 TCP 连接后立即关闭。`direct: true` 经直连出站（组网地址仍走组网）；`false` 按应用连接的实际路径（含改写与分流）。不进连接列表，不计入任何改写行（能力集 10） |
+| `redirects` | | `{"redirects": [{"line", "direct", "plugin"?, "hits", "failures", "last_error", "last_at_ms"}]}`：按匹配顺序每条目标改写行一项（先用户的 `redirects`，再插件的行，后者带 `plugin`），自引擎启动起累计（不受连接列表裁剪影响）；最近一次结果成功时 `last_error` 为 `null`，尚无结果时 `last_at_ms` 也为 `null`（能力集 11） |
+| `probe_target` | `host`（域名或 IP）、`port`，可选 `direct`（缺省 `true`）、`timeout_ms`（缺省 3000，限制在 100–10000） | `{"ok", "elapsed_ms", "error"}`：做一次 TCP 连接后立即关闭。`direct: true` 经直连出站（组网地址仍走组网）；`false` 按应用连接的实际路径（含改写与分流）。不进连接列表，不计入任何改写行（能力集 11） |
 | `block_quic` | | `{"block_quic": bool}` |
 | `set_block_quic` | `enabled` | `{"block_quic": bool}`；之后的新 UDP 流按新设置处理，已建立的流不变 |
 | `groups` | | `{"groups": [{"id", "type", "now", "members": [{"name", "latency_ms"}]}]}`，单出站配置为空列表 |
 | `select` | `group`、`member` | `{"now": member}`；只用于 select 组，未知组、非 select 组或非成员返回 `INVALID_ARGUMENT` |
-| `capture` | | `{"enabled", "max_total_bytes", "used_bytes", "connections", "dropped_exchanges", "dropped_bodies"}`：后两项为上次清空以来因预算或每连接上限放掉的交换数、放掉正文的交换数 |
-| `set_capture` | `enabled`，可选 `max_total_bytes` | 同上；打开后新建的连接开始抓包，关闭后已抓到的保留 |
+| `capture` | | `{"enabled", "max_total_bytes", "max_connection_bytes", "used_bytes", "connections", "dropped_exchanges", "dropped_bodies"}`：后两项为上次清空以来因预算或每连接上限放掉的交换数、放掉正文的交换数 |
+| `set_capture` | `enabled`，可选 `max_total_bytes`、`max_connection_bytes` | 同上；打开后新建的连接开始抓包，关闭后已抓到的保留 |
 | `clear_capture` | | 同上；清空已抓到的内容，仍打开的连接之后的交换照常记录（交换下标接着往后编，不复用） |
 | `capture_connection` | `id` | `{"capture": {…} \| null}`：该连接抓到的字节块与 MITM 解密后的 HTTP 请求 / 响应 |
 | `capture_exchange` | `id`、`index`，可选 `since_message` | `{"exchange": {…} \| null}`：一个解密交换（含 `state`、`rules_skipped`）及 `since_message` 之后保留的流内消息（SSE 事件、WebSocket 消息） |
@@ -155,12 +155,16 @@ select 组选择只保留到 runtime 停止，客户端应把它们写回 profil
 负载内容与出站配置（密钥、UUID、密码）不会进入列表。隧道自身的 DNS 查询不列为连接。
 
 抓包（`crates/engine-embedded/src/capture.rs`）默认关闭，客户端用 `set_capture` 打开，只保留到 runtime 停止。打开后每条
-新连接保留每个方向前 64 KiB 的应用负载（出站协议加密之前：明文协议是明文，HTTPS 是 TLS 记录；TCP 同方向连续的读写合并成一块，
-UDP 每个数据报一块，每条连接最多 512 块），连接列表里这类连接带 `"captured": true`。被 MITM 接管的连接不保留重新加密后的字节，
+新连接保留每个方向前 64 KiB（`max_connection_bytes` 可调，见下）的应用负载（出站协议加密之前：明文协议是明文，HTTPS 是 TLS 记录；TCP 同方向连续的读写合并成一块，
+UDP 每个数据报一块，每条连接最多 512 块，上限调大时按同一倍数放大），连接列表里这类连接带 `"captured": true`。被 MITM 接管的连接不保留重新加密后的字节，
 改为保留解密后的 HTTP/1.1 请求（应用发出的原样）与响应（应用收到的），body 各保留前 64 KiB，每条连接最多 64 次交换，
 `note` 标出 `answered_locally`（改写规则直接应答）、`streaming`（升级或事件流，不留 body）、`too_large`（之后不再解密）、
 `unparsed`（响应头读不懂，之后原样透传；或分帧冲突，回 502）、`busy`（同一 HTTP/2 连接或整个引擎持有的待改写正文已到上限，本条原样转发；HTTP/1.1 之后整条连接透传）。
 全部内容共用一个内存预算（缺省 2 MiB，`max_total_bytes` 可设 64 KiB–16 MiB），Network Extension 不会因此超出内存上限。
+`set_capture` 的 `max_connection_bytes` 是单连接每个方向保留的原始字节：缺省 64 KiB，收窄到 64 KiB–4 MiB（iOS 为
+64 KiB–1 MiB），不给时保持原值。大于 64 KiB 时实际预算至少是它的 4 倍（不超过 16 MiB）：给的或缺省的 `max_total_bytes`
+更小就抬到这个值，上限调回后恢复；状态里的 `max_total_bytes` 是实际值。只影响原始字节，解密后的 HTTP body 仍是 64 KiB。
+调小时已保留的字节不删；已经漏掉字节的 TCP 方向不会在调大后续上。
 单条连接最多占预算的一半：超出时先放掉它自己最早的已结束交换的正文（行保留，正文标 `truncated`），再放掉最早的已结束交换；
 原始字节超出份额的部分只计数不保留。整体超预算时依次丢弃：加载的会话连接、已关闭的连接（最早的先丢）、其他打开连接的正文，
 最后才是打开的连接本身；被丢弃或被清空的打开连接下一次有解密交换时重新开始记录，不会在余下的生命周期里被永久漏掉。

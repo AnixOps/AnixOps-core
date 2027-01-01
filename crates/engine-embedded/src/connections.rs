@@ -607,10 +607,7 @@ impl ConnectionGuard {
 
     fn set_redirect(&self, hit: &RedirectHit) {
         self.entry.line.matched(hit);
-        *lock(&self.entry.redirect) = Some(RedirectSnapshot {
-            destination: hit.target.to_string(),
-            rule: hit.rule.clone(),
-        });
+        *lock(&self.entry.redirect) = Some(hit.snapshot.clone());
     }
 
     /// Whether the destination address is already recorded as `ip`.
@@ -1669,8 +1666,8 @@ impl Dispatcher {
         // A device using the LAN share may not reach this computer itself
         // through DIRECT or a node whose server is on this computer (see
         // `crate::lan_guard`), unless a `redirects` line the user wrote named
-        // the new host.
-        let host_redirected = redirected.as_ref().is_some_and(|hit| hit.new_host);
+        // the new host. A plugin's line does not lift this.
+        let host_redirected = redirected.as_ref().is_some_and(|hit| hit.user_host);
         let lan_peer = match origin.lan_peer.filter(|_| !host_redirected) {
             Some(peer) => {
                 let node = self.routed.as_ref().map(|_| route.outbound.as_str());
@@ -2263,10 +2260,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-mod redirects;
-pub(crate) use redirects::probe_blocking;
-use redirects::{LineTally, RedirectHit, Redirects};
-pub use redirects::{ProbeResult, RedirectSnapshot, RedirectStatus, REDIRECT_DIRECT_RULE};
+mod redirect;
+pub(crate) use redirect::probe_blocking;
+use redirect::{LineTally, RedirectHit, Redirects};
+pub use redirect::{ProbeResult, RedirectSnapshot, RedirectStatus, REDIRECT_DIRECT_RULE};
 
 #[cfg(test)]
 mod lan_peer_tests;

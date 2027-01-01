@@ -1,6 +1,7 @@
-//! `redirects` lines in the [`Dispatcher`]: rewriting a flow's destination,
-//! forcing the lines marked `direct` through DIRECT, counting what each line
-//! did, and probing whether a destination answers.
+//! Redirect lines ([`config_core::redirect`]) in the [`Dispatcher`]: rewriting
+//! a flow's destination before it is routed, forcing the user's lines marked
+//! `direct` through DIRECT, counting what each line did, and probing whether a
+//! destination answers.
 
 use std::io;
 use std::net::SocketAddr;
@@ -20,20 +21,27 @@ use crate::routing::{FlowSource, RouteInfo};
 /// The rule a connection sent by a `direct` redirect line shows.
 pub const REDIRECT_DIRECT_RULE: &str = "REDIRECT-DIRECT";
 
-/// A rewritten destination: the new one and the `redirects` line that chose it.
+/// A rewritten destination: the new one and the redirect line that chose it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RedirectSnapshot {
     pub destination: String,
     pub rule: String,
+    /// The plugin whose approved line it is (`plugin_redirects`); absent for
+    /// one of the user's `redirects`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
 
-/// What one `redirects` line did since the engine started.
+/// What one redirect line did since the engine started.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RedirectStatus {
     /// The line in its normal form.
     pub line: String,
     /// The line ends with `direct`.
     pub direct: bool,
+    /// The plugin whose line it is; absent for one of the user's `redirects`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
     /// Connections the line matched.
     pub hits: u64,
     /// Matched connections that never connected.
@@ -120,10 +128,10 @@ pub(super) struct Redirects {
 /// One flow a line matched.
 pub(super) struct RedirectHit {
     pub(super) target: TargetAddr,
-    /// The line, for the connection list.
-    pub(super) rule: String,
-    /// The line named a new host, not only a new port.
-    pub(super) new_host: bool,
+    /// What the connection list shows.
+    pub(super) snapshot: RedirectSnapshot,
+    /// One of the user's own lines named a new host, not only a new port.
+    pub(super) user_host: bool,
     pub(super) direct: bool,
     stats: Arc<LineStats>,
 }
@@ -141,7 +149,8 @@ impl Dispatcher {
         self
     }
 
-    /// What every `redirects` line did, in the order of the lines.
+    /// What every redirect line did, in the order they are tried: the user's
+    /// `redirects`, then the plugins' lines.
     pub fn redirect_status(&self) -> Vec<RedirectStatus> {
         let lines = self.redirects.table.rules().iter();
         lines
@@ -151,6 +160,7 @@ impl Dispatcher {
                 RedirectStatus {
                     line: rule.to_string(),
                     direct: rule.direct,
+                    plugin: rule.plugin.clone(),
                     hits: stats.hits.load(Ordering::Relaxed),
                     failures: stats.failures.load(Ordering::Relaxed),
                     last_at_ms: last.as_ref().map(|(at, _)| *at),
@@ -160,7 +170,7 @@ impl Dispatcher {
             .collect()
     }
 
-    /// The new destination of a flow a `redirects` line matches, or `None`.
+    /// The new destination of a flow a redirect line matches, or `None`.
     pub(super) fn redirect(
         &self,
         target: &TargetAddr,
@@ -189,11 +199,18 @@ impl Dispatcher {
             query.url.clone_from(&http.url);
         }
         let (index, rule) = self.redirects.table.find_indexed(&query)?;
-        Some(RedirectHit {
-            target: redirected_target(target, &rule.to),
+        let new = redirected_target(target, &rule.to);
+        let snapshot = RedirectSnapshot {
+            destination: new.to_string(),
             rule: rule.to_string(),
-            new_host: rule.to.host != RedirectHost::Keep,
-            direct: rule.direct,
+            plugin: rule.plugin.clone(),
+        };
+        Some(RedirectHit {
+            target: new,
+            snapshot,
+            user_host: rule.plugin.is_none() && rule.to.host != RedirectHost::Keep,
+            // A plugin's line can never bypass the proxy.
+            direct: rule.direct && rule.plugin.is_none(),
             stats: self.redirects.stats.get(index)?.clone(),
         })
     }

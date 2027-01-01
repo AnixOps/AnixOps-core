@@ -64,7 +64,9 @@ uint32_t networkcore_ios_abi_version(void);
 uint32_t networkcore_ios_schema_version(void);
 /* 7: mesh control. 8: route capture handoff within an existing native tunnel.
  * 9: staged mesh join (runtime_control: mesh_join with "staged", mesh_confirm, mesh_abort,
- * "candidate" in mesh_status). */
+ * "candidate" in mesh_status).
+ * 10: config plugin_redirects, plugin inspection "redirects", set_capture max_connection_bytes.
+ * 11: "direct" suffix of redirects lines, runtime_control redirects and probe_target. */
 uint32_t networkcore_ios_feature_set_version(void);
 
 int32_t networkcore_ios_runtime_init(const uint8_t *config, size_t config_len, NetworkCoreRuntime **out_handle);

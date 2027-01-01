@@ -37,6 +37,10 @@
 //! needs; the host downloads them and passes the bytes to
 //! [`import_loon_plugin_with_resources`], which inlines `[Map Local]` data. A
 //! `[Map Local]` line whose data was not supplied is graded unsupported.
+//!
+//! `[Redirect]` lines (destination rewrites) are only listed, in
+//! [`LoonPluginImport::redirects`]; the host applies the ones the user
+//! approved.
 
 use crate::loon_cron::CronSchedule;
 use crate::loon_header_block::{header_block_rules, LoonHeaderBlockRule, HEADER_BLOCK_SECTION};
@@ -57,9 +61,11 @@ use std::fmt::Write as _;
 
 mod core_translation;
 mod parser;
+mod redirect;
 
 pub(crate) use core_translation::*;
 pub(crate) use parser::*;
+pub use redirect::LoonPluginRedirect;
 
 pub const LOON_PLUGIN_MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -182,6 +188,9 @@ pub enum LoonLineHandler {
     /// Regex over the whole header block, run by
     /// [`crate::loon_header_block`].
     HeaderBlock,
+    /// A destination rewrite, listed in [`LoonPluginImport::redirects`] and
+    /// applied only once the user approved it.
+    Redirect,
     None,
 }
 
@@ -338,6 +347,9 @@ pub struct LoonPluginImport {
     pub remote_resources: Vec<LoonRemoteResource>,
     /// Cron, network-change and generic scripts, which run outside HTTP flows.
     pub scheduled_scripts: Vec<LoonScheduledScript>,
+    /// `[Redirect]` lines. None of them is part of [`Self::source`] or
+    /// [`Self::routing_rules`].
+    pub redirects: Vec<LoonPluginRedirect>,
     has_request_actions: bool,
     has_response_actions: bool,
     source: String,
@@ -384,6 +396,10 @@ impl LoonPluginImport {
                 PluginPermission::ModifyResponse,
             ]);
             hooks.push(HookPoint::Response);
+        }
+
+        if !self.redirects.is_empty() {
+            permissions.push(PluginPermission::RedirectTraffic);
         }
 
         Ok(PluginPackage {
@@ -548,6 +564,8 @@ enum Section {
     /// Header-block rewrites the importer wrote
     /// ([`crate::loon_header_block::HEADER_BLOCK_SECTION`]).
     HeaderBlock,
+    /// Destination rewrites ([`redirect`]).
+    Redirect,
     Other,
 }
 
@@ -565,6 +583,7 @@ impl Section {
             "script" => Self::Script,
             "map local" => Self::MapLocal,
             "mitm" => Self::Mitm,
+            "redirect" => Self::Redirect,
             "general" => Self::General,
             "task_local" | "task-local" => Self::Task,
             "panel" => Self::Panel,
@@ -632,6 +651,7 @@ pub fn import_loon_plugin_with_resources(
     // Script lines resolve `{name}` with the declared defaults, wherever in
     // the plugin `[Argument]` stands.
     parser.declare_arguments(text);
+    let mut redirects = Vec::new();
     let mut section = Section::Preamble;
     let mut section_name = String::new();
     for (index, raw_line) in text.lines().enumerate() {
@@ -727,6 +747,13 @@ pub fn import_loon_plugin_with_resources(
                 }
             }
             Section::Mitm => parser.mitm_line(line_number, &section_name, line),
+            Section::Redirect => redirect::redirect_line(
+                &mut parser,
+                &mut redirects,
+                line_number,
+                &section_name,
+                line,
+            ),
             Section::General => parser.general_line(line_number, &section_name, line),
             Section::HeaderBlock => {
                 let rules = header_block_rules(&format!("[{HEADER_BLOCK_SECTION}]\n{line}"));
@@ -769,6 +796,7 @@ pub fn import_loon_plugin_with_resources(
         },
         remote_resources: parser.remote_resources,
         scheduled_scripts: parser.scheduled,
+        redirects,
         has_request_actions: parser.has_request_actions,
         has_response_actions: parser.has_response_actions,
         source,

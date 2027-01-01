@@ -202,13 +202,13 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/engine-embedded/src/capture.rs"
-baseline = 1832
+baseline = 1811
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/engine-embedded/src/connections.rs"
-baseline = 2272
+baseline = 2269
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 

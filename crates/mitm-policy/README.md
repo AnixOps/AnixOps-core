@@ -76,6 +76,18 @@ The plugin as a whole is graded `full`, `partial`, or `unsupported`.
 - URL-REGEX REJECT rules (REJECT-DROP / REJECT-NO-DROP read as REJECT), reject
   variants, 301–308 redirects, and request/response header rewrites stay in
   the source that the `mitm_anixops` core evaluates.
+- `[Redirect]` lines send matching TCP/UDP connections to another
+  destination, in the engine's redirect syntax
+  (`config_core::redirect`, the same as the user's `redirects`):
+  `<matcher>,<host[:port] | :port>`, for example
+  `IP-CIDR,203.0.113.10/32,{Server}:7000`. `{Name}` and `{{{Name}}}` use the
+  declared argument default. The importer only lists them
+  (`LoonPluginImport::redirects`, handler `Redirect`) and adds
+  `PluginPermission::RedirectTraffic` to the package; they move traffic, so
+  engine-embedded applies only the lines the user approved, passed back in
+  the config's `plugin_redirects`. Lines the engine cannot apply are graded
+  `redirect.matcher_unsupported`, `redirect.target_invalid`,
+  `redirect.invalid` or `redirect.too_many` (over 256 in one plugin).
 - Surge module arguments (`#!arguments=Name:default,...`) replace `{{{Name}}}`
   with the default value before grading; a `#` default turns the line into a
   comment.

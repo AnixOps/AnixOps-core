@@ -29,9 +29,12 @@ pub const NETWORKCORE_IOS_SCHEMA_VERSION: u32 = crate::config::CONFIG_SCHEMA_VER
 /// or `allow_mesh`: clients read `capabilities.mesh` for that. 8 adds the
 /// local route capture handoff when replacing a runtime in a native tunnel.
 /// 9 adds the staged mesh join: `mesh_join` with `staged`, `mesh_confirm`,
-/// `mesh_abort` and `candidate` in `mesh_status`. 10 adds the `direct` suffix
-/// of `redirects` lines and the `redirects` and `probe_target` commands.
-pub const NETWORKCORE_IOS_FEATURE_SET_VERSION: u32 = 10;
+/// `mesh_abort` and `candidate` in `mesh_status`. 10 adds the config's
+/// `plugin_redirects`, `redirects` in the plugin inspection, and
+/// `set_capture`'s `max_connection_bytes`.
+/// 11 adds the `direct` suffix of `redirects` lines and the `redirects` and
+/// `probe_target` commands.
+pub const NETWORKCORE_IOS_FEATURE_SET_VERSION: u32 = 11;
 
 pub const NETWORKCORE_IOS_OK: i32 = 0;
 pub const NETWORKCORE_IOS_ERR_ARTIFACT_MISSING: i32 = 1;

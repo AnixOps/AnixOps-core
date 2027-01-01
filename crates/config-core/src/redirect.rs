@@ -38,6 +38,7 @@ pub const REDIRECT_LINE_INVALID_CODE: &str = "config.core.redirect_line_invalid"
 pub const REDIRECT_MATCHER_UNSUPPORTED_CODE: &str = "config.core.redirect_matcher_unsupported";
 pub const REDIRECT_TARGET_INVALID_CODE: &str = "config.core.redirect_target_invalid";
 pub const REDIRECT_TOO_MANY_CODE: &str = "config.core.redirect_too_many";
+pub const REDIRECT_DIRECT_NOT_ALLOWED_CODE: &str = "config.core.redirect_direct_not_allowed";
 
 /// Most redirect lines one config may hold.
 pub const MAX_REDIRECTS: usize = 256;
@@ -81,6 +82,9 @@ pub struct RedirectRule {
     pub to: RedirectTo,
     /// The line ends with `direct`.
     pub direct: bool,
+    /// The plugin that asked for the line
+    /// ([`RedirectTable::extend_from_plugin`]); `None` for the user's own.
+    pub plugin: Option<String>,
 }
 
 impl fmt::Display for RedirectRule {
@@ -103,24 +107,47 @@ impl RedirectTable {
     /// Parses `lines` in order. Blank lines and lines starting with `#` or
     /// `;` are skipped.
     pub fn parse<S: AsRef<str>>(lines: &[S]) -> DomainResult<Self> {
-        let mut rules = Vec::new();
+        let mut table = Self::default();
+        table.extend(None, lines)?;
+        Ok(table)
+    }
+
+    /// Appends `lines` of `plugin` after those already held, which keep
+    /// precedence. [`MAX_REDIRECTS`] counts all of them together.
+    pub fn extend_from_plugin<S: AsRef<str>>(
+        &mut self,
+        plugin: &str,
+        lines: &[S],
+    ) -> DomainResult<()> {
+        self.extend(Some(plugin), lines)
+    }
+
+    fn extend<S: AsRef<str>>(&mut self, plugin: Option<&str>, lines: &[S]) -> DomainResult<()> {
         for (index, line) in lines.iter().enumerate() {
             let line = line.as_ref().trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if rules.len() == MAX_REDIRECTS {
+            if self.rules.len() == MAX_REDIRECTS {
                 return Err(DomainError::new(
                     REDIRECT_TOO_MANY_CODE,
                     format!("at most {MAX_REDIRECTS} redirect lines are supported"),
                 ));
             }
-            let rule = parse_redirect_line(line).map_err(|error| {
+            let mut rule = parse_redirect_line(line).map_err(|error| {
                 DomainError::new(error.code, format!("redirect {index}: {}", error.message))
             })?;
-            rules.push(rule);
+            if plugin.is_some() && rule.direct {
+                // `direct` would let a plugin bypass the proxy.
+                return Err(DomainError::new(
+                    REDIRECT_DIRECT_NOT_ALLOWED_CODE,
+                    format!("redirect {index}: a plugin line may not end with direct"),
+                ));
+            }
+            rule.plugin = plugin.map(str::to_string);
+            self.rules.push(rule);
         }
-        Ok(Self { rules })
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -174,6 +201,7 @@ pub fn parse_redirect_line(line: &str) -> DomainResult<RedirectRule> {
         matcher,
         to: parse_redirect_target(&target)?,
         direct,
+        plugin: None,
     })
 }
 
