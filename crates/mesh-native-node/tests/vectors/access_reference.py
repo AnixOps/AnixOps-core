@@ -44,9 +44,19 @@ def icmp(source, destination, kind, ident, quoted=b""):
     return ip(source, destination, protocol, struct.pack("!BBHHH", kind, 0, 0, ident, 0) + quoted)
 
 
+OUT, BACK = "out", "in"
+
+
 def cases():
     """(scenario, milliseconds, direction, peer, packet, decision)."""
-    out, back = "out", "in"
+    yield from connections()
+    yield from forwarders()
+    yield from addresses()
+    yield from limits()
+
+
+def connections():
+    out, back = OUT, BACK
 
     # Answers to what this node opened need no rule (§12.1).
     yield "return", 0, out, 2, tcp(ME, PLAIN, 40000, 9000), "ok"
@@ -79,6 +89,10 @@ def cases():
     yield "icmp", 8, back, 5, icmp(UNGROUPED, ME, 3, 0, udp(ME, UNGROUPED, 50001, 9999)), "Denied"
     yield "icmp", 9, back, 3, icmp(GATEWAY, ME, 3, 0, sent), "Denied"
 
+
+def forwarders():
+    out, back = OUT, BACK
+
     # Forwarded packets match only forwarded_ok rules (§12.2).
     yield "gateway", 0, back, 3, tcp("192.168.7.9", ME, 1000, 443), "ok"
     yield "gateway", 1, back, 3, tcp("192.168.7.9", ME, 1000, 22), "Denied"
@@ -97,6 +111,10 @@ def cases():
     yield "region", 4, back, 2, udp("10.2.5.5", ME, 1, 2), "Source"
     yield "region", 5, out, 4, udp(ME, "10.2.9.9", 1, 2), "ok"
     yield "region", 6, out, 3, udp(ME, "10.2.9.9", 1, 2), "Route"
+
+
+def addresses():
+    out, back = OUT, BACK
 
     # Source and destination addresses (§4.5).
     yield "address", 0, back, 2, udp("8.8.8.8", ME, 1, 53), "Source"
@@ -131,6 +149,10 @@ def cases():
 
     # Without a local policy nothing is delivered.
     yield "nopolicy", 0, back, 2, udp(PLAIN, ME, 1, 53), "NoPolicy"
+
+
+def limits():
+    out, back = OUT, BACK
 
     # Four entries, three per peer, two new ones a second (§12.3).
     def flow(peer, address, port):
