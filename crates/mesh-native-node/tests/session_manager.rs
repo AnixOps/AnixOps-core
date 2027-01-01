@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use mesh_native_core::admission::HandshakeMac;
 use mesh_native_core::fragment::{Carrier, Fragments, MessageKind};
 use mesh_native_node::{Event, LocalIdentity, NodeConfig, Output, SendError};
-use sim::{address, identity, key, packet, Link, Net};
+use sim::{address, identity, key, packet, Link, Member, Net};
 
 const A: u32 = 1;
 const B: u32 = 2;
@@ -294,4 +294,34 @@ fn a_responder_cannot_crowd_out_other_answers() {
     net.send(0, B, &packet(2)).unwrap();
     net.run_for(500);
     assert_eq!(net.nodes[1].packets(), vec![packet(2)]);
+}
+
+#[test]
+fn unreachable_peers_do_not_block_a_rekey() {
+    let (a, b) = pair();
+    let mut net = Net::new(&[&a, &b], 14);
+    assert_connected(&mut net, 1);
+    // Just before the rekey at 120 seconds, fill the attempt pool with members
+    // that never answer.
+    net.run_for(100_000);
+    let now = net.now;
+    net.nodes[0].run(now, |manager, env| {
+        for node in 10..18 {
+            let member = manager.directory().members[&B].clone();
+            let member = Member {
+                static_public: key(node, node as u8).secret.public_key(),
+                endpoint: address(node),
+                ..member
+            };
+            manager.directory_mut().members.insert(node, member);
+        }
+        manager.directory_changed(env);
+        for node in 10..18 {
+            manager.send(env, node, &packet(node)).unwrap();
+        }
+    });
+    net.run_for(25_000);
+    net.send(0, B, &packet(10)).unwrap();
+    net.run_for(2_000);
+    assert_eq!(net.nodes[0].sessions_up(), 2);
 }

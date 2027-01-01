@@ -51,6 +51,25 @@ fn initiator_quotas_cover_carrier_peer_and_platform_with_raii_release() {
 }
 
 #[test]
+fn new_peers_leave_a_quarter_of_the_initiator_pool_for_rekeys() {
+    let udp = InitiatorTransport::Udp;
+    for (config, capacity) in [(AdmissionConfig::DESKTOP, 8), (AdmissionConfig::IOS, 4)] {
+        let mut pending = PendingInitiations::new(config);
+        let new = capacity - capacity / 4;
+        let mut permits: Vec<_> = (1..=new)
+            .map(|i| pending.try_start_new(peer(i), udp).unwrap())
+            .collect();
+        assert!(pending.try_start_new(peer(new + 1), udp).is_none());
+        for i in new + 1..=capacity {
+            permits.push(pending.try_start(peer(i), udp).unwrap());
+        }
+        assert!(pending.try_start(peer(capacity + 1), udp).is_none());
+        drop(permits.remove(0));
+        assert!(pending.try_start_new(peer(capacity + 1), udp).is_some());
+    }
+}
+
+#[test]
 fn tcp_and_quic_reserve_a_quarter_of_the_openwrt_and_desktop_connection_pools() {
     for (config, capacity) in [
         (AdmissionConfig::DESKTOP, 256),

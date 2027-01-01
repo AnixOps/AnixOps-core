@@ -72,7 +72,13 @@ impl<D: PeerDirectory> Manager<'_, D> {
         {
             return;
         }
-        let Some(permit) = self.permits.try_start(id, InitiatorTransport::Udp) else {
+        // Part of the pool is kept for rekeys (§3.7).
+        let permit = if peer.has_current(env.now) {
+            self.permits.try_start(id, InitiatorTransport::Udp)
+        } else {
+            self.permits.try_start_new(id, InitiatorTransport::Udp)
+        };
+        let Some(permit) = permit else {
             return;
         };
         if !peer.retry.start(env.now, jitter(env)) {
