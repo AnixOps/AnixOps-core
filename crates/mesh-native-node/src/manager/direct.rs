@@ -161,12 +161,20 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         self.has_link(now, hop)
     }
 
-    /// Records where a sessionless probe reached `node`, for the handshake.
+    /// Records where a sessionless probe reached `node`, for the handshake. A
+    /// message 1 on its way to an address that proved nothing is given up.
     pub(crate) fn set_probed_endpoint(&mut self, env: &mut Env<'_>, node: u32, at: SocketAddr) {
         if !self.ensure_peer(env.now, node) {
             return;
         }
         if let Some(peer) = self.peers.get_mut(node) {
+            let proven = [Some(at), peer.endpoint];
+            let astray = peer.pending.as_ref().is_some_and(
+                |pending| matches!(pending.path, Path::Udp(to) if !proven.contains(&Some(to))),
+            );
+            if astray {
+                peer.cancel_attempt();
+            }
             peer.endpoint = Some(at);
         }
         self.peers.rearm(env.now);

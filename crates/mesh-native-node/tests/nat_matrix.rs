@@ -8,6 +8,9 @@ mod nat;
 #[path = "support/sim.rs"]
 mod sim;
 
+use std::net::IpAddr;
+
+use mesh_native_node::nat::{Exclusions, Net};
 use mesh_native_node::LocalIdentity;
 use nat::{Kind, Place, World, A, C};
 use sim::identity;
@@ -132,6 +135,29 @@ fn a_lost_direct_path_falls_back_without_a_new_handshake() {
     }
     assert_eq!(world.nodes[A].sessions_up(3), 1);
     assert_eq!(world.nodes[C].sessions_up(1), 1);
+}
+
+#[test]
+fn a_direct_path_that_turns_into_a_tunnel_is_left() {
+    let ids = identities();
+    let cone = Place::Behind(Kind::PortRestricted);
+    let mut world = World::new(&[&ids[0], &ids[1], &ids[2], &ids[3]], cone, cone, false);
+    relayed(&mut world);
+    world.talk(20);
+    assert!(world.direct(A, 3) && world.direct(C, 1));
+    // A joins another network that covers the public address of C.
+    let covered = Net::new(IpAddr::from([11, 1, 0, 3]), 32);
+    let nat = &mut world.nodes[A].nat;
+    nat.set_filter(Exclusions(vec![covered]), Vec::new());
+    world.talk(1);
+    assert!(!world.direct(A, 3));
+    let tags = world.talk(12);
+    // C still hears answers to its own probes, so only A has to leave.
+    assert!(!world.direct(A, 3));
+    for tag in tags {
+        assert!(world.nodes[C].received(tag), "{tag} lost");
+    }
+    assert_eq!(world.nodes[A].sessions_up(3), 1);
 }
 
 #[test]

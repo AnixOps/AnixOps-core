@@ -214,7 +214,8 @@ impl Nat {
         self.next_sweep = env.now;
     }
 
-    /// The graph changed: cached secrets and removed peers go.
+    /// The graph or this node's own identity changed: cached secrets and
+    /// removed peers go.
     pub fn directory_changed<D: PeerDirectory>(&mut self, manager: &Manager<'_, D>) {
         self.responder.forget_keys();
         let directory = manager.directory();
@@ -261,7 +262,7 @@ impl Nat {
     }
 
     /// Whether `address` may be sent to at all.
-    fn reachable(&mut self, address: SocketAddr) -> bool {
+    pub(super) fn reachable(&mut self, address: SocketAddr) -> bool {
         let ip = address.ip();
         let tunnel = self.filter.excluded.covers(ip) || self.host.via_tunnel(ip);
         if tunnel {
@@ -310,6 +311,11 @@ impl Nat {
                 relayed,
                 body,
             } if self.takes(&body) => self.on_control(manager, env, (peer, relayed), &body),
+            Event::AttemptFailed { peer } => {
+                // A probed address that takes no handshake is probed anew.
+                self.engine.failed(env.now, peer);
+                return Some(event);
+            }
             other => return Some(other),
         }
         None
@@ -439,7 +445,11 @@ impl Nat {
         let Some((sender, _)) = Probe::header(datagram) else {
             return;
         };
+        // Before anything that costs more than a lookup (§8.1 point 1(a)).
         let known = manager.knows_ip(from.ip());
+        if !self.responder.admit_source(env.now, from.ip(), known) {
+            return;
+        }
         let member = manager
             .directory()
             .peer(sender)
@@ -452,7 +462,6 @@ impl Nat {
             now_ms,
             from,
             datagram,
-            known,
             |_| member,
             dh,
             manager.replies_mut(),

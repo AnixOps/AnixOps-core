@@ -118,7 +118,7 @@ impl ProbeResponder {
 
     /// The pre-AEAD filter of §8.1 point 1(a). A known source over its budget
     /// is counted as any other.
-    fn admit_source(&mut self, now: MonoMs, ip: IpAddr, known: bool) -> bool {
+    pub(crate) fn admit_source(&mut self, now: MonoMs, ip: IpAddr, known: bool) -> bool {
         let ip = bucket_key(ip);
         if known
             && take_source(&mut self.known, now, ip, KNOWN_RATE, KNOWN_BURST)
@@ -179,8 +179,8 @@ impl ProbeResponder {
     }
 
     /// One datagram of type 5. `member` returns the static key of an enabled,
-    /// unrevoked member of a loaded page, and `known` says whether the source
-    /// IP is one of §8.1 point 1(a). Every failure is silent.
+    /// unrevoked member of a loaded page. [`Self::admit_source`] comes first.
+    /// Every failure is silent.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn receive(
         &mut self,
@@ -188,15 +188,11 @@ impl ProbeResponder {
         now_ms: u64,
         from: SocketAddr,
         packet: &[u8],
-        known: bool,
         member: impl FnOnce(u32) -> Option<[u8; 32]>,
         dh: impl FnOnce(&[u8; 32]) -> Option<SecretBytes>,
         replies: &mut ResponseBudget,
         entropy: &mut dyn FnMut(&mut [u8]),
     ) -> Option<Received> {
-        if !self.admit_source(now, from.ip(), known) {
-            return None;
-        }
         let (node, nonce) = Probe::header(packet)?;
         if node == self.node_id {
             return None;

@@ -7,7 +7,7 @@ use super::candidate_set::{
 };
 use super::coordinator::Nat;
 use super::filter::Rejection;
-use super::path::{PathAction, PathView};
+use super::path::{PathAction, PathState, PathView};
 use super::predict::predicted_from_reflexive;
 use super::reflect::{REFLECT_REQ, REFLECT_RESP};
 use super::traversal::ACTIVE_MS;
@@ -68,7 +68,13 @@ impl Nat {
         }
         // Ports guessed from two reflexive candidates join any the peer guessed
         // itself; both belong to the second phase (§8.6).
-        let guessed = predicted_from_reflexive(&candidates, self.config.profile.predicted_ports());
+        let mut guessed =
+            predicted_from_reflexive(&candidates, self.config.profile.predicted_ports());
+        // A guess can reach a port that no candidate may name.
+        guessed.retain(|&address| {
+            let kind = CandidateKind::Predicted;
+            self.filter.check(&Candidate { kind, address }).is_ok()
+        });
         let (listed, ordinary): (Vec<Candidate>, Vec<Candidate>) = candidates
             .into_iter()
             .partition(|candidate| candidate.kind == CandidateKind::Predicted);
@@ -82,6 +88,9 @@ impl Nat {
             .map(|candidate| candidate.address)
             .collect();
         let low_power = self.config.low_power || self.host.low_power(node);
+        let lifetime = u64::from(set.ttl_secs) * 1000;
+        self.engine
+            .expire_at(node, MonoMs(env.now.0.saturating_add(lifetime)));
         self.engine
             .set_candidates(env.now, node, addresses, predicted, low_power);
         self.next_sweep = env.now;
@@ -165,11 +174,17 @@ impl Nat {
             }
         }
         for node in held {
-            if let Some(at) = manager.last_data(node) {
-                self.engine.traffic(at, node);
+            let last = manager.last_data(node);
+            // Probing looks for a path only where there is no direct one.
+            let apart =
+                !manager.has_session(env.now, node) || manager.relay_hop(env.now, node).is_some();
+            match last {
+                Some(at) if apart => self.engine.traffic(at, node),
+                _ => self.engine.rest(node),
             }
             self.switch_path(manager, env, node);
-            if self.foreground && self.engine.active(env.now, node) {
+            let active = last.is_some_and(|at| env.now.0.saturating_sub(at.0) < ACTIVE_MS);
+            if self.foreground && active {
                 self.publish(manager, env, node);
             }
         }
@@ -209,15 +224,36 @@ impl Nat {
         env: &mut Env<'_>,
         node: u32,
     ) {
+        let state = self.paths.state(node);
         if !manager.has_session(env.now, node) {
+            // The session that moved is gone, and with it the proof that the
+            // address still answers: the next handshake takes the relay again.
+            if matches!(state, PathState::Direct { .. }) && self.hop_up(manager, env, node) {
+                self.leave_direct(manager, env, node);
+            }
+            return;
+        }
+        let address = match state {
+            PathState::Relay => {
+                // A verified address that nothing uses, because it stopped
+                // answering or the session came up through the relay after all.
+                self.engine.failed(env.now, node);
+                None
+            }
+            PathState::Settling { address, .. } | PathState::Direct { address, .. } => {
+                Some(address)
+            }
+        };
+        // The exclusions or the routing table may have changed since (§8.2
+        // points 5 and 6).
+        if address.is_some_and(|address| !self.reachable(address)) {
+            self.leave_direct(manager, env, node);
             return;
         }
         let view = self.view(manager, env, node);
         match self.paths.check(env.now, node, view) {
             Some(PathAction::Ping { node, address }) => {
-                if !self.host.via_tunnel(address.ip())
-                    && self.engine.admit_keepalive(env.now, node, address)
-                {
+                if self.engine.admit_keepalive(env.now, node, address) {
                     let tx_id = self.engine.track(env.now, node, address, &mut *env.entropy);
                     manager.addr_ping(env, node, address, tx_id, false);
                 }
@@ -234,6 +270,33 @@ impl Nat {
                 }
             }
             None => {}
+        }
+    }
+
+    /// Whether the relay `node` was last reached through has its link up.
+    fn hop_up<D: PeerDirectory>(
+        &self,
+        manager: &mut Manager<'_, D>,
+        env: &Env<'_>,
+        node: u32,
+    ) -> bool {
+        let hop = self.hops.get(&node).copied();
+        hop.is_some_and(|hop| manager.link_up(env.now, hop))
+    }
+
+    /// Gives up the direct address of `node`, for the relay if that is up.
+    fn leave_direct<D: PeerDirectory>(
+        &mut self,
+        manager: &mut Manager<'_, D>,
+        env: &mut Env<'_>,
+        node: u32,
+    ) {
+        let direct = matches!(self.paths.state(node), PathState::Direct { .. });
+        let up = self.hop_up(manager, env, node);
+        self.paths.forget(node);
+        self.engine.restart(env.now, Some(node));
+        if let Some(&hop) = self.hops.get(&node).filter(|_| direct && up) {
+            manager.use_relay(env, node, hop);
         }
     }
 

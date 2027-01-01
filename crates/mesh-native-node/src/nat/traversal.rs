@@ -22,6 +22,11 @@ const MEMORY_MS: u64 = 30_000;
 const PREDICTION_GAP_MS: u64 = 600_000;
 const PREDICTIONS_PER_HOUR: usize = 4;
 const HOUR_MS: u64 = 3_600_000;
+/// How often a peer's new candidate sets may start the schedule over in
+/// [`RESET_WINDOW_MS`]. Without a limit a peer could keep this node probing
+/// addresses of its choice (§8.8 rule 3).
+const RESETS: usize = 6;
+const RESET_WINDOW_MS: u64 = 600_000;
 const MAX_MEMORY: usize = 512;
 const MAX_DESTINATIONS: usize = 4096;
 
@@ -71,6 +76,10 @@ struct PeerState {
     candidates: Vec<SocketAddr>,
     predicted: Vec<SocketAddr>,
     low_power: bool,
+    /// The candidate set stops counting here (§8.4).
+    expires: Option<MonoMs>,
+    /// When new sets started the schedule over.
+    resets: Vec<MonoMs>,
     /// This node's own set went to the peer.
     published: bool,
     traffic: Option<MonoMs>,
@@ -94,6 +103,8 @@ impl PeerState {
             candidates: Vec::new(),
             predicted: Vec::new(),
             low_power: false,
+            expires: None,
+            resets: Vec::new(),
             published: false,
             traffic: None,
             attempt: None,
@@ -118,6 +129,7 @@ impl PeerState {
             && self.attempt.is_none()
             && self.verified.is_none()
             && !self.candidates.is_empty()
+            && self.expires.is_none_or(|at| now < at)
             && self.active(now)
     }
 
@@ -226,7 +238,7 @@ impl Traversal {
     }
 
     /// The peer's accepted and filtered candidates, in its priority order, and
-    /// the predicted ports. A new set restarts the schedule.
+    /// the predicted ports. A new set restarts the schedule, a few times at most.
     pub fn set_candidates(
         &mut self,
         now: MonoMs,
@@ -244,9 +256,40 @@ impl Traversal {
         peer.candidates = candidates;
         peer.predicted = predicted;
         // A running attempt probes the old list.
-        peer.attempt = None;
-        peer.failures = 0;
-        peer.next_try = now;
+        let running = peer.attempt.take().is_some();
+        peer.resets
+            .retain(|&at| now.0.saturating_sub(at.0) < RESET_WINDOW_MS);
+        if peer.resets.len() < RESETS {
+            peer.resets.push(now);
+            peer.failures = 0;
+            peer.next_try = now;
+        } else if running {
+            peer.fail(now);
+        }
+    }
+
+    /// No attempt starts from the candidates of `node` at `at` or later.
+    pub fn expire_at(&mut self, node: u32, at: MonoMs) {
+        self.peer(node).expires = Some(at);
+    }
+
+    /// The session with `node` is direct already: nothing to look for.
+    pub fn rest(&mut self, node: u32) {
+        if let Some(peer) = self.peers.get_mut(&node) {
+            peer.traffic = None;
+            peer.attempt = None;
+            peer.verified = None;
+        }
+    }
+
+    /// The verified address of `node` came to nothing. Probing goes on after
+    /// the usual wait (§8.7 point 4).
+    pub fn failed(&mut self, now: MonoMs, node: u32) {
+        if let Some(peer) = self.peers.get_mut(&node) {
+            if peer.verified.take().is_some() {
+                peer.fail(now);
+            }
+        }
     }
 
     /// This node's own set went to `node`.
@@ -448,11 +491,19 @@ impl Traversal {
             .filter_map(|peer| match &peer.attempt {
                 Some(attempt) => {
                     // An overdue probe waits for a token.
-                    let wait = self.global.next_ready().max(peer.pace.next_ready());
+                    let mut wait = self.global.next_ready().max(peer.pace.next_ready());
+                    if attempt.predicting {
+                        wait = wait.max(self.predicted.next_ready());
+                    }
+                    let ready = |target: &Target| {
+                        let bucket = self.destinations.get(&target.address.ip());
+                        let free = bucket.map_or(MonoMs(0), TokenBucket::next_ready);
+                        Some(target.due()?.max(free))
+                    };
                     let probe = attempt
                         .targets
                         .iter()
-                        .filter_map(Target::due)
+                        .filter_map(ready)
                         .min()
                         .map(|due| due.max(wait).max(MonoMs(now.0.saturating_add(1))));
                     Some(probe.map_or(attempt.ends(), |at| at.min(attempt.ends())))

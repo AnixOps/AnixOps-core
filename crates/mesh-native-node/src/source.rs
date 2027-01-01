@@ -49,6 +49,8 @@ pub struct SourceIndex {
     /// left out: behind a NAT, or over TCP and QUIC, the port a member is seen
     /// on need not be the one it registers.
     verified: BTreeMap<u32, Vec<IpAddr>>,
+    /// How many members hold each IP in `verified`.
+    verified_ips: BTreeMap<IpAddr, usize>,
 }
 
 impl SourceIndex {
@@ -63,6 +65,7 @@ impl SourceIndex {
             sessions: BTreeMap::new(),
             session_addresses: BTreeMap::new(),
             verified: BTreeMap::new(),
+            verified_ips: BTreeMap::new(),
         }
     }
 
@@ -135,18 +138,23 @@ impl SourceIndex {
             let Some(gone) = held.find(|id| !self.members.contains_key(id)) else {
                 return false;
             };
-            self.verified.remove(&gone);
+            for ip in self.verified.remove(&gone).into_iter().flatten() {
+                release(&mut self.verified_ips, ip);
+            }
         }
         let ip = ip.to_canonical();
         let registered = self.members.get(&peer);
         let list = self.verified.entry(peer).or_default();
         if let Some(at) = list.iter().position(|held| *held == ip) {
             list.remove(at);
-        } else if list.len() >= VERIFIED_PER_MEMBER {
-            let spare = list
-                .iter()
-                .position(|held| !registered.is_some_and(|set| set.contains(held)));
-            list.remove(spare.unwrap_or(0));
+        } else {
+            if list.len() >= VERIFIED_PER_MEMBER {
+                let spare = list
+                    .iter()
+                    .position(|held| !registered.is_some_and(|set| set.contains(held)));
+                release(&mut self.verified_ips, list.remove(spare.unwrap_or(0)));
+            }
+            *self.verified_ips.entry(ip).or_default() += 1;
         }
         list.push(ip);
         true
@@ -174,12 +182,12 @@ impl SourceIndex {
     }
 
     /// Whether `ip` is a registered, session or verified address of a member
-    /// (§8.1 point 1(a)).
+    /// (§8.1 point 1(a)). It runs before any rate limit, so it only looks up.
     pub(crate) fn knows_ip(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
         self.registrants.contains_key(&ip)
             || self.session_addresses.contains_key(&ip)
-            || self.verified.values().any(|list| list.contains(&ip))
+            || self.verified_ips.contains_key(&ip)
     }
 
     fn is_verified(&self, node_id: u32, ip: IpAddr) -> bool {
@@ -222,6 +230,16 @@ impl SourceClassifier for SourceIndex {
             Source::Tcp(address) | Source::Quic(address) => {
                 self.classify_address(Address::from(address), false)
             }
+        }
+    }
+}
+
+/// One member fewer holds `ip` as verified.
+fn release(held: &mut BTreeMap<IpAddr, usize>, ip: IpAddr) {
+    if let Some(count) = held.get_mut(&ip) {
+        *count -= 1;
+        if *count == 0 {
+            held.remove(&ip);
         }
     }
 }

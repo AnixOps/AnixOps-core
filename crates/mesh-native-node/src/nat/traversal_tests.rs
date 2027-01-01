@@ -103,3 +103,53 @@ fn a_path_needs_both_directions() {
     assert_eq!((verified.address, verified.rtt_ms), (send.to, 20));
     assert!(run(&mut engine, 100).is_empty());
 }
+
+#[test]
+fn new_sets_cannot_keep_the_schedule_from_backing_off() {
+    let mut engine = ready(ProbeProfile::Full, 1, 0);
+    let mut entropy = entropy();
+    let mut sent = 0;
+    // A new address every hundred milliseconds for a minute.
+    for now in 0..60_000_u64 {
+        if now % 100 == 50 {
+            let port = 6000 + (now / 100) as u16;
+            let list = vec![address(1, port)];
+            engine.set_candidates(MonoMs(now), 7, list, Vec::new(), false);
+        }
+        engine.traffic(MonoMs(now), 7);
+        sent += engine.poll(MonoMs(now), &mut entropy).len();
+    }
+    // The first set and five more start at once, then one retry after the
+    // usual wait.
+    assert_eq!(sent, 7);
+}
+
+#[test]
+fn an_expired_set_is_not_probed() {
+    let mut engine = ready(ProbeProfile::Full, 1, 0);
+    engine.expire_at(7, MonoMs(0));
+    assert!(run(&mut engine, 100).is_empty());
+    engine.expire_at(7, MonoMs(120_000));
+    assert_eq!(run(&mut engine, 100).len(), 1);
+}
+
+#[test]
+fn an_address_that_came_to_nothing_is_probed_after_a_wait() {
+    let mut engine = ready(ProbeProfile::Full, 1, 0);
+    let (_, send) = run(&mut engine, 10)[0];
+    let now = MonoMs(20);
+    engine.on_ping(now, 7, send.to);
+    assert!(engine.on_pong(now, 7, send.to, send.tx_id).is_some());
+    engine.failed(now, 7);
+    let mut entropy = entropy();
+    assert!(engine.poll(MonoMs(30_019), &mut entropy).is_empty());
+    assert_eq!(engine.poll(MonoMs(30_020), &mut entropy).len(), 1);
+}
+
+#[test]
+fn a_direct_peer_is_left_alone() {
+    let mut engine = ready(ProbeProfile::Full, 1, 0);
+    assert_eq!(run(&mut engine, 10).len(), 1);
+    engine.rest(7);
+    assert!(run(&mut engine, 5_000).is_empty());
+}
