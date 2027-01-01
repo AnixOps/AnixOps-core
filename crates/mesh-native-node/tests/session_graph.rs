@@ -9,7 +9,7 @@ use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::{MonoMs, SecretBytes, WallTime};
 use mesh_native_graph::{adopt, Clock, Enrollment, Snapshot, TrustState};
 use mesh_native_node::{
-    Env, Event, GraphDirectory, LocalIdentity, LocalKey, Manager, NodeConfig, Output,
+    Env, Event, GraphDirectory, LocalIdentity, LocalKey, Manager, NodeConfig, Output, PacketDrop,
 };
 
 const FIXTURES: &str = include_str!("vectors/session.tsv");
@@ -147,6 +147,43 @@ fn exchange(nodes: &mut [TestNode<'_>; 2], now: u64) {
     }
 }
 
+/// A TCP SYN from node A's virtual address to node B's.
+fn syn(port: u16) -> Vec<u8> {
+    let mut packet = vec![0; 40];
+    packet[0] = 0x45;
+    packet[3] = 40;
+    packet[9] = 6;
+    packet[12..16].copy_from_slice(&[10, 20, 4, 6]);
+    packet[16..20].copy_from_slice(&[10, 20, 4, 5]);
+    packet[20..22].copy_from_slice(&40_000_u16.to_be_bytes());
+    packet[22..24].copy_from_slice(&port.to_be_bytes());
+    packet[32] = 0x50;
+    packet[33] = 0x02;
+    packet
+}
+
+#[test]
+fn the_graph_rules_and_addresses_bind_real_sessions() {
+    let (a, b) = (identity(A, "a"), identity(B, "b"));
+    let (mut state_a, mut state_b) = (1, 2);
+    let node_a = node(&a, B, &mut state_a);
+    let node_b = node(&b, A, &mut state_b);
+    let mut nodes = [
+        (A, node_a, state_a, Vec::new()),
+        (B, node_b, state_b, Vec::new()),
+    ];
+    let mut forged = syn(22);
+    forged[12..16].copy_from_slice(&[10, 30, 0, 1]);
+    let (_, manager, state, _) = &mut nodes[0];
+    for packet in [syn(23), forged] {
+        run(state, 10, |env| manager.send(env, B, &packet)).unwrap();
+    }
+    exchange(&mut nodes, 10);
+    assert_eq!(nodes[1].3, vec![Event::SessionUp { peer: A }]);
+    assert_eq!(nodes[1].1.dropped(PacketDrop::Denied), 1);
+    assert_eq!(nodes[1].1.dropped(PacketDrop::Source), 1);
+}
+
 #[test]
 fn graph_members_handshake_and_a_revocation_ends_the_session() {
     let (a, b) = (identity(A, "a"), identity(B, "b"));
@@ -157,8 +194,8 @@ fn graph_members_handshake_and_a_revocation_ends_the_session() {
         (A, node_a, state_a, Vec::new()),
         (B, node_b, state_b, Vec::new()),
     ];
-    let mut packet = vec![0; 64];
-    packet[0] = 0x45;
+    // The graph's one rule: group 0x1234 may reach TCP port 22.
+    let packet = syn(22);
 
     let (_, manager, state, _) = &mut nodes[0];
     run(state, 10, |env| manager.send(env, B, &packet)).unwrap();

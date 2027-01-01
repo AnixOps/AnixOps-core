@@ -7,6 +7,9 @@
 #![forbid(unsafe_code)]
 
 mod directory;
+mod filter;
+mod flow;
+mod inner;
 mod local;
 mod manager;
 mod peer;
@@ -14,7 +17,9 @@ mod source;
 #[cfg(feature = "udp")]
 pub mod udp;
 
-pub use directory::{GraphDirectory, PeerDirectory, PeerGrant, PeerRecord};
+pub use directory::{GraphDirectory, LocalPolicy, PeerDirectory, PeerGrant, PeerRecord};
+pub use filter::{AccessFilter, Outbound, PacketDrop};
+pub use flow::FlowLimits;
 pub use local::{Env, Event, LocalIdentity, LocalKey, NodeConfig, Output, Restored, SendError};
 pub use manager::Manager;
 pub use source::{SourceIndex, VERIFIED_PER_MEMBER};

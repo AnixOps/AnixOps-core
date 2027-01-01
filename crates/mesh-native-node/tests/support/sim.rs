@@ -2,15 +2,16 @@
 //! duplication and reordering.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 
 use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::authorization::{PeerAuthorization, PeerIdentity};
 use mesh_native_core::{MonoMs, SecretBytes, WallTime};
+use mesh_native_graph::{AccessList, Action, Prefix, Role, Rule};
 use mesh_native_node::{
-    Env, Event, LocalIdentity, LocalKey, Manager, NodeConfig, Output, PeerDirectory, PeerGrant,
-    PeerRecord, SendError, SourceIndex,
+    Env, Event, LocalIdentity, LocalKey, LocalPolicy, Manager, NodeConfig, Output, PeerDirectory,
+    PeerGrant, PeerRecord, SendError, SourceIndex,
 };
 
 const NETWORK: [u8; 16] = *b"mesh-sim-network";
@@ -56,10 +57,36 @@ pub struct Member {
     pub generation: u32,
 }
 
+/// The one private network every test packet stays in.
+pub fn network() -> Prefix {
+    let mut address = [0; 16];
+    address[0] = 10;
+    Prefix::new(4, 8, address).unwrap()
+}
+
+/// Lets every packet of [`network`] through, forwarded or not.
+fn open_rules() -> AccessList {
+    AccessList {
+        default_allow: false,
+        rules: vec![Rule {
+            action: Action::Allow,
+            protocol: 0,
+            forwarded_ok: true,
+            src_groups: Vec::new(),
+            dst_groups: Vec::new(),
+            src_prefixes: vec![network()],
+            dst_prefixes: Vec::new(),
+            ports: Vec::new(),
+        }],
+    }
+}
+
 /// Members and nothing else; certificate checks are the graph crate's job.
-#[derive(Clone, Default)]
+/// Every member advertises all of [`network`].
+#[derive(Clone)]
 pub struct Directory {
     pub members: BTreeMap<u32, Member>,
+    pub rules: AccessList,
 }
 
 impl Directory {
@@ -76,6 +103,7 @@ impl Directory {
         });
         Self {
             members: members.collect(),
+            rules: open_rules(),
         }
     }
 }
@@ -115,10 +143,15 @@ impl PeerDirectory for Directory {
             .certificates
             .iter()
             .any(|held| held == request.certificate)
-            .then_some(PeerGrant {
+            .then(|| PeerGrant {
                 generation: member.generation,
                 static_key_hash: [0; 16],
                 certificate_not_after: u64::MAX,
+                role: Role::Full,
+                groups: Vec::new(),
+                allowed_src: vec![network()],
+                vaddr4: [0; 4],
+                vaddr6: [0; 16],
             })
     }
 
@@ -126,6 +159,28 @@ impl PeerDirectory for Directory {
         self.members
             .get(&node_id)
             .is_some_and(|member| member.generation == grant.generation)
+    }
+
+    fn local(&self, node_id: u32, _certificate: &[u8]) -> Option<LocalPolicy> {
+        Some(LocalPolicy {
+            node_id,
+            groups: Vec::new(),
+            vaddr4: [0; 4],
+            vaddr6: [0; 16],
+            advertise: vec![network()],
+        })
+    }
+
+    fn carries(&self, _node_id: u32, _address: IpAddr) -> bool {
+        false
+    }
+
+    fn routes(&self, node_id: u32, address: IpAddr) -> bool {
+        self.members.contains_key(&node_id) && network().covers(address)
+    }
+
+    fn access_list(&self) -> &AccessList {
+        &self.rules
     }
 
     fn fill_sources(&self, sources: &mut SourceIndex) {
@@ -378,10 +433,15 @@ impl<'key> Net<'key> {
     }
 }
 
-/// An IPv4-shaped packet carrying `tag`.
+/// An IPv4 packet of an experimental protocol carrying `tag`, inside
+/// [`network`]. The protocol opens no flow.
 pub fn packet(tag: u32) -> Vec<u8> {
     let mut packet = vec![0; 64];
     packet[0] = 0x45;
+    packet[3] = 64;
+    packet[9] = 253;
+    packet[12..16].copy_from_slice(&[10, 200, 0, 1]);
+    packet[16..20].copy_from_slice(&[10, 200, 0, 2]);
     packet[20..24].copy_from_slice(&tag.to_le_bytes());
     packet
 }

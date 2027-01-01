@@ -20,7 +20,7 @@ mod snapshot;
 mod tables;
 mod wire;
 
-pub use acl::{AccessList, Action, Rule};
+pub use acl::{AccessList, AccessQuery, Action, Rule, BACKBONE_GROUP};
 pub use adopt::{adopt, restore, Clock, Enrollment, RootPin, RootState, TrustState};
 
 pub use cert::{
@@ -37,7 +37,7 @@ pub use manifest::{
 pub use members::{BorderNode, Endpoint, MemberRecord, Region};
 pub use peer::{active_member, authorize_peer, PeerPermissions, RejectReason};
 pub use plan::{Members, Wanted};
-pub use prefixes::{Prefix, PrefixError};
+pub use prefixes::{private_address, Prefix, PrefixError};
 pub use signatures::{Ed25519PublicKey, SignatureError};
 pub use snapshot::{Lookup, Snapshot};
 pub use tables::{NameEntry, Relay, RevocationKey};
