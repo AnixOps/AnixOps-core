@@ -88,21 +88,23 @@ impl RoutingDirectory for GraphDirectory {
 
     fn owners(&self, address: IpAddr) -> Vec<(u32, u8)> {
         let host = if address.is_ipv4() { 32 } else { 128 };
+        // Asked per packet: the match comes first, and whether the member
+        // counts is read from the set the directory keeps.
         self.snapshot()
-            .active_members()
+            .listed_members()
             .filter_map(|record| {
+                let native = record.native.as_ref()?;
                 if virtual_addresses(record.vaddr4, record.vaddr6).any(|own| own == address) {
                     return Some((record.node_id, host));
                 }
-                record
-                    .native
-                    .as_ref()?
+                native
                     .enabled_advertise
                     .iter()
                     .filter(|prefix| prefix.covers(address))
                     .map(|prefix| (record.node_id, prefix.prefix_len()))
                     .max_by_key(|&(_, len)| len)
             })
+            .filter(|&(node_id, _)| self.is_active(node_id))
             .collect()
     }
 }

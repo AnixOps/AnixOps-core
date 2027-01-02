@@ -286,7 +286,8 @@ fn two_hosts_carry_a_packet_and_have_timers() {
     }
     let (_, host, seed) = &mut nodes[0];
     let b_address = IpAddr::from([10, 20, 4, 5]);
-    assert_eq!(host.destination(b_address), Some(B));
+    let found = run(seed, 10, |env| host.destination(env, b_address));
+    assert_eq!(found, Some(B));
     assert!(host.tunnel_routes().contains(&(b_address, 32)));
     run(seed, 10, |env| host.send_packet(env, &syn())).unwrap();
     let said = exchange(&mut nodes, 10);
