@@ -149,6 +149,12 @@ impl Records {
         victim.and_then(|hash| self.map.remove(&hash)).is_some()
     }
 
+    /// The age rank of a record that was never attempted.
+    pub fn fresh_seq(&self, hash: &Hash) -> Option<u64> {
+        let record = self.map.get(hash)?;
+        record.attempts.is_empty().then_some(record.seq)
+    }
+
     /// Drops the newest record that was never attempted, to make room for one
     /// that waits out a PageBusy.
     pub fn drop_newest_fresh(&mut self) {

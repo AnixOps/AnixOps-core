@@ -404,7 +404,6 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return;
         };
         // An address that did not answer has not shown that it can be reached.
-        // An address that did not answer has not shown that it can be reached.
         let answered = match path {
             Path::Via(_) => false,
             _ => origin.path() == path,

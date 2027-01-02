@@ -125,14 +125,56 @@ impl Fetcher {
 
     /// An unverified hint inside the version window.
     pub fn clue(&mut self, now: MonoMs, peer: u32, clue: (u64, Hash)) {
-        let mine = self.queued(now).filter(|offers| offers.contains(&peer));
-        let room = mine.count() < QUEUE_PER_PEER && self.queued(now).count() < QUEUE;
+        let mine = self
+            .queued(now)
+            .filter(|(_, offers)| offers.contains(&peer))
+            .count();
+        let mut room = mine < QUEUE_PER_PEER && self.queued(now).count() < QUEUE;
+        // A neighbor with nothing queued is not shut out by those that have
+        // their full share.
+        if !room && mine == 0 && !self.records.map.contains_key(&clue.1) {
+            room = self.displace(now);
+        }
         self.records.clue(now, peer, clue, room);
     }
 
-    /// The providers of each candidate: wanted, without a slot, and offered by
-    /// a neighbor that is not backing off.
-    fn queued(&self, now: MonoMs) -> impl Iterator<Item = Vec<u32>> + '_ {
+    /// Drops the latest candidate never attempted of a neighbor that has its
+    /// full share, of a demoted one first (§11.7 point 3). True if that made
+    /// room.
+    fn displace(&mut self, now: MonoMs) -> bool {
+        let queued: Vec<(Hash, Vec<u32>)> = self.queued(now).collect();
+        let mut held: BTreeMap<u32, usize> = BTreeMap::new();
+        for &peer in queued.iter().flat_map(|(_, offers)| offers) {
+            *held.entry(peer).or_default() += 1;
+        }
+        let mut full: BTreeMap<u32, bool> = BTreeMap::new();
+        for (&peer, &count) in &held {
+            if count >= QUEUE_PER_PEER {
+                let neighbor = self.neighbors.get_mut(&peer);
+                full.insert(peer, neighbor.is_some_and(|n| n.demoted(now)));
+            }
+        }
+        let victim = queued
+            .iter()
+            .filter_map(|(hash, offers)| {
+                // Only an entry nobody else offers leaves the queue.
+                let [peer] = offers[..] else {
+                    return None;
+                };
+                let demoted = *full.get(&peer)?;
+                Some(((demoted, self.records.fresh_seq(hash)?), *hash))
+            })
+            .max_by_key(|&(rank, _)| rank);
+        let Some((_, hash)) = victim else {
+            return false;
+        };
+        self.records.map.remove(&hash);
+        self.queued(now).count() < QUEUE
+    }
+
+    /// Each candidate with its providers: wanted, without a slot, and offered
+    /// by a neighbor that is not backing off.
+    fn queued(&self, now: MonoMs) -> impl Iterator<Item = (Hash, Vec<u32>)> + '_ {
         let active: BTreeSet<Hash> = self.transfers.values().map(|t| t.record).collect();
         self.records
             .map
@@ -140,17 +182,18 @@ impl Fetcher {
             .filter(move |(hash, record)| {
                 record.status == Status::Wanted && !active.contains(*hash)
             })
-            .map(move |(_, record)| {
-                record
+            .map(move |(&hash, record)| {
+                let offers = record
                     .offers
                     .iter()
                     .filter(|(peer, offer)| {
                         self.linked(**peer) && (offer.busy || offer.after <= now)
                     })
                     .map(|(&peer, _)| peer)
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (hash, offers)
             })
-            .filter(|offers| !offers.is_empty())
+            .filter(|(_, offers)| !offers.is_empty())
     }
 
     /// What each neighbor without a slot can serve now: its highest claim. The
@@ -641,5 +684,29 @@ impl Fetcher {
         // Anything still overdue after a tick waits for a rate window.
         let next = transfers.chain(retries).min();
         next.map(|at| if at > now { at } else { MonoMs(now.0 + 100) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_neighbor_with_nothing_queued_displaces_one_with_its_full_share() {
+        let mut fetch = Fetcher::default();
+        let now = MonoMs(0);
+        for peer in 1..=9 {
+            fetch.link_up(now, peer);
+        }
+        for n in 0..16u8 {
+            fetch.clue(now, u32::from(n / 2) + 1, (11, [n; 32]));
+        }
+        fetch.clue(now, 9, (11, [99; 32]));
+        assert!(fetch.records.map.contains_key(&[99; 32]));
+        assert!(!fetch.records.map.contains_key(&[15; 32]));
+        assert_eq!(fetch.records.map.len(), 16);
+        // A neighbor that already has one waits like the others.
+        fetch.clue(now, 9, (11, [100; 32]));
+        assert!(!fetch.records.map.contains_key(&[100; 32]));
     }
 }
