@@ -553,7 +553,7 @@ impl Node {
                 subnets
                     .into_iter()
                     .filter(|subnet| crate::routes::installs(allowed, subnet))
-                    .collect()
+                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         let (chosen, truncated) = fair_share(&lists, MAX_SYSTEM_ROUTES);

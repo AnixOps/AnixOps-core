@@ -247,10 +247,10 @@ def check(lab, relayed):
         if NATIVE_PORT not in listening or COMPAT_PORT in listening:
             raise LabError(f"{name}: expected only the native port: {sorted(listening)}")
     if relayed:
-        # The engine opens no session to a relay by itself: routes through C
-        # exist once A and B each have a link session with it.
-        a.reach(ADDRESSES["C"], REACH)
-        b.reach(ADDRESSES["C"], REACH)
+        # No traffic yet: the engine opens the link sessions with the relay by
+        # itself, and the routes between A and B come over them.
+        expect_peer(nodes["A"], ADDRESSES["C"], "udp")
+        expect_peer(nodes["B"], ADDRESSES["C"], "udp")
     traffic(lab, a, b, timeout)
     path = "relay" if relayed else "udp"
     expect_peer(nodes["A"], ADDRESSES["B"], path)

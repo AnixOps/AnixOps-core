@@ -27,13 +27,19 @@ const PASS_MS: u64 = 5_000;
 /// 30 s cooldown of §3.10.
 const FIRST_DELAY_MS: u64 = 125_000;
 const MAX_DELAY_MS: u64 = 960_000;
+/// A link up for this long is dialled again at once when it is lost. One lost
+/// sooner keeps its delay: a member that accepts a session and closes it, as
+/// one out of resources does (§5.4), is not asked on every pass.
+const STABLE_MS: u64 = 60_000;
 
 /// One chosen member that had or wants a link.
 #[derive(Clone, Copy, Default)]
 struct Dial {
     next: MonoMs,
-    /// Attempts since the link was last up.
+    /// Attempts since the link was last stable.
     tries: u32,
+    /// When the link was first seen up, while it is.
+    up: Option<MonoMs>,
 }
 
 impl Dial {
@@ -41,9 +47,13 @@ impl Dial {
     /// together from returning together.
     fn due(&mut self, now: MonoMs, linked: bool, spread: u8) -> bool {
         if linked {
-            *self = Self::default();
+            let up = *self.up.get_or_insert(now);
+            if now.0.saturating_sub(up.0) >= STABLE_MS {
+                (self.next, self.tries) = (now, 0);
+            }
             return false;
         }
+        self.up = None;
         if now < self.next {
             return false;
         }
@@ -167,9 +177,15 @@ mod tests {
         assert!(waits[1] > waits[0] && waits[2] > waits[1]);
         assert_eq!(waits[4], waits[5]);
         assert!(waits[5] <= MAX_DELAY_MS * 12 / 10);
-        // A link that was up is dialled at once when it is lost.
+        // A link that was stable is dialled at once when it is lost.
+        assert!(!dial.due(MonoMs(now), true, 0));
+        now += STABLE_MS;
         assert!(!dial.due(MonoMs(now), true, 0));
         assert!(dial.due(MonoMs(now), false, 0));
+        // One that is closed right after it came up keeps its delay.
+        assert!(!dial.due(MonoMs(now + PASS_MS), true, 0));
+        assert!(!dial.due(MonoMs(now + 2 * PASS_MS), false, 0));
+        assert!(dial.due(MonoMs(now + FIRST_DELAY_MS), false, 0));
     }
 
     #[test]
