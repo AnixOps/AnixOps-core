@@ -427,6 +427,9 @@ pub struct Node {
     /// The last peer refused for a static key off the native key list
     /// (spec §8.3.1 rule 5), and when.
     not_native: Option<(u32, Instant)>,
+    /// Refused downgrades (`mesh-native.md` §13.3): how many, and of whom
+    /// the last one was.
+    downgrades: (u64, Option<u32>),
     /// The last handshake that did not complete, or unencrypted traffic
     /// refused (spec §5.2 rule 6, §7.6).
     refusal: Option<RefusalRecord>,
@@ -767,6 +770,7 @@ impl Node {
             cipher: settings.cipher,
             trusted_keys: Vec::new(),
             native_keys: admitted_keys(&settings),
+            native_peers: BTreeSet::new(),
         };
         let routes = RouteTable::new(&settings);
         let mut seed = [0u8; 8];
@@ -822,6 +826,7 @@ impl Node {
             duplicate_id: false,
             sync_oversize: SyncOversize::default(),
             not_native: None,
+            downgrades: (0, None),
             refusal: None,
             refusals: 0,
             renewed_at: None,
@@ -1061,14 +1066,6 @@ impl Node {
         &self.sync_oversize
     }
 
-    /// The last peer refused because its static key is off the native key
-    /// list (spec §8.3.1 rule 5), for the status reason `peer_not_native`.
-    /// It clears when that peer completes a handshake, when the list
-    /// changes, or [`NOT_NATIVE_HOLD`] after the last refusal.
-    pub fn last_not_native(&self) -> Option<u32> {
-        self.not_native.map(|(peer, _)| peer)
-    }
-
     /// The last handshake that did not complete, with the peer's address
     /// (spec §5.2 rule 6): a mode or secret mismatch, a handshake the peer
     /// closed or never answered, or unencrypted traffic. It clears when a
@@ -1117,28 +1114,6 @@ impl Node {
             at: now,
         });
         self.refusals += 1;
-    }
-
-    fn refused_not_native(&mut self, peer: u32, now: Instant) {
-        self.not_native = Some((peer, now));
-    }
-
-    /// `peer` completed a handshake: a refusal of it is over.
-    fn admitted_peer(&mut self, peer: u32) {
-        if self.not_native.is_some_and(|(refused, _)| refused == peer) {
-            self.not_native = None;
-        }
-    }
-
-    /// This node's static public key in the network.
-    pub fn static_public(&self) -> [u8; LEN] {
-        self.local.static_key.public()
-    }
-
-    /// A managed network waits while its native key list lacks this
-    /// node's key (spec §8.3.1 rule 1): the driver opens no links.
-    pub fn waits_for_native_keys(&self) -> bool {
-        self.settings.waits_for_native_keys(&self.static_public())
     }
 
     /// Another node holds this node's ID (spec §5.3, §12.2, §12.3): take
@@ -1466,6 +1441,9 @@ impl Node {
                 }
                 if let CloseReason::NotNative(peer) = reason {
                     self.refused_not_native(peer, now);
+                }
+                if let CloseReason::Secure(error) = reason {
+                    self.note_downgrade(error);
                 }
                 // Only after the server proved the network secret (§5.3).
                 if reason == CloseReason::IdConflict {
@@ -1947,9 +1925,8 @@ impl Node {
             self.drop_relay(peer);
             return;
         };
-        let Ok((initiator, msg1)) =
-            RelayInitiator::start(&self.local, peer, peer_static, &self.sessions, rng)
-        else {
+        let started = RelayInitiator::start(&self.local, peer, peer_static, &self.sessions, rng);
+        let Ok((initiator, msg1)) = started.map_err(|error| self.note_downgrade(error)) else {
             self.drop_relay(peer);
             return;
         };
@@ -2060,6 +2037,7 @@ impl Node {
                 if error == HandshakeError::NotNative {
                     self.refused_not_native(from, now);
                 }
+                self.note_downgrade(error);
                 self.counters.dropped += 1;
                 return;
             }
@@ -2100,6 +2078,12 @@ impl Node {
             // rule 6): nothing waits for this session any more.
             Err(HandshakeError::NotNative) => {
                 self.refused_not_native(from, now);
+                self.counters.dropped += 1;
+                self.drop_relay(from);
+            }
+            // The member got the native protocol since msg1.
+            Err(error @ HandshakeError::Downgrade(_)) => {
+                self.note_downgrade(error);
                 self.counters.dropped += 1;
                 self.drop_relay(from);
             }
@@ -2363,6 +2347,7 @@ mod auto_address;
 pub mod bidir;
 mod bidirectional;
 mod data;
+mod downgrade;
 mod paths;
 mod punch;
 pub(crate) mod registration;

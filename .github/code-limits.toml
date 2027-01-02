@@ -328,7 +328,7 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/outbound-mesh/src/node.rs"
-baseline = 2372
+baseline = 2357
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 

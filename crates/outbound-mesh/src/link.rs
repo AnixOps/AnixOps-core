@@ -46,8 +46,7 @@ const ZSTD: u8 = 1;
 /// Why a connection is closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseReason {
-    /// The peer used the other security mode (spec §5.2): reported as
-    /// "encryption mode mismatch".
+    /// The peer used the other security mode (spec §5.2): "encryption mode mismatch".
     ModeMismatch,
     /// The peer is in another network.
     ForeignNetwork,
@@ -1135,6 +1134,7 @@ mod tests {
             cipher: Cipher::Aes128Gcm,
             trusted_keys: Vec::new(),
             native_keys: None,
+            native_peers: Default::default(),
         }
     }
 
