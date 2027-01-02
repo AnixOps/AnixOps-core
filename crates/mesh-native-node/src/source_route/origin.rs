@@ -101,9 +101,11 @@ impl Path {
 
     fn route(&self) -> SourceRoute {
         match self.state {
-            PathState::Active if self.via.is_empty() => SourceRoute::Usual,
+            // All waypoints: the manager ends the list at the node each packet
+            // goes to, which can change before the next tick does. A strict
+            // path must not skip one then.
             PathState::Active => SourceRoute::Via {
-                waypoints: self.via.clone(),
+                waypoints: self.config.via.clone(),
                 strict: self.config.strict,
             },
             // A strict path carries nothing it has not proven (§6.5 point 5).
@@ -277,8 +279,8 @@ fn static_cause(env: &PathEnv<'_>, via: &[u32], dst: u32) -> Option<Cause> {
 /// bound that refuses no path that would work.
 fn over_limit(topology: &dyn PathTopology, via: &[u32], dst: u32) -> Option<u32> {
     let limit = u32::from(routed_ttl(via.len()));
-    let mut total = 0;
-    let mut previous = 0;
+    let mut total = 0_u32;
+    let mut previous = 0_u32;
     for &node in via.iter().chain([&dst]) {
         let hops = topology
             .hops(node)
@@ -404,8 +406,12 @@ impl SourceRouter {
     }
 
     /// The probe `nonce` of a path could not be sent: before a path is up that
-    /// is not held against it.
+    /// is not held against it. A comparison (`route_id` 0) without both of its
+    /// probes proves nothing and ends.
     pub fn probe_unsent(&mut self, now: MonoMs, route_id: u32, nonce: u64) {
+        if route_id == 0 {
+            return self.one_offs.unsent(nonce);
+        }
         if let Some(path) = self.paths.get_mut(&route_id) {
             if path.state == PathState::Pending {
                 path.probes.unsent(now, nonce);

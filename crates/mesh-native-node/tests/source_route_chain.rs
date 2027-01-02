@@ -265,6 +265,49 @@ fn a_waypoint_without_a_route_names_the_next_node() {
     assert_eq!(chain.cause(), Some((FallbackReason::PathError, 3)));
 }
 
+/// Without this check an access node could take down anyone's path.
+#[test]
+fn an_access_node_cannot_have_the_path_of_another_reported() {
+    let identities = identities(4);
+    let all: Vec<&LocalIdentity> = identities.iter().collect();
+    for (access_nodes, src, reported) in [
+        (vec![], 4, true),
+        (vec![1], 4, false),
+        (vec![1], 1, true),
+        // Not a member.
+        (vec![], 9, false),
+    ] {
+        let mut net = Net::new(&all, 11);
+        let config = NodeConfig {
+            relay_handoff: true,
+            ..NodeConfig::default()
+        };
+        net.restart(1, &identities[1], config);
+        net.nodes[1].manager.directory_mut().access_nodes = access_nodes;
+        let now = net.now;
+        assert!(net.nodes[0].run(now, |manager, env| manager.connect(env, 2)));
+        net.run_for(1_000);
+        let mut relay = RelayService::new(2, Role::Full, RelayConfig::DESKTOP);
+        relay.set_waypoint(SERVES.0, SERVES.1);
+        relay.set_reporter(Reporter::new(2, [7; 16], Box::new(Key(key(2)))));
+        // Out of hops: a complaint that anyone can provoke.
+        let mut frame = vec![1, 1, 1, 0];
+        for node in [src, 3u32, 2] {
+            frame.extend_from_slice(&node.to_le_bytes());
+        }
+        frame.extend_from_slice(&[4; 40]);
+        while net.nodes[1].manager.poll_output().is_some() {}
+        let now = net.now;
+        net.nodes[1].run(now, |manager, env| {
+            let event = Event::Transit { from: 1, frame };
+            relay.handle_event(manager, env, event, Some)
+        });
+        assert_eq!(relay.dropped(RelayDrop::Ttl), 1);
+        let sent = net.nodes[1].manager.poll_output().is_some();
+        assert_eq!(sent, reported, "{src}");
+    }
+}
+
 #[test]
 fn only_an_authorized_waypoint_passes_a_frame() {
     let identities = identities(3);

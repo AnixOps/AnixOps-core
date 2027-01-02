@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use ed25519_dalek::{Signer, SigningKey};
 use mesh_native_core::MonoMs;
+use mesh_native_graph::Prefix;
 use mesh_native_node::source_route::{
     ConfigError, ErrorReason, FallbackReason, PathConfig, PathDirectory, PathEnv, PathError,
     PathOutput, PathState, PathTarget, PathTopology, ReportSigner, SourceRoute, SourceRouter,
@@ -290,6 +291,28 @@ fn a_strict_path_drops_instead_of_falling_back() {
 }
 
 #[test]
+fn a_strict_path_keeps_the_waypoints_past_its_destination() {
+    let mut rig = Rig::new(true);
+    let mut address = [0; 16];
+    address[0] = 10;
+    let path = PathConfig {
+        route_id: ID,
+        target: PathTarget::Subnet(Prefix::new(4, 8, address).unwrap()),
+        via: vec![C, W1],
+        strict: true,
+    };
+    rig.router.set_paths(MonoMs(rig.now), vec![path]).unwrap();
+    rig.run(1_000, Probe::Lost);
+    // The advertiser is the first waypoint, so there is nothing to probe. The
+    // packets may go to another one before the next tick.
+    assert_eq!(rig.state(), PathState::Active);
+    assert_eq!(rig.probes, 0);
+    let waypoints = vec![C, W1];
+    let strict = true;
+    assert_eq!(rig.route, Some(SourceRoute::Via { waypoints, strict }));
+}
+
+#[test]
 fn a_path_error_holds_the_path_down() {
     let mut rig = Rig::new(false);
     rig.run(1_000, Probe::Answered);
@@ -399,6 +422,24 @@ fn comparison_and_measuring_probes() {
     assert_eq!(rig.router.relay_cost_ms(MonoMs(rig.now), C), Some(40));
     let later = MonoMs(rig.now + 30_000);
     assert_eq!(rig.router.relay_cost_ms(later, C), None);
+}
+
+#[test]
+fn a_comparison_needs_both_probes() {
+    let mut rig = Rig::new(false);
+    rig.run(1_000, Probe::Answered);
+    assert!(rig.with(|router, env| router.compare(env, C, W1, W2)));
+    let probes: Vec<_> = std::iter::from_fn(|| rig.router.poll_output()).collect();
+    let [PathOutput::Probe { nonce, .. }, PathOutput::Probe { body, .. }] = &probes[..] else {
+        panic!("not two probes");
+    };
+    // The one through the next hop in use never left.
+    rig.router.probe_unsent(MonoMs(rig.now), 0, *nonce);
+    let mut answer = body.clone();
+    answer[0] = 0x22;
+    rig.with(|router, env| router.on_probe_ack(env, C, &answer));
+    let seen = rig.run(4_000, Probe::Answered);
+    assert!(!seen.contains(&PathOutput::Suspect { node: C }));
 }
 
 #[test]

@@ -61,6 +61,13 @@ impl OneOffs {
         true
     }
 
+    /// The probe `nonce` never left, so its silence says nothing.
+    pub fn unsent(&mut self, nonce: u64) {
+        self.comparisons
+            .retain(|held| !held.nonces.contains(&nonce));
+        self.measuring.retain(|_, &mut (held, _)| held != nonce);
+    }
+
     pub fn answered(&mut self, now: MonoMs, node: u32, nonce: u64) {
         for held in self.comparisons.iter_mut().filter(|held| held.node == node) {
             for (answered, sent) in held.answered.iter_mut().zip(held.nonces) {

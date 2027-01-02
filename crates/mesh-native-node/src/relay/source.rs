@@ -49,7 +49,10 @@ impl SourceRouting {
         Failure::of(frame, own)
     }
 
-    /// Reports a refused source-routed frame back the way it came.
+    /// Reports a refused source-routed frame back the way it came. The
+    /// originator is only claimed: it has to be a member, and a link peer that
+    /// may not forward (§9.1) has to be the originator itself, or an access
+    /// node could have others' paths reported down.
     pub fn report<D: PeerDirectory>(
         &mut self,
         manager: &mut Manager<'_, D>,
@@ -74,9 +77,15 @@ impl SourceRouting {
         let (Some(failure), Some(reporter)) = (failure, &mut self.reporter) else {
             return;
         };
-        let unix = manager.directory().now(env.wall, env.now).0.as_secs();
-        if let Some(packet) = reporter.report((env.now, unix), reason, &failure) {
-            manager.send_path_error(env, from, failure.originator, &packet);
+        let originator = failure.originator;
+        let directory = manager.directory();
+        let plausible = from == originator || directory.may_relay(from);
+        if !plausible || directory.peer(originator).is_none() {
+            return;
+        }
+        let unix = directory.now(env.wall, env.now).0.as_secs();
+        if let Some(packet) = reporter.report((env.now, unix), from, reason, &failure) {
+            manager.send_path_error(env, from, originator, &packet);
         }
     }
 }

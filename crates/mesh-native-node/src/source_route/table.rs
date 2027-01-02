@@ -8,10 +8,10 @@ use super::PathTarget;
 /// How the packets of one path travel.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceRoute {
-    /// By default routing: pending, fallen back, or no waypoint left.
+    /// By default routing: pending or fallen back.
     Usual,
-    /// Through these waypoints, in order. A strict path drops the packet if
-    /// the first link is down.
+    /// Through these waypoints, in order, up to the packet's destination. A
+    /// strict path drops the packet if the first link is down.
     Via { waypoints: Vec<u32>, strict: bool },
     /// Not at all: a strict path that is not active.
     Blocked,
