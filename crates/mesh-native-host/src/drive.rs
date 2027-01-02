@@ -22,6 +22,7 @@ impl<S: Store> Host<'_, S> {
         let mut spreading = spread_env(&self.trust, self.manager.directory(), env);
         self.spread.tick(&mut spreading);
         self.switch_if_due(env);
+        self.keep_links(env);
         self.persist(env, false);
         self.drive(env);
     }
@@ -33,6 +34,7 @@ impl<S: Store> Host<'_, S> {
             .into_iter()
             .chain(self.nat.next_deadline(&self.manager, now))
             .chain(Some(self.router.next_deadline()))
+            .chain(Some(self.peering.next_deadline()))
             .chain(self.spread.next_deadline(now))
             .chain(self.relay.next_deadline())
             .chain(self.staged.as_ref().and_then(Staged::due))
