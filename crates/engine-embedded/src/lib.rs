@@ -80,6 +80,8 @@ pub(crate) mod mesh;
 pub mod mesh_coexist;
 #[cfg(feature = "mesh")]
 pub mod mesh_host;
+#[cfg(feature = "mesh-native")]
+pub mod mesh_native;
 pub mod metrics;
 #[cfg(feature = "mitm")]
 pub mod mitm;

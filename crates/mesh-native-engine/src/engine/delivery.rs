@@ -6,9 +6,10 @@ use std::path::Path;
 
 use mesh_native_graph::{page_hash, Enrollment, Manifest};
 use mesh_native_host::{first_graph, EnrollParameters, Kept};
+use outbound_mesh::native_control::NativeParameters;
 
 use super::{wall, EngineError};
-use crate::native_state::{Loaded, NetworkState};
+use crate::state::{Loaded, NetworkState};
 
 /// The control plane's answer to a request for parameters (§2.9).
 #[derive(Clone, Copy)]
@@ -17,6 +18,22 @@ pub struct RequestParameters {
     /// All zero in a renewal.
     pub credential_id: [u8; 16],
     pub panel_nonce: [u8; 16],
+}
+
+impl From<NativeParameters> for RequestParameters {
+    fn from(wanted: NativeParameters) -> Self {
+        Self {
+            enrollment: Enrollment {
+                network_id: wanted.network_id,
+                ca_key_hash: wanted.ca_key_hash,
+                min_graph_version: wanted.min_graph_version,
+                root: None,
+                ref_time: wanted.ref_time,
+            },
+            credential_id: wanted.credential_id,
+            panel_nonce: wanted.panel_nonce,
+        }
+    }
 }
 
 /// The signed enrollment or renewal request. The first one pins the network CA.
@@ -46,7 +63,7 @@ pub fn adopt_graph(
     let mut store = NetworkState::open(dir)?;
     let enrollment = store
         .enrollment()?
-        .ok_or(crate::native_state::StateError::Pinned)?;
+        .ok_or(crate::state::StateError::Pinned)?;
     let kept = match store.load()? {
         Loaded::Graph(stored) => Kept {
             state: stored.state,

@@ -1,0 +1,26 @@
+[package]
+name = "mesh-native-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The native mesh plane of one managed network, shared by the node and the embedded engine."
+
+[dependencies]
+mesh-native-core = { path = "../mesh-native-core" }
+mesh-native-graph = { path = "../mesh-native-graph" }
+mesh-native-host = { path = "../mesh-native-host" }
+mesh-native-node = { path = "../mesh-native-node", default-features = false, features = ["tcp", "udp"] }
+outbound-mesh = { path = "../outbound-mesh", features = ["mesh-native"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+zeroize = "1"
+
+# The state directory's access list.
+[target.'cfg(windows)'.dependencies]
+platform-windows = { path = "../platform-windows" }
+
+[lib]
+path = "src/lib.rs"

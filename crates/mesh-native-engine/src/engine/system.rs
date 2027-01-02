@@ -8,14 +8,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use mesh_native_host::Platform;
 use outbound_mesh::IpNet;
 
-use crate::native_state::NetworkState;
-use crate::serve::warn;
-use crate::tun::Tun;
+use crate::state::NetworkState;
+use crate::warn;
 
-/// A virtual interface as the engine uses it. [`Tun`] is the system's.
+/// A virtual interface as the engine uses it.
 #[allow(async_fn_in_trait)] // The engine runs on the thread that made it.
 pub trait Tunnel {
     fn name(&self) -> &str;
+    /// Marks the interface as this program's own for as long as the result is
+    /// held, where the integration tells its own interfaces apart.
+    fn claim(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
     /// Reads one IP packet; cancel safe.
     async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize>;
     async fn send(&self, packet: &[u8]) -> io::Result<usize>;
@@ -25,45 +29,6 @@ pub trait Tunnel {
     fn local_networks(&self) -> io::Result<Vec<(IpAddr, u8)>>;
     /// The routes of other programs' virtual interfaces.
     fn foreign_routes(&self) -> io::Result<Vec<IpNet>>;
-}
-
-impl Tunnel for Tun {
-    fn name(&self) -> &str {
-        Tun::name(self)
-    }
-
-    async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        Tun::recv(self, buffer).await
-    }
-
-    async fn send(&self, packet: &[u8]) -> io::Result<usize> {
-        Tun::send(self, packet).await
-    }
-
-    fn add_route(&self, network: IpAddr, prefix: u8) -> io::Result<()> {
-        Tun::add_route(self, network, prefix)
-    }
-
-    fn remove_route(&self, network: IpAddr, prefix: u8) -> io::Result<()> {
-        Tun::remove_route(self, network, prefix)
-    }
-
-    fn local_networks(&self) -> io::Result<Vec<(IpAddr, u8)>> {
-        let own = Tun::name(self);
-        let skip = |name: &str| crate::host_routes::is_own_interface(name, &[own]);
-        #[cfg(windows)]
-        {
-            crate::host_routes::local_networks(skip)
-        }
-        #[cfg(unix)]
-        {
-            crate::tun::local_networks(skip)
-        }
-    }
-
-    fn foreign_routes(&self) -> io::Result<Vec<IpNet>> {
-        Ok(crate::host_routes::foreign_routes(Tun::name(self))?.routes)
-    }
 }
 
 /// The routes installed into the interface, shared with the probing layer.

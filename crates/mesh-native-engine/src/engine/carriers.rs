@@ -9,7 +9,7 @@ use mesh_native_node::{Sockets, StreamEvent};
 use tokio::net::UdpSocket;
 
 use super::Clock;
-use crate::native_state::NetworkState;
+use crate::state::NetworkState;
 
 const BUFFER: usize = 65_535;
 /// An IPv6 wildcard socket takes IPv4 too. Windows keeps it to IPv6.

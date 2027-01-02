@@ -110,7 +110,7 @@ fn any(dir: &Path, names: &[&str]) -> io::Result<bool> {
 }
 
 /// Replaces a record whole and durably: a temporary file renamed over it.
-pub(crate) fn write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub fn write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let temporary = dir.join(format!("{name}.tmp"));
     let _ = std::fs::remove_file(&temporary);
     let written = (|| -> io::Result<()> {
@@ -148,7 +148,7 @@ fn create_dir(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     #[cfg(windows)]
-    crate::win_security::create_state_dir(dir)?;
+    platform_windows::state_dir::create_state_dir(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

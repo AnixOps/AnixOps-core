@@ -12,14 +12,18 @@
 //! TODO(kalijerry, once two engines pass traffic end to end): list it.
 
 mod control;
-mod engine;
+mod system;
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use mesh_native_host::{NativeState, PlaneChange};
+use mesh_native_engine::engine::{DnsFeed, EngineError, PlaneGate, Policy, PublishedNames};
+use mesh_native_engine::exchange::Graphs;
+use mesh_native_engine::runner::{self, Boot, Job, Spawned, StartError};
+use mesh_native_engine::state::{write, NetworkState, StateError};
+use mesh_native_engine::{NativeState, PlaneChange};
 use outbound_mesh::config::MeshSettings;
 use outbound_mesh::dns::DnsSettings;
 use outbound_mesh::native_control::{NativeNetwork, NativeSection};
@@ -27,10 +31,8 @@ use outbound_mesh::status::{FailureCode, ManagedNetwork, ManagedNetworkStatus, N
 use outbound_mesh::IpNet;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use self::engine::{Boot, Job, Spawned};
-use super::{file_stem, lock, report, subnets, Inner, Instance, State, INTERFACE_PREFIX};
-use crate::native_engine::{DnsFeed, PlaneGate, Policy, PublishedNames};
-use crate::native_state::{write, NetworkState, StateError};
+use self::system::{clock_reliable, SystemTunnel};
+use super::{file_stem, lock, refusal, report, subnets, Inner, Instance, State, INTERFACE_PREFIX};
 
 /// The section a network was last configured with, beside its state: a
 /// configuration without one does not move an active network (§13.9).
@@ -65,13 +67,12 @@ struct Entry {
     /// that a preparing network is not switched over (§13.9).
     unsupported: Option<&'static str>,
     port_busy: bool,
-    graph_rejected: bool,
     /// The fixed port, held while preparing (§13.9).
     reserved: Option<Reservation>,
     /// The running engine's jobs.
     engine: Option<mpsc::WeakSender<Job>>,
-    /// A delivered manifest whose pages are not all there.
-    staged: Option<control::Staged>,
+    /// The graph delivery in progress.
+    graphs: Graphs,
 }
 
 /// The listen port of a network that is not native yet: a port in use shows
@@ -180,9 +181,9 @@ impl Entry {
             Some(NativeState::Preparing) => NativeState::Preparing,
             None => NativeState::Off,
         };
-        let (reserved, engine, staged, graph_rejected) = match old {
-            Some(old) => (old.reserved, old.engine, old.staged, old.graph_rejected),
-            None => (None, None, None, false),
+        let (reserved, engine, graphs) = match old {
+            Some(old) => (old.reserved, old.engine, old.graphs),
+            None => (None, None, Graphs::default()),
         };
         let port = network.listen_port;
         let reserve = wanted == NativeState::Preparing && port != 0;
@@ -197,10 +198,9 @@ impl Entry {
             requested,
             broken,
             unsaved,
-            graph_rejected,
             reserved,
             engine,
-            staged,
+            graphs,
         })
     }
 
@@ -357,21 +357,23 @@ pub(super) async fn start(
         policy: Policy::of(settings),
         dir,
         listen_port: network.listen_port,
-        interface,
-        address,
+        clock_reliable,
     };
+    let what = format!("interface {interface}");
+    let tunnel = move || SystemTunnel::create(&interface, address);
     let Spawned {
         jobs,
         ready,
         done,
         exit,
-    } = match engine::spawn(boot) {
+    } = match runner::spawn(boot, tunnel) {
         Ok(spawned) => spawned,
         Err(error) => return refused(FailureCode::StartRefused, error.to_string()),
     };
     let name = match ready.await {
         Ok(Ok(name)) => name,
-        Ok(Err((code, detail))) => {
+        Ok(Err(error)) => {
+            let (code, detail) = start_failure(&what, &error);
             if let Some(entry) = lock(&inner.native.networks).get_mut(tag) {
                 entry.port_busy = code == FailureCode::PortInUse;
             }
@@ -395,6 +397,17 @@ pub(super) async fn start(
         done,
         exit,
     })))
+}
+
+/// How the start of an engine failed; `what` names its interface.
+fn start_failure(what: &str, error: &StartError) -> (FailureCode, String) {
+    match error {
+        StartError::Tunnel(error) => refusal(what, error, FailureCode::TunInUse),
+        StartError::Engine(EngineError::Port(error)) => {
+            refusal("listen", error, FailureCode::PortInUse)
+        }
+        _ => (FailureCode::StartRefused, error.to_string()),
+    }
 }
 
 /// A running engine, on a thread of its own.

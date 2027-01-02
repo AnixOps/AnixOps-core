@@ -19,7 +19,7 @@ use outbound_mesh::IpNet;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::watch;
 
-use crate::native_state::NetworkState;
+use crate::state::NetworkState;
 
 /// The name list in use, for the status.
 pub type PublishedNames = Arc<Mutex<Option<Arc<Names>>>>;

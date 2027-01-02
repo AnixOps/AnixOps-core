@@ -9,8 +9,7 @@ use mesh_native_host::{NativeState, Store};
 
 use super::*;
 
-const FIXTURES: &str =
-    include_str!("../../../../crates/mesh-native-node/tests/vectors/session.tsv");
+const FIXTURES: &str = include_str!("../../../mesh-native-node/tests/vectors/session.tsv");
 
 /// A state directory that goes with the test.
 struct Dir(PathBuf);

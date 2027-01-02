@@ -2,7 +2,7 @@
 
 use mesh_native_host::{NativeState, PlaneChange, PlaneSelection};
 
-use crate::native_state::{NetworkState, StateError};
+use crate::state::{NetworkState, StateError};
 
 /// Which plane one network may run. The native plane is stored before it first
 /// runs, and given up in storage only after it stopped; while it is stored the
