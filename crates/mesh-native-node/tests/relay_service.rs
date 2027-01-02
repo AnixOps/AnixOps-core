@@ -187,25 +187,25 @@ fn a_source_without_a_reservation_gets_the_small_budget() {
     let nodes = Nodes::new();
     let directory = directory(&nodes);
     let mut relay = service(RelayConfig::DESKTOP);
-    // 128 KiB holds 65 frames of 2012 bytes.
+    // 128 KiB holds 65 frames of 1977 bytes with 35 of their link session.
     for _ in 0..65 {
-        offer(&mut relay, &directory, 0, A, 2_012).unwrap();
+        offer(&mut relay, &directory, 0, A, 1_977).unwrap();
     }
     assert_eq!(
-        offer(&mut relay, &directory, 0, A, 2_012),
+        offer(&mut relay, &directory, 0, A, 1_977),
         Err(RelayDrop::SourceRate)
     );
     // Another claimed source buys nothing; another link session has its own.
     assert_eq!(
-        relay.offer(MonoMs(0), &directory, A, frame(D, C, 2_012), Some),
+        relay.offer(MonoMs(0), &directory, A, frame(D, C, 1_977), Some),
         Err(RelayDrop::SourceRate)
     );
-    offer(&mut relay, &directory, 0, D, 2_012).unwrap();
+    offer(&mut relay, &directory, 0, D, 1_977).unwrap();
     // 4 Mbit/s: 5000 bytes more after 10 ms.
-    offer(&mut relay, &directory, 10, A, 2_012).unwrap();
-    offer(&mut relay, &directory, 10, A, 2_012).unwrap();
+    offer(&mut relay, &directory, 10, A, 1_977).unwrap();
+    offer(&mut relay, &directory, 10, A, 1_977).unwrap();
     assert_eq!(
-        offer(&mut relay, &directory, 10, A, 2_012),
+        offer(&mut relay, &directory, 10, A, 1_977),
         Err(RelayDrop::SourceRate)
     );
     assert_eq!(relay.dropped(RelayDrop::SourceRate), 3);
@@ -221,10 +221,10 @@ fn the_node_and_the_queues_have_their_own_limits() {
     });
     // The least burst of the node is 64 KiB.
     for _ in 0..64 {
-        offer(&mut relay, &directory, 0, A, 1_012).unwrap();
+        offer(&mut relay, &directory, 0, A, 977).unwrap();
     }
     assert_eq!(
-        offer(&mut relay, &directory, 0, D, 1_012),
+        offer(&mut relay, &directory, 0, D, 977),
         Err(RelayDrop::TotalRate)
     );
 
@@ -260,10 +260,50 @@ fn source_sessions_are_bounded_and_forgotten() {
     });
     offer(&mut relay, &directory, 0, A, 100).unwrap();
     assert_eq!(
-        offer(&mut relay, &directory, 119_999, D, 100),
+        offer(&mut relay, &directory, 109_999, D, 100),
         Err(RelayDrop::SourcesFull)
     );
-    offer(&mut relay, &directory, 120_000, D, 100).unwrap();
+    // A full table is not searched again for every frame.
+    assert_eq!(
+        offer(&mut relay, &directory, 110_000, D, 100),
+        Err(RelayDrop::SourcesFull)
+    );
+    offer(&mut relay, &directory, 110_999, D, 100).unwrap();
+}
+
+#[test]
+fn source_state_goes_without_traffic() {
+    let nodes = Nodes::new();
+    let directory = directory(&nodes);
+    let mut relay = service(RelayConfig::DESKTOP);
+    assert_eq!(relay.next_deadline(), None);
+    offer(&mut relay, &directory, 9_999, A, 100).unwrap();
+    while let Some(at) = relay.next_deadline() {
+        assert!(at.0 <= 9_999 + 120_000);
+        relay.tick(at);
+    }
+}
+
+#[test]
+fn tiny_frames_do_not_stretch_a_budget() {
+    let nodes = Nodes::new();
+    let directory = directory(&nodes);
+    // 64 KiB for the whole node, and only 48 bytes a frame if 35 are charged.
+    let mut relay = service(RelayConfig {
+        total_bytes_per_sec: 0,
+        ..RelayConfig::DESKTOP
+    });
+    let taken = (0..2_000)
+        .filter(|&at| {
+            // A route of its own for each frame keeps the queues apart.
+            let hop = 100 + at / 100;
+            let tiny = frame(A, C, 13);
+            relay
+                .offer(MonoMs(0), &directory, A, tiny, |_| Some(hop))
+                .is_ok()
+        })
+        .count();
+    assert_eq!(taken, 1_365);
 }
 
 #[test]
@@ -347,12 +387,12 @@ fn a_reservation_raises_the_budget() {
     reserve(&mut net, &mut relay, &mut client);
     assert_eq!(client.active(MonoMs(net.now), B), Some(16_000));
     assert_eq!(relay.reservations(), 1);
-    // 512 KiB holds 260 frames of 2012 bytes.
+    // 512 KiB holds 260 frames of 1977 bytes with 35 of their link session.
     let now = net.now;
     let mut taken = 0;
     for _ in 0..300 {
         let directory = net.nodes[1].manager.directory();
-        taken += u32::from(offer(&mut relay, directory, now, C, 2_012).is_ok());
+        taken += u32::from(offer(&mut relay, directory, now, C, 1_977).is_ok());
         net.nodes[1].run(now, |manager, env| relay.pump(manager, env));
     }
     assert_eq!(taken, 260);
@@ -394,13 +434,13 @@ fn a_source_over_its_rate_is_told_once_a_second() {
     // Nothing refills the node's 64 KiB, which these 33 frames use up.
     for at in 0..33 {
         let directory = net.nodes[1].manager.directory();
-        let _ = offer(&mut relay, directory, at, D, 2_012);
+        let _ = offer(&mut relay, directory, at, D, 1_977);
     }
     let now = net.now;
     let events: Vec<_> = (0..3)
         .map(|_| Event::Transit {
             from: C,
-            frame: frame(C, A, 2_012),
+            frame: frame(C, A, 1_977),
         })
         .collect();
     net.nodes[1].run(now, |manager, env| {

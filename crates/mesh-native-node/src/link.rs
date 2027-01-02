@@ -7,8 +7,17 @@ use mesh_native_core::admission::limits::InitiatorTransport;
 use mesh_native_core::fragment::Carrier;
 use mesh_native_core::session::Carrier as SessionCarrier;
 
+use crate::frame;
+
 /// Handshake datagrams never exceed this, whatever the carrier allows (§3.2).
 pub(crate) const HANDSHAKE_MTU: usize = 1200;
+/// The same inside a forwarding frame: 960 bytes of data and 48 of envelope
+/// (§5.3).
+const FORWARDED_HANDSHAKE_MTU: usize = 1008;
+/// Envelope and body header of a data packet (§4.6).
+pub(crate) const DATA_OVERHEAD: usize = 35;
+/// What the link session and the frame take of a datagram that is forwarded.
+pub(crate) const FORWARD_OVERHEAD: usize = DATA_OVERHEAD + frame::OVERHEAD;
 
 /// One connection of a connected carrier, unique for the life of a manager.
 #[cfg(feature = "tcp")]
@@ -45,8 +54,13 @@ impl Path {
             Self::Udp(_) => Carrier::Datagram {
                 mtu: datagram_mtu.min(HANDSHAKE_MTU),
             },
-            // At most 960 bytes of data each (§5.3).
-            Self::Via(_) => Carrier::Forwarded,
+            // At most 960 bytes of data each (§5.3), and less where the link
+            // session could not carry the frame.
+            Self::Via(_) => Carrier::Datagram {
+                mtu: datagram_mtu
+                    .saturating_sub(FORWARD_OVERHEAD)
+                    .min(FORWARDED_HANDSHAKE_MTU),
+            },
             #[cfg(feature = "tcp")]
             Self::Stream(..) => Carrier::Tcp,
         }

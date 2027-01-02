@@ -146,6 +146,10 @@ impl PeerDirectory for Network {
         None
     }
 
+    fn may_relay(&self, _node_id: u32) -> bool {
+        false
+    }
+
     fn node_by_static_key(&self, _static_public: &[u8; 32]) -> Option<u32> {
         None
     }

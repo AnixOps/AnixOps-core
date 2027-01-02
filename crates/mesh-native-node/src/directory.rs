@@ -68,10 +68,8 @@ pub trait PeerDirectory {
     /// An enabled native member.
     fn peer(&self, node_id: u32) -> Option<PeerRecord>;
     /// Whether the member may forward frames for others: any role but an access
-    /// node (§9.1).
-    fn may_relay(&self, _node_id: u32) -> bool {
-        true
-    }
+    /// node (§9.1). False for a member that is not loaded.
+    fn may_relay(&self, node_id: u32) -> bool;
     /// The sender of an inbound handshake, among loaded members only.
     fn node_by_static_key(&self, static_public: &[u8; 32]) -> Option<u32>;
     /// Every check of §3.8.

@@ -8,15 +8,20 @@ use mesh_native_graph::Role;
 use super::messages::{Ack, Reserve, ACCEPTED, NO_RESOURCES, REFUSED, RELAY_BUSY, RELAY_RESERVE};
 use super::queue::{Queued, Queues};
 use super::quota::{Bucket, Rate, RESERVED, UNRESERVED};
+use crate::link::DATA_OVERHEAD;
 use crate::{Env, Event, Frame, Manager, PeerDirectory};
 
 /// Granted when a request names no duration.
 const DEFAULT_TTL_S: u32 = 600;
 const MAX_TTL_S: u32 = 3_600;
-/// Source state, beyond a reservation, lasts this long after its last frame
-/// (§9.4).
-const SOURCE_IDLE_MS: u64 = 120_000;
+/// Source state, beyond a reservation, is due to go this long after its last
+/// frame.
+const SOURCE_IDLE_MS: u64 = 110_000;
+/// Together with the idle time, no more than the 120 seconds of §9.4.
 const SWEEP_MS: u64 = 10_000;
+/// The least time between sweeps while a full table turns newcomers away, so
+/// that they cannot make the relay walk its tables for every frame.
+const FULL_SWEEP_MS: u64 = 1_000;
 const BUSY_INTERVAL_MS: u64 = 1_000;
 /// The least burst of the node-wide bucket; otherwise a tenth of a second.
 const TOTAL_MIN_BURST: u64 = 64 * 1024;
@@ -27,7 +32,8 @@ const RELAYS_BY_DEFAULT: u8 = 0x04 | 0x08;
 #[derive(Clone, Copy, Debug)]
 pub struct RelayConfig {
     /// Local switch. `None` relays on border and relay roles only (§9.1). An
-    /// access node never relays.
+    /// access node never relays. The manager hands frames over only with
+    /// [`NodeConfig::relay_handoff`](crate::NodeConfig::relay_handoff).
     pub enabled: Option<bool>,
     /// Reservations held at once.
     pub max_reservations: usize,
@@ -161,6 +167,18 @@ impl RelayService {
         self.reservations.len()
     }
 
+    /// When [`Self::tick`] next has work.
+    pub fn next_deadline(&self) -> Option<MonoMs> {
+        let idle = self.sources.is_empty() && self.reservations.is_empty();
+        (!idle).then(|| MonoMs(self.swept.0.saturating_add(SWEEP_MS)))
+    }
+
+    /// Forgets idle sources and ended reservations. Without traffic nothing
+    /// else does, and §9.4 limits how long they may stay.
+    pub fn tick(&mut self, now: MonoMs) {
+        self.sweep(now, false);
+    }
+
     /// Takes the events that are the relay's and returns the others. `route`
     /// names the next hop for a frame's target; `Some` means direct links only.
     pub fn handle_event<D: PeerDirectory>(
@@ -208,7 +226,8 @@ impl RelayService {
         }
     }
 
-    /// Queues one frame from the link peer `from`, or counts why not.
+    /// Queues one frame from the link peer `from`, or counts why not. Follow
+    /// with [`Self::pump`], which [`Self::handle_event`] does by itself.
     pub fn offer<D: PeerDirectory>(
         &mut self,
         now: MonoMs,
@@ -217,7 +236,8 @@ impl RelayService {
         frame: Vec<u8>,
         route: impl Fn(u32) -> Option<u32>,
     ) -> Result<(), RelayDrop> {
-        self.sweep(now);
+        let full = self.sources.len() >= self.config.max_sources;
+        self.sweep(now, full && !self.sources.contains_key(&from));
         let result = self
             .eligible(directory, from, &frame, route)
             .and_then(|hop| {
@@ -269,12 +289,15 @@ impl RelayService {
         Ok(hop)
     }
 
-    /// Takes `len` bytes from the source's and the node's budget, or from
-    /// neither. The frame's claimed `src_node` plays no part.
+    /// Takes a frame of `len` bytes from the source's and the node's budget, or
+    /// from neither. The link session's own bytes count too: without them tiny
+    /// frames would carry several times the rate. The frame's claimed
+    /// `src_node` plays no part.
     fn charge(&mut self, now: MonoMs, from: u32, hop: u32, len: usize) -> Result<(), RelayDrop> {
         if !self.sources.contains_key(&from) && self.sources.len() >= self.config.max_sources {
             return Err(RelayDrop::SourcesFull);
         }
+        let cost = len.saturating_add(DATA_OVERHEAD);
         let rate = self.rate(now, from);
         let total_rate = total_rate(&self.config);
         let source = self.sources.entry(from).or_insert_with(|| Source {
@@ -285,17 +308,17 @@ impl RelayService {
         source.seen = now;
         source.bucket.refill(rate, now);
         self.total.refill(total_rate, now);
-        if !source.bucket.covers(len) {
+        if !source.bucket.covers(cost) {
             return Err(RelayDrop::SourceRate);
         }
-        if !self.total.covers(len) {
+        if !self.total.covers(cost) {
             return Err(RelayDrop::TotalRate);
         }
         if !self.queues.has_room(hop, len) {
             return Err(RelayDrop::QueueFull);
         }
-        source.bucket.take(len);
-        self.total.take(len);
+        source.bucket.take(cost);
+        self.total.take(cost);
         Ok(())
     }
 
@@ -362,7 +385,8 @@ impl RelayService {
     ) -> Option<[u8; 10]> {
         let request = Reserve::parse(body)?;
         directory.peer(from)?;
-        self.sweep(now);
+        let full = self.reservations.len() >= self.config.max_reservations;
+        self.sweep(now, full && !self.reservations.contains_key(&from));
         Some(self.grant(now, from, request).encode())
     }
 
@@ -371,9 +395,8 @@ impl RelayService {
             return Ack::refusal(REFUSED);
         }
         // One per node: a renewal replaces its own and needs no room.
-        let held = self.reservations.get(&from);
-        let renewal = held.is_some_and(|held| now < held.ends);
-        if !renewal && self.live(now) >= self.config.max_reservations {
+        let full = self.reservations.len() >= self.config.max_reservations;
+        if full && !self.reservations.contains_key(&from) {
             return Ack::refusal(NO_RESOURCES);
         }
         let ttl_s = match request.ttl_s {
@@ -397,19 +420,11 @@ impl RelayService {
         }
     }
 
-    fn live(&self, now: MonoMs) -> usize {
-        self.reservations
-            .values()
-            .filter(|held| now < held.ends)
-            .count()
-    }
-
-    /// Forgets idle sources and ended reservations, now and then or when a
-    /// table is full.
-    fn sweep(&mut self, now: MonoMs) {
-        let full = self.sources.len() >= self.config.max_sources
-            || self.reservations.len() >= self.config.max_reservations;
-        if !full && now.0.saturating_sub(self.swept.0) < SWEEP_MS {
+    /// Forgets idle sources and ended reservations now and then, sooner when a
+    /// newcomer finds its table full.
+    fn sweep(&mut self, now: MonoMs, full: bool) {
+        let pause = if full { FULL_SWEEP_MS } else { SWEEP_MS };
+        if now.0.saturating_sub(self.swept.0) < pause {
             return;
         }
         self.swept = now;

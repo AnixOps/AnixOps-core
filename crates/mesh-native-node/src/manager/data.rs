@@ -13,14 +13,12 @@ use mesh_native_core::MonoMs;
 
 use super::{Manager, Origin};
 use crate::control::{scope, Scope, ADDR_PING, ADDR_PONG, SESSION_CLOSE};
-use crate::link::Path;
+use crate::link::{Path, DATA_OVERHEAD, FORWARD_OVERHEAD};
 use crate::peer::{Peer, SessionLink, SessionMeta};
-use crate::{frame, Env, Event, LinkDrop, PeerDirectory, SendError};
+use crate::{Env, Event, LinkDrop, PeerDirectory, SendError};
 
 /// Receiving is bounded by UDP itself, not by this node's send budget.
 const MAX_DATAGRAM: usize = 65_535;
-/// Envelope and body header of a data packet (§4.6).
-const DATA_OVERHEAD: usize = 35;
 
 impl<D: PeerDirectory> Manager<'_, D> {
     /// Sends one IP packet to `node`, queueing it while a handshake runs.
@@ -47,7 +45,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let (route, overhead) = match hop {
             Some(_) => (
                 DataPath::Relayed { waypoints: 0 },
-                2 * DATA_OVERHEAD + frame::OVERHEAD,
+                DATA_OVERHEAD + FORWARD_OVERHEAD,
             ),
             None => (DataPath::Direct, DATA_OVERHEAD),
         };
@@ -127,7 +125,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
         let mut mtu = self.config.datagram_mtu;
         if hop.is_some() {
-            mtu = mtu.saturating_sub(DATA_OVERHEAD + frame::OVERHEAD);
+            mtu = mtu.saturating_sub(FORWARD_OVERHEAD);
         }
         self.close_expired(env.now, node);
         let Some(peer) = self.peers.get_mut(node) else {

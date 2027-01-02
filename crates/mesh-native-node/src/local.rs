@@ -16,7 +16,7 @@ use crate::{FlowLimits, PacketDrop};
 
 /// The smallest datagram budget that can carry a handshake (§3.2): 691 bytes of
 /// fragment data and 48 bytes of envelope.
-const MIN_DATAGRAM: usize = 739;
+pub(crate) const MIN_DATAGRAM: usize = 739;
 
 /// One static key with the certificate that names it.
 pub struct LocalKey {

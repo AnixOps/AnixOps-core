@@ -7,7 +7,8 @@ use mesh_native_core::session::Slot;
 use mesh_native_core::MonoMs;
 
 use super::{Manager, Origin};
-use crate::link::Path;
+use crate::link::{Path, FORWARD_OVERHEAD};
+use crate::local::MIN_DATAGRAM;
 use crate::peer::SessionLink;
 use crate::{Env, Event, Frame, LinkDrop, PeerDirectory};
 
@@ -19,7 +20,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// and is closed when a next hop is set, together with a dialled connection
     /// left without one. Returns false, changing nothing, for a next hop that
     /// is not another listed member that may relay, or that would nest one
-    /// route in another.
+    /// route in another, and while `datagram_mtu` is below the 786 bytes a
+    /// forwarded handshake needs.
     pub fn set_next_hop(&mut self, env: &mut Env<'_>, node: u32, hop: Option<u32>) -> bool {
         match hop {
             Some(hop) => {
@@ -214,7 +216,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     pub(super) fn may_route(&self, node: u32, hop: u32) -> bool {
         let own = self.identity.node_id.get();
-        node != own
+        self.config.datagram_mtu >= MIN_DATAGRAM + FORWARD_OVERHEAD
+            && node != own
             && hop != own
             && hop != node
             && !self.routes.contains_key(&hop)

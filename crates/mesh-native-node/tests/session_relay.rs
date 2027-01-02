@@ -7,7 +7,7 @@ mod sim;
 
 use mesh_native_graph::Prefix;
 use mesh_native_node::{Event, LinkDrop, LocalIdentity, NodeConfig, Output, PacketDrop, SendError};
-use sim::{identity, packet, Net};
+use sim::{identity, packet, Directory, Net};
 
 const A: u32 = 1;
 const B: u32 = 2;
@@ -136,6 +136,33 @@ fn a_next_hop_takes_its_share_of_the_mtu() {
     net.send(0, C, &largest).unwrap();
     net.run_for(1_000);
     assert_eq!(net.nodes[2].packets().len(), 2);
+}
+
+#[test]
+fn a_forwarded_handshake_fits_the_smallest_link() {
+    let trio = Trio::new();
+    let mut net = Net::new(&[&trio.a, &trio.b, &trio.c], 15);
+    // 691 bytes of fragment data, 48 of envelope, 12 of frame and 35 of link.
+    for (at, identity) in [&trio.a, &trio.b, &trio.c].into_iter().enumerate() {
+        let small = NodeConfig {
+            datagram_mtu: 786,
+            ..relaying()
+        };
+        net.restart(at, identity, small);
+    }
+    connect(&mut net, 2, B);
+    route(&mut net, 0, C, Some(B));
+    net.send(0, C, &packet(1)).unwrap();
+    net.run_for(3_000);
+    assert_eq!(net.nodes[2].packets(), vec![packet(1)]);
+    // A byte less carries no handshake, so the route is refused.
+    let smaller = NodeConfig {
+        datagram_mtu: 785,
+        ..NodeConfig::default()
+    };
+    net.restart(0, &trio.a, smaller);
+    let now = net.now;
+    assert!(!net.nodes[0].run(now, |manager, env| manager.set_next_hop(env, C, Some(B))));
 }
 
 #[test]
@@ -279,21 +306,30 @@ fn a_next_hop_that_came_through_a_relay_gets_a_link_of_its_own() {
 #[test]
 fn a_next_hop_that_leaves_the_graph_is_no_longer_used() {
     let trio = Trio::new();
-    let mut net = trio.net(13);
-    net.send(0, C, &packet(1)).unwrap();
-    net.run_for(3_000);
-    let now = net.now;
-    for at in [0, 2] {
-        net.nodes[at].run(now, |manager, env| {
-            manager.directory_mut().members.remove(&B);
-            manager.directory_changed(env);
-        });
+    // Gone altogether, or an access node from now on (§9.1).
+    let changes: [fn(&mut Directory); 2] = [
+        |directory| {
+            directory.members.remove(&B);
+        },
+        |directory| directory.access_nodes.push(B),
+    ];
+    for change in changes {
+        let mut net = trio.net(13);
+        net.send(0, C, &packet(1)).unwrap();
+        net.run_for(3_000);
+        let now = net.now;
+        for at in [0, 2] {
+            net.nodes[at].run(now, |manager, env| {
+                change(manager.directory_mut());
+                manager.directory_changed(env);
+            });
+        }
+        // C has no relayed session left and reaches A directly, once it may
+        // start an attempt after answering that of A (§3.10).
+        net.send(2, A, &packet(2)).unwrap();
+        net.run_for(8_000);
+        assert_eq!(net.nodes[0].packets(), vec![packet(2)]);
     }
-    // C has no relayed session left and reaches A directly, once it may start
-    // an attempt after answering that of A (§3.10).
-    net.send(2, A, &packet(2)).unwrap();
-    net.run_for(8_000);
-    assert_eq!(net.nodes[0].packets(), vec![packet(2)]);
 }
 
 #[test]

@@ -235,9 +235,13 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             for index in revoked {
                 peer.sessions.invalidate(index);
             }
-            // Nothing can leave through a next hop that is gone.
+            // Nothing can leave through a next hop that is gone or became an
+            // access node.
             for (&index, meta) in &peer.meta {
-                if matches!(meta.link, SessionLink::Relayed(hop) if directory.peer(hop).is_none()) {
+                let SessionLink::Relayed(hop) = meta.link else {
+                    continue;
+                };
+                if directory.peer(hop).is_none() || !directory.may_relay(hop) {
                     peer.sessions.invalidate(index);
                 }
             }
