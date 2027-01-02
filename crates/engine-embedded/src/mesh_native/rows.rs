@@ -16,12 +16,15 @@ use zeroize::Zeroizing;
 /// The longest request, that of the mesh commands.
 const MAX_REQUEST: usize = crate::control::MAX_RELOAD_REQUEST_LEN;
 
+/// A static key and a signing seed.
+type KeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Keys {
     pub static_key: Zeroizing<[u8; 32]>,
     pub sign_seed: Zeroizing<[u8; 32]>,
     /// The pair a static key rotation replaces, while the host holds it.
-    pub previous: Option<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)>,
+    pub previous: Option<KeyPair>,
 }
 
 /// One row with a `native` section.
