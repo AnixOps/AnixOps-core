@@ -267,3 +267,20 @@ fn what_is_stored_is_loaded_and_a_lost_graph_keeps_the_trust_state() {
     assert!(matches!(state.load(), Err(StateError::Damaged(_))));
     assert!(matches!(state.plane(), Err(StateError::Damaged(PLANE))));
 }
+
+#[test]
+fn supplied_keys_are_not_written_and_new_ones_drop_the_certificate() {
+    let dir = Dir::new();
+    supply_keys(&dir.0, &[1; 32], &[2; 32]).unwrap();
+    let state = dir.open();
+    let held = certificate(&state, 1);
+    state.pin(&enrollment(&held)).unwrap();
+    state.set_certificate(&held.encode()).unwrap();
+    assert!(!dir.0.join(KEYS).exists());
+    supply_keys(&dir.0, &[1; 32], &[2; 32]).unwrap();
+    assert!(dir.open().identity().unwrap().is_some());
+    supply_keys(&dir.0, &[3; 32], &[4; 32]).unwrap();
+    assert!(dir.open().identity().unwrap().is_none());
+    // The pin stays: it is the network's, not the node's.
+    assert!(dir.open().enrollment().unwrap().is_some());
+}

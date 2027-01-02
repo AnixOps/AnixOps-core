@@ -53,7 +53,12 @@ impl Carriers {
             }
             (Err(error), _) => return Err(error),
         };
+        // Outside the host's own VPN, as the sockets of the proxy engine are.
+        for socket in v4.iter().chain(v6.iter()) {
+            protect(socket)?;
+        }
         let mut streams = Sockets::default();
+        streams.dial_with(|to| Box::pin(engine_outbound::protect::connect_tcp(to)));
         if port != 0 {
             let six = streams.listen(any6).await;
             let four = streams.listen(any4).await;
@@ -155,6 +160,22 @@ impl Carriers {
             }
         });
     }
+}
+
+/// Hands `socket` to the host's socket protector, if one is installed.
+#[cfg(any(unix, windows))]
+fn protect(socket: &UdpSocket) -> io::Result<()> {
+    #[cfg(unix)]
+    let raw = std::os::fd::AsRawFd::as_raw_fd(socket);
+    #[cfg(windows)]
+    let raw = std::os::windows::io::AsRawSocket::as_raw_socket(socket);
+    let target = engine_outbound::protect::unspecified_for(socket.local_addr()?);
+    engine_outbound::protect::protect_socket(raw, target)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn protect(_socket: &UdpSocket) -> io::Result<()> {
+    Ok(())
 }
 
 /// Whether a receive reports an ICMP error of an earlier send.

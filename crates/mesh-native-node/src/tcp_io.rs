@@ -2,8 +2,10 @@
 //! writes each connection. All decisions stay in the manager.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +26,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause after a failed accept, such as when descriptors run out.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Makes an outgoing connection in place of [`TcpStream::connect`], for a host
+/// whose sockets have to stay outside its own VPN.
+pub type Dial = fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>;
 
 /// What the sockets report; feed it to the manager's `tcp_accept`,
 /// `tcp_opened`, `handle_stream` and `tcp_closed`.
@@ -48,6 +54,7 @@ pub struct Sockets {
     open: BTreeMap<ConnectionId, Open>,
     dialling: BTreeMap<ConnectionId, AbortHandle>,
     listeners: Vec<JoinHandle<()>>,
+    dial: Option<Dial>,
 }
 
 impl Default for Sockets {
@@ -59,6 +66,7 @@ impl Default for Sockets {
             open: BTreeMap::new(),
             dialling: BTreeMap::new(),
             listeners: Vec::new(),
+            dial: None,
         }
     }
 }
@@ -91,10 +99,19 @@ impl Sockets {
         }
     }
 
+    /// Connections made from now on go through `dial`.
+    pub fn dial_with(&mut self, dial: Dial) {
+        self.dial = Some(dial);
+    }
+
     pub fn connect(&mut self, id: ConnectionId, to: SocketAddr) {
         let events = self.events.clone();
+        let connect = match self.dial {
+            Some(dial) => dial(to),
+            None => Box::pin(TcpStream::connect(to)),
+        };
         let task = tokio::spawn(async move {
-            let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(to)).await {
+            let stream = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
                 Ok(Ok(stream)) => Some(stream),
                 _ => None,
             };

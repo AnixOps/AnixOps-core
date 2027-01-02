@@ -921,6 +921,7 @@ dependencies = [
  "transport-quic",
  "transport-tls",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2132,6 +2133,7 @@ dependencies = [
 name = "mesh-native-engine"
 version = "0.2.0"
 dependencies = [
+ "engine-outbound",
  "mesh-native-core",
  "mesh-native-graph",
  "mesh-native-host",

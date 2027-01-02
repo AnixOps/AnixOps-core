@@ -9,16 +9,19 @@
 //!
 //! The certificate and the graph are taken with or without a running engine,
 //! so a network that is still preparing needs no tunnel. [`command`] answers
-//! the `mesh_native_*` control requests; they are not part of the runtime's
-//! control channel yet.
+//! the `mesh_native_*` control requests.
 //!
-//! The host's duties: the compatibility network of the same ID is stopped
-//! before [`NativeMeshNetwork::start`], and the sockets of the engine must
-//! stay outside the host's own VPN.
+//! The runtime's control channel and routing use these through `hub`, which
+//! puts the private stack of a mesh network on the packet port. A host that
+//! drives one itself stops the compatibility network of the same ID before
+//! [`NativeMeshNetwork::start`]. The engine's sockets go through the host's
+//! socket protector ([`crate::protect`]).
 //!
 //! [`command`]: NativeMeshNetwork::command
 
 mod command;
+pub(crate) mod hub;
+pub(crate) mod rows;
 #[cfg(test)]
 mod tests;
 mod tunnel;
@@ -66,6 +69,7 @@ pub struct NativeMeshNetwork {
     device: Device,
     running: Option<Running>,
     graphs: Graphs,
+    names: PublishedNames,
 }
 
 fn state_failed(error: mesh_native_engine::state::StateError) -> StartError {
@@ -79,6 +83,7 @@ impl NativeMeshNetwork {
             device: Device::default(),
             running: None,
             graphs: Graphs::default(),
+            names: PublishedNames::default(),
         }
     }
 
@@ -101,7 +106,7 @@ impl NativeMeshNetwork {
                 settings: updates,
                 virtual_subnets: settings.virtual_subnets(),
                 local_addresses: settings.local_addresses(),
-                published: PublishedNames::default(),
+                published: Arc::clone(&self.names),
             },
             policy: Policy::of(settings),
         };
@@ -165,6 +170,16 @@ impl NativeMeshNetwork {
                 .map(|running| running.jobs.clone())
                 .filter(|jobs| !jobs.is_closed()),
         }
+    }
+
+    /// The intranet names the running engine publishes.
+    pub(crate) fn names(&self) -> PublishedNames {
+        Arc::clone(&self.names)
+    }
+
+    /// The routes as a handle that outlives a borrow of the network.
+    fn device(&self) -> Device {
+        self.device.clone()
     }
 
     /// The routes the host's tunnel needs for this network.

@@ -10,10 +10,12 @@
 
 mod trust;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::symmetric::blake2s_hash;
@@ -164,8 +166,72 @@ fn create_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The stored keys, made on first use.
+/// The keys the host holds, by state directory: they are never written there.
+static SUPPLIED: Mutex<BTreeMap<PathBuf, Zeroizing<Vec<u8>>>> = Mutex::new(BTreeMap::new());
+
+/// Uses the host's two private keys (X25519 private key and Ed25519 seed,
+/// agent contract §7.7) for the state in `dir`, for as long as the process
+/// runs. A stored certificate that is not for these keys is dropped: the host
+/// replaced them, and the next request enrolls anew. No engine of `dir` may
+/// run while the keys change.
+pub fn supply_keys(
+    dir: &Path,
+    static_key: &[u8; 32],
+    sign_seed: &[u8; 32],
+) -> Result<(), StateError> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(64));
+    bytes.extend_from_slice(static_key);
+    bytes.extend_from_slice(sign_seed);
+    SUPPLIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(dir.to_path_buf(), bytes);
+    let state = NetworkState::open(dir)?;
+    let public = (state.static_public(), state.sign_public());
+    let mut foreign = false;
+    for name in [CERTIFICATE, RENEWED] {
+        if let Some((certificate, _)) = state.certificate(name)? {
+            let fields = certificate.fields();
+            foreign |= (fields.static_pub, fields.sign_pub) != public;
+        }
+    }
+    if foreign {
+        // The renewed one first: alone it would read as damaged state.
+        for name in [RENEWED, CERTIFICATE] {
+            match std::fs::remove_file(dir.join(name)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the state in `dir` has the native plane stored. Reads only: nothing
+/// is made, and no keys are needed.
+pub fn stored_native(dir: &Path) -> io::Result<bool> {
+    Ok(read(dir, PLANE)?.as_deref() == Some(PLANE_ACTIVE))
+}
+
+/// Gives a stored native plane up when the control plane says `off`, which
+/// needs no keys. No engine of `dir` may run.
+pub fn give_up_plane(dir: &Path) -> io::Result<()> {
+    if stored_native(dir)? {
+        write(dir, PLANE, PLANE_COMPAT)?;
+    }
+    Ok(())
+}
+
+/// The supplied keys, or the stored ones, made on first use.
 fn keys(dir: &Path) -> Result<Zeroizing<Vec<u8>>, StateError> {
+    let supplied = SUPPLIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(dir)
+        .cloned();
+    if let Some(bytes) = supplied {
+        return Ok(bytes);
+    }
     if let Some(bytes) = read(dir, KEYS)? {
         return Ok(Zeroizing::new(bytes));
     }

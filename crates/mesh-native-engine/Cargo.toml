@@ -7,6 +7,8 @@ repository.workspace = true
 description = "The native mesh plane of one managed network, shared by the node and the embedded engine."
 
 [dependencies]
+# The socket protector of the host (carriers).
+engine-outbound = { path = "../engine-outbound" }
 mesh-native-core = { path = "../mesh-native-core" }
 mesh-native-graph = { path = "../mesh-native-graph" }
 mesh-native-host = { path = "../mesh-native-host" }

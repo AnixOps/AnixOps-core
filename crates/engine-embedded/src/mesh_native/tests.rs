@@ -114,3 +114,40 @@ fn an_engine_runs_over_the_packet_port_until_the_plane_is_given_up() {
         assert_eq!(network.status().await.state, NativeState::Preparing);
     });
 }
+
+#[test]
+fn the_sections_leave_the_generation_and_active_rows_with_them() {
+    let dir = Dir::new();
+    let row = |id: &str, state: &str| {
+        let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        json!({"id": id, "config": {
+            "config_version": 1,
+            "network": {"name": id, "secret": "0123456789abcdef", "kind": "managed"},
+            "node": {"address": "10.150.0.7/16", "role": "access", "instance_id": "test"},
+            "peers": [{ "server": "peer.example", "port": 40000 }],
+            "native": {
+                "state": state,
+                "network_id": NETWORK,
+                "ca_key_hash": "07".repeat(32),
+                "listen_port": 0,
+                "static_private_key": key,
+                "sign_private_key": key,
+            },
+        }})
+    };
+    let request = json!({
+        "cmd": "mesh_apply_managed_generation",
+        "epoch": "0".repeat(32),
+        "expected_revision": 3,
+        "networks": [row("eu", "active"), row("us", "preparing")],
+    });
+    let request = serde_json::to_vec(&request).unwrap();
+    let generation = rows::split(&request, Some(&dir.0)).unwrap().unwrap();
+    assert_eq!(generation.wanted.len(), 2);
+    assert_eq!(generation.expected_revision, 3);
+    let compat: Value = serde_json::from_slice(&generation.compat).unwrap();
+    assert_eq!(compat["networks"].as_array().unwrap().len(), 1);
+    assert_eq!(compat["networks"][0]["id"], "us");
+    assert!(compat["networks"][0]["config"].get("native").is_none());
+    assert!(rows::split(&request, None).is_err());
+}
