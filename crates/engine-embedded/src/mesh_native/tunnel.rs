@@ -55,13 +55,11 @@ impl Device {
         PacketPort,
         impl FnMut() -> io::Result<PacketTunnel> + Send + 'static,
     ) {
-        eprintln!("DBG new port");
         let (to_mesh, incoming) = mpsc::channel(QUEUE);
         let (outgoing, from_mesh) = mpsc::channel(QUEUE);
         let incoming = Arc::new(tokio::sync::Mutex::new(incoming));
         let device = self.clone();
         let factory = move || {
-            eprintln!("DBG new tunnel");
             Ok(PacketTunnel {
                 incoming: Arc::clone(&incoming),
                 outgoing: outgoing.clone(),
@@ -89,7 +87,6 @@ impl Tunnel for PacketTunnel {
         let Some(packet) = self.incoming.lock().await.recv().await else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
-        eprintln!("DBG tunnel recv {} v{}", packet.len(), packet.first().map_or(0, |b| b >> 4));
         let length = packet.len().min(buffer.len());
         buffer[..length].copy_from_slice(&packet[..length]);
         Ok(length)

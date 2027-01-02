@@ -395,9 +395,7 @@ impl MeshOutbound {
         if self.instance.is_unclaimed(remote.ip()) {
             return Err(unclaimed_address());
         }
-        let handle = self.instance.open_tcp(remote);
-        eprintln!("DBG open_tcp {remote} ok={} state={:?}", handle.is_ok(), self.instance.state().0);
-        let handle = handle?;
+        let handle = self.instance.open_tcp(remote)?;
         let stream = MeshTcpStream {
             instance: self.instance.clone(),
             handle,

@@ -583,7 +583,6 @@ pub(crate) fn route_for(address: IpAddr) -> Option<(String, Option<MeshOutbound>
             return None;
         }
         let names = route.names();
-        eprintln!("DBG route_for {address} instance={}", route.instance.is_some());
         let outbound = route.instance.as_ref().map(|instance| {
             instance.set_reachable(routes, names);
             MeshOutbound::from_instance(Arc::clone(instance))
