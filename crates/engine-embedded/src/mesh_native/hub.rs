@@ -285,7 +285,10 @@ fn take_keys(row: &Wanted) -> Result<(), String> {
     // The owner-only directory of the network is made inside this one.
     std::fs::create_dir_all(&row.dir).map_err(|error| error.to_string())?;
     let dir = directory(row, network.network_id);
-    supply_keys(&dir, &row.keys.static_key, &row.keys.sign_seed).map_err(|error| error.to_string())
+    let previous = row.keys.previous.as_ref();
+    let previous = previous.map(|(static_key, sign_seed)| (&**static_key, &**sign_seed));
+    supply_keys(&dir, &row.keys.static_key, &row.keys.sign_seed, previous)
+        .map_err(|error| error.to_string())
 }
 
 /// Before the compatibility networks of a generation are applied: stops every

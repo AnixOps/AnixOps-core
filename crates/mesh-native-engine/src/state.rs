@@ -8,26 +8,23 @@
 //! new key, an unpinned CA or a return to the compatibility plane would each
 //! be a silent downgrade.
 
+mod keys;
 mod trust;
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
-use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::symmetric::blake2s_hash;
-use mesh_native_core::SecretBytes;
 use mesh_native_graph::{Certificate, Enrollment};
 use mesh_native_host::{enroll_request, EnrollParameters, EnrollRequest, PlaneSelection, Signer};
 use mesh_native_node::{LocalIdentity, LocalKey};
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{Ed25519KeyPair, KeyPair};
-use zeroize::Zeroizing;
 
+pub use keys::supply_keys;
 pub use trust::Loaded;
+
+use keys::{KeyPair, Keys};
 
 /// The X25519 private key, then the Ed25519 seed.
 const KEYS: &str = "keys";
@@ -38,6 +35,9 @@ const PIN: &str = "pin";
 const CERTIFICATE: &str = "certificate";
 /// A renewed one that is not in use yet.
 const RENEWED: &str = "certificate-next";
+/// The one a static key rotation replaced, answered while the host still
+/// holds its keys (§2.6 point 4).
+const PREVIOUS: &str = "certificate-previous";
 const PLANE: &str = "plane";
 const PLANE_ACTIVE: &[u8] = b"active";
 const PLANE_COMPAT: &[u8] = b"compat";
@@ -88,8 +88,9 @@ impl From<io::Error> for StateError {
 /// One network's directory and keys.
 pub struct NetworkState {
     dir: PathBuf,
-    static_secret: Zeroizing<[u8; 32]>,
-    signing: Ed25519KeyPair,
+    current: KeyPair,
+    /// The pair being rotated out, which only a host supplies.
+    previous: Option<KeyPair>,
 }
 
 /// A record, `None` if it was never written.
@@ -166,47 +167,6 @@ fn create_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The keys the host holds, by state directory: they are never written there.
-static SUPPLIED: Mutex<BTreeMap<PathBuf, Zeroizing<Vec<u8>>>> = Mutex::new(BTreeMap::new());
-
-/// Uses the host's two private keys (X25519 private key and Ed25519 seed,
-/// agent contract §7.7) for the state in `dir`, for as long as the process
-/// runs. A stored certificate that is not for these keys is dropped: the host
-/// replaced them, and the next request enrolls anew. No engine of `dir` may
-/// run while the keys change.
-pub fn supply_keys(
-    dir: &Path,
-    static_key: &[u8; 32],
-    sign_seed: &[u8; 32],
-) -> Result<(), StateError> {
-    let mut bytes = Zeroizing::new(Vec::with_capacity(64));
-    bytes.extend_from_slice(static_key);
-    bytes.extend_from_slice(sign_seed);
-    SUPPLIED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(dir.to_path_buf(), bytes);
-    let state = NetworkState::open(dir)?;
-    let public = (state.static_public(), state.sign_public());
-    let mut foreign = false;
-    for name in [CERTIFICATE, RENEWED] {
-        if let Some((certificate, _)) = state.certificate(name)? {
-            let fields = certificate.fields();
-            foreign |= (fields.static_pub, fields.sign_pub) != public;
-        }
-    }
-    if foreign {
-        // The renewed one first: alone it would read as damaged state.
-        for name in [RENEWED, CERTIFICATE] {
-            match std::fs::remove_file(dir.join(name)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Whether the state in `dir` has the native plane stored. Reads only: nothing
 /// is made, and no keys are needed.
 pub fn stored_native(dir: &Path) -> io::Result<bool> {
@@ -222,68 +182,48 @@ pub fn give_up_plane(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The supplied keys, or the stored ones, made on first use.
-fn keys(dir: &Path) -> Result<Zeroizing<Vec<u8>>, StateError> {
-    let supplied = SUPPLIED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(dir)
-        .cloned();
-    if let Some(bytes) = supplied {
-        return Ok(bytes);
-    }
-    if let Some(bytes) = read(dir, KEYS)? {
-        return Ok(Zeroizing::new(bytes));
-    }
-    // Every other record is written after the keys: someone removed them.
-    if any(dir, &[PIN, CERTIFICATE, RENEWED, PLANE, trust::TRUST])? || any(dir, &trust::RUNNING)? {
-        return Err(StateError::Damaged(KEYS));
-    }
-    let mut bytes = Zeroizing::new(vec![0_u8; 64]);
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| io::Error::other("no system randomness"))?;
-    write(dir, KEYS, &bytes)?;
-    Ok(bytes)
-}
-
 impl NetworkState {
     pub fn open(dir: &Path) -> Result<Self, StateError> {
         create_dir(dir)?;
-        let bytes = keys(dir)?;
-        let damaged = || StateError::Damaged(KEYS);
-        if bytes.len() != 64 {
-            return Err(damaged());
-        }
-        let mut static_secret = Zeroizing::new([0; 32]);
-        static_secret.copy_from_slice(&bytes[..32]);
-        let signing = Ed25519KeyPair::from_seed_unchecked(&bytes[32..]).map_err(|_| damaged())?;
+        let Keys { current, previous } = keys::load(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
-            static_secret,
-            signing,
+            current,
+            previous,
         })
     }
 
-    fn secret(&self) -> X25519Secret {
-        X25519Secret::from_bytes(&SecretBytes::from_ref(&self.static_secret))
-    }
-
     pub fn static_public(&self) -> [u8; 32] {
-        self.secret().public_key()
+        self.current.static_public()
     }
 
     pub fn sign_public(&self) -> [u8; 32] {
-        let mut public = [0; 32];
-        public.copy_from_slice(self.signing.public_key().as_ref());
-        public
+        self.current.sign_public()
     }
 
     /// An Ed25519 signature with this node's signing key.
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
-        let mut signature = [0; 64];
-        signature.copy_from_slice(self.signing.sign(message).as_ref());
-        signature
+        self.current.sign(message)
+    }
+
+    /// The same with the private key of `sign_pub`: during a rotation the
+    /// certificate in use is still signed for by the previous one.
+    pub fn sign_for(&self, sign_pub: &[u8; 32], message: &[u8]) -> [u8; 64] {
+        let previous = self.previous.as_ref();
+        previous
+            .filter(|pair| pair.sign_public() == *sign_pub)
+            .unwrap_or(&self.current)
+            .sign(message)
+    }
+
+    /// The held pair the certificate is for.
+    fn pair_of(&self, certificate: &Certificate) -> Option<&KeyPair> {
+        let fields = certificate.fields();
+        std::iter::once(&self.current)
+            .chain(&self.previous)
+            .find(|pair| {
+                pair.static_public() == fields.static_pub && pair.sign_public() == fields.sign_pub
+            })
     }
 
     /// The trust anchors pinned by the first enrollment, `None` before it.
@@ -390,8 +330,7 @@ impl NetworkState {
         let fields = certificate.fields();
         let pinned = self.pinned()?.map(|(network, _)| network);
         if pinned != Some(fields.network_id)
-            || fields.static_pub != self.static_public()
-            || fields.sign_pub != self.sign_public()
+            || self.pair_of(&certificate).is_none()
             || fields.node_id == 0
         {
             return Err(StateError::Certificate);
@@ -413,21 +352,38 @@ impl NetworkState {
         Ok(write(&self.dir, name, bytes)?)
     }
 
+    /// The identity of `certificate`. Of the records `replaced`, the first
+    /// for another static key that is still held stays answered (§2.6).
     fn identity_of(
         &self,
         certificate: &Certificate,
         bytes: Vec<u8>,
+        replaced: &[&'static str],
     ) -> Result<LocalIdentity, StateError> {
         let fields = certificate.fields();
         let node_id = NonZeroU32::new(fields.node_id).ok_or(StateError::Damaged(CERTIFICATE))?;
+        let mut previous = None;
+        for &name in replaced {
+            let Some((old, certificate)) = self.certificate(name)? else {
+                continue;
+            };
+            let pair = self.pair_of(&old);
+            if let Some(pair) = pair.filter(|_| old.fields().static_pub != fields.static_pub) {
+                previous = Some(LocalKey {
+                    secret: pair.secret(),
+                    certificate,
+                });
+                break;
+            }
+        }
         Ok(LocalIdentity {
             node_id,
             network_id: fields.network_id,
             current: LocalKey {
-                secret: self.secret(),
+                secret: self.pair_of(certificate).unwrap_or(&self.current).secret(),
                 certificate: bytes,
             },
-            previous: None,
+            previous,
         })
     }
 
@@ -435,7 +391,7 @@ impl NetworkState {
     /// certificate.
     pub fn identity(&self) -> Result<Option<LocalIdentity>, StateError> {
         self.certificate(CERTIFICATE)?
-            .map(|(certificate, bytes)| self.identity_of(&certificate, bytes))
+            .map(|(certificate, bytes)| self.identity_of(&certificate, bytes, &[PREVIOUS]))
             .transpose()
     }
 
@@ -443,7 +399,9 @@ impl NetworkState {
     /// after [`Self::set_certificate`] and again after every start.
     pub fn renewed_identity(&self) -> Result<Option<LocalIdentity>, StateError> {
         self.renewed()?
-            .map(|(certificate, bytes)| self.identity_of(&certificate, bytes))
+            .map(|(certificate, bytes)| {
+                self.identity_of(&certificate, bytes, &[CERTIFICATE, PREVIOUS])
+            })
             .transpose()
     }
 
@@ -455,6 +413,11 @@ impl NetworkState {
         };
         if certificate.fields().generation != generation {
             return Ok(());
+        }
+        if let Some((old, old_bytes)) = self.certificate(CERTIFICATE)? {
+            if old.fields().static_pub != certificate.fields().static_pub {
+                write(&self.dir, PREVIOUS, &old_bytes)?;
+            }
         }
         write(&self.dir, CERTIFICATE, &bytes)?;
         // One that stays is no newer and therefore ignored.
@@ -475,9 +438,8 @@ impl NetworkState {
         if pinned != Some(parameters.network_id) {
             return Err(StateError::Pinned);
         }
-        let held = self
-            .newest()?
-            .map(|(certificate, _)| certificate.fields().generation);
+        let newest = self.newest()?.map(|(certificate, _)| certificate);
+        let held = newest.as_ref().map(|held| held.fields().generation);
         let renewal = parameters.credential_id == [0; 16];
         let held = match held {
             Some(_) if !renewal => return Err(StateError::IdentityReset),
@@ -493,7 +455,13 @@ impl NetworkState {
         };
         let sign = |message: &[u8]| self.sign(message);
         let signer: Signer<'_> = &sign;
-        enroll_request(parameters, &request, signer, None).ok_or(StateError::Certificate)
+        // A renewal that rotates the signing key is authorized by the old one.
+        let rotated = newest
+            .map(|held| held.fields().sign_pub)
+            .filter(|held| *held != request.sign_pub);
+        let authorize = rotated.map(|old| move |message: &[u8]| self.sign_for(&old, message));
+        let authorize: Option<Signer<'_>> = authorize.as_ref().map(|sign| sign as Signer<'_>);
+        enroll_request(parameters, &request, signer, authorize).ok_or(StateError::Certificate)
     }
 
     /// The plane the network ran on when last stored. A network that stored it

@@ -118,9 +118,8 @@ impl SystemPlatform {
 }
 
 impl Platform for SystemPlatform {
-    fn sign(&self, _sign_pub: &[u8; 32], message: &[u8]) -> [u8; 64] {
-        // One signing key per network until rotation is supported.
-        self.state.sign(message)
+    fn sign(&self, sign_pub: &[u8; 32], message: &[u8]) -> [u8; 64] {
+        self.state.sign_for(sign_pub, message)
     }
 
     fn via_tunnel(&self, address: IpAddr) -> bool {

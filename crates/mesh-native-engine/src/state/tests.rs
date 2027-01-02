@@ -5,7 +5,7 @@ use std::time::Duration;
 use mesh_native_core::admission::replay::ResponderSnapshot;
 use mesh_native_core::WallTime;
 use mesh_native_graph::{Certificate, Enrollment, ItemKey, PendingSet, TrustState};
-use mesh_native_host::{NativeState, Store};
+use mesh_native_host::{EnrollParameters, NativeState, PlaneSelection, Store};
 
 use super::*;
 
@@ -271,16 +271,81 @@ fn what_is_stored_is_loaded_and_a_lost_graph_keeps_the_trust_state() {
 #[test]
 fn supplied_keys_are_not_written_and_new_ones_drop_the_certificate() {
     let dir = Dir::new();
-    supply_keys(&dir.0, &[1; 32], &[2; 32]).unwrap();
+    supply_keys(&dir.0, &[1; 32], &[2; 32], None).unwrap();
     let state = dir.open();
     let held = certificate(&state, 1);
     state.pin(&enrollment(&held)).unwrap();
     state.set_certificate(&held.encode()).unwrap();
     assert!(!dir.0.join(KEYS).exists());
-    supply_keys(&dir.0, &[1; 32], &[2; 32]).unwrap();
+    supply_keys(&dir.0, &[1; 32], &[2; 32], None).unwrap();
     assert!(dir.open().identity().unwrap().is_some());
-    supply_keys(&dir.0, &[3; 32], &[4; 32]).unwrap();
+    supply_keys(&dir.0, &[3; 32], &[4; 32], None).unwrap();
     assert!(dir.open().identity().unwrap().is_none());
     // The pin stays: it is the network's, not the node's.
     assert!(dir.open().enrollment().unwrap().is_some());
+}
+
+#[test]
+fn a_rotation_keeps_the_previous_key_until_the_host_leaves_it_out() {
+    let dir = Dir::new();
+    let old = (&[1; 32], &[2; 32]);
+    let new = (&[3; 32], &[4; 32]);
+    supply_keys(&dir.0, old.0, old.1, None).unwrap();
+    let state = dir.open();
+    let first = certificate(&state, 1);
+    state.pin(&enrollment(&first)).unwrap();
+    state.set_certificate(&first.encode()).unwrap();
+    state.save_plane(&PlaneSelection::restore(true)).unwrap();
+    let old_sign = state.sign_public();
+
+    supply_keys(&dir.0, new.0, new.1, Some(old)).unwrap();
+    let state = dir.open();
+    // The held certificate stays in use, signed for by its own key.
+    assert!(state.identity().unwrap().unwrap().previous.is_none());
+    let by_old = state.sign_for(&old_sign, b"message");
+    assert_ne!(by_old, state.sign(b"message"));
+    // The renewal is signed by the new key and authorized by the old one.
+    let parameters = EnrollParameters {
+        network_id: first.fields().network_id,
+        credential_id: [0; 16],
+        panel_nonce: [1; 16],
+    };
+    let request = state.request(&parameters, "node", 1).unwrap();
+    assert_eq!(
+        request.len(),
+        16 + 1 + 4 + 32 + 32 + 4 + 16 + 16 + 8 + 64 + 64
+    );
+
+    let second = certificate(&state, 2);
+    state.set_certificate(&second.encode()).unwrap();
+    let next = state.renewed_identity().unwrap().unwrap();
+    assert_eq!(next.previous.unwrap().certificate, first.encode());
+    state.identity_switched(2).unwrap();
+    let switched = dir.open().identity().unwrap().unwrap();
+    assert_eq!(switched.previous.unwrap().certificate, first.encode());
+
+    supply_keys(&dir.0, new.0, new.1, None).unwrap();
+    let after = dir.open().identity().unwrap().unwrap();
+    assert!(after.previous.is_none());
+    assert!(!dir.0.join(PREVIOUS).exists());
+}
+
+#[test]
+fn a_renewed_certificate_takes_over_when_the_previous_key_is_left_out_early() {
+    let dir = Dir::new();
+    let old = (&[1; 32], &[2; 32]);
+    let new = (&[3; 32], &[4; 32]);
+    supply_keys(&dir.0, old.0, old.1, None).unwrap();
+    let state = dir.open();
+    let first = certificate(&state, 1);
+    state.pin(&enrollment(&first)).unwrap();
+    state.set_certificate(&first.encode()).unwrap();
+    state.save_plane(&PlaneSelection::restore(true)).unwrap();
+    supply_keys(&dir.0, new.0, new.1, Some(old)).unwrap();
+    let second = certificate(&dir.open(), 2);
+    dir.open().set_certificate(&second.encode()).unwrap();
+    supply_keys(&dir.0, new.0, new.1, None).unwrap();
+    let held = dir.open().identity().unwrap().unwrap();
+    assert_eq!(held.current.certificate, second.encode());
+    assert!(!dir.0.join(RENEWED).exists());
 }

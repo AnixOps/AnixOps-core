@@ -202,3 +202,26 @@ fn no_route_is_installed_before_the_local_networks_are_known() {
     device.set_local(Vec::new());
     assert!(tunnel.local_networks().unwrap().is_empty());
 }
+
+#[test]
+fn the_previous_keys_of_a_rotation_are_taken_both_or_neither() {
+    let dir = Dir::new();
+    let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    let with = |names: &[&str]| {
+        let mut request: Value = serde_json::from_slice(&generation(&[("eu", "active")])).unwrap();
+        for name in names {
+            request["networks"][0]["config"]["native"][*name] = json!(key);
+        }
+        rows::split(&serde_json::to_vec(&request).unwrap(), Some(&dir.0))
+    };
+    let both = ["previous_static_private_key", "previous_sign_private_key"];
+    let split = with(&both).unwrap().unwrap();
+    assert!(split.wanted[0].keys.previous.is_some());
+    assert_eq!(ids(&split.whole), ["eu"]);
+    assert!(with(&[]).unwrap().unwrap().wanted[0]
+        .keys
+        .previous
+        .is_none());
+    assert!(with(&both[..1]).is_err());
+    assert!(with(&both[1..]).is_err());
+}
