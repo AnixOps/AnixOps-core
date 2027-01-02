@@ -90,7 +90,7 @@ pub fn supply_keys(
     drop_foreign(&NetworkState::open(dir)?)
 }
 
-fn remove(dir: &Path, name: &str) -> io::Result<()> {
+pub(super) fn remove(dir: &Path, name: &str) -> io::Result<()> {
     match std::fs::remove_file(dir.join(name)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),

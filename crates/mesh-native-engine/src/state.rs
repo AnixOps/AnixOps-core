@@ -425,6 +425,12 @@ impl NetworkState {
         Ok(())
     }
 
+    /// The graph no longer lists the last static key rotation: the key it
+    /// replaced is not answered again, whatever the host supplies.
+    pub fn forget_previous(&self) -> Result<(), StateError> {
+        Ok(keys::remove(&self.dir, PREVIOUS)?)
+    }
+
     /// The signed enrollment or renewal request (§2.9) for the generation
     /// after the newest held one, under the pinned CA. `ts` is as in
     /// [`EnrollRequest`].

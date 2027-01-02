@@ -360,6 +360,29 @@ impl<'key, T: Tunnel> Engine<'key, T> {
         Ok(())
     }
 
+    /// Stops answering the previous static key once the graph has dropped the
+    /// rotation (§2.6 point 4), also while the host still supplies that key.
+    fn end_rotation(&mut self) {
+        if !self.host.as_ref().is_some_and(Host::transition_over) {
+            return;
+        }
+        if self.forget_previous().is_err() {
+            self.failure = Some("state_unwritable");
+        }
+    }
+
+    fn forget_previous(&mut self) -> Result<(), EngineError> {
+        self.state.forget_previous()?;
+        let Some(identity) = self.state.identity()? else {
+            return Ok(());
+        };
+        let identity = self.keyring.keep(identity);
+        if let Some(host) = self.host.as_mut() {
+            self.clock.run(|env| host.stage_identity(env, identity))?;
+        }
+        Ok(())
+    }
+
     /// Adopts a delivered graph, in the running node or, without one, on disk.
     fn graph(&mut self, manifest: &[u8], new: &[Vec<u8>]) -> Result<(), EngineError> {
         let pages = delivery::assemble(&self.pages, manifest, new)?;
@@ -533,6 +556,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
                     if Instant::now() >= scan {
                         scan = Instant::now() + SCAN_EVERY;
                         self.scan(false);
+                        self.end_rotation();
                     }
                     if let Some(host) = self.host.as_mut() {
                         self.clock.run(|env| host.tick(env));

@@ -1,7 +1,9 @@
 //! When a renewed certificate takes over (§2.6 points 3 and 7).
 
 use mesh_native_core::MonoMs;
-use mesh_native_graph::{certificate_switch_delay, Certificate, Lookup, Snapshot, VerifiedGraph};
+use mesh_native_graph::{
+    certificate_switch_delay, Certificate, Lookup, Snapshot, TransitionKind, VerifiedGraph,
+};
 use mesh_native_node::LocalIdentity;
 
 /// The identity waiting to be used.
@@ -42,6 +44,11 @@ impl<'key> Staged<'key> {
         now: MonoMs,
         unix: u64,
     ) {
+        // The same certificate with other answered keys: no peer waits for it.
+        if current.current.certificate == self.identity.current.certificate {
+            self.due = Some(now);
+            return;
+        }
         let (Ok(old), Ok(new)) = (
             Certificate::decode(&current.current.certificate),
             Certificate::decode(&self.identity.current.certificate),
@@ -64,6 +71,29 @@ impl<'key> Staged<'key> {
             self.due = Some(MonoMs(now.0.saturating_add(delay.saturating_mul(1000))));
         }
     }
+}
+
+/// Whether `identity` still answers a rotated key whose transition the graph,
+/// which lists the certificate in use, no longer has (§2.6 point 4).
+pub(crate) fn transition_over(identity: &LocalIdentity, graph: &Snapshot) -> bool {
+    let Some(previous) = &identity.previous else {
+        return false;
+    };
+    let (Ok(old), Ok(used)) = (
+        Certificate::decode(&previous.certificate),
+        Certificate::decode(&identity.current.certificate),
+    ) else {
+        return false;
+    };
+    let node = identity.node_id.get();
+    let hash = old.hashes().cert_hash;
+    let kept = graph.transitions(node).iter().any(|entry| {
+        // A certificate that was renewed between may be the listed one.
+        let same_key = matches!(&entry.kind, TransitionKind::Rotation { prev_static_pub, .. }
+            if *prev_static_pub == old.fields().static_pub);
+        same_key || entry.prev_cert_hash == hash
+    });
+    listed(graph, node, &used) && !kept
 }
 
 /// Whether the graph's record of `node` is for this certificate.

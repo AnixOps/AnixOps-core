@@ -324,6 +324,11 @@ fn a_rotation_keeps_the_previous_key_until_the_host_leaves_it_out() {
     let switched = dir.open().identity().unwrap().unwrap();
     assert_eq!(switched.previous.unwrap().certificate, first.encode());
 
+    // The graph dropped the transition while the host still holds the key.
+    state.forget_previous().unwrap();
+    assert!(dir.open().identity().unwrap().unwrap().previous.is_none());
+    write(&dir.0, PREVIOUS, &first.encode()).unwrap();
+
     supply_keys(&dir.0, new.0, new.1, None).unwrap();
     let after = dir.open().identity().unwrap().unwrap();
     assert!(after.previous.is_none());

@@ -137,6 +137,8 @@ class Device:
             print("the host program did not stop by itself", flush=True)
 
     def logs(self):
+        if not os.path.exists(self.stderr):
+            return "--- device.stderr: never started"
         with open(self.stderr, encoding="utf-8", errors="replace") as handle:
             return f"--- device.stderr\n{handle.read()}"
 

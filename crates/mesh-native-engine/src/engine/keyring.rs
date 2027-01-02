@@ -15,13 +15,23 @@ struct Entry {
     rest: Keyring,
 }
 
+/// The certificate in use and the one still answered: without the latter an
+/// identity is another one.
+fn certificates(identity: &LocalIdentity) -> (&[u8], Option<&[u8]>) {
+    let previous = identity.previous.as_ref();
+    (
+        identity.current.certificate.as_slice(),
+        previous.map(|key| key.certificate.as_slice()),
+    )
+}
+
 impl Keyring {
-    /// The held identity with the certificate of `identity`, which is added if
+    /// The held identity with the certificates of `identity`, which is added if
     /// there is none.
     pub fn keep(&self, identity: LocalIdentity) -> &LocalIdentity {
         let mut ring = self;
         while let Some(entry) = ring.first.get() {
-            if entry.identity.current.certificate == identity.current.certificate {
+            if certificates(&entry.identity) == certificates(&identity) {
                 return &entry.identity;
             }
             ring = &entry.rest;
