@@ -1588,11 +1588,6 @@ mod native {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let action = classify_netsh_failure(&stdout, &stderr);
-            eprintln!(
-                "DIAG netsh failed: action {action:?} code {:?} stdout {stdout:?} stderr {stderr:?}",
-                output.status.code()
-            );
-            diag_addresses("after netsh failure", luid);
             if action == NetshFailure::Permanent || Instant::now() >= deadline {
                 return Err(io::Error::other(format_netsh_failure(
                     "the TUN adapter address could not be made static",
@@ -1604,37 +1599,11 @@ mod native {
             if action == NetshFailure::AddressExists {
                 // The address is already on the adapter (left by an earlier start or added
                 // meanwhile); remove it so the next netsh run creates it as a static one.
-                let deleted = delete_address(luid, IpAddr::V4(address));
-                eprintln!("DIAG delete: {deleted:?}");
-                diag_addresses("after delete", luid);
-                deleted?;
+                delete_address(luid, IpAddr::V4(address))?;
             }
             thread::sleep(NETSH_STATIC_RETRY_DELAY);
         }
         verify_address_manual(luid, ipv4_sockaddr(address))
-    }
-
-    fn diag_addresses(when: &str, luid: &NET_LUID_LH) {
-        let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = null_mut();
-        if unsafe { GetUnicastIpAddressTable(AF_INET, &mut table) } != 0 {
-            return;
-        }
-        unsafe {
-            let rows =
-                std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-            for row in rows {
-                let octets = row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes();
-                let ours = row.InterfaceLuid.Value == luid.Value;
-                eprintln!(
-                    "DIAG {when}: {} if {} ours {ours} origin {} dad {}",
-                    Ipv4Addr::from(octets),
-                    row.InterfaceIndex,
-                    row.PrefixOrigin,
-                    row.DadState
-                );
-            }
-            FreeMibTable(table as *const c_void);
-        }
     }
 
     /// Checks that the adapter's address is configured manually (static) rather
