@@ -702,6 +702,7 @@ mod native {
 
     use crate::dns_guard::DnsGuard;
     use crate::netsh::{classify_netsh_failure, format_netsh_failure, NetshFailure};
+    use crate::tun_address::{delete_address, other_holder};
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, HANDLE, HMODULE, WAIT_OBJECT_0,
@@ -1073,7 +1074,7 @@ mod native {
             }
             let (remove, add) = plan_extra_addresses(&self.extra_addresses, addresses);
             for entry in remove {
-                delete_address(&self.luid, entry.0)?;
+                delete_address(&self.luid, entry.0, sockaddr_inet(entry.0))?;
                 self.extra_addresses.retain(|kept| *kept != entry);
             }
             for entry in add {
@@ -1540,19 +1541,6 @@ mod native {
         }
     }
 
-    /// Deletes an address of the adapter; one that is already gone is fine.
-    fn delete_address(luid: &NET_LUID_LH, address: IpAddr) -> io::Result<()> {
-        let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { zeroed() };
-        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
-        row.InterfaceLuid = *luid;
-        row.Address = sockaddr_inet(address);
-        let result = unsafe { DeleteUnicastIpAddressEntry(&row) };
-        if result == ERROR_NOT_FOUND {
-            return Ok(());
-        }
-        win32(result, "the TUN adapter address could not be removed")
-    }
-
     /// Sets the adapter's IPv4 address statically with netsh from System32, which
     /// also switches DHCP (and with it the 169.254.0.0/16 autoconfiguration) off.
     /// The IP Helper API has no switch for DHCP (`MIB_IPINTERFACE_ROW` has no DHCP
@@ -1589,17 +1577,22 @@ mod native {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let action = classify_netsh_failure(&stdout, &stderr);
             if action == NetshFailure::Permanent || Instant::now() >= deadline {
-                return Err(io::Error::other(format_netsh_failure(
+                let mut message = format_netsh_failure(
                     "the TUN adapter address could not be made static",
                     output.status.code(),
                     &stdout,
                     &stderr,
-                )));
+                );
+                if let Some(holder) = other_holder(luid, IpAddr::V4(address)) {
+                    message = format!("{holder} ({message})");
+                }
+                return Err(io::Error::other(message));
             }
             if action == NetshFailure::AddressExists {
-                // The address is already on the adapter (left by an earlier start or added
-                // meanwhile); remove it so the next netsh run creates it as a static one.
-                delete_address(luid, IpAddr::V4(address))?;
+                // Either this adapter has the address already (remove it, so the next netsh
+                // run creates it as a static one) or another interface does, such as one
+                // that is still going away: then only trying again helps.
+                delete_address(luid, IpAddr::V4(address), ipv4_sockaddr(address))?;
             }
             thread::sleep(NETSH_STATIC_RETRY_DELAY);
         }

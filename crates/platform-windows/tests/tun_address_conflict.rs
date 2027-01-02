@@ -1,0 +1,51 @@
+//! Real Wintun adapters whose addresses collide. Needs administrator rights and the
+//! `wintun.dll` named by `ANIXOPS_TEST_WINTUN_DLL`, so the test is ignored by default.
+#![cfg(windows)]
+
+use platform_windows::tun::{WindowsTun, WindowsTunSettings};
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
+fn dll() -> PathBuf {
+    PathBuf::from(std::env::var_os("ANIXOPS_TEST_WINTUN_DLL").expect("wintun.dll path"))
+}
+
+fn settings(name: &str, guid: u128) -> WindowsTunSettings {
+    WindowsTunSettings {
+        adapter_name: name.to_owned(),
+        adapter_guid: Some(guid),
+        require_physical: false,
+        routes: Some(Vec::new()),
+        block_outside_dns: false,
+        ..WindowsTunSettings::default()
+    }
+}
+
+#[test]
+#[ignore = "needs administrator rights and wintun.dll"]
+fn an_address_held_by_another_adapter_is_reported_then_usable_once_freed() {
+    let holder = settings(
+        "AnixOps Test Holder",
+        0x7b2f_1d0a_52c4_4e4e_9a61_0d8e_33b1_0001,
+    );
+    let wanted = settings("AnixOps Test", 0x7b2f_1d0a_52c4_4e4e_9a61_0d8e_33b1_0002);
+    let first = WindowsTun::open(&holder, &dll()).expect("the first adapter");
+
+    // The holder stays: the error names it instead of a failed address removal.
+    let error = match WindowsTun::open(&wanted, &dll()) {
+        Ok(_) => panic!("two adapters took the same address"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("already in use"), "{error}");
+    assert!(error.contains("AnixOps Test Holder"), "{error}");
+
+    // The holder goes away while the second adapter is being set up: it opens.
+    let closing = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(1));
+        drop(first);
+    });
+    let second = WindowsTun::open(&wanted, &dll()).expect("the address was freed in time");
+    closing.join().expect("the closing thread");
+    drop(second);
+}
