@@ -9,26 +9,43 @@ use std::time::Duration;
 use mesh_native_core::session::RETRY_COOLDOWN;
 use mesh_native_core::MonoMs;
 
-use super::initiator::later;
+use super::initiator::{claim, later};
 use super::{canonical, Manager};
 use crate::link::Path;
 use crate::peer::Race;
 use crate::{Env, Output, PeerDirectory};
 
 const TCP_DELAY: Duration = Duration::from_millis(500);
+/// Connections without a session that may be open at once for peers reached
+/// over TCP alone. The others are bounded by the attempt permits.
+const MAX_DIALS: usize = 8;
 
 impl<D: PeerDirectory> Manager<'_, D> {
-    /// Dials a peer that has no UDP candidate; the handshake starts on
-    /// `tcp_opened`.
+    /// Opens a connection for a handshake on TCP alone, which starts on
+    /// `tcp_opened`: for a peer without a UDP candidate, or one whose UDP path
+    /// carries no data.
     pub(super) fn dial_only(&mut self, env: &mut Env<'_>, node: u32) {
-        if self.tcp.of_peer(node).is_some() {
-            return;
-        }
         let Some(to) = self.directory.tcp_endpoint(node).map(canonical) else {
             return;
         };
-        let connection = self.tcp.dial(node, to, env.now);
+        // One that waits is started again when another attempt ends.
+        if self.tcp.dialling() >= MAX_DIALS || !self.room_to_dial(env.now, node) {
+            return;
+        }
+        let connection = self.tcp.dial_auto(node, to, env.now);
         self.outputs.push_back(Output::Connect { connection, to });
+    }
+
+    /// False if `node` has a connection that is, or may get, in use. One left
+    /// over from before the current session is closed: a peer has only one.
+    fn room_to_dial(&mut self, now: MonoMs, node: u32) -> bool {
+        while let Some(held) = self.tcp.of_peer(node) {
+            if !self.retired(now, held) {
+                return false;
+            }
+            self.close_stream(now, held);
+        }
+        true
     }
 
     /// Forgets the parallel handshake of an earlier window.
@@ -76,7 +93,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
         // Without a TCP endpoint the host manages TCP, and the session stays.
         self.directory.tcp_endpoint(node)?;
         self.directory.peer(node)?.endpoint?;
-        Some(path)
+        let allowed = self.peers.get(node)?.udp_after;
+        (now >= allowed).then_some(path)
     }
 
     /// Sends the rekey on `path` only if the datagram one is not answered.
@@ -101,7 +119,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     /// Opens the connection of the parallel handshake, within an open window.
     pub(super) fn dial_lane(&mut self, env: &mut Env<'_>, node: u32) {
-        if self.routes.contains_key(&node) || self.tcp.of_peer(node).is_some() {
+        if self.routes.contains_key(&node) {
             return;
         }
         let Some(to) = self.directory.tcp_endpoint(node).map(canonical) else {
@@ -114,9 +132,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
             .race
             .as_ref()
             .is_some_and(|race| race.connection.is_some());
-        if peer.retry.message_id().is_none() || dialled {
+        if peer.retry.message_id().is_none() || dialled || !self.room_to_dial(env.now, node) {
             return;
         }
+        let Some(peer) = self.peers.get_mut(node) else {
+            return;
+        };
         let connection = self.tcp.dial_lane(node, to, env.now);
         peer.race = Some(Race {
             due: None,
@@ -161,7 +182,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
     }
 
-    /// Each carrier's handshake holds an attempt permit of its own (§3.7).
+    /// Each carrier's handshake holds an attempt permit of its own (§3.7). When
+    /// none is left, the datagram handshake gives up its own: otherwise a few
+    /// peers behind a blocked UDP path would hold every permit for 90 seconds
+    /// and TCP would never start.
     fn lane_permit(&mut self, now: MonoMs, node: u32, path: Path) -> bool {
         let (Some(id), Some(peer)) = (NonZeroU32::new(node), self.peers.get_mut(node)) else {
             return false;
@@ -172,11 +196,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
         };
         if race.permit.is_none() {
             let transport = path.transport();
-            race.permit = if usable {
-                self.permits.try_start(id, transport)
-            } else {
-                self.permits.try_start_new(id, transport)
-            };
+            race.permit = claim(&mut self.permits, usable, id, transport);
+            if race.permit.is_none() {
+                peer.pending = None;
+                peer.permit = None;
+                race.permit = claim(&mut self.permits, usable, id, transport);
+            }
         }
         race.permit.is_some()
     }

@@ -43,7 +43,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
                     return true;
                 }
                 self.routes.insert(node, hop);
-                // A session on a connection cannot move into frames.
+                // A session on a connection cannot move into frames, and one
+                // still being dialled would undo the route.
+                self.drop_dials(env.now, node);
                 self.close_where(env.now, node, |link| link.path().stream().is_some());
             }
             None => {
@@ -176,6 +178,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         if traffic.rekey {
             self.start_attempt(env, hop);
         }
+        self.watch_sent(env.now, hop);
         true
     }
 
@@ -266,7 +269,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
             && self.directory.may_relay(hop)
     }
 
-    fn close_where(&mut self, now: MonoMs, node: u32, gone: impl Fn(&SessionLink) -> bool) {
+    pub(super) fn close_where(
+        &mut self,
+        now: MonoMs,
+        node: u32,
+        gone: impl Fn(&SessionLink) -> bool,
+    ) {
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };

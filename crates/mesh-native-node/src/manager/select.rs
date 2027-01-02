@@ -19,13 +19,19 @@ use crate::{Env, PeerDirectory};
 
 /// Silence after data after which the carrier is probed, and how often.
 const QUIET: Duration = Duration::from_secs(2);
+const QUIET_MS: u64 = 2_000;
 const PROBE_EVERY: Duration = Duration::from_secs(1);
 /// UDP this silent brings TCP in (point 6).
 const FALLBACK_MS: u64 = 3_000;
 /// A carrier this silent is lost (point 3).
 const LOST_MS: u64 = 5_000;
+/// A connection this silent is closed when there is no standby: after a network
+/// change nothing else would end it before the next rekey fails.
+const STREAM_LOST_MS: u64 = 10_000;
 /// Probing stops after this; the next packet starts it again.
 const GIVE_UP_MS: u64 = 60_000;
+/// How long rekeys stay on TCP after UDP let handshakes through but no data.
+const UDP_DOUBT: Duration = Duration::from_secs(600);
 
 /// The link cost of §10.5 without loss and load, which a single session does
 /// not measure.
@@ -41,7 +47,8 @@ fn cost(meta: &SessionMeta) -> u32 {
 
 /// The cheapest standby on another carrier than the current session.
 struct Standby {
-    carrier: Carrier,
+    /// Its slot, which need not be its path any more.
+    slot: Carrier,
     cost: u32,
     /// `None` without a current session.
     current: Option<u32>,
@@ -92,13 +99,13 @@ impl<D: PeerDirectory> Manager<'_, D> {
             }
         }
         let used = current.map(|meta| meta.link.path().session());
-        let (carrier, cheapest) = standbys
+        let (slot, _, cheapest) = standbys
             .into_iter()
-            .map(|meta| (meta.link.path().session(), cost(meta)))
-            .filter(|&(carrier, _)| Some(carrier) != used)
-            .min_by_key(|&(_, cost)| cost)?;
+            .map(|meta| (meta.slot, meta.link.path().session(), cost(meta)))
+            .filter(|&(_, carrier, _)| Some(carrier) != used)
+            .min_by_key(|&(_, _, cost)| cost)?;
         Some(Standby {
-            carrier,
+            slot,
             cost: cheapest,
             current: current.map(cost),
         })
@@ -118,9 +125,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return;
         };
         peer.better = best.map(|best| match (best.current, peer.better) {
-            (None, _) => (best.carrier, MonoMs(now.0.saturating_sub(BETTER_MS))),
-            (Some(_), Some((held, since))) if held == best.carrier => (held, since),
-            _ => (best.carrier, now),
+            (None, _) => (best.slot, MonoMs(now.0.saturating_sub(BETTER_MS))),
+            (Some(_), Some((held, since))) if held == best.slot => (held, since),
+            _ => (best.slot, now),
         });
     }
 
@@ -134,6 +141,41 @@ impl<D: PeerDirectory> Manager<'_, D> {
         peer.watch = None;
         peer.better = None;
         self.settle(env.now, node);
+        self.flush(env, node);
+    }
+
+    /// Whether nothing calls for another carrier: the current session answers.
+    pub(super) fn heard_elsewhere(&mut self, now: MonoMs, node: u32) -> bool {
+        self.peers
+            .get_mut(node)
+            .is_some_and(|peer| peer.watch.is_none() && peer.has_current(now))
+    }
+
+    /// A handshake just set up the current session. That the carrier lets
+    /// handshakes through does not prove that it carries data, so a silence
+    /// that had begun goes on until the new session is heard.
+    pub(super) fn check_renewed(&mut self, env: &mut Env<'_>, node: u32) {
+        let Some(peer) = self.peers.get_mut(node) else {
+            return;
+        };
+        let silent = |watch: &Watch| env.now.0.saturating_sub(watch.since.0) >= QUIET_MS;
+        peer.watch = peer.watch.filter(silent).map(|watch| Watch {
+            since: watch.since,
+            next: later(env.now, PROBE_EVERY),
+        });
+        if peer.watch.is_some() {
+            self.probe_current(env, node);
+        }
+    }
+
+    /// When the current session was set up.
+    fn current_since(&mut self, now: MonoMs, node: u32) -> Option<MonoMs> {
+        let peer = self.peers.get_mut(node)?;
+        let sessions = &mut peer.sessions;
+        peer.meta
+            .iter()
+            .find(|&(&index, _)| sessions.slot(now, index) == Some(Slot::Current))
+            .map(|(_, meta)| meta.installed)
     }
 
     /// The timers of §7.6 for one peer.
@@ -196,26 +238,57 @@ impl<D: PeerDirectory> Manager<'_, D> {
             since: watch.since,
             next: later(env.now, PROBE_EVERY),
         });
+        // A session set up during the silence gets time to be heard.
+        let installed = self.current_since(env.now, node).unwrap_or_default();
+        let renewed = installed > watch.since;
+        let age = env.now.0.saturating_sub(installed.0);
+        if renewed && age < QUIET_MS {
+            self.probe_current(env, node);
+            return;
+        }
+        let udp = matches!(self.current_path(env.now, node), Some(Path::Udp(_)));
+        if let Some(peer) = self.peers.get_mut(node).filter(|_| renewed && udp) {
+            peer.udp_after = later(env.now, UDP_DOUBT);
+        }
         if silent >= LOST_MS {
             if let Some(best) = self.best_standby(env.now, node) {
-                self.switch_to(env, node, best.carrier);
+                self.switch_to(env, node, best.slot);
+                return;
+            }
+        }
+        if silent >= STREAM_LOST_MS && age >= LOST_MS {
+            if let Some(Path::Stream(connection, _)) = self.current_path(env.now, node) {
+                self.close_stream(env.now, connection);
                 return;
             }
         }
         if silent >= FALLBACK_MS {
-            self.fall_back(env, node);
+            self.fall_back(env, node, renewed);
         }
         self.probe_current(env, node);
     }
 
-    /// TCP beside a new UDP handshake, while the silent session stays.
-    fn fall_back(&mut self, env: &mut Env<'_>, node: u32) {
+    /// TCP beside a new UDP handshake, while the silent session stays. If that
+    /// handshake was `renewed` in vain, TCP alone.
+    fn fall_back(&mut self, env: &mut Env<'_>, node: u32, renewed: bool) {
         let udp = matches!(self.current_path(env.now, node), Some(Path::Udp(_)));
         if !udp || self.directory.tcp_endpoint(node).is_none() {
             return;
         }
-        self.start_attempt(env, node);
-        self.dial_lane(env, node);
+        if !renewed {
+            self.start_attempt(env, node);
+        }
+        let Some(peer) = self.peers.get_mut(node) else {
+            return;
+        };
+        if env.now < peer.dial_after {
+            return;
+        }
+        if renewed {
+            self.dial_only(env, node);
+        } else {
+            self.dial_lane(env, node);
+        }
     }
 
     /// One-way traffic is silent for up to 10 s, so ask for an answer.

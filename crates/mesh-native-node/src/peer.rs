@@ -125,6 +125,10 @@ pub(crate) struct SessionMeta {
     /// When the session was set up.
     #[cfg(feature = "tcp")]
     pub installed: MonoMs,
+    /// The carrier class whose standby slot it takes. Its path can move between
+    /// a relay and a direct address later, the slot does not.
+    #[cfg(feature = "tcp")]
+    pub slot: Carrier,
     /// The handshake's round trip, for the cost of §10.5.
     #[cfg(feature = "tcp")]
     pub rtt_ms: u32,
@@ -144,6 +148,8 @@ impl SessionMeta {
             .saturating_add(EXPIRY_GRACE_SECS)
             .saturating_sub(now_secs);
         Self {
+            #[cfg(feature = "tcp")]
+            slot: link.path().session(),
             ends: MonoMs(now.0.saturating_add(left.saturating_mul(1000))),
             link,
             grant,
@@ -200,6 +206,13 @@ pub(crate) struct Peer<'key> {
     /// A cheaper standby carrier, and since when it has been one.
     #[cfg(feature = "tcp")]
     pub better: Option<(Carrier, MonoMs)>,
+    /// No fallback to TCP before this, after a connection that never worked.
+    #[cfg(feature = "tcp")]
+    pub dial_after: MonoMs,
+    /// No rekey over UDP beside TCP before this, after UDP let handshakes
+    /// through but no data.
+    #[cfg(feature = "tcp")]
+    pub udp_after: MonoMs,
     /// The last authenticated datagram straight from this peer.
     pub direct_heard: Option<MonoMs>,
     /// The link peer its packets last came through, and when.
@@ -239,6 +252,10 @@ impl<'key> Peer<'key> {
             watch: None,
             #[cfg(feature = "tcp")]
             better: None,
+            #[cfg(feature = "tcp")]
+            dial_after: MonoMs::default(),
+            #[cfg(feature = "tcp")]
+            udp_after: MonoMs::default(),
             direct_heard: None,
             relay_heard: None,
             window_ends: MonoMs::default(),

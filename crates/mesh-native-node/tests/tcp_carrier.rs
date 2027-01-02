@@ -32,6 +32,11 @@ struct Pipes<'key> {
     /// The other end does not learn that this node closed a connection.
     silent: Option<usize>,
     udp: bool,
+    /// Datagrams of this packet type are lost even then.
+    lose_datagram: Option<u8>,
+    /// Connections take a step to open.
+    slow: bool,
+    opening: Vec<(usize, ConnectionId, SocketAddr)>,
 }
 
 impl<'key> Pipes<'key> {
@@ -44,6 +49,9 @@ impl<'key> Pipes<'key> {
             lose: None,
             silent: None,
             udp: false,
+            lose_datagram: None,
+            slow: false,
+            opening: Vec::new(),
         }
     }
 
@@ -67,11 +75,15 @@ impl<'key> Pipes<'key> {
             Output::Transmit { to, datagram } => {
                 let from = self.net.nodes[at].address;
                 let far = self.net.nodes.iter_mut().find(|node| node.address == to);
-                if let Some(far) = far.filter(|_| self.udp) {
+                let lost = !self.udp || datagram.first().copied() == self.lose_datagram;
+                if let Some(far) = far.filter(|_| !lost) {
                     far.run(now, |manager, env| {
                         manager.handle_datagram(env, from, &datagram);
                     });
                 }
+            }
+            Output::Connect { connection, to } if self.slow => {
+                self.opening.push((at, connection, to));
             }
             Output::Connect { connection, to } => self.open(at, connection, to),
             Output::Stream { connection, bytes } => {
@@ -90,6 +102,8 @@ impl<'key> Pipes<'key> {
                 }
             }
             Output::Disconnect { connection } => {
+                self.opening
+                    .retain(|&(from, id, _)| (from, id) != (at, connection));
                 if self.silent == Some(at) {
                     return;
                 }
@@ -128,6 +142,9 @@ impl<'key> Pipes<'key> {
         while self.now < end {
             self.now += STEP_MS;
             let now = self.now;
+            for (at, connection, to) in std::mem::take(&mut self.opening) {
+                self.open(at, connection, to);
+            }
             for node in &mut self.net.nodes {
                 node.run(now, |manager, env| manager.tick(env));
             }
@@ -337,7 +354,8 @@ fn a_platform_that_does_not_listen_accepts_nothing() {
 fn listening<'key>(identities: &[&'key LocalIdentity]) -> Pipes<'key> {
     let mut pipes = Pipes::new(identities);
     for node in &mut pipes.net.nodes {
-        node.manager.directory_mut().tcp = vec![A, B];
+        let members = node.manager.directory().members.keys().copied().collect();
+        node.manager.directory_mut().tcp = members;
     }
     pipes
 }
@@ -399,6 +417,98 @@ fn udp_that_falls_silent_is_replaced_by_tcp() {
     assert_eq!(pipes.dials, 1);
     assert_eq!(paths(&pipes, 0), vec![PathKind::Tcp]);
     assert!(pipes.net.nodes[1].packets().contains(&packet(10)));
+}
+
+#[test]
+fn udp_that_carries_handshakes_but_no_data_is_replaced_for_good() {
+    let (a, b) = (identity(A), identity(B));
+    // TCP opens before the new UDP handshake is answered, or after.
+    for slow in [false, true] {
+        let mut pipes = listening(&[&a, &b]);
+        pipes.udp = true;
+        pipes.lose_datagram = Some(4);
+        pipes.slow = slow;
+        // Long enough for a rekey, which stays on TCP.
+        for round in 0..140 {
+            pipes.send(0, B, &packet(round));
+            pipes.run_for(1_000);
+        }
+        assert_eq!(pipes.dials, 1, "slow: {slow}");
+        assert_eq!(paths(&pipes, 0), vec![PathKind::Tcp]);
+        let received = pipes.net.nodes[1].packets();
+        assert!((10..140).all(|round| received.contains(&packet(round))));
+    }
+}
+
+#[test]
+fn more_blocked_peers_than_attempt_permits_are_all_reached_over_tcp() {
+    let identities: Vec<_> = (1..=8).map(identity).collect();
+    let listed: Vec<_> = identities.iter().collect();
+    let mut pipes = listening(&listed);
+    for node in 2..=8 {
+        pipes.send(0, node, &packet(node));
+    }
+    pipes.run_for(3_000);
+    for node in 2..=8 {
+        let received = pipes.net.nodes[node as usize - 1].packets();
+        assert_eq!(received, vec![packet(node)], "node {node}");
+    }
+}
+
+#[test]
+fn a_link_that_only_carries_frames_falls_back_too() {
+    let (a, b, c) = (identity(A), identity(B), identity(3));
+    let mut pipes = listening(&[&a, &b, &c]);
+    pipes.udp = true;
+    assert!(pipes.net.nodes[0].run(0, |manager, env| manager.set_next_hop(env, B, Some(3))));
+    pipes.send(0, B, &packet(1));
+    pipes.run_for(3_000);
+    assert!(paths(&pipes, 0).is_empty());
+    // The next message 1 for B, at 4 to 6 seconds, is not answered by C.
+    pipes.udp = false;
+    pipes.run_for(9_000);
+    let over_tcp = Event::PathChanged {
+        peer: 3,
+        path: PathKind::Tcp,
+    };
+    assert!(pipes.net.nodes[0].events.contains(&over_tcp));
+}
+
+#[test]
+fn a_connection_cut_after_its_handshake_is_not_redialled_at_once() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = listening(&[&a, &b]);
+    pipes.net.nodes[0].manager.directory_mut().no_udp = vec![B];
+    pipes.send(0, B, &packet(1));
+    let id = pipes.ends.keys().find(|end| end.0 == 0).unwrap().1;
+    pipes.net.nodes[0].run(0, |manager, env| manager.tcp_closed(env, id));
+    for round in 2..6 {
+        pipes.send(0, B, &packet(round));
+        pipes.run_for(1_000);
+    }
+    assert_eq!(pipes.dials, 1);
+    pipes.run_for(2_000);
+    assert_eq!(pipes.dials, 2);
+    assert!(pipes.net.nodes[1].packets().contains(&packet(5)));
+}
+
+#[test]
+fn a_connection_that_goes_silent_is_replaced() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = listening(&[&a, &b]);
+    pipes.send(0, B, &packet(0));
+    pipes.run_for(1_000);
+    assert_eq!(pipes.dials, 1);
+    pipes.lose = Some(4);
+    for round in 1..=13 {
+        pipes.send(0, B, &packet(round));
+        pipes.run_for(1_000);
+    }
+    pipes.lose = None;
+    pipes.send(0, B, &packet(14));
+    pipes.run_for(1_000);
+    assert_eq!(pipes.dials, 2);
+    assert!(pipes.net.nodes[1].packets().contains(&packet(14)));
 }
 
 #[test]

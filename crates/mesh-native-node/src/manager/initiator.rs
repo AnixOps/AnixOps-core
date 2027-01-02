@@ -4,7 +4,9 @@ use std::collections::btree_map::Entry;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
-use mesh_native_core::admission::limits::InitiatorTransport;
+use mesh_native_core::admission::limits::{
+    InitiationPermit, InitiatorTransport, PendingInitiations,
+};
 use mesh_native_core::admission::replay::InitiatorTimestamps;
 use mesh_native_core::admission::HandshakeMac;
 use mesh_native_core::authorization::PeerIdentity;
@@ -34,6 +36,20 @@ fn jitter(env: &mut Env<'_>) -> i8 {
     let mut byte = [0];
     (env.entropy)(&mut byte);
     (byte[0] % 41) as i8 - 20
+}
+
+/// Part of the pool is kept for peers with a `usable` session (§3.7).
+pub(super) fn claim(
+    permits: &mut PendingInitiations,
+    usable: bool,
+    id: NonZeroU32,
+    transport: InitiatorTransport,
+) -> Option<InitiationPermit> {
+    if usable {
+        permits.try_start(id, transport)
+    } else {
+        permits.try_start_new(id, transport)
+    }
 }
 
 impl<'key, D: PeerDirectory> Manager<'key, D> {
@@ -105,13 +121,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             return;
         };
         let transport = stream.map_or(InitiatorTransport::Udp, Path::transport);
-        // Part of the pool is kept for rekeys (§3.7).
-        let permit = if peer.has_current(env.now) {
-            self.permits.try_start(id, transport)
-        } else {
-            self.permits.try_start_new(id, transport)
-        };
-        let Some(permit) = permit else {
+        let usable = peer.has_current(env.now);
+        let Some(permit) = claim(&mut self.permits, usable, id, transport) else {
             return;
         };
         if !peer.retry.start(env.now, jitter(env)) {
@@ -120,7 +131,9 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         peer.permit = Some(permit);
         peer.linking = linking;
         peer.round = peer.round.wrapping_add(1);
-        peer.sends = 0;
+        // TCP answers a rekey before the second address gets its turn, so the
+        // turns go by window there.
+        peer.sends = u32::from(beside.is_some() && peer.round & 1 == 1);
         peer.window_ends = later(env.now, REKEY_ATTEMPT_TIME);
         self.clear_race(env.now, node);
         if let Some(path) = beside {
@@ -138,6 +151,9 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         let Some(record) = self.directory.peer(node) else {
             return;
         };
+        if !self.window_permit(env.now, node) {
+            return;
+        }
         let Some((message_id, path)) = self.next_target(env.now, node, record.endpoint) else {
             return;
         };
@@ -152,6 +168,18 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         for datagram in datagrams {
             self.dispatch(env, node, path, datagram);
         }
+    }
+
+    /// The handshake beside this one may have taken its permit (`race.rs`).
+    fn window_permit(&mut self, now: MonoMs, node: u32) -> bool {
+        let (Some(id), Some(peer)) = (NonZeroU32::new(node), self.peers.get_mut(node)) else {
+            return false;
+        };
+        if peer.permit.is_none() {
+            let usable = peer.has_current(now);
+            peer.permit = claim(&mut self.permits, usable, id, InitiatorTransport::Udp);
+        }
+        peer.permit.is_some()
     }
 
     /// One message 1 for `path`, and what has to be kept for its answer.
@@ -450,11 +478,6 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             return;
         };
         let current = peer.sessions.slot(env.now, index) == Some(Slot::Current);
-        // Message 2 just came over the carrier now in use.
-        #[cfg(feature = "tcp")]
-        if current {
-            peer.watch = None;
-        }
         // An address that did not answer has not shown that it can be reached.
         let answered = match path {
             Path::Via(_) => false,
@@ -469,6 +492,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         self.note_session(path, node);
         self.dispatch(env, node, path, confirmation);
         if current {
+            self.check_renewed(env, node);
             self.event(Event::SessionUp { peer: node });
         }
         self.settle(env.now, node);

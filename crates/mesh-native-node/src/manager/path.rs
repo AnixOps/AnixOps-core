@@ -119,6 +119,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     pub(super) fn note_better(&mut self, _now: MonoMs, _node: u32) {}
 
+    pub(super) fn check_renewed(&mut self, _env: &mut Env<'_>, _node: u32) {}
+
+    pub(super) fn drop_dials(&mut self, _now: MonoMs, _node: u32) {}
+
     pub(super) fn tick_select(&mut self, _env: &mut Env<'_>, _node: u32) {}
 
     pub(super) fn stream_deadline(&self) -> Option<MonoMs> {

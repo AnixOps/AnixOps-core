@@ -34,6 +34,9 @@ pub(crate) struct Connection {
     /// Dialled to race or replace a datagram path (§7.6); the datagram
     /// handshake does not move onto it.
     pub lane: bool,
+    /// Dialled by the manager on its own for a handshake on TCP alone, which is
+    /// pointless once the peer is heard over another carrier.
+    pub auto: bool,
     /// False while the host is still connecting.
     pub open: bool,
     pub state: ConnectionState,
@@ -62,6 +65,7 @@ impl Connection {
             address,
             outbound,
             lane: false,
+            auto: false,
             open: !outbound,
             state: ConnectionState::default(),
             decoder: Decoder::default(),
@@ -207,6 +211,32 @@ impl Streams {
         let id = self.insert(connection);
         self.dials.insert(node, id);
         id
+    }
+
+    /// The same on the manager's own account (§7.6).
+    pub fn dial_auto(&mut self, node: u32, address: SocketAddr, now: MonoMs) -> ConnectionId {
+        let id = self.dial(node, address, now);
+        if let Some(connection) = self.connections.get_mut(&id) {
+            connection.auto = true;
+        }
+        id
+    }
+
+    /// How many of those have no session yet.
+    pub fn dialling(&self) -> usize {
+        self.connections
+            .values()
+            .filter(|c| c.auto && c.bound.is_none())
+            .count()
+    }
+
+    /// Connections dialled for `node` that no session bound.
+    pub fn unbound_dials(&self, node: u32) -> Vec<ConnectionId> {
+        self.connections
+            .iter()
+            .filter(|(_, c)| c.bound.is_none() && c.dialled == Some(node))
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     /// A connection for a handshake of its own beside the datagram one.

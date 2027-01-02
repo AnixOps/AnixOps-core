@@ -12,10 +12,11 @@ use mesh_native_core::admission::{
     ConnectionAction, ConnectionState, FirstReceive, HandshakeMac, Source,
 };
 use mesh_native_core::fragment::{Carrier, Fragment, MessageKind, Receive};
-use mesh_native_core::session::Retry;
+use mesh_native_core::session::{Retry, Slot, REKEY_TIMEOUT, RETRY_COOLDOWN};
 use mesh_native_core::MonoMs;
 use mesh_native_driver::Response as Outcome;
 
+use super::initiator::later;
 use super::{canonical, Manager, Origin};
 use crate::link::Path;
 use crate::peer::SessionLink;
@@ -83,7 +84,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         };
         held.open = true;
         held.active(env.now);
-        let lane = held.lane;
+        let (lane, auto) = (held.lane, held.auto);
         let Some(node) = held.peer() else {
             return;
         };
@@ -94,8 +95,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
             self.peers.rearm(env.now);
             return;
         }
-        if !self.ensure_peer(env.now, node) {
+        if !self.ensure_peer(env.now, node) || (auto && self.heard_elsewhere(env.now, node)) {
             self.close_stream(env.now, connection);
+            self.peers.rearm(env.now);
             return;
         }
         if let Some(peer) = self.peers.get_mut(node) {
@@ -116,10 +118,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let held = self.tcp.connections.get(&connection);
         let lost = held.and_then(|held| {
             let only = held.outbound && held.bound.is_none() && !held.lane;
-            Some((held.peer()?, only))
+            let failed = held.outbound && held.bound.is_none();
+            Some((held.peer()?, only, failed))
         });
+        if let Some((node, _, failed)) = lost {
+            self.pace_lost(env.now, node, connection, failed);
+        }
         self.close_stream(env.now, connection);
-        if let Some((node, only)) = lost {
+        if let Some((node, only, _)) = lost {
             self.event(Event::StreamClosed { peer: node });
             if only {
                 self.dial_failed(env, node);
@@ -127,6 +133,28 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
         self.kick(env);
         self.peers.rearm(env.now);
+    }
+
+    /// A lost connection must not be followed by another at once, however often
+    /// the network cuts it: nothing falls back to TCP for a while after one that
+    /// `failed` before any session, and the next handshake comes no sooner than
+    /// `REKEY_TIMEOUT` after the one that set up the sessions lost now.
+    fn pace_lost(&mut self, now: MonoMs, node: u32, id: ConnectionId, failed: bool) {
+        let Some(peer) = self.peers.get_mut(node) else {
+            return;
+        };
+        if failed {
+            peer.dial_after = later(now, RETRY_COOLDOWN);
+        }
+        let latest = peer
+            .meta
+            .values()
+            .filter(|meta| meta.link.path().stream() == Some(id.0))
+            .map(|meta| meta.installed)
+            .max();
+        if let Some(installed) = latest {
+            peer.hold_until = peer.hold_until.max(later(installed, REKEY_TIMEOUT));
+        }
     }
 
     /// Bytes received on a connection, split anywhere.
@@ -345,6 +373,20 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// A bound connection whose sessions have all ended, with no handshake
     /// under way on it.
     fn spent(&mut self, now: MonoMs, id: ConnectionId) -> bool {
+        self.without_session(now, id, |_| true)
+    }
+
+    /// The same, or only the previous session is left on it.
+    pub(super) fn retired(&mut self, now: MonoMs, id: ConnectionId) -> bool {
+        self.without_session(now, id, |slot| slot != Slot::Previous)
+    }
+
+    fn without_session(
+        &mut self,
+        now: MonoMs,
+        id: ConnectionId,
+        counts: impl Fn(Slot) -> bool,
+    ) -> bool {
         let Some(node) = self.tcp.connections.get(&id).and_then(|held| held.bound) else {
             return false;
         };
@@ -357,7 +399,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let sessions = &mut peer.sessions;
         !peer.meta.iter().any(|(&index, meta)| {
             matches!(meta.link, SessionLink::Stream(held, _) if held == id)
-                && sessions.slot(now, index).is_some()
+                && sessions.slot(now, index).is_some_and(&counts)
         })
     }
 
@@ -551,6 +593,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
         }
         if let Some(bytes) = stream_frame::encode(packet) {
             self.outputs.push_back(Output::Stream { connection, bytes });
+        }
+    }
+
+    /// Gives up every connection still without a session: another path was
+    /// chosen for `node`.
+    pub(super) fn drop_dials(&mut self, now: MonoMs, node: u32) {
+        for id in self.tcp.unbound_dials(node) {
+            self.close_stream(now, id);
         }
     }
 
