@@ -5,11 +5,24 @@ use mesh_native_core::MonoMs;
 
 use super::Manager;
 use crate::link::Path;
+#[cfg(feature = "routing")]
+use crate::routing::LinkCarrier;
 #[cfg(not(feature = "tcp"))]
 use crate::Env;
 use crate::PeerDirectory;
 
 impl<D: PeerDirectory> Manager<'_, D> {
+    /// What carries the current link session with `node`; `None` without one.
+    #[cfg(feature = "routing")]
+    pub fn link_carrier(&mut self, now: MonoMs, node: u32) -> Option<LinkCarrier> {
+        match self.current_path(now, node)? {
+            Path::Udp(_) => Some(LinkCarrier::Udp),
+            Path::Via(_) => None,
+            #[cfg(feature = "tcp")]
+            Path::Stream(..) => Some(LinkCarrier::Tcp),
+        }
+    }
+
     /// The path of the current session with `node`.
     pub(super) fn current_path(&mut self, now: MonoMs, node: u32) -> Option<Path> {
         let peer = self.peers.get_mut(node)?;

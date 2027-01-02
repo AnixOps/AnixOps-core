@@ -846,7 +846,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for features in "" udp tcp relay; do
+          for features in "" udp tcp relay routing portmap; do
             cargo clippy --locked -p mesh-native-node --no-default-features --features "${features}" --all-targets -- -D warnings
           done
 

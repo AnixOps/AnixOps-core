@@ -4,7 +4,8 @@
 //! threads and reads no clock. The host supplies datagrams, packets, time and
 //! randomness, and drains [`Output`]s. The `udp` feature adds a thin UDP
 //! carrier around it (§7.2). The `tcp` feature adds length-prefixed TCP
-//! framing and connection limits, and with `udp` the sockets too.
+//! framing and connection limits, and with `udp` the sockets too. The `routing`
+//! feature adds the routing of §10 in [`routing`], on top of the manager.
 //!
 //! A pair of nodes has one session (§5.1). It serves as a link session when its
 //! packets go straight to the carrier, and as an end-to-end session when they
@@ -31,6 +32,8 @@ pub mod nat;
 mod peer;
 #[cfg(feature = "relay")]
 mod relay;
+#[cfg(feature = "routing")]
+pub mod routing;
 mod source;
 mod spread;
 #[cfg(feature = "tcp")]

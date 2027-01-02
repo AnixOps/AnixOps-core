@@ -119,7 +119,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
         if !matches!(kind, Some(Scope::Link | Scope::EndToEnd)) {
             return Err(SendError::Packet);
         }
-        let hop = self.next_hop(env.now, node);
+        // A link message uses the link session itself, also while packets for
+        // this node take a next hop: probing it is how the link is judged.
+        let linked = kind == Some(Scope::Link) && self.has_link(env.now, node);
+        let hop = self.next_hop(env.now, node).filter(|_| !linked);
         if hop.is_some() && kind == Some(Scope::Link) {
             return Err(SendError::Route);
         }
