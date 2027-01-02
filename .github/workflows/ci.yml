@@ -1062,6 +1062,11 @@ jobs:
           cargo clippy --locked -p mesh-node --features mesh-native --all-targets -- -D warnings
           cargo test --locked -p mesh-node --features mesh-native --lib native_
           echo "::endgroup::"
+          echo "::group::anixcore features=[mesh-native]"
+          cargo clippy --locked -p anixcore --features mesh-native --all-targets -- -D warnings
+          cargo clippy --locked -p node-runtime --features mesh-native --all-targets -- -D warnings
+          cargo test --locked -p node-runtime --features mesh-native --lib mesh
+          echo "::endgroup::"
 
       # The `profile-auto-address` switch is off in release builds, so nothing
       # above compiles its branches. Lint and test the crates that carry it

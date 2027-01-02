@@ -74,7 +74,6 @@ use outbound_mesh::status::{
     BIDIRECTIONAL_FEATURE, BIDIRECTIONAL_UNSUPPORTED, MAX_ROUTE_OVERRIDES,
 };
 use outbound_mesh::{IpNet, MeshSettings};
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -86,6 +85,11 @@ use self::host::host_side;
 use self::host::update_groups;
 use self::host::HostAlerts;
 use self::host::HostHold;
+use self::identity::create_private_dir;
+use self::identity::instance_id;
+pub use self::identity::valid_instance_id;
+#[cfg(target_os = "linux")]
+use self::interface::forwarding_interface;
 use self::report::network_status;
 use crate::auto_host;
 use crate::border::{BorderInstance, Hub, RegionView};
@@ -245,6 +249,7 @@ struct Inner {
     #[cfg(target_os = "linux")]
     legacy_forwarding_enabled: AtomicBool,
     bridging: Arc<Bridging>,
+    native: native::Planes,
     /// Held by the task that replaces the networks, not by the request:
     /// a request that times out does not let the next one start while
     /// the first is still at work.
@@ -292,6 +297,9 @@ enum State {
     /// The network could not start.
     Refused(FailureCode, String),
     Running(Box<Running>),
+    /// On the native plane.
+    #[cfg_attr(not(feature = "mesh-native"), allow(dead_code))]
+    Native(Box<native::Running>),
 }
 
 struct Running {
@@ -383,6 +391,7 @@ impl ManagedMesh {
                 #[cfg(target_os = "linux")]
                 legacy_forwarding_enabled: AtomicBool::new(false),
                 bridging: Arc::new(bridging),
+                native: Default::default(),
                 applying: tokio::sync::Mutex::new(()),
                 previous: Mutex::new(None),
                 routes: HostRoutes::default(),
@@ -720,6 +729,7 @@ impl Inner {
         let mut next: Vec<Option<Instance>> = Vec::with_capacity(wanted.len());
         let mut starts = Vec::new();
         let mut stopping = Vec::new();
+        native::plan(self, &wanted);
         for (index, mut network) in wanted.into_iter().enumerate() {
             // Tells the node which host groups it is a gateway of.
             network.settings.instance_id = Some(self.instance_id.clone());
@@ -731,7 +741,8 @@ impl Inner {
                 network
                     .settings
                     .retain_address_allocations_from(&instance.settings);
-                let kept = keep(&mut instance, &network.settings);
+                let (tag, next) = (&network.tag, &network.settings);
+                let kept = native::keep_plane(self, tag, &mut instance, next);
                 (instance, kept)
             });
             match previous {
@@ -764,27 +775,20 @@ impl Inner {
         for handle in stops {
             let _ = handle.await;
         }
-        let mut taken: Vec<String> = next
-            .iter()
-            .flatten()
-            .filter_map(|instance| match &instance.state {
-                State::Running(running) => Some(running.interface.clone()),
-                _ => None,
-            })
-            .collect();
+        let mut taken: Vec<String> = next.iter().flatten().filter_map(interface_of).collect();
         // The virtual subnets in use: no two networks share one (spec
         // §15.4), or packets for one would go into the other.
         let mut occupied: Vec<IpNet> = next
             .iter()
             .flatten()
-            .filter(|instance| matches!(instance.state, State::Running(_)))
+            .filter(|instance| interface_of(instance).is_some())
             .flat_map(subnets::in_use)
             .collect();
         for (index, network) in starts {
             let instance = self
                 .start(network, &mut taken, &occupied, &apply.cancelled)
                 .await;
-            if let State::Running(_) = instance.state {
+            if interface_of(&instance).is_some() {
                 occupied.extend(subnets::in_use(&instance));
             }
             next[index] = Some(instance);
@@ -823,6 +827,9 @@ impl Inner {
             public: Some(public),
             state,
         };
+        if let Some(state) = native::start(self, &tag, &settings, taken, occupied).await {
+            return instance(settings, state);
+        }
         if settings.waits_for_native_keys(&public) {
             let detail = waiting_detail(&settings);
             return instance(settings, State::Waiting(detail));
@@ -1138,7 +1145,13 @@ impl MeshControl for ManagedMesh {
         if self.legacy_forwarding_available() {
             features.push(outbound_mesh::legacy_forwarding::wire::FEATURE);
         }
+        native::declare(&mut features);
         features
+    }
+
+    #[cfg(feature = "mesh-native")]
+    fn native(&self) -> Option<&dyn outbound_mesh::native_control::NativeControl> {
+        Some(self)
     }
 
     /// Waits for a replacement in progress, so that the network is found
@@ -1235,7 +1248,7 @@ fn keep(instance: &mut Instance, settings: &MeshSettings) -> bool {
     let mut next = settings.clone();
     let update = match &mut instance.state {
         State::Waiting(_) => same || labels_only(&instance.settings, settings),
-        State::Refused(..) => false,
+        State::Refused(..) | State::Native(_) => false,
         State::Running(running) if !running_ok(running) => false,
         State::Running(running) => {
             if same {
@@ -1351,8 +1364,19 @@ fn waiting_detail(settings: &MeshSettings) -> &'static str {
 }
 
 async fn stop(instance: Instance) {
-    if let State::Running(running) = instance.state {
-        stop_running(*running).await;
+    match instance.state {
+        State::Running(running) => stop_running(*running).await,
+        State::Native(running) => running.stop().await,
+        State::Waiting(_) | State::Refused(..) => {}
+    }
+}
+
+/// The virtual interface of a running network.
+fn interface_of(instance: &Instance) -> Option<String> {
+    match &instance.state {
+        State::Running(running) => Some(running.interface.clone()),
+        State::Native(running) => Some(running.interface().to_owned()),
+        State::Waiting(_) | State::Refused(..) => None,
     }
 }
 
@@ -1575,38 +1599,6 @@ async fn launch(
     })
 }
 
-/// An R30 observer may use the open device's exact lifetime, never the
-/// interface name alone. Failing to observe the identity leaves ordinary
-/// networking available but cannot authorize a migration route.
-#[cfg(target_os = "linux")]
-fn forwarding_interface(device: &Tun) -> Option<outbound_mesh::legacy_forwarding::Interface> {
-    use std::num::NonZeroU64;
-    use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::AtomicU64;
-
-    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-    let namespace = NonZeroU64::new(std::fs::metadata("/proc/thread-self/ns/net").ok()?.ino())?;
-    let ifindex = device.forwarding_ifindex()?;
-    let mut current = NEXT_GENERATION.load(Ordering::Relaxed);
-    let generation = loop {
-        let next = current.checked_add(1)?;
-        match NEXT_GENERATION.compare_exchange_weak(
-            current,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(value) => break NonZeroU64::new(value)?,
-            Err(actual) => current = actual,
-        }
-    };
-    Some(outbound_mesh::legacy_forwarding::Interface {
-        namespace,
-        ifindex,
-        generation,
-    })
-}
-
 /// A start failure: `busy` when the resource is taken.
 fn refusal(what: &str, error: &io::Error, busy: FailureCode) -> (FailureCode, String) {
     let code = match error.kind() {
@@ -1621,87 +1613,16 @@ fn refusal(what: &str, error: &io::Error, busy: FailureCode) -> (FailureCode, St
     (code, format!("{what}: {error}"))
 }
 
-/// Creates `dir` readable by the owner only. On Windows it takes the access
-/// list of the state directory, which is open to SYSTEM and the
-/// administrators only (`docs/deploy/mesh-device.md`).
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-    };
-    #[cfg(not(unix))]
-    let builder = std::fs::DirBuilder::new();
-    match builder.create(dir) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
-        _ => Ok(()),
-    }
-}
-
-/// Whether `id` is an instance ID as the management API gives it:
-/// `^[0-9A-Za-z][0-9A-Za-z-]{0,63}$`.
-pub fn valid_instance_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-}
-
-/// Reads the instance ID at `path`, or makes one: 32 lowercase hex digits
-/// from the system's randomness, written next to a temporary file and
-/// renamed into place.
-fn instance_id(path: &Path) -> io::Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let id = text.trim();
-            if valid_instance_id(id) {
-                return Ok(id.to_owned());
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: not an instance ID", path.display()),
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let mut bytes = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| io::Error::other("no system randomness"))?;
-    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let temporary = path.with_extension("tmp");
-    // Readable by the owner only, whatever the umask (on Windows the file
-    // takes the access list of the state directory).
-    {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        // A file left by an earlier attempt keeps its mode on open.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(format!("{id}\n").as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&temporary, path)?;
-    Ok(id)
-}
-
 mod bridging;
 mod host;
+mod identity;
+#[cfg(target_os = "linux")]
+mod interface;
+#[cfg(feature = "mesh-native")]
+mod native;
+#[cfg(not(feature = "mesh-native"))]
+#[path = "managed/native_off.rs"]
+mod native;
 mod report;
 mod subnets;
 

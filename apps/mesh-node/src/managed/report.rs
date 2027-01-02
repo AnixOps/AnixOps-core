@@ -75,6 +75,7 @@ pub(super) fn network_status(instance: &Instance) -> ManagedNetworkStatus {
             // The rules stay until the network is stopped or replaced.
             bridge_status(&mut status, running.bridge.as_ref());
         }
+        State::Native(running) => running.describe(&mut status, &instance.settings),
     }
     status
 }

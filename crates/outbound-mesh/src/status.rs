@@ -603,6 +603,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// implementation; without it the kernel does not list `mesh` in its
 /// features and `/v1/mesh` answers 404.
 pub trait MeshControl: Send + Sync {
+    /// The native plane of the managed networks; `None` without one.
+    #[cfg(feature = "mesh-native")]
+    fn native(&self) -> Option<&dyn crate::native_control::NativeControl> {
+        None
+    }
+
     /// Feature names this implementation adds to `GET /v1/status`:
     /// at least `mesh`; `mesh_dns` when the network config takes `dns`,
     /// `mesh_resolver_address` when it also takes `dns.resolver_address`.

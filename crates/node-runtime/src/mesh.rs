@@ -45,6 +45,10 @@ use serde_json::{Map, Value};
 use crate::NodeError;
 
 mod forwarding;
+#[cfg(feature = "mesh-native")]
+mod native;
+#[cfg(feature = "mesh-native")]
+pub(crate) use native::NativeRoute;
 
 /// The feature a mesh lists when it takes a `backbone` section.
 pub const BACKBONE_FEATURE: &str = "mesh_backbone";
@@ -258,9 +262,15 @@ impl Mesh {
                 )));
             }
         }
+        #[cfg(feature = "mesh-native")]
+        self.check_native(&request.native)?;
         let stopped = self.apply.lock().await;
         if *stopped {
             return Err(NodeError::MeshFailed("the node is shutting down".into()));
+        }
+        #[cfg(feature = "mesh-native")]
+        if let Some(native) = self.control.native() {
+            native.set_sections(request.native);
         }
         let status = self
             .control
@@ -367,6 +377,9 @@ pub struct MeshRequest {
     /// Checked declarations for this full replacement. Empty represents
     /// omission, null or an explicit empty replacement.
     pub legacy_forwarding: Vec<DecodedPair>,
+    /// The `native` sections, by tag.
+    #[cfg(feature = "mesh-native")]
+    pub native: BTreeMap<String, outbound_mesh::native_control::NativeSection>,
 }
 
 /// Validates a `PUT /v1/mesh` body: every item, unique tags and unique
@@ -408,6 +421,8 @@ fn parse_with_bidirectional(body: &[u8], bidirectional: bool) -> Result<MeshRequ
     let mut networks = Vec::with_capacity(body.networks.len());
     let mut region_request_at = None;
     let mut pending = BTreeSet::new();
+    #[cfg(feature = "mesh-native")]
+    let mut native_sections = BTreeMap::new();
     for (index, mut item) in body.networks.into_iter().enumerate() {
         let tag = match item.remove("tag") {
             Some(Value::String(tag)) if valid_tag(&tag) => tag,
@@ -435,6 +450,10 @@ fn parse_with_bidirectional(body: &[u8], bidirectional: bool) -> Result<MeshRequ
             if request.is_some_and(|request| request.pending()) {
                 pending.insert(tag.clone());
             }
+        }
+        #[cfg(feature = "mesh-native")]
+        if let Some(section) = native::take_section(&mut item, index)? {
+            native_sections.insert(tag.clone(), section);
         }
         let config: MeshConfig = serde_json::from_value(Value::Object(item))
             .map_err(|error| format!("networks[{index}] ({tag}): {}", describe(&error)))?;
@@ -480,6 +499,8 @@ fn parse_with_bidirectional(body: &[u8], bidirectional: bool) -> Result<MeshRequ
         region,
         region_request_at,
         legacy_forwarding,
+        #[cfg(feature = "mesh-native")]
+        native: native_sections,
     })
 }
 

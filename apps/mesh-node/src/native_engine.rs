@@ -9,9 +9,8 @@
 //! network of the same ID may start again only after [`Engine::run`] has ended
 //! and [`PlaneGate::stopped`] was called.
 //!
-//! Nothing calls it yet: the management endpoints that carry the `native`
-//! section of a managed network do not exist, so the kernel does not declare
-//! the capability.
+//! `managed::native` drives it from the management API, on a thread per
+//! network.
 
 mod carriers;
 mod delivery;

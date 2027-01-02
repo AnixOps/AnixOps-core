@@ -13,6 +13,10 @@ description = "AnixOps node kernel: protocol server inbounds driven by a local m
 # `mesh_auto_address`. Off by default and in release builds
 # (docs/compat-register.md). Only Linux runs managed networks.
 profile-auto-address = ["node-runtime/profile-auto-address", "mesh-node/profile-auto-address"]
+# The native mesh protocol (docs/protocols/mesh-native.md) for managed
+# networks: `/v1/mesh/native/` and `mesh_native_protocol_v1`. Off by default
+# and in release builds. Only Linux runs managed networks.
+mesh-native = ["node-runtime/mesh-native", "mesh-node/mesh-native"]
 
 [dependencies]
 node-runtime = { path = "../../crates/node-runtime" }

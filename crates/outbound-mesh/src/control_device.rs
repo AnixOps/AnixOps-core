@@ -14,6 +14,8 @@ mod native;
 mod report;
 
 #[cfg(feature = "mesh-native")]
+pub(crate) use native::check_section as check_native_section;
+#[cfg(feature = "mesh-native")]
 pub use native::{
     endpoint_path, native_content, parse_graph_notice, parse_native_head, parse_native_parameters,
     NativeCertificate, NativeContent, NativeFailure, NativeGraph, NativePath, NativePeer,
