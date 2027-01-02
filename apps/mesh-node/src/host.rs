@@ -1208,9 +1208,8 @@ pub(crate) mod windows {
     const PARAMETERS_ENVIRONMENT_SIZE: usize = 0x3F0;
     const PARAMETERS_LEN: usize = 0x3F8;
     const MAX_ENVIRONMENT: usize = 1 << 20;
-    const ENVIRONMENT_ATTEMPTS: usize = 5;
+    const ENVIRONMENT_ATTEMPTS: usize = 10;
 
-    /// The `NAME=value` entries of an environment block.
     fn environment_entries(bytes: &[u8]) -> Option<Environ> {
         let text = utf16(&bytes[..bytes.len() & !1])?;
         Some(
@@ -1228,7 +1227,7 @@ pub(crate) mod windows {
     type Snapshot = (usize, Option<String>, Option<Vec<u8>>);
 
     #[cfg(target_pointer_width = "64")]
-    fn snapshot(process: &Handle, peb: usize) -> Option<Snapshot> {
+    fn read_parameters(process: &Handle, peb: usize) -> Option<Snapshot> {
         let peb = read_memory(process, peb, PEB_PROCESS_PARAMETERS + 8)?;
         let parameters = word(&peb, PEB_PROCESS_PARAMETERS)?;
         let block = read_memory(process, parameters, PARAMETERS_LEN)?;
@@ -1270,20 +1269,21 @@ pub(crate) mod windows {
         }
         // SAFETY: the query succeeded and filled the structure.
         let peb = unsafe { info.assume_init() }.peb as usize;
-        let mut last = snapshot(process, peb)?;
+        let (mut last, mut cwd) = (None, None);
         for _ in 0..ENVIRONMENT_ATTEMPTS {
             // A starting process moves these: only two equal reads count.
-            let Some(next) = snapshot(process, peb) else {
-                break;
-            };
-            if next == last {
-                if let Some(entries) = next.2.as_deref().and_then(environment_entries) {
-                    return Some((next.1, entries));
+            let next = read_parameters(process, peb);
+            if let Some((_, path, bytes)) = next.as_ref().filter(|_| next == last) {
+                let entries = bytes.as_deref().and_then(environment_entries);
+                if let Some(entries) = entries.filter(|entries| !entries.is_empty()) {
+                    return Some((path.clone(), entries));
                 }
             }
+            cwd = next.as_ref().and_then(|next| next.1.clone()).or(cwd);
             last = next;
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        Some((last.1, Vec::new()))
+        Some((cwd, Vec::new()))
     }
 
     #[cfg(not(target_pointer_width = "64"))]
