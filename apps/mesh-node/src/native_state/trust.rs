@@ -17,13 +17,15 @@ use mesh_native_node::Restored;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::{read, write, NetworkState, StateError};
+use super::{any, read, write, NetworkState, StateError};
 
-const TRUST: &str = "trust.json";
+pub(super) const TRUST: &str = "trust.json";
 const PENDING: &str = "pending.json";
 const REPLAY: &str = "replay.json";
 const INITIATORS: &str = "initiators.json";
 const GRAPH: &str = "graph-";
+/// The records only a running host writes, after the trust state.
+pub(super) const RUNNING: [&str; 3] = [PENDING, REPLAY, INITIATORS];
 
 /// What an earlier process stored.
 pub enum Loaded {
@@ -220,13 +222,20 @@ fn remove_other_graphs(dir: &Path, keep: &str) {
 }
 
 impl NetworkState {
+    /// The stored trust state; the default is a node that accepted no graph.
+    pub(super) fn trust_state(&self) -> Result<TrustState, StateError> {
+        match json::<Trust>(&self.dir, TRUST)? {
+            Some(trust) => decode_trust(trust).ok_or(StateError::Damaged(TRUST)),
+            // Starting anew would let an older graph in again (§11.4 point 2).
+            None if any(&self.dir, &RUNNING)? => Err(StateError::Damaged(TRUST)),
+            None => Ok(TrustState::default()),
+        }
+    }
+
     /// Everything [`Store`] wrote. A damaged record is an error, except the
     /// graph's bytes, which can be fetched again.
     pub fn load(&self) -> Result<Loaded, StateError> {
-        let state = match json::<Trust>(&self.dir, TRUST)? {
-            Some(trust) => decode_trust(trust).ok_or(StateError::Damaged(TRUST))?,
-            None => TrustState::default(),
-        };
+        let state = self.trust_state()?;
         let pending = match json(&self.dir, PENDING)? {
             Some(items) => decode_pending(items).ok_or(StateError::Damaged(PENDING))?,
             None => PendingSet::default(),
@@ -311,9 +320,11 @@ impl Store for NetworkState {
             .into_iter()
             .map(|(node, key, at)| ((node, key), at))
             .collect();
+        // The newest snapshot wins even when it is lower: it is capped by the
+        // clock, so that a clock that ran ahead does not stay in the record and
+        // put every later handshake outside the peers' window (§3.7).
         for &(node, key, at) in timestamps {
-            let stored = merged.entry((node, key)).or_default();
-            *stored = (*stored).max(time(at));
+            merged.insert((node, key), time(at));
         }
         let merged: Initiators = merged
             .into_iter()

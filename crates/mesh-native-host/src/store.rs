@@ -28,8 +28,8 @@ pub trait Store {
     /// The responder's replay snapshot (§3.7), replacing the stored one.
     fn save_replay(&mut self, snapshot: ResponderSnapshot) -> Result<(), StoreError>;
 
-    /// Initiator timestamps (§3.7), per node and static key. Merge them into
-    /// the stored ones.
+    /// Initiator timestamps (§3.7), per node and static key. Each replaces the
+    /// stored one of its key, also when it is lower; the others stay.
     fn save_initiators(
         &mut self,
         timestamps: &[(u32, [u8; 32], WallTime)],
