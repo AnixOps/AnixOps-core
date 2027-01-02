@@ -168,7 +168,7 @@ mod tests {
             "config_version": 1,
             "network": {"name": "cn", "secret": "0123456789abcdef", "kind": kind},
             "node": {"address": "10.150.0.5/16", "role": "full"},
-            "peers": [],
+            "peers": [{ "server": "peer.example", "port": 40000 }],
             "native": native,
         });
         json!({ "networks": [network] }).to_string().into_bytes()
