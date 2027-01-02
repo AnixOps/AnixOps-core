@@ -546,6 +546,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
                 },
                 read = self.tunnel.recv(&mut packet) => {
                     let length = read?;
+                    eprintln!("DBG engine read {length} {:?}", &packet[..length.min(20)]);
                     if length <= usize::from(INTERFACE_MTU) {
                         self.outgoing(&packet[..length]).await;
                     }
@@ -578,7 +579,8 @@ impl<'key, T: Tunnel> Engine<'key, T> {
             // A subnet that is not accepted has no member.
         } else if let Some(host) = self.host.as_mut() {
             // What finds no member is dropped.
-            let _ = self.clock.run(|env| host.send_packet(env, packet));
+            let sent = self.clock.run(|env| host.send_packet(env, packet));
+            eprintln!("DBG engine send_packet ok={}", sent.is_ok());
         }
     }
 

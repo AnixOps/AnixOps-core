@@ -121,7 +121,8 @@ impl Carriers {
             (IpAddr::V6(_), _, Some(socket)) => (socket, to),
             _ => return,
         };
-        let _ = socket.send_to(datagram, to).await;
+        let sent = socket.send_to(datagram, to).await;
+        eprintln!("DBG transmit {to} {sent:?}");
     }
 
     /// Cancel safe. A failed receive never ends the network: a host on the
