@@ -33,13 +33,22 @@ fn settings() -> WindowsTunSettings {
 fn reopen_many_times() {
     let count: u32 = std::env::var("DIAG_COUNT").unwrap().parse().unwrap();
     let mut failures = 0;
-    for round in 0..count {
-        let first = open(&format!("round {round}"), &settings());
+    let mut rounds = 0;
+    let begin = Instant::now();
+    while rounds < count && begin.elapsed() < Duration::from_secs(35 * 60) {
+        let started = Instant::now();
+        let first = open(&format!("round {rounds}"), &settings());
         failures += u32::from(first.is_none());
-        std::thread::sleep(Duration::from_millis(u64::from(round % 5) * 20));
+        let opened = started.elapsed();
+        std::thread::sleep(Duration::from_millis(u64::from(rounds % 5) * 20));
+        let dropping = Instant::now();
         drop(first);
+        if rounds < 5 || rounds % 25 == 0 {
+            eprintln!("DIAG round {rounds}: open {opened:?} drop {:?}", dropping.elapsed());
+        }
+        rounds += 1;
     }
-    eprintln!("DIAG summary: {failures} failures in {count} reopen rounds");
+    eprintln!("DIAG summary: {failures} failures in {rounds} reopen rounds");
 }
 
 #[test]

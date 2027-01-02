@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3]
+        copy: [1, 2, 3, 4, 5, 6]
     runs-on: windows-2025-vs2026
     timeout-minutes: 60
     steps:
@@ -19,6 +19,8 @@ jobs:
           $dll = & .github/scripts/fetch-wintun.ps1 -Destination (Join-Path $env:RUNNER_TEMP "wintun")
           "DIAG_WINTUN=$dll" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - shell: pwsh
+        run: cargo test --locked -p platform-windows --test tun_diag second_adapter -- --ignored --nocapture
+      - shell: pwsh
         env:
-          DIAG_COUNT: "700"
-        run: cargo test --locked -p platform-windows --test tun_diag -- --ignored --test-threads=1 --nocapture
+          DIAG_COUNT: "2000"
+        run: cargo test --locked -p platform-windows --test tun_diag reopen_many -- --ignored --nocapture
