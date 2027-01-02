@@ -9,6 +9,7 @@ use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::session::DEFAULT_PERSISTENT_KEEPALIVE_SECS;
 use mesh_native_core::{MonoMs, WallTime};
 
+use crate::nat::ProbeProfile;
 #[cfg(feature = "tcp")]
 use crate::ConnectionId;
 use crate::{FlowLimits, PacketDrop};
@@ -55,6 +56,11 @@ pub struct NodeConfig {
     /// Hand frames meant for another node, or for this node as a waypoint, to
     /// the host as [`Event::Transit`]. Off, they are dropped (§9.1).
     pub relay_handoff: bool,
+    /// The probing budgets of this platform (§8.8).
+    pub probe: ProbeProfile,
+    /// Report direct AddrPing and AddrPong as [`Event::DirectPing`] and
+    /// [`Event::DirectPong`]. [`crate::nat::Nat`] needs it.
+    pub probe_events: bool,
 }
 
 impl Default for NodeConfig {
@@ -68,6 +74,8 @@ impl Default for NodeConfig {
             max_peers: 4096,
             flows: FlowLimits::DESKTOP,
             relay_handoff: false,
+            probe: ProbeProfile::Full,
+            probe_events: false,
         }
     }
 }
@@ -119,6 +127,21 @@ pub enum Event {
     /// peer `from`. Nothing has checked that this node may or should forward
     /// it. Only with [`NodeConfig::relay_handoff`].
     Transit { from: u32, frame: Vec<u8> },
+    /// An authenticated AddrPing that came straight from `from`; it has been
+    /// answered already. Only with [`NodeConfig::probe_events`].
+    DirectPing {
+        peer: u32,
+        from: SocketAddr,
+        supplement: bool,
+    },
+    /// An AddrPong that came straight from `from`, saying where this node was
+    /// seen. Only with [`NodeConfig::probe_events`].
+    DirectPong {
+        peer: u32,
+        from: SocketAddr,
+        tx_id: u64,
+        observed: SocketAddr,
+    },
 }
 
 /// Why something from a link or end-to-end session was dropped.

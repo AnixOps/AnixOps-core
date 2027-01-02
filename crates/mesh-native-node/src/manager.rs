@@ -1,6 +1,7 @@
 //! The per-peer session state machine (§§3.2 to 3.10, 4 and 7.2).
 
 mod data;
+mod direct;
 mod initiator;
 mod path;
 mod relay;
@@ -27,6 +28,7 @@ use mesh_native_driver::Driver;
 
 use crate::link::Path;
 use crate::local::LINK_DROPS;
+use crate::nat::ResponseBudget;
 use crate::peer::{Peer, Peers, SessionLink};
 #[cfg(feature = "tcp")]
 use crate::streams::Streams;
@@ -65,6 +67,10 @@ pub struct Manager<'key, D> {
     /// The next hop of each destination reached through one.
     routes: BTreeMap<u32, u32>,
     link_drops: [u64; LINK_DROPS],
+    /// Replies other nodes may trigger (§8.8).
+    replies: ResponseBudget,
+    /// The last inner packet of any peer.
+    latest_data: Option<MonoMs>,
     #[cfg(feature = "tcp")]
     tcp: Streams,
     outputs: VecDeque<Output>,
@@ -111,6 +117,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             peers: Peers::default(),
             routes: BTreeMap::new(),
             link_drops: [0; LINK_DROPS],
+            replies: ResponseBudget::new(config.probe),
+            latest_data: None,
             #[cfg(feature = "tcp")]
             tcp: Streams::new(config.admission),
             outputs: VecDeque::new(),

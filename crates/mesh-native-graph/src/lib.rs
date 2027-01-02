@@ -12,7 +12,9 @@ mod key_cache;
 mod manifest;
 mod member_index;
 mod members;
+mod notice;
 mod peer;
+mod pending;
 mod plan;
 mod prefixes;
 mod signatures;
@@ -35,9 +37,11 @@ pub use manifest::{
     MAX_TOTAL_PAGE_BYTES,
 };
 pub use members::{BorderNode, Endpoint, MemberRecord, Region};
+pub use notice::{check_restriction_pages, check_source_manifest, RestrictionSet};
 pub use peer::{active_member, authorize_peer, PeerPermissions, RejectReason};
+pub use pending::{ItemClass, ItemKey, Merge, PendingSet};
 pub use plan::{Members, Wanted};
 pub use prefixes::{private_address, Prefix, PrefixError};
 pub use signatures::{Ed25519PublicKey, SignatureError};
-pub use snapshot::{Lookup, Snapshot};
+pub use snapshot::{page_hash, Lookup, Snapshot};
 pub use tables::{NameEntry, Relay, RevocationKey};

@@ -7,7 +7,7 @@ use mesh_native_core::authorization::{AuthorizationDecision, PeerAuthorization};
 use mesh_native_core::{MonoMs, WallTime};
 use mesh_native_graph::{
     active_member, authorize_peer, effective_now, AccessList, Certificate, Lookup, MemberRecord,
-    Prefix, Role, SigningKeyCache, Snapshot, VerifiedGraph,
+    PendingSet, Prefix, Role, SigningKeyCache, Snapshot, VerifiedGraph,
 };
 
 use crate::source::socket_address;
@@ -99,6 +99,8 @@ pub struct GraphDirectory {
     active: BTreeSet<u32>,
     /// Virtual addresses of compatibility-only members, per snapshot.
     compatibility: BTreeSet<IpAddr>,
+    /// Restrictions of §11.7 that outlive a graph replacement.
+    pending: PendingSet,
 }
 
 impl GraphDirectory {
@@ -110,19 +112,31 @@ impl GraphDirectory {
             cache: SigningKeyCache::default(),
             adopted: now,
             configured: BTreeMap::new(),
+            pending: PendingSet::default(),
         }
     }
 
     /// Installs a newly adopted graph. Redelivery of the same version keeps the
     /// original adoption time (§2.5). Tell the manager with
     /// [`crate::Manager::directory_changed`].
-    pub fn replace(&mut self, snapshot: Snapshot, now: MonoMs) {
+    pub fn replace(&mut self, mut snapshot: Snapshot, now: MonoMs) {
         if snapshot.manifest().header().version != self.snapshot.manifest().header().version {
             self.adopted = now;
         }
+        snapshot.set_pending(&self.pending);
         self.active = active(&snapshot);
         self.compatibility = compatibility(&snapshot);
         self.snapshot = snapshot;
+    }
+
+    /// Installs the pending revocations of §11.7, on top of every graph. Tell
+    /// the manager with [`crate::Manager::directory_changed`], which closes the
+    /// sessions they end. Install the persisted set before the first one.
+    pub fn set_pending(&mut self, pending: &PendingSet) {
+        self.pending.clone_from(pending);
+        self.snapshot.set_pending(pending);
+        self.active = active(&self.snapshot);
+        self.compatibility = compatibility(&self.snapshot);
     }
 
     /// Seconds since this version was first adopted, for the next adoption.

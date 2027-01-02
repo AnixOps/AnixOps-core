@@ -9,6 +9,7 @@ use mesh_native_core::{MonoMs, WallTime};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
+use crate::nat::Nat;
 #[cfg(feature = "tcp")]
 use crate::tcp_io::{Sockets, StreamEvent};
 #[cfg(feature = "tcp")]
@@ -41,6 +42,7 @@ enum Wake {
 /// A manager bound to its sockets. Drive it with [`Self::next_event`].
 pub struct UdpNode<'key, D> {
     manager: Manager<'key, D>,
+    nat: Option<Nat>,
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
     entropy: Entropy,
@@ -89,6 +91,7 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(Self {
             manager,
+            nat: None,
             v4,
             v6,
             entropy,
@@ -103,6 +106,32 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
 
     pub fn manager(&mut self) -> &mut Manager<'key, D> {
         &mut self.manager
+    }
+
+    /// Adds probing and NAT traversal (§8). Build it against
+    /// [`Self::manager`] with [`Self::with_env`]; the manager needs
+    /// `probe_events` on. The host keeps these sockets off the virtual
+    /// interface (§8.2 point 6).
+    pub fn attach_nat(&mut self, nat: Nat) {
+        self.nat = Some(nat);
+    }
+
+    pub fn nat(&mut self) -> Option<&mut Nat> {
+        self.nat.as_mut()
+    }
+
+    /// Gives a probing event to the layer that takes it.
+    fn filtered(&mut self, event: Event) -> Option<Event> {
+        let now = self.now();
+        let mut env = Env {
+            now,
+            wall: wall(),
+            entropy: &mut *self.entropy,
+        };
+        match self.nat.as_mut() {
+            Some(nat) => nat.handle_event(&mut self.manager, &mut env, event),
+            None => Some(event),
+        }
     }
 
     pub fn local_addr_v4(&self) -> Option<SocketAddr> {
@@ -172,6 +201,9 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
                     transmit(self.v4.as_ref(), self.v6.as_ref(), to, &datagram).await;
                 }
                 Output::Event(event) => {
+                    let Some(event) = self.filtered(event) else {
+                        continue;
+                    };
                     if self.events.len() == MAX_EVENTS {
                         self.events.pop_front();
                     }
@@ -188,9 +220,17 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
     }
 
     async fn wait(&mut self) -> io::Result<()> {
+        let now = self.now();
+        let probing = self
+            .nat
+            .as_ref()
+            .and_then(|nat| nat.next_deadline(&self.manager, now));
         let deadline = self
             .manager
             .next_deadline()
+            .into_iter()
+            .chain(probing)
+            .min()
             .and_then(|at| self.epoch.checked_add(Duration::from_millis(at.0)));
         let datagram = async {
             tokio::select! {
@@ -222,11 +262,19 @@ impl<'key, D: PeerDirectory> UdpNode<'key, D> {
             entropy: &mut *self.entropy,
         };
         match wake {
-            Wake::Timer => self.manager.tick(&mut env),
+            Wake::Timer => {
+                self.manager.tick(&mut env);
+                if let Some(nat) = self.nat.as_mut() {
+                    nat.tick(&mut self.manager, &mut env);
+                }
+            }
             Wake::Datagram(v6, Ok((length, from))) => {
                 let buffer = if v6 { &self.buffer6 } else { &self.buffer4 };
-                self.manager
-                    .handle_datagram(&mut env, from, &buffer[..length]);
+                let datagram = &buffer[..length];
+                match self.nat.as_mut() {
+                    Some(nat) => nat.handle_datagram(&mut self.manager, &mut env, from, datagram),
+                    None => self.manager.handle_datagram(&mut env, from, datagram),
+                }
             }
             // Some hosts report an ICMP error of an earlier send here.
             Wake::Datagram(_, Err(error))

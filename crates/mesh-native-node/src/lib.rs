@@ -10,6 +10,9 @@
 //! packets go straight to the carrier, and as an end-to-end session when they
 //! travel in forwarding frames (§5.2) through a next hop the host names with
 //! [`Manager::set_next_hop`].
+//!
+//! [`Spread`] runs beside the manager and carries the graph version hints,
+//! revocation notices and page transfer of §§11.6 and 11.7.
 #![forbid(unsafe_code)]
 
 mod control;
@@ -22,8 +25,10 @@ mod inner;
 mod link;
 mod local;
 mod manager;
+pub mod nat;
 mod peer;
 mod source;
+mod spread;
 #[cfg(feature = "tcp")]
 mod stream_frame;
 #[cfg(feature = "tcp")]
@@ -44,3 +49,4 @@ pub use local::{
 };
 pub use manager::Manager;
 pub use source::{SourceIndex, VERIFIED_PER_MEMBER};
+pub use spread::{Discard, Spread, SpreadConfig, SpreadEnv, SpreadOutput, SpreadReport};

@@ -8,6 +8,7 @@ use crate::acl::{decode_rule, MAX_RULES};
 use crate::cert::static_key_hash;
 use crate::member_index::MemberIndex;
 use crate::members::{decode_members, decode_regions};
+use crate::pending::PendingView;
 use crate::tables::{
     decode_ca_keys, decode_name, decode_relay, decode_revocation, decode_suspension,
     decode_transition, CaKeyRecord, TransitionRecord,
@@ -15,8 +16,8 @@ use crate::tables::{
 use crate::wire::{hash, Reader};
 use crate::{
     active_member, AccessList, CertificateAuthority, GenerationRevocation, GraphError, Manifest,
-    Member, MemberRecord, NameEntry, PageAuthority, PageItem, PageKind, Prefix, Region, Relay,
-    Restrictions, RevocationKey, Transition, TransitionKind, VerifiedGraph,
+    Member, MemberRecord, NameEntry, PageAuthority, PageItem, PageKind, PendingSet, Prefix, Region,
+    Relay, Restrictions, RevocationKey, Transition, TransitionKind, VerifiedGraph,
 };
 
 const PAGE_DOMAIN: &[u8] = b"mesh-native/1 page\0";
@@ -65,6 +66,8 @@ pub struct Snapshot {
     loaded: BTreeSet<(PageKind, u16)>,
     /// A listed page proved the signed graph inconsistent after adoption.
     poisoned: bool,
+    /// Restrictions learned from peers and not yet in an adopted graph (§11.7).
+    pending: PendingView,
 }
 
 impl fmt::Debug for Snapshot {
@@ -100,12 +103,13 @@ impl<'a> PageSet<'a> {
         Ok(Self(set))
     }
 
-    fn get(&self, item: &PageItem) -> Option<&'a [u8]> {
+    pub(crate) fn get(&self, item: &PageItem) -> Option<&'a [u8]> {
         self.0.get(&item.hash).copied()
     }
 }
 
-fn page_hash(bytes: &[u8]) -> [u8; 32] {
+/// The hash a manifest lists a page under (§11.2).
+pub fn page_hash(bytes: &[u8]) -> [u8; 32] {
     hash(&[PAGE_DOMAIN, bytes])
 }
 
@@ -223,7 +227,7 @@ impl Snapshot {
         Ok(graph)
     }
 
-    fn empty(manifest: Manifest, requires_root: bool) -> Self {
+    pub(crate) fn empty(manifest: Manifest, requires_root: bool) -> Self {
         Self {
             manifest,
             requires_root,
@@ -244,10 +248,11 @@ impl Snapshot {
             name_pages: BTreeMap::new(),
             loaded: BTreeSet::new(),
             poisoned: false,
+            pending: PendingView::default(),
         }
     }
 
-    fn load_required(
+    pub(crate) fn load_required(
         &mut self,
         item: &PageItem,
         bytes: &[u8],
@@ -702,30 +707,22 @@ impl Snapshot {
         listed
             .into_iter()
             .flat_map(BTreeMap::values)
-            .filter(|record| record.native.is_none() && !record.suspended)
+            .filter(move |record| {
+                let (_, pending) = self.restrictions(record.node_id);
+                record.native.is_none() && !record.suspended && !pending.suspended
+            })
     }
 
     /// `rs_digest` over the items written no later than `rc_version`.
     pub fn baseline_digest(&self, rc_version: u64) -> [u8; 32] {
-        let mut body = Vec::new();
-        let baseline = self
-            .revocations
-            .iter()
-            .filter(|&(_, &since)| since <= rc_version);
-        body.extend_from_slice(&(baseline.clone().count() as u32).to_le_bytes());
-        for (key, &since) in baseline {
-            key.encode(since, &mut body);
-        }
-        let baseline = self
-            .suspensions
-            .iter()
-            .filter(|&(_, &since)| since <= rc_version);
-        body.extend_from_slice(&(baseline.clone().count() as u32).to_le_bytes());
-        for (node_id, since) in baseline {
-            body.extend_from_slice(&node_id.to_le_bytes());
-            body.extend_from_slice(&since.to_le_bytes());
-        }
-        hash(&[RS_DOMAIN, &self.manifest.header().network_id, &body])
+        let network_id = &self.manifest.header().network_id;
+        baseline_digest_of(network_id, rc_version, &self.revocations, &self.suspensions)
+    }
+
+    /// Replaces the pending restrictions of §11.7. They count like adopted ones
+    /// in every authorization and in [`Self::active_members`].
+    pub fn set_pending(&mut self, pending: &PendingSet) {
+        self.pending = pending.view();
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -773,6 +770,32 @@ impl Snapshot {
     }
 }
 
+/// `rs_digest` over the items written no later than `rc_version` (§11.2).
+pub(crate) fn baseline_digest_of(
+    network_id: &[u8; 16],
+    rc_version: u64,
+    revocations: &BTreeMap<RevocationKey, u64>,
+    suspensions: &BTreeMap<u32, u64>,
+) -> [u8; 32] {
+    let mut body = Vec::new();
+    let baseline = revocations
+        .iter()
+        .filter(|&(_, &since)| since <= rc_version);
+    body.extend_from_slice(&(baseline.clone().count() as u32).to_le_bytes());
+    for (key, &since) in baseline {
+        key.encode(since, &mut body);
+    }
+    let baseline = suspensions
+        .iter()
+        .filter(|&(_, &since)| since <= rc_version);
+    body.extend_from_slice(&(baseline.clone().count() as u32).to_le_bytes());
+    for (node_id, since) in baseline {
+        body.extend_from_slice(&node_id.to_le_bytes());
+        body.extend_from_slice(&since.to_le_bytes());
+    }
+    hash(&[RS_DOMAIN, network_id, &body])
+}
+
 impl VerifiedGraph for Snapshot {
     fn network_id(&self) -> &[u8; 16] {
         &self.manifest.header().network_id
@@ -805,8 +828,7 @@ impl VerifiedGraph for Snapshot {
             generation_revocations: &self.generation_revocations[start..end],
             revoked_static_keys: &self.revoked_keys,
         };
-        // Pending items come from revocation notices (§11.7), not from here.
-        (adopted, Restrictions::default())
+        (adopted, self.pending.restrictions(node_id))
     }
 
     fn transitions(&self, node_id: u32) -> &[Transition] {
