@@ -1060,6 +1060,7 @@ mod tests {
         let answer = crate::feature_control_with_mesh_adapter(
             br#"{"cmd":"capabilities","include_mesh_adapter":true}"#,
             false,
+            false,
             Some(&host),
         )
         .unwrap()
