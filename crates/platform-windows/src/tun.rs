@@ -702,14 +702,14 @@ mod native {
 
     use crate::dns_guard::DnsGuard;
     use crate::netsh::{classify_netsh_failure, format_netsh_failure, NetshFailure};
-    use crate::tun_address::{delete_address, other_holder};
+    use crate::tun_address::{add_address, delete_address, other_holder};
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, HANDLE, HMODULE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         CancelMibChangeNotify2, ConvertInterfaceLuidToIndex, CreateIpForwardEntry2,
-        CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
+        DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
         FreeMibTable, GetBestInterfaceEx, GetIpForwardTable2, GetIpInterfaceEntry,
         GetUnicastIpAddressEntry, GetUnicastIpAddressTable, InitializeIpForwardEntry,
         InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, NotifyIpInterfaceChange,
@@ -967,7 +967,7 @@ mod native {
             wait_preferred(&luid, ipv4_sockaddr(settings.ipv4.0))?;
             if let Some((address, prefix)) = settings.ipv6 {
                 configure_interface(&luid, AF_INET6, settings.mtu)?;
-                add_address(&luid, ipv6_sockaddr(address), prefix)?;
+                add_address(&luid, address.into(), ipv6_sockaddr(address), prefix)?;
             }
             if settings.announce_dns {
                 set_dns(interface_index, "ipv4", &settings.dns.to_string())?;
@@ -1078,7 +1078,7 @@ mod native {
                 self.extra_addresses.retain(|kept| *kept != entry);
             }
             for entry in add {
-                add_address(&self.luid, sockaddr_inet(entry.0), entry.1)?;
+                add_address(&self.luid, entry.0, sockaddr_inet(entry.0), entry.1)?;
                 self.extra_addresses.push(entry);
             }
             Ok(())
@@ -1518,20 +1518,6 @@ mod native {
             unsafe { SetIpInterfaceEntry(&mut row) },
             "the TUN adapter settings could not be changed",
         )
-    }
-
-    fn add_address(luid: &NET_LUID_LH, address: SOCKADDR_INET, prefix: u8) -> io::Result<()> {
-        let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { zeroed() };
-        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
-        row.InterfaceLuid = *luid;
-        row.Address = address;
-        row.OnLinkPrefixLength = prefix;
-        row.DadState = IP_DAD_STATE_PREFERRED;
-        let result = unsafe { CreateUnicastIpAddressEntry(&row) };
-        if result == ERROR_OBJECT_ALREADY_EXISTS {
-            return Ok(());
-        }
-        win32(result, "the TUN adapter address could not be set")
     }
 
     fn sockaddr_inet(address: IpAddr) -> SOCKADDR_INET {

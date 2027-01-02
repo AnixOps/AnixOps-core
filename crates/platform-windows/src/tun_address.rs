@@ -1,19 +1,71 @@
-//! Looking up and deleting the unicast addresses of interfaces.
+//! Adding, looking up and deleting the unicast addresses of interfaces.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::null_mut;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceLuidToAlias, DeleteUnicastIpAddressEntry, FreeMibTable,
-    GetUnicastIpAddressTable, InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
-    MIB_UNICASTIPADDRESS_TABLE,
+    ConvertInterfaceLuidToAlias, CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry,
+    FreeMibTable, GetUnicastIpAddressTable, InitializeUnicastIpAddressEntry,
+    MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_FOUND: u32 = 1168;
+const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
+const IP_DAD_STATE_PREFERRED: i32 = 4;
+/// How long an address held by another interface (one still going away) is tried again.
+const ADD_BUDGET: Duration = Duration::from_secs(3);
+const ADD_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Puts an address on the adapter; one it has already is fine.
+///
+/// Windows reports success, or `ERROR_OBJECT_ALREADY_EXISTS`, for an address that another
+/// interface holds and then leaves the adapter without it, so the address table decides.
+pub(crate) fn add_address(
+    luid: &NET_LUID_LH,
+    address: IpAddr,
+    sockaddr: SOCKADDR_INET,
+    prefix: u8,
+) -> io::Result<()> {
+    let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { std::mem::zeroed() };
+    unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+    row.InterfaceLuid = *luid;
+    row.Address = sockaddr;
+    row.OnLinkPrefixLength = prefix;
+    row.DadState = IP_DAD_STATE_PREFERRED;
+    // SAFETY: every bit pattern of the LUID is a valid `u64`.
+    let ours = unsafe { luid.Value };
+    let deadline = Instant::now() + ADD_BUDGET;
+    loop {
+        let result = unsafe { CreateUnicastIpAddressEntry(&row) };
+        if result != 0 && result != ERROR_OBJECT_ALREADY_EXISTS {
+            return Err(io::Error::new(
+                io::Error::from_raw_os_error(result as i32).kind(),
+                format!("the TUN adapter address could not be set (Windows error {result})"),
+            ));
+        }
+        if interfaces_with(address)?
+            .iter()
+            .any(|holder| unsafe { holder.Value } == ours)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let reason = other_holder(luid, address).unwrap_or_else(|| {
+                format!("{address} is not on the adapter (Windows result {result})")
+            });
+            return Err(io::Error::other(format!(
+                "the TUN adapter address could not be set: {reason}"
+            )));
+        }
+        thread::sleep(ADD_RETRY_DELAY);
+    }
+}
 
 /// Deletes an address of the adapter; one that is already gone is fine.
 ///
