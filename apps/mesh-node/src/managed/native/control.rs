@@ -295,8 +295,11 @@ async fn deliver(
     }
 }
 
+/// The adopted graph and its pages by hash.
+type StoredGraph = (NativeAdopted, BTreeMap<[u8; 32], Vec<u8>>);
+
 /// The adopted graph and its pages.
-fn stored_graph(dir: &Path) -> Result<(NativeAdopted, BTreeMap<[u8; 32], Vec<u8>>), NativeError> {
+fn stored_graph(dir: &Path) -> Result<StoredGraph, NativeError> {
     let loaded = NetworkState::open(dir)
         .and_then(|state| state.load())
         .map_err(state_error)?;

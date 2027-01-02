@@ -59,6 +59,9 @@ pub enum StateError {
     IdentityReset,
 }
 
+/// A pinned network id and CA key hash.
+type Pinned = ([u8; 16], [u8; 32]);
+
 impl fmt::Display for StateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -239,7 +242,7 @@ impl NetworkState {
     }
 
     /// The pinned network and CA key hash.
-    fn pinned(&self) -> Result<Option<([u8; 16], [u8; 32])>, StateError> {
+    fn pinned(&self) -> Result<Option<Pinned>, StateError> {
         Ok(self
             .enrollment()?
             .map(|held| (held.network_id, held.ca_key_hash)))
