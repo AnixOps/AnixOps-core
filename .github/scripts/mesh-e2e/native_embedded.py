@@ -385,6 +385,20 @@ def check(lab, processes, host):
         raise LabError(f"the upstream resolver was asked: {asked}")
 
 
+def diagnose(lab):
+    """What the client and the two machines saw, printed before they stop."""
+    for node in lab.nodes:
+        if isinstance(node, Device) and node.process and node.process.poll() is None:
+            try:
+                print(f"device: {node.call({'cmd': 'mesh_status'})}", flush=True)
+                print(f"device counters: {counters(node.machine)}", flush=True)
+            except (LabError, OSError, ValueError) as error:
+                print(f"device: no status: {error}", flush=True)
+    for name, machine in lab.machines.items():
+        listing = machine.exec(["ss", "-uantp"], timeout=30).stdout
+        print(f"--- sockets of {name}\n{listing}", flush=True)
+
+
 def run_scenario(anixcore, host):
     print("=== native embedded", flush=True)
     lab = Lab(anixcore, anixcore=anixcore)
@@ -395,6 +409,7 @@ def run_scenario(anixcore, host):
         failed = False
     finally:
         if failed:
+            diagnose(lab)
             for node in lab.nodes:
                 if isinstance(node, ManagedNode) and node.process and node.process.poll() is None:
                     print(f"{node.name}: {node.call('GET', '/v1/mesh')}", flush=True)
