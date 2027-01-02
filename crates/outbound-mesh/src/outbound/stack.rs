@@ -666,15 +666,16 @@ impl Instance {
             if core.retired {
                 return Err(Failure::Replaced.error());
             }
-            if waits {
+            if core.external && !core.running {
+                return Err(core.failure.unwrap_or(Failure::Stopped).error());
+            }
+            // The key list is not for an engine that holds its own keys.
+            if waits && !core.external {
                 core.failure = Some(Failure::NativeKeysPending);
                 return Err(Failure::NativeKeysPending.error());
             }
             if core.running {
                 return Ok(());
-            }
-            if core.external {
-                return Err(core.failure.unwrap_or(Failure::Stopped).error());
             }
             core.running = true;
             core.run += 1;

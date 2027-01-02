@@ -35,6 +35,8 @@ pub(crate) struct Wanted {
 }
 
 pub(crate) struct Generation {
+    /// The request without the sections.
+    pub whole: Vec<u8>,
     /// The request without the sections and without the active rows.
     pub compat: Vec<u8>,
     pub epoch: String,
@@ -90,9 +92,13 @@ fn row(item: &mut Value, state_dir: Option<&Path>) -> Result<Option<Wanted>, Ref
         .as_ref()
         .zip(state_dir)
         .map(|(id, root)| root.join("native").join(id));
+    // Only `off` leaves the native plane (§13.9).
+    let stored = match &dir {
+        Some(dir) => was_native(dir),
+        None => Ok(false),
+    };
     let Some(mut native) = native else {
-        // Only `off` leaves the native plane (§13.9).
-        if dir.map(|dir| was_native(&dir)).transpose()? == Some(true) {
+        if stored? {
             return Err((
                 "invalid_argument",
                 "native_section_missing: the network runs the native protocol",
@@ -130,6 +136,10 @@ fn row(item: &mut Value, state_dir: Option<&Path>) -> Result<Option<Wanted>, Ref
             "a native network needs its two private keys and node.instance_id",
         ));
     }
+    let section = match section {
+        NativeSection::Preparing(network) if stored? => NativeSection::Active(network),
+        section => section,
+    };
     Ok(Some(Wanted {
         id,
         dir,
@@ -156,6 +166,7 @@ pub(crate) fn split(
         return Ok(None);
     };
     let mut wanted = Vec::new();
+    let mut whole = Vec::new();
     let mut compat = Vec::new();
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
@@ -178,12 +189,16 @@ pub(crate) fn split(
             wanted.push(row);
         }
         if !active {
-            compat.push(item);
+            compat.push(item.clone());
         }
+        whole.push(item);
     }
-    *items = compat;
+    *items = whole;
+    let whole = serde_json::to_vec(&value).map_err(|_| BAD)?;
+    value["networks"] = Value::Array(compat);
     let compat = serde_json::to_vec(&value).map_err(|_| BAD)?;
     Ok(Some(Generation {
+        whole,
         compat,
         epoch,
         expected_revision,

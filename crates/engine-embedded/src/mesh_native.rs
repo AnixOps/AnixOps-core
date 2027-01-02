@@ -188,9 +188,12 @@ impl NativeMeshNetwork {
     }
 
     /// The device's network changed; `local` are its address networks, which
-    /// no route of the mesh may overlap.
-    pub async fn network_changed(&mut self, local: Vec<(std::net::IpAddr, u8)>) {
-        self.device.set_local(local);
+    /// no route of the mesh may overlap, or `None` if they could not be read:
+    /// the last ones stay, and before the first ones nothing is routed.
+    pub async fn network_changed(&mut self, local: Option<Vec<(std::net::IpAddr, u8)>>) {
+        if let Some(local) = local {
+            self.device.set_local(local);
+        }
         if let Some(running) = &self.running {
             let _ = running.jobs.send(Job::NetworkChanged).await;
         }

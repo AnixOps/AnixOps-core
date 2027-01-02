@@ -5,18 +5,22 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use outbound_mesh::control_device::NativeState;
-use outbound_mesh::native_control::NativeSection;
+use outbound_mesh::dns::message::Transport;
 use outbound_mesh::outbound::control;
+use outbound_mesh::outbound::name_book::{NameBook, OutsideNames};
 use outbound_mesh::outbound::snapshot::TUNNEL_DNS_SERVERS;
 use outbound_mesh::IpNet;
 use serde_json::{json, Map, Value};
 
-use super::{MeshBinding, SLOT};
+use super::{lock, MeshBinding, SLOT};
 use crate::mesh_native::{hub, rows};
 
 static BINDINGS: AtomicU64 = AtomicU64::new(1);
+/// One generation at a time, from its check to its start.
+static APPLYING: Mutex<()> = Mutex::new(());
 
 /// The identity of one runtime's binding among the process's.
 pub(super) struct Owner(pub(super) u64);
@@ -97,29 +101,45 @@ impl MeshBinding {
                 "a mesh owner or network conflicts with the managed inventory",
             ));
         }
+        let _applying = lock(&APPLYING);
         // A refused or repeated generation must not move any plane.
         let current = control::parse(br#"{"cmd":"mesh_managed_generation"}"#)?;
         let current = self.run("mesh_managed_generation", current, true);
         let fresh = current["epoch"].as_str() == Some(generation.epoch.as_str())
             && current["revision"].as_u64() == Some(generation.expected_revision);
         if fresh {
+            // The rows that run natively are not in what the compatibility
+            // engine gets: the whole inventory is checked first.
+            let Some(engine) = SLOT.current() else {
+                return Some(error(
+                    "engine_unavailable",
+                    "the mesh engine is not running",
+                ));
+            };
+            let whole = control::parse(&generation.whole)?;
+            let claimed = match control::vet_generation(whole, engine.registry()) {
+                Ok(claimed) => claimed,
+                Err(refusal) => return Some(refusal),
+            };
+            // Captured whatever the start does: what an active network
+            // claims never leaves by another outbound.
+            if !self.captured.write().capture_published(&claimed) {
+                return Some(error(
+                    "resource_exhausted",
+                    "managed tunnel route history is full",
+                ));
+            }
             if let Err(detail) = hub::before_generation(generation.wanted.clone()) {
+                hub::restore();
                 return Some(error("internal", &detail));
             }
         }
         let compat = control::parse(&generation.compat)?;
         let answer = self.run("mesh_apply_managed_generation", compat, true);
         if fresh && answer["ok"] == true {
-            // Captured whatever the start does: what an active network
-            // claims never leaves by another outbound.
-            let claimed: Vec<IpNet> = generation
-                .wanted
-                .iter()
-                .filter(|row| matches!(row.section, NativeSection::Active(_)))
-                .flat_map(|row| row.settings.virtual_subnets())
-                .collect();
-            self.captured.write().capture_published(&claimed);
             hub::after_generation(self.owner.0, generation.wanted);
+        } else if fresh {
+            hub::restore();
         }
         Some(answer)
     }
@@ -138,6 +158,18 @@ impl MeshBinding {
         }
         merge(answer, &report);
         true
+    }
+}
+
+/// The answer to a query for an intranet name, from the native and the other
+/// networks at once: they may share a suffix.
+pub(super) fn answer_dns(native: &[OutsideNames], message: &[u8]) -> Option<Vec<u8>> {
+    match SLOT.current() {
+        Some(engine) => {
+            let names = engine.registry().names();
+            names.answer_with(native, message, Transport::Udp)
+        }
+        None => NameBook::default().answer_with(native, message, Transport::Udp),
     }
 }
 

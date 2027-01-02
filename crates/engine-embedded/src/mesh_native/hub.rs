@@ -15,9 +15,9 @@ use mesh_native_engine::engine::{Policy, PublishedNames, INTERFACE_MTU};
 use mesh_native_engine::exchange::failure;
 use mesh_native_engine::state::{give_up_plane, supply_keys};
 use outbound_mesh::control_device::{NativeFailure, NativeState, NativeStatus};
-use outbound_mesh::dns::message::Transport;
-use outbound_mesh::dns::{answer_from, Names, Outcome};
+use outbound_mesh::dns::Names;
 use outbound_mesh::native_control::{parse_network_id, NativeSection};
+use outbound_mesh::outbound::name_book::OutsideNames;
 use outbound_mesh::outbound::{Instance, MeshOutbound};
 use outbound_mesh::{IpNet, MeshSettings};
 use serde_json::{json, Value};
@@ -27,7 +27,7 @@ use tokio::sync::Mutex;
 use super::rows::{Keys, Wanted};
 use super::tunnel::Device;
 use super::{NativeMeshConfig, NativeMeshNetwork};
-use crate::protect::path_generation;
+use crate::protect::{path_generation, path_moved};
 
 /// Longest a caller waits for the thread of the networks.
 const ANSWER: Duration = Duration::from_secs(30);
@@ -49,6 +49,8 @@ struct Route {
     subnets: Vec<IpNet>,
     device: Device,
     names: PublishedNames,
+    /// Claimed without an instance too; `None` with names off.
+    claimed: Option<OutsideNames>,
     instance: Option<Arc<Instance>>,
 }
 
@@ -92,6 +94,8 @@ struct Hub {
     /// What the status last reported, and its version.
     published: (Vec<IpNet>, Vec<String>),
     version: u64,
+    /// The tunnel of [`OWNER`] runs. Otherwise no engine may: the VPN is off.
+    live: bool,
 }
 
 impl Hub {
@@ -100,6 +104,7 @@ impl Hub {
             entries: BTreeMap::new(),
             published: (Vec::new(), Vec::new()),
             version: 0,
+            live: false,
         }
     }
 
@@ -115,17 +120,25 @@ impl Hub {
                 subnets: entry.settings.virtual_subnets(),
                 device: entry.network.device(),
                 names: entry.network.names(),
+                claimed: OutsideNames::of(&entry.settings),
                 instance: entry.instance.clone(),
             })
             .collect();
         *TABLE.write().unwrap_or_else(PoisonError::into_inner) = routes;
     }
+
+    async fn start_all(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.start().await;
+        }
+        self.publish();
+    }
 }
 
-fn local(settings: &MeshSettings) -> Vec<(IpAddr, u8)> {
-    let networks = crate::mesh::local_networks(&settings.local_addresses());
-    let networks = networks.unwrap_or_default().into_iter();
-    networks.map(|net| (net.address(), net.prefix())).collect()
+fn local(settings: &MeshSettings) -> Option<Vec<(IpAddr, u8)>> {
+    let networks = crate::mesh::local_networks(&settings.local_addresses())?;
+    let networks = networks.iter().map(|net| (net.address(), net.prefix()));
+    Some(networks.collect())
 }
 
 /// A setting the native plane does not carry.
@@ -156,6 +169,12 @@ impl Entry {
             return;
         }
         self.failure = None;
+        // Stored even if the engine cannot run: no later configuration may
+        // put the network back on the compatibility plane by omission.
+        if let Err(error) = self.network.activate() {
+            self.failure = failure("engine_stopped", &error.to_string());
+            return;
+        }
         if let Some(what) = unsupported(&self.settings) {
             self.failure = failure("unsupported", what);
             return;
@@ -191,6 +210,7 @@ impl Entry {
             && self.settings.address == next.settings.address
             && self.settings.address_v6 == next.settings.address_v6
             && Policy::of(&self.settings) == Policy::of(&next.settings)
+            && unsupported(&self.settings) == unsupported(&next.settings)
     }
 
     async fn status(&self) -> NativeStatus {
@@ -225,7 +245,9 @@ fn entry(wanted: Wanted) -> Option<Entry> {
         dir: dir.clone(),
         network_id: network.network_id,
         instance_id: wanted.settings.instance_id.clone().unwrap_or_default(),
-        clock_reliable: || true,
+        // No platform tells a client when its clock was last synchronized
+        // (§11.4 point 3): the bounds for an unproven clock apply.
+        clock_reliable: || false,
     };
     Some(Entry {
         network: NativeMeshNetwork::new(config),
@@ -297,6 +319,7 @@ async fn stop_for(wanted: &[Wanted]) -> Result<(), String> {
 /// Once the compatibility networks took the generation: the native ones.
 async fn start_for(wanted: Vec<Wanted>) {
     let mut hub = HUB.lock().await;
+    hub.live = true;
     let ids: BTreeSet<String> = wanted.iter().map(|row| row.id.clone()).collect();
     hub.entries.retain(|id, _| ids.contains(id));
     for row in wanted {
@@ -368,7 +391,10 @@ pub(crate) struct Report {
 async fn report_for() -> Report {
     let mut hub = HUB.lock().await;
     let mut report = Report::default();
-    for entry in hub.entries.values() {
+    for entry in hub.entries.values_mut() {
+        if entry.instance.is_some() && !entry.network.device().knows_local() {
+            entry.network.network_changed(local(&entry.settings)).await;
+        }
         let status = entry.status().await;
         report
             .networks
@@ -388,14 +414,21 @@ async fn report_for() -> Report {
 
 async fn resume_all() {
     let mut hub = HUB.lock().await;
-    for entry in hub.entries.values_mut() {
-        entry.start().await;
+    hub.live = true;
+    hub.start_all().await;
+}
+
+/// After a generation that was refused once its engines had stopped.
+async fn restore_all() {
+    let mut hub = HUB.lock().await;
+    if hub.live {
+        hub.start_all().await;
     }
-    hub.publish();
 }
 
 async fn halt_all(forget: bool) {
     let mut hub = HUB.lock().await;
+    hub.live = false;
     for entry in hub.entries.values_mut() {
         entry.halt().await;
     }
@@ -407,7 +440,17 @@ async fn halt_all(forget: bool) {
 
 async fn changed() {
     let mut hub = HUB.lock().await;
+    if !hub.live {
+        return;
+    }
     for entry in hub.entries.values_mut() {
+        let ended = entry
+            .instance
+            .as_ref()
+            .is_some_and(|instance| !instance.state().0);
+        if ended {
+            entry.halt().await;
+        }
         if entry.instance.is_none() {
             entry.start().await;
         } else if entry.path != path_generation() {
@@ -421,6 +464,16 @@ async fn changed() {
     hub.publish();
 }
 
+/// Moves the engines to new sockets when the host pins sockets to another
+/// interface, which it may say after the network change itself.
+async fn follow_path() {
+    let mut seen = path_generation();
+    loop {
+        seen = path_moved(seen).await;
+        changed().await;
+    }
+}
+
 fn worker() -> Option<&'static Handle> {
     let made = WORKER.get_or_init(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -432,6 +485,7 @@ fn worker() -> Option<&'static Handle> {
             .name("mesh-native-hub".to_owned())
             .spawn(move || runtime.block_on(std::future::pending::<()>()))
             .ok()?;
+        handle.spawn(follow_path());
         Some(handle)
     });
     made.as_ref()
@@ -454,6 +508,12 @@ fn used() -> bool {
 pub(crate) fn before_generation(wanted: Vec<Wanted>) -> Result<(), String> {
     on(async move { stop_for(&wanted).await })
         .unwrap_or_else(|| Err("the native networks did not answer".to_owned()))
+}
+
+/// The generation was refused after [`before_generation`]: what it stopped
+/// runs again.
+pub(crate) fn restore() {
+    on(restore_all());
 }
 
 pub(crate) fn after_generation(owner: u64, wanted: Vec<Wanted>) {
@@ -487,9 +547,9 @@ pub(crate) fn release(owner: u64) {
     }
 }
 
-/// The user closed the VPN.
-pub(crate) fn close() {
-    if used() {
+/// The user closed the VPN of `owner`.
+pub(crate) fn close(owner: u64) {
+    if used() && OWNER.load(Ordering::SeqCst) == owner {
         on(halt_all(true));
     }
 }
@@ -541,24 +601,21 @@ fn routes() -> Vec<IpNet> {
     routes
 }
 
+/// What every active native network claims among the intranet names, with the
+/// names its engine publishes.
+pub(crate) fn claimed_names() -> Vec<OutsideNames> {
+    table()
+        .iter()
+        .filter_map(|route| Some(route.claimed.as_ref()?.with(route.names())))
+        .collect()
+}
+
 fn match_domains() -> Vec<String> {
     let mut domains = Vec::new();
-    for names in table().iter().filter_map(Route::names) {
-        for domain in names.match_domains() {
-            if !domains.contains(&domain) {
-                domains.push(domain);
-            }
+    for domain in claimed_names().iter().flat_map(OutsideNames::domains) {
+        if !domains.contains(&domain) {
+            domains.push(domain);
         }
     }
     domains
-}
-
-/// The answer to a query for an intranet name of a native network.
-pub(crate) fn answer_dns(message: &[u8]) -> Option<Vec<u8>> {
-    let lists: Vec<Arc<Names>> = table().iter().filter_map(Route::names).collect();
-    let lists: Vec<&Names> = lists.iter().map(Arc::as_ref).collect();
-    match answer_from(&lists, message, Transport::Udp) {
-        Outcome::Answer(answer) => Some(answer),
-        Outcome::NotOurs => None,
-    }
 }

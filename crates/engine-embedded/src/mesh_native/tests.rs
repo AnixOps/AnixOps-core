@@ -107,7 +107,7 @@ fn an_engine_runs_over_the_packet_port_until_the_plane_is_given_up() {
         let status = network.status().await;
         assert_eq!(status.failure.unwrap().code, "certificate_pending");
         assert!(network.routes().is_empty());
-        network.network_changed(Vec::new()).await;
+        network.network_changed(Some(Vec::new())).await;
         network.stop().await;
         assert_eq!(network.status().await.state, NativeState::Failed);
         network.deactivate().await.unwrap();
@@ -115,11 +115,9 @@ fn an_engine_runs_over_the_packet_port_until_the_plane_is_given_up() {
     });
 }
 
-#[test]
-fn the_sections_leave_the_generation_and_active_rows_with_them() {
-    let dir = Dir::new();
-    let row = |id: &str, state: &str| {
-        let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+fn generation(rows: &[(&str, &str)]) -> Vec<u8> {
+    let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    let row = |(id, state): &(&str, &str)| {
         json!({"id": id, "config": {
             "config_version": 1,
             "network": {"name": id, "secret": "0123456789abcdef", "kind": "managed"},
@@ -135,19 +133,66 @@ fn the_sections_leave_the_generation_and_active_rows_with_them() {
             },
         }})
     };
+    let rows: Vec<Value> = rows.iter().map(row).collect();
     let request = json!({
         "cmd": "mesh_apply_managed_generation",
         "epoch": "0".repeat(32),
         "expected_revision": 3,
-        "networks": [row("eu", "active"), row("us", "preparing")],
+        "networks": rows,
     });
-    let request = serde_json::to_vec(&request).unwrap();
-    let generation = rows::split(&request, Some(&dir.0)).unwrap().unwrap();
-    assert_eq!(generation.wanted.len(), 2);
-    assert_eq!(generation.expected_revision, 3);
-    let compat: Value = serde_json::from_slice(&generation.compat).unwrap();
-    assert_eq!(compat["networks"].as_array().unwrap().len(), 1);
-    assert_eq!(compat["networks"][0]["id"], "us");
-    assert!(compat["networks"][0]["config"].get("native").is_none());
+    serde_json::to_vec(&request).unwrap()
+}
+
+/// The IDs of the rows in `request`, none of which has a section.
+fn ids(request: &[u8]) -> Vec<String> {
+    let request: Value = serde_json::from_slice(request).unwrap();
+    let rows = request["networks"].as_array().unwrap().iter();
+    rows.map(|row| {
+        assert!(row["config"].get("native").is_none());
+        row["id"].as_str().unwrap().to_owned()
+    })
+    .collect()
+}
+
+#[test]
+fn the_sections_leave_the_generation_and_active_rows_with_them() {
+    let dir = Dir::new();
+    let request = generation(&[("eu", "active"), ("us", "preparing")]);
+    let split = rows::split(&request, Some(&dir.0)).unwrap().unwrap();
+    assert_eq!(split.wanted.len(), 2);
+    assert_eq!(split.expected_revision, 3);
+    assert_eq!(ids(&split.compat), ["us"]);
+    assert_eq!(ids(&split.whole), ["eu", "us"]);
     assert!(rows::split(&request, None).is_err());
+}
+
+#[test]
+fn only_off_gives_an_active_network_back_to_the_other_plane() {
+    let dir = Dir::new();
+    let mut network = dir.network();
+    network.config.dir = dir.0.join("native").join("eu").join(NETWORK);
+    network.activate().unwrap();
+    let split = |state: &str| {
+        let request = generation(&[("eu", state)]);
+        rows::split(&request, Some(&dir.0)).unwrap().unwrap()
+    };
+    let late = split("preparing");
+    assert!(ids(&late.compat).is_empty());
+    assert!(matches!(
+        late.wanted[0].section,
+        outbound_mesh::native_control::NativeSection::Active(_)
+    ));
+    assert_eq!(ids(&split("off").compat), ["eu"]);
+}
+
+#[test]
+fn no_route_is_installed_before_the_local_networks_are_known() {
+    use mesh_native_engine::engine::Tunnel as _;
+    let device = Device::default();
+    let (_port, mut factory) = device.connect();
+    let tunnel = factory().unwrap();
+    assert!(!device.knows_local());
+    assert!(tunnel.local_networks().is_err());
+    device.set_local(Vec::new());
+    assert!(tunnel.local_networks().unwrap().is_empty());
 }

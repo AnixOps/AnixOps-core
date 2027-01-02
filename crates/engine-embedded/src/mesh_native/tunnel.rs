@@ -21,11 +21,14 @@ pub struct PacketPort {
     pub from_mesh: mpsc::Receiver<Vec<u8>>,
 }
 
+type Networks = Vec<(IpAddr, u8)>;
+
 /// What the host and the engine share across engine restarts.
 #[derive(Clone, Default)]
 pub(super) struct Device {
     routes: Arc<Mutex<BTreeSet<(IpAddr, u8)>>>,
-    local: Arc<Mutex<Vec<(IpAddr, u8)>>>,
+    /// `None` until they could be read.
+    local: Arc<Mutex<Option<Networks>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -37,8 +40,12 @@ impl Device {
         lock(&self.routes).iter().copied().collect()
     }
 
-    pub fn set_local(&self, local: Vec<(IpAddr, u8)>) {
-        *lock(&self.local) = local;
+    pub fn set_local(&self, local: Networks) {
+        *lock(&self.local) = Some(local);
+    }
+
+    pub fn knows_local(&self) -> bool {
+        lock(&self.local).is_some()
     }
 
     /// A new port, and what makes the engine's side of it at every start.
@@ -102,7 +109,9 @@ impl Tunnel for PacketTunnel {
     }
 
     fn local_networks(&self) -> io::Result<Vec<(IpAddr, u8)>> {
-        Ok(lock(&self.device.local).clone())
+        // Without them no route may be installed.
+        let local = lock(&self.device.local).clone();
+        local.ok_or_else(|| io::Error::other("the device's networks are not known yet"))
     }
 
     fn foreign_routes(&self) -> io::Result<Vec<IpNet>> {

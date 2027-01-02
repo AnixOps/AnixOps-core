@@ -225,8 +225,11 @@ impl MeshBinding {
         self.answers_dns.store(true, Ordering::SeqCst);
         Some(Arc::new(|message: &[u8]| {
             #[cfg(feature = "mesh-native")]
-            if let Some(answer) = crate::mesh_native::hub::answer_dns(message) {
-                return Some(answer);
+            {
+                let claimed = crate::mesh_native::hub::claimed_names();
+                if !claimed.is_empty() {
+                    return native::answer_dns(&claimed, message);
+                }
             }
             SLOT.current()?
                 .registry()
@@ -281,7 +284,7 @@ impl MeshBinding {
                 hold.close();
             }
             #[cfg(feature = "mesh-native")]
-            crate::mesh_native::hub::close();
+            crate::mesh_native::hub::close(self.owner.0);
             let stopped = SLOT.current().is_none();
             return Some(encode(&json!({"ok": true, "stopped": stopped})));
         }

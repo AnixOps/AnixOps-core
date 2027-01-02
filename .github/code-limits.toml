@@ -334,13 +334,13 @@ deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/outbound-mesh/src/outbound/control.rs"
-baseline = 1813
+baseline = 1783
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 
 [[oversize]]
 path = "crates/outbound-mesh/src/outbound/registry.rs"
-baseline = 2409
+baseline = 2345
 owner = "kalijerry"
 deadline = "kernel 1.0.0"
 

@@ -66,3 +66,43 @@ async fn carry(
         instance.stopped(1, Failure::Stopped);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_key_list_of_the_other_plane_does_not_hold_it_back() {
+        let config: crate::MeshConfig = serde_json::from_value(json!({
+            "config_version": 1,
+            "network": {
+                "name": "eu", "secret": "s3cr3t", "kind": "managed", "native_keys": [],
+            },
+            "node": {"address": "10.82.0.2/24", "role": "access"},
+            "peers": [{"server": "127.0.0.1", "port": 1}],
+        }))
+        .unwrap();
+        let settings = config.validate().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (to_mesh, _sent) = mpsc::channel(8);
+            let (arrives, from_mesh) = mpsc::channel(8);
+            let handle = tokio::runtime::Handle::current();
+            let instance = Instance::over_channels(settings, to_mesh, from_mesh, &handle).unwrap();
+            instance.ensure_running().unwrap();
+            assert!(instance.state().0);
+            // The engine ended: no driver takes its place.
+            drop(arrives);
+            while instance.state().0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(instance.ensure_running().is_err());
+            assert!(!instance.state().0);
+        });
+    }
+}
