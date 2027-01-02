@@ -426,3 +426,12 @@ epoch 和确认只保留在组网引擎存活期间。引擎重启后，调用�
 并保证旧回调与旧路由设置均已失效。若旧设置仍可能捕获数据包，
 新运行时须先接管旧范围的保留状态。现有接口未提供该确认或交接，
 因此该功能仍待平台集成，未公布能力标志。
+
+## 原生协议的接入约定（规划，尚未实现）
+
+规则见 [`mesh-native.md`](../protocols/mesh-native.md) §2.9、§13.9；字段、命令、失败码与样例以 anix-control `docs/design/mesh-regions/agent-contract.md` 第 7 节和 `contracts/agent/v1/mesh-native.json` 为准，内核测试引用同一份样例。
+
+- 能力名 `mesh_native_protocol_v1`：anixcore 列在 `GET /v1/status` 的 `features`，嵌入式引擎列在 `capabilities.mesh_features`。只在编入 cargo feature `mesh-native` 且运行时允许时列出。`mesh_native_keys` 指兼容协议的准入清单，与它无关。
+- 受管网络项增加 `native` 节；未列出能力的内核照旧因未知字段拒绝整份配置。网络项的其余字段不变。
+- 状态 `active` 期间，同一网络项里的 `secret` 与 `native_keys` 只保存，不启动兼容平面；只有显式的 `"state": "off"` 恢复它。
+- 状态见 [`mesh-status.md`](mesh-status.md)「原生协议状态」。
