@@ -54,6 +54,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             return false;
         }
         self.routes.remove(&node);
+        self.detours.remove(&node);
+        self.drop_dials(env.now, node);
         if let Some(peer) = self.peers.get_mut(node) {
             for meta in peer.meta.values_mut() {
                 if meta.link.path().stream().is_none() {
@@ -70,13 +72,22 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         true
     }
 
-    /// Sends the session with `node` through `hop` again (§8.7 point 2).
+    /// Sends the session with `node` through `hop` again (§8.7 point 2). Refused
+    /// while TCP carries it: that session cannot move into frames (§7.2 point
+    /// 8), and the path it replaced is no reason to give it up.
     pub fn use_relay(&mut self, env: &mut Env<'_>, node: u32, hop: u32) -> bool {
         if !self.may_route(node, hop) {
             return false;
         }
         self.close_expired(env.now, node);
+        let current = self.current_path(env.now, node);
+        if current.is_some_and(|path| path.stream().is_some()) {
+            return false;
+        }
         self.routes.insert(node, hop);
+        self.detours.remove(&node);
+        self.drop_dials(env.now, node);
+        self.close_where(env.now, node, |link| link.path().stream().is_some());
         if let Some(peer) = self.peers.get_mut(node) {
             for (&index, meta) in &mut peer.meta {
                 if matches!(meta.link, SessionLink::Direct(_)) {

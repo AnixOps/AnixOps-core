@@ -15,6 +15,8 @@ use crate::SourceIndex;
 
 /// The `carrier` value of a UDP endpoint in the graph (§11.2).
 const UDP_CARRIER: u8 = 1;
+/// The same for TCP.
+const TCP_CARRIER: u8 = 2;
 /// The `border` bit of a certificate role (§2.3).
 const BORDER_ROLE: u8 = 0x04;
 
@@ -67,6 +69,15 @@ pub trait PeerDirectory {
     fn now(&self, wall: WallTime, monotonic: MonoMs) -> WallTime;
     /// An enabled native member.
     fn peer(&self, node_id: u32) -> Option<PeerRecord>;
+    /// Where the member listens for TCP. With it the manager races TCP against
+    /// UDP and falls back to it on its own (§7.6); without it only
+    /// `Manager::connect_tcp` opens connections.
+    fn tcp_endpoint(&self, _node_id: u32) -> Option<SocketAddr> {
+        None
+    }
+    /// Whether the member may forward frames for others: any role but an access
+    /// node (§9.1). False for a member that is not loaded.
+    fn may_relay(&self, node_id: u32) -> bool;
     /// The sender of an inbound handshake, among loaded members only.
     fn node_by_static_key(&self, static_public: &[u8; 32]) -> Option<u32>;
     /// Every check of §3.8.
@@ -196,6 +207,12 @@ impl GraphDirectory {
         (record.native.is_some() && self.active.contains(&node_id)).then_some(record)
     }
 
+    /// Whether `address` belongs to a compatibility-only member.
+    #[cfg(feature = "routing")]
+    pub(crate) fn is_compatibility(&self, address: IpAddr) -> bool {
+        self.compatibility.contains(&address)
+    }
+
     fn in_other_region(&self, address: IpAddr) -> bool {
         let own = self.snapshot.network_id();
         self.snapshot
@@ -228,6 +245,20 @@ impl PeerDirectory for GraphDirectory {
             static_public: native.static_pub,
             endpoint: self.udp_endpoint(record),
         })
+    }
+
+    fn tcp_endpoint(&self, node_id: u32) -> Option<SocketAddr> {
+        self.record(node_id)?
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.carrier == TCP_CARRIER)
+            .find_map(socket_address)
+    }
+
+    fn may_relay(&self, node_id: u32) -> bool {
+        self.record(node_id)
+            .and_then(|record| record.native.as_ref())
+            .is_some_and(|native| native.role != Role::Access)
     }
 
     fn node_by_static_key(&self, static_public: &[u8; 32]) -> Option<u32> {

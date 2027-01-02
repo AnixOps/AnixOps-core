@@ -3,6 +3,8 @@
 
 use mesh_native_core::MonoMs;
 
+pub(crate) const PATH_PROBE: u8 = 0x21;
+pub(crate) const PATH_PROBE_ACK: u8 = 0x22;
 pub(crate) const ADDR_PING: u8 = 0x27;
 pub(crate) const ADDR_PONG: u8 = 0x28;
 pub(crate) const SESSION_CLOSE: u8 = 0x70;
@@ -30,7 +32,7 @@ pub(crate) fn scope(msg_type: u8) -> Option<Scope> {
         0x01 | 0x02 | 0x10..=0x12 | 0x25 | 0x26 | 0x40..=0x42 | 0x50 | 0x51 | 0x60..=0x65 => {
             Some(Scope::Link)
         }
-        0x21 | 0x22 | 0x30 => Some(Scope::EndToEnd),
+        PATH_PROBE | PATH_PROBE_ACK | 0x30 => Some(Scope::EndToEnd),
         ADDR_PING | ADDR_PONG | SESSION_CLOSE => Some(Scope::Session),
         _ => None,
     }

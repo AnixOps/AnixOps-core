@@ -8,6 +8,8 @@ use mesh_native_core::admission::limits::InitiationPermit;
 use mesh_native_core::admission::InitiatorCookie;
 use mesh_native_core::data::EndpointTracker;
 use mesh_native_core::handshake::Initiator;
+#[cfg(feature = "tcp")]
+use mesh_native_core::session::Carrier;
 use mesh_native_core::session::{IndexReservation, PeerSessions, Retry, RetryMessageId, Slot};
 use mesh_native_core::MonoMs;
 use mesh_native_driver::limits::PendingPackets;
@@ -17,10 +19,32 @@ use crate::control::Budget;
 use crate::link::ConnectionId;
 use crate::link::Path;
 use crate::nat::ReplyWindow;
-use crate::{NodeConfig, PeerGrant};
+use crate::{NodeConfig, PathKind, PeerGrant};
 
 /// Sessions close this long after the certificate expires (§2.5).
 const EXPIRY_GRACE_SECS: u64 = 300;
+/// A standby has to be the cheaper one this long before it takes over (§7.6).
+#[cfg(feature = "tcp")]
+pub(crate) const BETTER_MS: u64 = 5_000;
+
+/// A handshake over TCP beside the datagram one of the same window (§7.6).
+#[cfg(feature = "tcp")]
+pub(crate) struct Race<'key> {
+    /// When to dial, until dialled.
+    pub due: Option<MonoMs>,
+    pub connection: Option<ConnectionId>,
+    /// Its outstanding message 1.
+    pub pending: Option<Pending<'key>>,
+    pub permit: Option<InitiationPermit>,
+}
+
+/// Data went out on the current carrier and nothing came back yet.
+#[cfg(feature = "tcp")]
+#[derive(Clone, Copy)]
+pub(crate) struct Watch {
+    pub since: MonoMs,
+    pub next: MonoMs,
+}
 
 /// How a session was set up, which is where it sends without a configured
 /// next hop.
@@ -98,6 +122,16 @@ pub(crate) struct SessionMeta {
     pub ends: MonoMs,
     /// AddrPong budget of this session (§8.1A).
     pongs: ReplyWindow,
+    /// When the session was set up.
+    #[cfg(feature = "tcp")]
+    pub installed: MonoMs,
+    /// The carrier class whose standby slot it takes. Its path can move between
+    /// a relay and a direct address later, the slot does not.
+    #[cfg(feature = "tcp")]
+    pub slot: Carrier,
+    /// The handshake's round trip, for the cost of §10.5.
+    #[cfg(feature = "tcp")]
+    pub rtt_ms: u32,
 }
 
 impl SessionMeta {
@@ -114,12 +148,24 @@ impl SessionMeta {
             .saturating_add(EXPIRY_GRACE_SECS)
             .saturating_sub(now_secs);
         Self {
+            #[cfg(feature = "tcp")]
+            slot: link.path().session(),
             ends: MonoMs(now.0.saturating_add(left.saturating_mul(1000))),
             link,
             grant,
             reportable,
             pongs: ReplyWindow::default(),
+            #[cfg(feature = "tcp")]
+            installed: now,
+            #[cfg(feature = "tcp")]
+            rtt_ms: 0,
         }
+    }
+
+    /// Takes the time since `since` as this session's round trip.
+    #[cfg(feature = "tcp")]
+    pub fn measured(&mut self, now: MonoMs, since: MonoMs) {
+        self.rtt_ms = u32::try_from(now.0.saturating_sub(since.0)).unwrap_or(u32::MAX);
     }
 
     /// Charges one AddrPong for `tx_id` if the budget allows it.
@@ -151,6 +197,22 @@ pub(crate) struct Peer<'key> {
     pub endpoint: Option<SocketAddr>,
     /// The last inner packet to or from this peer.
     pub last_data: Option<MonoMs>,
+    /// The path last reported to the host.
+    pub reported: PathKind,
+    #[cfg(feature = "tcp")]
+    pub race: Option<Race<'key>>,
+    #[cfg(feature = "tcp")]
+    pub watch: Option<Watch>,
+    /// A cheaper standby carrier, and since when it has been one.
+    #[cfg(feature = "tcp")]
+    pub better: Option<(Carrier, MonoMs)>,
+    /// No fallback to TCP before this, after a connection that never worked.
+    #[cfg(feature = "tcp")]
+    pub dial_after: MonoMs,
+    /// No rekey over UDP beside TCP before this, after UDP let handshakes
+    /// through but no data.
+    #[cfg(feature = "tcp")]
+    pub udp_after: MonoMs,
     /// The last authenticated datagram straight from this peer.
     pub direct_heard: Option<MonoMs>,
     /// The link peer its packets last came through, and when.
@@ -165,7 +227,7 @@ pub(crate) struct Peer<'key> {
     touched: bool,
 }
 
-impl Peer<'_> {
+impl<'key> Peer<'key> {
     pub fn new(config: &NodeConfig) -> Option<Self> {
         Some(Self {
             sessions: PeerSessions::new(config.persistent_keepalive_secs)?,
@@ -183,6 +245,17 @@ impl Peer<'_> {
             control: Budget::default(),
             endpoint: None,
             last_data: None,
+            reported: PathKind::default(),
+            #[cfg(feature = "tcp")]
+            race: None,
+            #[cfg(feature = "tcp")]
+            watch: None,
+            #[cfg(feature = "tcp")]
+            better: None,
+            #[cfg(feature = "tcp")]
+            dial_after: MonoMs::default(),
+            #[cfg(feature = "tcp")]
+            udp_after: MonoMs::default(),
             direct_heard: None,
             relay_heard: None,
             window_ends: MonoMs::default(),
@@ -225,6 +298,74 @@ impl Peer<'_> {
         self.retry.cancel();
         self.pending = None;
         drop(self.permit.take());
+        #[cfg(feature = "tcp")]
+        {
+            self.race = None;
+        }
+    }
+
+    /// The outstanding message 1s, that of the window and the one beside it.
+    #[cfg(feature = "tcp")]
+    pub fn outstanding(&self) -> impl Iterator<Item = &Pending<'key>> {
+        let raced = self.race.as_ref().and_then(|race| race.pending.as_ref());
+        self.pending.iter().chain(raced)
+    }
+
+    /// Where that message 1 is kept.
+    pub fn slot_for(&mut self, index: NonZeroU32) -> Option<&mut Option<Pending<'key>>> {
+        let holds = |slot: &Option<Pending<'_>>| {
+            slot.as_ref()
+                .is_some_and(|pending| pending.reservation.index() == index)
+        };
+        if holds(&self.pending) {
+            return Some(&mut self.pending);
+        }
+        #[cfg(feature = "tcp")]
+        if let Some(race) = &mut self.race {
+            if holds(&race.pending) {
+                return Some(&mut race.pending);
+            }
+        }
+        None
+    }
+
+    /// Whether a message 2 still counts. The first of a window ends its retries
+    /// and its other handshakes send nothing more, but their answers are taken
+    /// as standby sessions until the window would have ended (§7.6).
+    pub fn take_completion(&mut self, now: MonoMs) -> bool {
+        if self.retry.message_id().is_none() {
+            return now <= self.window_ends;
+        }
+        if !self.retry.complete(now) {
+            return false;
+        }
+        self.permit = None;
+        #[cfg(feature = "tcp")]
+        if let Some(race) = &mut self.race {
+            race.due = None;
+            race.permit = None;
+            // Nothing went over TCP yet: that handshake is dropped.
+            if race.pending.is_none() {
+                self.race = None;
+            }
+        }
+        true
+    }
+
+    /// The earliest of the timers of §7.6.
+    #[cfg(feature = "tcp")]
+    fn path_deadline(&self) -> Option<MonoMs> {
+        let dial = self.race.as_ref().and_then(|race| race.due);
+        let watch = self.watch.map(|watch| watch.next);
+        let better = self
+            .better
+            .map(|(_, since)| MonoMs(since.0.saturating_add(BETTER_MS)));
+        dial.into_iter().chain(watch).chain(better).min()
+    }
+
+    #[cfg(not(feature = "tcp"))]
+    fn path_deadline(&self) -> Option<MonoMs> {
+        None
     }
 
     /// Wants a session but has no attempt window open.
@@ -252,6 +393,7 @@ impl Peer<'_> {
             self.sessions.next_deadline(),
             start,
             expiry,
+            self.path_deadline(),
         ]
         .into_iter()
         .flatten()

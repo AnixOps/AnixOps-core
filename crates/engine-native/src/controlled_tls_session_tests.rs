@@ -37,6 +37,7 @@ fn controlled_tls_connect_session_bounds_persistent_exchanges_over_live_sockets(
     let _ = std::fs::remove_dir_all(&script_runtime_root);
     std::fs::create_dir_all(&script_runtime_root)
         .expect("controlled TLS script runtime directory should be created");
+    let runner_path = write_traced_runner(&script_runtime_root);
     let script_url = "https://scripts.networkcore.test/controlled-tls.js".to_string();
     let mut script_assets = BTreeMap::new();
     script_assets.insert(
@@ -67,10 +68,7 @@ fn controlled_tls_connect_session_bounds_persistent_exchanges_over_live_sockets(
     .with_node_script_executor(NativeNodeScriptExecutor::new(
         NativeNodeScriptRuntimeConfig {
             node_binary: "node".to_string(),
-            runner_path: format!(
-                "{}/../../third_party/mitm_anixops/mitm_anixops/e2e/script_runtime/anixops_runner.js",
-                env!("CARGO_MANIFEST_DIR")
-            ),
+            runner_path,
             script_assets,
             persistent_store_path: Some(
                 script_runtime_root.join("store.json").display().to_string(),
@@ -229,7 +227,7 @@ fn controlled_tls_connect_session_bounds_persistent_exchanges_over_live_sockets(
         .request
         .expect("test CONNECT request should parse");
     let exchanges_done = Arc::new(AtomicBool::new(false));
-    let stall_watch = spawn_script_stall_watch(exchanges_done.clone());
+    let stall_watch = spawn_script_stall_watch(exchanges_done.clone(), script_runtime_root.clone());
     let (exchange_completed, diagnostics) = run_controlled_tls_connect_http_exchange(
         &proxy_stream,
         outbound_stream,
@@ -245,7 +243,14 @@ fn controlled_tls_connect_session_bounds_persistent_exchanges_over_live_sockets(
     // runner of the first request script did not exit within the script
     // budget (5 s, later 20 s), while passing runs finish every exchange in
     // under 1 s and 2 000 isolated spawns never took over 1 s. The stall
-    // watch above prints the runner's process state when it happens again.
+    // watch above prints the runner's trace, the script store and the process
+    // state when it happens again.
+    if !exchange_completed {
+        eprintln!(
+            "script runtime directory after the failed exchange:\n{}",
+            script_runtime_directory_dump(&script_runtime_root)
+        );
+    }
     assert!(exchange_completed, "diagnostics: {diagnostics:#?}");
     assert!(diagnostics.iter().any(|diagnostic| {
         diagnostic.code == ENGINE_NATIVE_RUNTIME_HTTP_PROXY_TLS_SESSION_DECRYPTION_READY_CODE
@@ -632,6 +637,70 @@ impl MitmPluginService for ControlledTlsScriptDispatchingMitmPluginService {
     }
 }
 
+/// Writes a wrapper that loads the real runner and appends its start, stdout,
+/// stderr and exit to `runner-<pid>.log` beside the store. The executor
+/// discards stderr, and stdout too on timeout, so this is what tells a stall
+/// before the runner loaded (no log) from one inside the script or at exit.
+fn write_traced_runner(root: &std::path::Path) -> String {
+    let runner = serde_json::to_string(&format!(
+        "{}/../../third_party/mitm_anixops/mitm_anixops/e2e/script_runtime/anixops_runner.js",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("test runner path should encode as a JavaScript string");
+    let source = r#"const fs = require("node:fs");
+const log = `${__dirname}/runner-${process.pid}.log`;
+const trace = (line) => {
+  try {
+    fs.appendFileSync(log, `${process.uptime().toFixed(3)}s ${line}\n`);
+  } catch {}
+};
+trace(`started, phase ${process.argv[process.argv.indexOf("--phase") + 1]}`);
+for (const name of ["stdout", "stderr"]) {
+  const stream = process[name];
+  const write = stream.write.bind(stream);
+  stream.write = (chunk, ...rest) => {
+    trace(`${name}: ${String(chunk).trimEnd()}`);
+    return write(chunk, ...rest);
+  };
+}
+process.on("beforeExit", () => trace("before exit"));
+process.on("exit", (code) => trace(`exit ${code}`));
+"#;
+    let path = root.join("traced-runner.cjs");
+    std::fs::write(&path, format!("{source}require({runner});\n"))
+        .expect("test runner wrapper should be written");
+    path.display().to_string()
+}
+
+/// Every file the script runners left in the runtime directory: the store,
+/// unfinished store writes and the runner traces.
+fn script_runtime_directory_dump(root: &std::path::Path) -> String {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => return format!("script runtime directory listing failed: {error}"),
+    };
+    let mut files = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+        .iter()
+        .map(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            match std::fs::read(path) {
+                Ok(_) if name == "traced-runner.cjs" => name.into_owned(),
+                Ok(bytes) => format!(
+                    "{name} ({} bytes):\n{}",
+                    bytes.len(),
+                    String::from_utf8_lossy(&bytes)
+                ),
+                Err(error) => format!("{name}: read failed: {error}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Prints the state of the test process's children once if the scripted
 /// exchanges are still running after 3 s (a passing run needs under 1 s), so
 /// a stalled script runner leaves evidence. A PowerShell snapshot can itself
@@ -639,11 +708,19 @@ impl MitmPluginService for ControlledTlsScriptDispatchingMitmPluginService {
 /// 50102454407 printed one that finished after the script had been killed),
 /// so a quick `tasklist` listing is taken first and every snapshot reports
 /// when it started and finished.
-fn spawn_script_stall_watch(done: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+fn spawn_script_stall_watch(
+    done: Arc<AtomicBool>,
+    script_runtime_root: std::path::PathBuf,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let started = Instant::now();
         while !done.load(Ordering::SeqCst) {
             if started.elapsed() >= Duration::from_secs(3) {
+                eprintln!(
+                    "script stall watch: script runtime directory at {:?}:\n{}",
+                    started.elapsed(),
+                    script_runtime_directory_dump(&script_runtime_root),
+                );
                 eprintln!(
                     "script stall watch: exchanges still running at {:?}\nquick listing:\n{}\nlisting took until {:?}",
                     started.elapsed(),

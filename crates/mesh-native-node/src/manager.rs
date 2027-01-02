@@ -4,12 +4,18 @@ mod data;
 mod direct;
 mod initiator;
 mod path;
+#[cfg(feature = "tcp")]
+mod race;
 mod relay;
 mod responder;
 #[cfg(feature = "tcp")]
+mod select;
+#[cfg(feature = "source-route")]
+mod source_route;
+#[cfg(feature = "tcp")]
 mod stream;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 
@@ -66,7 +72,13 @@ pub struct Manager<'key, D> {
     peers: Peers<'key>,
     /// The next hop of each destination reached through one.
     routes: BTreeMap<u32, u32>,
+    /// Destinations given a next hop while their direct link was in use: path
+    /// switching leaves those alone (§8.7).
+    detours: BTreeSet<u32>,
     link_drops: [u64; LINK_DROPS],
+    /// The configured source routes of this node's own packets (§6).
+    #[cfg(feature = "source-route")]
+    source_paths: crate::source_route::SourceTable,
     /// Replies other nodes may trigger (§8.8).
     replies: ResponseBudget,
     /// The last inner packet of any peer.
@@ -116,7 +128,10 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             local: local_policy(&directory, identity),
             peers: Peers::default(),
             routes: BTreeMap::new(),
+            detours: BTreeSet::new(),
             link_drops: [0; LINK_DROPS],
+            #[cfg(feature = "source-route")]
+            source_paths: Default::default(),
             replies: ResponseBudget::new(config.probe),
             latest_data: None,
             #[cfg(feature = "tcp")]
@@ -211,8 +226,11 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         self.directory.fill_sources(&mut self.sources);
         self.local = local_policy(&self.directory, self.identity);
         let directory = &self.directory;
-        self.routes
-            .retain(|&node, hop| directory.peer(node).is_some() && directory.peer(*hop).is_some());
+        self.routes.retain(|&node, hop| {
+            directory.peer(node).is_some()
+                && directory.peer(*hop).is_some()
+                && directory.may_relay(*hop)
+        });
         for node in self.peers.nodes() {
             let listed = self.directory.peer(node).is_some();
             let Some(peer) = self.peers.get_mut(node) else {
@@ -232,9 +250,13 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             for index in revoked {
                 peer.sessions.invalidate(index);
             }
-            // Nothing can leave through a next hop that is gone.
+            // Nothing can leave through a next hop that is gone or became an
+            // access node.
             for (&index, meta) in &peer.meta {
-                if matches!(meta.link, SessionLink::Relayed(hop) if directory.peer(hop).is_none()) {
+                let SessionLink::Relayed(hop) = meta.link else {
+                    continue;
+                };
+                if directory.peer(hop).is_none() || !directory.may_relay(hop) {
                     peer.sessions.invalidate(index);
                 }
             }
@@ -329,8 +351,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         true
     }
 
-    /// Forgets released slots, reports the others' endpoints and closes a
-    /// dialled connection that has no session left.
+    /// Forgets released slots, reports the others' endpoints and the path in
+    /// use, and closes a dialled connection that has no session left.
     fn settle(&mut self, now: MonoMs, node: u32) {
         let Some(peer) = self.peers.get_mut(node) else {
             return;
@@ -359,6 +381,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             self.sources.remove_session(index);
         }
         self.drop_spent(now, node);
+        self.note_better(now, node);
+        self.report_path(now, node);
     }
 
     fn transmit(&mut self, to: SocketAddr, datagram: Vec<u8>) {

@@ -20,9 +20,15 @@ fn a_child_process_is_read_exactly() {
     let exe = info.exe.unwrap().to_ascii_lowercase();
     assert!(exe.ends_with(r"\cmd.exe"), "{exe}");
     assert_eq!(info.argv[1..], ["/d", "/c", "ping -n 30 127.0.0.1 >nul"]);
-    assert!(info
-        .environ
-        .contains(&("MESH_NODE_TEST".to_string(), "a b=c".to_string())));
+    assert!(
+        info.environ
+            .contains(&("MESH_NODE_TEST".to_string(), "a b=c".to_string())),
+        "names read: {:?}",
+        info.environ
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    );
     let cwd = info.cwd.unwrap().to_ascii_lowercase();
     let expected = dir.display().to_string().to_ascii_lowercase();
     assert_eq!(cwd.trim_end_matches('\\'), expected.trim_end_matches('\\'));

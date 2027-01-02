@@ -7,9 +7,25 @@ const HEADER_LEN: usize = 12;
 const MAX_ROUTE: usize = 6;
 /// `ttl` of a frame sent without a source route.
 pub(crate) const INITIAL_TTL: u8 = 8;
+/// A received `ttl` above this counts as this (§5.2).
+const MAX_TTL: u8 = 24;
 
 /// Bytes a frame without a source route adds to its payload.
 pub(crate) const OVERHEAD: usize = HEADER_LEN;
+
+/// `ttl` of a frame through `waypoints` of them (§6.2 point 4).
+#[cfg(feature = "source-route")]
+pub(crate) fn routed_ttl(waypoints: usize) -> u8 {
+    let hops = waypoints.saturating_add(1).saturating_mul(3);
+    u8::try_from(hops.clamp(8, usize::from(MAX_TTL))).unwrap_or(MAX_TTL)
+}
+
+/// Takes one hop off the `ttl` of a frame that is forwarded.
+pub(crate) fn lower_ttl(frame: &mut [u8]) {
+    if let Some(ttl) = frame.get_mut(1) {
+        *ttl = (*ttl).min(MAX_TTL).saturating_sub(1);
+    }
+}
 
 /// A structurally valid forwarding frame, borrowed from the bytes it came in.
 /// Nothing in it is authenticated beyond the link session that carried it.
@@ -82,6 +98,27 @@ impl<'a> Frame<'a> {
         })
     }
 
+    /// A source-routed frame as its originator sends it. At most six
+    /// waypoints.
+    #[cfg(feature = "source-route")]
+    pub(crate) fn encode_routed(
+        src_node: u32,
+        dst_node: u32,
+        via: &[u32],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let route_len = u8::try_from(via.len()).unwrap_or(u8::MAX);
+        let mut frame = Vec::with_capacity(HEADER_LEN + via.len() * 4 + payload.len());
+        frame.extend_from_slice(&[VERSION, routed_ttl(via.len()), route_len, 0]);
+        frame.extend_from_slice(&src_node.to_le_bytes());
+        frame.extend_from_slice(&dst_node.to_le_bytes());
+        for waypoint in via {
+            frame.extend_from_slice(&waypoint.to_le_bytes());
+        }
+        frame.extend_from_slice(payload);
+        frame
+    }
+
     /// A frame without a source route, as its source sends it.
     pub(crate) fn encode(src_node: u32, dst_node: u32, payload: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
@@ -90,5 +127,19 @@ impl<'a> Frame<'a> {
         frame.extend_from_slice(&dst_node.to_le_bytes());
         frame.extend_from_slice(payload);
         frame
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lower_ttl;
+
+    #[test]
+    fn a_large_ttl_is_cut_before_it_is_lowered() {
+        for (received, sent) in [(2, 1), (24, 23), (25, 23), (u8::MAX, 23)] {
+            let mut frame = [1, received];
+            lower_ttl(&mut frame);
+            assert_eq!(frame[1], sent);
+        }
     }
 }

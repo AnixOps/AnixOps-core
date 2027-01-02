@@ -2,14 +2,57 @@
 
 use mesh_native_core::session::Slot;
 use mesh_native_core::MonoMs;
+#[cfg(not(feature = "tcp"))]
+use std::num::NonZeroU32;
 
 use super::Manager;
 use crate::link::Path;
+#[cfg(feature = "routing")]
+use crate::routing::LinkCarrier;
 #[cfg(not(feature = "tcp"))]
 use crate::Env;
-use crate::PeerDirectory;
+use crate::{Event, PathKind, PeerDirectory};
 
 impl<D: PeerDirectory> Manager<'_, D> {
+    /// What carries the current link session with `node`; `None` without one.
+    #[cfg(feature = "routing")]
+    pub fn link_carrier(&mut self, now: MonoMs, node: u32) -> Option<LinkCarrier> {
+        match self.current_path(now, node)? {
+            Path::Udp(_) => Some(LinkCarrier::Udp),
+            Path::Via(_) => None,
+            #[cfg(feature = "tcp")]
+            Path::Stream(..) => Some(LinkCarrier::Tcp),
+        }
+    }
+
+    /// Tells the host when the packets for `node` take another way (§7.6
+    /// point 5).
+    pub(super) fn report_path(&mut self, now: MonoMs, node: u32) {
+        let Some(current) = self.current_path(now, node) else {
+            return;
+        };
+        let path = match (self.next_hop(now, node), current) {
+            (Some(_), _) | (None, Path::Via(_)) => PathKind::Relay,
+            (None, Path::Udp(_)) => PathKind::Udp,
+            #[cfg(feature = "tcp")]
+            (None, Path::Stream(..)) => PathKind::Tcp,
+        };
+        let Some(peer) = self.peers.get_mut(node) else {
+            return;
+        };
+        if peer.reported != path {
+            peer.reported = path;
+            self.event(Event::PathChanged { peer: node, path });
+        }
+    }
+
+    /// The datagram budget towards the link peer `node`.
+    pub(super) fn carrier_mtu(&mut self, now: MonoMs, node: u32) -> usize {
+        let configured = self.config.datagram_mtu;
+        self.current_path(now, node)
+            .map_or(configured, |path| path.datagram_mtu(configured))
+    }
+
     /// The path of the current session with `node`.
     pub(super) fn current_path(&mut self, now: MonoMs, node: u32) -> Option<Path> {
         let peer = self.peers.get_mut(node)?;
@@ -42,6 +85,45 @@ impl<D: PeerDirectory> Manager<'_, D> {
     pub(super) fn drop_spent(&mut self, _now: MonoMs, _node: u32) {}
 
     pub(super) fn tick_streams(&mut self, _env: &mut Env<'_>) {}
+
+    pub(super) fn dial_only(&mut self, _env: &mut Env<'_>, _node: u32) {}
+
+    pub(super) fn clear_race(&mut self, _now: MonoMs, _node: u32) {}
+
+    pub(super) fn arm_race(&mut self, _now: MonoMs, _node: u32) {}
+
+    pub(super) fn udp_again(
+        &mut self,
+        _now: MonoMs,
+        _node: u32,
+        _stream: Option<Path>,
+    ) -> Option<Path> {
+        None
+    }
+
+    pub(super) fn arm_rekey(&mut self, _now: MonoMs, _node: u32, _path: Path) {}
+
+    pub(super) fn datagram_first(&self, _node: u32) -> bool {
+        false
+    }
+
+    pub(super) fn send_lane(&mut self, _env: &mut Env<'_>, _node: u32) {}
+
+    pub(super) fn give_up_stream(&mut self, _env: &mut Env<'_>, _node: u32) -> bool {
+        false
+    }
+
+    pub(super) fn watch_sent(&mut self, _now: MonoMs, _node: u32) {}
+
+    pub(super) fn carrier_heard(&mut self, _now: MonoMs, _node: u32, _index: NonZeroU32) {}
+
+    pub(super) fn note_better(&mut self, _now: MonoMs, _node: u32) {}
+
+    pub(super) fn check_renewed(&mut self, _env: &mut Env<'_>, _node: u32) {}
+
+    pub(super) fn drop_dials(&mut self, _now: MonoMs, _node: u32) {}
+
+    pub(super) fn tick_select(&mut self, _env: &mut Env<'_>, _node: u32) {}
 
     pub(super) fn stream_deadline(&self) -> Option<MonoMs> {
         None

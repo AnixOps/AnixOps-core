@@ -4,25 +4,27 @@ use std::collections::btree_map::Entry;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
-use mesh_native_core::admission::limits::InitiatorTransport;
+use mesh_native_core::admission::limits::{
+    InitiationPermit, InitiatorTransport, PendingInitiations,
+};
 use mesh_native_core::admission::replay::InitiatorTimestamps;
 use mesh_native_core::admission::HandshakeMac;
 use mesh_native_core::authorization::PeerIdentity;
 use mesh_native_core::fragment::{Carrier, Fragment, MessageKind, Receive};
-use mesh_native_core::handshake::{Initiation, Initiator, Timestamp};
+use mesh_native_core::handshake::{CompletedInitiator, Initiation, Initiator, Timestamp};
 use mesh_native_core::session::{
-    RetryAction, RetryMessageId, Session, REKEY_ATTEMPT_TIME, RETRY_COOLDOWN,
+    RetryAction, RetryMessageId, Session, Slot, REKEY_ATTEMPT_TIME, RETRY_COOLDOWN,
 };
 use mesh_native_core::{MonoMs, WallTime};
 
 use super::{authorize, frames, reserve, Manager, Origin};
 use crate::link::{Path, HANDSHAKE_MTU};
 use crate::peer::{Pending, SessionLink, SessionMeta};
-use crate::{Env, Event, LinkDrop, PeerDirectory};
+use crate::{Env, Event, LinkDrop, PeerDirectory, PeerGrant};
 
 const TAG: usize = 16;
 
-fn later(now: MonoMs, by: std::time::Duration) -> MonoMs {
+pub(super) fn later(now: MonoMs, by: std::time::Duration) -> MonoMs {
     MonoMs(
         now.0
             .saturating_add(u64::try_from(by.as_millis()).unwrap_or(u64::MAX)),
@@ -36,7 +38,21 @@ fn jitter(env: &mut Env<'_>) -> i8 {
     (byte[0] % 41) as i8 - 20
 }
 
-impl<D: PeerDirectory> Manager<'_, D> {
+/// Part of the pool is kept for peers with a `usable` session (§3.7).
+pub(super) fn claim(
+    permits: &mut PendingInitiations,
+    usable: bool,
+    id: NonZeroU32,
+    transport: InitiatorTransport,
+) -> Option<InitiationPermit> {
+    if usable {
+        permits.try_start(id, transport)
+    } else {
+        permits.try_start_new(id, transport)
+    }
+}
+
+impl<'key, D: PeerDirectory> Manager<'key, D> {
     /// Lets peers that wait for a free attempt permit start.
     pub(super) fn kick(&mut self, env: &mut Env<'_>) {
         for node in self.peers.waiting() {
@@ -58,7 +74,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// A peer behind a next hop waits until the link session with it is up
     /// (§6.2 point 2).
     pub(super) fn start_attempt(&mut self, env: &mut Env<'_>, node: u32) {
-        let hop = self.next_hop(env.now, node);
+        let hop = self.handshake_hop(env.now, node);
         self.open_window(env, node, hop, false);
     }
 
@@ -72,10 +88,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return;
         };
         // A next hop carries the attempt instead of a connection.
-        let stream = match hop {
+        let mut stream = match hop {
             Some(_) => None,
             None => self.attempt_stream(env.now, node),
         };
+        let beside = self.udp_again(env.now, node, stream);
+        if beside.is_some() {
+            stream = None;
+        }
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
@@ -85,8 +105,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
         if env.now < peer.quiet_until
             || env.now < peer.hold_until
             || peer.retry.message_id().is_some()
-            || (hop.is_none() && stream.is_none() && record.endpoint.or(peer.endpoint).is_none())
         {
+            return;
+        }
+        if hop.is_none() && stream.is_none() && record.endpoint.or(peer.endpoint).is_none() {
+            // Without a UDP candidate TCP starts at once (§7.6).
+            self.dial_only(env, node);
             return;
         }
         if let Some(hop) = hop.filter(|&hop| !self.has_link(env.now, hop)) {
@@ -97,13 +121,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return;
         };
         let transport = stream.map_or(InitiatorTransport::Udp, Path::transport);
-        // Part of the pool is kept for rekeys (§3.7).
-        let permit = if peer.has_current(env.now) {
-            self.permits.try_start(id, transport)
-        } else {
-            self.permits.try_start_new(id, transport)
-        };
-        let Some(permit) = permit else {
+        let usable = peer.has_current(env.now);
+        let Some(permit) = claim(&mut self.permits, usable, id, transport) else {
             return;
         };
         if !peer.retry.start(env.now, jitter(env)) {
@@ -112,28 +131,70 @@ impl<D: PeerDirectory> Manager<'_, D> {
         peer.permit = Some(permit);
         peer.linking = linking;
         peer.round = peer.round.wrapping_add(1);
-        peer.sends = 0;
+        // TCP answers a rekey before the second address gets its turn, so the
+        // turns go by window there.
+        peer.sends = u32::from(beside.is_some() && peer.round & 1 == 1);
         peer.window_ends = later(env.now, REKEY_ATTEMPT_TIME);
+        self.clear_race(env.now, node);
+        if let Some(path) = beside {
+            self.arm_rekey(env.now, node, path);
+        }
         self.send_initiation(env, node, false);
+        if hop.is_none() && stream.is_none() {
+            self.arm_race(env.now, node);
+        }
     }
 
     /// A fresh handshake for every message 1 (§3.10). A failure here is
     /// retried by the window's schedule.
     fn send_initiation(&mut self, env: &mut Env<'_>, node: u32, after_cookie: bool) {
-        let identity = self.identity;
         let Some(record) = self.directory.peer(node) else {
             return;
         };
-        let wall = self.directory.now(env.wall, env.now);
+        if !self.window_permit(env.now, node) {
+            return;
+        }
         let Some((message_id, path)) = self.next_target(env.now, node, record.endpoint) else {
             return;
         };
-        let Some(reservation) = reserve(&mut self.indices, node, &mut *env.entropy) else {
+        let built = self.build_initiation(env, node, (message_id, path), after_cookie);
+        let Some((pending, datagrams)) = built else {
             return;
         };
-        let Some(timestamp) = self.next_timestamp((node, record.static_public), wall) else {
+        let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
+        peer.pending = Some(pending);
+        for datagram in datagrams {
+            self.dispatch(env, node, path, datagram);
+        }
+    }
+
+    /// The handshake beside this one may have taken its permit (`race.rs`).
+    fn window_permit(&mut self, now: MonoMs, node: u32) -> bool {
+        let (Some(id), Some(peer)) = (NonZeroU32::new(node), self.peers.get_mut(node)) else {
+            return false;
+        };
+        if peer.permit.is_none() {
+            let usable = peer.has_current(now);
+            peer.permit = claim(&mut self.permits, usable, id, InitiatorTransport::Udp);
+        }
+        peer.permit.is_some()
+    }
+
+    /// One message 1 for `path`, and what has to be kept for its answer.
+    pub(super) fn build_initiation(
+        &mut self,
+        env: &mut Env<'_>,
+        node: u32,
+        (message_id, path): (RetryMessageId, Path),
+        after_cookie: bool,
+    ) -> Option<(Pending<'key>, Vec<Vec<u8>>)> {
+        let identity = self.identity;
+        let record = self.directory.peer(node)?;
+        let wall = self.directory.now(env.wall, env.now);
+        let reservation = reserve(&mut self.indices, node, &mut *env.entropy)?;
+        let timestamp = self.next_timestamp((node, record.static_public), wall)?;
         let sender_index = reservation.index().get();
         let payload = Initiation {
             sender_index,
@@ -141,19 +202,16 @@ impl<D: PeerDirectory> Manager<'_, D> {
             graph_version: self.directory.graph_version(),
             certificate: &identity.current.certificate,
         };
-        let Ok((message, initiator)) = Initiator::start(
+        let (message, initiator) = Initiator::start(
             &identity.network_id,
             &identity.current.secret,
             &record.static_public,
             &reservation,
             &mut *env.entropy,
             payload,
-        ) else {
-            return;
-        };
-        let Some(peer) = self.peers.get_mut(node) else {
-            return;
-        };
+        )
+        .ok()?;
+        let peer = self.peers.get(node)?;
         let mac = HandshakeMac::new(&identity.network_id, &record.static_public);
         let cookie = peer
             .cookie
@@ -161,7 +219,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             .filter(|(at, _)| *at == path)
             .map(|(_, cookie)| cookie);
         let now = env.now;
-        let Some(datagrams) = frames(
+        let datagrams = frames(
             MessageKind::Init,
             (sender_index, 0),
             &message,
@@ -172,13 +230,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
                     .and_then(|cookie| cookie.mac2(now, bytes))
                     .unwrap_or([0; TAG])
             },
-        ) else {
-            return;
-        };
-        let Some(mac1) = datagrams.first().and_then(|first| first_mac1(first)) else {
-            return;
-        };
-        peer.pending = Some(Pending {
+        )?;
+        let mac1 = datagrams.first().and_then(|first| first_mac1(first))?;
+        let pending = Pending {
             initiator,
             reservation,
             peer_static: record.static_public,
@@ -187,10 +241,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
             sent: env.now,
             path,
             after_cookie,
-        });
-        for datagram in datagrams {
-            self.dispatch(env, node, path, datagram);
-        }
+        };
+        Some((pending, datagrams))
     }
 
     /// Drops the previous message 1 and picks where the next one goes.
@@ -204,11 +256,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let hop = if linking {
             None
         } else {
-            self.next_hop(now, node)
+            self.handshake_hop(now, node)
         };
         let stream = match hop {
-            Some(_) => None,
-            None => self.attempt_stream(now, node),
+            None if !self.datagram_first(node) => self.attempt_stream(now, node),
+            _ => None,
         };
         if stream.is_some_and(|path| !self.take_stream_send(path)) {
             return None;
@@ -356,13 +408,16 @@ impl<D: PeerDirectory> Manager<'_, D> {
         body: &[u8],
     ) {
         let now_secs = self.directory.now(env.wall, env.now).0.as_secs();
-        let Some(id) = NonZeroU32::new(node) else {
+        let (Some(id), Some(index)) = (NonZeroU32::new(node), NonZeroU32::new(receiver)) else {
             return;
         };
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
-        let Some(pending) = peer.pending.as_mut() else {
+        let Some(slot) = peer.slot_for(index) else {
+            return;
+        };
+        let Some(pending) = slot.as_mut() else {
             return;
         };
         let Ok(completed) = pending.initiator.finish(sender, receiver, body) else {
@@ -376,19 +431,34 @@ impl<D: PeerDirectory> Manager<'_, D> {
             now_secs,
         ) else {
             // The handshake is consumed; the window's schedule sends anew.
-            peer.pending = None;
+            *slot = None;
             return;
         };
-        if !peer.retry.complete(env.now) {
+        if !peer.take_completion(env.now) {
             return;
         }
-        let Some(pending) = peer.pending.take() else {
+        let Some(pending) = peer.slot_for(index).and_then(Option::take) else {
             return;
         };
-        peer.permit = None;
         peer.connect = false;
+        let checked = (grant, now_secs);
+        self.install_initiated(env, (node, origin), pending, completed, checked);
+    }
+
+    /// The session becomes current, or a standby if another handshake of the
+    /// same window came first (§3.10).
+    fn install_initiated(
+        &mut self,
+        env: &mut Env<'_>,
+        (node, origin): (u32, Origin),
+        pending: Pending<'key>,
+        completed: CompletedInitiator,
+        (grant, now_secs): (PeerGrant, u64),
+    ) {
         let path = pending.path;
         let index = pending.reservation.index();
+        #[cfg(feature = "tcp")]
+        let sent = pending.sent;
         let Some(session) = Session::new(
             pending.reservation,
             path.session(),
@@ -397,23 +467,34 @@ impl<D: PeerDirectory> Manager<'_, D> {
         ) else {
             return;
         };
-        let Some(confirmation) =
-            peer.sessions
-                .install_initiator(env.now, session, peer.round, self.config.datagram_mtu)
+        let Some(peer) = self.peers.get_mut(node) else {
+            return;
+        };
+        let mtu = path.datagram_mtu(self.config.datagram_mtu);
+        let Some(confirmation) = peer
+            .sessions
+            .install_initiator(env.now, session, peer.round, mtu)
         else {
             return;
         };
+        let current = peer.sessions.slot(env.now, index) == Some(Slot::Current);
         // An address that did not answer has not shown that it can be reached.
         let answered = match path {
             Path::Via(_) => false,
             _ => origin.path() == path,
         };
         let link = SessionLink::new(path);
-        let meta = SessionMeta::new(link, grant, answered, env.now, now_secs);
+        #[cfg_attr(not(feature = "tcp"), allow(unused_mut))]
+        let mut meta = SessionMeta::new(link, grant, answered, env.now, now_secs);
+        #[cfg(feature = "tcp")]
+        meta.measured(env.now, sent);
         peer.meta.insert(index, meta);
         self.note_session(path, node);
         self.dispatch(env, node, path, confirmation);
-        self.event(Event::SessionUp { peer: node });
+        if current {
+            self.check_renewed(env, node);
+            self.event(Event::SessionUp { peer: node });
+        }
         self.settle(env.now, node);
         self.flush(env, node);
         self.kick(env);
@@ -426,20 +507,30 @@ impl<D: PeerDirectory> Manager<'_, D> {
         };
         match peer.retry.tick(env.now, jitter) {
             RetryAction::Idle => {}
-            RetryAction::Send => self.send_initiation(env, node, false),
+            RetryAction::Send => {
+                if !self.give_up_stream(env, node) {
+                    self.send_initiation(env, node, false);
+                    self.send_lane(env, node);
+                }
+            }
             RetryAction::Failed => {
                 // From the window boundary, even when polled late.
                 let until = later(peer.window_ends, RETRY_COOLDOWN);
-                self.fail(node, until);
-                self.drop_dial(env.now, node);
-                self.drop_spent(env.now, node);
-                // Peers that wait for this link have nothing to wait for.
-                for behind in self.waiting_on(node) {
-                    self.fail(behind, until);
-                }
-                self.kick(env);
+                self.end_window(env, node, until);
             }
         }
+    }
+
+    /// An attempt failed: no new one for `node` before `until`.
+    pub(super) fn end_window(&mut self, env: &mut Env<'_>, node: u32, until: MonoMs) {
+        self.fail(node, until);
+        self.drop_dial(env.now, node);
+        self.drop_spent(env.now, node);
+        // Peers that wait for this link have nothing to wait for.
+        for behind in self.waiting_on(node) {
+            self.fail(behind, until);
+        }
+        self.kick(env);
     }
 
     fn fail(&mut self, node: u32, until: MonoMs) {

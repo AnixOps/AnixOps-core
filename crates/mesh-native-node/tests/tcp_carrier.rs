@@ -10,14 +10,17 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use mesh_native_core::admission::AdmissionConfig;
-use mesh_native_node::{ConnectionId, Event, LocalIdentity, NodeConfig, Output};
+use mesh_native_node::{
+    ConnectionId, Event, LocalIdentity, NodeConfig, Output, PathKind, SendError,
+};
 use sim::{address, identity, packet, Net};
 
 const A: u32 = 1;
 const B: u32 = 2;
 const STEP_MS: u64 = 100;
 
-/// Delivers stream bytes at once and in order; every datagram is lost.
+/// Delivers stream bytes at once and in order; datagrams are lost unless `udp`
+/// is on, and then arrive at once.
 struct Pipes<'key> {
     net: Net<'key>,
     /// Both ends of each connection.
@@ -28,6 +31,12 @@ struct Pipes<'key> {
     lose: Option<u8>,
     /// The other end does not learn that this node closed a connection.
     silent: Option<usize>,
+    udp: bool,
+    /// Datagrams of this packet type are lost even then.
+    lose_datagram: Option<u8>,
+    /// Connections take a step to open.
+    slow: bool,
+    opening: Vec<(usize, ConnectionId, SocketAddr)>,
 }
 
 impl<'key> Pipes<'key> {
@@ -39,6 +48,10 @@ impl<'key> Pipes<'key> {
             now: 0,
             lose: None,
             silent: None,
+            udp: false,
+            lose_datagram: None,
+            slow: false,
+            opening: Vec::new(),
         }
     }
 
@@ -59,7 +72,19 @@ impl<'key> Pipes<'key> {
         let now = self.now;
         match output {
             Output::Event(event) => self.net.nodes[at].events.push(event),
-            Output::Transmit { .. } => {}
+            Output::Transmit { to, datagram } => {
+                let from = self.net.nodes[at].address;
+                let far = self.net.nodes.iter_mut().find(|node| node.address == to);
+                let lost = !self.udp || datagram.first().copied() == self.lose_datagram;
+                if let Some(far) = far.filter(|_| !lost) {
+                    far.run(now, |manager, env| {
+                        manager.handle_datagram(env, from, &datagram);
+                    });
+                }
+            }
+            Output::Connect { connection, to } if self.slow => {
+                self.opening.push((at, connection, to));
+            }
             Output::Connect { connection, to } => self.open(at, connection, to),
             Output::Stream { connection, bytes } => {
                 let Some(&(far, id)) = self.ends.get(&(at, connection)) else {
@@ -77,6 +102,8 @@ impl<'key> Pipes<'key> {
                 }
             }
             Output::Disconnect { connection } => {
+                self.opening
+                    .retain(|&(from, id, _)| (from, id) != (at, connection));
                 if self.silent == Some(at) {
                     return;
                 }
@@ -115,6 +142,9 @@ impl<'key> Pipes<'key> {
         while self.now < end {
             self.now += STEP_MS;
             let now = self.now;
+            for (at, connection, to) in std::mem::take(&mut self.opening) {
+                self.open(at, connection, to);
+            }
             for node in &mut self.net.nodes {
                 node.run(now, |manager, env| manager.tick(env));
             }
@@ -180,9 +210,13 @@ fn closing_the_connection_ends_its_sessions() {
     let mut pipes = Pipes::new(&[&a, &b]);
     let id = pipes.fall_back().unwrap();
     pipes.run_for(1_000);
+    let over_tcp = Event::PathChanged {
+        peer: B,
+        path: PathKind::Tcp,
+    };
     assert_eq!(
         pipes.net.nodes[0].events,
-        vec![Event::SessionUp { peer: B }]
+        vec![Event::SessionUp { peer: B }, over_tcp]
     );
     let now = pipes.now;
     pipes.net.nodes[0].run(now, |manager, env| manager.tcp_closed(env, id));
@@ -314,4 +348,227 @@ fn a_platform_that_does_not_listen_accepts_nothing() {
     net.restart(1, &b, phone);
     let accepted = net.nodes[1].run(0, |manager, env| manager.tcp_accept(env, address(A)));
     assert!(accepted.is_none());
+}
+
+/// Every node lists a TCP endpoint for every other, so the managers choose.
+fn listening<'key>(identities: &[&'key LocalIdentity]) -> Pipes<'key> {
+    let mut pipes = Pipes::new(identities);
+    for node in &mut pipes.net.nodes {
+        let members = node.manager.directory().members.keys().copied().collect();
+        node.manager.directory_mut().tcp = members;
+    }
+    pipes
+}
+
+/// The path changes reported by node `at`, in order.
+fn paths(pipes: &Pipes<'_>, at: usize) -> Vec<PathKind> {
+    pipes.net.nodes[at]
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::PathChanged { path, .. } => Some(*path),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_working_udp_path_wins_before_tcp_is_dialled() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = listening(&[&a, &b]);
+    pipes.udp = true;
+    pipes.send(0, B, &packet(1));
+    pipes.run_for(30_000);
+    assert_eq!(pipes.net.nodes[1].packets(), vec![packet(1)]);
+    assert_eq!(pipes.dials, 0);
+    assert!(paths(&pipes, 0).is_empty());
+}
+
+#[test]
+fn tcp_races_a_blocked_udp_path_and_udp_returns_at_a_rekey() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = listening(&[&a, &b]);
+    pipes.send(0, B, &packet(1));
+    pipes.run_for(400);
+    assert_eq!(pipes.dials, 0);
+    pipes.run_for(600);
+    assert_eq!(pipes.net.nodes[1].packets(), vec![packet(1)]);
+    assert_eq!(pipes.dials, 1);
+    assert_eq!(paths(&pipes, 0), vec![PathKind::Tcp]);
+    // UDP comes back; the next rekey tries it before TCP.
+    pipes.udp = true;
+    pipes.net.nodes[1].events.clear();
+    exchange(&mut pipes, 30);
+    assert_eq!(paths(&pipes, 0), vec![PathKind::Tcp, PathKind::Udp]);
+}
+
+#[test]
+fn udp_that_falls_silent_is_replaced_by_tcp() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = listening(&[&a, &b]);
+    pipes.udp = true;
+    pipes.send(0, B, &packet(0));
+    pipes.run_for(5_000);
+    pipes.udp = false;
+    for round in 1..=10 {
+        pipes.send(0, B, &packet(round));
+        pipes.run_for(1_000);
+    }
+    assert_eq!(pipes.dials, 1);
+    assert_eq!(paths(&pipes, 0), vec![PathKind::Tcp]);
+    assert!(pipes.net.nodes[1].packets().contains(&packet(10)));
+}
+
+#[test]
+fn udp_that_carries_handshakes_but_no_data_is_replaced_for_good() {
+    let (a, b) = (identity(A), identity(B));
+    // TCP opens before the new UDP handshake is answered, or after.
+    for slow in [false, true] {
+        let mut pipes = listening(&[&a, &b]);
+        pipes.udp = true;
+        pipes.lose_datagram = Some(4);
+        pipes.slow = slow;
+        // Long enough for a rekey, which stays on TCP.
+        for round in 0..140 {
+            pipes.send(0, B, &packet(round));
+            pipes.run_for(1_000);
+        }
+        assert_eq!(pipes.dials, 1, "slow: {slow}");
+        assert_eq!(paths(&pipes, 0), vec![PathKind::Tcp]);
+        let received = pipes.net.nodes[1].packets();
+        assert!((10..140).all(|round| received.contains(&packet(round))));
+    }
+}
+
+#[test]
+fn more_blocked_peers_than_attempt_permits_are_all_reached_over_tcp() {
+    let identities: Vec<_> = (1..=8).map(identity).collect();
+    let listed: Vec<_> = identities.iter().collect();
+    let mut pipes = listening(&listed);
+    for node in 2..=8 {
+        pipes.send(0, node, &packet(node));
+    }
+    pipes.run_for(3_000);
+    for node in 2..=8 {
+        let received = pipes.net.nodes[node as usize - 1].packets();
+        assert_eq!(received, vec![packet(node)], "node {node}");
+    }
+}
+
+#[test]
+fn a_link_that_only_carries_frames_falls_back_too() {
+    let (a, b, c) = (identity(A), identity(B), identity(3));
+    let mut pipes = listening(&[&a, &b, &c]);
+    pipes.udp = true;
+    assert!(pipes.net.nodes[0].run(0, |manager, env| manager.set_next_hop(env, B, Some(3))));
+    pipes.send(0, B, &packet(1));
+    pipes.run_for(3_000);
+    assert!(paths(&pipes, 0).is_empty());
+    // The next message 1 for B, at 4 to 6 seconds, is not answered by C.
+    pipes.udp = false;
+    pipes.run_for(9_000);
+    let over_tcp = Event::PathChanged {
+        peer: 3,
+        path: PathKind::Tcp,
+    };
+    assert!(pipes.net.nodes[0].events.contains(&over_tcp));
+}
+
+#[test]
+fn a_connection_cut_after_its_handshake_is_not_redialled_at_once() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = listening(&[&a, &b]);
+    pipes.net.nodes[0].manager.directory_mut().no_udp = vec![B];
+    pipes.send(0, B, &packet(1));
+    let id = pipes.ends.keys().find(|end| end.0 == 0).unwrap().1;
+    pipes.net.nodes[0].run(0, |manager, env| manager.tcp_closed(env, id));
+    for round in 2..6 {
+        pipes.send(0, B, &packet(round));
+        pipes.run_for(1_000);
+    }
+    assert_eq!(pipes.dials, 1);
+    pipes.run_for(2_000);
+    assert_eq!(pipes.dials, 2);
+    assert!(pipes.net.nodes[1].packets().contains(&packet(5)));
+}
+
+#[test]
+fn a_connection_that_goes_silent_is_replaced() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = listening(&[&a, &b]);
+    pipes.send(0, B, &packet(0));
+    pipes.run_for(1_000);
+    assert_eq!(pipes.dials, 1);
+    pipes.lose = Some(4);
+    for round in 1..=13 {
+        pipes.send(0, B, &packet(round));
+        pipes.run_for(1_000);
+    }
+    pipes.lose = None;
+    pipes.send(0, B, &packet(14));
+    pipes.run_for(1_000);
+    assert_eq!(pipes.dials, 2);
+    assert!(pipes.net.nodes[1].packets().contains(&packet(14)));
+}
+
+#[test]
+fn a_peer_without_a_udp_endpoint_is_dialled_at_once() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = listening(&[&a, &b]);
+    pipes.net.nodes[0].manager.directory_mut().no_udp = vec![B];
+    pipes.send(0, B, &packet(1));
+    assert_eq!(pipes.dials, 1);
+    pipes.run_for(200);
+    assert_eq!(pipes.net.nodes[1].packets(), vec![packet(1)]);
+}
+
+#[test]
+fn an_unanswered_third_message_one_closes_the_connection_and_the_window() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = Pipes::new(&[&a, &b]);
+    pipes.lose = Some(1);
+    // The other end gives the connection up first and says nothing.
+    pipes.silent = Some(1);
+    pipes.send(0, B, &packet(1));
+    pipes.fall_back().unwrap();
+    let failed = Event::AttemptFailed { peer: B };
+    // The fourth send would be due at 28 to 42 seconds.
+    pipes.run_for(27_000);
+    assert!(!pipes.net.nodes[0].events.contains(&failed));
+    assert!(!pipes.ends.is_empty());
+    pipes.run_for(18_000);
+    assert!(pipes.net.nodes[0].events.contains(&failed));
+    assert!(pipes.ends.is_empty());
+}
+
+#[test]
+fn a_failed_dial_is_reported() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = Pipes::new(&[&a, &b]);
+    let nowhere = address(9);
+    pipes.net.nodes[0].run(0, |manager, env| manager.connect_tcp(env, B, nowhere));
+    pipes.pump();
+    assert_eq!(
+        pipes.net.nodes[0].events,
+        vec![Event::StreamClosed { peer: B }]
+    );
+}
+
+#[test]
+fn a_budget_above_the_frame_limit_is_cut_down_on_tcp() {
+    let (a, b) = (identity(A), identity(B));
+    let mut pipes = Pipes::new(&[&a, &b]);
+    let jumbo = NodeConfig {
+        datagram_mtu: 9_000,
+        ..NodeConfig::default()
+    };
+    pipes.net.restart(0, &a, jumbo);
+    pipes.fall_back().unwrap();
+    pipes.run_for(1_000);
+    let mut large = packet(1);
+    large.resize(2_100, 0);
+    large[2..4].copy_from_slice(&2_100_u16.to_be_bytes());
+    let now = pipes.now;
+    let sent = pipes.net.nodes[0].run(now, |manager, env| manager.send(env, B, &large));
+    assert_eq!(sent, Err(SendError::Mtu { available: 2_013 }));
 }

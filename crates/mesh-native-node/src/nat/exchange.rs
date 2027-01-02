@@ -176,8 +176,10 @@ impl Nat {
         for node in held {
             let last = manager.last_data(node);
             // Probing looks for a path only where there is no direct one.
-            let apart =
-                !manager.has_session(env.now, node) || manager.relay_hop(env.now, node).is_some();
+            // A detour off a live direct link is routing's choice, not a path
+            // to look for.
+            let apart = !manager.has_session(env.now, node)
+                || (manager.relay_hop(env.now, node).is_some() && !manager.detoured(env.now, node));
             match last {
                 Some(at) if apart => self.engine.traffic(at, node),
                 _ => self.engine.rest(node),
@@ -224,6 +226,11 @@ impl Nat {
         env: &mut Env<'_>,
         node: u32,
     ) {
+        // The next hop decides until it is taken back (§10).
+        if manager.detoured(env.now, node) {
+            self.paths.forget(node);
+            return;
+        }
         let state = self.paths.state(node);
         if !manager.has_session(env.now, node) {
             // The session that moved is gone, and with it the proof that the

@@ -16,7 +16,7 @@ use crate::{FlowLimits, PacketDrop};
 
 /// The smallest datagram budget that can carry a handshake (§3.2): 691 bytes of
 /// fragment data and 48 bytes of envelope.
-const MIN_DATAGRAM: usize = 739;
+pub(crate) const MIN_DATAGRAM: usize = 739;
 
 /// One static key with the certificate that names it.
 pub struct LocalKey {
@@ -104,6 +104,16 @@ pub struct Env<'a> {
     pub entropy: &'a mut dyn FnMut(&mut [u8]),
 }
 
+/// What carries the packets for a peer, for the host to show (§7.6 point 5).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PathKind {
+    #[default]
+    Udp,
+    Tcp,
+    /// Forwarding frames through another node.
+    Relay,
+}
+
 /// What happened, for the host.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
@@ -111,6 +121,14 @@ pub enum Event {
     SessionUp { peer: u32 },
     /// A handshake window closed without a session; queued packets were dropped.
     AttemptFailed { peer: u32 },
+    /// The packets for `peer` now travel another way (§7.6 point 5). A peer
+    /// starts out as [`PathKind::Udp`], so a session over UDP alone reports
+    /// nothing.
+    PathChanged { peer: u32, path: PathKind },
+    /// A TCP connection of `peer` failed to open or was lost, as the host
+    /// reported it to [`crate::Manager::tcp_closed`].
+    #[cfg(feature = "tcp")]
+    StreamClosed { peer: u32 },
     /// An IP packet from `peer` that passed §4.5 points 1 to 5 and the access
     /// rules of §12. A destination other than this node's own address is for the
     /// host to forward, which includes lowering its TTL (§4.5 point 6).
@@ -127,6 +145,11 @@ pub enum Event {
     /// peer `from`. Nothing has checked that this node may or should forward
     /// it. Only with [`NodeConfig::relay_handoff`].
     Transit { from: u32, frame: Vec<u8> },
+    /// A PathError packet for this node that the link session with `link`
+    /// carried. Nothing has checked it:
+    /// [`crate::source_route::SourceRouter::on_path_error`] does.
+    #[cfg(feature = "source-route")]
+    PathError { link: u32, packet: Vec<u8> },
     /// An authenticated AddrPing that came straight from `from`; it has been
     /// answered already. Only with [`NodeConfig::probe_events`].
     DirectPing {
@@ -155,7 +178,7 @@ pub enum LinkDrop {
     Transit,
     /// The authenticated peer is not the `src_node` of the frame.
     Source,
-    /// A payload type this layer does not take yet (PathError).
+    /// A PathError without the feature `source-route`.
     Payload,
     /// Over the control message budget of §5.4.
     ControlRate,
@@ -217,8 +240,11 @@ pub enum SendError {
     Flow,
     /// Not a peer of this network, or the peer table is full.
     UnknownPeer,
-    /// The peer did not answer and is cooling down (§3.10).
+    /// The peer did not answer and is cooling down (§3.10), or the first link
+    /// of a strict source route is down.
     Unreachable,
+    /// A strict source route is not active (§6.5 point 5).
+    Blocked,
     /// No current session to carry a control message.
     NoSession,
     /// The packet does not fit; `available` is the inner MTU.

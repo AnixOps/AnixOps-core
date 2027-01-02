@@ -7,9 +7,17 @@ use mesh_native_core::session::Slot;
 use mesh_native_core::MonoMs;
 
 use super::{Manager, Origin};
-use crate::link::Path;
+use crate::frame::lower_ttl;
+use crate::link::{Path, FORWARD_OVERHEAD};
+use crate::local::MIN_DATAGRAM;
 use crate::peer::SessionLink;
 use crate::{Env, Event, Frame, LinkDrop, PeerDirectory};
+
+/// A direct link heard this recently gets a rekey's first messages 1; link
+/// probes are at most 15 s apart (§10.2).
+const DIRECT_FRESH_MS: u64 = 20_000;
+/// How many go over it before the attempt takes the next hop.
+const DIRECT_TRIES: u32 = 2;
 
 impl<D: PeerDirectory> Manager<'_, D> {
     /// Reaches `node` through a link session with `hop`, or directly again with
@@ -18,23 +26,32 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// the next hop goes. A session on a TCP connection cannot move into frames
     /// and is closed when a next hop is set, together with a dialled connection
     /// left without one. Returns false, changing nothing, for a next hop that
-    /// is not another listed member, or that would nest one route in another.
+    /// is not another listed member that may relay, or that would nest one
+    /// route in another, and while `datagram_mtu` is below the 786 bytes a
+    /// forwarded handshake needs.
     pub fn set_next_hop(&mut self, env: &mut Env<'_>, node: u32, hop: Option<u32>) -> bool {
         match hop {
             Some(hop) => {
                 if !self.may_route(node, hop) {
                     return false;
                 }
+                let current = self.current_path(env.now, node);
+                if matches!(current, Some(Path::Udp(_))) {
+                    self.detours.insert(node);
+                }
                 // Repeating a route must not restart a running handshake.
                 if self.routes.get(&node) == Some(&hop) {
                     return true;
                 }
                 self.routes.insert(node, hop);
-                // A session on a connection cannot move into frames.
+                // A session on a connection cannot move into frames, and one
+                // still being dialled would undo the route.
+                self.drop_dials(env.now, node);
                 self.close_where(env.now, node, |link| link.path().stream().is_some());
             }
             None => {
                 self.routes.remove(&node);
+                self.detours.remove(&node);
                 self.close_where(env.now, node, |link| !link.is_link());
             }
         }
@@ -62,7 +79,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// there is no link session with `next_hop`.
     pub fn relay(&mut self, env: &mut Env<'_>, from: u32, next_hop: u32, frame: &[u8]) -> bool {
         let own = self.identity.node_id.get();
+        // An access node forwards nothing (§9.1).
         let allowed = self.config.relay_handoff
+            && self.directory.may_relay(own)
             && next_hop != from
             && Frame::parse(frame).is_some_and(|parsed| {
                 parsed.src_node != own && parsed.target() != own && parsed.ttl > 1
@@ -71,9 +90,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return false;
         }
         let mut onward = frame.to_vec();
-        if let Some(ttl) = onward.get_mut(1) {
-            *ttl -= 1;
-        }
+        lower_ttl(&mut onward);
         let sent = self.send_frame(env, next_hop, &onward);
         self.peers.rearm(env.now);
         sent
@@ -103,7 +120,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return self.count_drop(LinkDrop::Frame);
         }
         if passing || frame.dst_node != own {
-            if !self.config.relay_handoff {
+            if !self.config.relay_handoff || !self.directory.may_relay(own) {
                 return self.count_drop(LinkDrop::Transit);
             }
             return self.event(Event::Transit {
@@ -112,6 +129,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
             });
         }
         if frame.payload.first() == Some(&8) {
+            #[cfg(feature = "source-route")]
+            return self.event(Event::PathError {
+                link,
+                packet: frame.payload.to_vec(),
+            });
+            #[cfg(not(feature = "source-route"))]
             return self.count_drop(LinkDrop::Payload);
         }
         let origin = Origin::Relay {
@@ -140,8 +163,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     /// Seals a frame in the current link session with `hop`. A link session
     /// never runs through another next hop.
-    fn send_frame(&mut self, env: &mut Env<'_>, hop: u32, frame: &[u8]) -> bool {
-        let mtu = self.config.datagram_mtu;
+    pub(super) fn send_frame(&mut self, env: &mut Env<'_>, hop: u32, frame: &[u8]) -> bool {
+        let mtu = self.carrier_mtu(env.now, hop);
         let Some(peer) = self.peers.get_mut(hop) else {
             return false;
         };
@@ -160,6 +183,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         if traffic.rekey {
             self.start_attempt(env, hop);
         }
+        self.watch_sent(env.now, hop);
         true
     }
 
@@ -175,6 +199,34 @@ impl<D: PeerDirectory> Manager<'_, D> {
             Some(Path::Via(hop)) => Some(hop),
             _ => None,
         })
+    }
+
+    /// The next hop a handshake with `node` takes. None while the direct link
+    /// under a next hop still answers, for the first messages 1 of an attempt,
+    /// so that a rekey keeps that link (§5.3 point 5).
+    pub(super) fn handshake_hop(&mut self, now: MonoMs, node: u32) -> Option<u32> {
+        let hop = self.next_hop(now, node)?;
+        let direct = self.link_kept(now, node)
+            && self.peers.get(node).is_some_and(|peer| {
+                let heard = peer
+                    .direct_heard
+                    .is_some_and(|at| now.0.saturating_sub(at.0) < DIRECT_FRESH_MS);
+                // Between attempts the count of the last one still stands.
+                heard && (peer.retry.message_id().is_none() || peer.sends < DIRECT_TRIES)
+            });
+        (!direct).then_some(hop)
+    }
+
+    /// A next hop overrides a direct link session with `node`.
+    fn link_kept(&mut self, now: MonoMs, node: u32) -> bool {
+        self.routes.contains_key(&node)
+            && matches!(self.current_path(now, node), Some(Path::Udp(_)))
+    }
+
+    /// The next hop of `node` was chosen over its direct link, by routing or the
+    /// host, and is not path switching's to undo.
+    pub(crate) fn detoured(&mut self, now: MonoMs, node: u32) -> bool {
+        self.detours.contains(&node) && self.link_kept(now, node)
     }
 
     /// Whether frames can leave through `hop` now.
@@ -211,16 +263,23 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     pub(super) fn may_route(&self, node: u32, hop: u32) -> bool {
         let own = self.identity.node_id.get();
-        node != own
+        self.config.datagram_mtu >= MIN_DATAGRAM + FORWARD_OVERHEAD
+            && node != own
             && hop != own
             && hop != node
             && !self.routes.contains_key(&hop)
             && !self.routes.values().any(|&used| used == node)
             && self.directory.peer(node).is_some()
             && self.directory.peer(hop).is_some()
+            && self.directory.may_relay(hop)
     }
 
-    fn close_where(&mut self, now: MonoMs, node: u32, gone: impl Fn(&SessionLink) -> bool) {
+    pub(super) fn close_where(
+        &mut self,
+        now: MonoMs,
+        node: u32,
+        gone: impl Fn(&SessionLink) -> bool,
+    ) {
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };

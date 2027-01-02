@@ -31,6 +31,12 @@ pub(crate) struct Connection {
     /// The remote address, IPv4-mapped form folded.
     pub address: SocketAddr,
     pub outbound: bool,
+    /// Dialled to race or replace a datagram path (§7.6); the datagram
+    /// handshake does not move onto it.
+    pub lane: bool,
+    /// Dialled by the manager on its own for a handshake on TCP alone, which is
+    /// pointless once the peer is heard over another carrier.
+    pub auto: bool,
     /// False while the host is still connecting.
     pub open: bool,
     pub state: ConnectionState,
@@ -58,6 +64,8 @@ impl Connection {
         Self {
             address,
             outbound,
+            lane: false,
+            auto: false,
             open: !outbound,
             state: ConnectionState::default(),
             decoder: Decoder::default(),
@@ -134,6 +142,12 @@ impl Connection {
         .fold(self.idle_until, MonoMs::min)
     }
 
+    /// No further message 1 may go on it and no session came of them
+    /// (§3.10 retry point 6).
+    pub fn exhausted(&self) -> bool {
+        self.bound.is_none() && self.sends >= MAX_FIRST_SENDS
+    }
+
     /// Takes one of the message 1s the server accepts before a session.
     pub fn take_send(&mut self) -> bool {
         if self.bound.is_some() {
@@ -197,6 +211,49 @@ impl Streams {
         let id = self.insert(connection);
         self.dials.insert(node, id);
         id
+    }
+
+    /// The same on the manager's own account (§7.6).
+    pub fn dial_auto(&mut self, node: u32, address: SocketAddr, now: MonoMs) -> ConnectionId {
+        let id = self.dial(node, address, now);
+        if let Some(connection) = self.connections.get_mut(&id) {
+            connection.auto = true;
+        }
+        id
+    }
+
+    /// How many of those have no session yet.
+    pub fn dialling(&self) -> usize {
+        self.connections
+            .values()
+            .filter(|c| c.auto && c.bound.is_none())
+            .count()
+    }
+
+    /// Connections dialled for `node` that no session bound.
+    pub fn unbound_dials(&self, node: u32) -> Vec<ConnectionId> {
+        self.connections
+            .iter()
+            .filter(|(_, c)| c.bound.is_none() && c.dialled == Some(node))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// A connection for a handshake of its own beside the datagram one.
+    pub fn dial_lane(&mut self, node: u32, address: SocketAddr, now: MonoMs) -> ConnectionId {
+        let mut connection = Connection::new(address, now, true);
+        connection.dialled = Some(node);
+        connection.lane = true;
+        self.insert(connection)
+    }
+
+    /// Such connections of `node` that no session bound.
+    pub fn unbound_lanes(&self, node: u32) -> Vec<ConnectionId> {
+        self.connections
+            .iter()
+            .filter(|(_, c)| c.lane && c.bound.is_none() && c.dialled == Some(node))
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     /// The open connection dialled for `node` that has no session yet.
