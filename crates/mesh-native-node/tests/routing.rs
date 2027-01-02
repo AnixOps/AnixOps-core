@@ -160,6 +160,55 @@ fn a_border_summary_is_learned_and_withdrawn() {
     assert_eq!(found(&mut net), None);
 }
 
+/// Router 1 behind 3 behind 2: 3 is the nearer one, whatever its number.
+fn line() -> Net {
+    let nodes = [(1, Role::Full), (2, Role::Full), (3, Role::FullBorder)];
+    let mut net = Net::new(&nodes, 1);
+    net.connect(1, 3, 10);
+    net.connect(3, 2, 10);
+    net
+}
+
+fn lookup(net: &mut Net, address: &str) -> Option<u32> {
+    let address: IpAddr = address.parse().unwrap();
+    net.with(1, |router, env| router.lookup_address(env, address))
+}
+
+fn part(third: u8, len: u8) -> Prefix {
+    let mut address = [0; 16];
+    address[..3].copy_from_slice(&[10, 30, third]);
+    Prefix::new(4, len, address).unwrap()
+}
+
+#[test]
+fn the_longest_advertised_prefix_wins_over_distance() {
+    let mut net = line();
+    net.directory.owned = vec![(3, summary(30)), (2, part(2, 24))];
+    net.run_for(30_000);
+    assert_eq!(lookup(&mut net, "10.30.2.1"), Some(2));
+    assert_eq!(lookup(&mut net, "10.30.9.1"), Some(3));
+    assert_eq!(lookup(&mut net, "10.31.0.1"), None);
+}
+
+#[test]
+fn the_nearer_of_two_owners_of_one_prefix_wins() {
+    let mut net = line();
+    net.directory.owned = vec![(2, part(2, 24)), (3, part(2, 24))];
+    net.run_for(30_000);
+    assert_eq!(lookup(&mut net, "10.30.2.1"), Some(3));
+}
+
+#[test]
+fn an_advertised_prefix_in_another_region_beats_its_summary() {
+    let mut net = line();
+    net.directory.other_subnets = vec![summary(30)];
+    net.directory.owned = vec![(2, part(2, 24))];
+    net.with(3, |router, _| router.set_summaries([(summary(30), 5)]));
+    net.run_for(30_000);
+    assert_eq!(lookup(&mut net, "10.30.2.1"), Some(2));
+    assert_eq!(lookup(&mut net, "10.30.9.1"), Some(3));
+}
+
 /// Router 1 with a measured link to 2, to feed updates by hand.
 fn listener() -> Net {
     let nodes = [(1, Role::Full), (2, Role::Full), (3, Role::Full)];

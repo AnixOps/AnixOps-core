@@ -13,8 +13,20 @@ description = "Standalone intranet mesh node: the node itself (run) and the depl
 # the kernel chooses it (spec section 15.10.3). Off in release builds until
 # interop case I22 passes; the mesh-e2e and mesh-interop builds turn it on.
 profile-auto-address = ["outbound-mesh/profile-auto-address"]
+# The native mesh protocol (docs/protocols/mesh-native.md) for managed
+# networks. Off by default: the OpenWrt package is at its size budget.
+mesh-native = [
+    "dep:mesh-native-core",
+    "dep:mesh-native-graph",
+    "dep:mesh-native-host",
+    "dep:mesh-native-node",
+]
 
 [dependencies]
+mesh-native-core = { path = "../../crates/mesh-native-core", optional = true }
+mesh-native-graph = { path = "../../crates/mesh-native-graph", optional = true }
+mesh-native-host = { path = "../../crates/mesh-native-host", optional = true }
+mesh-native-node = { path = "../../crates/mesh-native-node", default-features = false, optional = true }
 # The node: configuration, protocol and socket driver.
 outbound-mesh = { path = "../../crates/outbound-mesh" }
 serde = { version = "1", features = ["derive"] }

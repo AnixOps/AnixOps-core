@@ -1051,6 +1051,10 @@ jobs:
           cargo clippy --locked -p outbound-mesh --features outbound,mesh-native --all-targets -- -D warnings
           cargo test --locked -p outbound-mesh --features outbound,mesh-native --lib --test outbound
           echo "::endgroup::"
+          echo "::group::mesh-node features=[mesh-native]"
+          cargo clippy --locked -p mesh-node --features mesh-native --all-targets -- -D warnings
+          cargo test --locked -p mesh-node --features mesh-native --lib native_state
+          echo "::endgroup::"
 
       # The `profile-auto-address` switch is off in release builds, so nothing
       # above compiles its branches. Lint and test the crates that carry it

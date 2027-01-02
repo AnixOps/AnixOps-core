@@ -32,6 +32,43 @@ pub(crate) fn addresses(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
     }
 }
 
+/// What becomes of an arriving packet.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Forward {
+    /// Goes to the virtual interface: delivered here, or forwarded with its
+    /// TTL lowered.
+    Write(Vec<u8>),
+    /// It expires here; the answer for its sender.
+    Expired(Vec<u8>),
+    Drop,
+}
+
+/// Decides about a packet that passed the checks of §4.5 points 1 to 5, at a
+/// node with the virtual addresses `own`. `returns` says whether a packet to
+/// another address would go back where it came from (point 6).
+pub(crate) fn forward(
+    own: &[IpAddr],
+    returns: impl FnOnce(IpAddr) -> bool,
+    mut packet: Vec<u8>,
+) -> Forward {
+    let Some((_, destination)) = addresses(&packet) else {
+        return Forward::Drop;
+    };
+    if own.contains(&destination) {
+        return Forward::Write(packet);
+    }
+    if returns(destination) {
+        return Forward::Drop;
+    }
+    if lower_ttl(&mut packet) {
+        return Forward::Write(packet);
+    }
+    own.iter()
+        .find(|own| own.is_ipv4() == destination.is_ipv4())
+        .and_then(|&own| time_exceeded(own, &packet))
+        .map_or(Forward::Drop, Forward::Expired)
+}
+
 /// Lowers the TTL or Hop Limit of a packet that passed the checks of §4.5.
 /// False, with the packet unchanged, if it expires here or is no IP packet.
 pub(crate) fn lower_ttl(packet: &mut [u8]) -> bool {
@@ -191,6 +228,65 @@ mod tests {
         assert_eq!(checksum(&[&answer[20..]]), 0);
         // Never about an error.
         assert!(time_exceeded(own, &answer).is_none());
+    }
+
+    /// A UDP packet from `fd00::1` to `fd00::2`.
+    fn v6(hop_limit: u8) -> Vec<u8> {
+        let mut packet = vec![0; 48];
+        packet[0] = 0x60;
+        packet[5] = 8;
+        packet[6] = 17;
+        packet[7] = hop_limit;
+        (packet[8], packet[23]) = (0xfd, 1);
+        (packet[24], packet[39]) = (0xfd, 2);
+        packet
+    }
+
+    fn own() -> [IpAddr; 2] {
+        let mut v6 = [0; 16];
+        (v6[0], v6[15]) = (0xfd, 9);
+        [IpAddr::from([10, 0, 0, 9]), IpAddr::from(v6)]
+    }
+
+    #[test]
+    fn an_expired_ipv6_packet_is_answered_with_time_exceeded() {
+        let Forward::Expired(answer) = forward(&own(), |_| false, v6(1)) else {
+            panic!("not answered");
+        };
+        let source: [u8; 16] = v6(1)[8..24].try_into().unwrap();
+        assert_eq!(addresses(&answer), Some((own()[1], IpAddr::from(source))));
+        assert_eq!((answer[6], answer[40], answer[41]), (ICMPV6, 3, 0));
+        assert_eq!(&answer[48..], &v6(1)[..]);
+        let length = u32::from(u16::from_be_bytes([answer[4], answer[5]]));
+        assert_eq!(length as usize, answer.len() - 40);
+        let pseudo = [0, 0, 0, ICMPV6];
+        let upper = length.to_be_bytes();
+        assert_eq!(
+            checksum(&[&answer[8..40], &upper, &pseudo, &answer[40..]]),
+            0
+        );
+        // Never about an error.
+        let mut error = answer;
+        error[7] = 1;
+        assert_eq!(forward(&own(), |_| false, error), Forward::Drop);
+    }
+
+    #[test]
+    fn forwarding_lowers_the_ttl_and_never_sends_a_packet_back() {
+        let written = forward(&own(), |_| false, v4(9));
+        assert_eq!(written, Forward::Write(v4(8)));
+        assert_eq!(forward(&own(), |_| false, v6(9)), Forward::Write(v6(8)));
+        // Not even an expiry is answered for a packet that would go back.
+        for ttl in [1, 9] {
+            assert_eq!(forward(&own(), |_| true, v4(ttl)), Forward::Drop);
+        }
+        // Delivered here: untouched, and the question is not asked.
+        let destination = [IpAddr::from([192, 168, 1, 2])];
+        let delivered = forward(&destination, |_| panic!("asked"), v4(1));
+        assert_eq!(delivered, Forward::Write(v4(1)));
+        // Without an address of the family there is nobody to answer from.
+        assert_eq!(forward(&own()[..1], |_| false, v6(1)), Forward::Drop);
+        assert_eq!(forward(&own(), |_| false, vec![0; 40]), Forward::Drop);
     }
 
     #[test]
