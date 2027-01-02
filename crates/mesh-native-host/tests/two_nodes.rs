@@ -285,7 +285,11 @@ fn two_hosts_carry_a_packet_and_have_timers() {
         run(seed, 1, |env| host.set_endpoint(env, other, address(other)));
     }
     let (_, host, seed) = &mut nodes[0];
-    run(seed, 10, |env| host.send(env, B, &syn())).unwrap();
+    let b_address = IpAddr::from([10, 20, 4, 5]);
+    let found = run(seed, 10, |env| host.destination(env, b_address));
+    assert_eq!(found, Some(B));
+    assert!(host.tunnel_routes().contains(&(b_address, 32)));
+    run(seed, 10, |env| host.send_packet(env, &syn())).unwrap();
     let said = exchange(&mut nodes, 10);
     let packet = HostOutput::Event(Event::Packet {
         peer: A,

@@ -207,6 +207,12 @@ impl GraphDirectory {
         (record.native.is_some() && self.active.contains(&node_id)).then_some(record)
     }
 
+    /// Whether the member is native and nothing excludes it.
+    #[cfg(feature = "routing")]
+    pub(crate) fn is_active(&self, node_id: u32) -> bool {
+        self.active.contains(&node_id)
+    }
+
     /// Whether `address` belongs to a compatibility-only member.
     #[cfg(feature = "routing")]
     pub(crate) fn is_compatibility(&self, address: IpAddr) -> bool {
