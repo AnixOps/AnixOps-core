@@ -1074,6 +1074,13 @@ mod feature_control_tests {
     fn mesh_commands_are_the_engines_plus_the_staged_answers() {
         let mut expected = outbound_mesh::outbound::control::COMMANDS.to_vec();
         expected.splice(2..2, ["mesh_confirm", "mesh_abort"]);
+        #[cfg(feature = "mesh-native")]
+        expected.extend([
+            "mesh_native_request",
+            "mesh_native_certificate",
+            "mesh_native_graph_wanted",
+            "mesh_native_graph_apply",
+        ]);
         assert_eq!(MESH_COMMANDS, expected);
     }
 
