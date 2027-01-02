@@ -1,7 +1,7 @@
 name: Mesh native end-to-end
 
 # The native mesh protocol in network namespaces (docs/mesh-e2e.md「原生协议」):
-# anixcore built with the feature `mesh-native`, which no release build has,
+# anixcore with its default feature `mesh-native`,
 # driven by .github/scripts/mesh-e2e/native.py. One scenario runs the embedded
 # engine of a client against a node, through its test-only host program (the
 # example mesh_native_host, never shipped).
@@ -66,7 +66,7 @@ jobs:
           save-if: false
 
       - name: Build anixcore with the native protocol
-        run: cargo build --locked --release -p anixcore --features mesh-native --bin anixcore
+        run: cargo build --locked --release -p anixcore --bin anixcore
 
       - name: Build the host program of the embedded engine
         run: cargo build --locked --release -p engine-embedded --features mesh-native --example mesh_native_host

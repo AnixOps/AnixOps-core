@@ -1069,11 +1069,23 @@ jobs:
           cargo test --locked -p mesh-native-engine
           cargo clippy --locked -p engine-embedded --features mesh-native --all-targets -- -D warnings
           cargo test --locked -p engine-embedded --features mesh-native --lib mesh_native
+          cargo test --locked -p engine-embedded --features mesh-native --lib feature_control
           echo "::endgroup::"
           echo "::group::anixcore features=[mesh-native]"
           cargo clippy --locked -p anixcore --features mesh-native --all-targets -- -D warnings
           cargo clippy --locked -p node-runtime --features mesh-native --all-targets -- -D warnings
           cargo test --locked -p node-runtime --features mesh-native --lib mesh
+          echo "::endgroup::"
+          # anixcore has `mesh-native` by default, which the workspace build
+          # unifies into mesh-node and node-runtime: build them without it here.
+          echo "::group::mesh-node, node-runtime, anixcore without mesh-native"
+          cargo clippy --locked -p mesh-node --all-targets -- -D warnings
+          cargo test --locked -p mesh-node --lib
+          cargo clippy --locked -p node-runtime --all-targets -- -D warnings
+          cargo test --locked -p node-runtime --lib mesh
+          cargo test --locked -p node-runtime --test mesh_api
+          cargo clippy --locked -p anixcore --no-default-features --all-targets -- -D warnings
+          cargo test --locked -p anixcore --no-default-features
           echo "::endgroup::"
 
       # The `profile-auto-address` switch is off in release builds, so nothing
@@ -1849,6 +1861,11 @@ jobs:
           set -euo pipefail
           BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" \
             cargo build --locked --release -p engine-embedded -p node-import --lib --target aarch64-apple-ios
+          # The client builds with the native mesh protocol: it builds for the
+          # iPhone too. The archives checked below are this build's.
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" \
+            cargo build --locked --release -p engine-embedded -p node-import --lib --target aarch64-apple-ios \
+            --features engine-embedded/mesh-native
 
       - name: Check the static libraries and their C headers
         shell: bash

@@ -69,9 +69,9 @@ fn answer<T: serde::Serialize>(value: &T) -> Result<Value, NodeError> {
 }
 
 impl Mesh {
-    /// A section is refused by a mesh without a native plane. Having one is
-    /// not listing `mesh_native_protocol_v1`: the control plane sends sections
-    /// only to a kernel that lists it, tests send them to any that has one.
+    /// A section is refused by a mesh without a native plane. A mesh with one
+    /// lists `mesh_native_protocol_v1`, and the control plane sends sections
+    /// only to a kernel that does.
     pub(super) fn check_native(
         &self,
         sections: &BTreeMap<String, NativeSection>,

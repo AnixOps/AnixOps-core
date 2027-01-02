@@ -28,6 +28,7 @@ WAN = "198.18.1"
 ADDRESSES = {"A": "10.144.1.1", "B": "10.144.1.2", "C": "10.144.1.3"}
 RESOLVER = "10.144.1.254"
 COMPAT_PORT, NATIVE_PORT = 11010, 11020
+CAPABILITY = "mesh_native_protocol_v1"
 # Host names only the graph has: an answer for one comes from the native plane.
 GRAPH_NAMES = {"A": "a-native", "B": "b-native", "C": "c-native"}
 STREAM_PORT = 8080
@@ -225,8 +226,11 @@ def check(lab, relayed):
     configs = {name: compat_config(lab, name, names, hub) for name in names}
     a, b = machines["A"], machines["B"]
 
-    # Default off: no native port, no `native` status.
+    # Default off: the capability is listed, and without a section there is
+    # no native port and no `native` status.
     for name, node in nodes.items():
+        if CAPABILITY not in call(node, "GET", "/v1/status")["features"]:
+            raise LabError(f"{name}: {CAPABILITY} is not listed")
         put(node, configs[name])
     traffic(lab, a, b, REACH)
     for name, node in nodes.items():

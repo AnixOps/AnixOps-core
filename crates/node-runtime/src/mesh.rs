@@ -119,8 +119,16 @@ impl Mesh {
         }
     }
 
+    /// The mesh's own features and, in a build with `mesh-native` whose mesh
+    /// has a native plane, `mesh_native_protocol_v1`.
     pub(crate) fn features(&self) -> Vec<&'static str> {
-        with_auto_address(self.control.features())
+        #[allow(unused_mut)]
+        let mut features = with_auto_address(self.control.features());
+        #[cfg(feature = "mesh-native")]
+        if self.control.native().is_some() {
+            features.push(outbound_mesh::control_device::NATIVE_PROTOCOL_FEATURE);
+        }
+        features
     }
 
     /// Without [`REGION_FEATURE`] listed (`mesh_regions` off) the answer

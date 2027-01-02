@@ -7,9 +7,9 @@
 //! the stored plane: a network becomes native once its compatibility network
 //! has stopped, and goes back only after its engine has ended.
 //!
-//! `ManagedMesh::features` does not list `mesh_native_protocol_v1` yet, so the
-//! control plane sends no section.
-//! TODO(kalijerry, once two engines pass traffic end to end): list it.
+//! The node's management API lists `mesh_native_protocol_v1` for this plane
+//! (`node-runtime`); `anixops-mesh device` does not report it, as it takes no
+//! certificate or graph.
 
 mod control;
 mod system;

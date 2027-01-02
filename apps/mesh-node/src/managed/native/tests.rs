@@ -48,6 +48,14 @@ fn entry(dir: &Dir, section: Option<NativeSection>) -> Option<Entry> {
 }
 
 #[test]
+fn a_device_never_reports_the_native_protocol() {
+    // It takes no certificate or graph, so it must be sent no `native`
+    // section.
+    let features = crate::device_run::device_features(true);
+    assert!(!features.contains(&"mesh_native_protocol_v1"));
+}
+
+#[test]
 fn native_planes_leave_active_only_on_off() {
     let dir = Dir::new();
     assert!(entry(&dir, None).is_none());

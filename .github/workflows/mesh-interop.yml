@@ -161,7 +161,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build anixops-mesh and anixcore
-        run: cargo build --locked --release -p mesh-node -p anixcore --features mesh-node/profile-auto-address,anixcore/profile-auto-address --bin anixops-mesh --bin anixcore
+        # Two builds: in one, anixcore's default features would also build
+        # the native mesh protocol into anixops-mesh, which ships without it.
+        run: |
+          cargo build --locked --release -p mesh-node --features profile-auto-address --bin anixops-mesh
+          cargo build --locked --release -p anixcore --features profile-auto-address --bin anixcore
 
       - name: Run interop scenarios
         env:
