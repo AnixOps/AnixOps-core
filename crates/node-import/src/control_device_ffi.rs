@@ -7,7 +7,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use outbound_mesh::config::encode_key;
 use outbound_mesh::control_device::{
-    self as codec, Config, Endpoint, NativeDeviceReport, Reply, ReplySections, Sections,
+    self as codec, Config, Endpoint, NativeContent, NativeDeviceReport, Reply, ReplySections,
+    Sections,
 };
 use outbound_mesh::region::directory::Directory;
 use serde::Deserialize;
@@ -20,13 +21,17 @@ use super::{
     NETWORKCORE_IMPORT_ERR_UNSUPPORTED, NETWORKCORE_IMPORT_OK,
 };
 
-pub const NETWORKCORE_MESH_DEVICE_CODEC_VERSION: u32 = 1;
+pub const NETWORKCORE_MESH_DEVICE_CODEC_VERSION: u32 = 2;
 pub const NETWORKCORE_MESH_DEVICE_ENDPOINT: u32 = 1;
 pub const NETWORKCORE_MESH_DEVICE_ENROLL_REQUEST: u32 = 2;
 pub const NETWORKCORE_MESH_DEVICE_DIRECTORY: u32 = 3;
 pub const NETWORKCORE_MESH_DEVICE_ENROLLED: u32 = 4;
 pub const NETWORKCORE_MESH_DEVICE_CONFIG: u32 = 5;
 pub const NETWORKCORE_MESH_DEVICE_REPORT_REQUEST: u32 = 6;
+pub const NETWORKCORE_MESH_DEVICE_NATIVE_PARAMETERS: u32 = 7;
+pub const NETWORKCORE_MESH_DEVICE_NATIVE_HEAD: u32 = 8;
+pub const NETWORKCORE_MESH_DEVICE_NATIVE_CONTENT: u32 = 9;
+pub const NETWORKCORE_MESH_DEVICE_NATIVE_GRAPH_NOTICE: u32 = 10;
 
 const MAX_ARGS: usize = 16 * 1024;
 const MAX_FEATURES: usize = 64;
@@ -108,6 +113,13 @@ enum DeviceEndpoint {
     SubnetRequest,
     RegionChange,
     RegionWithdraw,
+    NativeParameters,
+    NativeCertificateRequest,
+    NativeCertificate,
+    NativeWithdraw,
+    NativeHead,
+    NativeManifest,
+    NativePage,
 }
 
 impl DeviceEndpoint {
@@ -121,6 +133,13 @@ impl DeviceEndpoint {
             Self::SubnetRequest => codec::SUBNET_REQUEST,
             Self::RegionChange => codec::REGION_CHANGE,
             Self::RegionWithdraw => codec::REGION_WITHDRAW,
+            Self::NativeParameters => codec::NATIVE_PARAMETERS,
+            Self::NativeCertificateRequest => codec::NATIVE_CERTIFICATE_REQUEST,
+            Self::NativeCertificate => codec::NATIVE_CERTIFICATE,
+            Self::NativeWithdraw => codec::NATIVE_WITHDRAW,
+            Self::NativeHead => codec::NATIVE_HEAD,
+            Self::NativeManifest => codec::NATIVE_MANIFEST,
+            Self::NativePage => codec::NATIVE_PAGE,
         }
     }
 }
@@ -130,6 +149,21 @@ impl DeviceEndpoint {
 struct EndpointArgs {
     endpoint: DeviceEndpoint,
     status: Option<u16>,
+    network_id: Option<String>,
+    hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkArgs {
+    network_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentArgs {
+    network_id: String,
+    kind: NativeContent,
 }
 
 #[derive(Deserialize)]
@@ -256,11 +290,14 @@ fn dispatch(operation: u32, args: &[u8], body: &[u8]) -> Result<Value, i32> {
                 Reply::Success => "success",
                 Reply::CredentialRefused => "credential_refused",
                 Reply::Refused => "refused",
+                Reply::Pending => "pending",
                 _ => "unexpected",
             });
+            let path = codec::endpoint_path(spec, args.network_id.as_deref(), args.hash.as_deref())
+                .map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)?;
             Ok(json!({
-                "method": spec.method, "path": spec.path,
-                "sends_body": spec.method == "POST", "outcome": outcome
+                "method": spec.method, "path": path,
+                "sends_body": spec.sends_body(), "outcome": outcome
             }))
         }
         NETWORKCORE_MESH_DEVICE_ENROLL_REQUEST if body.is_empty() => {
@@ -323,6 +360,29 @@ fn dispatch(operation: u32, args: &[u8], body: &[u8]) -> Result<Value, i32> {
             let report: NativeDeviceReport = serde_json::from_slice(body)
                 .map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)?;
             codec::native_report_body(&report).map_err(|_| NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)
+        }
+        NETWORKCORE_MESH_DEVICE_NATIVE_PARAMETERS => {
+            let args: NetworkArgs = arguments(args)?;
+            codec::parse_native_parameters(&args.network_id, body)
+                .map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)
+        }
+        NETWORKCORE_MESH_DEVICE_NATIVE_HEAD if args.is_empty() => {
+            codec::parse_native_head(body).map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)
+        }
+        NETWORKCORE_MESH_DEVICE_NATIVE_CONTENT => {
+            let args: ContentArgs = arguments(args)?;
+            codec::native_content(&args.network_id, args.kind, body)
+                .map_err(|_| NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)
+        }
+        NETWORKCORE_MESH_DEVICE_NATIVE_GRAPH_NOTICE if args.is_empty() => {
+            let graphs: Vec<_> = std::str::from_utf8(body)
+                .ok()
+                .and_then(|value| codec::parse_graph_notice(value).ok())
+                .ok_or(NETWORKCORE_IMPORT_ERR_UNRECOGNIZED)?
+                .into_iter()
+                .map(|(id, version)| json!({ "network_id": id, "version": version }))
+                .collect();
+            Ok(json!({ "graphs": graphs }))
         }
         _ => Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT),
     }

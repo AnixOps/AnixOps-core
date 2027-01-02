@@ -9,7 +9,16 @@ use serde_json::{json, Map, Value};
 use crate::region::directory::RegionSection;
 
 mod configuration;
+mod native;
 mod report;
+
+pub use native::{
+    endpoint_path, native_content, parse_graph_notice, parse_native_head, parse_native_parameters,
+    NativeCertificate, NativeContent, NativeFailure, NativeGraph, NativePath, NativePeer,
+    NativeState, NativeStatus, MAX_NATIVE_PEERS, NATIVE_CERTIFICATE, NATIVE_CERTIFICATE_REQUEST,
+    NATIVE_GRAPH_HEADER, NATIVE_HEAD, NATIVE_HEAD_LEN, NATIVE_MANIFEST, NATIVE_PAGE,
+    NATIVE_PARAMETERS, NATIVE_PROTOCOL_FEATURE, NATIVE_WITHDRAW,
+};
 
 pub use report::{
     daemon_report_body, native_report_body, NativeDeviceReport, NativeDeviceReportFeature,
@@ -44,6 +53,8 @@ pub struct Endpoint {
     success: u16,
     refused: &'static [u16],
     conflict_refuses_credential: bool,
+    pending: Option<u16>,
+    bodyless: bool,
 }
 
 /// Interpret a reply for its specific operation before reading its body.
@@ -53,6 +64,8 @@ pub enum Reply {
     Success,
     CredentialRefused,
     Refused,
+    /// What was asked for is not ready yet; ask again later.
+    Pending,
     Unexpected,
 }
 
@@ -64,13 +77,21 @@ impl Endpoint {
             success,
             refused: &[],
             conflict_refuses_credential: false,
+            pending: None,
+            bodyless: false,
         }
+    }
+
+    /// Whether the request carries a body.
+    pub fn sends_body(self) -> bool {
+        self.method == "POST" && !self.bodyless
     }
 
     pub fn reply(self, status: u16) -> Reply {
         match status {
             status if status == self.success => Reply::Success,
             401 => Reply::CredentialRefused,
+            status if self.pending == Some(status) => Reply::Pending,
             409 if self.conflict_refuses_credential => Reply::CredentialRefused,
             status if self.refused.contains(&status) => Reply::Refused,
             _ => Reply::Unexpected,

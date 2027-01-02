@@ -8,7 +8,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use serde_json::{json, Map, Value};
 
 use super::{
-    valid_region_code, Rejection, MAX_ANSWER, REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE,
+    native, valid_region_code, Rejection, MAX_ANSWER, NATIVE_PROTOCOL_FEATURE,
+    REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE,
 };
 use crate::config::RegionInfoConfig;
 use crate::region::directory::Directory;
@@ -202,7 +203,7 @@ impl fmt::Debug for Enrolled {
     }
 }
 
-fn parse_json(body: &[u8]) -> Result<Value, Rejection> {
+pub(super) fn parse_json(body: &[u8]) -> Result<Value, Rejection> {
     if body.len() > MAX_ANSWER {
         return Err(Rejection::new("answer", "larger than 1 MiB"));
     }
@@ -218,6 +219,8 @@ pub struct ReplySections {
     region_request: bool,
     /// `mesh_region_info`: the network's display metadata.
     region_info: bool,
+    /// `mesh_native_protocol_v1`: the network's `native` section.
+    native: bool,
 }
 
 impl ReplySections {
@@ -227,13 +230,14 @@ impl ReplySections {
             region: features.contains(&REGION_PROBE_FEATURE),
             region_request: features.contains(&REGION_REQUEST_FEATURE),
             region_info: features.contains(&"mesh_region_info"),
+            native: features.contains(&NATIVE_PROTOCOL_FEATURE),
         }
     }
 }
 
 /// The object at `path` with exactly the keys `required` (plus any of
 /// `optional`).
-fn object<'a>(
+pub(super) fn object<'a>(
     value: &'a Value,
     path: &str,
     required: &[&str],
@@ -250,6 +254,7 @@ fn object<'a>(
                 "region" => "region",
                 "region_request" => "region_request",
                 "region_info" => "region_info",
+                "native" => "native",
                 "host_groups" => "host_groups",
                 "takeover" => "takeover",
                 _ => "<unknown>",
@@ -363,6 +368,9 @@ fn networks(value: &Value, path: &str, sections: ReplySections) -> Result<Vec<Ne
     if sections.region_info {
         optional.push("region_info");
     }
+    if sections.native {
+        optional.push("native");
+    }
     let mut ids = BTreeSet::new();
     let mut out = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
@@ -426,6 +434,10 @@ fn networks(value: &Value, path: &str, sections: ReplySections) -> Result<Vec<Ne
                 )
             })?;
         }
+        if let Some(section) = fields.get("native") {
+            let role = fields.get("role").and_then(Value::as_str);
+            native::check_section(section, role, &format!("{at}.native"))?;
+        }
         out.push(Network {
             id,
             fields: fields.clone(),
@@ -445,6 +457,8 @@ pub struct Sections {
     region_info: bool,
     address_allocations: bool,
     native_keys: bool,
+    /// `mesh_native_protocol_v1`: the `native` section.
+    native: bool,
 }
 
 impl Sections {
@@ -456,6 +470,7 @@ impl Sections {
             region_info: features.contains(&"mesh_region_info"),
             address_allocations: features.contains(&crate::address_allocations::FEATURE),
             native_keys: features.contains(&"mesh_native_keys"),
+            native: features.contains(&NATIVE_PROTOCOL_FEATURE),
         }
     }
 }
@@ -464,7 +479,9 @@ impl Sections {
 /// without the `type` and `tag` fields of the enclosing runtime.
 /// The output contains its secret. The caller supplies the local private key
 /// and instance ID when applying it to the embedded runtime. Managed networks
-/// are refused unless the kernel advertises native key admission.
+/// are refused unless the kernel advertises native key admission, and a
+/// network whose native protocol is `active` unless it advertises that
+/// protocol: without its section it would fall back to the compatible one.
 pub fn kernel_config(n: &Network, sections: Sections) -> Result<Map<String, Value>, Rejection> {
     if !sections.native_keys {
         return Err(Rejection::new(
@@ -472,7 +489,20 @@ pub fn kernel_config(n: &Network, sections: Sections) -> Result<Map<String, Valu
             "managed networks require mesh_native_keys",
         ));
     }
+    if !sections.native && native_active(n) {
+        return Err(Rejection::new(
+            "network.native",
+            "an active network requires mesh_native_protocol_v1",
+        ));
+    }
     Ok(project_kernel_config(n, sections))
+}
+
+fn native_active(n: &Network) -> bool {
+    n.get("native")
+        .and_then(|native| native.get("state"))
+        .and_then(Value::as_str)
+        == Some("active")
 }
 
 fn project_kernel_config(n: &Network, sections: Sections) -> Map<String, Value> {
@@ -527,6 +557,13 @@ fn project_kernel_config(n: &Network, sections: Sections) -> Map<String, Value> 
     if sections.region_info {
         if let Some(info) = n.get("region_info") {
             config.insert("region_info".to_owned(), info.clone());
+        }
+    }
+    // An `active` section is always kept, so that a kernel that cannot run
+    // it refuses the configuration instead of using the compatible protocol.
+    if sections.native || native_active(n) {
+        if let Some(native) = n.get("native") {
+            config.insert("native".to_owned(), native.clone());
         }
     }
     config
