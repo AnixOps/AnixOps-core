@@ -29,11 +29,13 @@ impl RouteSigner for Key {
     }
 }
 
-/// Members, and the subnets of other regions.
+/// Members, the subnets of other regions and the advertised prefixes.
 #[derive(Default)]
 pub struct Directory {
     pub members: BTreeMap<u32, RouteMember>,
     pub other_subnets: Vec<Prefix>,
+    /// `(node, prefix)`: what [`RoutingDirectory::owners`] answers from.
+    pub owned: Vec<(u32, Prefix)>,
 }
 
 impl Directory {
@@ -68,8 +70,12 @@ impl RoutingDirectory for Directory {
         false
     }
 
-    fn owners(&self, _address: IpAddr) -> Vec<(u32, u8)> {
-        Vec::new()
+    fn owners(&self, address: IpAddr) -> Vec<(u32, u8)> {
+        self.owned
+            .iter()
+            .filter(|(_, prefix)| prefix.covers(address))
+            .map(|&(node, prefix)| (node, prefix.prefix_len()))
+            .collect()
     }
 }
 

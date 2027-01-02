@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
 use crate::ConnectionId;
@@ -25,7 +25,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause after a failed accept, such as when descriptors run out.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
-pub(crate) enum StreamEvent {
+/// What the sockets report; feed it to the manager's `tcp_accept`,
+/// `tcp_opened`, `handle_stream` and `tcp_closed`.
+pub enum StreamEvent {
     Accepted(TcpStream, SocketAddr),
     Connected(ConnectionId, Option<TcpStream>),
     Data(ConnectionId, Vec<u8>),
@@ -38,12 +40,14 @@ struct Open {
     reader: AbortHandle,
 }
 
-pub(crate) struct Sockets {
+/// The sockets that carry out [`crate::Output::Connect`], `Stream` and
+/// `Disconnect`, for hosts other than [`crate::udp::UdpNode`].
+pub struct Sockets {
     events: mpsc::Sender<StreamEvent>,
     received: mpsc::Receiver<StreamEvent>,
     open: BTreeMap<ConnectionId, Open>,
     dialling: BTreeMap<ConnectionId, AbortHandle>,
-    listeners: Vec<AbortHandle>,
+    listeners: Vec<JoinHandle<()>>,
 }
 
 impl Default for Sockets {
@@ -64,8 +68,18 @@ impl Sockets {
         let listener = TcpListener::bind(address).await?;
         let local = listener.local_addr()?;
         let task = tokio::spawn(accept(listener, self.events.clone()));
-        self.listeners.push(task.abort_handle());
+        self.listeners.push(task);
         Ok(local)
+    }
+
+    /// Stops accepting. The listening ports are free once this returns, which
+    /// dropping the sockets does not promise.
+    pub async fn stop_listening(&mut self) {
+        for listener in self.listeners.drain(..) {
+            listener.abort();
+            // The error is the cancellation just asked for.
+            let _ = listener.await;
+        }
     }
 
     /// Cancel safe.
@@ -123,13 +137,11 @@ impl Sockets {
 
 impl Drop for Sockets {
     fn drop(&mut self) {
+        for listener in &self.listeners {
+            listener.abort();
+        }
         let readers = self.open.values().map(|open| &open.reader);
-        for task in self
-            .listeners
-            .iter()
-            .chain(self.dialling.values())
-            .chain(readers)
-        {
+        for task in self.dialling.values().chain(readers) {
             task.abort();
         }
     }

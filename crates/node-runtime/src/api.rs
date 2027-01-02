@@ -26,6 +26,13 @@
 //! | `GET /v1/mesh` | | `ManagedStatus` |
 //! | `PUT /v1/mesh` | `{"networks": [MeshConfig + "tag"]}` | `ManagedStatus` |
 //! | `PUT /v1/mesh/subnet_route` | `{"tag", "cidr", "route": "local" \| "mesh"}` | `ManagedStatus` |
+//! | `POST /v1/mesh/native/request` | `{"network_id", "parameters"}` | `{"request"}` |
+//! | `PUT /v1/mesh/native/certificate` | `{"network_id", "certificate"}` | `{"generation", "in_use"}` |
+//! | `GET /v1/mesh/native/graph?network_id=` | | `{"adopted", "pending", "wanted"}` |
+//! | `PUT /v1/mesh/native/graph` | `{"network_id", "manifest" \| "pages"}` | `{"adopted", "pending", "wanted"}` |
+//!
+//! The `native` endpoints exist only in a build with the `mesh-native`
+//! feature whose mesh has a native plane (agent contract §7.7).
 //!
 //! `PUT /v1/mesh` replaces the managed mesh networks as a whole (see
 //! [`crate::mesh`]); `{"networks": []}` stops them all. An invalid network
@@ -268,6 +275,8 @@ enum Endpoint {
     GetMesh,
     PutMesh,
     PutMeshSubnetRoute,
+    #[cfg(feature = "mesh-native")]
+    MeshNative(crate::mesh::NativeRoute),
 }
 
 impl Endpoint {
@@ -304,6 +313,9 @@ impl Endpoint {
             ("GET", ["v1", "mesh"]) => Self::GetMesh,
             ("PUT", ["v1", "mesh"]) => Self::PutMesh,
             ("PUT", ["v1", "mesh", "subnet_route"]) => Self::PutMeshSubnetRoute,
+            #[cfg(feature = "mesh-native")]
+            _ => Self::MeshNative(crate::mesh::NativeRoute::parse(method, &segments)?),
+            #[cfg(not(feature = "mesh-native"))]
             _ => return None,
         })
     }
@@ -319,6 +331,10 @@ impl Endpoint {
             | Self::PutTlsFingerprints
             | Self::PutMesh => LARGE_BODY_LIMIT,
             Self::RemoveUsers(_) | Self::PutNetwork | Self::PutMeshSubnetRoute => SMALL_BODY_LIMIT,
+            #[cfg(feature = "mesh-native")]
+            Self::MeshNative(crate::mesh::NativeRoute::Graph) => BODYLESS_LIMIT,
+            #[cfg(feature = "mesh-native")]
+            Self::MeshNative(_) => SMALL_BODY_LIMIT,
             Self::Status
             | Self::ListInbounds
             | Self::RemoveInbound(_)
@@ -590,15 +606,13 @@ async fn route(node: &Node, endpoint: Endpoint, query: &str, body: &[u8]) -> Res
                 .map(|status| Response::ok(json!(status))),
             Err(response) => return response,
         },
-        Endpoint::GetMesh => node.mesh_state().map(|status| Response::ok(json!(status))),
-        Endpoint::PutMesh => node
-            .apply_mesh_from_management(body)
-            .await
-            .map(|status| Response::ok(json!(status))),
-        Endpoint::PutMeshSubnetRoute => node
-            .set_mesh_subnet_route(body)
-            .await
-            .map(|status| Response::ok(json!(status))),
+        Endpoint::GetMesh => mesh_answer(node, node.mesh_state()).await,
+        Endpoint::PutMesh => mesh_answer(node, node.apply_mesh_from_management(body).await).await,
+        Endpoint::PutMeshSubnetRoute => {
+            mesh_answer(node, node.set_mesh_subnet_route(body).await).await
+        }
+        #[cfg(feature = "mesh-native")]
+        Endpoint::MeshNative(route) => node.mesh_native(route, query, body).await.map(Response::ok),
         Endpoint::GetTlsFingerprints => Ok(Response::ok(json!(crate::tls_fingerprints()))),
         Endpoint::PutTlsFingerprints => match parse::<serde_json::Value>(body) {
             Ok(bundle) => {
@@ -659,6 +673,21 @@ async fn route(node: &Node, endpoint: Endpoint, query: &str, body: &[u8]) -> Res
             .map(|users| Response::ok(json!({ "online": users.online() }))),
     };
     result.unwrap_or_else(Response::from)
+}
+
+/// The answer of a mesh endpoint: the status, with each network's `native`
+/// member where there is one.
+#[cfg_attr(not(feature = "mesh-native"), allow(unused_variables))]
+async fn mesh_answer(
+    node: &Node,
+    status: Result<outbound_mesh::status::ManagedStatus, NodeError>,
+) -> Result<Response, NodeError> {
+    let status = status?;
+    #[cfg(feature = "mesh-native")]
+    let body = node.mesh_view(&status).await;
+    #[cfg(not(feature = "mesh-native"))]
+    let body = json!(status);
+    Ok(Response::ok(body))
 }
 
 fn wants_reset(query: &str) -> bool {

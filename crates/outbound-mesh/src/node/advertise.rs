@@ -549,12 +549,11 @@ impl Node {
         let allowed = self.settings.system_routes.as_deref();
         let lists = by_peer
             .into_iter()
-            .map(|(_, subnets)| match allowed {
-                None => subnets,
-                Some(allowed) => subnets
+            .map(|(_, subnets)| {
+                subnets
                     .into_iter()
-                    .filter(|subnet| allowed.iter().any(|allowed| allowed.covers(subnet)))
-                    .collect(),
+                    .filter(|subnet| crate::routes::installs(allowed, subnet))
+                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         let (chosen, truncated) = fair_share(&lists, MAX_SYSTEM_ROUTES);

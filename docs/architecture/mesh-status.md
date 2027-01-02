@@ -355,6 +355,8 @@ Agent 自己产生、上报面板的告警（不经内核），与内核给出�
 
 列出 `mesh_native_protocol_v1` 的内核，在 `GET /v1/mesh` 与 `mesh_status` 的受管网络项中给出 `native`；没有 `native` 配置的网络省略该键。字段、失败码与样例见 anix-control `docs/design/mesh-regions/agent-contract.md` 第 7 节。
 
+`anixcore` 以 cargo feature `mesh-native`（默认关闭）构建时接受 `native` 节，并提供 `POST /v1/mesh/native/request`、`PUT /v1/mesh/native/certificate`、`GET`/`PUT /v1/mesh/native/graph`。原生平面支持内网 DNS、`subnets.accept`、`routing.system_routes` 与 `routing.policy`，尚不支持子网通告、宿主组、外部桥接和自定义路径：网络带这些设置时 `native.failure` 为 `feature_unsupported`（`detail` 为 `subnets`、`host_groups`、`external_bridge` 或 `paths`），面板按未就绪处理；状态目录读不出时为 `state_unreadable`，两个平面都不启动，只有显式 `off` 恢复兼容协议。该能力暂不列出，待两个引擎端到端通过流量后再列。
+
 - `state` 是内核的实际状态：`off`、`preparing`、`active`、`failed`、`left`。`off` 表示原生平面已卸载、兼容平面已恢复。
 - `failure.code` 与兼容协议的 `network.failure` 分开给出，读取方对未知代码按「其他」处理。
 - 不含私钥、令牌、随机数与外网候选地址。

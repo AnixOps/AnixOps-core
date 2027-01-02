@@ -79,6 +79,8 @@ pub mod legacy;
 pub mod legacy_forwarding;
 pub mod link;
 pub mod nat;
+#[cfg(feature = "mesh-native")]
+pub mod native_control;
 pub mod net;
 pub mod node;
 #[cfg(feature = "outbound")]

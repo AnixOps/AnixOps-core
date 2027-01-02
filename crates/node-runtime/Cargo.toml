@@ -26,6 +26,10 @@ socks = ["dep:inbound-socks"]
 # release builds (docs/compat-register.md); the mesh node program needs its
 # own `profile-auto-address` to run such a network.
 profile-auto-address = ["outbound-mesh/profile-auto-address"]
+# The native mesh protocol (docs/protocols/mesh-native.md): the `native`
+# section of `PUT /v1/mesh` and the `/v1/mesh/native/` endpoints. Off by
+# default.
+mesh-native = ["outbound-mesh/mesh-native"]
 
 [dependencies]
 engine-inbound = { path = "../engine-inbound" }

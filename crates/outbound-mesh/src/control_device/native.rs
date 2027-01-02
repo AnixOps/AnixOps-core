@@ -116,7 +116,7 @@ pub fn endpoint_path(
 
 /// The `native` section of a network (contract §7.4): exactly these fields,
 /// so that a reply can never carry the private keys the host adds itself.
-pub(super) fn check_section(
+pub(crate) fn check_section(
     value: &Value,
     role: Option<&str>,
     path: &str,

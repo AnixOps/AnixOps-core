@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use mesh_native_graph::{Certificate, MemberRecord, Prefix};
 use mesh_native_node::{Env, LocalIdentity, PeerDirectory, SendError};
 
-use crate::forward::{addresses, lower_ttl, time_exceeded};
+use crate::forward::{addresses, forward, Forward};
 use crate::graph::route_env;
 use crate::{Host, Store};
 
@@ -117,31 +117,24 @@ impl<S: Store> Host<'_, S> {
         &mut self,
         env: &mut Env<'_>,
         peer: u32,
-        mut packet: Vec<u8>,
+        packet: Vec<u8>,
     ) -> Option<Vec<u8>> {
-        let (_, destination) = addresses(&packet)?;
-        if self.addresses.contains(&destination) {
-            return Some(packet);
-        }
         // What this node carries itself leaves on the other side.
-        let directory = self.manager.directory();
-        if !directory.carries(self.manager.node_id(), destination)
-            && self.destination(env, destination) == Some(peer)
-        {
-            return None;
+        let returns = |destination: IpAddr| {
+            let directory = self.manager.directory();
+            !directory.carries(self.manager.node_id(), destination)
+                && self.destination(env, destination) == Some(peer)
+        };
+        match forward(&self.addresses, returns, packet) {
+            Forward::Write(packet) => Some(packet),
+            Forward::Expired(answer) => {
+                if self.errors.admit(env.now, peer) {
+                    // An error that cannot leave is a lost datagram.
+                    let _ = self.manager.send(env, peer, &answer);
+                }
+                None
+            }
+            Forward::Drop => None,
         }
-        if lower_ttl(&mut packet) {
-            return Some(packet);
-        }
-        let own = self
-            .addresses
-            .iter()
-            .find(|own| own.is_ipv4() == destination.is_ipv4())?;
-        let answer = time_exceeded(*own, &packet)?;
-        if self.errors.admit(env.now, peer) {
-            // An error that cannot leave is a lost datagram.
-            let _ = self.manager.send(env, peer, &answer);
-        }
-        None
     }
 }

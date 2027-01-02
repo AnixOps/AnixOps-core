@@ -15,6 +15,7 @@ use mesh_native_node::{
 
 use crate::forward::ErrorBudget;
 use crate::graph::{spread_env, Trust};
+use crate::peering::Peering;
 use crate::platform::{Bridge, Keys};
 use crate::rotation::Staged;
 use crate::tunnel::own_addresses;
@@ -109,8 +110,12 @@ pub struct Host<'key, S> {
     pub(crate) on_link: Vec<Net>,
     /// This node's virtual addresses.
     pub(crate) addresses: Vec<IpAddr>,
+    /// Counts the changes of the directory's content.
+    pub(crate) revision: u64,
     /// ICMP time exceeded budget per session peer.
     pub(crate) errors: ErrorBudget,
+    /// The link sessions kept without traffic.
+    pub(crate) peering: Peering,
 }
 
 /// What this node's certificate says about itself.
@@ -199,6 +204,7 @@ impl<'key, S: Store> Host<'key, S> {
         let nat = Nat::new(nat_config, Box::new(bridge.clone()), &manager, env);
         let mut routing = config.router;
         routing.transit &= own.role != Role::Access;
+        let peering = Peering::new(own.role, routing.route_neighbors);
         let router = Router::new(identity.node_id.get(), own.role, routing, bridge);
         let mut host = Self {
             manager,
@@ -221,7 +227,9 @@ impl<'key, S: Store> Host<'key, S> {
             excluded: Vec::new(),
             on_link: Vec::new(),
             addresses: own_addresses(identity),
+            revision: 0,
             errors: ErrorBudget::default(),
+            peering,
         };
         host.load_directory();
         let pages: Vec<&[u8]> = stored.pages.iter().map(Vec::as_slice).collect();
@@ -234,6 +242,12 @@ impl<'key, S: Store> Host<'key, S> {
 
     pub fn poll_output(&mut self) -> Option<HostOutput> {
         self.outputs.pop_front()
+    }
+
+    /// Another value than before means that the graph or the pending
+    /// restrictions in the directory changed since.
+    pub fn directory_revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn store(&self) -> &S {
@@ -299,6 +313,7 @@ impl<'key, S: Store> Host<'key, S> {
     /// The network changed, as from Wi-Fi to cellular.
     pub fn network_changed(&mut self, env: &mut Env<'_>) {
         self.nat.network_changed(env);
+        self.peering.reset();
         self.drive(env);
     }
 

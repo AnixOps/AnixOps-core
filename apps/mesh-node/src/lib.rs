@@ -43,6 +43,16 @@ pub mod launchd;
 pub mod local_status;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod managed;
+#[cfg(all(
+    feature = "mesh-native",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub mod native_engine;
+#[cfg(all(
+    feature = "mesh-native",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub mod native_state;
 pub mod net;
 #[cfg(target_os = "linux")]
 pub mod privdrop;

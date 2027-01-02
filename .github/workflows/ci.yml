@@ -839,6 +839,13 @@ jobs:
         shell: bash
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # `mesh-native` is off by default; its Linux side is linted in the mesh
+      # shard of the protocol feature matrix.
+      - name: Lint the native mesh engine on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo clippy --locked -p mesh-node --features mesh-native --all-targets -- -D warnings
+
       # The workspace lint above only builds the default features, which hold
       # both carriers of the native mesh protocol.
       - name: Lint the native mesh node without each carrier
@@ -1050,6 +1057,15 @@ jobs:
           echo "::group::outbound-mesh features=[outbound,mesh-native]"
           cargo clippy --locked -p outbound-mesh --features outbound,mesh-native --all-targets -- -D warnings
           cargo test --locked -p outbound-mesh --features outbound,mesh-native --lib --test outbound
+          echo "::endgroup::"
+          echo "::group::mesh-node features=[mesh-native]"
+          cargo clippy --locked -p mesh-node --features mesh-native --all-targets -- -D warnings
+          cargo test --locked -p mesh-node --features mesh-native --lib native_
+          echo "::endgroup::"
+          echo "::group::anixcore features=[mesh-native]"
+          cargo clippy --locked -p anixcore --features mesh-native --all-targets -- -D warnings
+          cargo clippy --locked -p node-runtime --features mesh-native --all-targets -- -D warnings
+          cargo test --locked -p node-runtime --features mesh-native --lib mesh
           echo "::endgroup::"
 
       # The `profile-auto-address` switch is off in release builds, so nothing
