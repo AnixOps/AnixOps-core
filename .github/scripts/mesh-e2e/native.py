@@ -7,6 +7,9 @@ panel.
   relay   three nodes; A and B cannot reach each other, C relays
 
 Each goes compatibility -> preparing -> active -> off. Must run as root.
+
+With `--host`, a third scenario runs the embedded engine of a client against a
+node (`native_embedded.py`).
 """
 
 import argparse
@@ -278,8 +281,12 @@ def check(lab, relayed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--anixcore", required=True, help="built with the feature mesh-native")
-    parser.add_argument("--only", choices=("direct", "relay"))
+    parser.add_argument("--host", help="the example mesh_native_host of engine-embedded; "
+                                       "adds the scenario `embedded`")
+    parser.add_argument("--only", choices=("direct", "relay", "embedded"))
     args = parser.parse_args()
+    if args.only == "embedded" and not args.host:
+        parser.error("--only embedded needs --host")
     for scenario in ("direct", "relay"):
         if args.only not in (None, scenario):
             continue
@@ -296,6 +303,11 @@ def main():
                     if node.process and node.process.poll() is None:
                         print(f"{node.name}: {node.call('GET', '/v1/mesh')}", flush=True)
             lab.close(failed)
+    if args.host and args.only in (None, "embedded"):
+        # Imported here: it imports this file's helpers.
+        import native_embedded
+
+        native_embedded.run_scenario(args.anixcore, args.host)
 
 
 if __name__ == "__main__":

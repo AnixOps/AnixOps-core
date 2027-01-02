@@ -24,7 +24,7 @@ NETWORK_ID = b"anixops-e2e-net1"
 REGION = b"r01"
 SUBNET = "10.144.0.0/16"
 CA_KEY_ID = 7
-FULL, FULL_RELAY = 2, 10
+ACCESS, FULL, FULL_RELAY = 1, 2, 10
 
 
 def ca_key_hash():
@@ -59,13 +59,15 @@ def read_request(request):
             "generation": int.from_bytes(rest[64:68], "little")}
 
 
-def issue(request, node_id, address, now, relay=False):
-    """The certificate for one request."""
+def issue(request, node_id, address, now, relay=False, access=False):
+    """The certificate for one request. An access member (a client) carries the
+    `native_only` capability, which its role requires."""
     fields = read_request(request)
     return certs.Certificate(
         ca_key_id=CA_KEY_ID, network_id=NETWORK_ID, node_id=node_id,
         instance=fields["instance"], static=fields["static"], signing=fields["signing"],
-        region=REGION, role=FULL_RELAY if relay else FULL, groups=(1,), allowed=(SUBNET,),
+        region=REGION, role=ACCESS if access else FULL_RELAY if relay else FULL, groups=(1,),
+        allowed=(SUBNET,),
         caps=2 if relay else 1, address4=address,
         not_before=now - 60, not_after=now + 86400, generation=fields["generation"])
 
@@ -76,12 +78,14 @@ def encoded(certificate):
 
 def graph(members, now):
     """(manifest, pages) of version 1. `members` is a list of
-    (certificate, host name, underlay address, port); every member may reach
-    every other (the access list allows by default)."""
+    (certificate, host name, underlay address, port), the address `None` for
+    an access member, which has no endpoint; every member may reach every
+    other (the access list allows by default)."""
     records, relays = [], []
     for certificate, hostname, underlay, port in sorted(members, key=lambda m: m[0].node_id):
         record = graphs.certified(certificate, host=hostname.encode())
-        records.append(replace(record, endpoints=(graphs.endpoint(underlay, port),)))
+        endpoints = () if underlay is None else (graphs.endpoint(underlay, port),)
+        records.append(replace(record, endpoints=endpoints))
         if certificate.role == FULL_RELAY:
             relays.append(certificate.node_id)
     region = graphs.Region(REGION, NETWORK_ID, (SUBNET,), borders=())
