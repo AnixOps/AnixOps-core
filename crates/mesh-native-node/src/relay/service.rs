@@ -125,6 +125,8 @@ pub struct RelayService {
     reservations: BTreeMap<u32, Reservation>,
     sources: BTreeMap<u32, Source>,
     total: Bucket,
+    /// All sources without a reservation together, on top of `total`.
+    unreserved: Bucket,
     queues: Queues,
     swept: MonoMs,
     drops: [u64; DROPS],
@@ -139,6 +141,7 @@ impl RelayService {
             own,
             enabled: role != Role::Access && config.enabled.unwrap_or(by_role),
             total: Bucket::full(total_rate(&config), MonoMs::default()),
+            unreserved: Bucket::full(unreserved_total_rate(&config), MonoMs::default()),
             config,
             reservations: BTreeMap::new(),
             sources: BTreeMap::new(),
@@ -290,7 +293,7 @@ impl RelayService {
     }
 
     /// Takes a frame of `len` bytes from the source's and the node's budget, or
-    /// from neither. The link session's own bytes count too: without them tiny
+    /// from none. Sources without a reservation also share half of the node's. The link session's own bytes count too: without them tiny
     /// frames would carry several times the rate. The frame's claimed
     /// `src_node` plays no part.
     fn charge(&mut self, now: MonoMs, from: u32, hop: u32, len: usize) -> Result<(), RelayDrop> {
@@ -298,8 +301,9 @@ impl RelayService {
             return Err(RelayDrop::SourcesFull);
         }
         let cost = len.saturating_add(DATA_OVERHEAD);
-        let rate = self.rate(now, from);
+        let (rate, reserved) = self.rate(now, from);
         let total_rate = total_rate(&self.config);
+        let shared_rate = unreserved_total_rate(&self.config);
         let source = self.sources.entry(from).or_insert_with(|| Source {
             bucket: Bucket::full(rate, now),
             seen: now,
@@ -308,10 +312,11 @@ impl RelayService {
         source.seen = now;
         source.bucket.refill(rate, now);
         self.total.refill(total_rate, now);
+        self.unreserved.refill(shared_rate, now);
         if !source.bucket.covers(cost) {
             return Err(RelayDrop::SourceRate);
         }
-        if !self.total.covers(cost) {
+        if !self.total.covers(cost) || (!reserved && !self.unreserved.covers(cost)) {
             return Err(RelayDrop::TotalRate);
         }
         if !self.queues.has_room(hop, len) {
@@ -319,16 +324,23 @@ impl RelayService {
         }
         source.bucket.take(cost);
         self.total.take(cost);
+        if !reserved {
+            self.unreserved.take(cost);
+        }
         Ok(())
     }
 
-    fn rate(&self, now: MonoMs, from: u32) -> Rate {
+    /// The source's rate, and whether a reservation grants it.
+    fn rate(&self, now: MonoMs, from: u32) -> (Rate, bool) {
         match self.reservations.get(&from) {
-            Some(held) if now < held.ends => Rate {
-                bytes_per_sec: held.bytes_per_sec,
-                burst: RESERVED.burst,
-            },
-            _ => UNRESERVED,
+            Some(held) if now < held.ends => {
+                let rate = Rate {
+                    bytes_per_sec: held.bytes_per_sec,
+                    burst: RESERVED.burst,
+                };
+                (rate, true)
+            }
+            _ => (UNRESERVED, false),
         }
     }
 
@@ -451,5 +463,14 @@ fn total_rate(config: &RelayConfig) -> Rate {
     Rate {
         bytes_per_sec: config.total_bytes_per_sec,
         burst: (config.total_bytes_per_sec / 10).max(TOTAL_MIN_BURST),
+    }
+}
+
+/// Half of the node's rate and burst, so that reservations keep the rest.
+fn unreserved_total_rate(config: &RelayConfig) -> Rate {
+    let total = total_rate(config);
+    Rate {
+        bytes_per_sec: total.bytes_per_sec / 2,
+        burst: (total.burst / 2).max(TOTAL_MIN_BURST),
     }
 }

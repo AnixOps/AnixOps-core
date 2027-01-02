@@ -228,6 +228,20 @@ fn the_node_and_the_queues_have_their_own_limits() {
         Err(RelayDrop::TotalRate)
     );
 
+    // Sources without a reservation together get half of the node's 100 000
+    // bytes, but no less than 64 KiB.
+    let mut relay = service(RelayConfig {
+        total_bytes_per_sec: 1_000_000,
+        ..RelayConfig::DESKTOP
+    });
+    for _ in 0..64 {
+        offer(&mut relay, &directory, 0, A, 977).unwrap();
+    }
+    assert_eq!(
+        offer(&mut relay, &directory, 0, D, 977),
+        Err(RelayDrop::TotalRate)
+    );
+
     let mut relay = service(RelayConfig::DESKTOP);
     for _ in 0..128 {
         offer(&mut relay, &directory, 0, A, 100).unwrap();
