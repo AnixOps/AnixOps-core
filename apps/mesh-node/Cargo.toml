@@ -20,6 +20,9 @@ mesh-native = [
     "dep:mesh-native-graph",
     "dep:mesh-native-host",
     "dep:mesh-native-node",
+    "mesh-native-node/tcp",
+    "mesh-native-node/udp",
+    "outbound-mesh/mesh-native",
 ]
 
 [dependencies]

@@ -25,7 +25,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause after a failed accept, such as when descriptors run out.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
-pub(crate) enum StreamEvent {
+/// What the sockets report; feed it to the manager's `tcp_accept`,
+/// `tcp_opened`, `handle_stream` and `tcp_closed`.
+pub enum StreamEvent {
     Accepted(TcpStream, SocketAddr),
     Connected(ConnectionId, Option<TcpStream>),
     Data(ConnectionId, Vec<u8>),
@@ -38,7 +40,9 @@ struct Open {
     reader: AbortHandle,
 }
 
-pub(crate) struct Sockets {
+/// The sockets that carry out [`crate::Output::Connect`], `Stream` and
+/// `Disconnect`, for hosts other than [`crate::udp::UdpNode`].
+pub struct Sockets {
     events: mpsc::Sender<StreamEvent>,
     received: mpsc::Receiver<StreamEvent>,
     open: BTreeMap<ConnectionId, Open>,

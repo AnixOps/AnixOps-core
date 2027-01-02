@@ -50,6 +50,8 @@ mod stream_frame;
 mod streams;
 #[cfg(all(feature = "tcp", feature = "udp"))]
 mod tcp_io;
+#[cfg(all(feature = "tcp", feature = "udp"))]
+pub use tcp_io::{Sockets, StreamEvent};
 #[cfg(feature = "udp")]
 pub mod udp;
 

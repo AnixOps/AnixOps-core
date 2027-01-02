@@ -1,0 +1,155 @@
+//! The listen port: UDP and TCP on the same number, over both families (§7.2).
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use mesh_native_host::Host;
+use mesh_native_node::{Sockets, StreamEvent};
+use tokio::net::UdpSocket;
+
+use super::Clock;
+use crate::native_state::NetworkState;
+
+const BUFFER: usize = 65_535;
+
+pub(super) enum Received {
+    Datagram(SocketAddr, Vec<u8>),
+    Stream(StreamEvent),
+}
+
+pub(super) struct Carriers {
+    v4: Option<UdpSocket>,
+    v6: Option<UdpSocket>,
+    pub streams: Sockets,
+    buffer4: Vec<u8>,
+    buffer6: Vec<u8>,
+}
+
+impl Carriers {
+    /// The IPv6 socket first: where it takes IPv4 too, the IPv4 one cannot be
+    /// bound and is not needed. A fixed port listens on TCP as well.
+    pub async fn bind(port: u16) -> io::Result<Self> {
+        let any6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        let v6 = UdpSocket::bind(any6).await;
+        let chosen = match &v6 {
+            Ok(socket) => socket.local_addr()?.port(),
+            Err(_) => port,
+        };
+        let any4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, chosen));
+        let v4 = UdpSocket::bind(any4).await;
+        let (v4, v6) = match (v4, v6) {
+            (Ok(v4), v6) => (Some(v4), v6.ok()),
+            (Err(_), Ok(v6)) => (None, Some(v6)),
+            (Err(error), Err(_)) => return Err(error),
+        };
+        let mut streams = Sockets::default();
+        if port != 0 {
+            let six = streams.listen(any6).await;
+            let four = streams.listen(any4).await;
+            if let (Err(_), Err(error)) = (six, four) {
+                return Err(error);
+            }
+        }
+        Ok(Self {
+            v4,
+            v6,
+            streams,
+            buffer4: vec![0; BUFFER],
+            buffer6: vec![0; BUFFER],
+        })
+    }
+
+    pub fn port4(&self) -> Option<u16> {
+        // A dual-stack socket takes IPv4 on its own port.
+        let socket = self.v4.as_ref().or(self.v6.as_ref())?;
+        Some(socket.local_addr().ok()?.port())
+    }
+
+    pub fn port6(&self) -> Option<u16> {
+        Some(self.v6.as_ref()?.local_addr().ok()?.port())
+    }
+
+    /// A failed send is a lost datagram, which the protocol tolerates.
+    pub async fn transmit(&self, to: SocketAddr, datagram: &[u8]) {
+        let (socket, to) = match (to.ip(), &self.v4, &self.v6) {
+            (IpAddr::V4(_), Some(socket), _) => (socket, to),
+            (IpAddr::V4(ip), None, Some(socket)) => (
+                socket,
+                SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), to.port()),
+            ),
+            (IpAddr::V6(_), _, Some(socket)) => (socket, to),
+            _ => return,
+        };
+        let _ = socket.send_to(datagram, to).await;
+    }
+
+    /// Cancel safe.
+    pub async fn receive(&mut self) -> io::Result<Received> {
+        loop {
+            let (received, six) = tokio::select! {
+                received = receive(self.v4.as_ref(), &mut self.buffer4) => (received, false),
+                received = receive(self.v6.as_ref(), &mut self.buffer6) => (received, true),
+                event = self.streams.receive() => return Ok(Received::Stream(event)),
+            };
+            match received {
+                Ok((length, from)) => {
+                    let buffer = if six { &self.buffer6 } else { &self.buffer4 };
+                    let from = SocketAddr::new(from.ip().to_canonical(), from.port());
+                    return Ok(Received::Datagram(from, buffer[..length].to_vec()));
+                }
+                // Some systems report an ICMP error of an earlier send here.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Hands what arrived to the node.
+    pub fn deliver(
+        &mut self,
+        received: Received,
+        host: &mut Host<'_, NetworkState>,
+        clock: &Clock,
+    ) {
+        let streams = &mut self.streams;
+        clock.run(|env| match received {
+            Received::Datagram(from, datagram) => host.handle_datagram(env, from, &datagram),
+            Received::Stream(StreamEvent::Accepted(stream, from)) => {
+                // A refused connection is dropped, which closes it.
+                if let Some(id) = host.with_manager(env, |m, env| m.tcp_accept(env, from)) {
+                    streams.attach(id, stream);
+                }
+            }
+            Received::Stream(StreamEvent::Connected(id, stream)) => {
+                if !streams.take_dial(id) {
+                    return;
+                }
+                match stream {
+                    Some(stream) => {
+                        streams.attach(id, stream);
+                        host.with_manager(env, |m, env| m.tcp_opened(env, id));
+                    }
+                    None => host.with_manager(env, |m, env| m.tcp_closed(env, id)),
+                }
+            }
+            Received::Stream(StreamEvent::Data(id, bytes)) => {
+                host.with_manager(env, |m, env| m.handle_stream(env, id, &bytes));
+            }
+            Received::Stream(StreamEvent::Closed(id)) => {
+                streams.close(id);
+                host.with_manager(env, |m, env| m.tcp_closed(env, id));
+            }
+        });
+    }
+}
+
+async fn receive(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => socket.recv_from(buffer).await,
+        None => std::future::pending().await,
+    }
+}

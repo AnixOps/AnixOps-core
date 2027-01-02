@@ -29,7 +29,8 @@ pub use trust::Loaded;
 
 /// The X25519 private key, then the Ed25519 seed.
 const KEYS: &str = "keys";
-/// The network ID, then the hash of the CA key.
+/// The network ID, the hash of the CA key, then the lowest graph version and
+/// the reference time of the first enrollment (little endian).
 const PIN: &str = "pin";
 /// The certificate in use.
 const CERTIFICATE: &str = "certificate";
@@ -216,17 +217,32 @@ impl NetworkState {
         signature
     }
 
-    /// The pinned network and CA key hash.
-    fn pinned(&self) -> Result<Option<([u8; 16], [u8; 32])>, StateError> {
+    /// The trust anchors pinned by the first enrollment, `None` before it.
+    pub fn enrollment(&self) -> Result<Option<Enrollment>, StateError> {
         let Some(bytes) = read(&self.dir, PIN)? else {
             return Ok(None);
         };
-        let split = || -> Option<([u8; 16], [u8; 32])> {
-            let network: [u8; 16] = bytes.get(..16)?.try_into().ok()?;
-            let ca: [u8; 32] = bytes.get(16..)?.try_into().ok()?;
-            Some((network, ca))
+        let split = || -> Option<Enrollment> {
+            let (network_id, rest) = bytes.split_first_chunk::<16>()?;
+            let (ca_key_hash, rest) = rest.split_first_chunk::<32>()?;
+            let (version, rest) = rest.split_first_chunk::<8>()?;
+            let time: [u8; 8] = rest.try_into().ok()?;
+            Some(Enrollment {
+                network_id: *network_id,
+                ca_key_hash: *ca_key_hash,
+                min_graph_version: u64::from_le_bytes(*version),
+                root: None,
+                ref_time: u64::from_le_bytes(time),
+            })
         };
         split().map(Some).ok_or(StateError::Damaged(PIN))
+    }
+
+    /// The pinned network and CA key hash.
+    fn pinned(&self) -> Result<Option<([u8; 16], [u8; 32])>, StateError> {
+        Ok(self
+            .enrollment()?
+            .map(|held| (held.network_id, held.ca_key_hash)))
     }
 
     /// Pins the network CA on first use. Later enrollment parameters must name
@@ -243,7 +259,13 @@ impl NetworkState {
                 Err(StateError::Damaged(PIN))
             }
             None => {
-                let bytes = [&enrollment.network_id[..], &named[..]].concat();
+                let bytes = [
+                    &enrollment.network_id[..],
+                    &named[..],
+                    &enrollment.min_graph_version.to_le_bytes(),
+                    &enrollment.ref_time.to_le_bytes(),
+                ]
+                .concat();
                 Ok(write(&self.dir, PIN, &bytes)?)
             }
         }

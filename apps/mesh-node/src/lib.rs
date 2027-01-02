@@ -47,6 +47,11 @@ pub mod managed;
     feature = "mesh-native",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
+pub mod native_engine;
+#[cfg(all(
+    feature = "mesh-native",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod native_state;
 pub mod net;
 #[cfg(target_os = "linux")]

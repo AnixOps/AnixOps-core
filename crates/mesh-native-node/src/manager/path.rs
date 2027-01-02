@@ -1,17 +1,17 @@
 //! The few places of the manager that depend on a session's carrier.
 
+use mesh_native_core::data::{DataPayload, Padding};
 use mesh_native_core::session::Slot;
 use mesh_native_core::MonoMs;
 #[cfg(not(feature = "tcp"))]
 use std::num::NonZeroU32;
 
 use super::Manager;
+use crate::control::SESSION_CLOSE;
 use crate::link::Path;
 #[cfg(feature = "routing")]
 use crate::routing::LinkCarrier;
-#[cfg(not(feature = "tcp"))]
-use crate::Env;
-use crate::{Event, PathKind, PeerDirectory};
+use crate::{Env, Event, PathKind, PeerDirectory};
 
 impl<D: PeerDirectory> Manager<'_, D> {
     /// What carries the current link session with `node`; `None` without one.
@@ -23,6 +23,45 @@ impl<D: PeerDirectory> Manager<'_, D> {
             #[cfg(feature = "tcp")]
             Path::Stream(..) => Some(LinkCarrier::Tcp),
         }
+    }
+
+    /// How the packets for `node` travel now; `None` without a current
+    /// session.
+    pub fn session_path(&mut self, now: MonoMs, node: u32) -> Option<PathKind> {
+        let current = self.current_path(now, node)?;
+        Some(match (self.next_hop(now, node), current) {
+            (Some(_), _) | (None, Path::Via(_)) => PathKind::Relay,
+            (None, Path::Udp(_)) => PathKind::Udp,
+            #[cfg(feature = "tcp")]
+            (None, Path::Stream(..)) => PathKind::Tcp,
+        })
+    }
+
+    /// Tells every peer with a current session that it closes, and ends that
+    /// session (§13.9 point 2: before the native plane is given up).
+    pub fn close_sessions(&mut self, env: &mut Env<'_>) {
+        /// SessionClose, reason 1: a normal close (§5.4).
+        const CLOSE: [u8; 2] = [SESSION_CLOSE, 1];
+        for node in self.peers.nodes() {
+            let hop = self.next_hop(env.now, node);
+            let mtu = self.carrier_mtu(env.now, hop.unwrap_or(node));
+            let Some(peer) = self.peers.get_mut(node) else {
+                continue;
+            };
+            let payload = DataPayload::Control(&CLOSE);
+            let Some((traffic, datagram)) =
+                peer.sessions.send(env.now, payload, Padding::None, mtu)
+            else {
+                continue;
+            };
+            let direct = peer.meta.get(&traffic.index).map(|meta| meta.link.path());
+            peer.sessions.invalidate(traffic.index);
+            // A lost message only leaves the peer to time the session out.
+            if let Some(path) = hop.map(Path::Via).or(direct) {
+                self.dispatch(env, node, path, datagram);
+            }
+        }
+        self.peers.rearm(env.now);
     }
 
     /// Tells the host when the packets for `node` take another way (§7.6
