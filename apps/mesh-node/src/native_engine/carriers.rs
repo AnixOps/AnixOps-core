@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 use mesh_native_host::Host;
 use mesh_native_node::{Sockets, StreamEvent};
@@ -11,6 +12,10 @@ use super::Clock;
 use crate::native_state::NetworkState;
 
 const BUFFER: usize = 65_535;
+/// An IPv6 wildcard socket takes IPv4 too. Windows keeps it to IPv6.
+const DUAL_STACK: bool = cfg!(not(windows));
+/// Pause after a failed receive, so that a broken socket does not spin.
+const RECEIVE_PAUSE: Duration = Duration::from_millis(100);
 
 pub(super) enum Received {
     Datagram(SocketAddr, Vec<u8>),
@@ -27,7 +32,8 @@ pub(super) struct Carriers {
 
 impl Carriers {
     /// The IPv6 socket first: where it takes IPv4 too, the IPv4 one cannot be
-    /// bound and is not needed. A fixed port listens on TCP as well.
+    /// bound and is not needed; elsewhere that is an error, not a node deaf to
+    /// IPv4. A fixed port listens on TCP as well.
     pub async fn bind(port: u16) -> io::Result<Self> {
         let any6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
         let v6 = UdpSocket::bind(any6).await;
@@ -39,15 +45,22 @@ impl Carriers {
         let v4 = UdpSocket::bind(any4).await;
         let (v4, v6) = match (v4, v6) {
             (Ok(v4), v6) => (Some(v4), v6.ok()),
-            (Err(_), Ok(v6)) => (None, Some(v6)),
-            (Err(error), Err(_)) => return Err(error),
+            (Err(_), Ok(v6)) if DUAL_STACK => (None, Some(v6)),
+            // Any port does, and the two need not be the same.
+            (Err(_), Ok(v6)) if port == 0 => {
+                let any4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+                (Some(UdpSocket::bind(any4).await?), Some(v6))
+            }
+            (Err(error), _) => return Err(error),
         };
         let mut streams = Sockets::default();
         if port != 0 {
             let six = streams.listen(any6).await;
             let four = streams.listen(any4).await;
-            if let (Err(_), Err(error)) = (six, four) {
-                return Err(error);
+            if let Err(error) = four {
+                if six.is_err() || !DUAL_STACK {
+                    return Err(error);
+                }
             }
         }
         Ok(Self {
@@ -83,27 +96,24 @@ impl Carriers {
         let _ = socket.send_to(datagram, to).await;
     }
 
-    /// Cancel safe.
-    pub async fn receive(&mut self) -> io::Result<Received> {
+    /// Cancel safe. A failed receive never ends the network: a host on the
+    /// path can cause one with an ICMP error, which Windows reports here.
+    pub async fn receive(&mut self) -> Received {
         loop {
             let (received, six) = tokio::select! {
                 received = receive(self.v4.as_ref(), &mut self.buffer4) => (received, false),
                 received = receive(self.v6.as_ref(), &mut self.buffer6) => (received, true),
-                event = self.streams.receive() => return Ok(Received::Stream(event)),
+                event = self.streams.receive() => return Received::Stream(event),
             };
             match received {
                 Ok((length, from)) => {
                     let buffer = if six { &self.buffer6 } else { &self.buffer4 };
                     let from = SocketAddr::new(from.ip().to_canonical(), from.port());
-                    return Ok(Received::Datagram(from, buffer[..length].to_vec()));
+                    return Received::Datagram(from, buffer[..length].to_vec());
                 }
-                // Some systems report an ICMP error of an earlier send here.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
-                    ) => {}
-                Err(error) => return Err(error),
+                // No pause: whoever sends such errors could stall the socket.
+                Err(error) if from_icmp(&error) => {}
+                Err(_) => tokio::time::sleep(RECEIVE_PAUSE).await,
             }
         }
     }
@@ -145,6 +155,19 @@ impl Carriers {
             }
         });
     }
+}
+
+/// Whether a receive reports an ICMP error of an earlier send.
+fn from_icmp(error: &io::Error) -> bool {
+    /// `WSAENETRESET`: the time to live of a datagram ran out.
+    const NET_RESET: i32 = 10052;
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    ) || (cfg!(windows) && error.raw_os_error() == Some(NET_RESET))
 }
 
 async fn receive(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {

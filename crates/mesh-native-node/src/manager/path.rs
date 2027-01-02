@@ -42,7 +42,13 @@ impl<D: PeerDirectory> Manager<'_, D> {
     pub fn close_sessions(&mut self, env: &mut Env<'_>) {
         /// SessionClose, reason 1: a normal close (§5.4).
         const CLOSE: [u8; 2] = [SESSION_CLOSE, 1];
-        for node in self.peers.nodes() {
+        let (relayed, direct): (Vec<u32>, Vec<u32>) = self
+            .peers
+            .nodes()
+            .into_iter()
+            .partition(|&node| self.next_hop(env.now, node).is_some());
+        // The relayed ones first: their message travels in a link session.
+        for node in relayed.into_iter().chain(direct) {
             let hop = self.next_hop(env.now, node);
             let mtu = self.carrier_mtu(env.now, hop.unwrap_or(node));
             let Some(peer) = self.peers.get_mut(node) else {

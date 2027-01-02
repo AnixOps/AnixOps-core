@@ -69,6 +69,10 @@ impl Tunnel for Fake {
     fn local_networks(&self) -> io::Result<Vec<(IpAddr, u8)>> {
         Ok(Vec::new())
     }
+
+    fn foreign_routes(&self) -> io::Result<Vec<IpNet>> {
+        Ok(Vec::new())
+    }
 }
 
 #[test]
@@ -95,9 +99,14 @@ fn routes_into_the_machines_own_networks_are_left_out() {
     let other: IpAddr = "10.20.4.5".parse().unwrap();
     let routes = Routes::default();
     let tunnel = Fake::default();
-    routes.sync(&tunnel, &[(own, 24), (other, 32)], &[(lan, 24)]);
+    let behind: IpAddr = "10.20.8.0".parse().unwrap();
+    let foreign = [IpNet::parse("10.20.0.0/16").unwrap()];
+    let wanted = [(own, 24), (other, 32), (behind, 24)];
+    routes.sync(&tunnel, &wanted, &[(lan, 24)], &foreign);
     let installed = tunnel.routes.lock().unwrap().clone();
+    // A member's own address goes before another program's wider route.
     assert_eq!(installed, BTreeSet::from([(other, 32)]));
+    assert!(routes.covers(other) && !routes.covers(behind));
     routes.clear(&tunnel);
     assert!(tunnel.routes.lock().unwrap().is_empty());
 }
@@ -151,6 +160,31 @@ fn an_engine_starts_only_on_the_stored_native_plane() {
     runtime().block_on(async {
         let refused = Engine::start(settings(&dir), &keyring, Fake::default()).await;
         assert!(matches!(refused, Err(EngineError::NotActive)));
+    });
+}
+
+#[test]
+fn a_stopped_engine_has_released_its_port() {
+    let dir = Dir::new();
+    dir.activate();
+    let keyring = Keyring::default();
+    runtime().block_on(async {
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = free.local_addr().unwrap().port();
+        drop(free);
+        let fixed = Settings {
+            listen_port,
+            ..settings(&dir)
+        };
+        let engine = Engine::start(fixed, &keyring, Fake::default())
+            .await
+            .unwrap();
+        let (commands, receiver) = mpsc::channel(1);
+        let (notices, _notified) = mpsc::channel(1);
+        commands.send(Command::Stop).await.unwrap();
+        engine.run(receiver, notices).await.unwrap();
+        std::net::TcpListener::bind(("0.0.0.0", listen_port)).unwrap();
+        std::net::UdpSocket::bind(("0.0.0.0", listen_port)).unwrap();
     });
 }
 

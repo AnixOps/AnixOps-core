@@ -23,6 +23,8 @@ pub trait Tunnel {
     fn remove_route(&self, network: IpAddr, prefix: u8) -> io::Result<()>;
     /// The address networks of this machine's other interfaces.
     fn local_networks(&self) -> io::Result<Vec<(IpAddr, u8)>>;
+    /// The routes of other programs' virtual interfaces.
+    fn foreign_routes(&self) -> io::Result<Vec<IpNet>>;
 }
 
 impl Tunnel for Tun {
@@ -58,6 +60,10 @@ impl Tunnel for Tun {
             crate::tun::local_networks(skip)
         }
     }
+
+    fn foreign_routes(&self) -> io::Result<Vec<IpNet>> {
+        Ok(crate::host_routes::foreign_routes(Tun::name(self))?.routes)
+    }
 }
 
 /// The routes installed into the interface, shared with the probing layer.
@@ -71,9 +77,16 @@ impl Routes {
 
     /// Installs `wanted` and removes the rest. A prefix that overlaps one of
     /// the machine's own networks stays out: its route would take that network
-    /// into the tunnel.
-    pub fn sync(&self, tunnel: &impl Tunnel, wanted: &[(IpAddr, u8)], local: &[(IpAddr, u8)]) {
-        let wanted = usable(wanted, local);
+    /// into the tunnel. So does a subnet that overlaps a `foreign` route; the
+    /// address of a single member goes before such a route.
+    pub fn sync(
+        &self,
+        tunnel: &impl Tunnel,
+        wanted: &[(IpAddr, u8)],
+        local: &[(IpAddr, u8)],
+        foreign: &[IpNet],
+    ) {
+        let wanted = usable(wanted, local, foreign);
         let mut installed = self.installed();
         let gone: Vec<_> = installed.difference(&wanted).copied().collect();
         for (network, prefix) in gone {
@@ -94,10 +107,10 @@ impl Routes {
     }
 
     pub fn clear(&self, tunnel: &impl Tunnel) {
-        self.sync(tunnel, &[], &[]);
+        self.sync(tunnel, &[], &[], &[]);
     }
 
-    fn covers(&self, address: IpAddr) -> bool {
+    pub fn covers(&self, address: IpAddr) -> bool {
         self.installed()
             .iter()
             .filter_map(|&(network, prefix)| IpNet::new(network, prefix))
@@ -105,7 +118,11 @@ impl Routes {
     }
 }
 
-fn usable(wanted: &[(IpAddr, u8)], local: &[(IpAddr, u8)]) -> BTreeSet<(IpAddr, u8)> {
+fn usable(
+    wanted: &[(IpAddr, u8)],
+    local: &[(IpAddr, u8)],
+    foreign: &[IpNet],
+) -> BTreeSet<(IpAddr, u8)> {
     let local: Vec<IpNet> = local
         .iter()
         .filter_map(|&(address, prefix)| IpNet::new(address, prefix))
@@ -114,8 +131,11 @@ fn usable(wanted: &[(IpAddr, u8)], local: &[(IpAddr, u8)]) -> BTreeSet<(IpAddr, 
         .iter()
         .copied()
         .filter(|&(network, prefix)| {
-            IpNet::new(network, prefix)
-                .is_some_and(|net| !local.iter().any(|own| own.overlaps(&net)))
+            let single = prefix == if network.is_ipv4() { 32 } else { 128 };
+            IpNet::new(network, prefix).is_some_and(|net| {
+                !local.iter().any(|own| own.overlaps(&net))
+                    && (single || !foreign.iter().any(|other| other.overlaps(&net)))
+            })
         })
         .collect()
 }

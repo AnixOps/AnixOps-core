@@ -30,17 +30,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mesh_native_core::{MonoMs, WallTime};
-use mesh_native_graph::{Enrollment, GraphError};
+use mesh_native_graph::{Certificate, Enrollment, GraphError};
 use mesh_native_host::{Host, HostConfig, HostError, HostOutput};
 use mesh_native_node::nat::{LocalSources, Net};
-use mesh_native_node::{Env, Event, Output};
+use mesh_native_node::{Env, Event, LocalIdentity, Output};
 use outbound_mesh::control_device::NativeStatus;
+use outbound_mesh::IpNet;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::host_routes::{claim_own_interface, OwnInterface};
 use crate::native_state::{Loaded, NetworkState, StateError};
+use crate::serve::warn;
 use carriers::{Carriers, Received};
 use system::{Routes, SystemPlatform};
 
@@ -69,6 +71,9 @@ pub enum EngineError {
     Missing(Vec<[u8; 32]>),
     /// The certificate and graph do not open a node.
     Host,
+    /// The delivered certificate is stored and changes the role or the
+    /// capabilities: stop this engine and start a new one to use it.
+    Restart,
 }
 
 impl fmt::Display for EngineError {
@@ -80,6 +85,7 @@ impl fmt::Display for EngineError {
             Self::Graph(error) => write!(f, "native mesh graph refused: {error:?}"),
             Self::Missing(pages) => write!(f, "native mesh graph: {} pages missing", pages.len()),
             Self::Host => f.write_str("native mesh node cannot be opened"),
+            Self::Restart => f.write_str("native mesh engine must be started again"),
         }
     }
 }
@@ -96,6 +102,7 @@ impl From<HostError> for EngineError {
     fn from(error: HostError) -> Self {
         match error {
             HostError::Graph(error) => Self::Graph(error),
+            HostError::RoleChanged => Self::Restart,
             _ => Self::Host,
         }
     }
@@ -162,6 +169,15 @@ impl Clock {
     }
 }
 
+/// The generation of `next` if its role or capabilities are not those of
+/// `held`: no running node can switch to it (§2.6).
+fn role_change(held: &LocalIdentity, next: &LocalIdentity) -> Option<u32> {
+    let held = Certificate::decode(&held.current.certificate).ok()?;
+    let next = Certificate::decode(&next.current.certificate).ok()?;
+    let (held, next) = (held.fields(), next.fields());
+    (held.role != next.role || held.caps != next.caps).then_some(next.generation)
+}
+
 fn wall() -> WallTime {
     WallTime(
         std::time::SystemTime::now()
@@ -193,7 +209,11 @@ pub struct Engine<'key, T> {
     pages: BTreeMap<[u8; 32], Vec<u8>>,
     /// Members a session was reported with.
     peers: BTreeSet<u32>,
-    local: Vec<(IpAddr, u8)>,
+    /// This machine's own networks. `None` until they could be read: no route
+    /// is installed before.
+    local: Option<Vec<(IpAddr, u8)>>,
+    /// The routes of other programs' virtual interfaces.
+    foreign: Vec<IpNet>,
     clock_reliable: bool,
     /// Why the network carries nothing, or what last went wrong.
     failure: Option<&'static str>,
@@ -229,13 +249,14 @@ impl<'key, T: Tunnel> Engine<'key, T> {
             routes: Routes::default(),
             pages: BTreeMap::new(),
             peers: BTreeSet::new(),
-            local: Vec::new(),
+            local: None,
+            foreign: Vec::new(),
             clock_reliable: settings.clock_reliable,
             failure: None,
         };
         engine.open_host()?;
-        engine.scan();
-        engine.drain(None).await;
+        // What the node asks for meanwhile waits for `run`.
+        engine.scan(false);
         Ok(engine)
     }
 
@@ -245,7 +266,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
         if self.host.is_some() {
             return Ok(());
         }
-        let Some(identity) = self.state.identity()? else {
+        let Some(mut identity) = self.state.identity()? else {
             self.failure = Some("certificate_pending");
             return Ok(());
         };
@@ -254,7 +275,16 @@ impl<'key, T: Tunnel> Engine<'key, T> {
             self.failure = Some("graph_missing");
             return Ok(());
         };
-        let renewed = self.state.renewed_identity()?;
+        let mut renewed = self.state.renewed_identity()?;
+        // A certificate with another role cannot be staged: it takes over now.
+        // The control plane delivers it after the graph that lists it (§2.6).
+        let changed = renewed
+            .as_ref()
+            .and_then(|next| role_change(&identity, next));
+        if let (Some(generation), Some(next)) = (changed, renewed.take_if(|_| changed.is_some())) {
+            self.state.identity_switched(generation)?;
+            identity = next;
+        }
         let identity = self.keyring.keep(identity);
         let pages = stored
             .pages
@@ -344,24 +374,29 @@ impl<'key, T: Tunnel> Engine<'key, T> {
         }
     }
 
-    /// Reads the machine's addresses again; on a change the probing layer and
-    /// the routes follow.
-    fn scan(&mut self) {
-        let Ok(local) = self.tunnel.local_networks() else {
-            return;
+    /// Reads the machine's addresses and routes again; on a change, or when
+    /// told of one, the probing layer and the routes follow. What cannot be
+    /// read stays as it was.
+    fn scan(&mut self, told: bool) {
+        match self.tunnel.foreign_routes() {
+            Ok(foreign) => self.foreign = foreign,
+            Err(error) => warn("routes", &error.to_string()),
+        }
+        let local = match self.tunnel.local_networks() {
+            Ok(local) => local,
+            Err(error) => return warn("interfaces", &error.to_string()),
         };
-        let changed = local != self.local;
-        self.local = local;
+        let changed = told || self.local.as_ref() != Some(&local);
         let sources = LocalSources {
             port4: self.carriers.port4(),
             port6: self.carriers.port6(),
-            interfaces: self.local.iter().map(|&(address, _)| address).collect(),
+            interfaces: local.iter().map(|&(address, _)| address).collect(),
         };
-        let on_link = self
-            .local
+        let on_link = local
             .iter()
             .map(|&(address, prefix)| Net::new(address, prefix))
             .collect();
+        self.local = Some(local);
         if let Some(host) = self.host.as_mut() {
             self.clock.run(|env| {
                 host.set_local_sources(env, sources);
@@ -377,9 +412,13 @@ impl<'key, T: Tunnel> Engine<'key, T> {
     /// Makes the routes into the interface those of the graph, less what
     /// overlaps a network of this machine.
     fn sync_routes(&mut self) {
+        let Some(local) = &self.local else {
+            return;
+        };
         let wanted = self.host.as_ref().map(Host::tunnel_routes);
+        let wanted = wanted.unwrap_or_default();
         self.routes
-            .sync(&self.tunnel, &wanted.unwrap_or_default(), &self.local);
+            .sync(&self.tunnel, &wanted, local, &self.foreign);
     }
 
     /// Carries out what the node asked for.
@@ -409,8 +448,18 @@ impl<'key, T: Tunnel> Engine<'key, T> {
         }
     }
 
+    /// Nothing of the carriers goes to an address behind the interface: the
+    /// tunnel would run inside itself (§8.2 point 6).
     async fn carrier(&mut self, output: Output) {
         match output {
+            Output::Transmit { to, .. } if self.routes.covers(to.ip()) => {}
+            Output::Connect { connection, to } if self.routes.covers(to.ip()) => {
+                if let Some(host) = self.host.as_mut() {
+                    self.clock.run(|env| {
+                        host.with_manager(env, |manager, env| manager.tcp_closed(env, connection));
+                    });
+                }
+            }
             Output::Transmit { to, datagram } => self.carriers.transmit(to, &datagram).await,
             Output::Connect { connection, to } => self.carriers.streams.connect(connection, to),
             Output::Stream { connection, bytes } => self.carriers.streams.send(connection, bytes),
@@ -421,8 +470,8 @@ impl<'key, T: Tunnel> Engine<'key, T> {
     }
 
     /// Serves the network until [`Command::Stop`], the end of `commands` or a
-    /// failure of the interface or the sockets. Sessions are closed and routes
-    /// removed however it ends.
+    /// failure of the interface. Sessions are closed and routes removed however
+    /// it ends.
     pub async fn run(
         mut self,
         mut commands: mpsc::Receiver<Command>,
@@ -470,11 +519,11 @@ impl<'key, T: Tunnel> Engine<'key, T> {
                         }
                     }
                 }
-                received = self.carriers.receive() => self.received(received?),
+                received = self.carriers.receive() => self.received(received),
                 () = tokio::time::sleep_until(due) => {
                     if Instant::now() >= scan {
                         scan = Instant::now() + SCAN_EVERY;
-                        self.scan();
+                        self.scan(false);
                     }
                     if let Some(host) = self.host.as_mut() {
                         self.clock.run(|env| host.tick(env));
@@ -520,8 +569,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
                 let _ = reply.send(self.status());
             }
             Command::NetworkChanged => {
-                self.local.clear();
-                self.scan();
+                self.scan(true);
             }
             Command::Stop => {}
         }
@@ -530,7 +578,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
     /// A node that was just opened has not seen the machine's addresses.
     fn scan_new_host(&mut self) {
         if self.host.is_some() {
-            self.scan();
+            self.scan(false);
         }
     }
 
@@ -551,6 +599,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
             });
         }
         self.drain(None).await;
+        self.carriers.streams.stop_listening().await;
         self.routes.clear(&self.tunnel);
     }
 }

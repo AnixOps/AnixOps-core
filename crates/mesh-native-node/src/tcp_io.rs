@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
 use crate::ConnectionId;
@@ -47,7 +47,7 @@ pub struct Sockets {
     received: mpsc::Receiver<StreamEvent>,
     open: BTreeMap<ConnectionId, Open>,
     dialling: BTreeMap<ConnectionId, AbortHandle>,
-    listeners: Vec<AbortHandle>,
+    listeners: Vec<JoinHandle<()>>,
 }
 
 impl Default for Sockets {
@@ -68,8 +68,18 @@ impl Sockets {
         let listener = TcpListener::bind(address).await?;
         let local = listener.local_addr()?;
         let task = tokio::spawn(accept(listener, self.events.clone()));
-        self.listeners.push(task.abort_handle());
+        self.listeners.push(task);
         Ok(local)
+    }
+
+    /// Stops accepting. The listening ports are free once this returns, which
+    /// dropping the sockets does not promise.
+    pub async fn stop_listening(&mut self) {
+        for listener in self.listeners.drain(..) {
+            listener.abort();
+            // The error is the cancellation just asked for.
+            let _ = listener.await;
+        }
     }
 
     /// Cancel safe.
@@ -127,13 +137,11 @@ impl Sockets {
 
 impl Drop for Sockets {
     fn drop(&mut self) {
+        for listener in &self.listeners {
+            listener.abort();
+        }
         let readers = self.open.values().map(|open| &open.reader);
-        for task in self
-            .listeners
-            .iter()
-            .chain(self.dialling.values())
-            .chain(readers)
-        {
+        for task in self.dialling.values().chain(readers) {
             task.abort();
         }
     }
