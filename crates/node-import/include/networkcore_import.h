@@ -57,12 +57,18 @@ int32_t networkcore_import_set_anx_license(const uint8_t *license, size_t licens
  * an empty output. Output is UTF-8 JSON, at most 1 MiB. Treat successful
  * enrollment/config output and any credentials as secret.
  */
-#define NETWORKCORE_MESH_DEVICE_CODEC_VERSION 1u
+#define NETWORKCORE_MESH_DEVICE_CODEC_VERSION 2u
 /* args: {"endpoint": <name>, "status"?: HTTP code}; empty body.
  * Names: directory, enroll, config, report, address_reassignment,
- * subnet_request, region_change, region_withdraw.
+ * subnet_request, region_change, region_withdraw, native_parameters,
+ * native_certificate_request, native_certificate, native_withdraw,
+ * native_head, native_manifest, native_page.
+ * The native_* names need "network_id" (32 lowercase hex digits) in args, and
+ * native_page also "hash" (64); no other name takes them.
  * Output: {"method", "path", "sends_body", "outcome"}.
- * Outcome: success, credential_refused, refused, unexpected, or null without status.
+ * Outcome: success, credential_refused, refused, pending, unexpected, or null
+ * without status. The native_certificate_request body is the request bytes of
+ * the kernel (decoded from its base64), sent as application/octet-stream.
  */
 #define NETWORKCORE_MESH_DEVICE_ENDPOINT 1u
 /* args: {"token","device_key","latencies"?: {<region>: milliseconds},"features":[...]};
@@ -76,6 +82,12 @@ int32_t networkcore_import_set_anx_license(const uint8_t *license, size_t licens
  * Output CONFIG: {"networks":[{"id","config"}], "region"}; ENROLLED:
  * {"device_id","device_token","config": <CONFIG result>}.
  * Projected network configs are layered Core configs without local private keys.
+ * With "mesh_native_protocol_v1" in reply_features a network may carry
+ * "native": {"state":"off"} or {"state","network_id","ca_key_hash",
+ * "listen_port"}; it is projected when runtime_features also lists it. An
+ * "active" network without that runtime feature is ERR_UNSUPPORTED. Any other
+ * native field, private keys included, refuses the reply; the host adds its
+ * private keys to the projected section before applying it.
  * Region configuration has only checked directory entries and no responder.
  * request_pending is apply-time state, outside the region wire object.
  * The receiving runtime must validate the complete config with its local keys.
@@ -88,9 +100,25 @@ int32_t networkcore_import_set_anx_license(const uint8_t *license, size_t licens
  * local interface address with its prefix. static_key is the public key and
  * can be sent before admission (running=false).
  * Supported features: mesh, mesh_address_allocations, mesh_native_keys,
- * mesh_region_info. Output: the HTTP report request body.
+ * mesh_native_protocol_v1, mesh_region_info. A network may carry "native",
+ * the kernel's native status object, with the mesh_native_protocol_v1 feature.
+ * Output: the HTTP report request body.
  */
 #define NETWORKCORE_MESH_DEVICE_REPORT_REQUEST 6u
+/* args: {"network_id"}; body: the native_parameters reply. Output: the input of
+ * mesh_native_request, {"network_id","parameters"}. */
+#define NETWORKCORE_MESH_DEVICE_NATIVE_PARAMETERS 7u
+/* Empty args; body: the 40-byte native_head reply.
+ * Output: {"version","manifest_hash"}. */
+#define NETWORKCORE_MESH_DEVICE_NATIVE_HEAD 8u
+/* args: {"network_id","kind": "certificate"|"manifest"|"page"}; body: that
+ * reply's bytes, not decoded. Output: the input of mesh_native_certificate or
+ * mesh_native_graph_apply, {"network_id","certificate"|"manifest"|"pages"}.
+ * A page gives a one-entry "pages" list; the caller may join up to 64. */
+#define NETWORKCORE_MESH_DEVICE_NATIVE_CONTENT 9u
+/* Empty args; body: the value of the AnixOps-Mesh-Native-Graph header of a
+ * configuration reply. Output: {"graphs":[{"network_id","version"}]}. */
+#define NETWORKCORE_MESH_DEVICE_NATIVE_GRAPH_NOTICE 10u
 uint32_t networkcore_import_mesh_device_codec_version(void);
 int32_t networkcore_import_mesh_device_codec(uint32_t operation,
                                              const uint8_t *args, size_t args_len,

@@ -91,11 +91,18 @@ fi
 # Size profile, for this build only (the workspace profile is untouched): the
 # program is installed on routers with 32 MiB of flash, where the unpacked size
 # counts (docs/deploy/openwrt.md). Symbols are stripped, link-time optimization
-# is across all crates and in one codegen unit; opt-level and the panic
-# strategy are unchanged, so behaviour is the same.
+# is across all crates and in one codegen unit. The panic strategy is unchanged,
+# and so is the opt-level of everything a packet passes through. Only the
+# crates of the HTTPS client to Control and of the TOML parser, which run on
+# enrollment, polls and start-up alone, are optimized for size; their
+# behaviour is the same.
 export CARGO_PROFILE_RELEASE_STRIP=symbols
 export CARGO_PROFILE_RELEASE_LTO=fat
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+size_config=()
+for package in rustls rustls-webpki tokio-rustls toml toml_parser toml_writer winnow; do
+  size_config+=(--config "profile.release.package.${package}.opt-level=\"z\"")
+done
 
 # The shipped program is built with a fixed compiler: a new stable Rust changes
 # its size without any change of ours (1.101.0 adds 0.5% on x86_64 and takes
@@ -105,7 +112,7 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 export RUSTUP_TOOLCHAIN=1.100.1
 rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal --no-self-update
 rustup target add "${target}"
-cargo build --locked --release --package mesh-node --bin anixops-mesh --target "${target}"
+cargo build "${size_config[@]}" --locked --release --package mesh-node --bin anixops-mesh --target "${target}"
 
 binary="target/${target}/release/anixops-mesh${suffix}"
 test -f "${binary}"

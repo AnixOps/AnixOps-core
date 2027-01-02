@@ -1046,6 +1046,11 @@ jobs:
           cargo clippy --locked -p outbound-mesh --features outbound --all-targets -- -D warnings
           cargo test --locked -p outbound-mesh --features outbound --lib --test outbound
           echo "::endgroup::"
+          # `mesh-native` is off in anixops-mesh (size budget), on in the device codec.
+          echo "::group::outbound-mesh features=[outbound,mesh-native]"
+          cargo clippy --locked -p outbound-mesh --features outbound,mesh-native --all-targets -- -D warnings
+          cargo test --locked -p outbound-mesh --features outbound,mesh-native --lib --test outbound
+          echo "::endgroup::"
 
       # The `profile-auto-address` switch is off in release builds, so nothing
       # above compiles its branches. Lint and test the crates that carry it

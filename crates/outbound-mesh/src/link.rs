@@ -46,8 +46,7 @@ const ZSTD: u8 = 1;
 /// Why a connection is closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseReason {
-    /// The peer used the other security mode (spec §5.2): reported as
-    /// "encryption mode mismatch".
+    /// The peer used the other security mode (spec §5.2): "encryption mode mismatch".
     ModeMismatch,
     /// The peer is in another network.
     ForeignNetwork,
@@ -654,8 +653,7 @@ fn open_counted(
     }
 }
 
-/// Checks, decrypts and decompresses; a session failure is returned
-/// uncounted.
+/// Checks, decrypts and decompresses; a session failure is returned uncounted.
 fn open_deferred(
     crypto: &mut Crypto<'_>,
     neighbour: u32,
@@ -1135,6 +1133,8 @@ mod tests {
             cipher: Cipher::Aes128Gcm,
             trusted_keys: Vec::new(),
             native_keys: None,
+            #[cfg(feature = "mesh-native")]
+            native_peers: Default::default(),
         }
     }
 

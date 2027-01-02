@@ -18,6 +18,8 @@
 //! secret under this node's ID is an ID conflict
 //! ([`HandshakeError::IdConflict`]).
 
+#[cfg(feature = "mesh-native")]
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use ring::rand::SecureRandom;
@@ -55,6 +57,12 @@ pub struct Local {
     /// `Some` in a managed network: only peers holding one of these static
     /// keys are admitted, whatever else they prove (spec §8.3.1).
     pub native_keys: Option<Vec<[u8; LEN]>>,
+    /// Static keys of the members that, like this node, have the native
+    /// protocol (`docs/protocols/mesh-native.md` §13.3): the compatibility
+    /// protocol is refused with them, whatever else they prove. Empty
+    /// unless the network's native protocol is on.
+    #[cfg(feature = "mesh-native")]
+    pub native_peers: BTreeSet<[u8; LEN]>,
 }
 
 /// How the peer was authenticated (spec §8.3).
@@ -95,6 +103,11 @@ pub enum HandshakeError {
     /// A managed network: the peer's static key is not on the native key
     /// list (spec §8.3.1).
     NotNative,
+    /// Node ID `.0` holds a key of [`Local::native_peers`]: both ends have
+    /// the native protocol, so this one is a downgrade (`mesh-native.md`
+    /// §13.3).
+    #[cfg(feature = "mesh-native")]
+    Downgrade(u32),
 }
 
 impl From<NoiseError> for HandshakeError {
@@ -148,8 +161,14 @@ fn expected_key(
 }
 
 /// Spec §8.3.1: in a managed network the peer's authenticated static key
-/// must be on the native key list.
-fn admit(local: &Local, peer_static: &[u8; LEN]) -> Result<(), HandshakeError> {
+/// must be on the native key list. Before that, `mesh-native.md` §13.3: it
+/// must not belong to a member the native protocol reaches.
+#[cfg_attr(not(feature = "mesh-native"), allow(unused_variables))]
+fn admit(local: &Local, peer_id: u32, peer_static: &[u8; LEN]) -> Result<(), HandshakeError> {
+    #[cfg(feature = "mesh-native")]
+    if local.native_peers.contains(peer_static) {
+        return Err(HandshakeError::Downgrade(peer_id));
+    }
     match &local.native_keys {
         Some(keys) if !keys.contains(peer_static) => Err(HandshakeError::NotNative),
         _ => Ok(()),
@@ -292,7 +311,7 @@ impl Client {
         if let Some(key) = self.creating.take() {
             sessions.client_done(&key);
         }
-        let read = self.read_msg2(local, expected_static, msg2);
+        let read = self.read_msg2(local, peer_id, expected_static, msg2);
         if peer_id == local.id {
             // Nothing is sent or installed either way.
             return Err(match read {
@@ -351,6 +370,7 @@ impl Client {
     fn read_msg2(
         &mut self,
         local: &Local,
+        peer_id: u32,
         expected_static: Option<[u8; LEN]>,
         msg2: &[u8],
     ) -> Result<(Msg2, [u8; LEN], Auth), HandshakeError> {
@@ -375,7 +395,7 @@ impl Client {
         )?;
         // Before msg3: a server off the list gets nothing more, and the
         // root key in msg2 is wiped with it.
-        admit(local, &peer_static)?;
+        admit(local, peer_id, &peer_static)?;
         Ok((msg2, peer_static, auth))
     }
 }
@@ -542,7 +562,7 @@ impl Server {
         )?;
         // Nothing is installed for a client off the list; the root key
         // made for it is wiped with the pending agreement.
-        admit(local, &peer_static)?;
+        admit(local, self.peer_id, &peer_static)?;
         Ok((peer_static, auth))
     }
 }
@@ -572,7 +592,7 @@ impl RelayInitiator {
         rng: &dyn SecureRandom,
     ) -> Result<(Self, Vec<u8>), HandshakeError> {
         other_node(local, peer_id)?;
-        admit(local, &peer_static)?;
+        admit(local, peer_id, &peer_static)?;
         let mut noise = HandshakeState::new(
             Pattern::Ik,
             true,
@@ -618,7 +638,7 @@ impl RelayInitiator {
         sessions: &mut Sessions,
         now: Instant,
     ) -> Result<Established, HandshakeError> {
-        admit(local, &self.peer_static)?;
+        admit(local, self.peer_id, &self.peer_static)?;
         let plain = Zeroizing::new(self.noise.read_message(msg2)?);
         let msg2 = RelayMsg2::decode(&plain)?;
         if msg2.peer_conn_id_echo != self.conn_id {
@@ -693,7 +713,7 @@ pub fn relay_respond(
         RelayLookup::New => {}
         RelayLookup::Repeat(msg2, peer_static) => {
             // The list may have dropped the peer since the answer.
-            admit(local, &peer_static)?;
+            admit(local, peer_id, &peer_static)?;
             return Ok(RelayAnswer::Repeat(msg2));
         }
         RelayLookup::Replayed => return Err(HandshakeError::Replayed),
@@ -711,7 +731,7 @@ pub fn relay_respond(
         .remote_static()
         .ok_or(HandshakeError::Noise(NoiseError::OutOfTurn))?;
     // Neither is remembered as seen nor answered (spec §8.3.1 rule 3).
-    admit(local, &peer_static)?;
+    admit(local, peer_id, &peer_static)?;
     if expected_static != Some(peer_static) {
         return Err(HandshakeError::Unauthenticated);
     }
@@ -775,6 +795,8 @@ mod tests {
             cipher,
             trusted_keys: Vec::new(),
             native_keys: None,
+            #[cfg(feature = "mesh-native")]
+            native_peers: BTreeSet::new(),
         }
     }
 
@@ -1339,5 +1361,54 @@ mod tests {
         at_a.open(&a_key, &mut packet, now).unwrap();
         assert_eq!(packet, b"back");
         assert_eq!(at_b.get(&b_key).unwrap().connections(), 0);
+    }
+
+    #[cfg(feature = "mesh-native")]
+    #[test]
+    fn two_native_members_are_refused_on_both_sides_of_both_handshakes() {
+        let pair = || {
+            Pair::new(
+                local(1, Some(b"s3cr3t"), Cipher::Aes128Gcm),
+                local(2, Some(b"s3cr3t"), Cipher::Aes128Gcm),
+            )
+        };
+        let mut at_client = pair();
+        let server = at_client.server.static_key.public();
+        at_client.client.native_peers.insert(server);
+        assert_eq!(at_client.run().err(), Some(HandshakeError::Downgrade(2)));
+
+        let mut at_server = pair();
+        let client = at_server.client.static_key.public();
+        at_server.server.native_peers.insert(client);
+        assert_eq!(at_server.run().err(), Some(HandshakeError::Downgrade(1)));
+
+        // Relay: the initiator does not start and the responder does not
+        // answer, although the peer is the one its route information names.
+        let rng = SystemRandom::new();
+        let (mut a, mut b) = (pair().client, pair().server);
+        let (peer, own) = (b.static_key.public(), a.static_key.public());
+        a.native_peers.insert(peer);
+        let sessions = Sessions::new();
+        let refused = RelayInitiator::start(&a, 2, peer, &sessions, &rng);
+        assert_eq!(refused.err(), Some(HandshakeError::Downgrade(2)));
+        a.native_peers.clear();
+        let (_, msg1) = RelayInitiator::start(&a, 2, peer, &sessions, &rng).unwrap();
+        b.native_peers.insert(own);
+        let mut sessions = Sessions::new();
+        let answer = relay_respond(&b, 1, Some(own), &msg1, &mut sessions, &rng, Instant::now());
+        assert_eq!(answer.err(), Some(HandshakeError::Downgrade(1)));
+    }
+
+    #[cfg(feature = "mesh-native")]
+    #[test]
+    fn another_member_of_the_set_changes_nothing() {
+        let mut pair = Pair::new(
+            local(1, Some(b"s3cr3t"), Cipher::Aes128Gcm),
+            local(2, Some(b"s3cr3t"), Cipher::Aes128Gcm),
+        );
+        pair.client.native_peers.insert([9; LEN]);
+        pair.server.native_peers.insert([9; LEN]);
+        pair.run().unwrap();
+        pair.check_traffic();
     }
 }

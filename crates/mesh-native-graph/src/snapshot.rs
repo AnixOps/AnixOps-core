@@ -682,6 +682,13 @@ impl Snapshot {
             .filter(|node_id| self.members.contains_key(node_id))
     }
 
+    /// Every member on a loaded page as the graph lists it, restricted ones
+    /// and those of a poisoned graph included: for decisions that only
+    /// restrict, such as refusing a downgrade (§13.3).
+    pub fn listed_members(&self) -> impl Iterator<Item = &MemberRecord> {
+        self.members.values()
+    }
+
     /// Native members on loaded pages that the adopted graph enables and that
     /// neither a suspension, a whole-node revocation nor a static key
     /// revocation excludes. Empty once the graph is poisoned.

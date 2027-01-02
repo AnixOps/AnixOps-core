@@ -42,7 +42,7 @@ fn call(op: u32, args: &[u8], body: &[u8]) -> Result<Value, i32> {
 #[test]
 fn endpoint_metadata_and_enrollment_encoding_use_control_contract() {
     assert_eq!(networkcore_import_abi_version(), 1);
-    assert_eq!(networkcore_import_mesh_device_codec_version(), 1);
+    assert_eq!(networkcore_import_mesh_device_codec_version(), 2);
     let endpoint = call(
         NETWORKCORE_MESH_DEVICE_ENDPOINT,
         br#"{"endpoint":"directory","status":409}"#,
@@ -317,4 +317,59 @@ fn ffi_checks_bounds_before_reading_body_and_initializes_output_on_failure() {
     assert_eq!(out.len, 0);
     assert_eq!(out.cap, 0);
     unsafe { networkcore_import_free_buffer(out) };
+}
+
+#[test]
+fn native_operations_carry_routes_and_kernel_inputs() {
+    let id = "0b8335b0359dc29cc2842ac14cd4d418";
+    let args = json!({"endpoint": "native_certificate", "network_id": id, "status": 204});
+    assert_eq!(
+        call(
+            NETWORKCORE_MESH_DEVICE_ENDPOINT,
+            args.to_string().as_bytes(),
+            &[]
+        )
+        .unwrap(),
+        json!({
+            "method": "GET", "path": format!("/api/v5/mesh/device/native/{id}/certificate"),
+            "sends_body": false, "outcome": "pending"
+        })
+    );
+    assert_eq!(
+        call(
+            NETWORKCORE_MESH_DEVICE_ENDPOINT,
+            br#"{"endpoint":"native_head"}"#,
+            &[]
+        ),
+        Err(NETWORKCORE_IMPORT_ERR_INVALID_ARGUMENT)
+    );
+    let args = json!({"network_id": id, "kind": "page"}).to_string();
+    assert_eq!(
+        call(
+            NETWORKCORE_MESH_DEVICE_NATIVE_CONTENT,
+            args.as_bytes(),
+            &[1, 2, 3]
+        )
+        .unwrap(),
+        json!({"network_id": id, "pages": ["AQID"]})
+    );
+    assert_eq!(
+        call(
+            NETWORKCORE_MESH_DEVICE_NATIVE_GRAPH_NOTICE,
+            &[],
+            format!("{id}=7").as_bytes()
+        )
+        .unwrap(),
+        json!({"graphs": [{"network_id": id, "version": 7}]})
+    );
+    let header = include_str!("../include/networkcore_import.h");
+    for define in [
+        "#define NETWORKCORE_MESH_DEVICE_CODEC_VERSION 2u",
+        "#define NETWORKCORE_MESH_DEVICE_NATIVE_PARAMETERS 7u",
+        "#define NETWORKCORE_MESH_DEVICE_NATIVE_HEAD 8u",
+        "#define NETWORKCORE_MESH_DEVICE_NATIVE_CONTENT 9u",
+        "#define NETWORKCORE_MESH_DEVICE_NATIVE_GRAPH_NOTICE 10u",
+    ] {
+        assert!(header.lines().any(|line| line == define), "{define}");
+    }
 }

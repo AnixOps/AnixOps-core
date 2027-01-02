@@ -218,7 +218,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return Verdict::Invalid;
         };
         let network = &self.identity.network_id;
-        let authentic = self.identity.keys().any(|key| {
+        let authentic = self.identity.keys(self.incoming).any(|key| {
             HandshakeMac::new(network, &key.secret.public_key())
                 .verifies_mac1(fragment.mac1_input(), fragment.mac1())
         });

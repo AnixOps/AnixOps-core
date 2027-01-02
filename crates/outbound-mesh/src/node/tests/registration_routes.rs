@@ -149,3 +149,30 @@ fn removing_admission_and_withdrawing_revoke_before_returning() {
     net.nodes[0].withdraw(net.now, (0, 0));
     assert!(!has_registration(&net, 3, admitted));
 }
+
+#[cfg(feature = "mesh-native")]
+/// `mesh-native.md` §13.3: once both ends have the native protocol the
+/// compatibility connection closes and does not come back.
+#[test]
+fn a_member_that_got_the_native_protocol_is_refused_from_then_on() {
+    let mut net = Net::new(&["10.144.0.1/24", "10.144.0.2/24"], true);
+    net.link(0, 1);
+    net.settle();
+    assert!(net.nodes[0].authenticated_static_key(101).is_some());
+    let native = BTreeSet::from([net.nodes[1].static_public()]);
+    net.nodes[0].set_native_peers(native, net.now);
+    net.settle();
+    assert_eq!(net.nodes[0].authenticated_static_key(101), None);
+    assert_eq!(net.nodes[0].refused_downgrades(), (1, Some(101)));
+
+    // A new connection, with no native path anywhere, is refused as well.
+    net.link(1, 0);
+    net.settle();
+    assert_eq!(net.nodes[0].authenticated_static_key(101), None);
+    assert_eq!(net.nodes[0].refused_downgrades(), (2, Some(101)));
+
+    net.nodes[0].set_native_peers(BTreeSet::new(), net.now);
+    net.link(1, 0);
+    net.settle();
+    assert!(net.nodes[0].authenticated_static_key(101).is_some());
+}

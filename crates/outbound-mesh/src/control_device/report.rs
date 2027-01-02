@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+#[cfg(feature = "mesh-native")]
+use super::NativeStatus;
 use super::{valid_region_code, valid_static_key, Rejection, MAX_NETWORKS, TAG_PREFIX};
 use crate::config::valid_instance_id;
 use crate::IpNet;
@@ -19,6 +21,9 @@ pub enum NativeDeviceReportFeature {
     Mesh,
     MeshAddressAllocations,
     MeshNativeKeys,
+    #[cfg(feature = "mesh-native")]
+    #[serde(rename = "mesh_native_protocol_v1")]
+    MeshNativeProtocolV1,
     MeshRegionInfo,
 }
 
@@ -33,6 +38,11 @@ pub struct NativeDeviceReportNetwork {
     /// it if the receiving runtime's applied address is unavailable.
     pub address: Option<String>,
     pub static_key: Option<String>,
+    /// The kernel's native protocol status, when the network has a `native`
+    /// section. Needs the `mesh_native_protocol_v1` feature.
+    #[cfg(feature = "mesh-native")]
+    #[serde(default)]
+    pub native: Option<NativeStatus>,
 }
 
 /// The native status input. Extract it from the current runtime and its
@@ -96,6 +106,20 @@ pub fn native_report_body(report: &NativeDeviceReport) -> Result<Value, Rejectio
                 ));
             }
             entry.insert("static_key".to_owned(), json!(key));
+        }
+        #[cfg(feature = "mesh-native")]
+        if let Some(native) = &network.native {
+            if !report
+                .features
+                .contains(&NativeDeviceReportFeature::MeshNativeProtocolV1)
+            {
+                return Err(Rejection::new(
+                    format!("{at}.native"),
+                    "requires mesh_native_protocol_v1",
+                ));
+            }
+            native.check(&format!("{at}.native"))?;
+            entry.insert("native".to_owned(), json!(native));
         }
         networks.push(Value::Object(entry));
     }
@@ -233,6 +257,8 @@ mod tests {
                 running: false,
                 address: None,
                 static_key: Some("fixture-token".to_owned()),
+                #[cfg(feature = "mesh-native")]
+                native: None,
             }],
         };
         let error = native_report_body(&report).unwrap_err();
