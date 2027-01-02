@@ -5,6 +5,7 @@ use mesh_bridge::apply::ALERT_APPLY_FAILED;
 use mesh_bridge::apply::ALERT_IPV6_FORWARDING_OFF;
 use outbound_mesh::config::GatewayRole;
 use outbound_mesh::config::PathTarget;
+use outbound_mesh::dns::Names;
 use outbound_mesh::status::ExternalBridgeStatus;
 use outbound_mesh::status::HostGroupState;
 use outbound_mesh::status::ManagedDestination;
@@ -120,11 +121,6 @@ pub(super) fn fill_running(
     status.running = true;
     status.address = Some(settings.address);
     crate::auto_host::report(status, settings, snapshot);
-    // Names only while they are on (spec §15.9.2 item 8).
-    if let Some(names) = snapshot.names.as_ref().filter(|names| names.enabled()) {
-        status.names = names.entries().to_vec();
-        status.refused_names = names.refused().to_vec();
-    }
     let address_of = |peer: u32| -> Option<IpAddr> {
         snapshot
             .members
@@ -247,33 +243,7 @@ pub(super) fn fill_running(
                 }),
         );
     }
-    // The panel's resolver address is this node's own: it is not
-    // intercepted (spec §15.9.2 item 8).
-    if snapshot
-        .names
-        .as_ref()
-        .is_some_and(|names| names.resolver_conflict())
-    {
-        status.alerts.push(Alert {
-            code: AlertCode::ResolverAddressConflict,
-            address: settings.dns.resolver_address,
-            peer: String::new(),
-            detail: String::new(),
-        });
-    }
-    if let Some(left_out) = snapshot
-        .names
-        .as_ref()
-        .map(|names| names.reverse_zones_truncated())
-        .filter(|&left_out| left_out > 0)
-    {
-        status.alerts.push(Alert {
-            code: AlertCode::ReverseZonesTruncated,
-            address: None,
-            peer: String::new(),
-            detail: left_out.to_string(),
-        });
-    }
+    name_status(status, settings, snapshot.names.as_deref());
     // The groups this node serves: `settings` is the instance's, whose
     // `withheld_groups` is empty, so every group shows.
     status.host_groups = settings
@@ -383,5 +353,40 @@ pub(super) fn fill_running(
              limits or halved for delivery; the rows left out are sent again",
             counters.cut_graphs
         )));
+    }
+}
+
+/// The name list and its alerts, on either plane.
+pub(super) fn name_status(
+    status: &mut ManagedNetworkStatus,
+    settings: &MeshSettings,
+    names: Option<&Names>,
+) {
+    let Some(names) = names else {
+        return;
+    };
+    // Names only while they are on (spec §15.9.2 item 8).
+    if names.enabled() {
+        status.names = names.entries().to_vec();
+        status.refused_names = names.refused().to_vec();
+    }
+    // The panel's resolver address is this node's own: it is not
+    // intercepted (spec §15.9.2 item 8).
+    if names.resolver_conflict() {
+        status.alerts.push(Alert {
+            code: AlertCode::ResolverAddressConflict,
+            address: settings.dns.resolver_address,
+            peer: String::new(),
+            detail: String::new(),
+        });
+    }
+    let left_out = names.reverse_zones_truncated();
+    if left_out > 0 {
+        status.alerts.push(Alert {
+            code: AlertCode::ReverseZonesTruncated,
+            address: None,
+            peer: String::new(),
+            detail: left_out.to_string(),
+        });
     }
 }

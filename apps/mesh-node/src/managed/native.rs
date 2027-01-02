@@ -21,14 +21,15 @@ use std::sync::{Arc, Mutex};
 
 use mesh_native_host::{NativeState, PlaneChange};
 use outbound_mesh::config::MeshSettings;
+use outbound_mesh::dns::DnsSettings;
 use outbound_mesh::native_control::{NativeNetwork, NativeSection};
 use outbound_mesh::status::{FailureCode, ManagedNetwork, ManagedNetworkStatus, NetworkFailure};
 use outbound_mesh::IpNet;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use self::engine::{Boot, Job, Spawned};
-use super::{file_stem, lock, subnets, Inner, Instance, State, INTERFACE_PREFIX};
-use crate::native_engine::PlaneGate;
+use super::{file_stem, lock, report, subnets, Inner, Instance, State, INTERFACE_PREFIX};
+use crate::native_engine::{DnsFeed, PlaneGate, PublishedNames};
 use crate::native_state::{write, NetworkState, StateError};
 
 /// The section a network was last configured with, beside its state: a
@@ -111,9 +112,7 @@ fn load_section(dir: &Path) -> Option<NativeNetwork> {
 
 /// What of `settings` the native plane does not carry yet.
 fn unsupported(settings: &MeshSettings) -> Option<&'static str> {
-    if settings.dns.enabled {
-        Some("dns")
-    } else if !settings.advertise_subnets.is_empty() {
+    if !settings.advertise_subnets.is_empty() {
         Some("subnets")
     } else if !settings.host_groups.is_empty() {
         Some("host_groups")
@@ -264,6 +263,9 @@ pub(super) fn keep_plane(
                 && instance.settings.address == settings.address
                 && instance.settings.address_v6 == settings.address_v6;
             if same {
+                if instance.settings.dns != settings.dns {
+                    let _ = running.dns.send(settings.dns.clone());
+                }
                 instance.settings = settings.clone();
             }
             same
@@ -341,7 +343,15 @@ pub(super) async fn start(
         .map(|n| format!("{INTERFACE_PREFIX}{n}"))
         .find(|name| !taken.contains(name))
         .unwrap_or_default();
+    let (dns, dns_updates) = watch::channel(settings.dns.clone());
+    let names = PublishedNames::default();
     let boot = Boot {
+        dns: DnsFeed {
+            settings: dns_updates,
+            virtual_subnets: settings.virtual_subnets(),
+            local_addresses: settings.local_addresses(),
+            published: Arc::clone(&names),
+        },
         dir,
         listen_port: network.listen_port,
         interface,
@@ -376,6 +386,8 @@ pub(super) async fn start(
     Some(State::Native(Box::new(Running {
         interface: name,
         network,
+        dns,
+        names,
         jobs,
         done,
         exit,
@@ -386,6 +398,10 @@ pub(super) async fn start(
 pub(super) struct Running {
     interface: String,
     network: NativeNetwork,
+    /// The `dns` section, handed to the running engine.
+    dns: watch::Sender<DnsSettings>,
+    /// The engine's name list.
+    names: PublishedNames,
     /// Dropping it stops the engine.
     jobs: mpsc::Sender<Job>,
     /// Ends with the thread.
@@ -422,6 +438,8 @@ impl Running {
         } else {
             status.running = true;
             status.address = Some(settings.address);
+            let names = lock(&self.names).clone();
+            report::name_status(status, settings, names.as_deref());
         }
         status.external_bridge = Some(None);
     }

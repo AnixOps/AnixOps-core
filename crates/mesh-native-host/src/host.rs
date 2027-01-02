@@ -109,6 +109,8 @@ pub struct Host<'key, S> {
     pub(crate) on_link: Vec<Net>,
     /// This node's virtual addresses.
     pub(crate) addresses: Vec<IpAddr>,
+    /// Counts the changes of the directory's content.
+    pub(crate) revision: u64,
     /// ICMP time exceeded budget per session peer.
     pub(crate) errors: ErrorBudget,
 }
@@ -221,6 +223,7 @@ impl<'key, S: Store> Host<'key, S> {
             excluded: Vec::new(),
             on_link: Vec::new(),
             addresses: own_addresses(identity),
+            revision: 0,
             errors: ErrorBudget::default(),
         };
         host.load_directory();
@@ -234,6 +237,12 @@ impl<'key, S: Store> Host<'key, S> {
 
     pub fn poll_output(&mut self) -> Option<HostOutput> {
         self.outputs.pop_front()
+    }
+
+    /// Another value than before means that the graph or the pending
+    /// restrictions in the directory changed since.
+    pub fn directory_revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn store(&self) -> &S {

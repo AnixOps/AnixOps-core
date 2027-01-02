@@ -1,7 +1,7 @@
 //! The native plane of one managed network (feature `mesh-native`;
 //! `docs/protocols/mesh-native.md`): the listen port with its UDP and TCP
-//! carriers, the virtual interface, the system routes into it, certificate and
-//! graph delivery, and the status.
+//! carriers, the virtual interface, the system routes into it, the intranet
+//! names answered on it, certificate and graph delivery, and the status.
 //!
 //! One [`Engine`] serves one network from that network's state directory. It
 //! is not `Send`: run it on a current thread runtime of its own. It starts only
@@ -14,6 +14,7 @@
 
 mod carriers;
 mod delivery;
+mod dns;
 mod gate;
 mod keyring;
 mod status;
@@ -46,6 +47,7 @@ use carriers::{Carriers, Received};
 use system::{Routes, SystemPlatform};
 
 pub use delivery::{adopt_graph, enrollment_request, RequestParameters};
+pub use dns::{DnsFeed, PublishedNames};
 pub use gate::PlaneGate;
 pub use keyring::Keyring;
 pub use system::Tunnel;
@@ -192,6 +194,7 @@ pub struct Settings<'a> {
     pub listen_port: u16,
     /// The wall clock was synchronized within the last 24 hours (§11.4).
     pub clock_reliable: bool,
+    pub dns: DnsFeed,
 }
 
 pub struct Engine<'key, T> {
@@ -204,6 +207,7 @@ pub struct Engine<'key, T> {
     carriers: Carriers,
     clock: Clock,
     routes: Routes,
+    resolver: dns::Resolver,
     /// The pages of the graph in use, by hash.
     pages: BTreeMap<[u8; 32], Vec<u8>>,
     /// Members a session was reported with.
@@ -246,6 +250,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
                 random: SystemRandom::new(),
             },
             routes: Routes::default(),
+            resolver: dns::Resolver::new(settings.dns, INTERFACE_MTU),
             pages: BTreeMap::new(),
             peers: BTreeSet::new(),
             local: None,
@@ -256,6 +261,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
         engine.open_host()?;
         // What the node asks for meanwhile waits for `run`.
         engine.scan(false);
+        engine.resolver.refresh(engine.host.as_ref());
         Ok(engine)
     }
 
@@ -491,6 +497,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
         let mut scan = Instant::now() + SCAN_EVERY;
         loop {
             self.drain(Some(notices)).await;
+            self.resolver.refresh(self.host.as_ref());
             let now = self.clock.now();
             let due = self
                 .host
@@ -510,14 +517,10 @@ impl<'key, T: Tunnel> Engine<'key, T> {
                 read = self.tunnel.recv(&mut packet) => {
                     let length = read?;
                     if length <= usize::from(INTERFACE_MTU) {
-                        if let Some(host) = self.host.as_mut() {
-                            // What finds no member is dropped.
-                            let _ = self
-                                .clock
-                                .run(|env| host.send_packet(env, &packet[..length]));
-                        }
+                        self.outgoing(&packet[..length]).await;
                     }
                 }
+                () = self.resolver.changed() => {}
                 received = self.carriers.receive() => self.received(received),
                 () = tokio::time::sleep_until(due) => {
                     if Instant::now() >= scan {
@@ -529,6 +532,20 @@ impl<'key, T: Tunnel> Engine<'key, T> {
                     }
                 }
             }
+        }
+    }
+
+    /// One packet read from the interface: a query to the resolver address
+    /// is answered here, anything else goes to its member.
+    async fn outgoing(&mut self, packet: &[u8]) {
+        if let Some(replies) = self.resolver.handle(packet) {
+            for reply in replies {
+                // A packet the interface refuses is a dropped packet.
+                let _ = self.tunnel.send(&reply).await;
+            }
+        } else if let Some(host) = self.host.as_mut() {
+            // What finds no member is dropped.
+            let _ = self.clock.run(|env| host.send_packet(env, packet));
         }
     }
 

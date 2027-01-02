@@ -6,7 +6,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use mesh_native_host::{NativeState, PlaneChange};
-use tokio::sync::{mpsc, oneshot};
+use outbound_mesh::dns::DnsSettings;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::*;
 
@@ -142,6 +143,12 @@ fn settings(dir: &Dir) -> Settings<'_> {
         dir: &dir.0,
         listen_port: 0,
         clock_reliable: true,
+        dns: DnsFeed {
+            settings: watch::channel(DnsSettings::default()).1,
+            virtual_subnets: Vec::new(),
+            local_addresses: Vec::new(),
+            published: PublishedNames::default(),
+        },
     }
 }
 
