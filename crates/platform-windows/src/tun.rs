@@ -1575,7 +1575,11 @@ mod native {
             }
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let action = classify_netsh_failure(&stdout, &stderr);
+            let mut action = classify_netsh_failure(&stdout, &stderr);
+            // netsh words its messages in the system language; the address table does not.
+            if action == NetshFailure::Permanent && other_holder(luid, address.into()).is_some() {
+                action = NetshFailure::AddressExists;
+            }
             if action == NetshFailure::Permanent || Instant::now() >= deadline {
                 let mut message = format_netsh_failure(
                     "the TUN adapter address could not be made static",

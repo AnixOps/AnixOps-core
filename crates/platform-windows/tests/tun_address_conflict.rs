@@ -3,6 +3,7 @@
 #![cfg(windows)]
 
 use platform_windows::tun::{WindowsTun, WindowsTunSettings};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -18,6 +19,13 @@ fn settings(name: &str, guid: u128) -> WindowsTunSettings {
         require_physical: false,
         routes: Some(Vec::new()),
         block_outside_dns: false,
+        // A documentation range, so nothing on the machine already holds it, and no DNS
+        // or IPv6 changes to the machine running the test.
+        ipv4: (Ipv4Addr::new(198, 51, 100, 1), 30),
+        dns: Ipv4Addr::new(198, 51, 100, 2),
+        ipv6: None,
+        dns6: None,
+        announce_dns: false,
         ..WindowsTunSettings::default()
     }
 }

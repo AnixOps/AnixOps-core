@@ -67,7 +67,7 @@ pub(crate) fn other_holder(luid: &NET_LUID_LH, address: IpAddr) -> Option<String
     };
     Some(format!(
         "{address} is already in use by the network interface \"{name}\"; \
-         close the VPN or proxy program that uses it"
+         if another VPN or proxy program owns it, close that program"
     ))
 }
 
