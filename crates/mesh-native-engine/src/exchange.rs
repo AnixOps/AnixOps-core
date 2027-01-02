@@ -60,6 +60,8 @@ impl Graphs {
     ) -> Result<NativeGraphState, NativeError> {
         let (mut adopted, held) = stored_graph(&target.dir)?;
         if let Some(manifest) = manifest {
+            // Whatever comes of it, the one before is no longer wanted.
+            self.staged = None;
             self.staged = stage(manifest, &adopted)?;
             if self.staged.is_none() {
                 // The graph in use is the delivered one again.

@@ -111,19 +111,22 @@ impl NativeMeshNetwork {
             ready,
             done,
             exit,
-        } = runner::spawn(boot, factory).map_err(StartError::Tunnel)?;
-        match ready.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err(StartError::Stopped("the engine did not start".to_owned())),
-        }
+        } = runner::spawn(boot, factory).map_err(|error| StartError::Stopped(error.to_string()))?;
+        // Kept before the wait: if this future is dropped, `stop` still waits
+        // for the engine.
         self.running = Some(Running {
             jobs,
             done,
             exit,
             dns,
         });
-        Ok(port)
+        let error = match ready.await {
+            Ok(Ok(_)) => return Ok(port),
+            Ok(Err(error)) => error,
+            Err(_) => StartError::Stopped("the engine did not start".to_owned()),
+        };
+        self.stop().await;
+        Err(error)
     }
 
     fn activate(&self) -> Result<(), mesh_native_engine::state::StateError> {
@@ -133,12 +136,14 @@ impl NativeMeshNetwork {
     }
 
     /// Ends the engine and releases its sockets. The stored plane stays
-    /// native.
+    /// native. A call that is dropped before it ends leaves the engine to the
+    /// next one: the plane is never given up while it may still run.
     pub async fn stop(&mut self) {
-        if let Some(running) = self.running.take() {
+        if let Some(running) = &mut self.running {
             let _ = running.jobs.send(Job::Stop).await;
-            let _ = running.done.await;
+            let _ = (&mut running.done).await;
         }
+        self.running = None;
     }
 
     /// The control plane says `off`: ends the engine and gives the plane up,
