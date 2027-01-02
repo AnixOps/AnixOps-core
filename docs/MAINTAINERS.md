@@ -20,7 +20,7 @@
 - 每次运行都有：`changes`（路径分类）、`policy-fast`（仓库策略快速检查、更新日志片段、工作流 action 固定）、`policy-full`、`ci-summary`。
 - Rust 路径（`crates/*`、`apps/*/src/*`、`third_party/*`、`Cargo.toml` 等）触发：`workspace-smoke`、`rust-lint`、`rust-build-test`、`protocol-features`、`mesh-node-static`、`mesh-node-desktop`、`mesh-bridge-netns`、`rust-security-audit`、`reality-interop`；macOS 的 `script-runtime-jsc`、`ios-runtime-static-libs` 只在夜间和发版验证运行（PR 与合并队列不跑）。
 - 范围：`crates/*`（`platform-windows`、`platform-linux` 除外）和 `third_party/*` 的非文档改动、`Cargo.toml`、`Cargo.lock`、`deny.toml`、`.github/workflows/*`、`.github/scripts/*`、未被任何规则命中的路径，都按完整矩阵（Linux、macOS、Windows）运行；只有 `crates/platform-*`、`apps/linux-cli`、`apps/windows-cli` 按平台缩小。tag、手动与定时运行始终完整。
-- 独立工作流（按路径过滤）：`mesh-interop.yml`、`openwrt.yml`、`perf.yml`、`capture-gates.yml`、`mitm-corpus.yml`、`browser-fingerprints.yml`、`soak.yml`；`mesh-e2e.yml`、`extended-checks.yml` 在 main 推送与定时运行；`release.yml`、`release-tag.yml` 负责 tag 发布。
+- 独立工作流（按路径过滤）：`mesh-interop.yml`、`openwrt.yml`、`perf.yml`、`capture-gates.yml`、`mitm-corpus.yml`、`browser-fingerprints.yml`、`soak.yml`、`mesh-native-e2e.yml`；`mesh-e2e.yml`、`extended-checks.yml` 在 main 推送与定时运行；`release.yml`、`release-tag.yml` 负责 tag 发布。
 
 ## 模块表
 
