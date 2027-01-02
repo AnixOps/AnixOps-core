@@ -103,9 +103,10 @@ impl Instance {
         if self.local_addresses().contains(&dst) {
             return Ok(Duration::ZERO);
         }
-        eprintln!("DBG ping {dst} state={:?}", self.state().0);
+        eprintln!("DBG ping {dst} state={:?} instance={:p}", self.state().0, Arc::as_ptr(self));
         self.ping_request(dst, (ident, seq), payload, timeout, (None, None))
             .await
+            .inspect_err(|error| eprintln!("DBG ping failed {error}"))
             .map(|(elapsed, _)| elapsed)
     }
 
@@ -255,7 +256,9 @@ impl Instance {
                     ));
                 }
                 let route_reply = match along {
-                    None => match &core.to_driver {
+                    None => match &core.to_driver.as_ref().inspect(|to| {
+                        eprintln!("DBG to_driver closed={} room={}", to.is_closed(), to.capacity())
+                    }) {
                         Some(to_driver) => {
                             to_driver.try_send(packet.clone()).map_err(|_| {
                                 io::Error::new(io::ErrorKind::WouldBlock, "mesh link is congested")

@@ -35,6 +35,7 @@ impl Instance {
         }
         let weak = Arc::downgrade(&instance);
         let wake = instance.wake.clone();
+        eprintln!("DBG over_channels instance={:p}", Arc::as_ptr(&instance));
         runtime.spawn(carry(weak, wake, from_mesh));
         Ok(instance)
     }
