@@ -103,6 +103,7 @@ impl Instance {
         if self.local_addresses().contains(&dst) {
             return Ok(Duration::ZERO);
         }
+        eprintln!("DBG ping {dst} state={:?}", self.state().0);
         self.ping_request(dst, (ident, seq), payload, timeout, (None, None))
             .await
             .map(|(elapsed, _)| elapsed)

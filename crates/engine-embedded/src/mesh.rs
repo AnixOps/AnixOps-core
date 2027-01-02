@@ -199,6 +199,11 @@ impl MeshBinding {
         routed.set_resolved_mesh_routes(Arc::new(move |address: IpAddr| {
             #[cfg(feature = "mesh-native")]
             if let Some((network, node)) = crate::mesh_native::hub::route_for(address) {
+                eprintln!(
+                    "DBG choose {address} open={} protects={}",
+                    captured.verdict(address) == Verdict::Open,
+                    captured.protects(address)
+                );
                 let route = node.map(|node| (network, Some(node)));
                 return choose_route(route, &captured, address, &tags)
                     .or_else(|| Some(blocked(WITHDRAWN)));
