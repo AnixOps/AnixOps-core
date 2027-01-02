@@ -10,11 +10,11 @@ use std::time::Duration;
 use mesh_native_core::admission::replay::ResponderSnapshot;
 use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::{MonoMs, SecretBytes, WallTime};
-use mesh_native_graph::{Certificate, Enrollment, GraphError, PendingSet, TrustState};
+use mesh_native_graph::{Certificate, Enrollment, GraphError, ItemKey, PendingSet, TrustState};
 use mesh_native_host::{
-    first_graph, Host, HostConfig, HostError, HostOutput, Platform, Store, StoreError, Stored,
+    first_graph, Host, HostConfig, HostError, HostOutput, Kept, Platform, Store, StoreError, Stored,
 };
-use mesh_native_node::{Env, Event, LocalIdentity, LocalKey, Output, Restored};
+use mesh_native_node::{Env, Event, LocalIdentity, LocalKey, Output, Restored, SendError};
 
 const FIXTURES: &str = include_str!("../../mesh-native-node/tests/vectors/session.tsv");
 const A: u32 = 5;
@@ -83,6 +83,9 @@ struct Memory {
     state: TrustState,
     manifest: Vec<u8>,
     pages: Vec<Vec<u8>>,
+    pending: Option<PendingSet>,
+    /// How many more times storing the pending set fails.
+    pending_failures: u32,
 }
 
 impl Memory {
@@ -110,7 +113,12 @@ impl Store for Memory {
         Ok(())
     }
 
-    fn save_pending(&mut self, _pending: &PendingSet) -> Result<(), StoreError> {
+    fn save_pending(&mut self, pending: &PendingSet) -> Result<(), StoreError> {
+        if self.pending_failures > 0 {
+            self.pending_failures -= 1;
+            return Err(StoreError);
+        }
+        self.pending = Some(pending.clone());
         Ok(())
     }
 
@@ -167,7 +175,16 @@ fn enrolled() -> Stored {
     let (manifest, pages) = graph("both");
     let pages: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
     let mut store = Memory::default();
-    first_graph(&enrollment(), wall(0), true, &manifest, &pages, &mut store).unwrap()
+    first_graph(
+        &enrollment(),
+        Kept::default(),
+        wall(0),
+        true,
+        &manifest,
+        &pages,
+        &mut store,
+    )
+    .unwrap()
 }
 
 fn open<'key>(identity: &'key LocalIdentity, stored: Stored, seed: &mut u64) -> Host<'key, Memory> {
@@ -176,7 +193,17 @@ fn open<'key>(identity: &'key LocalIdentity, stored: Stored, seed: &mut u64) -> 
         state: stored.state.clone(),
         manifest,
         pages,
+        ..Memory::default()
     };
+    open_with(identity, stored, store, seed)
+}
+
+fn open_with<'key>(
+    identity: &'key LocalIdentity,
+    stored: Stored,
+    store: Memory,
+    seed: &mut u64,
+) -> Host<'key, Memory> {
     let config = HostConfig {
         clock_reliable: true,
         ..HostConfig::default()
@@ -281,6 +308,76 @@ fn a_restart_does_not_roll_the_graph_back() {
         apply(&mut host, "both", 20, &mut seed),
         Err(HostError::Graph(GraphError::Rollback))
     ));
+}
+
+#[test]
+fn a_lost_graph_cache_does_not_reset_the_version() {
+    let a = identity(A, "a");
+    let mut seed = 1;
+    let mut host = open(&a, enrolled(), &mut seed);
+    apply(&mut host, "b_revoked", 10, &mut seed).unwrap();
+    let kept = Kept {
+        state: host.store().stored().state,
+        ..Kept::default()
+    };
+    let (manifest, pages) = graph("both");
+    let pages: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
+    let mut store = Memory::default();
+    let result = first_graph(
+        &enrollment(),
+        kept,
+        wall(20),
+        true,
+        &manifest,
+        &pages,
+        &mut store,
+    );
+    assert!(matches!(
+        result,
+        Err(HostError::Graph(GraphError::Rollback))
+    ));
+}
+
+#[test]
+fn stored_restrictions_hold_before_the_first_session() {
+    let a = identity(A, "a");
+    let mut seed = 1;
+    let mut stored = enrolled();
+    // From a manifest newer than the stored graph.
+    stored.pending = PendingSet::restore([(ItemKey::Suspension(B), 99)]).unwrap();
+    let mut host = open(&a, stored, &mut seed);
+    run(&mut seed, 1, |env| host.set_endpoint(env, B, address(B)));
+    let sent = run(&mut seed, 10, |env| host.send(env, B, &syn()));
+    assert_eq!(sent, Err(SendError::UnknownPeer));
+}
+
+#[test]
+fn a_pending_set_that_was_not_stored_is_stored_later() {
+    let a = identity(A, "a");
+    let mut seed = 1;
+    let mut stored = enrolled();
+    // The stored graph is newer, so opening drops the item.
+    stored.pending = PendingSet::restore([(ItemKey::Suspension(B), 1)]).unwrap();
+    let store = Memory {
+        pending_failures: 1,
+        ..Memory::default()
+    };
+    let mut host = open_with(&a, stored, store, &mut seed);
+    assert!(host.store().pending.is_none());
+    assert_eq!(host.poll_output(), Some(HostOutput::StoreFailed));
+    run(&mut seed, 1_000, |env| host.tick(env));
+    assert_eq!(host.store().pending, Some(PendingSet::default()));
+}
+
+#[test]
+fn a_certificate_for_another_key_is_refused() {
+    let b = identity(B, "b");
+    let mut wrong = identity(B, "b");
+    wrong.current.secret = identity(A, "a").current.secret;
+    let mut seed = 1;
+    let mut host = open(&b, enrolled(), &mut seed);
+    let staged = run(&mut seed, 5, |env| host.stage_identity(env, &wrong));
+    assert!(matches!(staged, Err(HostError::Identity)));
 }
 
 #[test]

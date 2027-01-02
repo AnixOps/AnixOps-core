@@ -41,7 +41,7 @@ use crate::streams::Streams;
 #[cfg(feature = "tcp")]
 use crate::ConnectionId;
 use crate::{
-    AccessFilter, Env, Event, LocalIdentity, LocalPolicy, NodeConfig, Output, PacketDrop,
+    AccessFilter, Env, Event, LocalIdentity, LocalKey, LocalPolicy, NodeConfig, Output, PacketDrop,
     PeerDirectory, PeerGrant, Restored, SourceIndex,
 };
 
@@ -55,6 +55,8 @@ const SLOTS_PER_PEER: usize = 6;
 /// [`Self::next_deadline`], calling [`Self::tick`] when it fires.
 pub struct Manager<'key, D> {
     identity: &'key LocalIdentity,
+    /// See [`Self::accept_key`].
+    incoming: Option<&'key LocalKey>,
     directory: D,
     config: NodeConfig,
     driver: Driver<Vec<u8>>,
@@ -116,7 +118,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         let mut sources = SourceIndex::new(config.max_peers.saturating_mul(SLOTS_PER_PEER));
         directory.fill_sources(&mut sources);
         Some(Self {
-            driver: new_driver(identity, &config, env),
+            driver: new_driver(identity, None, &config, env),
             requests: ReassemblyPool::new(config.admission),
             responses: ReassemblyPool::new(config.admission),
             indices: IndexTable::default(),
@@ -138,6 +140,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             tcp: Streams::new(config.admission),
             outputs: VecDeque::new(),
             identity,
+            incoming: None,
             directory,
             config,
         })
@@ -273,6 +276,24 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         self.peers.rearm(env.now);
     }
 
+    /// Also answers initiations for the key of a certificate that is not in use
+    /// yet: peers whose graph already lists it address this node by it (§2.6
+    /// point 4). This node's own initiations keep the current key. `None` ends
+    /// it, and so does [`Self::set_identity`].
+    pub fn accept_key(&mut self, env: &mut Env<'_>, key: Option<&'key LocalKey>) {
+        if key.is_none() && self.incoming.is_none() {
+            return;
+        }
+        self.incoming = key;
+        self.renew_driver(env);
+    }
+
+    /// Admission for the keys now accepted. Half-received initiations go.
+    fn renew_driver(&mut self, env: &mut Env<'_>) {
+        self.driver = new_driver(self.identity, self.incoming, &self.config, env);
+        self.requests = ReassemblyPool::new(self.config.admission);
+    }
+
     /// Switches keys or certificate, for renewal and rotation (§2.6). Sessions
     /// continue; outstanding handshakes start over. Both identities must
     /// outlive the manager.
@@ -284,8 +305,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         }
         self.identity = identity;
         self.local = local_policy(&self.directory, identity);
-        self.driver = new_driver(identity, &self.config, env);
-        self.requests = ReassemblyPool::new(self.config.admission);
+        self.incoming = None;
+        self.renew_driver(env);
         for node in self.peers.nodes() {
             if let Some(peer) = self.peers.get_mut(node) {
                 peer.cancel_attempt();
@@ -398,9 +419,14 @@ fn local_policy<D: PeerDirectory>(directory: &D, identity: &LocalIdentity) -> Op
     directory.local(identity.node_id.get(), &identity.current.certificate)
 }
 
-fn new_driver(identity: &LocalIdentity, config: &NodeConfig, env: &mut Env<'_>) -> Driver<Vec<u8>> {
+fn new_driver(
+    identity: &LocalIdentity,
+    incoming: Option<&LocalKey>,
+    config: &NodeConfig,
+    env: &mut Env<'_>,
+) -> Driver<Vec<u8>> {
     let keys = identity
-        .keys()
+        .keys(incoming)
         .map(|key| HandshakeMac::new(&identity.network_id, &key.secret.public_key()))
         .collect();
     let cookies = CookieSecrets::new(env.now, &mut *env.entropy);

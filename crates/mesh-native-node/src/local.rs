@@ -35,9 +35,15 @@ pub struct LocalIdentity {
 }
 
 impl LocalIdentity {
-    /// The keys in the order admission indexes them.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &LocalKey> {
-        std::iter::once(&self.current).chain(&self.previous)
+    /// The accepted keys in the order admission indexes them. `incoming` is the
+    /// key of a certificate that is not in use yet.
+    pub(crate) fn keys<'a>(
+        &'a self,
+        incoming: Option<&'a LocalKey>,
+    ) -> impl Iterator<Item = &'a LocalKey> {
+        std::iter::once(&self.current)
+            .chain(&self.previous)
+            .chain(incoming)
     }
 }
 

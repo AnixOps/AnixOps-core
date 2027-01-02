@@ -23,6 +23,15 @@ impl<'key> Staged<'key> {
         self.due
     }
 
+    /// Takes a fresh copy of the same certificate without waiting anew.
+    pub(crate) fn restage(&mut self, identity: &'key LocalIdentity) -> bool {
+        let same = self.identity.current.certificate == identity.current.certificate;
+        if same {
+            self.identity = identity;
+        }
+        same
+    }
+
     /// Rereads the graph. `unix` is the effective time of §2.5. A revocation of
     /// the certificate in use makes the switch due at once, whether or not the
     /// graph lists the new one yet.
@@ -41,15 +50,17 @@ impl<'key> Staged<'key> {
         };
         let node = current.node_id.get();
         let (adopted, pending) = graph.restrictions(node);
-        let minimum = adopted
-            .minimum_generation(node)
-            .max(pending.minimum_generation(node));
-        if old.fields().generation < minimum && new.fields().generation >= minimum {
+        let revoked = |certificate: &Certificate| {
+            let generation = certificate.fields().generation;
+            let key = certificate.static_key_hash();
+            adopted.revokes(node, generation, &key) || pending.revokes(node, generation, &key)
+        };
+        if revoked(&old) && !revoked(&new) {
             self.due = Some(now);
         } else if !listed(graph, node, &new) {
             self.due = None;
         } else if self.due.is_none() {
-            let delay = certificate_switch_delay(&old, unix, minimum);
+            let delay = certificate_switch_delay(&old, unix, 0);
             self.due = Some(MonoMs(now.0.saturating_add(delay.saturating_mul(1000))));
         }
     }

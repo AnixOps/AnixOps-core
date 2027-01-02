@@ -39,9 +39,13 @@ impl<S: Store> Host<'_, S> {
             .min()
     }
 
-    /// Stores the replay state that is due, all of it when shutting down
-    /// (§3.7). [`Self::tick`] does the former.
+    /// Stores the replay state that is due (§3.7), every initiator timestamp
+    /// when shutting down, and pending revocations that could not be stored
+    /// before. [`Self::tick`] does it while running.
     pub fn persist(&mut self, env: &mut Env<'_>, shutting_down: bool) {
+        if self.pending_unsaved {
+            self.save_pending();
+        }
         if let Some(snapshot) = self.manager.responder_snapshot(env) {
             if self.store.save_replay(snapshot).is_err() {
                 self.store_failed();

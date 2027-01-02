@@ -9,8 +9,8 @@ use mesh_native_graph::{restore, Capabilities, Certificate, Enrollment, GraphErr
 use mesh_native_node::nat::{LocalSources, Nat, NatConfig, Net};
 use mesh_native_node::routing::{Router, RouterConfig};
 use mesh_native_node::{
-    Env, Event, GraphDirectory, LocalIdentity, Manager, NodeConfig, Output, RelayConfig,
-    RelayService, SendError, Spread, SpreadConfig, SpreadReport,
+    Env, Event, GraphDirectory, LocalIdentity, LocalKey, Manager, NodeConfig, Output,
+    PeerDirectory, RelayConfig, RelayService, SendError, Spread, SpreadConfig, SpreadReport,
 };
 
 use crate::graph::{spread_env, Trust};
@@ -47,9 +47,11 @@ impl Default for HostConfig {
 
 #[derive(Debug)]
 pub enum HostError {
-    /// The certificate cannot be read, or names another node or network.
+    /// A certificate cannot be read, names another node, network or static
+    /// key, or is older than the one in use.
     Identity,
-    /// The new certificate has another role: open a new host for it.
+    /// The new certificate has another role or other capabilities: open a new
+    /// host for it.
     RoleChanged,
     /// The configuration is invalid.
     Config,
@@ -96,6 +98,8 @@ pub struct Host<'key, S> {
     /// Link sessions the spreading layer knows of.
     pub(crate) links: BTreeSet<u32>,
     pub(crate) store: S,
+    /// The stored pending set is behind: storing it failed.
+    pub(crate) pending_unsaved: bool,
     pub(crate) outputs: VecDeque<HostOutput>,
     /// The integration's own excluded prefixes and on-link prefixes (§8.2).
     pub(crate) excluded: Vec<Net>,
@@ -106,17 +110,33 @@ pub struct Host<'key, S> {
 struct Own {
     role: Role,
     caps: Capabilities,
+    static_pub: [u8; 32],
     sign_pub: [u8; 32],
+    generation: u32,
+}
+
+/// The certificate of one key, which must be for this node and this key.
+fn certificate(identity: &LocalIdentity, key: &LocalKey) -> Result<Certificate, HostError> {
+    let certificate = Certificate::decode(&key.certificate).map_err(|_| HostError::Identity)?;
+    let fields = certificate.fields();
+    if fields.node_id != identity.node_id.get()
+        || fields.network_id != identity.network_id
+        || fields.static_pub != key.secret.public_key()
+    {
+        return Err(HostError::Identity);
+    }
+    Ok(certificate)
 }
 
 fn own(identity: &LocalIdentity) -> Result<Own, HostError> {
-    let certificate =
-        Certificate::decode(&identity.current.certificate).map_err(|_| HostError::Identity)?;
-    let fields = certificate.fields();
-    if fields.node_id != identity.node_id.get() || fields.network_id != identity.network_id {
-        return Err(HostError::Identity);
+    if let Some(previous) = &identity.previous {
+        certificate(identity, previous)?;
     }
+    let certificate = certificate(identity, &identity.current)?;
+    let fields = certificate.fields();
     Ok(Own {
+        static_pub: fields.static_pub,
+        generation: fields.generation,
         role: fields.role,
         caps: fields.caps,
         sign_pub: fields.sign_pub,
@@ -189,6 +209,7 @@ impl<'key, S: Store> Host<'key, S> {
             keys,
             links: BTreeSet::new(),
             store,
+            pending_unsaved: false,
             outputs: VecDeque::new(),
             excluded: Vec::new(),
             on_link: Vec::new(),
@@ -287,22 +308,36 @@ impl<'key, S: Store> Host<'key, S> {
     /// A renewed or rotated identity of this node. It takes over as §2.6 says:
     /// `CERT_SWITCH_DELAY` after the graph lists it, or at once when the
     /// certificate in use is revoked. Sessions continue. During a static key
-    /// rotation the caller puts the old key in `previous`.
+    /// rotation the new key is answered from now on, and the caller puts the
+    /// old one in `previous`, so that it is answered after the switch. Once the
+    /// graph no longer lists the transition, stage the same certificate without
+    /// `previous` to end that.
     pub fn stage_identity(
         &mut self,
         env: &mut Env<'_>,
         identity: &'key LocalIdentity,
     ) -> Result<(), HostError> {
-        let next = own(identity)?;
+        let (held, next) = (own(self.identity)?, own(identity)?);
         if identity.node_id != self.identity.node_id
             || identity.network_id != self.identity.network_id
+            || next.generation < held.generation
         {
             return Err(HostError::Identity);
         }
-        if next.role != own(self.identity)?.role {
+        if next.role != held.role || next.caps != held.caps {
             return Err(HostError::RoleChanged);
         }
-        self.staged = Some(Staged::new(identity));
+        let restaged = self
+            .staged
+            .as_mut()
+            .is_some_and(|staged| staged.restage(identity));
+        if !restaged {
+            self.staged = Some(Staged::new(identity));
+        }
+        // Peers with the new graph address this node by its new key before the
+        // switch.
+        let incoming = (next.static_pub != held.static_pub).then_some(&identity.current);
+        self.manager.accept_key(env, incoming);
         self.observe_rotation(env);
         self.drive(env);
         Ok(())
@@ -314,7 +349,7 @@ impl<'key, S: Store> Host<'key, S> {
             return;
         };
         let directory = self.manager.directory();
-        let unix = env.wall.0.as_secs();
+        let unix = directory.now(env.wall, env.now).0.as_secs();
         staged.observe(self.identity, directory.snapshot(), env.now, unix);
         self.switch_if_due(env);
     }
@@ -328,10 +363,7 @@ impl<'key, S: Store> Host<'key, S> {
             return;
         };
         let identity = staged.identity;
-        let (Ok(next), Ok(certificate)) = (
-            own(identity),
-            Certificate::decode(&identity.current.certificate),
-        ) else {
+        let Ok(next) = own(identity) else {
             return;
         };
         if !self.manager.set_identity(env, identity) {
@@ -341,9 +373,19 @@ impl<'key, S: Store> Host<'key, S> {
         self.keys.set_own(next.sign_pub);
         // Keys derived from the old static key are stale.
         self.nat.directory_changed(&self.manager);
-        let generation = certificate.fields().generation;
-        self.outputs
-            .push_back(HostOutput::IdentitySwitched { generation });
+        self.outputs.push_back(HostOutput::IdentitySwitched {
+            generation: next.generation,
+        });
+    }
+
+    /// Stores the pending set. [`Self::persist`] tries again after a failure,
+    /// which is reported once.
+    pub(crate) fn save_pending(&mut self) {
+        let failed = self.store.save_pending(self.spread.pending()).is_err();
+        if failed && !self.pending_unsaved {
+            self.store_failed();
+        }
+        self.pending_unsaved = failed;
     }
 
     pub(crate) fn store_failed(&mut self) {

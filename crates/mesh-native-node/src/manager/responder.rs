@@ -20,7 +20,7 @@ use mesh_native_driver::{ResponderHandshake, Response as Outcome, Work, WorkerRe
 use super::{authorize, frames, reserve, Manager, Origin};
 use crate::link::{Path, HANDSHAKE_MTU};
 use crate::peer::{Peers, SessionLink, SessionMeta};
-use crate::{Env, LinkDrop, LocalIdentity, PeerDirectory, PeerGrant};
+use crate::{Env, LinkDrop, LocalIdentity, LocalKey, PeerDirectory, PeerGrant};
 
 /// An authorized initiation, with what message 2 needs.
 pub(super) struct Granted {
@@ -36,6 +36,7 @@ pub(super) struct Granted {
 /// The driver's view of the manager while it answers one initiation.
 struct Answer<'a, 'key, D> {
     identity: &'a LocalIdentity,
+    incoming: Option<&'a LocalKey>,
     directory: &'a D,
     peers: &'a Peers<'key>,
     max_peers: usize,
@@ -55,7 +56,7 @@ impl<D: PeerDirectory> ResponderHandshake<Vec<u8>> for Answer<'_, '_, D> {
     type Authorized = Granted;
 
     fn local_key(&self, local_key: usize) -> Option<(&[u8; 16], &X25519Secret)> {
-        let key = self.identity.keys().nth(local_key)?;
+        let key = self.identity.keys(self.incoming).nth(local_key)?;
         self.key.set(local_key);
         Some((&self.identity.network_id, &key.secret))
     }
@@ -111,7 +112,7 @@ impl<D: PeerDirectory> ResponderHandshake<Vec<u8>> for Answer<'_, '_, D> {
         )?;
         let certificate = self
             .identity
-            .keys()
+            .keys(self.incoming)
             .nth(self.key.get())?
             .certificate
             .clone();
@@ -243,6 +244,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         };
         let mut handshake = Answer {
             identity: self.identity,
+            incoming: self.incoming,
             directory: &self.directory,
             peers: &self.peers,
             max_peers: self.config.max_peers,

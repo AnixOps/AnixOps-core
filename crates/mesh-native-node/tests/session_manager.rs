@@ -203,6 +203,26 @@ fn a_rotating_node_still_answers_its_previous_key() {
 }
 
 #[test]
+fn a_node_answers_the_key_of_a_certificate_it_does_not_use_yet() {
+    let (a, b) = pair();
+    let next = key(B, 9);
+    let mut net = Net::new(&[&a, &b], 9);
+    let now = net.now;
+    net.nodes[1].run(now, |manager, env| manager.accept_key(env, Some(&next)));
+    // The other node's graph lists the new key already.
+    net.nodes[0].run(now, |manager, env| {
+        let members = &mut manager.directory_mut().members;
+        let member = members.get_mut(&B).unwrap();
+        member.static_public = next.secret.public_key();
+        member.certificates = vec![next.certificate.clone()];
+        manager.directory_changed(env);
+    });
+    net.send(0, B, &packet(1)).unwrap();
+    net.run_for(2_000);
+    assert_eq!(net.nodes[1].packets(), vec![packet(1)]);
+}
+
+#[test]
 fn packets_that_cannot_be_carried_are_refused() {
     let (a, b) = pair();
     let mut net = Net::new(&[&a, &b], 10);

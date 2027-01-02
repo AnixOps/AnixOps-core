@@ -5,14 +5,13 @@ use std::collections::BTreeMap;
 
 use mesh_native_core::WallTime;
 use mesh_native_graph::{
-    adopt, Capabilities, Clock, Enrollment, PendingSet, Snapshot, TransitionKind, TrustState,
-    VerifiedGraph,
+    adopt, Capabilities, Clock, Enrollment, Snapshot, TransitionKind, TrustState, VerifiedGraph,
 };
 use mesh_native_node::nat::{graph_exclusions, Exclusions};
 use mesh_native_node::routing::RouteEnv;
-use mesh_native_node::{Env, GraphDirectory, Manager, PeerDirectory, Restored, SpreadEnv};
+use mesh_native_node::{Env, GraphDirectory, Manager, PeerDirectory, SpreadEnv};
 
-use crate::{Host, HostError, Store, Stored};
+use crate::{Host, HostError, Kept, Store, Stored};
 
 /// What graphs are adopted under.
 pub(crate) struct Trust {
@@ -32,10 +31,13 @@ impl Trust {
     }
 }
 
-/// Adopts the first graph after enrollment and stores it. Pass the result to
-/// [`Host::open`].
+/// Adopts a graph without a usable cached one and stores it: after enrollment,
+/// with the default `kept`, or when only the cached graph was lost. What the
+/// node had accepted before then still counts, so an older graph is refused
+/// (§11.4 point 2). Pass the result to [`Host::open`].
 pub fn first_graph<S: Store>(
     enrollment: &Enrollment,
+    kept: Kept,
     wall: WallTime,
     clock_reliable: bool,
     manifest: &[u8],
@@ -47,8 +49,8 @@ pub fn first_graph<S: Store>(
         elapsed: 0,
         reliable: clock_reliable,
     };
-    let (_, state) = adopt(enrollment, &TrustState::default(), clock, manifest, pages)
-        .map_err(HostError::Graph)?;
+    let (_, state) =
+        adopt(enrollment, &kept.state, clock, manifest, pages).map_err(HostError::Graph)?;
     store
         .save_graph(&state, manifest, pages)
         .map_err(HostError::Store)?;
@@ -56,8 +58,8 @@ pub fn first_graph<S: Store>(
         state,
         manifest: manifest.to_vec(),
         pages: pages.iter().map(|page| page.to_vec()).collect(),
-        pending: PendingSet::default(),
-        replay: Restored::default(),
+        pending: kept.pending,
+        replay: kept.replay,
     })
 }
 
@@ -158,9 +160,7 @@ impl<S: Store> Host<'_, S> {
     /// Stores and installs the pending revocations of §11.7. They are applied
     /// even when storing fails: they only restrict.
     pub(crate) fn apply_pending(&mut self, env: &mut Env<'_>) {
-        if self.store.save_pending(self.spread.pending()).is_err() {
-            self.store_failed();
-        }
+        self.save_pending();
         self.manager
             .directory_mut()
             .set_pending(self.spread.pending());

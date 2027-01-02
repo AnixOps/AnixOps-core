@@ -22,4 +22,4 @@ mod store;
 pub use graph::first_graph;
 pub use host::{Host, HostConfig, HostError, HostOutput};
 pub use platform::Platform;
-pub use store::{Store, StoreError, Stored};
+pub use store::{Kept, Store, StoreError, Stored};
