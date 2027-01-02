@@ -11,7 +11,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::super::{lock, refusal};
 use crate::native_engine::{
-    Command, Engine, EngineError, Keyring, Reply, RequestParameters, Settings, INTERFACE_MTU,
+    Command, DnsFeed, Engine, EngineError, Keyring, Policy, Reply, RequestParameters, Settings,
+    INTERFACE_MTU,
 };
 use crate::tun::{InterfaceAddresses, Tun};
 
@@ -37,6 +38,8 @@ pub(super) struct Boot {
     pub listen_port: u16,
     pub interface: String,
     pub address: InterfaceAddresses,
+    pub dns: DnsFeed,
+    pub policy: Policy,
 }
 
 type Ready = oneshot::Sender<Result<String, (FailureCode, String)>>;
@@ -148,6 +151,8 @@ async fn run_once(
         dir: &boot.dir,
         listen_port: boot.listen_port,
         clock_reliable: clock_reliable(),
+        dns: boot.dns.clone(),
+        policy: boot.policy.clone(),
     };
     let engine = Engine::start(settings, &keyring, tunnel)
         .await

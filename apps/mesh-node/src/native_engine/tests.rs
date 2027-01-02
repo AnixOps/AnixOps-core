@@ -6,7 +6,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use mesh_native_host::{NativeState, PlaneChange};
-use tokio::sync::{mpsc, oneshot};
+use mesh_native_node::routing::MetricMode;
+use outbound_mesh::dns::DnsSettings;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::*;
 
@@ -112,6 +114,45 @@ fn routes_into_the_machines_own_networks_are_left_out() {
 }
 
 #[test]
+fn accepted_subnets_and_system_routes_limit_what_is_routed() {
+    let config: outbound_mesh::MeshConfig = serde_json::from_value(serde_json::json!({
+        "config_version": 1,
+        "network": {"name": "cn", "secret": "0123456789abcdef", "kind": "managed"},
+        "node": {"address": "10.150.0.7/16", "role": "full"},
+        "subnets": {"accept": ["10.20.0.0/16"]},
+        "routing": {"policy": "latency", "system_routes": ["10.20.1.0/24"]},
+        "peers": [],
+    }))
+    .unwrap();
+    let policy = Policy::of(&config.validate().unwrap());
+    let route = |text: &str, prefix| (text.parse::<IpAddr>().unwrap(), prefix);
+    let member = route("10.150.0.9", 32);
+    let listed = route("10.20.1.0", 24);
+    let wanted = vec![
+        member,
+        listed,
+        route("10.20.2.0", 24),
+        route("192.168.7.0", 24),
+    ];
+    assert_eq!(policy.system_routes(wanted.clone()), [member, listed]);
+    assert_eq!(Policy::default().system_routes(wanted.clone()), wanted);
+    // An IPv4 header with only the addresses filled in.
+    let packet = |source: [u8; 4], destination: [u8; 4]| {
+        let mut packet = [0; 20];
+        packet[0] = 0x45;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..].copy_from_slice(&destination);
+        packet
+    };
+    let (own, accepted, refused) = ([10, 150, 0, 7], [10, 20, 2, 1], [192, 168, 7, 1]);
+    assert!(policy.accepts_to(&packet(own, accepted)));
+    assert!(!policy.accepts_to(&packet(own, refused)));
+    assert!(policy.accepts_from(&packet(accepted, own)));
+    assert!(!policy.accepts_from(&packet(refused, own)));
+    assert_eq!(policy.metric_mode(), MetricMode::Latency);
+}
+
+#[test]
 fn an_undecodable_manifest_is_refused() {
     let refused = delivery::assemble(&BTreeMap::new(), &[1, 2, 3], &[]);
     assert!(matches!(refused, Err(EngineError::Graph(_))));
@@ -142,6 +183,13 @@ fn settings(dir: &Dir) -> Settings<'_> {
         dir: &dir.0,
         listen_port: 0,
         clock_reliable: true,
+        dns: DnsFeed {
+            settings: watch::channel(DnsSettings::default()).1,
+            virtual_subnets: Vec::new(),
+            local_addresses: Vec::new(),
+            published: PublishedNames::default(),
+        },
+        policy: Policy::default(),
     }
 }
 

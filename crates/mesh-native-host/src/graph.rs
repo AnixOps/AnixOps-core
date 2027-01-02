@@ -169,6 +169,7 @@ impl<S: Store> Host<'_, S> {
 
     /// Tells every part that the directory's content changed.
     pub(crate) fn directory_changed(&mut self, env: &mut Env<'_>) {
+        self.revision = self.revision.wrapping_add(1);
         self.load_directory();
         self.manager.directory_changed(env);
         self.relay.directory_changed(self.manager.directory());

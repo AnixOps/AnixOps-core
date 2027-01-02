@@ -8,6 +8,10 @@
 //! calls [`Host::tick`] at [`Host::next_deadline`]. Storage goes through
 //! [`Store`], keys and the routing table through [`Platform`].
 //!
+//! [`Host::tick`] also keeps link sessions with the border nodes and relays of
+//! the graph, so that members which cannot reach each other directly learn a
+//! route through one of them before any traffic.
+//!
 //! Towards a virtual interface, [`Host::send_packet`] picks the member,
 //! [`Host::tunnel_routes`] lists what belongs in it, and arriving packets that
 //! this node forwards have their TTL lowered. [`enroll_request`] builds the
@@ -23,6 +27,7 @@ mod enroll;
 mod forward;
 mod graph;
 mod host;
+mod peering;
 mod plane;
 mod platform;
 mod rotation;
