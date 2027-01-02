@@ -9,8 +9,8 @@ use super::compare::OneOffs;
 use super::probe::{Due, Probes};
 use super::wire::{probe, probe_ack};
 use super::{
-    ConfigError, FallbackReason, PathConfig, PathDirectory, PathError, PathOutput, PathState,
-    PathStatus, PathTarget, PathTopology, SourceRoute, Standing, MAX_WAYPOINTS,
+    ConfigError, ErrorReason, FallbackReason, PathConfig, PathDirectory, PathError, PathOutput,
+    PathState, PathStatus, PathTarget, PathTopology, SourceRoute, Standing, MAX_WAYPOINTS,
 };
 use crate::frame::routed_ttl;
 
@@ -420,7 +420,8 @@ impl SourceRouter {
     }
 
     /// One PathError packet addressed to this node (§6.5). True if it made a
-    /// path fall back.
+    /// path fall back. A full quota passes, so such a report is only recorded:
+    /// probes tell whether the path still works (§6.5 rule 2).
     pub fn on_path_error(&mut self, env: &PathEnv<'_>, packet: &[u8]) -> bool {
         let Some(report) = PathError::decode(packet) else {
             return false;
@@ -429,16 +430,21 @@ impl SourceRouter {
             return false;
         }
         let now = env.now;
+        let mut fell = false;
         for path in self.paths.values_mut() {
             if !path.accepts(env, &report) {
                 continue;
             }
-            path.held_until = MonoMs(now.0.saturating_add(HOLD_MS));
             path.reported = Some(report.failed_node);
+            if report.reason == ErrorReason::Quota {
+                continue;
+            }
+            path.held_until = MonoMs(now.0.saturating_add(HOLD_MS));
             path.fail(now, (FallbackReason::PathError, report.failed_node));
             path.publish(&mut self.outputs);
+            fell = true;
         }
-        true
+        fell
     }
 
     /// A report some path accepts, fresh, new and signed by its reporter. The

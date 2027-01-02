@@ -8,10 +8,10 @@ mod path;
 mod race;
 mod relay;
 mod responder;
-#[cfg(feature = "source-route")]
-mod source_route;
 #[cfg(feature = "tcp")]
 mod select;
+#[cfg(feature = "source-route")]
+mod source_route;
 #[cfg(feature = "tcp")]
 mod stream;
 

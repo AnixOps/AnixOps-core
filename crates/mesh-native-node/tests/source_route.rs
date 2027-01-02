@@ -328,6 +328,22 @@ fn a_path_error_holds_the_path_down() {
 }
 
 #[test]
+fn a_full_quota_is_only_recorded() {
+    let mut rig = Rig::new(false);
+    rig.run(1_000, Probe::Answered);
+    let report = PathError {
+        reason: ErrorReason::Quota,
+        ..rig.report(W2, W2)
+    };
+    assert!(!rig.deliver(report));
+    assert_eq!(rig.state(), PathState::Active);
+    assert_eq!(rig.route, Some(through()));
+    // A later timeout blames the node it named.
+    rig.run(30_000, Probe::Lost);
+    assert_eq!(rig.cause(), Some((FallbackReason::ProbeTimeout, W2)));
+}
+
+#[test]
 fn only_the_path_can_report_on_it() {
     let mut rig = Rig::new(false);
     rig.run(1_000, Probe::Answered);

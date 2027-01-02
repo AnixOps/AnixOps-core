@@ -7,6 +7,7 @@ use mesh_native_core::session::Slot;
 use mesh_native_core::MonoMs;
 
 use super::{Manager, Origin};
+use crate::frame::lower_ttl;
 use crate::link::{Path, FORWARD_OVERHEAD};
 use crate::local::MIN_DATAGRAM;
 use crate::peer::SessionLink;
@@ -89,9 +90,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return false;
         }
         let mut onward = frame.to_vec();
-        if let Some(ttl) = onward.get_mut(1) {
-            *ttl -= 1;
-        }
+        lower_ttl(&mut onward);
         let sent = self.send_frame(env, next_hop, &onward);
         self.peers.rearm(env.now);
         sent
