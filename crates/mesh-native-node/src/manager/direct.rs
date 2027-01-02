@@ -54,6 +54,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             return false;
         }
         self.routes.remove(&node);
+        self.detours.remove(&node);
         if let Some(peer) = self.peers.get_mut(node) {
             for meta in peer.meta.values_mut() {
                 if meta.link.path().stream().is_none() {
@@ -77,6 +78,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         }
         self.close_expired(env.now, node);
         self.routes.insert(node, hop);
+        self.detours.remove(&node);
         if let Some(peer) = self.peers.get_mut(node) {
             for (&index, meta) in &mut peer.meta {
                 if matches!(meta.link, SessionLink::Direct(_)) {

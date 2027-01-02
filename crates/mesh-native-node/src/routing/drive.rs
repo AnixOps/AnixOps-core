@@ -37,6 +37,11 @@ impl<S: RouteSigner> Router<S> {
                 if let Some(carrier) = carrier {
                     self.neighbor_up(&view(manager, env), *peer, carrier);
                 }
+                // A link came up under a route already given: say it again, so
+                // that the manager knows the next hop was chosen over it.
+                if let (Some(LinkCarrier::Udp), Some(&hop)) = (carrier, self.applied.get(peer)) {
+                    let _ = manager.set_next_hop(env, *peer, Some(hop));
+                }
                 false
             }
             Event::Control {
@@ -67,6 +72,17 @@ impl<S: RouteSigner> Router<S> {
             .collect();
         for node in gone {
             self.neighbor_down(&view(manager, env), node);
+        }
+        // Path switching may have given a routed node a link without a new
+        // session (§8.7): measure it like any other.
+        let linked: Vec<(u32, LinkCarrier)> = self
+            .applied
+            .keys()
+            .filter(|&node| !self.neighbors.contains_key(node))
+            .filter_map(|&node| Some((node, manager.link_carrier(env.now, node)?)))
+            .collect();
+        for (node, carrier) in linked {
+            self.neighbor_up(&view(manager, env), node, carrier);
         }
         if env.now >= self.next_deadline() {
             self.tick(&view(manager, env));

@@ -382,6 +382,9 @@ impl Nat {
             return;
         }
         manager.mark_verified(node, address.ip());
+        if manager.detoured(env.now, node) {
+            return;
+        }
         if let Some(hop) = manager.relay_hop(env.now, node) {
             self.hops.insert(node, hop);
             self.paths.verified(env.now, node, address, rtt_ms);

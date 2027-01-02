@@ -9,7 +9,7 @@ mod responder;
 #[cfg(feature = "tcp")]
 mod stream;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 
@@ -66,6 +66,9 @@ pub struct Manager<'key, D> {
     peers: Peers<'key>,
     /// The next hop of each destination reached through one.
     routes: BTreeMap<u32, u32>,
+    /// Destinations given a next hop while their direct link was in use: path
+    /// switching leaves those alone (§8.7).
+    detours: BTreeSet<u32>,
     link_drops: [u64; LINK_DROPS],
     /// Replies other nodes may trigger (§8.8).
     replies: ResponseBudget,
@@ -116,6 +119,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             local: local_policy(&directory, identity),
             peers: Peers::default(),
             routes: BTreeMap::new(),
+            detours: BTreeSet::new(),
             link_drops: [0; LINK_DROPS],
             replies: ResponseBudget::new(config.probe),
             latest_data: None,

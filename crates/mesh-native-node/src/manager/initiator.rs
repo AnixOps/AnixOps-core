@@ -58,7 +58,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// A peer behind a next hop waits until the link session with it is up
     /// (§6.2 point 2).
     pub(super) fn start_attempt(&mut self, env: &mut Env<'_>, node: u32) {
-        let hop = self.next_hop(env.now, node);
+        let hop = self.handshake_hop(env.now, node);
         self.open_window(env, node, hop, false);
     }
 
@@ -204,7 +204,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let hop = if linking {
             None
         } else {
-            self.next_hop(now, node)
+            self.handshake_hop(now, node)
         };
         let stream = match hop {
             Some(_) => None,

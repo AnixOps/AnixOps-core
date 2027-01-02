@@ -405,6 +405,30 @@ fn a_linked_peer_behind_a_next_hop_still_gets_link_messages_directly() {
 }
 
 #[test]
+fn a_rekey_keeps_the_link_of_a_peer_behind_a_next_hop() {
+    let trio = Trio::new();
+    let mut net = trio.net(16);
+    connect(&mut net, 0, B);
+    net.run_for(3_000);
+    route(&mut net, 0, C, None);
+    connect(&mut net, 0, C);
+    net.run_for(6_000);
+    route(&mut net, 0, C, Some(B));
+    for round in 0..60 {
+        // Link probes both ways, as routing sends them. A link that turned into
+        // a relayed session would refuse them.
+        send_control(&mut net, 0, C, &[0x01, 7]).unwrap();
+        send_control(&mut net, 2, A, &[0x01, 7]).unwrap();
+        net.send(0, C, &packet(round)).unwrap();
+        net.run_for(5_000);
+    }
+    let up = Event::SessionUp { peer: C };
+    let sessions = net.nodes[0].events.iter().filter(|&event| *event == up);
+    assert!(sessions.count() >= 3, "no rekey");
+    assert_eq!(net.nodes[2].packets().len(), 60);
+}
+
+#[test]
 fn a_hop_by_hop_message_out_of_a_frame_is_dropped() {
     let trio = Trio::new();
     let mut net = trio.net(9);

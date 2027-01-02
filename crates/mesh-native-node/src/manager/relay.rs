@@ -12,6 +12,12 @@ use crate::local::MIN_DATAGRAM;
 use crate::peer::SessionLink;
 use crate::{Env, Event, Frame, LinkDrop, PeerDirectory};
 
+/// A direct link heard this recently gets a rekey's first messages 1; link
+/// probes are at most 15 s apart (§10.2).
+const DIRECT_FRESH_MS: u64 = 20_000;
+/// How many go over it before the attempt takes the next hop.
+const DIRECT_TRIES: u32 = 2;
+
 impl<D: PeerDirectory> Manager<'_, D> {
     /// Reaches `node` through a link session with `hop`, or directly again with
     /// `None`. A session set up directly carries over to the new path (§5.1
@@ -28,6 +34,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 if !self.may_route(node, hop) {
                     return false;
                 }
+                let current = self.current_path(env.now, node);
+                if matches!(current, Some(Path::Udp(_))) {
+                    self.detours.insert(node);
+                }
                 // Repeating a route must not restart a running handshake.
                 if self.routes.get(&node) == Some(&hop) {
                     return true;
@@ -38,6 +48,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             }
             None => {
                 self.routes.remove(&node);
+                self.detours.remove(&node);
                 self.close_where(env.now, node, |link| !link.is_link());
             }
         }
@@ -180,6 +191,34 @@ impl<D: PeerDirectory> Manager<'_, D> {
             Some(Path::Via(hop)) => Some(hop),
             _ => None,
         })
+    }
+
+    /// The next hop a handshake with `node` takes. None while the direct link
+    /// under a next hop still answers, for the first messages 1 of an attempt,
+    /// so that a rekey keeps that link (§5.3 point 5).
+    pub(super) fn handshake_hop(&mut self, now: MonoMs, node: u32) -> Option<u32> {
+        let hop = self.next_hop(now, node)?;
+        let direct = self.link_kept(now, node)
+            && self.peers.get(node).is_some_and(|peer| {
+                let heard = peer
+                    .direct_heard
+                    .is_some_and(|at| now.0.saturating_sub(at.0) < DIRECT_FRESH_MS);
+                // Between attempts the count of the last one still stands.
+                heard && (peer.retry.message_id().is_none() || peer.sends < DIRECT_TRIES)
+            });
+        (!direct).then_some(hop)
+    }
+
+    /// A next hop overrides a direct link session with `node`.
+    fn link_kept(&mut self, now: MonoMs, node: u32) -> bool {
+        self.routes.contains_key(&node)
+            && matches!(self.current_path(now, node), Some(Path::Udp(_)))
+    }
+
+    /// The next hop of `node` was chosen over its direct link, by routing or the
+    /// host, and is not path switching's to undo.
+    pub(crate) fn detoured(&mut self, now: MonoMs, node: u32) -> bool {
+        self.detours.contains(&node) && self.link_kept(now, node)
     }
 
     /// Whether frames can leave through `hop` now.
