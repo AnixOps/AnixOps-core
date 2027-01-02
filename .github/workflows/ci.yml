@@ -936,6 +936,16 @@ jobs:
         shell: bash
         run: cargo test --locked --workspace --all-targets
 
+      # Needs administrator rights (the hosted runner has them) and a real wintun.dll.
+      - name: Test Wintun adapter address conflicts
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $env:ANIXOPS_TEST_WINTUN_DLL = & .github/scripts/fetch-wintun.ps1 -Destination (Join-Path $env:RUNNER_TEMP "wintun-test")
+          cargo test --locked -p platform-windows --test tun_address_conflict -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # The patched quinn-proto is not a workspace member; test it with its own lockfile
       # (docs/compat-register.md).
       - name: Test patched quinn-proto stream reassembly

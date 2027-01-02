@@ -7,7 +7,8 @@
 pub(crate) enum NetshFailure {
     /// The interface is not usable yet; trying again may help.
     Transient,
-    /// The address is already on the adapter; remove it, then try again so netsh creates it.
+    /// The address is already on this adapter or another interface; remove it from this one
+    /// if it is here, then try again so netsh creates it.
     AddressExists,
     /// Anything else, such as a bad parameter or missing elevation.
     Permanent,

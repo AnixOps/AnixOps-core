@@ -10,6 +10,8 @@ mod netsh;
 pub mod system_integration;
 mod trusted_command;
 pub mod tun;
+#[cfg(windows)]
+mod tun_address;
 
 pub const WINDOWS_PLATFORM_ADAPTER_STATUS: &str = "managed-client-platform-active";
 pub const WINDOWS_CLI_ARTIFACT_GATE: &str = "windows-managed-client-active";
