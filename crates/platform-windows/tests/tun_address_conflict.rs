@@ -3,7 +3,7 @@
 #![cfg(windows)]
 
 use platform_windows::tun::{WindowsTun, WindowsTunSettings};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -56,4 +56,60 @@ fn an_address_held_by_another_adapter_is_reported_then_usable_once_freed() {
     let second = WindowsTun::open(&wanted, &dll()).expect("the address was freed in time");
     closing.join().expect("the closing thread");
     drop(second);
+}
+
+/// Windows reports an address held elsewhere as added and leaves the adapter without it.
+#[test]
+#[ignore = "needs administrator rights and wintun.dll"]
+fn an_added_address_held_by_another_adapter_is_an_error() {
+    let shared: Ipv6Addr = "2001:db8:51::1".parse().expect("an address");
+    let holder = WindowsTunSettings {
+        ipv6: Some((shared, 126)),
+        ..settings(
+            "AnixOps Test Holder",
+            0x7b2f_1d0a_52c4_4e4e_9a61_0d8e_33b1_0003,
+        )
+    };
+    let wanted = WindowsTunSettings {
+        ipv4: (Ipv4Addr::new(198, 51, 100, 5), 30),
+        dns: Ipv4Addr::new(198, 51, 100, 6),
+        ..settings("AnixOps Test", 0x7b2f_1d0a_52c4_4e4e_9a61_0d8e_33b1_0004)
+    };
+    let mut first = WindowsTun::open(&holder, &dll()).expect("the first adapter");
+    let extra = [(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 24)];
+    first
+        .set_extra_addresses(&extra)
+        .expect("the extra address");
+
+    // The adapter's own IPv6 address: an adapter that captures nothing opens without it.
+    let same_ipv6 = WindowsTunSettings {
+        ipv6: Some((shared, 126)),
+        ..wanted.clone()
+    };
+    drop(WindowsTun::open(&same_ipv6, &dll()).expect("the mesh-style adapter"));
+    // One that captures everything does not (it fails before any route is added).
+    let same_ipv6 = WindowsTunSettings {
+        routes: None,
+        ..same_ipv6
+    };
+    let error = match WindowsTun::open(&same_ipv6, &dll()) {
+        Ok(_) => panic!("two adapters took the same IPv6 address"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("AnixOps Test Holder"), "{error}");
+
+    // An extra address; the free one after it is still added.
+    let mut second = WindowsTun::open(&wanted, &dll()).expect("the second adapter");
+    let free = (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200)), 32);
+    let error = second
+        .set_extra_addresses(&[extra[0], free])
+        .expect_err("two adapters took the same extra address")
+        .to_string();
+    assert!(error.contains("already in use"), "{error}");
+    assert_eq!(second.extra_addresses(), [free]);
+
+    drop(first);
+    second
+        .set_extra_addresses(&extra)
+        .expect("the freed address");
 }

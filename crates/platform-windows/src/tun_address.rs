@@ -1,19 +1,103 @@
-//! Looking up and deleting the unicast addresses of interfaces.
+//! Adding, looking up and deleting the unicast addresses of interfaces.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::null_mut;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceLuidToAlias, DeleteUnicastIpAddressEntry, FreeMibTable,
-    GetUnicastIpAddressTable, InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
-    MIB_UNICASTIPADDRESS_TABLE,
+    ConvertInterfaceLuidToAlias, CreateUnicastIpAddressEntry, DeleteUnicastIpAddressEntry,
+    FreeMibTable, GetUnicastIpAddressTable, InitializeUnicastIpAddressEntry,
+    MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_FOUND: u32 = 1168;
+const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
+const IP_DAD_STATE_PREFERRED: i32 = 4;
+/// How long an address held by another interface (one still going away) is tried again.
+const ADD_BUDGET: Duration = Duration::from_secs(3);
+const ADD_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Puts an address on the adapter; one it has already is fine.
+///
+/// Windows reports success, or `ERROR_OBJECT_ALREADY_EXISTS`, for an address that another
+/// interface holds and then leaves the adapter without it, so the address table decides.
+fn add_address(
+    luid: &NET_LUID_LH,
+    address: IpAddr,
+    prefix: u8,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { std::mem::zeroed() };
+    unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+    row.InterfaceLuid = *luid;
+    row.Address = sockaddr_of(address);
+    row.OnLinkPrefixLength = prefix;
+    row.DadState = IP_DAD_STATE_PREFERRED;
+    // SAFETY: every bit pattern of the LUID is a valid `u64`.
+    let ours = unsafe { luid.Value };
+    loop {
+        let result = unsafe { CreateUnicastIpAddressEntry(&row) };
+        if result != 0 && result != ERROR_OBJECT_ALREADY_EXISTS {
+            return Err(io::Error::new(
+                io::Error::from_raw_os_error(result as i32).kind(),
+                format!("the TUN adapter address could not be set (Windows error {result})"),
+            ));
+        }
+        if interfaces_with(address)?
+            .iter()
+            .any(|holder| unsafe { holder.Value } == ours)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let reason = other_holder(luid, address).unwrap_or_else(|| {
+                format!("{address} is not on the adapter (Windows result {result})")
+            });
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("the TUN adapter address could not be set: {reason}"),
+            ));
+        }
+        thread::sleep(ADD_RETRY_DELAY);
+    }
+}
+
+/// Puts the adapter's own address on it; with `optional`, one held elsewhere is left out.
+pub(crate) fn add_own_address(
+    luid: &NET_LUID_LH,
+    address: IpAddr,
+    prefix: u8,
+    optional: bool,
+) -> io::Result<()> {
+    match add_address(luid, address, prefix, Instant::now() + ADD_BUDGET) {
+        Err(error) if optional && error.kind() == io::ErrorKind::AddrInUse => Ok(()),
+        added => added,
+    }
+}
+
+/// Adds `add` to the adapter, noting in `carried` what it took. Every address is tried, so
+/// one held elsewhere does not keep the others off; they share one retry budget, and the
+/// first failure is returned.
+pub(crate) fn add_extra_addresses(
+    luid: &NET_LUID_LH,
+    add: Vec<(IpAddr, u8)>,
+    carried: &mut Vec<(IpAddr, u8)>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + ADD_BUDGET;
+    let mut failed = Ok(());
+    for entry in add {
+        match add_address(luid, entry.0, entry.1, deadline) {
+            Ok(()) => carried.push(entry),
+            Err(error) => failed = failed.and(Err(error)),
+        }
+    }
+    failed
+}
 
 /// Deletes an address of the adapter; one that is already gone is fine.
 ///
@@ -94,6 +178,22 @@ fn interfaces_with(address: IpAddr) -> io::Result<Vec<NET_LUID_LH>> {
         holders
     };
     Ok(holders)
+}
+
+fn sockaddr_of(address: IpAddr) -> SOCKADDR_INET {
+    // SAFETY: an all-zero `SOCKADDR_INET` is a valid value.
+    let mut sockaddr: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+    match address {
+        IpAddr::V4(v4) => {
+            sockaddr.Ipv4.sin_family = AF_INET;
+            sockaddr.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            sockaddr.Ipv6.sin6_family = AF_INET6;
+            sockaddr.Ipv6.sin6_addr.u.Byte = v6.octets();
+        }
+    }
+    sockaddr
 }
 
 fn row_address(address: &SOCKADDR_INET) -> Option<IpAddr> {
