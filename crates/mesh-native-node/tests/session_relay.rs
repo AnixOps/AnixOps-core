@@ -266,9 +266,12 @@ fn answers_follow_the_peer_to_another_relay() {
     connect(&mut net, 2, B);
     connect(&mut net, 2, D);
     connect(&mut net, 0, D);
+    // C's links have to be up before a relay can hand anything to it.
+    net.run_for(1_000);
     route(&mut net, 0, C, Some(B));
     net.send(0, C, &packet(1)).unwrap();
     net.run_for(3_000);
+    assert_eq!(net.nodes[2].packets(), vec![packet(1)]);
     // B stops forwarding, and A moves to D within the same session.
     net.restart(1, &trio.b, NodeConfig::default());
     route(&mut net, 0, C, Some(D));
