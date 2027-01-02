@@ -40,7 +40,7 @@ impl Object {
     /// place of the object is, and agree on the total.
     pub fn accept(&mut self, offset: u32, total: u32, data: &[u8]) -> bool {
         let agrees = self.len.is_none_or(|len| len == total);
-        let placed = total <= MAX_OBJECT && offset < total && offset % CHUNK == 0;
+        let placed = total <= MAX_OBJECT && offset < total && offset.is_multiple_of(CHUNK);
         if !agrees || !placed || data.len() != (total - offset).min(CHUNK) as usize {
             return false;
         }
