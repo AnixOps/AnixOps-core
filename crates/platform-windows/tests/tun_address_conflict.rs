@@ -81,25 +81,32 @@ fn an_added_address_held_by_another_adapter_is_an_error() {
         .set_extra_addresses(&extra)
         .expect("the extra address");
 
-    // The adapter's own IPv6 address.
+    // The adapter's own IPv6 address: an adapter that captures nothing opens without it.
     let same_ipv6 = WindowsTunSettings {
         ipv6: Some((shared, 126)),
         ..wanted.clone()
+    };
+    drop(WindowsTun::open(&same_ipv6, &dll()).expect("the mesh-style adapter"));
+    // One that captures everything does not (it fails before any route is added).
+    let same_ipv6 = WindowsTunSettings {
+        routes: None,
+        ..same_ipv6
     };
     let error = match WindowsTun::open(&same_ipv6, &dll()) {
         Ok(_) => panic!("two adapters took the same IPv6 address"),
         Err(error) => error.to_string(),
     };
-    assert!(error.contains("already in use"), "{error}");
+    assert!(error.contains("AnixOps Test Holder"), "{error}");
 
-    // An extra address.
+    // An extra address; the free one after it is still added.
     let mut second = WindowsTun::open(&wanted, &dll()).expect("the second adapter");
+    let free = (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200)), 32);
     let error = second
-        .set_extra_addresses(&extra)
+        .set_extra_addresses(&[extra[0], free])
         .expect_err("two adapters took the same extra address")
         .to_string();
     assert!(error.contains("already in use"), "{error}");
-    assert!(second.extra_addresses().is_empty());
+    assert_eq!(second.extra_addresses(), [free]);
 
     drop(first);
     second

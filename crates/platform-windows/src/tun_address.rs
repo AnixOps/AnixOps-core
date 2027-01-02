@@ -26,21 +26,20 @@ const ADD_RETRY_DELAY: Duration = Duration::from_millis(100);
 ///
 /// Windows reports success, or `ERROR_OBJECT_ALREADY_EXISTS`, for an address that another
 /// interface holds and then leaves the adapter without it, so the address table decides.
-pub(crate) fn add_address(
+fn add_address(
     luid: &NET_LUID_LH,
     address: IpAddr,
-    sockaddr: SOCKADDR_INET,
     prefix: u8,
+    deadline: Instant,
 ) -> io::Result<()> {
     let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { std::mem::zeroed() };
     unsafe { InitializeUnicastIpAddressEntry(&mut row) };
     row.InterfaceLuid = *luid;
-    row.Address = sockaddr;
+    row.Address = sockaddr_of(address);
     row.OnLinkPrefixLength = prefix;
     row.DadState = IP_DAD_STATE_PREFERRED;
     // SAFETY: every bit pattern of the LUID is a valid `u64`.
     let ours = unsafe { luid.Value };
-    let deadline = Instant::now() + ADD_BUDGET;
     loop {
         let result = unsafe { CreateUnicastIpAddressEntry(&row) };
         if result != 0 && result != ERROR_OBJECT_ALREADY_EXISTS {
@@ -59,12 +58,45 @@ pub(crate) fn add_address(
             let reason = other_holder(luid, address).unwrap_or_else(|| {
                 format!("{address} is not on the adapter (Windows result {result})")
             });
-            return Err(io::Error::other(format!(
-                "the TUN adapter address could not be set: {reason}"
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("the TUN adapter address could not be set: {reason}"),
+            ));
         }
         thread::sleep(ADD_RETRY_DELAY);
     }
+}
+
+/// Puts the adapter's own address on it; with `optional`, one held elsewhere is left out.
+pub(crate) fn add_own_address(
+    luid: &NET_LUID_LH,
+    address: IpAddr,
+    prefix: u8,
+    optional: bool,
+) -> io::Result<()> {
+    match add_address(luid, address, prefix, Instant::now() + ADD_BUDGET) {
+        Err(error) if optional && error.kind() == io::ErrorKind::AddrInUse => Ok(()),
+        added => added,
+    }
+}
+
+/// Adds `add` to the adapter, noting in `carried` what it took. Every address is tried, so
+/// one held elsewhere does not keep the others off; they share one retry budget, and the
+/// first failure is returned.
+pub(crate) fn add_extra_addresses(
+    luid: &NET_LUID_LH,
+    add: Vec<(IpAddr, u8)>,
+    carried: &mut Vec<(IpAddr, u8)>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + ADD_BUDGET;
+    let mut failed = Ok(());
+    for entry in add {
+        match add_address(luid, entry.0, entry.1, deadline) {
+            Ok(()) => carried.push(entry),
+            Err(error) => failed = failed.and(Err(error)),
+        }
+    }
+    failed
 }
 
 /// Deletes an address of the adapter; one that is already gone is fine.
@@ -146,6 +178,22 @@ fn interfaces_with(address: IpAddr) -> io::Result<Vec<NET_LUID_LH>> {
         holders
     };
     Ok(holders)
+}
+
+fn sockaddr_of(address: IpAddr) -> SOCKADDR_INET {
+    // SAFETY: an all-zero `SOCKADDR_INET` is a valid value.
+    let mut sockaddr: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+    match address {
+        IpAddr::V4(v4) => {
+            sockaddr.Ipv4.sin_family = AF_INET;
+            sockaddr.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            sockaddr.Ipv6.sin6_family = AF_INET6;
+            sockaddr.Ipv6.sin6_addr.u.Byte = v6.octets();
+        }
+    }
+    sockaddr
 }
 
 fn row_address(address: &SOCKADDR_INET) -> Option<IpAddr> {
