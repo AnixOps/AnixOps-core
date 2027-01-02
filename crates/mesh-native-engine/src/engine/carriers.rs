@@ -9,7 +9,7 @@ use mesh_native_node::{Sockets, StreamEvent};
 use tokio::net::UdpSocket;
 
 use super::Clock;
-use crate::native_state::NetworkState;
+use crate::state::NetworkState;
 
 const BUFFER: usize = 65_535;
 /// An IPv6 wildcard socket takes IPv4 too. Windows keeps it to IPv6.
@@ -25,6 +25,8 @@ pub(super) enum Received {
 pub(super) struct Carriers {
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
+    /// The IPv6 socket carries IPv4 as well.
+    mapped: bool,
     pub streams: Sockets,
     buffer4: Vec<u8>,
     buffer6: Vec<u8>,
@@ -35,6 +37,9 @@ impl Carriers {
     /// bound and is not needed; elsewhere that is an error, not a node deaf to
     /// IPv4. A fixed port listens on TCP as well.
     pub async fn bind(port: u16) -> io::Result<Self> {
+        if port == 0 && engine_outbound::protect::socket_protector_installed() {
+            return Self::pinned().await;
+        }
         let any6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
         let v6 = UdpSocket::bind(any6).await;
         let chosen = match &v6 {
@@ -53,7 +58,10 @@ impl Carriers {
             }
             (Err(error), _) => return Err(error),
         };
-        let mut streams = Sockets::default();
+        for socket in v4.iter().chain(v6.iter()) {
+            protect(socket)?;
+        }
+        let mut streams = dialer();
         if port != 0 {
             let six = streams.listen(any6).await;
             let four = streams.listen(any4).await;
@@ -63,18 +71,38 @@ impl Carriers {
                 }
             }
         }
-        Ok(Self {
+        let mapped = v4.is_none();
+        Ok(Self::of(v4, v6, mapped, streams))
+    }
+
+    /// Any port, each family on its own socket: the host pins a socket to the
+    /// interface of one family, so IPv4 never goes through the IPv6 one. A
+    /// family without an interface is left out.
+    async fn pinned() -> io::Result<Self> {
+        let v4 = pinned_to(Ipv4Addr::UNSPECIFIED.into()).await;
+        let v6 = pinned_to(Ipv6Addr::UNSPECIFIED.into()).await;
+        let (v4, v6) = match (v4, v6) {
+            (Err(error), Err(_)) => return Err(error),
+            (v4, v6) => (v4.ok(), v6.ok()),
+        };
+        Ok(Self::of(v4, v6, false, dialer()))
+    }
+
+    fn of(v4: Option<UdpSocket>, v6: Option<UdpSocket>, mapped: bool, streams: Sockets) -> Self {
+        Self {
             v4,
             v6,
+            mapped,
             streams,
             buffer4: vec![0; BUFFER],
             buffer6: vec![0; BUFFER],
-        })
+        }
     }
 
     pub fn port4(&self) -> Option<u16> {
         // A dual-stack socket takes IPv4 on its own port.
-        let socket = self.v4.as_ref().or(self.v6.as_ref())?;
+        let six = self.v6.as_ref().filter(|_| self.mapped);
+        let socket = self.v4.as_ref().or(six)?;
         Some(socket.local_addr().ok()?.port())
     }
 
@@ -86,7 +114,7 @@ impl Carriers {
     pub async fn transmit(&self, to: SocketAddr, datagram: &[u8]) {
         let (socket, to) = match (to.ip(), &self.v4, &self.v6) {
             (IpAddr::V4(_), Some(socket), _) => (socket, to),
-            (IpAddr::V4(ip), None, Some(socket)) => (
+            (IpAddr::V4(ip), None, Some(socket)) if self.mapped => (
                 socket,
                 SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), to.port()),
             ),
@@ -155,6 +183,36 @@ impl Carriers {
             }
         });
     }
+}
+
+/// The TCP side, which dials outside the host's own VPN as well.
+fn dialer() -> Sockets {
+    let mut streams = Sockets::default();
+    streams.dial_with(|to| Box::pin(engine_outbound::protect::connect_tcp(to)));
+    streams
+}
+
+async fn pinned_to(any: IpAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(SocketAddr::new(any, 0)).await?;
+    protect(&socket)?;
+    Ok(socket)
+}
+
+/// Hands `socket` to the host's socket protector, if one is installed: outside
+/// the host's own VPN, as the sockets of the proxy engine are.
+#[cfg(any(unix, windows))]
+fn protect(socket: &UdpSocket) -> io::Result<()> {
+    #[cfg(unix)]
+    let raw = std::os::fd::AsRawFd::as_raw_fd(socket);
+    #[cfg(windows)]
+    let raw = std::os::windows::io::AsRawSocket::as_raw_socket(socket);
+    let target = engine_outbound::protect::unspecified_for(socket.local_addr()?);
+    engine_outbound::protect::protect_socket(raw, target)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn protect(_socket: &UdpSocket) -> io::Result<()> {
+    Ok(())
 }
 
 /// Whether a receive reports an ICMP error of an earlier send.

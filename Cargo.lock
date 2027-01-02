@@ -890,6 +890,7 @@ dependencies = [
  "inbound-vless",
  "inbound-vmess",
  "libc",
+ "mesh-native-engine",
  "mitm-policy",
  "netstack-smoltcp",
  "node-import",
@@ -920,6 +921,7 @@ dependencies = [
  "transport-quic",
  "transport-tls",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2128,6 +2130,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-native-engine"
+version = "0.2.0"
+dependencies = [
+ "engine-outbound",
+ "mesh-native-core",
+ "mesh-native-graph",
+ "mesh-native-host",
+ "mesh-native-node",
+ "outbound-mesh",
+ "platform-windows",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "mesh-native-graph"
 version = "0.2.0"
 dependencies = [
@@ -2166,10 +2186,7 @@ dependencies = [
  "engine-outbound",
  "libc",
  "mesh-bridge",
- "mesh-native-core",
- "mesh-native-graph",
- "mesh-native-host",
- "mesh-native-node",
+ "mesh-native-engine",
  "node-runtime",
  "outbound-mesh",
  "platform-windows",

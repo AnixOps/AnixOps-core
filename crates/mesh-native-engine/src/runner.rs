@@ -3,22 +3,20 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use outbound_mesh::control_device::NativeStatus;
-use outbound_mesh::status::FailureCode;
 use tokio::sync::{mpsc, oneshot};
 
-use super::super::{lock, refusal};
-use crate::native_engine::{
+use crate::engine::{
     Command, DnsFeed, Engine, EngineError, Keyring, Policy, Reply, RequestParameters, Settings,
-    INTERFACE_MTU,
+    Tunnel,
 };
-use crate::tun::{InterfaceAddresses, Tun};
 
 /// What is asked of a running engine.
-pub(super) enum Job {
+pub enum Job {
     Stop,
+    NetworkChanged,
     Certificate(Vec<u8>, Reply<()>),
     Graph {
         manifest: Vec<u8>,
@@ -33,26 +31,57 @@ pub(super) enum Job {
     Status(oneshot::Sender<NativeStatus>),
 }
 
-pub(super) struct Boot {
+/// What an engine is started with, every time.
+pub struct Boot {
     pub dir: PathBuf,
     pub listen_port: u16,
-    pub interface: String,
-    pub address: InterfaceAddresses,
+    /// The wall clock was synchronized lately (§11.4).
+    pub clock_reliable: fn() -> bool,
     pub dns: DnsFeed,
     pub policy: Policy,
 }
 
-type Ready = oneshot::Sender<Result<String, (FailureCode, String)>>;
+/// Why an engine did not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// The virtual interface cannot be made.
+    Tunnel(io::Error),
+    Engine(EngineError),
+    /// The thread or its runtime cannot be made, or the engine ended early.
+    Stopped(String),
+}
 
-pub(super) struct Spawned {
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tunnel(error) => write!(f, "native mesh interface: {error}"),
+            Self::Engine(error) => error.fmt(f),
+            Self::Stopped(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+type Ready = oneshot::Sender<Result<String, StartError>>;
+
+/// The handles of an engine thread.
+pub struct Spawned {
     pub jobs: mpsc::Sender<Job>,
     /// The interface's name, or why the engine did not start.
-    pub ready: oneshot::Receiver<Result<String, (FailureCode, String)>>,
+    pub ready: oneshot::Receiver<Result<String, StartError>>,
+    /// Answered when the thread ends.
     pub done: oneshot::Receiver<()>,
+    /// Why a started engine ended by itself.
     pub exit: Arc<Mutex<Option<String>>>,
 }
 
-pub(super) fn spawn(boot: Boot) -> io::Result<Spawned> {
+/// Runs an engine on a thread of its own. `tunnel` makes the interface, on
+/// that thread, at every start.
+pub fn spawn<T: Tunnel + 'static>(
+    boot: Boot,
+    tunnel: impl FnMut() -> io::Result<T> + Send + 'static,
+) -> io::Result<Spawned> {
     let (jobs, queue) = mpsc::channel(8);
     let (ready, started) = oneshot::channel();
     let (done, ended) = oneshot::channel();
@@ -65,9 +94,9 @@ pub(super) fn spawn(boot: Boot) -> io::Result<Spawned> {
                 .enable_all()
                 .build();
             match runtime {
-                Ok(runtime) => runtime.block_on(serve(boot, queue, ready, &failed)),
+                Ok(runtime) => runtime.block_on(serve(boot, tunnel, queue, ready, &failed)),
                 Err(error) => {
-                    let _ = ready.send(Err((FailureCode::StartRefused, error.to_string())));
+                    let _ = ready.send(Err(StartError::Stopped(error.to_string())));
                 }
             }
             let _ = done.send(());
@@ -80,50 +109,25 @@ pub(super) fn spawn(boot: Boot) -> io::Result<Spawned> {
     })
 }
 
-/// The wall clock was synchronized lately (§11.4).
-#[cfg(target_os = "linux")]
-pub(super) fn clock_reliable() -> bool {
-    /// `TIME_ERROR`: the kernel's clock is not synchronized.
-    const UNSYNCHRONIZED: i32 = 5;
-    // SAFETY: an all-zero `timex` asks for nothing to be changed.
-    let mut time: libc::timex = unsafe { std::mem::zeroed() };
-    // SAFETY: `time` is valid for the call.
-    let state = unsafe { libc::adjtimex(&mut time) };
-    (0..UNSYNCHRONIZED).contains(&state)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn clock_reliable() -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn create_tun(boot: &Boot) -> io::Result<Tun> {
-    let (address, address_v6) = boot.address;
-    Tun::create_managed(&boot.interface, address, address_v6, INTERFACE_MTU)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn create_tun(boot: &Boot) -> io::Result<Tun> {
-    let (address, address_v6) = boot.address;
-    Tun::create(&boot.interface, address, address_v6, INTERFACE_MTU)
-}
-
 /// Runs the engine, and runs it again when it asks to be restarted.
-async fn serve(
+async fn serve<T: Tunnel>(
     boot: Boot,
+    mut tunnel: impl FnMut() -> io::Result<T>,
     mut jobs: mpsc::Receiver<Job>,
     ready: Ready,
     exit: &Mutex<Option<String>>,
 ) {
     let mut ready = Some(ready);
     loop {
-        if let Err((code, detail)) = run_once(&boot, &mut jobs, &mut ready).await {
+        if let Err(error) = run_once(&boot, &mut tunnel, &mut jobs, &mut ready).await {
             match ready.take() {
                 Some(ready) => {
-                    let _ = ready.send(Err((code, detail)));
+                    let _ = ready.send(Err(error));
                 }
-                None => *lock(exit) = Some(detail),
+                None => {
+                    let mut exit = exit.lock().unwrap_or_else(PoisonError::into_inner);
+                    *exit = Some(error.to_string());
+                }
             }
             return;
         }
@@ -136,30 +140,25 @@ async fn serve(
 
 /// One engine from start to end. `Ok` after a restart was asked for; a stop
 /// closes `jobs`.
-async fn run_once(
+async fn run_once<T: Tunnel>(
     boot: &Boot,
+    tunnel: &mut impl FnMut() -> io::Result<T>,
     jobs: &mut mpsc::Receiver<Job>,
     ready: &mut Option<Ready>,
-) -> Result<(), (FailureCode, String)> {
+) -> Result<(), StartError> {
     let keyring = Keyring::default();
-    let tunnel = create_tun(boot).map_err(|error| {
-        let what = format!("interface {}", boot.interface);
-        refusal(&what, &error, FailureCode::TunInUse)
-    })?;
+    let tunnel = tunnel().map_err(StartError::Tunnel)?;
     let name = tunnel.name().to_owned();
     let settings = Settings {
         dir: &boot.dir,
         listen_port: boot.listen_port,
-        clock_reliable: clock_reliable(),
+        clock_reliable: (boot.clock_reliable)(),
         dns: boot.dns.clone(),
         policy: boot.policy.clone(),
     };
     let engine = Engine::start(settings, &keyring, tunnel)
         .await
-        .map_err(|error| match &error {
-            EngineError::Port(port) => refusal("listen", port, FailureCode::PortInUse),
-            _ => (FailureCode::StartRefused, error.to_string()),
-        })?;
+        .map_err(StartError::Engine)?;
     if let Some(ready) = ready.take() {
         let _ = ready.send(Ok(name));
     }
@@ -168,12 +167,12 @@ async fn run_once(
     let (notices, _) = mpsc::channel(1);
     let run = engine.run(queue, notices);
     tokio::pin!(run);
-    let failed = |error: io::Error| (FailureCode::StartRefused, error.to_string());
+    let failed = |error: io::Error| StartError::Stopped(error.to_string());
     let restart = tokio::select! {
         result = &mut run => {
             return Err(match result {
                 Err(error) => failed(error),
-                Ok(()) => (FailureCode::StartRefused, "stopped".to_owned()),
+                Ok(()) => StartError::Stopped("stopped".to_owned()),
             });
         }
         restart = forward(jobs, &commands) => restart,
@@ -204,6 +203,10 @@ async fn forward(jobs: &mut mpsc::Receiver<Job>, commands: &mpsc::Sender<Command
     while let Some(job) = jobs.recv().await {
         let (result, reply) = match job {
             Job::Stop => return false,
+            Job::NetworkChanged => {
+                let _ = commands.send(Command::NetworkChanged).await;
+                continue;
+            }
             Job::Certificate(bytes, reply) => (
                 ask(commands, |tx| Command::Certificate(bytes, tx)).await,
                 reply,

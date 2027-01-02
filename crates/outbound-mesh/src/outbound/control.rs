@@ -5,14 +5,16 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::registry::{
-    DnsOverride, ManagedApply, NetworkState, Registry, RegistryError, MAX_MANAGED_NETWORKS,
-};
+use super::registry::{DnsOverride, ManagedApply, NetworkState, Registry, RegistryError};
 use super::snapshot::{self, Joined, NetworkView, Tunnel};
 use crate::config::PathConfig;
 use crate::driver::Snapshot;
 use crate::{IpNet, MeshConfig, MeshSettings, RoutePolicy};
+mod managed;
 mod relay;
+
+#[cfg(feature = "mesh-native")]
+pub use managed::vet_generation;
 
 /// 嵌入式引擎支持的组网命令。
 pub enum Command {
@@ -396,39 +398,7 @@ fn check(command: Command) -> Result<Checked, Value> {
             Err(detail) => return Err(error("invalid_argument", detail)),
         },
         Command::ManagedGeneration => Checked::ManagedGeneration,
-        Command::ApplyManaged(args) => {
-            let ManagedArgs {
-                epoch,
-                owner,
-                expected_revision,
-                request_id,
-                retire,
-                networks,
-                ..
-            } = *args;
-            if networks.len() > MAX_MANAGED_NETWORKS {
-                return Err(refused(RegistryError::InvalidManagedInventory));
-            }
-            let networks = networks
-                .into_iter()
-                .map(|row| {
-                    row.config
-                        .validate()
-                        .map(|settings| (row.id, settings))
-                        .map_err(|detail| error("invalid_argument", detail))
-                })
-                .collect::<Result<_, _>>()?;
-            let apply = ManagedApply {
-                epoch,
-                owner,
-                expected_revision,
-                request_id,
-                retire,
-                networks,
-            };
-            apply.validate().map_err(refused)?;
-            Checked::ApplyManaged(apply)
-        }
+        Command::ApplyManaged(args) => Checked::ApplyManaged(managed::checked(*args)?),
         Command::SetSubnetRoute {
             network,
             cidr,

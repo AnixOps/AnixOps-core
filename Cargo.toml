@@ -29,6 +29,7 @@ members = [
     "crates/mesh-bridge",
     "crates/mesh-native-core",
     "crates/mesh-native-driver",
+    "crates/mesh-native-engine",
     "crates/mesh-native-graph",
     "crates/mesh-native-host",
     "crates/mesh-native-node",

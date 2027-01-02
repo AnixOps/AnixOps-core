@@ -21,6 +21,9 @@ iwan = ["dep:outbound-iwan"]
 # with the `mesh_*` control commands and `tunnel.routes` routing
 # (`docs/architecture/mesh-status.md`); feature set 7.
 mesh = ["dep:outbound-mesh", "node-import/control-device-codec"]
+# The native mesh protocol for one managed network (src/mesh_native.rs),
+# sharing the node's engine. Off by default.
+mesh-native = ["mesh", "dep:mesh-native-engine", "dep:zeroize", "outbound-mesh/mesh-native"]
 # Mesh networks added by the user may leave their virtual address empty, and
 # the engine chooses it (spec section 15.10.3); lists `mesh_auto_address` in
 # `capabilities.mesh_features`. Release builds leave it off until the release
@@ -70,6 +73,7 @@ futures = "0.3"
 h2 = { version = "0.4", optional = true }
 http = { version = "1", optional = true }
 inbound-mixed = { path = "../inbound-mixed", optional = true }
+mesh-native-engine = { path = "../mesh-native-engine", optional = true }
 mitm-policy = { path = "../mitm-policy", optional = true }
 netstack-smoltcp = { path = "../netstack-smoltcp" }
 node-import = { path = "../node-import" }
@@ -105,6 +109,11 @@ transport-tls = { path = "../transport-tls", optional = true }
 
 # Desktop PROCESS-NAME lookup (src/process.rs) and the tunnel's bound interface
 # (networkcore_ios_set_bound_interface, IP_BOUND_IF).
+# The host's private keys of a native network (src/mesh_native/rows.rs).
+[dependencies.zeroize]
+version = "1"
+optional = true
+
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 libc = "0.2"
 

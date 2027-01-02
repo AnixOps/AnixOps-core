@@ -80,6 +80,8 @@ pub(crate) mod mesh;
 pub mod mesh_coexist;
 #[cfg(feature = "mesh")]
 pub mod mesh_host;
+#[cfg(feature = "mesh-native")]
+pub mod mesh_native;
 pub mod metrics;
 #[cfg(feature = "mitm")]
 pub mod mitm;
@@ -280,6 +282,12 @@ impl EmbeddedRuntime {
         let replacing = previous_capture.is_some();
         #[cfg(feature = "mesh")]
         let mesh = mesh::MeshBinding::with_capture(previous_capture.unwrap_or_default());
+        #[cfg(feature = "mesh-native")]
+        let mesh = {
+            let mut mesh = mesh;
+            mesh.set_state_dir(config.mesh_state_dir.clone());
+            mesh
+        };
         #[cfg(feature = "mesh")]
         let bound = mesh.bind(registry);
         #[cfg(feature = "mesh")]
@@ -767,6 +775,32 @@ pub const MESH_CONFIG_FEATURES: &[&str] = &[
 pub(crate) const LOCAL_PROXY_MESH_SECTIONS: &[(&str, &str)] =
     &[("region_info", "mesh_region_info")];
 
+/// The commands of every `mesh` build, and `$extra`.
+#[cfg(feature = "mesh")]
+macro_rules! mesh_commands {
+    ($($extra:literal,)*) => {
+        &[
+            "mesh_status",
+            "mesh_join",
+            "mesh_confirm",
+            "mesh_abort",
+            "mesh_leave",
+            "mesh_remove_network",
+            "mesh_save_network",
+            "mesh_managed_generation",
+            "mesh_apply_managed_generation",
+            "mesh_set_subnet_route",
+            "mesh_set_dns",
+            "mesh_set_paths",
+            "mesh_set_bidirectional_waypoint",
+            "mesh_set_policy",
+            "mesh_set_relay",
+            "mesh_engine_stop",
+            $($extra,)*
+        ]
+    };
+}
+
 /// Every `mesh_*` command this engine runs (answers with something other
 /// than `unsupported`), listed as `capabilities.mesh_commands` so that a
 /// client shows a control only when its command is there
@@ -774,25 +808,17 @@ pub(crate) const LOCAL_PROXY_MESH_SECTIONS: &[(&str, &str)] =
 /// `mesh_set_policy` for its route policy. `mesh_confirm` and `mesh_abort`
 /// are answered by this crate and say that `mesh_join` takes `staged`
 /// (暂存加入). Empty when the engine is built without the `mesh` feature.
-#[cfg(feature = "mesh")]
-pub const MESH_COMMANDS: &[&str] = &[
-    "mesh_status",
-    "mesh_join",
-    "mesh_confirm",
-    "mesh_abort",
-    "mesh_leave",
-    "mesh_remove_network",
-    "mesh_save_network",
-    "mesh_managed_generation",
-    "mesh_apply_managed_generation",
-    "mesh_set_subnet_route",
-    "mesh_set_dns",
-    "mesh_set_paths",
-    "mesh_set_bidirectional_waypoint",
-    "mesh_set_policy",
-    "mesh_set_relay",
-    "mesh_engine_stop",
-];
+#[cfg(all(feature = "mesh", not(feature = "mesh-native")))]
+pub const MESH_COMMANDS: &[&str] = mesh_commands!();
+
+/// With the native protocol's four commands (agent contract §7.7).
+#[cfg(feature = "mesh-native")]
+pub const MESH_COMMANDS: &[&str] = mesh_commands!(
+    "mesh_native_request",
+    "mesh_native_certificate",
+    "mesh_native_graph_wanted",
+    "mesh_native_graph_apply",
+);
 
 /// Every `mesh_*` command this engine runs: none, built without the `mesh`
 /// feature.

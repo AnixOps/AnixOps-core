@@ -7,6 +7,8 @@ pub mod managed_files;
 pub mod mesh_host;
 pub mod mitm_security;
 mod netsh;
+#[cfg(windows)]
+pub mod state_dir;
 pub mod system_integration;
 mod trusted_command;
 pub mod tun;

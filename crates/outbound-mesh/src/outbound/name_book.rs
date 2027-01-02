@@ -20,6 +20,11 @@ use super::registry::Publication;
 use crate::dns::message::Transport;
 use crate::dns::{self, Names, Outcome, QueryScope};
 
+#[cfg(feature = "mesh-native")]
+mod outside;
+#[cfg(feature = "mesh-native")]
+pub use outside::OutsideNames;
+
 /// Where a network's list goes in the book: managed networks first, then
 /// by the order the network was added to the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

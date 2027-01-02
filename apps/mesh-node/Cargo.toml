@@ -15,21 +15,10 @@ description = "Standalone intranet mesh node: the node itself (run) and the depl
 profile-auto-address = ["outbound-mesh/profile-auto-address"]
 # The native mesh protocol (docs/protocols/mesh-native.md) for managed
 # networks. Off by default: the OpenWrt package is at its size budget.
-mesh-native = [
-    "dep:mesh-native-core",
-    "dep:mesh-native-graph",
-    "dep:mesh-native-host",
-    "dep:mesh-native-node",
-    "mesh-native-node/tcp",
-    "mesh-native-node/udp",
-    "outbound-mesh/mesh-native",
-]
+mesh-native = ["dep:mesh-native-engine", "outbound-mesh/mesh-native"]
 
 [dependencies]
-mesh-native-core = { path = "../../crates/mesh-native-core", optional = true }
-mesh-native-graph = { path = "../../crates/mesh-native-graph", optional = true }
-mesh-native-host = { path = "../../crates/mesh-native-host", optional = true }
-mesh-native-node = { path = "../../crates/mesh-native-node", default-features = false, optional = true }
+mesh-native-engine = { path = "../../crates/mesh-native-engine", optional = true }
 # The node: configuration, protocol and socket driver.
 outbound-mesh = { path = "../../crates/outbound-mesh" }
 serde = { version = "1", features = ["derive"] }

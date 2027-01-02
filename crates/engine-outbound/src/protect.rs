@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::sync::Notify;
 
 /// The operating system handle of a socket.
 #[cfg(windows)]
@@ -55,6 +56,7 @@ where
 
 static PROTECTOR: RwLock<Option<Arc<dyn SocketProtector>>> = RwLock::new(None);
 static PATH_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PATH_MOVED: Notify = Notify::const_new();
 
 /// Installs (or with `None`, removes) the process-wide protector. Either way
 /// the [`path_generation`] moves.
@@ -74,6 +76,7 @@ pub fn set_socket_protector(protector: Option<Arc<dyn SocketProtector>>) {
 /// (see [`path_generation`]).
 pub fn path_changed() {
     PATH_GENERATION.fetch_add(1, Ordering::AcqRel);
+    PATH_MOVED.notify_waiters();
 }
 
 /// A counter that moves on every protector change and every
@@ -82,6 +85,19 @@ pub fn path_changed() {
 /// moved.
 pub fn path_generation() -> u64 {
     PATH_GENERATION.load(Ordering::Acquire)
+}
+
+/// Waits until [`path_generation`] is no longer `seen`, and returns it.
+pub async fn path_moved(seen: u64) -> u64 {
+    loop {
+        // Made before the look: a move in between wakes it.
+        let moved = PATH_MOVED.notified();
+        let now = path_generation();
+        if now != seen {
+            return now;
+        }
+        moved.await;
+    }
 }
 
 /// Whether a protector is installed.
@@ -287,6 +303,14 @@ mod tests {
             let changed = path_generation();
             set_socket_protector(None);
             assert!(path_generation() > changed);
+
+            let seen = path_generation();
+            assert!(path_moved(changed).await > changed);
+            let waits = tokio::spawn(path_moved(seen));
+            tokio::task::yield_now().await;
+            assert!(!waits.is_finished());
+            path_changed();
+            assert!(waits.await.unwrap() > seen);
         });
     }
 

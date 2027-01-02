@@ -9,8 +9,7 @@
 //! network of the same ID may start again only after [`Engine::run`] has ended
 //! and [`PlaneGate::stopped`] was called.
 //!
-//! `managed::native` drives it from the management API, on a thread per
-//! network.
+//! [`crate::runner`] gives each engine its thread.
 
 mod carriers;
 mod delivery;
@@ -41,9 +40,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::host_routes::{claim_own_interface, OwnInterface};
-use crate::native_state::{Loaded, NetworkState, StateError};
-use crate::serve::warn;
+use crate::state::{Loaded, NetworkState, StateError};
+use crate::warn;
 use carriers::{Carriers, Received};
 use system::{Routes, SystemPlatform};
 
@@ -206,7 +204,7 @@ pub struct Engine<'key, T> {
     dir: std::path::PathBuf,
     keyring: &'key Keyring,
     tunnel: T,
-    _own: OwnInterface,
+    _claim: Option<Box<dyn std::any::Any>>,
     host: Option<Host<'key, NetworkState>>,
     carriers: Carriers,
     clock: Clock,
@@ -246,7 +244,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
             state,
             dir: settings.dir.to_path_buf(),
             keyring,
-            _own: claim_own_interface(tunnel.name()),
+            _claim: tunnel.claim(),
             tunnel,
             host: None,
             carriers,

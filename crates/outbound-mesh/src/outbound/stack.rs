@@ -45,6 +45,8 @@ use crate::secure::noise::KeyPair;
 use crate::{CustomPath, IpNet, MeshSettings, ProbePath, ResolvedProbe, RoutePolicy};
 
 mod echo;
+#[cfg(feature = "mesh-native")]
+mod external;
 mod own;
 mod udp_error;
 mod unclaimed;
@@ -298,6 +300,8 @@ struct Core {
     udp_watches: udp_error::UdpWatches,
     /// Stopped for good: newer settings replaced the network.
     retired: bool,
+    /// Another engine carries the packets: no driver starts.
+    external: bool,
 }
 
 /// One network: its settings, static key, stack and driver.
@@ -373,6 +377,7 @@ impl Instance {
                 pings: std::collections::HashMap::new(),
                 udp_watches: udp_error::UdpWatches::new(),
                 retired: false,
+                external: false,
             }),
             wake: Arc::new(Notify::new()),
             snapshot,
@@ -661,7 +666,11 @@ impl Instance {
             if core.retired {
                 return Err(Failure::Replaced.error());
             }
-            if waits {
+            if core.external && !core.running {
+                return Err(core.failure.unwrap_or(Failure::Stopped).error());
+            }
+            // The key list is not for an engine that holds its own keys.
+            if waits && !core.external {
                 core.failure = Some(Failure::NativeKeysPending);
                 return Err(Failure::NativeKeysPending.error());
             }
