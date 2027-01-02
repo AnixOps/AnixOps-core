@@ -178,6 +178,12 @@ required-features = ["mitm"]
 name = "proxy_soak"
 required-features = ["local-proxy", "shadowsocks"]
 
+# The test-only host of the native mesh end-to-end lab
+# (.github/workflows/mesh-native-e2e.yml); never shipped.
+[[example]]
+name = "mesh_native_host"
+required-features = ["mesh-native"]
+
 [lib]
 path = "src/lib.rs"
 crate-type = ["lib", "staticlib"]

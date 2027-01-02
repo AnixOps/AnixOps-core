@@ -424,7 +424,17 @@ impl Instance {
     /// Waits for the current driver to install its query channel. Callers
     /// can bound this and the first lookup with a shared deadline.
     pub(super) async fn wait_for_path_driver(&self) -> io::Result<()> {
-        let run = self.lock().run;
+        // Another engine carries the packets: no driver will ever answer.
+        let (run, external) = {
+            let core = self.lock();
+            (core.run, core.external)
+        };
+        if external {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this network has no path driver",
+            ));
+        }
         tokio::time::timeout(PATH_QUERY_TIMEOUT, async {
             loop {
                 {

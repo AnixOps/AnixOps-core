@@ -239,6 +239,13 @@ pub(super) async fn ping_hop(
     if instance.local_addresses().contains(&dst) {
         return Ok(PingHopReply::Echo);
     }
+    // Another engine chooses the path: the echo goes to the destination and
+    // no hop before it can be told apart.
+    #[cfg(feature = "mesh-native")]
+    if instance.is_external() {
+        instance.ping(dst, ident, seq, payload, timeout).await?;
+        return Ok(PingHopReply::Echo);
+    }
     let began = Instant::now();
     let deadline = began.checked_add(timeout).ok_or_else(unavailable)?;
     let route = ProbeRoute::read(instance, dst, packet_len, deadline).await?;

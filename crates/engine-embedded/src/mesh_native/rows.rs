@@ -16,10 +16,15 @@ use zeroize::Zeroizing;
 /// The longest request, that of the mesh commands.
 const MAX_REQUEST: usize = crate::control::MAX_RELOAD_REQUEST_LEN;
 
+/// A static key and a signing seed.
+type KeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Keys {
     pub static_key: Zeroizing<[u8; 32]>,
     pub sign_seed: Zeroizing<[u8; 32]>,
+    /// The pair a static key rotation replaces, while the host holds it.
+    pub previous: Option<KeyPair>,
 }
 
 /// One row with a `native` section.
@@ -55,6 +60,27 @@ fn key(native: &mut Map<String, Value>, name: &str) -> Option<Zeroizing<[u8; 32]
     let text = Zeroizing::new(text);
     let bytes = Zeroizing::new(STANDARD.decode(text.as_bytes()).ok()?);
     Some(Zeroizing::new(bytes.as_slice().try_into().ok()?))
+}
+
+/// Takes the host's keys out of a section: its two, and during a rotation the
+/// two previous ones, both or neither.
+fn keys(native: &mut Map<String, Value>) -> Option<Keys> {
+    let rotating = ["previous_static_private_key", "previous_sign_private_key"]
+        .iter()
+        .any(|name| native.contains_key(*name));
+    let static_key = key(native, "static_private_key");
+    let sign_seed = key(native, "sign_private_key");
+    let old_static = key(native, "previous_static_private_key");
+    let old_seed = key(native, "previous_sign_private_key");
+    let previous = old_static.zip(old_seed);
+    if rotating && previous.is_none() {
+        return None;
+    }
+    Some(Keys {
+        static_key: static_key?,
+        sign_seed: sign_seed?,
+        previous,
+    })
 }
 
 fn safe_id(id: &str) -> bool {
@@ -106,12 +132,7 @@ fn row(item: &mut Value, state_dir: Option<&Path>) -> Result<Option<Wanted>, Ref
         }
         return Ok(None);
     };
-    let keys = native.as_object_mut().and_then(|native| {
-        Some(Keys {
-            static_key: key(native, "static_private_key")?,
-            sign_seed: key(native, "sign_private_key")?,
-        })
-    });
+    let keys = native.as_object_mut().and_then(keys);
     let config = &item["config"];
     if config["network"]["kind"].as_str() != Some("managed") {
         return Err(BAD);

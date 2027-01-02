@@ -385,6 +385,31 @@ fn a_certificate_for_another_key_is_refused() {
 }
 
 #[test]
+fn a_previous_key_ends_with_its_transition() {
+    let b = identity(B, "b");
+    let old = identity(A, "a").current.secret;
+    let mut fields = Certificate::decode(&b.current.certificate)
+        .unwrap()
+        .fields()
+        .clone();
+    fields.static_pub = old.public_key();
+    let certificate = Certificate::from_fields(&fields, &[0; 64])
+        .unwrap()
+        .encode();
+    let mut rotated = identity(B, "b");
+    rotated.previous = Some(LocalKey {
+        secret: old,
+        certificate,
+    });
+    let mut seed = 1;
+    // The graph lists the certificate in use and no transition.
+    let mut host = open(&rotated, enrolled(), &mut seed);
+    assert!(host.transition_over());
+    run(&mut seed, 5, |env| host.stage_identity(env, &b)).unwrap();
+    assert!(!host.transition_over());
+}
+
+#[test]
 fn a_revoked_certificate_is_replaced_at_once() {
     let b = identity(B, "b");
     let mut next = identity(B, "b");

@@ -14,6 +14,13 @@ use crate::secure::noise::KeyPair;
 use crate::{IpNet, MeshSettings};
 
 impl Instance {
+    /// Whether another engine carries this network's packets: it has no
+    /// driver that could be asked for a path.
+    #[cfg(feature = "mesh-native")]
+    pub(in crate::outbound) fn is_external(&self) -> bool {
+        self.lock().external
+    }
+
     /// A running network over `to_mesh` and `from_mesh`, whose pump runs on
     /// `runtime`. It ends when `from_mesh` closes or the instance is retired.
     pub fn over_channels(
@@ -72,6 +79,37 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_tunnel_echo_goes_to_the_other_engine_without_a_path() {
+        let config: crate::MeshConfig = serde_json::from_value(json!({
+            "config_version": 1,
+            "network": {"name": "eu", "secret": "s3cr3t"},
+            "node": {"address": "10.82.0.2/24"},
+            "peers": [{"server": "127.0.0.1", "port": 1}],
+        }))
+        .unwrap();
+        let settings = config.validate().unwrap();
+        let (to_mesh, mut sent) = mpsc::channel(8);
+        let (_arrives, from_mesh) = mpsc::channel(8);
+        let handle = tokio::runtime::Handle::current();
+        let instance = Instance::over_channels(settings, to_mesh, from_mesh, &handle).unwrap();
+        let member = "10.82.0.9".parse().unwrap();
+        let wait = std::time::Duration::from_millis(200);
+        // No reply comes: what matters is that the request left.
+        let echo = crate::outbound::probe::ping_hop(
+            &instance,
+            member,
+            1,
+            1,
+            b"echo",
+            wait,
+            (64, 32, true),
+        );
+        assert!(echo.await.is_err());
+        let packet = sent.try_recv().expect("the echo request");
+        assert_eq!((packet[0] >> 4, packet[9]), (4, 1));
+    }
 
     #[test]
     fn the_key_list_of_the_other_plane_does_not_hold_it_back() {

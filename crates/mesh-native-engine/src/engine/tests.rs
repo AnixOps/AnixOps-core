@@ -177,6 +177,11 @@ fn identities_are_kept_once() {
     let second = keyring.keep(identity(2));
     assert!(std::ptr::eq(first, keyring.keep(identity(1))));
     assert!(std::ptr::eq(second, keyring.keep(identity(2))));
+    // With a previous key it is another identity.
+    let mut rotated = identity(1);
+    rotated.previous = Some(identity(2).current);
+    assert!(keyring.keep(rotated).previous.is_some());
+    assert!(std::ptr::eq(first, keyring.keep(identity(1))));
 }
 
 fn settings(dir: &Dir) -> Settings<'_> {

@@ -17,7 +17,7 @@ use crate::forward::ErrorBudget;
 use crate::graph::{spread_env, Trust};
 use crate::peering::Peering;
 use crate::platform::{Bridge, Keys};
-use crate::rotation::Staged;
+use crate::rotation::{transition_over, Staged};
 use crate::tunnel::own_addresses;
 use crate::{Platform, Store, StoreError, Stored};
 
@@ -333,9 +333,9 @@ impl<'key, S: Store> Host<'key, S> {
     /// `CERT_SWITCH_DELAY` after the graph lists it, or at once when the
     /// certificate in use is revoked. Sessions continue. During a static key
     /// rotation the new key is answered from now on, and the caller puts the
-    /// old one in `previous`, so that it is answered after the switch. Once the
-    /// graph no longer lists the transition, stage the same certificate without
-    /// `previous` to end that.
+    /// old one in `previous`, so that it is answered after the switch. Once
+    /// [`Self::transition_over`], stage the same certificate without `previous`
+    /// to end that at once.
     pub fn stage_identity(
         &mut self,
         env: &mut Env<'_>,
@@ -365,6 +365,13 @@ impl<'key, S: Store> Host<'key, S> {
         self.observe_rotation(env);
         self.drive(env);
         Ok(())
+    }
+
+    /// Whether the previous key of the identity in use must no longer be
+    /// answered: the graph has dropped the transition. Not while another
+    /// identity is staged, which takes over first.
+    pub fn transition_over(&self) -> bool {
+        self.staged.is_none() && transition_over(self.identity, self.manager.directory().snapshot())
     }
 
     /// Reads the graph for the staged identity and switches when it is due.

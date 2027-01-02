@@ -2,7 +2,9 @@ name: Mesh native end-to-end
 
 # The native mesh protocol in network namespaces (docs/mesh-e2e.md「原生协议」):
 # anixcore built with the feature `mesh-native`, which no release build has,
-# driven by .github/scripts/mesh-e2e/native.py.
+# driven by .github/scripts/mesh-e2e/native.py. One scenario runs the embedded
+# engine of a client against a node, through its test-only host program (the
+# example mesh_native_host, never shipped).
 #
 # Not a required check and no merge_group trigger: path filters do not apply
 # to merge_group.
@@ -12,6 +14,9 @@ on:
     paths:
       - "apps/anixcore/**"
       - "apps/mesh-node/**"
+      - "crates/engine-embedded/**"
+      - "crates/engine-outbound/**"
+      - "crates/netstack-smoltcp/**"
       - "crates/mesh-native-*/**"
       - "crates/node-runtime/**"
       - "crates/outbound-mesh/**"
@@ -22,6 +27,8 @@ on:
       - ".github/scripts/mesh-e2e/dnsq.py"
       - ".github/scripts/mesh-e2e/tcp_stream.py"
       - ".github/scripts/mesh-e2e/native.py"
+      - ".github/scripts/mesh-e2e/native_embedded.py"
+      - ".github/scripts/mesh-e2e/native_peers.py"
       - ".github/scripts/mesh-e2e/native_signer.py"
       - ".github/workflows/mesh-native-e2e.yml"
   workflow_dispatch:
@@ -43,6 +50,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
 
       - name: Setup Rust
         run: |
@@ -59,6 +68,9 @@ jobs:
       - name: Build anixcore with the native protocol
         run: cargo build --locked --release -p anixcore --features mesh-native --bin anixcore
 
+      - name: Build the host program of the embedded engine
+        run: cargo build --locked --release -p engine-embedded --features mesh-native --example mesh_native_host
+
       - name: Install nftables
         run: |
           set -euo pipefail
@@ -66,4 +78,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends nftables
 
       - name: Run the native scenarios
-        run: sudo python3 -B .github/scripts/mesh-e2e/native.py --anixcore target/release/anixcore
+        run: >-
+          sudo python3 -B .github/scripts/mesh-e2e/native.py --anixcore target/release/anixcore
+          --host target/release/examples/mesh_native_host
