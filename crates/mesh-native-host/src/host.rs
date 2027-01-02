@@ -1,7 +1,7 @@
 //! Construction of a [`Host`] and what the integration calls on it.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use mesh_native_core::MonoMs;
@@ -13,9 +13,11 @@ use mesh_native_node::{
     PeerDirectory, RelayConfig, RelayService, SendError, Spread, SpreadConfig, SpreadReport,
 };
 
+use crate::forward::ErrorBudget;
 use crate::graph::{spread_env, Trust};
 use crate::platform::{Bridge, Keys};
 use crate::rotation::Staged;
+use crate::tunnel::own_addresses;
 use crate::{Platform, Store, StoreError, Stored};
 
 /// The `border` bit of a certificate role (§2.3).
@@ -65,7 +67,8 @@ pub enum HostOutput {
     /// Traffic for the carriers: never [`Output::Event`].
     Carrier(Output),
     /// An event no part took. [`Event::Packet`] has passed the address checks
-    /// of §4.5 points 1 to 5; forwarding it includes lowering its TTL.
+    /// of §4.5 points 1 to 5; if it is to be forwarded, its TTL is already
+    /// lowered (point 6).
     Event(Event),
     /// Fetch the current graph, call [`Host::apply_graph`] and then
     /// [`Host::refresh_done`].
@@ -104,6 +107,10 @@ pub struct Host<'key, S> {
     /// The integration's own excluded prefixes and on-link prefixes (§8.2).
     pub(crate) excluded: Vec<Net>,
     pub(crate) on_link: Vec<Net>,
+    /// This node's virtual addresses.
+    pub(crate) addresses: Vec<IpAddr>,
+    /// ICMP time exceeded budget per session peer.
+    pub(crate) errors: ErrorBudget,
 }
 
 /// What this node's certificate says about itself.
@@ -213,6 +220,8 @@ impl<'key, S: Store> Host<'key, S> {
             outputs: VecDeque::new(),
             excluded: Vec::new(),
             on_link: Vec::new(),
+            addresses: own_addresses(identity),
+            errors: ErrorBudget::default(),
         };
         host.load_directory();
         let pages: Vec<&[u8]> = stored.pages.iter().map(Vec::as_slice).collect();
@@ -370,6 +379,7 @@ impl<'key, S: Store> Host<'key, S> {
             return;
         }
         self.identity = identity;
+        self.addresses = own_addresses(identity);
         self.keys.set_own(next.sign_pub);
         // Keys derived from the old static key are stale.
         self.nat.directory_changed(&self.manager);

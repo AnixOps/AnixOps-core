@@ -111,6 +111,13 @@ impl<S: Store> Host<'_, S> {
             }
             _ => {}
         }
+        let event = match event {
+            Event::Packet { peer, packet } => match self.arriving(env, peer, packet) {
+                Some(packet) => Event::Packet { peer, packet },
+                None => return,
+            },
+            other => other,
+        };
         self.outputs.push_back(HostOutput::Event(event));
     }
 
