@@ -1,0 +1,12 @@
+[package]
+name = "mesh-native-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Host layer of the native mesh protocol, shared by its integrations."
+
+[dependencies]
+mesh-native-core = { path = "../mesh-native-core" }
+mesh-native-graph = { path = "../mesh-native-graph" }
+mesh-native-node = { path = "../mesh-native-node", default-features = false, features = ["relay", "routing"] }
