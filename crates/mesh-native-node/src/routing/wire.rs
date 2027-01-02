@@ -17,7 +17,7 @@ const TRACE_RESP: u8 = 0x26;
 pub(super) const MAX_UPDATE: usize = 1_100;
 pub(super) const UPDATE_HEADER: usize = 6;
 pub(super) const MAX_ITEMS: usize = 100;
-const MAX_REQUESTED: usize = 64;
+pub(super) const MAX_REQUESTED: usize = 64;
 pub(super) const MAX_TRACED: usize = 16;
 
 /// One routing entry of an update.
@@ -165,6 +165,14 @@ pub enum Message {
 }
 
 impl Message {
+    /// The messages of §10.3, which a paused session may not send.
+    pub(super) fn is_route_exchange(&self) -> bool {
+        matches!(
+            self,
+            Self::Update(_) | Self::Request { .. } | Self::SeqnoRequest { .. }
+        )
+    }
+
     /// `None` for anything that is not exactly one well formed message.
     pub fn decode(body: &[u8]) -> Option<Self> {
         let mut reader = Reader(body);

@@ -7,6 +7,7 @@ use mesh_native_core::MonoMs;
 use mesh_native_graph::{Prefix, Role};
 
 use super::announce::{advertise_digest, Announcement, Subject};
+use super::ingest::TS_WINDOW_SECS;
 use super::neighbor::Sent;
 use super::table::{seqno_newer, Dest};
 use super::wire::{Item, Message, Update, MAX_ITEMS, MAX_UPDATE, UPDATE_HEADER};
@@ -77,8 +78,17 @@ impl<S: RouteSigner> Router<S> {
     }
 
     pub(super) fn sign_own(&mut self, env: &RouteEnv<'_>) {
-        // The wire field holds 32 bits.
-        self.own.ts = env.unix as u32;
+        // The wire field holds 32 bits. Receivers refuse another seqno with the
+        // same or an older time (§10.3 point 3), so a second announcement within
+        // a second, or after the clock was set back a little, counts on.
+        let unix = env.unix as u32;
+        let next = self.own.ts.saturating_add(1);
+        let ahead = u64::from(next.saturating_sub(unix));
+        self.own.ts = if ahead < TS_WINDOW_SECS {
+            next.max(unix)
+        } else {
+            unix
+        };
         let prefixes = env
             .directory
             .member(self.node_id)
@@ -131,7 +141,9 @@ impl<S: RouteSigner> Router<S> {
         if dest.origin() == to || !self.wanted_by(env, &neighbor.wants, dest.origin()) {
             return (Vec::new(), None);
         }
-        let told = neighbor.out.get(&dest).and_then(|sent| sent.announced);
+        let sent = neighbor.out.get(&dest);
+        let told = sent.and_then(|sent| sent.seqno);
+        let announced = sent.is_some_and(|sent| sent.announced);
         let offer = if dest.origin() == self.node_id {
             self.own_offer(dest)
         } else {
@@ -144,7 +156,7 @@ impl<S: RouteSigner> Router<S> {
         };
         let seqno = announcement.seqno;
         let mut items = Vec::with_capacity(2);
-        if told != Some(seqno) {
+        if told != Some(seqno) || !announced {
             items.push(Item::Announce(announcement));
         }
         items.push(compact(dest, seqno, metric, hops));
@@ -216,6 +228,7 @@ impl<S: RouteSigner> Router<S> {
         if let Some(neighbor) = self.neighbors.get_mut(&to) {
             let next = env.now.0.saturating_add(u64::from(interval_s) * 1_000);
             neighbor.next_full = MonoMs(next);
+            neighbor.send_interval_s = interval_s;
             neighbor.dirty.clear();
         }
         let groups = self.collect(env, to, dests);
@@ -260,8 +273,7 @@ impl<S: RouteSigner> Router<S> {
         if due.is_empty() {
             return;
         }
-        let interval = neighbor.next_full.0.saturating_sub(now.0) / 1_000;
-        let interval_s = interval.clamp(16, 120) as u16;
+        let interval_s = neighbor.send_interval_s;
         let groups = self.collect(env, to, due.iter().copied());
         for items in pack(groups) {
             let Some(neighbor) = self.neighbors.get_mut(&to) else {
@@ -294,7 +306,7 @@ impl<S: RouteSigner> Router<S> {
     ) -> Vec<Vec<Item>> {
         let mut groups = Vec::new();
         for dest in dests {
-            let (items, announced) = self.items_for(env, to, dest);
+            let (items, seqno) = self.items_for(env, to, dest);
             let Some(neighbor) = self.neighbors.get_mut(&to) else {
                 break;
             };
@@ -303,7 +315,12 @@ impl<S: RouteSigner> Router<S> {
                 continue;
             }
             let at = env.now;
-            neighbor.out.insert(dest, Sent { announced, at });
+            let sent = Sent {
+                seqno,
+                announced: seqno.is_some(),
+                at,
+            };
+            neighbor.out.insert(dest, sent);
             neighbor.demand.insert(dest.origin(), at);
             groups.push(items);
         }

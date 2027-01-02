@@ -25,20 +25,14 @@ pub(super) struct Suspicion {
 impl<S: RouteSigner> Router<S> {
     /// Another next hop towards `node`, to send a comparison probe through.
     pub fn alternative(&self, now: MonoMs, node: u32) -> Option<u32> {
-        let entry = self.routes.get(&Dest::Node(node))?;
-        let current = entry.route()?.next_hop;
-        entry
-            .candidates
+        let current = self.route(node)?.next_hop;
+        // In the order of selection, so that the probe tests the hop that a
+        // demotion would choose.
+        self.paths(now, Dest::Node(node))
             .iter()
-            .filter(|&(&via, held)| {
-                via != current && held.metric != 0xffff && !entry.demotes(now, via)
-            })
-            .filter_map(|(&via, held)| {
-                let cost = self.neighbors.get(&via)?.cost(now)?;
-                Some((held.metric.saturating_add(cost), via))
-            })
-            .min()
-            .map(|(_, via)| via)
+            .filter(|path| path.via != current)
+            .min_by_key(|path| path.key(self.config.metric_mode))
+            .map(|path| path.via)
     }
 
     /// The host saw traffic to `node` go unanswered past the keepalive timeout,
@@ -117,6 +111,7 @@ impl<S: RouteSigner> Router<S> {
     pub fn delivered(&mut self, now: MonoMs, node: u32) {
         for (dest, entry) in &mut self.routes {
             if let Some(route) = entry.route().filter(|_| dest.origin() == node) {
+                entry.used = Some(now);
                 entry.redeem(now, route.next_hop);
             }
         }

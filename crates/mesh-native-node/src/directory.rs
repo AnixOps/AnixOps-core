@@ -199,6 +199,12 @@ impl GraphDirectory {
         (record.native.is_some() && self.active.contains(&node_id)).then_some(record)
     }
 
+    /// Whether `address` belongs to a compatibility-only member.
+    #[cfg(feature = "routing")]
+    pub(crate) fn is_compatibility(&self, address: IpAddr) -> bool {
+        self.compatibility.contains(&address)
+    }
+
     fn in_other_region(&self, address: IpAddr) -> bool {
         let own = self.snapshot.network_id();
         self.snapshot

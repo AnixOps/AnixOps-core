@@ -83,10 +83,7 @@ impl RoutingDirectory for GraphDirectory {
     }
 
     fn compatibility_address(&self, address: IpAddr) -> bool {
-        self.snapshot()
-            .compatibility_members()
-            .flat_map(|record| virtual_addresses(record.vaddr4, record.vaddr6))
-            .any(|own| own == address)
+        self.is_compatibility(address)
     }
 
     fn owners(&self, address: IpAddr) -> Vec<(u32, u8)> {

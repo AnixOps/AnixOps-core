@@ -385,6 +385,25 @@ fn control_messages_reach_only_the_session_that_may_carry_them() {
     assert_eq!(controls(&net, 1), vec![(A, false, vec![0x01, 1])]);
 }
 
+/// The link is judged by its own probes, whatever way packets take.
+#[test]
+fn a_linked_peer_behind_a_next_hop_still_gets_link_messages_directly() {
+    let trio = Trio::new();
+    let mut net = trio.net(15);
+    connect(&mut net, 0, B);
+    net.run_for(3_000);
+    route(&mut net, 0, C, None);
+    connect(&mut net, 0, C);
+    net.run_for(6_000);
+    route(&mut net, 0, C, Some(B));
+    send_control(&mut net, 0, C, &[0x01, 7]).unwrap();
+    send_control(&mut net, 0, C, &[0x21, 8]).unwrap();
+    net.run_for(1_000);
+    let seen = controls(&net, 2);
+    assert!(seen.contains(&(A, false, vec![0x01, 7])));
+    assert!(seen.contains(&(A, true, vec![0x21, 8])));
+}
+
 #[test]
 fn a_hop_by_hop_message_out_of_a_frame_is_dropped() {
     let trio = Trio::new();

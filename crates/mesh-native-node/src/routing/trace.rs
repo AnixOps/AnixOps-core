@@ -71,9 +71,11 @@ impl<S: RouteSigner> Router<S> {
         neighbor
             .traced
             .retain(|_, at| env.now.0.saturating_sub(at.0) < TARGET_GAP_MS);
-        neighbor.traced.insert(trace.target, env.now);
         if !self.admit_from(env.now, from) {
             return self.count(RouteDrop::RateLimited);
+        }
+        if let Some(neighbor) = self.neighbors.get_mut(&from) {
+            neighbor.traced.insert(trace.target, env.now);
         }
         if trace.target == self.node_id {
             let response = Message::TraceResp {

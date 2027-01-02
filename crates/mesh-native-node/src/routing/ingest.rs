@@ -8,18 +8,23 @@ use mesh_native_graph::{Prefix, Role};
 
 use super::announce::{advertise_digest, Announcement, Subject};
 use super::directory::{RouteMember, RoutingDirectory};
+use super::neighbor::PREFERRED_ROLES;
 use super::table::{Announced, Candidate, Dest};
-use super::wire::{Item, Message, Update};
+use super::wire::{Item, Message, Update, MAX_REQUESTED};
 use super::{admit, elapsed, Freshness, RouteDrop, RouteEnv, RouteOutput, RouteSigner, Router};
 
 const BORDER_ROLE: u8 = 0x04;
 /// An announcement signed further from now than this is refused.
-const TS_WINDOW_SECS: u64 = 3_600;
+pub(super) const TS_WINDOW_SECS: u64 = 3_600;
 /// Invalid announcements in ten seconds that pause a session.
 const MAX_INVALID: usize = 16;
 const PAUSE_MS: u64 = 60_000;
 /// Summaries one transit node may announce.
 const MAX_TRANSIT_SUMMARIES: usize = 256;
+/// And one border node: four subnets of each of 31 other regions, rounded up.
+const MAX_BORDER_SUMMARIES: usize = 128;
+/// Between two verified announcements of one destination.
+const VERIFY_GAP_MS: u64 = 1_000;
 
 /// Rule 5 of §10.3: who may announce which summary.
 pub(super) fn summary_allowed(
@@ -74,15 +79,14 @@ impl<S: RouteSigner> Router<S> {
         let Some(neighbor) = self.neighbors.get_mut(&from) else {
             return;
         };
-        if env.now < neighbor.paused_until {
-            return self.count(RouteDrop::Paused);
-        }
         neighbor.interval_s = update.interval_s.clamp(16, 120);
+        if update.full {
+            neighbor.heard = Some(env.now);
+        }
         if update.full && neighbor.sequence.is_none() {
             neighbor.sequence = Some(env.now);
         }
         let mut touched = Vec::new();
-        let mut missing = Vec::new();
         for item in update.items {
             let compact = match item {
                 Item::Announce(announcement) => {
@@ -117,7 +121,7 @@ impl<S: RouteSigner> Router<S> {
             if self.on_compact(env, from, compact) {
                 touched.push(dest);
             } else {
-                missing.push(dest.origin());
+                self.note_missing(from, dest.origin());
             }
         }
         if update.last {
@@ -126,7 +130,7 @@ impl<S: RouteSigner> Router<S> {
         for dest in touched {
             self.recompute(env, dest);
         }
-        self.request_announcements(env.now, from, missing);
+        self.request_announcements(env.now, from);
         self.send_updates(env);
     }
 
@@ -153,17 +157,33 @@ impl<S: RouteSigner> Router<S> {
         }
     }
 
-    fn request_announcements(&mut self, now: MonoMs, from: u32, mut nodes: Vec<u32>) {
-        nodes.sort_unstable();
-        nodes.dedup();
+    /// Members only, so the set is bounded by the graph.
+    fn note_missing(&mut self, from: u32, origin: u32) {
+        if let Some(neighbor) = self.neighbors.get_mut(&from) {
+            neighbor.missing.insert(origin);
+        }
+    }
+
+    pub(super) fn request_missing(&mut self, now: MonoMs) {
+        let nodes: Vec<u32> = self.neighbors.keys().copied().collect();
+        for node in nodes {
+            self.request_announcements(now, node);
+        }
+    }
+
+    /// One request a second. What it does not bring is noted again by the next
+    /// update.
+    fn request_announcements(&mut self, now: MonoMs, from: u32) {
         let Some(neighbor) = self.neighbors.get_mut(&from) else {
             return;
         };
-        if nodes.is_empty() || !elapsed(neighbor.requested, now, 1_000) {
+        if neighbor.missing.is_empty() || !elapsed(neighbor.requested, now, 1_000) {
             return;
         }
         neighbor.requested = Some(now);
-        nodes.truncate(64);
+        let nodes: Vec<u32> = std::iter::from_fn(|| neighbor.missing.pop_first())
+            .take(MAX_REQUESTED)
+            .collect();
         let request = Message::Request {
             summaries: true,
             announcements: true,
@@ -200,7 +220,9 @@ impl<S: RouteSigner> Router<S> {
             return;
         }
         let Some(member) = env.directory.member(origin) else {
-            return self.invalid(env.now, from, RouteDrop::Unauthorized);
+            // It costs no verification, and a neighbor whose graph is newer
+            // sends many of them in good faith: no reason to pause it.
+            return self.count(RouteDrop::Unauthorized);
         };
         let dest = match announcement.subject {
             Subject::Node { .. } => Dest::Node(origin),
@@ -227,7 +249,7 @@ impl<S: RouteSigner> Router<S> {
         if superseded {
             return self.count(RouteDrop::Stale);
         }
-        if !self.may_verify(env.now, dest) {
+        if !self.may_verify(env.now, from, dest) {
             return self.count(RouteDrop::RateLimited);
         }
         let Some(key) = signer_of(env, &member, &announcement) else {
@@ -253,7 +275,10 @@ impl<S: RouteSigner> Router<S> {
             first_seen,
             key,
         };
-        self.entry(dest, env.now).announce(env.now, held);
+        let entry = self.entry(dest, env.now);
+        entry.preferred = member.role.bits() & PREFERRED_ROLES != 0;
+        entry.verified = Some(env.now);
+        entry.announce(env.now, held);
     }
 
     /// The very announcement already held needs no second verification.
@@ -267,23 +292,41 @@ impl<S: RouteSigner> Router<S> {
     }
 
     fn too_many_summaries(&self, dest: Dest, member: &RouteMember) -> bool {
-        member.transit
-            && member.role.bits() & BORDER_ROLE == 0
-            && !self.routes.contains_key(&dest)
+        let mut max = 0;
+        if member.transit {
+            max += MAX_TRANSIT_SUMMARIES;
+        }
+        if member.role.bits() & BORDER_ROLE != 0 {
+            max += MAX_BORDER_SUMMARIES;
+        }
+        !self.routes.contains_key(&dest)
             && self
                 .routes
                 .keys()
                 .filter(|held| matches!(held, Dest::Summary(origin, _) if *origin == dest.origin()))
                 .count()
-                >= MAX_TRANSIT_SUMMARIES
+                >= max
     }
 
-    /// A quarter of the budget stays with destinations that have a route.
-    fn may_verify(&mut self, now: MonoMs, dest: Dest) -> bool {
+    /// A quarter of the budget stays with destinations that have a route, one
+    /// neighbor gets at most half of it, and one destination a single
+    /// verification a second: an originator can sign any number of valid
+    /// announcements.
+    fn may_verify(&mut self, now: MonoMs, from: u32, dest: Dest) -> bool {
         let budget = self.config.verify_per_sec;
-        let routed = self.selected(dest).is_some();
+        let entry = self.routes.get(&dest);
+        let routed = entry.is_some_and(|entry| entry.route().is_some());
+        let recent = entry.and_then(|entry| entry.verified);
+        if !elapsed(recent, now, VERIFY_GAP_MS) {
+            return false;
+        }
         let max = if routed { budget } else { budget - budget / 4 };
-        admit(&mut self.verified, now, 1_000, max)
+        let share = (budget / 2).max(1);
+        let Some(neighbor) = self.neighbors.get_mut(&from) else {
+            return false;
+        };
+        admit(&mut neighbor.verified, now, 1_000, share)
+            && admit(&mut self.verified, now, 1_000, max)
     }
 
     /// Whether the sender may stand between this node and others.
@@ -305,10 +348,9 @@ impl<S: RouteSigner> Router<S> {
         if origin == self.node_id {
             return true;
         }
-        let Some(neighbor) = self.neighbors.get_mut(&from) else {
+        let Some(neighbor) = self.neighbors.get(&from) else {
             return true;
         };
-        neighbor.demand.insert(origin, env.now);
         let lifetime_ms = u64::from(neighbor.interval_s) * 3_500;
         if item.metric == 0xffff {
             if let Some(entry) = self.routes.get_mut(&item.dest) {
@@ -331,7 +373,17 @@ impl<S: RouteSigner> Router<S> {
         if !self.keeps(origin, &member) {
             return true;
         }
+        // Members only: the map must not grow with made-up node IDs.
+        if let Some(neighbor) = self.neighbors.get_mut(&from) {
+            neighbor.demand.insert(origin, env.now);
+        }
         let Some(entry) = self.routes.get_mut(&item.dest) else {
+            if let Dest::Summary(_, prefix) = item.dest {
+                if !summary_allowed(env.directory, &member, &prefix) {
+                    self.count(RouteDrop::Unauthorized);
+                    return true;
+                }
+            }
             return false;
         };
         if entry.announcement(env.now, item.seqno).is_none() {

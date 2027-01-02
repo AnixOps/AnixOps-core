@@ -36,7 +36,7 @@ pub use wire::{Item, Message, Trace, Update};
 use advertise::Origination;
 use neighbor::Neighbor;
 use suspect::Suspicion;
-use table::Entry;
+use table::{Distance, Entry};
 use trace::Traces;
 
 /// The period of one originator seqno, `OA_PERIOD` (§10.3 point 7).
@@ -46,6 +46,8 @@ const OA_PERIOD_MS: u64 = 120_000;
 const ANNOUNCEMENT_LIFE_MS: u64 = 300_000;
 /// How often [`Router::tick`] has work.
 const TICK_MS: u64 = 1_000;
+/// Feasibility distances of evicted entries kept, per route the table holds.
+const RETIRED_PER_ROUTE: usize = 4;
 
 /// The sequence number a node starts with (§10.3 point 7).
 pub fn startup_seqno(unix_secs: u64) -> u16 {
@@ -170,6 +172,10 @@ pub struct Router<S> {
     load_penalty: u8,
     neighbors: BTreeMap<u32, Neighbor>,
     routes: BTreeMap<Dest, Entry>,
+    /// The source table of evicted entries: forgetting it would allow a loop.
+    retired: BTreeMap<Dest, Distance>,
+    /// The next hop of some node may have changed.
+    hops_changed: bool,
     own: Origination,
     /// Next hops the host has been told about.
     applied: BTreeMap<u32, u32>,
@@ -194,6 +200,8 @@ impl<S: RouteSigner> Router<S> {
             load_penalty: 0,
             neighbors: BTreeMap::new(),
             routes: BTreeMap::new(),
+            retired: BTreeMap::new(),
+            hops_changed: false,
             own: Origination::default(),
             applied: BTreeMap::new(),
             freshness: BTreeMap::new(),
@@ -261,7 +269,7 @@ impl<S: RouteSigner> Router<S> {
     pub fn subscribe(&mut self, nodes: impl IntoIterator<Item = u32>) {
         self.subscriptions = Some(nodes.into_iter().collect());
         for neighbor in self.neighbors.values_mut() {
-            neighbor.designated = false;
+            neighbor.asked = None;
         }
     }
 
@@ -301,6 +309,13 @@ impl<S: RouteSigner> Router<S> {
         let Some(message) = Message::decode(body) else {
             return self.count(RouteDrop::Malformed);
         };
+        let paused = self
+            .neighbors
+            .get(&from)
+            .is_some_and(|neighbor| env.now < neighbor.paused_until);
+        if paused && message.is_route_exchange() {
+            return self.count(RouteDrop::Paused);
+        }
         match message {
             Message::Probe { seq, tx_us } => self.on_probe(from, seq, tx_us),
             Message::ProbeAck {
@@ -327,7 +342,10 @@ impl<S: RouteSigner> Router<S> {
                 nodes,
             } => self.on_trace_response(env, from, (trace_id, origin, nodes)),
         }
-        self.sync_next_hops();
+        // Not for every message: it walks the whole table.
+        if self.hops_changed {
+            self.sync_next_hops();
+        }
     }
 
     /// Runs every timer that is due.
@@ -336,8 +354,9 @@ impl<S: RouteSigner> Router<S> {
         self.probe_neighbors(env.now);
         self.originate(env);
         self.designate(env);
-        self.expire(env.now);
+        self.expire(env);
         self.recompute_all(env);
+        self.request_missing(env.now);
         self.send_updates(env);
         self.sync_next_hops();
     }
@@ -373,7 +392,9 @@ impl<S: RouteSigner> Router<S> {
         self.outputs.push_back(RouteOutput::Send { to, body });
     }
 
-    /// The entry of `dest`, making room for it if need be (§10.3 point 11).
+    /// The entry of `dest`, making room for it if need be (§10.3 point 11):
+    /// peers with a session stay, then border nodes and relays, then what
+    /// traffic used last.
     fn entry(&mut self, dest: Dest, now: MonoMs) -> &mut Entry {
         if !self.routes.contains_key(&dest) && self.routes.len() >= self.config.max_routes {
             let neighbors = &self.neighbors;
@@ -381,16 +402,33 @@ impl<S: RouteSigner> Router<S> {
                 .routes
                 .iter()
                 .filter(|(held, _)| !neighbors.contains_key(&held.origin()))
-                .min_by_key(|(_, entry)| entry.touched)
+                .min_by_key(|(_, entry)| (entry.preferred, entry.used, entry.touched))
                 .map(|(&held, _)| held);
             if let Some(oldest) = oldest {
-                self.routes.remove(&oldest);
+                self.evict(oldest);
             }
         }
-        self.routes.entry(dest).or_insert_with(|| Entry::new(now))
+        let retired = &mut self.retired;
+        self.routes
+            .entry(dest)
+            .or_insert_with(|| Entry::new(now, retired.remove(&dest)))
     }
 
-    fn expire(&mut self, now: MonoMs) {
+    fn evict(&mut self, dest: Dest) {
+        let Some(entry) = self.routes.remove(&dest) else {
+            return;
+        };
+        let room = self.config.max_routes.saturating_mul(RETIRED_PER_ROUTE);
+        if let Some(distance) = entry.retire().filter(|_| self.retired.len() < room) {
+            self.retired.insert(dest, distance);
+        }
+        self.hops_changed = true;
+        // Neighbors that were told the route hear that it is gone.
+        self.mark_dirty(dest);
+    }
+
+    fn expire(&mut self, env: &RouteEnv<'_>) {
+        let now = env.now;
         let neighbors = &self.neighbors;
         let applied = &self.applied;
         self.routes.retain(|dest, entry| {
@@ -399,14 +437,23 @@ impl<S: RouteSigner> Router<S> {
             let routed = matches!(dest, Dest::Node(node) if applied.contains_key(node));
             linked || routed || !entry.spent(now)
         });
-        self.freshness
-            .retain(|_, seen| now.0.saturating_sub(seen.first_seen.0) < 3_600_000);
+        self.retired.retain(|_, distance| !distance.expired(now));
+        for neighbor in self.neighbors.values_mut() {
+            neighbor.forget_demand(now);
+        }
+        // As long as an older announcement would still pass the time check,
+        // also when the originator's clock runs ahead.
+        self.freshness.retain(|_, seen| {
+            now.0.saturating_sub(seen.first_seen.0) < 3_600_000
+                || env.unix.saturating_sub(u64::from(seen.ts)) <= ingest::TS_WINDOW_SECS
+        });
     }
 
     /// Tells the host which next hops changed. A live link is used directly
     /// unless a clearly better way exists, and a node that serves as a next hop
     /// is never itself routed.
     fn sync_next_hops(&mut self) {
+        self.hops_changed = false;
         let mut wanted: BTreeMap<u32, u32> = self
             .routes
             .iter()

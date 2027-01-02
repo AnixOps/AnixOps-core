@@ -7,20 +7,26 @@ use mesh_native_core::MonoMs;
 use mesh_native_graph::Role;
 
 use super::metric::{LinkCarrier, Probes, MAX_METRIC};
-use super::table::{Dest, Path};
-use super::wire::Message;
-use super::{RouteEnv, RouteSigner, Router};
+use super::table::{margin, Dest, Path};
+use super::wire::{Message, MAX_REQUESTED};
+use super::{elapsed, RouteEnv, RouteSigner, Router};
 
 /// The cost a suspect neighbor carries for a minute (§10.8).
 const PENALTY: u16 = 100;
 /// The `border` and `relay` bits of a role (§2.3).
-const PREFERRED_ROLES: u8 = 0x0c;
+pub(super) const PREFERRED_ROLES: u8 = 0x0c;
+/// How long a request for updates may go unanswered before it is repeated.
+const ASK_AGAIN_MS: u64 = 10_000;
+/// 3.5 of the longest update interval.
+const DEMAND_MS: u64 = 420_000;
 
 /// What was last sent to a neighbor about one destination.
 #[derive(Clone, Copy)]
 pub(super) struct Sent {
-    /// The seqno whose announcement it has.
-    pub announced: Option<u16>,
+    /// The seqno of the route it holds from this node; `None` once withdrawn.
+    pub seqno: Option<u16>,
+    /// Whether it has the announcement of that seqno.
+    pub announced: bool,
     pub at: MonoMs,
 }
 
@@ -37,6 +43,8 @@ pub(super) struct Neighbor {
     pub out: BTreeMap<Dest, Sent>,
     pub dirty: BTreeSet<Dest>,
     pub next_full: MonoMs,
+    /// The interval of the full updates to it.
+    pub send_interval_s: u16,
     /// Triggered update messages of the last second.
     pub triggered: VecDeque<MonoMs>,
     /// When a route to an originator last went either way.
@@ -46,9 +54,16 @@ pub(super) struct Neighbor {
     /// The running and the last complete full update sequence.
     pub sequence: Option<MonoMs>,
     pub previous_sequence: Option<MonoMs>,
+    /// When it was last asked for everything, and last sent part of it.
+    pub asked: Option<MonoMs>,
+    pub heard: Option<MonoMs>,
     pub invalid: VecDeque<MonoMs>,
+    /// Announcements of it that went to signature verification.
+    pub verified: VecDeque<MonoMs>,
     pub paused_until: MonoMs,
-    /// When missing announcements were last asked for.
+    /// Members whose announcements it referred to and this node lacks, and when
+    /// some were last asked for.
+    pub missing: BTreeSet<u32>,
     pub requested: Option<MonoMs>,
     /// When it last got everything again on request.
     pub resent: Option<MonoMs>,
@@ -75,13 +90,18 @@ impl Neighbor {
             out: BTreeMap::new(),
             dirty: BTreeSet::new(),
             next_full: now,
+            send_interval_s: 16,
             triggered: VecDeque::new(),
             demand: BTreeMap::new(),
             interval_s: 16,
             sequence: None,
             previous_sequence: None,
+            asked: None,
+            heard: None,
             invalid: VecDeque::new(),
+            verified: VecDeque::new(),
             paused_until: MonoMs::default(),
+            missing: BTreeSet::new(),
             requested: None,
             resent: None,
             seqno_requests: VecDeque::new(),
@@ -97,6 +117,22 @@ impl Neighbor {
     /// Whether updates go to it.
     pub fn listens(&self) -> bool {
         self.designated || self.subscriber
+    }
+
+    /// Whether to ask it for its routes: at first, when the request or its
+    /// answer got lost, and when it restarted and forgot this node.
+    fn unheard(&self, now: MonoMs) -> bool {
+        let wait_ms = if self.heard >= self.asked {
+            u64::from(self.interval_s) * 3_000
+        } else {
+            ASK_AGAIN_MS
+        };
+        self.asked.is_none() || elapsed(self.asked.max(self.heard), now, wait_ms)
+    }
+
+    pub fn forget_demand(&mut self, now: MonoMs) {
+        self.demand
+            .retain(|_, at| now.0.saturating_sub(at.0) <= DEMAND_MS);
     }
 
     /// The cost of the link, `None` while it is unusable.
@@ -164,7 +200,8 @@ impl<S: RouteSigner> Router<S> {
     }
 
     /// Picks the route neighbors: border nodes and relays first, then the
-    /// cheapest links. A new one is asked for everything it has.
+    /// cheapest links, where one in use has to be clearly beaten. Each is asked
+    /// for everything it has until it sends its routes.
     pub(super) fn designate(&mut self, env: &RouteEnv<'_>) {
         let mut ranked: Vec<(bool, u16, u32)> = self
             .neighbors
@@ -174,7 +211,10 @@ impl<S: RouteSigner> Router<S> {
                     .directory
                     .member(node)
                     .is_some_and(|member| member.role.bits() & PREFERRED_ROLES != 0);
-                let cost = neighbor.cost(env.now).unwrap_or(u16::MAX);
+                let cost = neighbor.cost(env.now).map_or(u16::MAX, |cost| {
+                    let bonus = if neighbor.designated { margin(cost) } else { 0 };
+                    cost.saturating_sub(bonus)
+                });
                 (!preferred, cost, node)
             })
             .collect();
@@ -184,15 +224,18 @@ impl<S: RouteSigner> Router<S> {
             let Some(neighbor) = self.neighbors.get_mut(&node) else {
                 continue;
             };
-            let new = chosen && !neighbor.designated;
+            if chosen && !neighbor.designated {
+                neighbor.next_full = env.now;
+            }
             neighbor.designated = chosen;
-            if !new {
+            if !chosen || !neighbor.unheard(env.now) {
                 continue;
             }
-            neighbor.next_full = env.now;
+            neighbor.asked = Some(env.now);
+            // More than one message can name: take everything, keep those.
             let nodes: Vec<u32> = match &self.subscriptions {
-                Some(nodes) => nodes.iter().copied().collect(),
-                None => Vec::new(),
+                Some(nodes) if nodes.len() <= MAX_REQUESTED => nodes.iter().copied().collect(),
+                _ => Vec::new(),
             };
             let request = Message::Request {
                 summaries: true,
@@ -204,7 +247,7 @@ impl<S: RouteSigner> Router<S> {
     }
 
     /// Every way to `dest` over a usable link that is not demoted for it.
-    fn paths(&self, now: MonoMs, dest: Dest) -> Vec<Path> {
+    pub(super) fn paths(&self, now: MonoMs, dest: Dest) -> Vec<Path> {
         let Some(entry) = self.routes.get(&dest) else {
             return Vec::new();
         };
@@ -256,6 +299,7 @@ impl<S: RouteSigner> Router<S> {
             return;
         };
         let outcome = entry.select(env.now, &paths, mode);
+        self.hops_changed |= entry.moved();
         if outcome.publish {
             self.mark_dirty(dest);
         }

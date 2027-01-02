@@ -68,6 +68,21 @@ pub fn feasible(distance: Option<(u16, u16)>, seqno: u16, metric: u16) -> bool {
         })
 }
 
+/// A source table entry.
+#[derive(Clone, Copy)]
+pub(super) struct Distance {
+    seqno: u16,
+    metric: u16,
+    /// When a route of this seqno was last in use.
+    updated: MonoMs,
+}
+
+impl Distance {
+    pub fn expired(&self, now: MonoMs) -> bool {
+        now.0.saturating_sub(self.updated.0) >= SOURCE_LIFE_MS
+    }
+}
+
 /// What one neighbor last said about a destination.
 #[derive(Clone, Copy)]
 pub(super) struct Candidate {
@@ -93,7 +108,7 @@ pub(super) struct Path {
 }
 
 impl Path {
-    fn key(&self, mode: MetricMode) -> (u16, u16, u32) {
+    pub fn key(&self, mode: MetricMode) -> (u16, u16, u32) {
         match mode {
             MetricMode::Latency => (self.metric, u16::from(self.hops), self.via),
             MetricMode::Hops => (u16::from(self.hops), self.metric, self.via),
@@ -163,31 +178,43 @@ pub(super) struct Entry {
     /// When an announcement with a newer seqno last arrived (§10.8).
     pub advanced: Option<MonoMs>,
     selected: Option<Route>,
-    /// The source table entry, `(seqno, metric)`, and its last update.
-    distance: Option<(u16, u16, MonoMs)>,
+    distance: Option<Distance>,
     challenger: Option<(u32, MonoMs)>,
     changes: VecDeque<MonoMs>,
     held_until: MonoMs,
     published: Option<Route>,
     asked: Option<MonoMs>,
     demoted: BTreeMap<u32, Demotion>,
+    /// The next hop at the last selection.
+    settled: Option<u32>,
+    /// When an announcement last went to signature verification.
+    pub verified: Option<MonoMs>,
+    /// From a border node or a relay.
+    pub preferred: bool,
+    /// When traffic was last seen on it, and when an update last was.
+    pub used: Option<MonoMs>,
     pub touched: MonoMs,
 }
 
 impl Entry {
-    pub fn new(now: MonoMs) -> Self {
+    /// `distance` is what the source table still holds for the destination.
+    pub fn new(now: MonoMs, distance: Option<Distance>) -> Self {
         Self {
             announced: VecDeque::new(),
             candidates: BTreeMap::new(),
             advanced: None,
             selected: None,
-            distance: None,
+            distance,
             challenger: None,
             changes: VecDeque::new(),
             held_until: MonoMs::default(),
             published: None,
             asked: None,
             demoted: BTreeMap::new(),
+            settled: None,
+            verified: None,
+            preferred: false,
+            used: None,
             touched: now,
         }
     }
@@ -197,7 +224,18 @@ impl Entry {
     }
 
     pub fn distance(&self) -> Option<(u16, u16)> {
-        self.distance.map(|(seqno, metric, _)| (seqno, metric))
+        self.distance.map(|held| (held.seqno, held.metric))
+    }
+
+    /// What has to outlive the entry.
+    pub fn retire(self) -> Option<Distance> {
+        self.distance
+    }
+
+    /// Whether the next hop is another one than at the last call.
+    pub fn moved(&mut self) -> bool {
+        let hop = self.selected.map(|route| route.next_hop);
+        std::mem::replace(&mut self.settled, hop) != hop
     }
 
     /// The announcement that a compact item of `seqno` refers to.
@@ -227,9 +265,6 @@ impl Entry {
 
     pub fn offer(&mut self, now: MonoMs, via: u32, candidate: Candidate) {
         self.candidates.insert(via, candidate);
-        if let Some((_, _, updated)) = self.distance.as_mut() {
-            *updated = now;
-        }
         self.touched = now;
     }
 
@@ -284,8 +319,8 @@ impl Entry {
             at: now,
         };
         self.demoted.insert(neighbor, demotion);
-        if let Some((_, metric, _)) = self.distance.as_mut() {
-            *metric = 0xffff;
+        if let Some(distance) = self.distance.as_mut() {
+            distance.metric = 0xffff;
         }
         if self
             .selected
@@ -362,12 +397,18 @@ impl Entry {
         {
             self.held_until = MonoMs(now.0.saturating_add(DAMPING_MS));
         }
-        let next = match self.distance {
-            Some((seqno, metric, _)) if seqno == path.seqno => (seqno, metric.min(path.metric)),
-            Some((seqno, metric, _)) if !seqno_newer(path.seqno, seqno) => (seqno, metric),
-            _ => (path.seqno, path.metric),
+        let metric = match self.distance {
+            Some(held) if held.seqno == path.seqno => held.metric.min(path.metric),
+            // A direct link with an older seqno: the entry is left to expire,
+            // or an originator that restarted would stay behind it.
+            Some(held) if !seqno_newer(path.seqno, held.seqno) => return,
+            _ => path.metric,
         };
-        self.distance = Some((next.0, next.1, now));
+        self.distance = Some(Distance {
+            seqno: path.seqno,
+            metric,
+            updated: now,
+        });
     }
 
     /// Whether the route changed enough since it was last published.
@@ -400,10 +441,7 @@ impl Entry {
     pub fn expire(&mut self, now: MonoMs) {
         self.candidates
             .retain(|_, held| now.0.saturating_sub(held.updated.0) < held.lifetime_ms);
-        if self
-            .distance
-            .is_some_and(|(_, _, updated)| now.0.saturating_sub(updated.0) >= SOURCE_LIFE_MS)
-        {
+        if self.distance.is_some_and(|held| held.expired(now)) {
             self.distance = None;
         }
     }
@@ -433,6 +471,10 @@ mod tests {
         }
     }
 
+    fn entry() -> Entry {
+        Entry::new(MonoMs(0), None)
+    }
+
     fn via(entry: &Entry) -> Option<u32> {
         entry.route().map(|route| route.next_hop)
     }
@@ -443,7 +485,7 @@ mod tests {
 
     #[test]
     fn a_cheaper_route_waits_twenty_seconds() {
-        let mut entry = Entry::new(MonoMs(0));
+        let mut entry = entry();
         select(&mut entry, 0, &[path(2, 50, 100, 1)]);
         let both = [path(2, 50, 100, 1), path(3, 40, 80, 1)];
         select(&mut entry, 1_000, &both);
@@ -461,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_lost_route_falls_to_a_feasible_one_or_asks_for_a_new_seqno() {
-        let mut entry = Entry::new(MonoMs(0));
+        let mut entry = entry();
         select(&mut entry, 0, &[path(2, 10, 20, 7)]);
         // Advertised 30 is above the distance of 20: it may be our own route
         // coming back.
@@ -479,7 +521,7 @@ mod tests {
 
     #[test]
     fn demotion_doubles_up_to_ten_minutes_and_resets_the_distance() {
-        let mut entry = Entry::new(MonoMs(0));
+        let mut entry = entry();
         select(&mut entry, 0, &[path(2, 10, 20, 7)]);
         entry.demote(MonoMs(1_000), 2);
         assert_eq!(entry.distance(), Some((7, 0xffff)));
@@ -491,6 +533,39 @@ mod tests {
             entry.demote(MonoMs(at * 1_000_000), 2);
         }
         assert!(!entry.demotes(MonoMs(7_000_000 + 600_000), 2));
+    }
+
+    /// An originator that restarted announces older seqnos than before.
+    #[test]
+    fn a_distance_expires_while_only_infeasible_updates_arrive() {
+        let mut entry = entry();
+        select(&mut entry, 0, &[path(2, 10, 20, 30)]);
+        for at in 1..=18 {
+            let now = MonoMs(at * 10_000);
+            let candidate = Candidate {
+                seqno: 20,
+                metric: 10,
+                hops: 1,
+                updated: now,
+                lifetime_ms: 56_000,
+            };
+            entry.offer(now, 2, candidate);
+            entry.expire(now);
+            select(&mut entry, now.0, &[path(2, 10, 20, 20)]);
+            assert_eq!(via(&entry), (at == 18).then_some(2), "{at}");
+        }
+    }
+
+    #[test]
+    fn an_evicted_entry_keeps_its_distance() {
+        let mut first = entry();
+        select(&mut first, 0, &[path(2, 10, 20, 7)]);
+        let mut again = Entry::new(MonoMs(1_000), first.retire());
+        // This may be our own route coming back.
+        select(&mut again, 1_000, &[path(3, 30, 40, 7)]);
+        assert_eq!(via(&again), None);
+        select(&mut again, 2_000, &[path(3, 30, 40, 8)]);
+        assert_eq!(via(&again), Some(3));
     }
 
     #[test]

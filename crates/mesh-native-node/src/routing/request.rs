@@ -27,8 +27,8 @@ impl<S: RouteSigner> Router<S> {
         let Some(neighbor) = self.neighbors.get_mut(&from) else {
             return;
         };
-        neighbor.subscriber = true;
         if !announcements || nodes.is_empty() {
+            neighbor.subscriber = true;
             // Everything, or a new subscription, at most once a second.
             neighbor.wants = (!nodes.is_empty()).then(|| nodes.iter().copied().collect());
             if !elapsed(neighbor.resent, env.now, 1_000) {
@@ -37,13 +37,13 @@ impl<S: RouteSigner> Router<S> {
             neighbor.resent = Some(env.now);
             neighbor.next_full = env.now;
             for sent in neighbor.out.values_mut() {
-                sent.announced = None;
+                sent.announced = false;
             }
         } else {
             let nodes: BTreeSet<u32> = nodes.iter().copied().collect();
             for (&dest, sent) in &mut neighbor.out {
                 if nodes.contains(&dest.origin()) {
-                    sent.announced = None;
+                    sent.announced = false;
                     neighbor.dirty.insert(dest);
                 }
             }
@@ -158,7 +158,7 @@ impl<S: RouteSigner> Router<S> {
             return;
         };
         if let Some(sent) = neighbor.out.get_mut(&dest) {
-            sent.announced = None;
+            sent.announced = false;
         }
         neighbor.dirty.insert(dest);
         self.send_updates(env);

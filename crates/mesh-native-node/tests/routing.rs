@@ -10,7 +10,8 @@ use std::net::IpAddr;
 
 use mesh_native_graph::{Prefix, Role};
 use mesh_native_node::routing::{
-    advertise_digest, Announcement, Item, Message, RouteDrop, RouteOutput, Subject, Update,
+    advertise_digest, Announcement, Item, Message, RouteDrop, RouteOutput, Router, RouterConfig,
+    Subject, Update,
 };
 use net::{Key, Net, NETWORK, UNIX};
 
@@ -230,13 +231,14 @@ fn only_the_originator_can_announce_a_node() {
     assert_eq!(dropped(&net, RouteDrop::BadSignature), 2);
     offer(&mut net, announcement(3, 10, UNIX - 4_000, 3), 20, 1);
     assert_eq!(dropped(&net, RouteDrop::Stale), 1);
+    // Both the announcement and the item of a node outside the graph.
     offer(&mut net, announcement(77, 10, UNIX, 77), 20, 1);
-    assert_eq!(dropped(&net, RouteDrop::Unauthorized), 1);
+    assert_eq!(dropped(&net, RouteDrop::Unauthorized), 2);
     // A full node may not summarize.
     let subject = Subject::Summary(summary(30));
     let claimed = Announcement::sign(&NETWORK, 3, (10, UNIX as u32), subject, &Key::of(3));
     offer(&mut net, claimed, 20, 1);
-    assert_eq!(dropped(&net, RouteDrop::Unauthorized), 2);
+    assert_eq!(dropped(&net, RouteDrop::Unauthorized), 3);
     assert_eq!(net.hop(1, 3), None);
 
     offer(&mut net, announcement(3, 10, UNIX, 3), 2, 1);
@@ -260,6 +262,55 @@ fn sixteen_invalid_announcements_pause_the_session() {
     offer(&mut net, announcement(3, 10, UNIX, 3), 20, 1);
     assert_eq!(dropped(&net, RouteDrop::Paused), 1);
     assert_eq!(net.hop(1, 3), None);
+}
+
+/// An originator can sign any number of valid announcements.
+#[test]
+fn one_destination_takes_one_verification_a_second() {
+    let mut net = listener();
+    offer(&mut net, announcement(3, 10, UNIX, 3), 20, 1);
+    offer(&mut net, announcement(3, 11, UNIX + 1, 3), 20, 1);
+    assert_eq!(dropped(&net, RouteDrop::RateLimited), 1);
+    assert_eq!(net.routers[&1].route(3).unwrap().seqno, 10);
+    net.now += 1_000;
+    offer(&mut net, announcement(3, 11, UNIX + 1, 3), 20, 1);
+    assert_eq!(net.routers[&1].route(3).unwrap().seqno, 11);
+}
+
+/// Members of a newer graph are no offence of the neighbor.
+#[test]
+fn unknown_members_do_not_pause_a_session() {
+    let mut net = listener();
+    for node in 100..120 {
+        offer(&mut net, announcement(node, 10, UNIX, node), 20, 1);
+    }
+    offer(&mut net, announcement(3, 10, UNIX, 3), 20, 1);
+    assert_eq!(dropped(&net, RouteDrop::Paused), 0);
+    assert_eq!(net.hop(1, 3), Some(2));
+}
+
+/// 2 has more neighbors than it designates, so 5 is only a subscriber there.
+#[test]
+fn a_restarted_neighbor_is_asked_for_its_routes_again() {
+    let config = RouterConfig {
+        route_neighbors: 1,
+        ..RouterConfig::DESKTOP
+    };
+    let mut net = Net::full(&[1, 2, 5]);
+    let restart = |net: &mut Net| {
+        let router = Router::new(2, Role::Full, config, Key::of(2));
+        net.routers.insert(2, router);
+        net.connect(1, 2, 10);
+        net.connect(2, 5, 40);
+    };
+    restart(&mut net);
+    net.run_for(60_000);
+    assert_eq!(net.hop(5, 1), Some(2));
+    restart(&mut net);
+    net.run_for(70_000);
+    assert_eq!(net.hop(5, 1), Some(2));
+    net.run_for(120_000);
+    assert_eq!(net.hop(5, 1), Some(2));
 }
 
 #[test]
