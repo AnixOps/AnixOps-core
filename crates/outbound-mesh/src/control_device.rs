@@ -9,9 +9,11 @@ use serde_json::{json, Map, Value};
 use crate::region::directory::RegionSection;
 
 mod configuration;
+#[cfg(feature = "mesh-native")]
 mod native;
 mod report;
 
+#[cfg(feature = "mesh-native")]
 pub use native::{
     endpoint_path, native_content, parse_graph_notice, parse_native_head, parse_native_parameters,
     NativeCertificate, NativeContent, NativeFailure, NativeGraph, NativePath, NativePeer,
@@ -53,7 +55,9 @@ pub struct Endpoint {
     success: u16,
     refused: &'static [u16],
     conflict_refuses_credential: bool,
+    #[cfg(feature = "mesh-native")]
     pending: Option<u16>,
+    #[cfg(feature = "mesh-native")]
     bodyless: bool,
 }
 
@@ -65,6 +69,7 @@ pub enum Reply {
     CredentialRefused,
     Refused,
     /// What was asked for is not ready yet; ask again later.
+    #[cfg(feature = "mesh-native")]
     Pending,
     Unexpected,
 }
@@ -77,12 +82,15 @@ impl Endpoint {
             success,
             refused: &[],
             conflict_refuses_credential: false,
+            #[cfg(feature = "mesh-native")]
             pending: None,
+            #[cfg(feature = "mesh-native")]
             bodyless: false,
         }
     }
 
     /// Whether the request carries a body.
+    #[cfg(feature = "mesh-native")]
     pub fn sends_body(self) -> bool {
         self.method == "POST" && !self.bodyless
     }
@@ -91,6 +99,7 @@ impl Endpoint {
         match status {
             status if status == self.success => Reply::Success,
             401 => Reply::CredentialRefused,
+            #[cfg(feature = "mesh-native")]
             status if self.pending == Some(status) => Reply::Pending,
             409 if self.conflict_refuses_credential => Reply::CredentialRefused,
             status if self.refused.contains(&status) => Reply::Refused,

@@ -2,16 +2,24 @@
 //! (spec §8.3.1) and the members the native protocol reaches, with whom the
 //! compatibility protocol would be a downgrade (`mesh-native.md` §13.3).
 
+//!
+//! The native protocol's half needs the `mesh-native` feature.
+
+#[cfg(feature = "mesh-native")]
 use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::secure::handshake::HandshakeError;
 use crate::secure::noise::LEN;
+#[cfg(feature = "mesh-native")]
 use crate::secure::session::Namespace;
 
-use super::{CloseReason, Node};
+#[cfg(feature = "mesh-native")]
+use super::CloseReason;
+use super::Node;
 
 impl Node {
+    #[cfg(feature = "mesh-native")]
     /// The admission interface of the native protocol: the compatibility
     /// static keys of the members that have it, as this node does (from
     /// `mesh-native-host`'s plane selection). Empty, the default, changes
@@ -47,6 +55,7 @@ impl Node {
         self.revalidate_registrations(now);
     }
 
+    #[cfg(feature = "mesh-native")]
     /// How many compatibility handshakes or connections were refused as
     /// downgrades, and the peer of the last one since the set last changed,
     /// for the status reason `downgrade_refused`.
@@ -55,11 +64,15 @@ impl Node {
     }
 
     /// Counts `error` if it is a refused downgrade.
+    #[cfg(feature = "mesh-native")]
     pub(super) fn note_downgrade(&mut self, error: HandshakeError) {
         if let HandshakeError::Downgrade(peer) = error {
             self.downgrades = (self.downgrades.0.saturating_add(1), Some(peer));
         }
     }
+
+    #[cfg(not(feature = "mesh-native"))]
+    pub(super) fn note_downgrade(&mut self, _error: HandshakeError) {}
 
     /// The last peer refused because its static key is off the native key
     /// list (spec §8.3.1 rule 5), for the status reason `peer_not_native`.

@@ -432,6 +432,7 @@ epoch 和确认只保留在组网引擎存活期间。引擎重启后，调用�
 规则见 [`mesh-native.md`](../protocols/mesh-native.md) §2.9、§13.9；字段、命令、失败码与样例以 anix-control `docs/design/mesh-regions/agent-contract.md` 第 7 节和 `contracts/agent/v1/mesh-native.json` 为准，内核测试引用同一份样例。
 
 - 能力名 `mesh_native_protocol_v1`：anixcore 列在 `GET /v1/status` 的 `features`，嵌入式引擎列在 `capabilities.mesh_features`。只在编入 cargo feature `mesh-native` 且运行时允许时列出。`mesh_native_keys` 指兼容协议的准入清单，与它无关。
+- `outbound-mesh` 的原生协议部分（设备契约的 `native` 节与接口、防降级）只在 `mesh-native` 下编译；`node-import/control-device-codec` 开启它（嵌入式引擎的 `mesh` 随之开启），独立的 `anixops-mesh` 不带（OpenWrt 软件包体积预算）。直接调用 `Node::set_native_peers` 的使用方须开启 `outbound-mesh/mesh-native`。
 - 受管网络项增加 `native` 节；未列出能力的内核照旧因未知字段拒绝整份配置。网络项的其余字段不变。
 - 状态 `active` 期间，同一网络项里的 `secret` 与 `native_keys` 只保存，不启动兼容平面；只有显式的 `"state": "off"` 恢复它。
 - 状态见 [`mesh-status.md`](mesh-status.md)「原生协议状态」。

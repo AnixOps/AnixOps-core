@@ -56,6 +56,11 @@ outbound = ["runtime", "dep:engine-outbound", "dep:smoltcp"]
 # builds leave it off until interop case I22 passes; the mesh-e2e and
 # mesh-interop builds turn it on.
 profile-auto-address = []
+# The native mesh protocol's parts of this crate (`docs/protocols/mesh-native.md`):
+# the device contract's `native` section, routes and status, and the refusal of
+# downgrades (§13.3). Off in the standalone `anixops-mesh`, which does not ship
+# it and has a size budget; `node-import/control-device-codec` turns it on.
+mesh-native = []
 # Test helpers for dependent crates' tests; never enable in a release build.
 test-support = ["runtime"]
 

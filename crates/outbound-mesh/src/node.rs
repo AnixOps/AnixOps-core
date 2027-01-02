@@ -429,6 +429,7 @@ pub struct Node {
     not_native: Option<(u32, Instant)>,
     /// Refused downgrades (`mesh-native.md` §13.3): how many, and of whom
     /// the last one was.
+    #[cfg(feature = "mesh-native")]
     downgrades: (u64, Option<u32>),
     /// The last handshake that did not complete, or unencrypted traffic
     /// refused (spec §5.2 rule 6, §7.6).
@@ -770,6 +771,7 @@ impl Node {
             cipher: settings.cipher,
             trusted_keys: Vec::new(),
             native_keys: admitted_keys(&settings),
+            #[cfg(feature = "mesh-native")]
             native_peers: BTreeSet::new(),
         };
         let routes = RouteTable::new(&settings);
@@ -826,6 +828,7 @@ impl Node {
             duplicate_id: false,
             sync_oversize: SyncOversize::default(),
             not_native: None,
+            #[cfg(feature = "mesh-native")]
             downgrades: (0, None),
             refusal: None,
             refusals: 0,
@@ -2082,6 +2085,7 @@ impl Node {
                 self.drop_relay(from);
             }
             // The member got the native protocol since msg1.
+            #[cfg(feature = "mesh-native")]
             Err(error @ HandshakeError::Downgrade(_)) => {
                 self.note_downgrade(error);
                 self.counters.dropped += 1;

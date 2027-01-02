@@ -18,6 +18,7 @@
 //! secret under this node's ID is an ID conflict
 //! ([`HandshakeError::IdConflict`]).
 
+#[cfg(feature = "mesh-native")]
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -60,6 +61,7 @@ pub struct Local {
     /// protocol (`docs/protocols/mesh-native.md` §13.3): the compatibility
     /// protocol is refused with them, whatever else they prove. Empty
     /// unless the network's native protocol is on.
+    #[cfg(feature = "mesh-native")]
     pub native_peers: BTreeSet<[u8; LEN]>,
 }
 
@@ -104,6 +106,7 @@ pub enum HandshakeError {
     /// Node ID `.0` holds a key of [`Local::native_peers`]: both ends have
     /// the native protocol, so this one is a downgrade (`mesh-native.md`
     /// §13.3).
+    #[cfg(feature = "mesh-native")]
     Downgrade(u32),
 }
 
@@ -160,7 +163,9 @@ fn expected_key(
 /// Spec §8.3.1: in a managed network the peer's authenticated static key
 /// must be on the native key list. Before that, `mesh-native.md` §13.3: it
 /// must not belong to a member the native protocol reaches.
+#[cfg_attr(not(feature = "mesh-native"), allow(unused_variables))]
 fn admit(local: &Local, peer_id: u32, peer_static: &[u8; LEN]) -> Result<(), HandshakeError> {
+    #[cfg(feature = "mesh-native")]
     if local.native_peers.contains(peer_static) {
         return Err(HandshakeError::Downgrade(peer_id));
     }
@@ -790,6 +795,7 @@ mod tests {
             cipher,
             trusted_keys: Vec::new(),
             native_keys: None,
+            #[cfg(feature = "mesh-native")]
             native_peers: BTreeSet::new(),
         }
     }
@@ -1357,6 +1363,7 @@ mod tests {
         assert_eq!(at_b.get(&b_key).unwrap().connections(), 0);
     }
 
+    #[cfg(feature = "mesh-native")]
     #[test]
     fn two_native_members_are_refused_on_both_sides_of_both_handshakes() {
         let pair = || {
@@ -1392,6 +1399,7 @@ mod tests {
         assert_eq!(answer.err(), Some(HandshakeError::Downgrade(1)));
     }
 
+    #[cfg(feature = "mesh-native")]
     #[test]
     fn another_member_of_the_set_changes_nothing() {
         let mut pair = Pair::new(

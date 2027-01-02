@@ -653,8 +653,7 @@ fn open_counted(
     }
 }
 
-/// Checks, decrypts and decompresses; a session failure is returned
-/// uncounted.
+/// Checks, decrypts and decompresses; a session failure is returned uncounted.
 fn open_deferred(
     crypto: &mut Crypto<'_>,
     neighbour: u32,
@@ -1134,6 +1133,7 @@ mod tests {
             cipher: Cipher::Aes128Gcm,
             trusted_keys: Vec::new(),
             native_keys: None,
+            #[cfg(feature = "mesh-native")]
             native_peers: Default::default(),
         }
     }

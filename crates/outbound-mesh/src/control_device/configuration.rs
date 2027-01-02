@@ -7,9 +7,10 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::{json, Map, Value};
 
+#[cfg(feature = "mesh-native")]
+use super::{native, NATIVE_PROTOCOL_FEATURE};
 use super::{
-    native, valid_region_code, Rejection, MAX_ANSWER, NATIVE_PROTOCOL_FEATURE,
-    REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE,
+    valid_region_code, Rejection, MAX_ANSWER, REGION_PROBE_FEATURE, REGION_REQUEST_FEATURE,
 };
 use crate::config::RegionInfoConfig;
 use crate::region::directory::Directory;
@@ -220,6 +221,7 @@ pub struct ReplySections {
     /// `mesh_region_info`: the network's display metadata.
     region_info: bool,
     /// `mesh_native_protocol_v1`: the network's `native` section.
+    #[cfg(feature = "mesh-native")]
     native: bool,
 }
 
@@ -230,6 +232,7 @@ impl ReplySections {
             region: features.contains(&REGION_PROBE_FEATURE),
             region_request: features.contains(&REGION_REQUEST_FEATURE),
             region_info: features.contains(&"mesh_region_info"),
+            #[cfg(feature = "mesh-native")]
             native: features.contains(&NATIVE_PROTOCOL_FEATURE),
         }
     }
@@ -254,6 +257,7 @@ pub(super) fn object<'a>(
                 "region" => "region",
                 "region_request" => "region_request",
                 "region_info" => "region_info",
+                #[cfg(feature = "mesh-native")]
                 "native" => "native",
                 "host_groups" => "host_groups",
                 "takeover" => "takeover",
@@ -368,6 +372,7 @@ fn networks(value: &Value, path: &str, sections: ReplySections) -> Result<Vec<Ne
     if sections.region_info {
         optional.push("region_info");
     }
+    #[cfg(feature = "mesh-native")]
     if sections.native {
         optional.push("native");
     }
@@ -434,6 +439,7 @@ fn networks(value: &Value, path: &str, sections: ReplySections) -> Result<Vec<Ne
                 )
             })?;
         }
+        #[cfg(feature = "mesh-native")]
         if let Some(section) = fields.get("native") {
             let role = fields.get("role").and_then(Value::as_str);
             native::check_section(section, role, &format!("{at}.native"))?;
@@ -458,6 +464,7 @@ pub struct Sections {
     address_allocations: bool,
     native_keys: bool,
     /// `mesh_native_protocol_v1`: the `native` section.
+    #[cfg(feature = "mesh-native")]
     native: bool,
 }
 
@@ -470,6 +477,7 @@ impl Sections {
             region_info: features.contains(&"mesh_region_info"),
             address_allocations: features.contains(&crate::address_allocations::FEATURE),
             native_keys: features.contains(&"mesh_native_keys"),
+            #[cfg(feature = "mesh-native")]
             native: features.contains(&NATIVE_PROTOCOL_FEATURE),
         }
     }
@@ -489,6 +497,7 @@ pub fn kernel_config(n: &Network, sections: Sections) -> Result<Map<String, Valu
             "managed networks require mesh_native_keys",
         ));
     }
+    #[cfg(feature = "mesh-native")]
     if !sections.native && native_active(n) {
         return Err(Rejection::new(
             "network.native",
@@ -498,6 +507,7 @@ pub fn kernel_config(n: &Network, sections: Sections) -> Result<Map<String, Valu
     Ok(project_kernel_config(n, sections))
 }
 
+#[cfg(feature = "mesh-native")]
 fn native_active(n: &Network) -> bool {
     n.get("native")
         .and_then(|native| native.get("state"))
@@ -561,6 +571,7 @@ fn project_kernel_config(n: &Network, sections: Sections) -> Map<String, Value> 
     }
     // An `active` section is always kept, so that a kernel that cannot run
     // it refuses the configuration instead of using the compatible protocol.
+    #[cfg(feature = "mesh-native")]
     if sections.native || native_active(n) {
         if let Some(native) = n.get("native") {
             config.insert("native".to_owned(), native.clone());

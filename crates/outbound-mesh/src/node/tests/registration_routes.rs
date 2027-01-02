@@ -150,6 +150,7 @@ fn removing_admission_and_withdrawing_revoke_before_returning() {
     assert!(!has_registration(&net, 3, admitted));
 }
 
+#[cfg(feature = "mesh-native")]
 /// `mesh-native.md` §13.3: once both ends have the native protocol the
 /// compatibility connection closes and does not come back.
 #[test]
