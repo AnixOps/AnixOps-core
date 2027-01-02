@@ -556,7 +556,14 @@ impl EmbeddedRuntime {
     /// other request.
     pub fn control_json(&self, request: &[u8]) -> Result<Vec<u8>, RuntimeError> {
         let mesh = cfg!(feature = "mesh") && self.config.allow_mesh;
-        if let Some(answer) = feature_control(request, mesh) {
+        // The native protocol also needs a directory for its state and a
+        // tunnel that takes managed networks (routed, not WireGuard).
+        let native = cfg!(feature = "mesh-native")
+            && mesh
+            && self.config.mesh_state_dir.is_some()
+            && self.routed.is_some()
+            && matches!(self.engine, Engine::Stack(_));
+        if let Some(answer) = feature_control(request, mesh, native) {
             return answer;
         }
         #[cfg(feature = "mesh")]
@@ -771,6 +778,11 @@ pub const MESH_CONFIG_FEATURES: &[&str] = &[
     "mesh_auto_address",
 ];
 
+/// Listed in `capabilities.mesh_features` after [`MESH_CONFIG_FEATURES`] by a
+/// running instance that takes the `native` section: built with `mesh-native`,
+/// `allow_mesh`, a `mesh_state_dir` and a routed stack tunnel.
+pub const MESH_NATIVE_FEATURE: &str = "mesh_native_protocol_v1";
+
 /// Config sections a local proxy host may accept while staging a network.
 pub(crate) const LOCAL_PROXY_MESH_SECTIONS: &[(&str, &str)] =
     &[("region_info", "mesh_region_info")];
@@ -831,7 +843,8 @@ pub const MESH_COMMANDS: &[&str] = &[];
 /// commands: the VPN runtime does when the engine is built with the `mesh`
 /// feature and its config sets `allow_mesh`. A runtime without active mesh
 /// answers every `mesh_*` command with `unsupported` here.
-/// `mesh_features` is [`MESH_CONFIG_FEATURES`] (config sections only) and
+/// `mesh_features` is [`MESH_CONFIG_FEATURES`] (config sections only), with
+/// [`MESH_NATIVE_FEATURE`] when `native`, and
 /// `mesh_commands` is [`MESH_COMMANDS`] when `mesh` is true; both are empty
 /// otherwise. `None` for any other request.
 ///
@@ -842,14 +855,18 @@ pub const MESH_COMMANDS: &[&str] = &[];
 /// A command name written with JSON escapes (`"capabilit\u0069es"`) is not
 /// guaranteed to be recognised: the byte test only finds it when the plain
 /// name also appears elsewhere in the request.
-pub(crate) fn feature_control(request: &[u8], mesh: bool) -> Option<Result<Vec<u8>, RuntimeError>> {
-    feature_control_with_mesh_adapter(request, mesh, None)
+pub(crate) fn feature_control(
+    request: &[u8],
+    mesh: bool,
+    native: bool,
+) -> Option<Result<Vec<u8>, RuntimeError>> {
+    feature_control_with_mesh_adapter(request, mesh, native, None)
 }
 
 #[cfg(feature = "local-proxy")]
 pub(crate) fn local_proxy_feature_control(request: &[u8]) -> Option<Result<Vec<u8>, RuntimeError>> {
     // Existing listeners have no in-process staging host, even with allow_mesh.
-    feature_control_with_mesh_adapter(request, false, None)
+    feature_control_with_mesh_adapter(request, false, false, None)
 }
 
 /// Supplied by the current user connection's in-process staging host once it
@@ -933,6 +950,7 @@ fn mesh_adapter_requested(request: &[u8]) -> bool {
 fn feature_control_with_mesh_adapter(
     request: &[u8],
     mesh: bool,
+    native: bool,
     host: Option<&LocalProxyMeshCapabilities<'_>>,
 ) -> Option<Result<Vec<u8>, RuntimeError>> {
     let adapter = host.and_then(|host| Some((host, host.status()?)));
@@ -953,13 +971,16 @@ fn feature_control_with_mesh_adapter(
         if request.len() > control::MAX_REQUEST_LEN {
             return None;
         }
-        let (mesh_features, mesh_commands) = if let Some((host, _)) = active_host {
-            (host.mesh_features, host.mesh_commands)
+        let (mut mesh_features, mesh_commands) = if let Some((host, _)) = active_host {
+            (host.mesh_features.to_vec(), host.mesh_commands)
         } else if mesh {
-            (MESH_CONFIG_FEATURES, MESH_COMMANDS)
+            (MESH_CONFIG_FEATURES.to_vec(), MESH_COMMANDS)
         } else {
-            (&[][..], &[][..])
+            (Vec::new(), &[][..])
         };
+        if native && mesh && active_host.is_none() {
+            mesh_features.push(MESH_NATIVE_FEATURE);
+        }
         let mut capabilities = serde_json::json!({
             "mesh": mesh,
             "mesh_features": mesh_features,
@@ -1011,8 +1032,25 @@ mod feature_control_tests {
     const MANAGEMENT: [&str; 2] = [r#"{"cmd":"mesh_status"}"#, r#"{"cmd":"mesh_leave"}"#];
 
     fn ask(request: &str, mesh: bool) -> Option<Value> {
-        feature_control(request.as_bytes(), mesh)
+        feature_control(request.as_bytes(), mesh, false)
             .map(|answer| serde_json::from_slice(&answer.unwrap()).unwrap())
+    }
+
+    #[test]
+    fn the_native_protocol_is_listed_only_for_an_instance_that_takes_it() {
+        let listed = |mesh, native| {
+            let request = br#"{"cmd":"capabilities"}"#;
+            let answer = feature_control(request, mesh, native).unwrap().unwrap();
+            let answer: Value = serde_json::from_slice(&answer).unwrap();
+            let features = answer["capabilities"]["mesh_features"].clone();
+            features
+                .as_array()
+                .unwrap()
+                .contains(&json!("mesh_native_protocol_v1"))
+        };
+        assert!(listed(true, true));
+        assert!(!listed(true, false));
+        assert!(!listed(false, true));
     }
 
     fn host() -> LocalProxyMeshCapabilities<'static> {
@@ -1027,7 +1065,7 @@ mod feature_control_tests {
     }
 
     fn ask_host(request: &str, host: &LocalProxyMeshCapabilities<'_>) -> Option<Value> {
-        feature_control_with_mesh_adapter(request.as_bytes(), false, Some(host))
+        feature_control_with_mesh_adapter(request.as_bytes(), false, false, Some(host))
             .map(|answer| serde_json::from_slice(&answer.unwrap()).unwrap())
     }
 
@@ -1036,6 +1074,13 @@ mod feature_control_tests {
     fn mesh_commands_are_the_engines_plus_the_staged_answers() {
         let mut expected = outbound_mesh::outbound::control::COMMANDS.to_vec();
         expected.splice(2..2, ["mesh_confirm", "mesh_abort"]);
+        #[cfg(feature = "mesh-native")]
+        expected.extend([
+            "mesh_native_request",
+            "mesh_native_certificate",
+            "mesh_native_graph_wanted",
+            "mesh_native_graph_apply",
+        ]);
         assert_eq!(MESH_COMMANDS, expected);
     }
 

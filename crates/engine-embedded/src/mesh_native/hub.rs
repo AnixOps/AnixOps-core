@@ -175,8 +175,8 @@ impl Entry {
             self.failure = failure("engine_stopped", &error.to_string());
             return;
         }
-        if let Some(what) = unsupported(&self.settings) {
-            self.failure = failure("unsupported", what);
+        // `status` reports it.
+        if unsupported(&self.settings).is_some() {
             return;
         }
         self.path = path_generation();
@@ -215,12 +215,17 @@ impl Entry {
 
     async fn status(&self) -> NativeStatus {
         let mut status = self.network.status().await;
+        // While preparing too, so that Control does not switch a network to
+        // a plane that would not carry it (agent contract §7.3).
+        let unsupported =
+            unsupported(&self.settings).and_then(|what| failure("feature_unsupported", what));
         if !self.active {
             status.state = NativeState::Preparing;
-        } else if let Some(failure) = &self.failure {
+        } else if let Some(failure) = self.failure.as_ref().or(unsupported.as_ref()) {
             status.state = NativeState::Failed;
             status.failure = Some(failure.clone());
         }
+        status.failure = unsupported.or(status.failure);
         status
     }
 }

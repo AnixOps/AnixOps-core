@@ -106,7 +106,7 @@
 
 ## 原生协议
 
-`mesh-native-e2e.yml` 用 feature `mesh-native` 构建的 `anixcore`（发布版不带）跑 `native.py`：经管理接口下发 `native` 节、证书与网络图，`native_signer.py` 代替面板签发（编码器是 `mesh-native-graph` 向量的 Python 参考实现，CA 密钥是公开的测试标签）。不在场景表内，不进 `mesh-e2e` 的结果；改动相关路径的 PR 触发，不是必需检查。
+`mesh-native-e2e.yml` 跑默认构建（含 feature `mesh-native`）的 `anixcore`，`native.py` 先核对 `mesh_native_protocol_v1` 已列出、未下发 `native` 节时原生协议不启动，再：经管理接口下发 `native` 节、证书与网络图，`native_signer.py` 代替面板签发（编码器是 `mesh-native-graph` 向量的 Python 参考实现，CA 密钥是公开的测试标签）。不在场景表内，不进 `mesh-e2e` 的结果；改动相关路径的 PR 触发，不是必需检查。
 
 | 场景 | 拓扑 | 通过条件 |
 |---|---|---|

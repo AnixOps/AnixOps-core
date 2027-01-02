@@ -249,6 +249,12 @@ mod tests {
     #[cfg(not(feature = "profile-auto-address"))]
     const AUTO_ADDRESS_MESH_FEATURES: &[&str] = &[];
 
+    /// Listed last, by a build with the `mesh-native` feature (the default).
+    #[cfg(feature = "mesh-native")]
+    const NATIVE_MESH_FEATURES: &[&str] = &["mesh_native_protocol_v1"];
+    #[cfg(not(feature = "mesh-native"))]
+    const NATIVE_MESH_FEATURES: &[&str] = &[];
+
     #[test]
     fn a_node_with_the_default_switches_lists_every_default_on_feature() {
         let mut config: NodeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
@@ -269,6 +275,7 @@ mod tests {
         expected.extend_from_slice(BASE_MESH_FEATURES);
         expected.extend_from_slice(DEFAULT_ON_MESH_FEATURES);
         expected.extend_from_slice(AUTO_ADDRESS_MESH_FEATURES);
+        expected.extend_from_slice(NATIVE_MESH_FEATURES);
         assert_eq!(node.features(), expected);
         let status = node.mesh_state().unwrap();
         assert!(status.networks.is_empty());
@@ -290,6 +297,7 @@ mod tests {
         let mut expected = node_runtime::FEATURES.to_vec();
         expected.extend_from_slice(BASE_MESH_FEATURES);
         expected.extend_from_slice(AUTO_ADDRESS_MESH_FEATURES);
+        expected.extend_from_slice(NATIVE_MESH_FEATURES);
         assert_eq!(node.features(), expected);
         drop(node);
 
