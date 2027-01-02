@@ -118,19 +118,25 @@ fn an_engine_runs_over_the_packet_port_until_the_plane_is_given_up() {
 fn generation(rows: &[(&str, &str)]) -> Vec<u8> {
     let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
     let row = |(id, state): &(&str, &str)| {
-        json!({"id": id, "config": {
-            "config_version": 1,
-            "network": {"name": id, "secret": "0123456789abcdef", "kind": "managed"},
-            "node": {"address": "10.150.0.7/16", "role": "access", "instance_id": "test"},
-            "peers": [{ "server": "peer.example", "port": 40000 }],
-            "native": {
+        // `off` has no other field (agent contract §7).
+        let native = if *state == "off" {
+            json!({"state": state})
+        } else {
+            json!({
                 "state": state,
                 "network_id": NETWORK,
                 "ca_key_hash": "07".repeat(32),
                 "listen_port": 0,
                 "static_private_key": key,
                 "sign_private_key": key,
-            },
+            })
+        };
+        json!({"id": id, "config": {
+            "config_version": 1,
+            "network": {"name": id, "secret": "0123456789abcdef", "kind": "managed"},
+            "node": {"address": "10.150.0.7/16", "role": "access", "instance_id": "test"},
+            "peers": [{ "server": "peer.example", "port": 40000 }],
+            "native": native,
         }})
     };
     let rows: Vec<Value> = rows.iter().map(row).collect();
