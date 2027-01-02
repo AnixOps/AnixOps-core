@@ -37,7 +37,7 @@ fn settings() -> MeshSettings {
         "config_version": 1,
         "network": {"name": "cn", "secret": "0123456789abcdef", "kind": "managed"},
         "node": {"address": "10.150.0.7/16", "role": "full"},
-        "peers": [],
+        "peers": [{ "server": "peer.example", "port": 40000 }],
     }))
     .unwrap();
     config.validate().unwrap()

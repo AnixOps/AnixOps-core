@@ -121,7 +121,7 @@ fn accepted_subnets_and_system_routes_limit_what_is_routed() {
         "node": {"address": "10.150.0.7/16", "role": "full"},
         "subnets": {"accept": ["10.20.0.0/16"]},
         "routing": {"policy": "latency", "system_routes": ["10.20.1.0/24"]},
-        "peers": [],
+        "peers": [{ "server": "peer.example", "port": 40000 }],
     }))
     .unwrap();
     let policy = Policy::of(&config.validate().unwrap());
