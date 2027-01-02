@@ -100,10 +100,7 @@ mod linux {
                 requests.extend_from_slice(&chunk[..length]);
                 while let Some(end) = requests.iter().position(|&byte| byte == b'\n') {
                     let request: Vec<u8> = requests.drain(..=end).collect();
-                    match runtime.control_json(&request[..end]) {
-                        Ok(reply) => answer(&reply)?,
-                        Err(error) => return Err(error.into()),
-                    }
+                    answer(&runtime.control_json(&request[..end])?)?;
                 }
             }
         }
