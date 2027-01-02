@@ -164,6 +164,10 @@ impl ManagedMesh {
             .flatten();
         if let Some(manifest) = manifest {
             staged = stage(manifest, &adopted)?;
+            if staged.is_none() {
+                // The graph in use is the delivered one again.
+                self.with_entry(&target.tag, |entry| entry.graph_rejected = false);
+            }
         }
         if let Some(staged) = staged.as_mut() {
             for page in pages {
@@ -343,6 +347,8 @@ fn entry_failure(entry: &Entry) -> Option<NativeFailure> {
         failure("feature_unsupported", feature)
     } else if entry.graph_rejected {
         failure("graph_rejected", "")
+    } else if entry.unsaved {
+        failure("state_unwritable", "")
     } else {
         None
     }
@@ -400,13 +406,18 @@ fn entry_status(entry: &Entry, running: Option<NativeStatus>) -> NativeStatus {
     }
 }
 
+/// What is delivered waits for a replacement in progress, which may outlive
+/// its request: an engine that is starting reads the same state.
 impl NativeControl for ManagedMesh {
     fn set_sections(&self, sections: BTreeMap<String, NativeSection>) {
-        *lock(&self.inner.native.sections) = sections;
+        *lock(&self.inner.native.delivered) = sections;
     }
 
     fn request(&self, parameters: NativeParameters) -> BoxFuture<'_, Result<Vec<u8>, NativeError>> {
-        Box::pin(self.take_request(parameters))
+        Box::pin(async move {
+            let _turn = self.inner.applying.lock().await;
+            self.take_request(parameters).await
+        })
     }
 
     fn certificate(
@@ -414,7 +425,10 @@ impl NativeControl for ManagedMesh {
         network_id: [u8; 16],
         certificate: Vec<u8>,
     ) -> BoxFuture<'_, Result<NativeDelivery, NativeError>> {
-        Box::pin(self.take_certificate(network_id, certificate))
+        Box::pin(async move {
+            let _turn = self.inner.applying.lock().await;
+            self.take_certificate(network_id, certificate).await
+        })
     }
 
     fn graph(
@@ -423,7 +437,10 @@ impl NativeControl for ManagedMesh {
         manifest: Option<Vec<u8>>,
         pages: Vec<Vec<u8>>,
     ) -> BoxFuture<'_, Result<NativeGraphState, NativeError>> {
-        Box::pin(self.take_graph(network_id, manifest, pages))
+        Box::pin(async move {
+            let _turn = self.inner.applying.lock().await;
+            self.take_graph(network_id, manifest, pages).await
+        })
     }
 
     fn status(&self) -> BoxFuture<'_, BTreeMap<String, NativeStatus>> {

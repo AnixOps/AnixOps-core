@@ -78,16 +78,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use self::bridging::ApplyGuard;
-use self::bridging::Bridging;
-use self::host::group_alert;
-use self::host::host_side;
-use self::host::update_groups;
-use self::host::HostAlerts;
-use self::host::HostHold;
-use self::identity::create_private_dir;
-use self::identity::instance_id;
+use self::bridging::{ApplyGuard, Bridging};
+use self::host::{group_alert, host_side, update_groups, HostAlerts, HostHold};
 pub use self::identity::valid_instance_id;
+use self::identity::{create_private_dir, instance_id};
 #[cfg(target_os = "linux")]
 use self::interface::forwarding_interface;
 use self::report::network_status;
@@ -249,6 +243,7 @@ struct Inner {
     #[cfg(target_os = "linux")]
     legacy_forwarding_enabled: AtomicBool,
     bridging: Arc<Bridging>,
+    #[cfg(feature = "mesh-native")]
     native: native::Planes,
     /// Held by the task that replaces the networks, not by the request:
     /// a request that times out does not let the next one start while
@@ -391,7 +386,8 @@ impl ManagedMesh {
                 #[cfg(target_os = "linux")]
                 legacy_forwarding_enabled: AtomicBool::new(false),
                 bridging: Arc::new(bridging),
-                native: Default::default(),
+                #[cfg(feature = "mesh-native")]
+                native: native::Planes::default(),
                 applying: tokio::sync::Mutex::new(()),
                 previous: Mutex::new(None),
                 routes: HostRoutes::default(),
@@ -1022,6 +1018,7 @@ impl ManagedMesh {
         backbone: Option<ManagedBackbone>,
         pairs: Vec<outbound_mesh::legacy_forwarding::wire::DecodedPair>,
     ) -> BoxFuture<'_, Result<ManagedStatus, ApplyError>> {
+        let sections = native::take_sections(&self.inner);
         if !pairs.is_empty() && !self.legacy_forwarding_available() {
             return Box::pin(async {
                 Err(ApplyError::Invalid(
@@ -1075,6 +1072,7 @@ impl ManagedMesh {
         Box::pin(async move {
             tokio::spawn(async move {
                 let _turn = inner.applying.lock().await;
+                native::use_sections(&inner, sections);
                 #[cfg(target_os = "linux")]
                 let prepared = {
                     let state = lock(&inner.legacy_forwarding);
@@ -1145,7 +1143,6 @@ impl MeshControl for ManagedMesh {
         if self.legacy_forwarding_available() {
             features.push(outbound_mesh::legacy_forwarding::wire::FEATURE);
         }
-        native::declare(&mut features);
         features
     }
 

@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 
-use outbound_mesh::control_device::NATIVE_PROTOCOL_FEATURE;
 use outbound_mesh::native_control::{self, NativeControl, NativeError, NativeSection};
 use outbound_mesh::status::ManagedStatus;
 use serde_json::{json, Map, Value};
@@ -70,17 +69,19 @@ fn answer<T: serde::Serialize>(value: &T) -> Result<Value, NodeError> {
 }
 
 impl Mesh {
-    /// A section is refused by a mesh that does not list the capability.
+    /// A section is refused by a mesh without a native plane. Having one is
+    /// not listing `mesh_native_protocol_v1`: the control plane sends sections
+    /// only to a kernel that lists it, tests send them to any that has one.
     pub(super) fn check_native(
         &self,
         sections: &BTreeMap<String, NativeSection>,
     ) -> Result<(), NodeError> {
-        if sections.is_empty() || self.features().contains(&NATIVE_PROTOCOL_FEATURE) {
+        if sections.is_empty() || self.control.native().is_some() {
             Ok(())
         } else {
-            Err(NodeError::Mesh(format!(
-                "native: this node does not run the native protocol ({NATIVE_PROTOCOL_FEATURE} is not listed)"
-            )))
+            Err(NodeError::Mesh(
+                "native: this node does not run the native protocol".to_owned(),
+            ))
         }
     }
 
@@ -154,5 +155,41 @@ impl Node {
             }
         }
         view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(kind: &str, native: Value) -> Vec<u8> {
+        let network = json!({
+            "tag": "mesh-cn",
+            "config_version": 1,
+            "network": {"name": "cn", "secret": "0123456789abcdef", "kind": kind},
+            "node": {"address": "10.150.0.5/16", "role": "full"},
+            "peers": [],
+            "native": native,
+        });
+        json!({ "networks": [network] }).to_string().into_bytes()
+    }
+
+    #[test]
+    fn a_native_section_is_checked_and_only_for_managed_networks() {
+        let active = json!({
+            "state": "active",
+            "network_id": "01".repeat(16),
+            "ca_key_hash": "02".repeat(32),
+            "listen_port": 11020,
+        });
+        let request = super::super::parse(&body("managed", active.clone())).unwrap();
+        let NativeSection::Active(network) = request.native["mesh-cn"] else {
+            panic!("not active");
+        };
+        assert_eq!((network.network_id, network.listen_port), ([1; 16], 11020));
+        assert!(super::super::parse(&body("legacy", active.clone())).is_err());
+        let mut unknown = active;
+        unknown["static_private_key"] = json!("");
+        assert!(super::super::parse(&body("managed", unknown)).is_err());
     }
 }

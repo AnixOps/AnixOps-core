@@ -332,6 +332,8 @@ impl Endpoint {
             | Self::PutMesh => LARGE_BODY_LIMIT,
             Self::RemoveUsers(_) | Self::PutNetwork | Self::PutMeshSubnetRoute => SMALL_BODY_LIMIT,
             #[cfg(feature = "mesh-native")]
+            Self::MeshNative(crate::mesh::NativeRoute::Graph) => BODYLESS_LIMIT,
+            #[cfg(feature = "mesh-native")]
             Self::MeshNative(_) => SMALL_BODY_LIMIT,
             Self::Status
             | Self::ListInbounds
@@ -682,9 +684,10 @@ async fn mesh_answer(
 ) -> Result<Response, NodeError> {
     let status = status?;
     #[cfg(feature = "mesh-native")]
-    return Ok(Response::ok(node.mesh_view(&status).await));
+    let body = node.mesh_view(&status).await;
     #[cfg(not(feature = "mesh-native"))]
-    Ok(Response::ok(json!(status)))
+    let body = json!(status);
+    Ok(Response::ok(body))
 }
 
 fn wants_reset(query: &str) -> bool {

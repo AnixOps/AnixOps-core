@@ -1,5 +1,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use outbound_mesh::native_control::NativeControl;
+use outbound_mesh::status::MeshControl;
+
+use super::super::{bridging::Bridging, ManagedMesh};
 use super::*;
 
 /// A state directory that goes with the test.
@@ -71,4 +75,38 @@ fn native_planes_leave_active_only_on_off() {
         .plane()
         .unwrap()
         .is_active());
+}
+
+#[test]
+fn native_state_that_cannot_be_read_gives_way_only_to_off() {
+    let dir = Dir::new();
+    let active = entry(&dir, Some(NativeSection::Active(NETWORK))).unwrap();
+    move_plane(&dir.0, active.wanted, active.requested).unwrap();
+    std::fs::write(dir.0.join("plane"), b"?").unwrap();
+    for section in [
+        None,
+        Some(NativeSection::Preparing(NETWORK)),
+        Some(NativeSection::Active(NETWORK)),
+    ] {
+        assert!(entry(&dir, section).unwrap().blocked().is_some());
+    }
+    let off = entry(&dir, Some(NativeSection::Off)).unwrap();
+    assert_eq!(off.wanted, NativeState::Off);
+    assert!(off.blocked().is_none() && off.broken.is_some());
+}
+
+#[test]
+fn native_sections_stay_with_their_configuration() {
+    let dir = Dir::new();
+    let mesh = ManagedMesh::open_with(&dir.0, |_| Bridging::off()).unwrap();
+    // Not before two engines have passed traffic end to end.
+    assert!(!mesh.features().contains(&"mesh_native_protocol_v1"));
+    let sections = |section| Sections::from([("mesh-cn".to_owned(), section)]);
+    mesh.set_sections(sections(NativeSection::Off));
+    let first = take_sections(&mesh.inner);
+    // The second request comes while the first still waits for its turn.
+    mesh.set_sections(sections(NativeSection::Active(NETWORK)));
+    use_sections(&mesh.inner, first);
+    let applied = lock(&mesh.inner.native.sections).clone();
+    assert_eq!(applied, sections(NativeSection::Off));
 }

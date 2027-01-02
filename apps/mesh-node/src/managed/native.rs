@@ -6,6 +6,10 @@
 //! run. What leaves or changes its plane is then stopped, and [`start`] acts on
 //! the stored plane: a network becomes native once its compatibility network
 //! has stopped, and goes back only after its engine has ended.
+//!
+//! `ManagedMesh::features` does not list `mesh_native_protocol_v1` yet, so the
+//! control plane sends no section.
+//! TODO(kalijerry, once two engines pass traffic end to end): list it.
 
 mod control;
 mod engine;
@@ -17,7 +21,6 @@ use std::sync::{Arc, Mutex};
 
 use mesh_native_host::{NativeState, PlaneChange};
 use outbound_mesh::config::MeshSettings;
-use outbound_mesh::control_device::NATIVE_PROTOCOL_FEATURE;
 use outbound_mesh::native_control::{NativeNetwork, NativeSection};
 use outbound_mesh::status::{FailureCode, ManagedNetwork, ManagedNetworkStatus, NetworkFailure};
 use outbound_mesh::IpNet;
@@ -26,17 +29,21 @@ use tokio::sync::{mpsc, oneshot};
 use self::engine::{Boot, Job, Spawned};
 use super::{file_stem, lock, subnets, Inner, Instance, State, INTERFACE_PREFIX};
 use crate::native_engine::PlaneGate;
-use crate::native_state::{NetworkState, StateError};
+use crate::native_state::{write, NetworkState, StateError};
 
 /// The section a network was last configured with, beside its state: a
 /// configuration without one does not move an active network (§13.9).
 const SECTION: &str = "section.json";
 
+pub(super) type Sections = BTreeMap<String, NativeSection>;
+
 /// The native side of the managed networks, by tag.
 #[derive(Default)]
 pub(super) struct Planes {
+    /// The sections of the configuration that is handed over next.
+    delivered: Mutex<Sections>,
     /// The sections of the configuration being applied.
-    sections: Mutex<BTreeMap<String, NativeSection>>,
+    sections: Mutex<Sections>,
     networks: Mutex<BTreeMap<String, Entry>>,
 }
 
@@ -48,8 +55,11 @@ struct Entry {
     wanted: NativeState,
     /// The state of the configuration; `None` when it has no section.
     requested: Option<NativeState>,
-    /// Why the stored state cannot be read: neither plane starts.
+    /// Why the stored state cannot be read: neither plane starts, unless the
+    /// control plane says `off`.
     broken: Option<String>,
+    /// The section could not be written down.
+    unsaved: bool,
     /// A setting the native plane does not carry. Reported as a failure, so
     /// that a preparing network is not switched over (§13.9).
     unsupported: Option<&'static str>,
@@ -89,9 +99,10 @@ impl Reservation {
 }
 
 fn save_section(dir: &Path, network: &NativeNetwork) -> std::io::Result<()> {
-    let temporary = dir.join("section.tmp");
-    std::fs::write(&temporary, serde_json::to_vec(network)?)?;
-    std::fs::rename(&temporary, dir.join(SECTION))
+    if load_section(dir).as_ref() == Some(network) {
+        return Ok(());
+    }
+    write(dir, SECTION, &serde_json::to_vec(network)?)
 }
 
 fn load_section(dir: &Path) -> Option<NativeNetwork> {
@@ -142,11 +153,12 @@ impl Entry {
                 false
             }
         };
-        if let Some(network) = received.as_ref().filter(|_| broken.is_none()) {
-            if let Err(error) = save_section(&dir, network) {
-                broken = Some(error.to_string());
-            }
-        }
+        // Only a later configuration without the section needs the file: a
+        // failure is reported and stops no network.
+        let unsaved = received
+            .as_ref()
+            .filter(|_| broken.is_none())
+            .is_some_and(|network| save_section(&dir, network).is_err());
         let network = match received.or_else(|| load_section(&dir)) {
             Some(network) => network,
             None => {
@@ -185,17 +197,32 @@ impl Entry {
             wanted,
             requested,
             broken,
+            unsaved,
             graph_rejected,
             reserved,
             engine,
             staged,
         })
     }
+
+    /// Why neither plane may run. An explicit `off` is the way out of a native
+    /// plane that does not work and waits for nothing (§13.9).
+    fn blocked(&self) -> Option<&str> {
+        self.broken
+            .as_deref()
+            .filter(|_| self.requested != Some(NativeState::Off))
+    }
 }
 
-/// Lists `mesh_native_protocol_v1`.
-pub(super) fn declare(features: &mut Vec<&'static str>) {
-    features.push(NATIVE_PROTOCOL_FEATURE);
+/// The sections that came with the configuration handed over now. They stay
+/// with it while it waits for its turn: a later one may be handed over before.
+pub(super) fn take_sections(inner: &Inner) -> Sections {
+    std::mem::take(&mut *lock(&inner.native.delivered))
+}
+
+/// It is the turn of the configuration `sections` came with.
+pub(super) fn use_sections(inner: &Inner, sections: Sections) {
+    *lock(&inner.native.sections) = sections;
 }
 
 /// Takes the plane of every network of a configuration.
@@ -225,11 +252,13 @@ pub(super) fn keep_plane(
 ) -> bool {
     let native = lock(&inner.native.networks)
         .get(tag)
-        .filter(|entry| entry.wanted == NativeState::Active || entry.broken.is_some())
-        .map(|entry| (entry.network, entry.broken.is_some()));
+        .filter(|entry| entry.wanted == NativeState::Active || entry.blocked().is_some())
+        .map(|entry| (entry.network, entry.blocked().is_some()));
     match (&instance.state, native) {
         (State::Native(running), Some((network, false))) => {
+            // The state directory goes by the name.
             let same = running.alive()
+                && instance.settings.network_name == settings.network_name
                 && running.network.network_id == network.network_id
                 && running.network.listen_port == network.listen_port
                 && instance.settings.address == settings.address
@@ -271,7 +300,7 @@ pub(super) async fn start(
     taken: &mut Vec<String>,
     occupied: &[IpNet],
 ) -> Option<State> {
-    let (dir, network, wanted, requested, broken) = {
+    let (dir, network, wanted, requested, blocked) = {
         let networks = lock(&inner.native.networks);
         let entry = networks.get(tag)?;
         (
@@ -279,14 +308,19 @@ pub(super) async fn start(
             entry.network,
             entry.wanted,
             entry.requested,
-            entry.broken.clone(),
+            entry.blocked().map(str::to_owned),
         )
     };
     let refused = |code, detail| Some(State::Refused(code, detail));
-    if let Some(detail) = broken {
+    if let Some(detail) = blocked {
         return refused(FailureCode::StartRefused, detail);
     }
     if let Err(error) = move_plane(&dir, wanted, requested) {
+        if requested == Some(NativeState::Off) {
+            // No engine runs, and the next `off` tries again.
+            crate::serve::warn("native", &error.to_string());
+            return None;
+        }
         return refused(FailureCode::StartRefused, error.to_string());
     }
     if wanted != NativeState::Active {

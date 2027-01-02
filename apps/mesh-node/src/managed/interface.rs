@@ -10,7 +10,7 @@ pub(super) fn forwarding_interface(
 ) -> Option<outbound_mesh::legacy_forwarding::Interface> {
     use std::num::NonZeroU64;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
     let namespace = NonZeroU64::new(std::fs::metadata("/proc/thread-self/ns/net").ok()?.ino())?;

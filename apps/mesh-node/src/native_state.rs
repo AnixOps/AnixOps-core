@@ -107,7 +107,7 @@ fn any(dir: &Path, names: &[&str]) -> io::Result<bool> {
 }
 
 /// Replaces a record whole and durably: a temporary file renamed over it.
-fn write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let temporary = dir.join(format!("{name}.tmp"));
     let _ = std::fs::remove_file(&temporary);
     let written = (|| -> io::Result<()> {

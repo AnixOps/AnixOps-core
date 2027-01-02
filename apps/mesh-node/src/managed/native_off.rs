@@ -6,8 +6,8 @@ use outbound_mesh::{IpNet, MeshSettings};
 
 use super::{Inner, Instance, State};
 
-#[derive(Default)]
-pub(super) struct Planes;
+/// No configuration has a native section.
+pub(super) struct Sections;
 
 /// No engine exists.
 pub(super) enum Running {}
@@ -26,8 +26,11 @@ impl Running {
     }
 }
 
-#[allow(clippy::ptr_arg)] // The signature of the module with the feature.
-pub(super) fn declare(_: &mut Vec<&'static str>) {}
+pub(super) fn take_sections(_: &Inner) -> Sections {
+    Sections
+}
+
+pub(super) fn use_sections(_: &Inner, _: Sections) {}
 
 pub(super) fn plan(_: &Inner, _: &[ManagedNetwork]) {}
 
