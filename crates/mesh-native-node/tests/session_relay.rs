@@ -151,6 +151,9 @@ fn a_forwarded_handshake_fits_the_smallest_link() {
         net.restart(at, identity, small);
     }
     connect(&mut net, 2, B);
+    // B hands nothing to C before their link is confirmed, and A would only
+    // try again after five seconds (§3.10).
+    net.run_for(1_000);
     route(&mut net, 0, C, Some(B));
     net.send(0, C, &packet(1)).unwrap();
     net.run_for(3_000);
