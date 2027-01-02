@@ -17,6 +17,7 @@ mod delivery;
 mod dns;
 mod gate;
 mod keyring;
+mod policy;
 mod status;
 mod system;
 #[cfg(test)]
@@ -50,6 +51,7 @@ pub use delivery::{adopt_graph, enrollment_request, RequestParameters};
 pub use dns::{DnsFeed, PublishedNames};
 pub use gate::PlaneGate;
 pub use keyring::Keyring;
+pub use policy::Policy;
 pub use system::Tunnel;
 
 /// The MTU of the virtual interface: small enough for every path of the
@@ -195,6 +197,8 @@ pub struct Settings<'a> {
     /// The wall clock was synchronized within the last 24 hours (§11.4).
     pub clock_reliable: bool,
     pub dns: DnsFeed,
+    /// The network's `subnets.accept` and `routing` settings.
+    pub policy: Policy,
 }
 
 pub struct Engine<'key, T> {
@@ -208,6 +212,7 @@ pub struct Engine<'key, T> {
     clock: Clock,
     routes: Routes,
     resolver: dns::Resolver,
+    policy: Policy,
     /// The pages of the graph in use, by hash.
     pages: BTreeMap<[u8; 32], Vec<u8>>,
     /// Members a session was reported with.
@@ -251,6 +256,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
             },
             routes: Routes::default(),
             resolver: dns::Resolver::new(settings.dns, INTERFACE_MTU),
+            policy: settings.policy,
             pages: BTreeMap::new(),
             peers: BTreeSet::new(),
             local: None,
@@ -296,10 +302,11 @@ impl<'key, T: Tunnel> Engine<'key, T> {
             .iter()
             .map(|page| (mesh_native_graph::page_hash(page), page.clone()))
             .collect();
-        let config = HostConfig {
+        let mut config = HostConfig {
             clock_reliable: self.clock_reliable,
             ..HostConfig::default()
         };
+        config.router.metric_mode = self.policy.metric_mode();
         let platform = Arc::new(SystemPlatform::new(
             Arc::clone(&self.state),
             self.routes.clone(),
@@ -421,7 +428,7 @@ impl<'key, T: Tunnel> Engine<'key, T> {
             return;
         };
         let wanted = self.host.as_ref().map(Host::tunnel_routes);
-        let wanted = wanted.unwrap_or_default();
+        let wanted = self.policy.system_routes(wanted.unwrap_or_default());
         self.routes
             .sync(&self.tunnel, &wanted, local, &self.foreign);
     }
@@ -433,7 +440,9 @@ impl<'key, T: Tunnel> Engine<'key, T> {
                 HostOutput::Carrier(output) => self.carrier(output).await,
                 HostOutput::Event(Event::Packet { packet, .. }) => {
                     // A packet the interface refuses is a dropped packet.
-                    let _ = self.tunnel.send(&packet).await;
+                    if self.policy.accepts_from(&packet) {
+                        let _ = self.tunnel.send(&packet).await;
+                    }
                 }
                 HostOutput::Event(Event::SessionUp { peer } | Event::PathChanged { peer, .. }) => {
                     self.peers.insert(peer);
@@ -543,6 +552,8 @@ impl<'key, T: Tunnel> Engine<'key, T> {
                 // A packet the interface refuses is a dropped packet.
                 let _ = self.tunnel.send(&reply).await;
             }
+        } else if !self.policy.accepts_to(packet) {
+            // A subnet that is not accepted has no member.
         } else if let Some(host) = self.host.as_mut() {
             // What finds no member is dropped.
             let _ = self.clock.run(|env| host.send_packet(env, packet));

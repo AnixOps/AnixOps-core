@@ -538,7 +538,7 @@ impl RouteTable {
         if self.virtual_subnets.iter().any(|own| own.overlaps(subnet)) {
             return Err(Denied::VirtualSubnet);
         }
-        if !self.allowed.is_empty() && !self.allowed.iter().any(|allowed| allowed.covers(subnet)) {
+        if !accepts(&self.allowed, subnet) {
             return Err(Denied::NotAllowed);
         }
         // Overlap with this node's own networks is kept, as a conflict
@@ -791,6 +791,18 @@ impl RouteTable {
             })
         })
     }
+}
+
+/// Whether `subnets.accept` lets a peer's `subnet` be routed: an empty list
+/// sets no limit.
+pub fn accepts(allowed: &[IpNet], subnet: &IpNet) -> bool {
+    allowed.is_empty() || allowed.iter().any(|allowed| allowed.covers(subnet))
+}
+
+/// Whether `routing.system_routes` lets the routed `subnet` into the system
+/// routing table: an absent list sets no limit, an empty one installs none.
+pub fn installs(system_routes: Option<&[IpNet]>, subnet: &IpNet) -> bool {
+    system_routes.is_none_or(|listed| listed.iter().any(|listed| listed.covers(subnet)))
 }
 
 fn unmap(address: IpAddr) -> IpAddr {

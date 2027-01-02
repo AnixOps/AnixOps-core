@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use self::engine::{Boot, Job, Spawned};
 use super::{file_stem, lock, report, subnets, Inner, Instance, State, INTERFACE_PREFIX};
-use crate::native_engine::{DnsFeed, PlaneGate, PublishedNames};
+use crate::native_engine::{DnsFeed, PlaneGate, Policy, PublishedNames};
 use crate::native_state::{write, NetworkState, StateError};
 
 /// The section a network was last configured with, beside its state: a
@@ -261,7 +261,9 @@ pub(super) fn keep_plane(
                 && running.network.network_id == network.network_id
                 && running.network.listen_port == network.listen_port
                 && instance.settings.address == settings.address
-                && instance.settings.address_v6 == settings.address_v6;
+                && instance.settings.address_v6 == settings.address_v6
+                // The engine takes these at its start only.
+                && Policy::of(&instance.settings) == Policy::of(settings);
             if same {
                 if instance.settings.dns != settings.dns {
                     let _ = running.dns.send(settings.dns.clone());
@@ -352,6 +354,7 @@ pub(super) async fn start(
             local_addresses: settings.local_addresses(),
             published: Arc::clone(&names),
         },
+        policy: Policy::of(settings),
         dir,
         listen_port: network.listen_port,
         interface,
