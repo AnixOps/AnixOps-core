@@ -48,6 +48,16 @@ impl Path {
         }
     }
 
+    /// The datagram budget on this path: a stream frame takes no more than
+    /// its limit, whatever the configured budget is (§7.2 point 1).
+    pub fn datagram_mtu(self, configured: usize) -> usize {
+        match self {
+            Self::Udp(_) | Self::Via(_) => configured,
+            #[cfg(feature = "tcp")]
+            Self::Stream(..) => configured.min(crate::stream_frame::MAX_FRAME),
+        }
+    }
+
     /// How handshake messages are cut on this path.
     pub fn carrier(self, datagram_mtu: usize) -> Carrier {
         match self {

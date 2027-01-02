@@ -83,7 +83,9 @@ impl<D: PeerDirectory> ResponderHandshake<Vec<u8>> for Answer<'_, '_, D> {
         // Glare (§3.10): the smaller node ID keeps its own initiation. Only one
         // sent at almost the same time counts. An older one went unanswered, and
         // the peer's initiation may be the only direction that works.
+        // One whose window ended in a session is no longer outstanding.
         let recent = held
+            .filter(|state| state.retry.message_id().is_some())
             .and_then(|state| state.pending.as_ref())
             .is_some_and(|pending| {
                 let age = self.now.0.saturating_sub(pending.sent.0);

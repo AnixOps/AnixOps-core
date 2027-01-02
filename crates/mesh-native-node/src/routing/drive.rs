@@ -44,6 +44,13 @@ impl<S: RouteSigner> Router<S> {
                 }
                 false
             }
+            // Another carrier has another cost (§10.5).
+            Event::PathChanged { peer, .. } => {
+                if let Some(carrier) = manager.link_carrier(env.now, *peer) {
+                    self.neighbor_up(&view(manager, env), *peer, carrier);
+                }
+                false
+            }
             Event::Control {
                 peer,
                 relayed: false,

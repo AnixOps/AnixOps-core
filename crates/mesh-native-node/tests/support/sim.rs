@@ -92,6 +92,10 @@ pub struct Directory {
     pub rules: AccessList,
     /// Members that are access nodes and forward nothing.
     pub access_nodes: Vec<u32>,
+    /// Members that listen for TCP at their endpoint.
+    pub tcp: Vec<u32>,
+    /// Members with no UDP endpoint.
+    pub no_udp: Vec<u32>,
 }
 
 impl Directory {
@@ -112,6 +116,8 @@ impl Directory {
             members: members.collect(),
             rules: open_rules(),
             access_nodes: Vec::new(),
+            tcp: Vec::new(),
+            no_udp: Vec::new(),
         }
     }
 }
@@ -132,8 +138,16 @@ impl PeerDirectory for Directory {
     fn peer(&self, node_id: u32) -> Option<PeerRecord> {
         self.members.get(&node_id).map(|member| PeerRecord {
             static_public: member.static_public,
-            endpoint: Some(member.endpoint),
+            endpoint: (!self.no_udp.contains(&node_id)).then_some(member.endpoint),
         })
+    }
+
+    fn tcp_endpoint(&self, node_id: u32) -> Option<SocketAddr> {
+        let listens = self.tcp.contains(&node_id);
+        self.members
+            .get(&node_id)
+            .filter(|_| listens)
+            .map(|member| member.endpoint)
     }
 
     fn may_relay(&self, node_id: u32) -> bool {

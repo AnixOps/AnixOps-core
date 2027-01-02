@@ -12,6 +12,10 @@
 //! travel in forwarding frames (§5.2) through a next hop the host names with
 //! [`Manager::set_next_hop`].
 //!
+//! With a TCP endpoint from [`PeerDirectory::tcp_endpoint`] the manager races
+//! TCP against UDP, falls back to it when UDP falls silent and switches to a
+//! better standby session (§7.6). [`Event::PathChanged`] tells the host.
+//!
 //! [`Spread`] runs beside the manager and carries the graph version hints,
 //! revocation notices and page transfer of §§11.6 and 11.7.
 //!
@@ -52,7 +56,8 @@ pub use frame::Frame;
 #[cfg(feature = "tcp")]
 pub use link::ConnectionId;
 pub use local::{
-    Env, Event, LinkDrop, LocalIdentity, LocalKey, NodeConfig, Output, Restored, SendError,
+    Env, Event, LinkDrop, LocalIdentity, LocalKey, NodeConfig, Output, PathKind, Restored,
+    SendError,
 };
 pub use manager::Manager;
 #[cfg(feature = "relay")]

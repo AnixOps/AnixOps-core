@@ -104,6 +104,16 @@ pub struct Env<'a> {
     pub entropy: &'a mut dyn FnMut(&mut [u8]),
 }
 
+/// What carries the packets for a peer, for the host to show (§7.6 point 5).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PathKind {
+    #[default]
+    Udp,
+    Tcp,
+    /// Forwarding frames through another node.
+    Relay,
+}
+
 /// What happened, for the host.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
@@ -111,6 +121,14 @@ pub enum Event {
     SessionUp { peer: u32 },
     /// A handshake window closed without a session; queued packets were dropped.
     AttemptFailed { peer: u32 },
+    /// The packets for `peer` now travel another way (§7.6 point 5). A peer
+    /// starts out as [`PathKind::Udp`], so a session over UDP alone reports
+    /// nothing.
+    PathChanged { peer: u32, path: PathKind },
+    /// A TCP connection of `peer` failed to open or was lost, as the host
+    /// reported it to [`crate::Manager::tcp_closed`].
+    #[cfg(feature = "tcp")]
+    StreamClosed { peer: u32 },
     /// An IP packet from `peer` that passed §4.5 points 1 to 5 and the access
     /// rules of §12. A destination other than this node's own address is for the
     /// host to forward, which includes lowering its TTL (§4.5 point 6).

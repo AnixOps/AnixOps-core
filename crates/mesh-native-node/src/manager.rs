@@ -4,8 +4,12 @@ mod data;
 mod direct;
 mod initiator;
 mod path;
+#[cfg(feature = "tcp")]
+mod race;
 mod relay;
 mod responder;
+#[cfg(feature = "tcp")]
+mod select;
 #[cfg(feature = "tcp")]
 mod stream;
 
@@ -340,8 +344,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         true
     }
 
-    /// Forgets released slots, reports the others' endpoints and closes a
-    /// dialled connection that has no session left.
+    /// Forgets released slots, reports the others' endpoints and the path in
+    /// use, and closes a dialled connection that has no session left.
     fn settle(&mut self, now: MonoMs, node: u32) {
         let Some(peer) = self.peers.get_mut(node) else {
             return;
@@ -370,6 +374,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             self.sources.remove_session(index);
         }
         self.drop_spent(now, node);
+        self.note_better(now, node);
+        self.report_path(now, node);
     }
 
     fn transmit(&mut self, to: SocketAddr, datagram: Vec<u8>) {

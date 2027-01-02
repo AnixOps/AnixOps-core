@@ -157,7 +157,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// Seals a frame in the current link session with `hop`. A link session
     /// never runs through another next hop.
     fn send_frame(&mut self, env: &mut Env<'_>, hop: u32, frame: &[u8]) -> bool {
-        let mtu = self.config.datagram_mtu;
+        let mtu = self.carrier_mtu(env.now, hop);
         let Some(peer) = self.peers.get_mut(hop) else {
             return false;
         };

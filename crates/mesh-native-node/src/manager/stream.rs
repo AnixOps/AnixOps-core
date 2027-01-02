@@ -2,7 +2,8 @@
 //! owns the sockets: it reports connections and bytes, and carries out
 //! [`Output::Connect`], [`Output::Stream`] and [`Output::Disconnect`].
 //!
-//! Choosing when to fall back from UDP is the caller's business (§7.6).
+//! With a TCP endpoint in the directory the manager chooses by itself when TCP
+//! is tried (§7.6, `race.rs`); `connect_tcp` stays for endpoints the host knows.
 
 use std::net::SocketAddr;
 
@@ -19,7 +20,7 @@ use super::{canonical, Manager, Origin};
 use crate::link::Path;
 use crate::peer::SessionLink;
 use crate::stream_frame::{self, Step};
-use crate::{ConnectionId, Env, Output, PeerDirectory};
+use crate::{ConnectionId, Env, Event, Output, PeerDirectory};
 
 /// What one frame means for its connection.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -82,10 +83,17 @@ impl<D: PeerDirectory> Manager<'_, D> {
         };
         held.open = true;
         held.active(env.now);
+        let lane = held.lane;
         let Some(node) = held.peer() else {
             return;
         };
         self.tcp.rearm(connection);
+        if lane {
+            // Beside the datagram handshake, which goes on.
+            self.send_lane(env, node);
+            self.peers.rearm(env.now);
+            return;
+        }
         if !self.ensure_peer(env.now, node) {
             self.close_stream(env.now, connection);
             return;
@@ -105,7 +113,18 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// The host lost or failed to open a connection.
     pub fn tcp_closed(&mut self, env: &mut Env<'_>, connection: ConnectionId) {
         self.advance(env);
+        let held = self.tcp.connections.get(&connection);
+        let lost = held.and_then(|held| {
+            let only = held.outbound && held.bound.is_none() && !held.lane;
+            Some((held.peer()?, only))
+        });
         self.close_stream(env.now, connection);
+        if let Some((node, only)) = lost {
+            self.event(Event::StreamClosed { peer: node });
+            if only {
+                self.dial_failed(env, node);
+            }
+        }
         self.kick(env);
         self.peers.rearm(env.now);
     }
@@ -263,8 +282,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some((path, peer_static)) = self
             .peers
             .get(node)
-            .and_then(|peer| peer.pending.as_ref())
-            .filter(|p| p.reservation.index() == index && p.path.stream() == Some(id.0))
+            .and_then(|peer| {
+                peer.outstanding()
+                    .find(|p| p.reservation.index() == index && p.path.stream() == Some(id.0))
+            })
             .map(|p| (p.path, p.peer_static))
         else {
             return Verdict::Invalid;
@@ -330,11 +351,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let Some(peer) = self.peers.get_mut(node) else {
             return true;
         };
-        let sessions = &mut peer.sessions;
-        let pending = peer.pending.as_ref();
-        if pending.is_some_and(|p| p.path.stream() == Some(id.0)) {
+        if peer.outstanding().any(|p| p.path.stream() == Some(id.0)) {
             return false;
         }
+        let sessions = &mut peer.sessions;
         !peer.meta.iter().any(|(&index, meta)| {
             matches!(meta.link, SessionLink::Stream(held, _) if held == id)
                 && sessions.slot(now, index).is_some()
@@ -344,6 +364,17 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// §7.2 point 7: a dialled connection that carries no session any more is
     /// closed at once.
     pub(super) fn drop_spent(&mut self, now: MonoMs, node: u32) {
+        // A handshake that was given up leaves its connection behind.
+        let raced = self
+            .peers
+            .get(node)
+            .and_then(|peer| peer.race.as_ref())
+            .and_then(|race| race.connection);
+        for id in self.tcp.unbound_lanes(node) {
+            if Some(id) != raced {
+                self.close_stream(now, id);
+            }
+        }
         for id in self.tcp.bound_dials(node) {
             if self.spent(now, id) {
                 self.close_stream(now, id);
@@ -383,7 +414,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
     }
 
     /// Closes a connection and the sessions that only exist on it.
-    fn close_stream(&mut self, now: MonoMs, id: ConnectionId) {
+    pub(super) fn close_stream(&mut self, now: MonoMs, id: ConnectionId) {
         let Some(mut held) = self.tcp.remove(id) else {
             return;
         };
@@ -410,6 +441,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
             {
                 peer.cancel_attempt();
                 peer.connect = false;
+            }
+            // The entry stays: one parallel handshake per window.
+            let raced = peer.race.as_mut();
+            if let Some(race) = raced.filter(|race| race.connection == Some(id)) {
+                race.pending = None;
+                race.permit = None;
             }
             self.settle(now, node);
         }

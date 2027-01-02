@@ -39,9 +39,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
             Some(6) => IpFamily::V6,
             _ => return Err(SendError::Packet),
         };
-        let mtu = self.config.datagram_mtu;
         // Through a next hop the link session takes its share too (§4.6).
         let hop = self.next_hop(env.now, node);
+        let mtu = self.carrier_mtu(env.now, hop.unwrap_or(node));
         let (route, overhead) = match hop {
             Some(_) => (
                 DataPath::Relayed { waypoints: 0 },
@@ -87,6 +87,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 if traffic.rekey {
                     self.start_attempt(env, node);
                 }
+                self.watch_sent(env.now, node);
                 Ok(())
             }
             Err(IpSendError::Mtu { available }) => Err(SendError::Mtu { available }),
@@ -126,7 +127,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         if hop.is_some() && kind == Some(Scope::Link) {
             return Err(SendError::Route);
         }
-        let mut mtu = self.config.datagram_mtu;
+        let mut mtu = self.carrier_mtu(env.now, hop.unwrap_or(node));
         if hop.is_some() {
             mtu = mtu.saturating_sub(FORWARD_OVERHEAD);
         }
@@ -215,6 +216,11 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let confirmed = before == Some(Slot::Next);
         if confirmed {
             peer.connect = false;
+            // From message 2 to its confirmation is one round trip.
+            #[cfg(feature = "tcp")]
+            if let Some(meta) = peer.meta.get_mut(&index) {
+                meta.measured(env.now, meta.installed);
+            }
         }
         // Over budget, the message has no effect at all (§5.4).
         let throttled =
@@ -241,6 +247,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         } else {
             self.deliver(env, (node, index), origin, received.payload())
         };
+        self.carrier_heard(env.now, node, index);
         if closed || moved || before != after {
             self.settle(env.now, node);
         }
@@ -395,7 +402,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
         body: &[u8],
         to: SocketAddr,
     ) {
-        let mtu = self.config.datagram_mtu;
+        let mtu = self.carrier_mtu(env.now, node);
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
@@ -479,8 +486,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
     pub(super) fn tick_peer(&mut self, env: &mut Env<'_>, node: u32) {
         self.tick_retry(env, node);
         self.close_expired(env.now, node);
-        let mtu = self.config.datagram_mtu;
+        self.tick_select(env, node);
         let hop = self.next_hop(env.now, node);
+        let mtu = self.carrier_mtu(env.now, hop.unwrap_or(node));
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
