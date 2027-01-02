@@ -18,7 +18,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// the next hop goes. A session on a TCP connection cannot move into frames
     /// and is closed when a next hop is set, together with a dialled connection
     /// left without one. Returns false, changing nothing, for a next hop that
-    /// is not another listed member, or that would nest one route in another.
+    /// is not another listed member that may relay, or that would nest one
+    /// route in another.
     pub fn set_next_hop(&mut self, env: &mut Env<'_>, node: u32, hop: Option<u32>) -> bool {
         match hop {
             Some(hop) => {
@@ -62,7 +63,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
     /// there is no link session with `next_hop`.
     pub fn relay(&mut self, env: &mut Env<'_>, from: u32, next_hop: u32, frame: &[u8]) -> bool {
         let own = self.identity.node_id.get();
+        // An access node forwards nothing (§9.1).
         let allowed = self.config.relay_handoff
+            && self.directory.may_relay(own)
             && next_hop != from
             && Frame::parse(frame).is_some_and(|parsed| {
                 parsed.src_node != own && parsed.target() != own && parsed.ttl > 1
@@ -103,7 +106,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             return self.count_drop(LinkDrop::Frame);
         }
         if passing || frame.dst_node != own {
-            if !self.config.relay_handoff {
+            if !self.config.relay_handoff || !self.directory.may_relay(own) {
                 return self.count_drop(LinkDrop::Transit);
             }
             return self.event(Event::Transit {
@@ -218,6 +221,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             && !self.routes.values().any(|&used| used == node)
             && self.directory.peer(node).is_some()
             && self.directory.peer(hop).is_some()
+            && self.directory.may_relay(hop)
     }
 
     fn close_where(&mut self, now: MonoMs, node: u32, gone: impl Fn(&SessionLink) -> bool) {

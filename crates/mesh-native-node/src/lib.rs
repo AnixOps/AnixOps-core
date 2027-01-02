@@ -13,6 +13,8 @@
 //!
 //! [`Spread`] runs beside the manager and carries the graph version hints,
 //! revocation notices and page transfer of §§11.6 and 11.7.
+//!
+//! The `relay` feature adds the relay service and reservations of §9.
 #![forbid(unsafe_code)]
 
 mod control;
@@ -27,6 +29,8 @@ mod local;
 mod manager;
 pub mod nat;
 mod peer;
+#[cfg(feature = "relay")]
+mod relay;
 mod source;
 mod spread;
 #[cfg(feature = "tcp")]
@@ -48,5 +52,7 @@ pub use local::{
     Env, Event, LinkDrop, LocalIdentity, LocalKey, NodeConfig, Output, Restored, SendError,
 };
 pub use manager::Manager;
+#[cfg(feature = "relay")]
+pub use relay::{RelayConfig, RelayDrop, RelayService, ReservationClient};
 pub use source::{SourceIndex, VERIFIED_PER_MEMBER};
 pub use spread::{Discard, Spread, SpreadConfig, SpreadEnv, SpreadOutput, SpreadReport};

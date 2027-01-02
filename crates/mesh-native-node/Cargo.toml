@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Networking layer of the native mesh protocol."
 
 [features]
-default = ["udp", "tcp", "portmap"]
+default = ["udp", "tcp", "portmap", "relay"]
 # The UDP carrier on the tokio runtime (§7.2). Without it the crate holds only
 # the caller-driven protocol state machine.
 udp = ["dep:tokio"]
@@ -16,6 +16,8 @@ udp = ["dep:tokio"]
 tcp = ["tokio?/io-util", "tokio?/sync"]
 # The socket side of the port mapping client (§8.2).
 portmap = ["udp"]
+# The relay service and reservations (§9). Access devices leave it out.
+relay = []
 
 [dependencies]
 mesh-native-core = { path = "../mesh-native-core" }

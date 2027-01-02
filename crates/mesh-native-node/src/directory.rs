@@ -67,6 +67,11 @@ pub trait PeerDirectory {
     fn now(&self, wall: WallTime, monotonic: MonoMs) -> WallTime;
     /// An enabled native member.
     fn peer(&self, node_id: u32) -> Option<PeerRecord>;
+    /// Whether the member may forward frames for others: any role but an access
+    /// node (§9.1).
+    fn may_relay(&self, _node_id: u32) -> bool {
+        true
+    }
     /// The sender of an inbound handshake, among loaded members only.
     fn node_by_static_key(&self, static_public: &[u8; 32]) -> Option<u32>;
     /// Every check of §3.8.
@@ -228,6 +233,12 @@ impl PeerDirectory for GraphDirectory {
             static_public: native.static_pub,
             endpoint: self.udp_endpoint(record),
         })
+    }
+
+    fn may_relay(&self, node_id: u32) -> bool {
+        self.record(node_id)
+            .and_then(|record| record.native.as_ref())
+            .is_some_and(|native| native.role != Role::Access)
     }
 
     fn node_by_static_key(&self, static_public: &[u8; 32]) -> Option<u32> {

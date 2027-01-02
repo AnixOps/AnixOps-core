@@ -90,6 +90,8 @@ fn open_rules() -> AccessList {
 pub struct Directory {
     pub members: BTreeMap<u32, Member>,
     pub rules: AccessList,
+    /// Members that are access nodes and forward nothing.
+    pub access_nodes: Vec<u32>,
 }
 
 impl Directory {
@@ -109,6 +111,7 @@ impl Directory {
         Self {
             members: members.collect(),
             rules: open_rules(),
+            access_nodes: Vec::new(),
         }
     }
 }
@@ -131,6 +134,10 @@ impl PeerDirectory for Directory {
             static_public: member.static_public,
             endpoint: Some(member.endpoint),
         })
+    }
+
+    fn may_relay(&self, node_id: u32) -> bool {
+        !self.access_nodes.contains(&node_id)
     }
 
     fn node_by_static_key(&self, static_public: &[u8; 32]) -> Option<u32> {
@@ -327,6 +334,8 @@ pub struct Net<'key> {
     rng: Rng,
     /// Changes a frame before a relaying node sends it on.
     pub tamper: Option<fn(&mut [u8])>,
+    /// Leaves transit frames in the node's events for the test to handle.
+    pub hold_transit: bool,
 }
 
 impl<'key> Net<'key> {
@@ -348,6 +357,7 @@ impl<'key> Net<'key> {
             sent: 0,
             rng: Rng::new(seed ^ 0xa5a5),
             tamper: None,
+            hold_transit: false,
         }
     }
 
@@ -371,7 +381,7 @@ impl<'key> Net<'key> {
                 match output {
                     // A relay with no rules of its own: eligibility and
                     // quotas belong to a later layer.
-                    Output::Event(Event::Transit { from, mut frame }) => {
+                    Output::Event(Event::Transit { from, mut frame }) if !self.hold_transit => {
                         self.relay(at, from, &mut frame)
                     }
                     Output::Event(event) => self.nodes[at].events.push(event),

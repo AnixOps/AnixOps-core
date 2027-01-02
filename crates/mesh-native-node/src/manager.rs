@@ -211,8 +211,11 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
         self.directory.fill_sources(&mut self.sources);
         self.local = local_policy(&self.directory, self.identity);
         let directory = &self.directory;
-        self.routes
-            .retain(|&node, hop| directory.peer(node).is_some() && directory.peer(*hop).is_some());
+        self.routes.retain(|&node, hop| {
+            directory.peer(node).is_some()
+                && directory.peer(*hop).is_some()
+                && directory.may_relay(*hop)
+        });
         for node in self.peers.nodes() {
             let listed = self.directory.peer(node).is_some();
             let Some(peer) = self.peers.get_mut(node) else {
