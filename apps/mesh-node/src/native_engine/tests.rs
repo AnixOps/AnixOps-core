@@ -140,6 +140,7 @@ fn accepted_subnets_and_system_routes_limit_what_is_routed() {
     let packet = |source: [u8; 4], destination: [u8; 4]| {
         let mut packet = [0; 20];
         packet[0] = 0x45;
+        packet[3] = 20; // total length: the header alone
         packet[12..16].copy_from_slice(&source);
         packet[16..].copy_from_slice(&destination);
         packet
