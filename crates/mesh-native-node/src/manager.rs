@@ -2,8 +2,11 @@
 
 mod data;
 mod initiator;
+mod path;
 mod relay;
 mod responder;
+#[cfg(feature = "tcp")]
+mod stream;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -22,15 +25,20 @@ use mesh_native_core::session::{IndexReservation, IndexTable, Slot};
 use mesh_native_core::{MonoMs, WallTime};
 use mesh_native_driver::Driver;
 
+use crate::link::Path;
 use crate::local::LINK_DROPS;
-use crate::peer::{Path, Peer, Peers, SessionLink};
+use crate::peer::{Peer, Peers, SessionLink};
+#[cfg(feature = "tcp")]
+use crate::streams::Streams;
+#[cfg(feature = "tcp")]
+use crate::ConnectionId;
 use crate::{
     AccessFilter, Env, Event, LocalIdentity, LocalPolicy, NodeConfig, Output, PacketDrop,
     PeerDirectory, PeerGrant, Restored, SourceIndex,
 };
 
-/// Handshake datagrams never exceed this, whatever the carrier allows (§3.2).
-const HANDSHAKE_MTU: usize = 1200;
+/// The largest handshake packet of any carrier, a whole message over TCP.
+const HANDSHAKE_BUFFER: usize = 2200;
 /// Session slots one peer can report (§3.10).
 const SLOTS_PER_PEER: usize = 6;
 
@@ -57,6 +65,8 @@ pub struct Manager<'key, D> {
     /// The next hop of each destination reached through one.
     routes: BTreeMap<u32, u32>,
     link_drops: [u64; LINK_DROPS],
+    #[cfg(feature = "tcp")]
+    tcp: Streams,
     outputs: VecDeque<Output>,
 }
 
@@ -101,6 +111,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             peers: Peers::default(),
             routes: BTreeMap::new(),
             link_drops: [0; LINK_DROPS],
+            #[cfg(feature = "tcp")]
+            tcp: Streams::new(config.admission),
             outputs: VecDeque::new(),
             identity,
             directory,
@@ -156,6 +168,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
     /// first (§3.10).
     pub fn tick(&mut self, env: &mut Env<'_>) {
         self.advance(env);
+        self.tick_streams(env);
         for node in self.peers.due(env.now) {
             self.tick_peer(env, node);
         }
@@ -164,7 +177,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
 
     /// The earliest instant at which [`Self::tick`] has work.
     pub fn next_deadline(&self) -> Option<MonoMs> {
-        self.peers.next_deadline()
+        let streams = self.stream_deadline();
+        self.peers.next_deadline().into_iter().chain(streams).min()
     }
 
     /// Asks for a session with `node` without waiting for traffic.
@@ -203,7 +217,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
                 .filter(|(_, meta)| !listed || !directory.permits(node, &meta.grant))
                 .map(|(&index, _)| index)
                 .collect();
-            if !listed || !revoked.is_empty() {
+            let lost = !listed || !revoked.is_empty();
+            if lost {
                 self.filter.forget(node);
             }
             for index in revoked {
@@ -214,6 +229,9 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
                 if matches!(meta.link, SessionLink::Relayed(hop) if directory.peer(hop).is_none()) {
                     peer.sessions.invalidate(index);
                 }
+            }
+            if lost {
+                self.drop_streams(env.now, node);
             }
             self.settle(env.now, node);
             if !listed {
@@ -297,12 +315,14 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             self.peers.remove(idle);
             // Flows belong to held peers, so that a revocation finds them all.
             self.filter.forget(idle);
+            self.drop_streams(now, idle);
         }
         self.peers.insert(node, peer);
         true
     }
 
-    /// Forgets released slots and reports the others' endpoints.
+    /// Forgets released slots, reports the others' endpoints and closes a
+    /// dialled connection that has no session left.
     fn settle(&mut self, now: MonoMs, node: u32) {
         let Some(peer) = self.peers.get_mut(node) else {
             return;
@@ -313,14 +333,15 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
                 None => released.push(index),
                 Some(Slot::Next) => {}
                 Some(slot) => {
-                    let Some(endpoint) = meta.link.endpoint() else {
+                    // A TCP source port is nowhere to send a datagram.
+                    if let (Slot::Current, SessionLink::Direct(tracker)) = (slot, &meta.link) {
+                        peer.endpoint = Some(tracker.current());
+                    }
+                    let Some(seen) = meta.link.reported() else {
                         continue;
                     };
-                    if slot == Slot::Current {
-                        peer.endpoint = Some(endpoint);
-                    }
                     if meta.reportable {
-                        self.sources.set_session(index, node, endpoint);
+                        self.sources.set_session(index, node, seen);
                     }
                 }
             }
@@ -329,6 +350,7 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             peer.meta.remove(&index);
             self.sources.remove_session(index);
         }
+        self.drop_spent(now, node);
     }
 
     fn transmit(&mut self, to: SocketAddr, datagram: Vec<u8>) {
@@ -364,6 +386,9 @@ enum Origin {
         index: NonZeroU32,
         src: u32,
     },
+    /// On a TCP connection with this remote address.
+    #[cfg(feature = "tcp")]
+    Stream(ConnectionId, SocketAddr),
 }
 
 impl Origin {
@@ -372,6 +397,8 @@ impl Origin {
         match self {
             Self::Udp(from) => Path::Udp(from),
             Self::Relay { hop, .. } => Path::Via(hop),
+            #[cfg(feature = "tcp")]
+            Self::Stream(connection, from) => Path::Stream(connection, from),
         }
     }
 
@@ -379,6 +406,8 @@ impl Origin {
         match self {
             Self::Udp(from) => Some(from),
             Self::Relay { .. } => None,
+            #[cfg(feature = "tcp")]
+            Self::Stream(_, from) => Some(from),
         }
     }
 
@@ -445,20 +474,13 @@ fn frames(
     kind: MessageKind,
     indices: (u32, u32),
     message: &[u8],
-    (path, mtu): (Path, usize),
+    carrier: Carrier,
     mac: &HandshakeMac,
     mac2: impl Fn(&[u8]) -> [u8; 16],
 ) -> Option<Vec<Vec<u8>>> {
-    let carrier = match path {
-        Path::Udp(_) => Carrier::Datagram {
-            mtu: mtu.min(HANDSHAKE_MTU),
-        },
-        // At most 960 bytes of data each (§5.3).
-        Path::Via(_) => Carrier::Forwarded,
-    };
     Fragments::new(kind, indices.0, indices.1, message, carrier)?
         .map(|fragment| {
-            let mut buffer = [0; HANDSHAKE_MTU];
+            let mut buffer = [0; HANDSHAKE_BUFFER];
             fragment
                 .write(&mut buffer, |bytes| mac.mac1(bytes), &mac2)
                 .map(<[u8]>::to_vec)

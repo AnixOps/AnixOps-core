@@ -4,20 +4,22 @@ use std::cell::Cell;
 use std::num::NonZeroU32;
 
 use mesh_native_core::admission::replay::ReplayPeer;
-use mesh_native_core::admission::{AdmissionTime, FirstReceive, HandshakeMac, Source};
+use mesh_native_core::admission::{
+    AdmissionTime, ConnectionState, FirstReceive, HandshakeMac, Source,
+};
 use mesh_native_core::asymmetric::X25519Secret;
 use mesh_native_core::authorization::PeerIdentity;
-use mesh_native_core::data::EndpointTracker;
 use mesh_native_core::fragment::{Fragment, MessageKind, Receive};
 use mesh_native_core::handshake::{Initiation, Response};
 use mesh_native_core::session::{
-    yield_initiation, Carrier, IndexReservation, IndexTable, Session, REKEY_TIMEOUT,
+    yield_initiation, IndexReservation, IndexTable, Session, REKEY_TIMEOUT,
 };
 use mesh_native_core::MonoMs;
 use mesh_native_driver::{ResponderHandshake, Response as Outcome, Work, WorkerReply};
 
-use super::{authorize, frames, reserve, Manager, Origin, HANDSHAKE_MTU};
-use crate::peer::{Path, Peers, SessionLink, SessionMeta};
+use super::{authorize, frames, reserve, Manager, Origin};
+use crate::link::{Path, HANDSHAKE_MTU};
+use crate::peer::{Peers, SessionLink, SessionMeta};
 use crate::{Env, LinkDrop, LocalIdentity, PeerDirectory, PeerGrant};
 
 /// An authorized initiation, with what message 2 needs.
@@ -152,6 +154,9 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 session: index.get(),
                 src_node: src,
             },
+            // A connection admits its own initiations (§7.2).
+            #[cfg(feature = "tcp")]
+            Origin::Stream(..) => return,
         };
         let Some(ingress) = source.ingress_key(env.now, None) else {
             return;
@@ -174,6 +179,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
                     let to = match origin {
                         Origin::Udp(_) => 0,
                         Origin::Relay { src, .. } => src,
+                        #[cfg(feature = "tcp")]
+                        Origin::Stream(..) => return,
                     };
                     self.dispatch(env, to, origin.path(), reply.to_vec());
                     return;
@@ -214,6 +221,20 @@ impl<D: PeerDirectory> Manager<'_, D> {
             }
             Source::Tcp(_) | Source::Quic(_) => return,
         };
+        if let Outcome::Reply { reply, authorized } = self.respond(env, origin, work, None) {
+            self.accept(env, origin, reply, authorized);
+        }
+    }
+
+    /// Runs the driver on one queued message 1, which came from `origin`.
+    /// `connection` is the one that carried it, if any.
+    pub(super) fn respond(
+        &mut self,
+        env: &mut Env<'_>,
+        origin: Origin,
+        work: Work<Vec<u8>>,
+        connection: Option<&mut ConnectionState>,
+    ) -> Outcome<Granted> {
         let at = AdmissionTime {
             monotonic_ms: env.now,
             wall: self.directory.now(env.wall, env.now),
@@ -229,24 +250,28 @@ impl<D: PeerDirectory> Manager<'_, D> {
             now_secs: at.wall.0.as_secs(),
             key: Cell::new(0),
             claimed: match origin {
-                Origin::Udp(_) => None,
                 Origin::Relay { src, .. } => Some(src),
+                _ => None,
             },
             contradicted: false,
         };
         let outcome = self
             .driver
-            .respond(at, &mut self.replay, work, None, &mut handshake);
+            .respond(at, &mut self.replay, work, connection, &mut handshake);
         if handshake.contradicted {
             self.count_drop(LinkDrop::Source);
         }
-        if let Outcome::Reply { reply, authorized } = outcome {
-            self.accept(env, origin, reply, authorized);
-        }
+        outcome
     }
 
     /// Stages the unconfirmed session and sends message 2.
-    fn accept(&mut self, env: &mut Env<'_>, origin: Origin, reply: WorkerReply, peer: Granted) {
+    pub(super) fn accept(
+        &mut self,
+        env: &mut Env<'_>,
+        origin: Origin,
+        reply: WorkerReply,
+        peer: Granted,
+    ) {
         let node = peer.node.get();
         if !self.ensure_peer(env.now, node) {
             return;
@@ -258,14 +283,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
         let hold = u64::try_from(REKEY_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
         state.hold_until = MonoMs(env.now.0.saturating_add(hold));
         let index = peer.reservation.index();
-        let (carrier, link) = match origin {
-            Origin::Udp(from) => (
-                Carrier::Udp,
-                SessionLink::Direct(EndpointTracker::new(from)),
-            ),
-            Origin::Relay { hop, .. } => (Carrier::Relay, SessionLink::Relayed(hop)),
-        };
-        let Some(session) = Session::new(peer.reservation, carrier, env.now, reply.session) else {
+        let path = origin.path();
+        let link = SessionLink::new(path);
+        let Some(session) = Session::new(peer.reservation, path.session(), env.now, reply.session)
+        else {
             return;
         };
         if !state.sessions.install_responder(env.now, session) {
@@ -275,23 +296,24 @@ impl<D: PeerDirectory> Manager<'_, D> {
             index,
             SessionMeta::new(link, peer.grant, false, env.now, peer.now_secs),
         );
+        self.note_session(path, node);
         let mac = HandshakeMac::new(&self.identity.network_id, &peer.remote_static);
         // The answer follows this node's own next hop, if it has one (§5.3
-        // point 3).
-        let path = self
-            .routes
-            .get(&node)
-            .map_or(origin.path(), |&hop| Path::Via(hop));
+        // point 3), but a connection is answered on itself.
+        let reply_path = match self.routes.get(&node) {
+            Some(&hop) if path.stream().is_none() => Path::Via(hop),
+            _ => path,
+        };
         let datagrams = frames(
             MessageKind::Response,
             (index.get(), peer.remote_index),
             &reply.message,
-            (path, self.config.datagram_mtu),
+            reply_path.carrier(self.config.datagram_mtu),
             &mac,
             |_| [0; 16],
         );
         for datagram in datagrams.into_iter().flatten() {
-            self.dispatch(env, node, path, datagram);
+            self.dispatch(env, node, reply_path, datagram);
         }
         self.settle(env.now, node);
         // A yielded attempt returned its permit.

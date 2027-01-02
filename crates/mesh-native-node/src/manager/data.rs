@@ -3,15 +3,18 @@
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 
+use mesh_native_core::admission::ConnectionState;
 use mesh_native_core::data::{
-    inner_ip_mtu, DataHeader, DataPath, DataPayload, IpFamily, IpSendError, Padding,
+    inner_ip_mtu, DataHeader, DataPath, DataPayload, EndpointChallenge, IpFamily, IpSendError,
+    Padding, Received,
 };
 use mesh_native_core::session::Slot;
 use mesh_native_core::MonoMs;
 
 use super::{Manager, Origin};
 use crate::control::{scope, Scope, ADDR_PING, ADDR_PONG, SESSION_CLOSE};
-use crate::peer::{Path, Peer, SessionLink};
+use crate::link::Path;
+use crate::peer::{Peer, SessionLink, SessionMeta};
 use crate::{frame, Env, Event, LinkDrop, PeerDirectory, SendError};
 
 /// Receiving is bounded by UDP itself, not by this node's send budget.
@@ -168,26 +171,42 @@ impl<D: PeerDirectory> Manager<'_, D> {
     }
 
     pub(super) fn on_data(&mut self, env: &mut Env<'_>, origin: Origin, datagram: &[u8]) {
-        let Some(header) = DataHeader::parse(datagram) else {
-            return;
-        };
-        let index = header.receiver_index;
-        let Some(node) = self.indices.peer(index) else {
-            return;
-        };
+        self.on_session_packet(env, origin, datagram, None);
+    }
+
+    /// One data packet of any carrier. `connection` is the one it came on, if
+    /// any. Returns the peer of an authenticated packet and whether the packet
+    /// confirmed its session.
+    pub(super) fn on_session_packet(
+        &mut self,
+        env: &mut Env<'_>,
+        origin: Origin,
+        datagram: &[u8],
+        connection: Option<&mut ConnectionState>,
+    ) -> Option<(u32, bool)> {
+        let index = DataHeader::parse(datagram)?.receiver_index;
+        let node = self.indices.peer(index)?;
         if origin.contradicts(node) {
             self.count_drop(LinkDrop::Source);
-            return;
+            return None;
         }
         self.close_expired(env.now, node);
-        let Some(peer) = self.peers.get_mut(node) else {
-            return;
-        };
+        let peer = self.peers.get_mut(node)?;
+        // A session made on a connection only speaks there, and no other one
+        // speaks on a connection.
+        let stream = origin.path().stream();
+        if peer
+            .meta
+            .get(&index)
+            .is_none_or(|meta| meta.link.path().stream() != stream)
+        {
+            return None;
+        }
         let before = peer.sessions.slot(env.now, index);
-        let Ok((traffic, received)) = peer.sessions.receive(env.now, datagram, MAX_DATAGRAM, None)
-        else {
-            return;
-        };
+        let (traffic, received) = peer
+            .sessions
+            .receive(env.now, datagram, MAX_DATAGRAM, connection)
+            .ok()?;
         let after = peer.sessions.slot(env.now, index);
         let confirmed = before == Some(Slot::Next);
         if confirmed {
@@ -196,31 +215,14 @@ impl<D: PeerDirectory> Manager<'_, D> {
         // Over budget, the message has no effect at all (§5.4).
         let throttled =
             matches!(received.payload(), DataPayload::Control(_)) && !peer.control.admit(env.now);
-        let mut challenge = None;
-        let mut moved = false;
+        let (mut challenge, mut moved) = (None, false);
         if let Some(meta) = peer.meta.get_mut(&index) {
-            let from = origin.address();
             if confirmed {
-                meta.reportable = from.is_some() && meta.link.endpoint() == from;
-            }
-            // Answers follow the peer to another relay (§5.3 point 3). That link
-            // peer is authenticated, and only a fresh packet counts.
-            if let (Origin::Relay { hop, .. }, SessionLink::Relayed(back)) =
-                (origin, &mut meta.link)
-            {
-                if received.newest {
-                    *back = hop;
-                }
+                meta.reportable = meta.link.is_link() && meta.link.path() == origin.path();
             }
             // A challenge can only be sent inside the current session.
-            if after == Some(Slot::Current) && !throttled {
-                if let (Some(from), SessionLink::Direct(tracker)) = (from, &mut meta.link) {
-                    let old = tracker.current();
-                    challenge = tracker.observe(&received, from, env.now, &mut *env.entropy);
-                    moved = tracker.current() != old;
-                    meta.reportable |= moved;
-                }
-            }
+            let validate = after == Some(Slot::Current) && !throttled;
+            (challenge, moved) = follow_path(meta, origin, &received, validate, env);
         }
         // A late confirmation can land in a standby slot instead.
         if confirmed && after == Some(Slot::Current) {
@@ -246,6 +248,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
             // Peers behind this link may start now.
             self.kick(env);
         }
+        Some((node, confirmed))
     }
 
     /// Acts on one authenticated payload. True if it closed the session.
@@ -269,6 +272,8 @@ impl<D: PeerDirectory> Manager<'_, D> {
             }
             DataPayload::Forward(body) => match origin {
                 Origin::Udp(_) => self.on_frame(env, (node, index), body),
+                #[cfg(feature = "tcp")]
+                Origin::Stream(..) => self.on_frame(env, (node, index), body),
                 // An end-to-end session is no link to forward from.
                 Origin::Relay { .. } => self.count_drop(LinkDrop::Frame),
             },
@@ -341,17 +346,24 @@ impl<D: PeerDirectory> Manager<'_, D> {
     }
 
     /// A control message to one carrier address, whatever the session's path:
-    /// for address validation (§4.4).
+    /// for address validation (§4.4). A session on a connection has only that
+    /// one place to send to.
     fn send_on_address(&mut self, env: &mut Env<'_>, node: u32, body: &[u8], to: SocketAddr) {
         let mtu = self.config.datagram_mtu;
         let Some(peer) = self.peers.get_mut(node) else {
             return;
         };
-        if let Some((_, datagram)) =
+        if let Some((traffic, datagram)) =
             peer.sessions
                 .send(env.now, DataPayload::Control(body), Padding::None, mtu)
         {
-            self.transmit(to, datagram);
+            let path = peer
+                .meta
+                .get(&traffic.index)
+                .map(|meta| meta.link.path())
+                .filter(|path| path.stream().is_some())
+                .unwrap_or(Path::Udp(to));
+            self.dispatch(env, node, path, datagram);
         }
     }
 
@@ -364,6 +376,17 @@ impl<D: PeerDirectory> Manager<'_, D> {
         id: [u8; 8],
         from: SocketAddr,
     ) {
+        // The answer leaves on the current session, which has to be on the path
+        // the ping came by.
+        let arrived = self
+            .peers
+            .get(node)
+            .and_then(|peer| peer.meta.get(&index))
+            .and_then(|meta| meta.link.path().stream());
+        let current = self.current_path(env.now, node).and_then(Path::stream);
+        if current != arrived {
+            return;
+        }
         let admitted = self
             .peers
             .get_mut(node)
@@ -431,4 +454,32 @@ impl<D: PeerDirectory> Manager<'_, D> {
         self.settle(env.now, node);
         self.maybe_start(env, node);
     }
+}
+
+/// What an authenticated packet says about the path of its session. Returns the
+/// challenge to send, if any, and whether the endpoint moved.
+fn follow_path(
+    meta: &mut SessionMeta,
+    origin: Origin,
+    received: &Received,
+    validate: bool,
+    env: &mut Env<'_>,
+) -> (Option<EndpointChallenge<SocketAddr>>, bool) {
+    // Answers follow the peer to another relay (§5.3 point 3). That link peer
+    // is authenticated, and only a fresh packet counts.
+    if let (Origin::Relay { hop, .. }, SessionLink::Relayed(back)) = (origin, &mut meta.link) {
+        if received.newest {
+            *back = hop;
+        }
+    }
+    let (true, Some(from), SessionLink::Direct(tracker)) =
+        (validate, origin.address(), &mut meta.link)
+    else {
+        return (None, false);
+    };
+    let old = tracker.current();
+    let challenge = tracker.observe(received, from, env.now, &mut *env.entropy);
+    let moved = tracker.current() != old;
+    meta.reportable |= moved;
+    (challenge, moved)
 }
