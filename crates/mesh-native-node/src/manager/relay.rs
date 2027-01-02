@@ -130,6 +130,12 @@ impl<D: PeerDirectory> Manager<'_, D> {
             });
         }
         if frame.payload.first() == Some(&8) {
+            #[cfg(feature = "source-route")]
+            return self.event(Event::PathError {
+                link,
+                packet: frame.payload.to_vec(),
+            });
+            #[cfg(not(feature = "source-route"))]
             return self.count_drop(LinkDrop::Payload);
         }
         let origin = Origin::Relay {
@@ -158,7 +164,7 @@ impl<D: PeerDirectory> Manager<'_, D> {
 
     /// Seals a frame in the current link session with `hop`. A link session
     /// never runs through another next hop.
-    fn send_frame(&mut self, env: &mut Env<'_>, hop: u32, frame: &[u8]) -> bool {
+    pub(super) fn send_frame(&mut self, env: &mut Env<'_>, hop: u32, frame: &[u8]) -> bool {
         let mtu = self.carrier_mtu(env.now, hop);
         let Some(peer) = self.peers.get_mut(hop) else {
             return false;

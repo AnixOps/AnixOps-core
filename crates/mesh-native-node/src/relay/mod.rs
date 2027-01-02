@@ -15,6 +15,7 @@ mod messages;
 mod queue;
 mod quota;
 mod service;
+mod source;
 
 pub use client::ReservationClient;
 pub use service::{RelayConfig, RelayDrop, RelayService};

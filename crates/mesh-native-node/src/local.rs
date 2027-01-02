@@ -145,6 +145,11 @@ pub enum Event {
     /// peer `from`. Nothing has checked that this node may or should forward
     /// it. Only with [`NodeConfig::relay_handoff`].
     Transit { from: u32, frame: Vec<u8> },
+    /// A PathError packet for this node that the link session with `link`
+    /// carried. Nothing has checked it:
+    /// [`crate::source_route::SourceRouter::on_path_error`] does.
+    #[cfg(feature = "source-route")]
+    PathError { link: u32, packet: Vec<u8> },
     /// An authenticated AddrPing that came straight from `from`; it has been
     /// answered already. Only with [`NodeConfig::probe_events`].
     DirectPing {
@@ -173,7 +178,7 @@ pub enum LinkDrop {
     Transit,
     /// The authenticated peer is not the `src_node` of the frame.
     Source,
-    /// A payload type this layer does not take yet (PathError).
+    /// A PathError without the feature `source-route`.
     Payload,
     /// Over the control message budget of §5.4.
     ControlRate,
@@ -235,8 +240,11 @@ pub enum SendError {
     Flow,
     /// Not a peer of this network, or the peer table is full.
     UnknownPeer,
-    /// The peer did not answer and is cooling down (§3.10).
+    /// The peer did not answer and is cooling down (§3.10), or the first link
+    /// of a strict source route is down.
     Unreachable,
+    /// A strict source route is not active (§6.5 point 5).
+    Blocked,
     /// No current session to carry a control message.
     NoSession,
     /// The packet does not fit; `available` is the inner MTU.

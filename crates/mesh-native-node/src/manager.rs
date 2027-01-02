@@ -8,6 +8,8 @@ mod path;
 mod race;
 mod relay;
 mod responder;
+#[cfg(feature = "source-route")]
+mod source_route;
 #[cfg(feature = "tcp")]
 mod select;
 #[cfg(feature = "tcp")]
@@ -74,6 +76,9 @@ pub struct Manager<'key, D> {
     /// switching leaves those alone (§8.7).
     detours: BTreeSet<u32>,
     link_drops: [u64; LINK_DROPS],
+    /// The configured source routes of this node's own packets (§6).
+    #[cfg(feature = "source-route")]
+    source_paths: crate::source_route::SourceTable,
     /// Replies other nodes may trigger (§8.8).
     replies: ResponseBudget,
     /// The last inner packet of any peer.
@@ -125,6 +130,8 @@ impl<'key, D: PeerDirectory> Manager<'key, D> {
             routes: BTreeMap::new(),
             detours: BTreeSet::new(),
             link_drops: [0; LINK_DROPS],
+            #[cfg(feature = "source-route")]
+            source_paths: Default::default(),
             replies: ResponseBudget::new(config.probe),
             latest_data: None,
             #[cfg(feature = "tcp")]

@@ -8,6 +8,7 @@ use mesh_native_graph::Role;
 use super::messages::{Ack, Reserve, ACCEPTED, NO_RESOURCES, REFUSED, RELAY_BUSY, RELAY_RESERVE};
 use super::queue::{Queued, Queues};
 use super::quota::{Bucket, Rate, RESERVED, UNRESERVED};
+use super::source::SourceRouting;
 use crate::link::DATA_OVERHEAD;
 use crate::{Env, Event, Frame, Manager, PeerDirectory};
 
@@ -72,7 +73,7 @@ pub enum RelayDrop {
     Disabled,
     /// Not a forwarding frame of §5.2.
     Malformed,
-    /// This node is a waypoint of the frame, which is not handled yet (§6.3).
+    /// The frame is for this node, which may not serve as its waypoint (§6.3).
     Waypoint,
     /// The link peer is not a member that may be forwarded.
     Ineligible,
@@ -131,6 +132,7 @@ pub struct RelayService {
     swept: MonoMs,
     drops: [u64; DROPS],
     forwarded: (u64, u64),
+    pub(super) source: SourceRouting,
 }
 
 impl RelayService {
@@ -149,6 +151,7 @@ impl RelayService {
             swept: MonoMs::default(),
             drops: [0; DROPS],
             forwarded: (0, 0),
+            source: SourceRouting::new(role),
         }
     }
 
@@ -221,11 +224,15 @@ impl RelayService {
         frame: Vec<u8>,
         route: impl Fn(u32) -> Option<u32>,
     ) {
+        let failure = SourceRouting::failure(self.own, &frame);
         let refused = self.offer(env.now, manager.directory(), from, frame, route);
         if matches!(refused, Err(RelayDrop::SourceRate | RelayDrop::TotalRate))
             && self.busy_due(env.now, from)
         {
             let _ = manager.send_control(env, from, &[RELAY_BUSY]);
+        }
+        if let Err(drop) = refused {
+            self.source.report(manager, env, from, failure, drop);
         }
     }
 
@@ -243,8 +250,13 @@ impl RelayService {
         self.sweep(now, full && !self.sources.contains_key(&from));
         let result = self
             .eligible(directory, from, &frame, route)
-            .and_then(|hop| {
+            .and_then(|(hop, passed)| {
                 self.charge(now, from, hop, frame.len())?;
+                let mut frame = frame;
+                // As a waypoint this node is done with the frame (§5.2).
+                if let Some(route_pos) = frame.get_mut(3).filter(|_| passed) {
+                    *route_pos += 1;
+                }
                 let queued = Queued {
                     from,
                     frame,
@@ -259,24 +271,25 @@ impl RelayService {
         result
     }
 
-    /// The next hop of a frame that §§9.1 and 5.2 let this node forward.
+    /// The next hop of a frame that §§9.1, 5.2 and 6.3 let this node forward,
+    /// and whether this node is the waypoint it passes.
     fn eligible<D: PeerDirectory>(
         &self,
         directory: &D,
         from: u32,
         frame: &[u8],
         route: impl Fn(u32) -> Option<u32>,
-    ) -> Result<u32, RelayDrop> {
-        if !self.enabled {
-            return Err(RelayDrop::Disabled);
-        }
+    ) -> Result<(u32, bool), RelayDrop> {
         let frame = Frame::parse(frame).ok_or(RelayDrop::Malformed)?;
-        let target = frame.target();
-        if target == self.own {
-            return Err(RelayDrop::Waypoint);
-        }
         if directory.peer(from).is_none() {
             return Err(RelayDrop::Ineligible);
+        }
+        let mut target = frame.target();
+        let passed = target == self.own;
+        if passed {
+            target = self.source.next_after(&frame).ok_or(RelayDrop::Waypoint)?;
+        } else if !self.enabled && !self.source.waypoint() {
+            return Err(RelayDrop::Disabled);
         }
         let hop = route(target).ok_or(RelayDrop::NoRoute)?;
         if frame.src_node == self.own || hop == from || hop == self.own {
@@ -289,7 +302,7 @@ impl RelayService {
         if frame.ttl <= 1 {
             return Err(RelayDrop::Ttl);
         }
-        Ok(hop)
+        Ok((hop, passed))
     }
 
     /// Takes a frame of `len` bytes from the source's and the node's budget, or
@@ -366,12 +379,15 @@ impl RelayService {
                 next_hop,
                 frame,
             } = departure;
+            let failure = SourceRouting::failure(self.own, &frame);
             if manager.relay(env, from, next_hop, &frame) {
                 let (packets, bytes) = &mut self.forwarded;
                 *packets = packets.saturating_add(1);
                 *bytes = bytes.saturating_add(u64::try_from(frame.len()).unwrap_or(0));
             } else {
                 self.count(RelayDrop::Unreachable);
+                let drop = RelayDrop::Unreachable;
+                self.source.report(manager, env, from, failure, drop);
             }
         }
     }

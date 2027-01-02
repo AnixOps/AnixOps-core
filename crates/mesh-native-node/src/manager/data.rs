@@ -12,13 +12,70 @@ use mesh_native_core::session::Slot;
 use mesh_native_core::MonoMs;
 
 use super::{Manager, Origin};
-use crate::control::{scope, Scope, ADDR_PING, ADDR_PONG, SESSION_CLOSE};
+use crate::control::{
+    scope, Scope, ADDR_PING, ADDR_PONG, PATH_PROBE, PATH_PROBE_ACK, SESSION_CLOSE,
+};
 use crate::link::{Path, DATA_OVERHEAD, FORWARD_OVERHEAD};
 use crate::peer::{Peer, SessionLink, SessionMeta};
 use crate::{Env, Event, LinkDrop, PeerDirectory, SendError};
 
 /// Receiving is bounded by UDP itself, not by this node's send budget.
 const MAX_DATAGRAM: usize = 65_535;
+
+/// How an inner packet leaves.
+pub(super) enum Way {
+    /// Directly, or through the next hop of default routing.
+    Usual(Option<u32>),
+    /// Through these waypoints, to the link peer `next` first (§6.2).
+    #[cfg(feature = "source-route")]
+    Source { next: u32, via: Vec<u32> },
+}
+
+impl Way {
+    /// What the core counts against the datagram budget, and the bytes (§4.6).
+    fn cost(&self) -> (DataPath, usize) {
+        match self {
+            Self::Usual(None) => (DataPath::Direct, DATA_OVERHEAD),
+            Self::Usual(Some(_)) => (
+                DataPath::Relayed { waypoints: 0 },
+                DATA_OVERHEAD + FORWARD_OVERHEAD,
+            ),
+            #[cfg(feature = "source-route")]
+            Self::Source { via, .. } => {
+                let waypoints = u8::try_from(via.len()).unwrap_or(u8::MAX);
+                let overhead = DATA_OVERHEAD + FORWARD_OVERHEAD + via.len() * 4;
+                (DataPath::Relayed { waypoints }, overhead)
+            }
+        }
+    }
+
+    /// The link peer whose carrier sets the datagram budget towards `node`.
+    fn link(&self, node: u32) -> u32 {
+        match self {
+            Self::Usual(hop) => hop.unwrap_or(node),
+            #[cfg(feature = "source-route")]
+            Self::Source { next, .. } => *next,
+        }
+    }
+
+    /// Whether silence after this packet speaks about the carrier with its
+    /// destination.
+    fn watched(&self) -> bool {
+        match self {
+            Self::Usual(_) => true,
+            #[cfg(feature = "source-route")]
+            Self::Source { .. } => false,
+        }
+    }
+
+    fn hop(&self) -> Option<u32> {
+        match self {
+            Self::Usual(hop) => *hop,
+            #[cfg(feature = "source-route")]
+            Self::Source { .. } => None,
+        }
+    }
+}
 
 impl<D: PeerDirectory> Manager<'_, D> {
     /// Sends one IP packet to `node`, queueing it while a handshake runs.
@@ -40,15 +97,10 @@ impl<D: PeerDirectory> Manager<'_, D> {
             _ => return Err(SendError::Packet),
         };
         // Through a next hop the link session takes its share too (§4.6).
-        let hop = self.next_hop(env.now, node);
-        let mtu = self.carrier_mtu(env.now, hop.unwrap_or(node));
-        let (route, overhead) = match hop {
-            Some(_) => (
-                DataPath::Relayed { waypoints: 0 },
-                DATA_OVERHEAD + FORWARD_OVERHEAD,
-            ),
-            None => (DataPath::Direct, DATA_OVERHEAD),
-        };
+        let way = self.way(env, node, packet)?;
+        let hop = way.hop();
+        let (route, overhead) = way.cost();
+        let mtu = self.carrier_mtu(env.now, way.link(node));
         if inner_ip_mtu(mtu, route, family).is_none_or(|limit| packet.len() > limit) {
             return Err(SendError::Mtu {
                 available: mtu.saturating_sub(overhead),
@@ -81,13 +133,15 @@ impl<D: PeerDirectory> Manager<'_, D> {
         match peer.sessions.send_ip(env.now, packet, family, route, mtu) {
             Ok((traffic, datagram)) => {
                 let direct = peer.meta.get(&traffic.index).map(|meta| meta.link.path());
-                if let Some(path) = hop.map(Path::Via).or(direct) {
-                    self.dispatch(env, node, path, datagram);
-                }
+                self.put(env, node, (&way, direct), datagram);
                 if traffic.rekey {
                     self.start_attempt(env, node);
                 }
-                self.watch_sent(env.now, node);
+                // Source-routed data says nothing about the carrier with
+                // `node`; `send_frame` watches the link it left on (§7.6).
+                if way.watched() {
+                    self.watch_sent(env.now, node);
+                }
                 Ok(())
             }
             Err(IpSendError::Mtu { available }) => Err(SendError::Mtu { available }),
@@ -98,6 +152,30 @@ impl<D: PeerDirectory> Manager<'_, D> {
                 self.maybe_start(env, node);
                 Ok(())
             }
+        }
+    }
+
+    #[cfg(not(feature = "source-route"))]
+    fn way(&mut self, env: &mut Env<'_>, node: u32, _packet: &[u8]) -> Result<Way, SendError> {
+        Ok(Way::Usual(self.next_hop(env.now, node)))
+    }
+
+    /// Puts one sealed inner packet on its way; `direct` is its session's path.
+    fn put(
+        &mut self,
+        env: &mut Env<'_>,
+        node: u32,
+        (way, direct): (&Way, Option<Path>),
+        datagram: Vec<u8>,
+    ) {
+        match way {
+            Way::Usual(hop) => {
+                if let Some(path) = hop.map(Path::Via).or(direct) {
+                    self.dispatch(env, node, path, datagram);
+                }
+            }
+            #[cfg(feature = "source-route")]
+            Way::Source { next, via } => self.send_routed(env, (*next, node), via, &datagram),
         }
     }
 
@@ -330,6 +408,13 @@ impl<D: PeerDirectory> Manager<'_, D> {
             (Some(Scope::Session), [SESSION_CLOSE, _reason]) => {
                 self.close(node, index);
                 return true;
+            }
+            // The destination of a path answers by default routing (§6.6).
+            (Some(Scope::EndToEnd), [PATH_PROBE, echo @ ..]) if echo.len() == 12 => {
+                let mut answer = [PATH_PROBE_ACK; 13];
+                answer[1..].copy_from_slice(echo);
+                // A lost answer is a lost probe.
+                let _ = self.control_out(env, node, &answer);
             }
             (Some(Scope::Link), _) if from.is_some() => self.control_event(node, false, body),
             (Some(Scope::EndToEnd), _) => self.control_event(node, from.is_none(), body),

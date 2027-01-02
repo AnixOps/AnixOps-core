@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Networking layer of the native mesh protocol."
 
 [features]
-default = ["udp", "tcp", "portmap", "relay", "routing"]
+default = ["udp", "tcp", "portmap", "relay", "routing", "source-route"]
 # The UDP carrier on the tokio runtime (§7.2). Without it the crate holds only
 # the caller-driven protocol state machine.
 udp = ["dep:tokio"]
@@ -21,6 +21,9 @@ relay = []
 # Routing inside a region (§10): link measurement, signed announcements and
 # route selection.
 routing = ["dep:blake2"]
+# Source routes (§6): the originator's paths, path probes and, with `relay`,
+# the waypoint.
+source-route = []
 
 [dependencies]
 blake2 = { version = "0.10.6", optional = true }

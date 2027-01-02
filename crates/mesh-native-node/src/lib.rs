@@ -19,7 +19,9 @@
 //! [`Spread`] runs beside the manager and carries the graph version hints,
 //! revocation notices and page transfer of §§11.6 and 11.7.
 //!
-//! The `relay` feature adds the relay service and reservations of §9.
+//! The `relay` feature adds the relay service and reservations of §9. The
+//! `source-route` feature adds the source routes of §6 in [`source_route`]:
+//! the originator's paths, and with `relay` the waypoint.
 #![forbid(unsafe_code)]
 
 mod control;
@@ -39,6 +41,8 @@ mod relay;
 #[cfg(feature = "routing")]
 pub mod routing;
 mod source;
+#[cfg(feature = "source-route")]
+pub mod source_route;
 mod spread;
 #[cfg(feature = "tcp")]
 mod stream_frame;
